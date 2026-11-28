@@ -212,7 +212,7 @@ class JobStatus(BaseModel):
     """
     terminates_delivered: conint(ge=0) | None = None
     """
-    How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while this server process runs the job, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
+    How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while the job is in flight and this server process runs it, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
     """
 
 
@@ -223,6 +223,10 @@ class JobListOutput(BaseModel):
     Every job in flight, plus the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones. Each entry is the [`JobStatus`] `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way.
     """
 
+    complete: bool
+    """
+    `true` when the durable job table was read. `false` when another process held the state store (a `rocky run` holds it for its whole run): `jobs` then holds only what this server process has in memory, which includes every job it can cancel, and other jobs are unknown.
+    """
     jobs: list[JobStatus]
     """
     The jobs, newest `submitted_at` first.

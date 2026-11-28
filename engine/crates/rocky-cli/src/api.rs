@@ -137,7 +137,7 @@ use crate::output::{
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
 use rocky_server::auth::TokenScope;
-use rocky_server::jobs::{CancelMessage, CancelRequest};
+use rocky_server::jobs::{CancelMessage, CancelRequest, DeliveryRecorder};
 
 /// Bind config for [`serve`].
 ///
@@ -4014,7 +4014,11 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
 /// [`job_status_from`], plus how many terminates this process delivered to
 /// the job while it still runs it ([`JobStatus::terminates_delivered`]).
 fn job_status_for(state: &ServerState, job: PersistedJob) -> JobStatus {
-    let terminates_delivered = state.job_cancels.terminates(&job.job_id);
+    let terminates_delivered = if job.is_in_flight() {
+        state.job_cancels.terminates(&job.job_id)
+    } else {
+        None
+    };
     JobStatus {
         terminates_delivered,
         ..job_status_from(job)
@@ -4545,6 +4549,7 @@ async fn submit_job(
     // being written is answered `409 job_not_running`, not a `202` for a
     // child that is already gone.
     let (cancel_guard, cancel_rx) = state.job_cancels.register(&job_id);
+    let recorder = state.job_cancels.recorder(&job_id);
     cache_job(&state, record.clone()).await;
     let task_state = state.clone();
     tokio::spawn(async move {
@@ -4555,6 +4560,7 @@ async fn submit_job(
             state_path.clone(),
             request,
             cancel_rx,
+            recorder,
         )
         .await;
 
@@ -5384,6 +5390,7 @@ async fn execute_job_subprocess(
     state_path: std::path::PathBuf,
     request: JobRequest,
     cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
+    recorder: DeliveryRecorder,
 ) -> (JobState, Option<serde_json::Value>, Option<String>) {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -5405,7 +5412,11 @@ async fn execute_job_subprocess(
         &request,
     );
 
-    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER).await {
+    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal| {
+        recorder.record(signal)
+    })
+    .await
+    {
         Ok(output) => output,
         Err(e) => {
             return (
@@ -5505,6 +5516,7 @@ async fn run_job_child(
     mut cmd: tokio::process::Command,
     mut cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     kill_after: std::time::Duration,
+    on_delivered: impl Fn(GroupSignal) + Send,
 ) -> std::io::Result<JobChildOutput> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -5545,6 +5557,9 @@ async fn run_job_child(
                 Some((signal, reply)) => {
                     let delivered = signal_job_child(&mut child, signal);
                     if delivered {
+                        // Counted here, where it was sent, before the answer:
+                        // the cancel route may never read the answer.
+                        on_delivered(signal);
                         signalled = Some(strongest(signalled, signal));
                         match signal {
                             GroupSignal::Terminate => {
@@ -5571,6 +5586,7 @@ async fn run_job_child(
                     "a job child did not exit after its forced-exit terminate; killing it"
                 );
                 if signal_job_child(&mut child, GroupSignal::Kill) {
+                    on_delivered(GroupSignal::Kill);
                     signalled = Some(GroupSignal::Kill);
                 }
             }
@@ -5685,12 +5701,12 @@ async fn cancel_job(
             if !delivered {
                 return Err(ApiError::job_not_running(&id));
             }
-            // Counted under the same lock as the delivery. The job can settle
-            // and unregister between the delivery and this call; its count is
-            // then the one it had before plus this signal.
+            // The job's task recorded the delivery before it answered. The job
+            // can settle and unregister after that; its count is then the one
+            // it had before plus this signal.
             let terminates = state
                 .job_cancels
-                .delivered(&id, signal)
+                .terminates(&id)
                 .unwrap_or(prior_terminates + u32::from(signal == GroupSignal::Terminate));
             tracing::info!(job_id = %id, ?signal, terminates, "job cancel delivered");
             let signal = match signal {
@@ -6162,33 +6178,44 @@ async fn get_job(
 /// in flight and the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones.
 ///
 /// Each entry is what `GET /api/v1/jobs/{id}` serves for that id. A record
-/// this process caches wins over its durable copy, as on that route. A
-/// durable-only record passes through [`sanitize_for_storage`] first, and
-/// [`job_status_from`] withholds a legacy record's payload. The list never
-/// warms the cache.
+/// this process caches wins over its durable copy, by id, for every listed
+/// job, as on that route. A durable-only record passes through
+/// [`sanitize_for_storage`] first, and [`job_status_for`] withholds a legacy
+/// record's payload. The list never warms the cache.
 ///
-/// The durable table is read whenever the state file exists, and a store
-/// another process holds is `503 engine_busy`: the list never falls back to
-/// the cache alone, which would read as "no other jobs".
+/// A store another process holds (a `rocky run` holds it for its whole run)
+/// answers from this process's cache alone, with `complete: false`. Every job
+/// this process can cancel is in the cache from submission, so it is never
+/// missing. Only a durable read that succeeded makes `complete: true`, so an
+/// unread store never reads as "no other jobs". An absent store is read as
+/// empty: `open_read_only_or_empty` tells an absent file from an unreadable
+/// one (`classify_not_found`), so no `exists()` probe decides it here.
 async fn list_jobs(
     State(state): State<Arc<ServerState>>,
 ) -> Result<PrettyJson<JobListOutput>, ApiError> {
+    use rocky_core::state::StateError;
+
     let state_path = state_path_for(&state);
-    let durable = if state_path.exists() {
-        store_read(&state, move || {
-            let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
-            store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)
-        })
-        .await?
-        .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?
-    } else {
-        Vec::new()
+    let read = store_read(&state, move || {
+        let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
+        store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)
+    })
+    .await?;
+    let (durable, complete) = match read {
+        Ok(durable) => (durable, true),
+        Err(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => (Vec::new(), false),
+        Err(e) => return Err(map_state_err(anyhow::Error::from(e), &state)),
     };
 
-    let mut records: std::collections::HashMap<String, PersistedJob> = durable
-        .into_iter()
-        .map(|record| (record.job_id.clone(), sanitize_for_storage(record)))
-        .collect();
+    let mut records: std::collections::HashMap<String, PersistedJob> =
+        std::collections::HashMap::with_capacity(durable.len());
+    for record in durable {
+        let record = match state.jobs.get(&record.job_id).await {
+            Some(cached) => cached,
+            None => sanitize_for_storage(record),
+        };
+        records.insert(record.job_id.clone(), record);
+    }
     for record in state.jobs.recent(JOB_LIST_FINISHED_LIMIT).await {
         records.insert(record.job_id.clone(), record);
     }
@@ -6206,7 +6233,7 @@ async fn list_jobs(
         .into_iter()
         .map(|record| job_status_for(&state, record))
         .collect();
-    Ok(PrettyJson(JobListOutput { jobs }))
+    Ok(PrettyJson(JobListOutput { jobs, complete }))
 }
 
 #[cfg(test)]
@@ -14042,12 +14069,14 @@ mod tests {
         newest.submitted_at = "2026-07-07T00:00:03Z".to_string();
         cache_job(&state, newest).await;
         let (_guard, _rx) = state.job_cancels.register("cache-only");
+        let (_settling, _settling_rx) = state.job_cancels.register("overlaid");
 
         let PrettyJson(list) = list_jobs(State(state.clone()))
             .await
             .unwrap_or_else(|_| panic!("job list failed"));
         let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
         assert_eq!(ids, ["cache-only", "cold-list", "overlaid"]);
+        assert!(list.complete, "the durable table was read");
         let cold = &list.jobs[1];
         assert!(
             cold.principal.is_none(),
@@ -14060,16 +14089,57 @@ mod tests {
         );
         assert_eq!(list.jobs[0].terminates_delivered, Some(0));
         assert_eq!(cold.terminates_delivered, None);
+        assert_eq!(
+            list.jobs[2].terminates_delivered, None,
+            "a finished job carries no count, even while still registered"
+        );
         assert!(
             state.jobs.get("cold-list").await.is_none(),
             "the list must not warm the cache"
         );
     }
 
-    /// A store another process holds is `503 engine_busy`, never the cache
-    /// alone: an empty or cache-only list would read as "no other jobs".
+    /// The cache wins by id for every listed record, not only for the newest
+    /// ones the cache would pick itself. A durable `running` copy whose cached
+    /// record finished long ago must not list as running.
     #[tokio::test]
-    async fn list_jobs_under_a_held_store_is_503_not_a_partial_list() {
+    async fn list_jobs_overlays_the_cache_on_every_listed_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        let mut stuck = persisted_job("stuck", "running");
+        stuck.submitted_at = "2026-01-01T00:00:00Z".to_string();
+        rocky_core::state::StateStore::open(&path)
+            .unwrap()
+            .record_job(&stuck)
+            .unwrap();
+        let state = pinned_server(models_dir, None, &path);
+        let mut done = stuck.clone();
+        done.state = "succeeded".to_string();
+        cache_job(&state, done).await;
+        for i in 0..JOB_LIST_FINISHED_LIMIT {
+            let mut newer = persisted_job(&format!("newer-{i:03}"), "succeeded");
+            newer.submitted_at = format!("2026-07-07T00:{:02}:{:02}Z", i / 60, i % 60);
+            cache_job(&state, newer).await;
+        }
+
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("job list failed"));
+        assert!(
+            list.jobs.iter().all(|job| job.job_id != "stuck"),
+            "the stale durable `running` copy was listed over the cached finished record"
+        );
+        assert_eq!(list.jobs.len(), JOB_LIST_FINISHED_LIMIT);
+    }
+
+    /// A store another process holds (a `rocky run` holds it for its whole
+    /// run) answers `200` from this process's cache with `complete: false`:
+    /// every job this process can cancel is still listed, and the reader is
+    /// told the rest are unknown. A free store answers `complete: true`.
+    #[tokio::test]
+    async fn list_jobs_under_a_held_store_lists_memory_and_says_incomplete() {
         use rocky_core::state::StateStore;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14086,17 +14156,25 @@ mod tests {
         let held = StateStore::open(&path).unwrap();
         let state = pinned_server(models_dir, None, &path);
         cache_job(&state, persisted_job("job_cached", "running")).await;
+        let (_guard, _rx) = state.job_cancels.register("job_cached");
 
-        let Err(err) = list_jobs(State(state.clone())).await else {
-            panic!("a held store must not answer a list");
-        };
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.envelope.code, "engine_busy");
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("a held store must still answer from memory"));
+        assert!(!list.complete, "an unread store must not read as complete");
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["job_cached"]);
+        assert_eq!(
+            list.jobs[0].terminates_delivered,
+            Some(0),
+            "the cancellable job is listed with its count"
+        );
 
         drop(held);
         let PrettyJson(list) = list_jobs(State(state.clone()))
             .await
             .unwrap_or_else(|_| panic!("the list must answer once the store is free"));
+        assert!(list.complete);
         let mut ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["job_cached", "job_durable"]);
@@ -17138,7 +17216,7 @@ adapter = "db"
         tx.send(message).unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER),
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}),
         )
         .await
         .expect("the cancelled child must exit long before `sleep 30` would")
@@ -17152,6 +17230,33 @@ adapter = "db"
         );
     }
 
+    /// The job task records a delivered terminate where it sends it, so the
+    /// count holds when nobody reads the answer: the cancel route's client
+    /// disconnected, or its wait timed out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delivered_terminate_is_counted_when_nobody_reads_the_answer() {
+        let cancels = rocky_server::jobs::JobCancels::new();
+        let (_guard, _unused) = cancels.register("job_dropped");
+        let recorder = cancels.recorder("job_dropped");
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (message, answer) = cancel_message(GroupSignal::Terminate);
+        drop(answer);
+        tx.send(message).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal| {
+                recorder.record(signal)
+            }),
+        )
+        .await
+        .expect("the cancelled child must exit")
+        .expect("spawn sleep");
+        assert_eq!(cancels.terminates("job_dropped"), Some(1));
+    }
+
     /// A child that ignores SIGINT still stops on a cancel. A shell starts a
     /// background command with SIGINT ignored and `exec` keeps the ignore, so
     /// a `rocky serve` started that way passes it to every job; a cancel that
@@ -17162,7 +17267,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("trap '' INT; sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Terminate);
         tx.send(message).unwrap();
@@ -17186,7 +17291,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         // Let the shell start its background sleep before the kill lands.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Kill);
@@ -17212,7 +17317,7 @@ adapter = "db"
         cmd.arg("-c").arg("trap '' TERM; sleep 30");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let kill_after = std::time::Duration::from_millis(300);
-        let run = tokio::spawn(run_job_child(cmd, rx, kill_after));
+        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_| {}));
         // Let the shell install its trap before the first terminate lands.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -17248,7 +17353,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 3 & exit 0");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !run.is_finished(),
@@ -17274,14 +17379,18 @@ adapter = "db"
         let (_guard, mut rx) = state.job_cancels.register("job_live");
         cache_job(&state, persisted_job("job_live", "running")).await;
         // The job's task, played by hand: refuse the first request, deliver
-        // the rest.
+        // and record the rest, as `run_job_child` does.
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let seen = Arc::clone(&seen);
+            let recorder = state.job_cancels.recorder("job_live");
             tokio::spawn(async move {
                 let mut first = true;
                 while let Some((signal, reply)) = rx.recv().await {
                     seen.lock().unwrap().push(signal);
+                    if !first {
+                        recorder.record(signal);
+                    }
                     let _ = reply.send(!first);
                     first = false;
                 }

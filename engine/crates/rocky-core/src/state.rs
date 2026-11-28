@@ -5083,15 +5083,23 @@ impl StateStore {
     /// Two passes, like [`Self::list_runs`]. The first decodes only each
     /// row's ordering key ([`JobOrderKey`]), so a record's embedded `result`
     /// is walked but never materialized. The second decodes only the rows
-    /// kept.
+    /// kept. A row that does not decode is skipped with a warning, so one
+    /// damaged record does not make the list unreadable.
+    ///
+    /// The `JOBS` table is never pruned, so pass one is O(rows) over the
+    /// server's whole job history.
     pub fn list_recent_jobs(&self, finished_limit: usize) -> Result<Vec<PersistedJob>, StateError> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(JOBS)?;
         let mut keys: Vec<(String, JobOrderKey)> = Vec::new();
         for entry in table.iter()? {
             let (key, value) = entry?;
-            let order: JobOrderKey = serde_json::from_slice(value.value())?;
-            keys.push((key.value().to_string(), order));
+            match serde_json::from_slice::<JobOrderKey>(value.value()) {
+                Ok(order) => keys.push((key.value().to_string(), order)),
+                Err(error) => {
+                    tracing::warn!(job_id = key.value(), %error, "skipped an unreadable job record");
+                }
+            }
         }
         let kept = select_recent_jobs(
             keys,
@@ -5101,7 +5109,12 @@ impl StateStore {
         let mut jobs = Vec::with_capacity(kept.len());
         for (job_id, _) in kept {
             if let Some(value) = table.get(job_id.as_str())? {
-                jobs.push(serde_json::from_slice(value.value())?);
+                match serde_json::from_slice(value.value()) {
+                    Ok(job) => jobs.push(job),
+                    Err(error) => {
+                        tracing::warn!(job_id = %job_id, %error, "skipped an unreadable job record");
+                    }
+                }
             }
         }
         Ok(jobs)
@@ -12540,6 +12553,30 @@ mod tests {
             result: Some(serde_json::json!({ "big": "x".repeat(64) })),
             redaction_version: Some(CURRENT_REDACTION_VERSION),
         };
+        {
+            // Damaged rows: not JSON, and a `state` of the wrong type.
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(JOBS).unwrap();
+                table.insert("garbage", b"not json".as_slice()).unwrap();
+                table
+                    .insert(
+                        "bad-state",
+                        br#"{"job_id":"bad-state","state":7}"#.as_slice(),
+                    )
+                    .unwrap();
+                // Its ordering key reads, the whole record does not: it is
+                // kept by the first pass and skipped by the second.
+                table
+                    .insert(
+                        "bad-error",
+                        br#"{"job_id":"bad-error","state":"failed","submitted_at":"2025-01-01T00:00:00Z","error":7}"#
+                            .as_slice(),
+                    )
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
         for record in [
             job("old-running", "running", "2026-01-01T00:00:00Z"),
             job("done-1", "succeeded", "2026-01-02T00:00:00Z"),

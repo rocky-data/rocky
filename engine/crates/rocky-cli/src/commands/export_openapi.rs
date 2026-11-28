@@ -1069,9 +1069,12 @@ fn route_table() -> Vec<Route> {
             summary: "List jobs",
             description: "The jobs this server knows, newest `submitted_at` first: every job \
                  in flight, plus the 50 newest finished ones. Each entry is the status \
-                 `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job this \
-                 server process runs carries `terminates_delivered`, so its presence says the \
-                 job can be cancelled here. Read-only.",
+                 `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in \
+                 flight that this server process runs carries `terminates_delivered`, so its \
+                 presence says the job can be cancelled here. When another process holds the \
+                 state store (a `rocky run` holds it for its whole run), the list answers from \
+                 this process's memory with `complete: false`: every job it can cancel is \
+                 listed, and other jobs are unknown. Read-only.",
             path_params: &[],
             query_params: &[],
             header_params: &[],
@@ -1079,15 +1082,9 @@ fn route_table() -> Vec<Route> {
             responses: &[
                 Resp {
                     status: "200",
-                    description: "The jobs, newest first.",
+                    description: "The jobs, newest first. `complete` is `false` when the \
+                         state store was busy and only this process's memory was read.",
                     body: Body::Component("JobListOutput"),
-                },
-                Resp {
-                    status: "503",
-                    description: "The state store is locked by another process \
-                         (`engine_busy`, retryable). The list never answers from memory \
-                         alone.",
-                    body: Body::Component("ErrorEnvelope"),
                 },
                 STATE_NEEDS_MIGRATION,
             ],

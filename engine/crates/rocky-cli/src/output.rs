@@ -15403,7 +15403,8 @@ pub struct JobStatus {
     pub result: Option<serde_json::Value>,
     /// How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's
     /// shutdown) has delivered to the job: `1` is the stop, `2` the forced
-    /// exit. Present only while this server process runs the job, so its
+    /// exit. Present only while the job is in flight and this server process
+    /// runs it, so its
     /// presence also says the job can be cancelled here. Absent for a
     /// finished job, a scheduled run, or another process's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15419,6 +15420,11 @@ pub struct JobStatus {
 pub struct JobListOutput {
     /// The jobs, newest `submitted_at` first.
     pub jobs: Vec<JobStatus>,
+    /// `true` when the durable job table was read. `false` when another
+    /// process held the state store (a `rocky run` holds it for its whole
+    /// run): `jobs` then holds only what this server process has in memory,
+    /// which includes every job it can cancel, and other jobs are unknown.
+    pub complete: bool,
 }
 
 /// How many finished jobs `GET /api/v1/jobs` lists at most. Jobs in flight

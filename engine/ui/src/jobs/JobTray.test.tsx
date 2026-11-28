@@ -257,7 +257,7 @@ describe("useJob on the shared store", () => {
 describe("JobTray after a reload", () => {
   function listed(jobs: JobStatus[]): JobListClient {
     return {
-      list: vi.fn(async () => ({ jobs })),
+      list: vi.fn(async () => ({ jobs, complete: true })),
       submit: vi.fn(),
       status: vi.fn(async (id: string) => ({ ...job("run", "running"), job_id: id, terminates_delivered: 1 })),
       cancel: vi.fn(async (id: string) => ({ job_id: id, signal: "terminate" as const, terminates_delivered: 2 })),
@@ -296,6 +296,39 @@ describe("JobTray after a reload", () => {
       </WriteAccessProvider>,
     );
     expect(await screen.findByText("Running jobs unknown")).toBeInTheDocument();
+  });
+
+  it("says the running jobs are unknown while the list is still being read", () => {
+    const client = listed([]);
+    client.list = vi.fn(() => new Promise<never>(() => {}));
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    expect(screen.getByText("Running jobs unknown")).toBeInTheDocument();
+  });
+
+  it("restores the jobs a busy engine still knows, and says the others are unknown", async () => {
+    const client = listed([{ ...job("run", "running"), job_id: "job_7", terminates_delivered: 0 }]);
+    client.list = vi.fn(async () => ({
+      jobs: [{ ...job("run", "running"), job_id: "job_7", terminates_delivered: 0 }],
+      complete: false,
+    }));
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+          <JobTray />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    const card = await screen.findByRole("article", { name: "Run" });
+    expect(screen.getByText("1 job running")).toBeInTheDocument();
+    expect(screen.getByText("Other jobs unknown")).toBeInTheDocument();
+    expect(await within(card).findByRole("button", { name: "Force stop" })).toBeEnabled(); // the status read counts one
   });
 });
 

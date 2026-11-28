@@ -212,5 +212,5 @@ class JobStatus(BaseModel):
     """
     terminates_delivered: conint(ge=0) | None = None
     """
-    How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while this server process runs the job, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
+    How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while the job is in flight and this server process runs it, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
     """

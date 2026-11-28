@@ -444,7 +444,7 @@ describe("JobStore.adopt", () => {
   /** A listing client over `jobs`, whose status reads answer `status`. */
   function lister(jobs: JobStatus[], status: (id: string) => JobStatus): JobListClient {
     return {
-      list: vi.fn(async () => ({ jobs })),
+      list: vi.fn(async () => ({ jobs, complete: true })),
       submit: vi.fn(),
       status: vi.fn(async (id: string) => status(id)),
       cancel: vi.fn(),
@@ -490,6 +490,38 @@ describe("JobStore.adopt", () => {
     store.adopt(client);
     expect(client.list).toHaveBeenCalledTimes(1);
     expect(store.all()).toEqual([]);
+    store.dispose();
+  });
+
+  it("keeps one card when the list answers before the submit does", async () => {
+    let answerSubmit: (value: { job_id: string }) => void = () => {};
+    const started: JobClient = {
+      submit: vi.fn(
+        () =>
+          new Promise<{ job_id: string }>((resolve) => {
+            answerSubmit = resolve;
+          }),
+      ),
+      status: vi.fn(async () => job("run", "running")),
+      cancel: vi.fn(),
+    };
+    const store = new JobStore(5, 60_000);
+    store.start("run", "run", "Run the project", started);
+    store.adopt(lister([{ ...job("run", "running"), terminates_delivered: 0 }], () => job("run", "running")));
+    await until(() => store.listRead() === "read");
+    expect(store.get(listedJobKey("job_1"))).toBeDefined();
+    answerSubmit({ job_id: "job_1" });
+    await until(() => store.get("run")?.view.kind === "running");
+    expect(store.all().map((r) => r.key)).toEqual(["run"]);
+    store.dispose();
+  });
+
+  it("marks a list the engine answered from memory as partial", async () => {
+    const client = lister([], (id) => job("run", "running", id));
+    client.list = vi.fn(async () => ({ jobs: [], complete: false }));
+    const store = new JobStore(5, 60_000);
+    store.adopt(client);
+    await until(() => store.listRead() === "partial");
     store.dispose();
   });
 

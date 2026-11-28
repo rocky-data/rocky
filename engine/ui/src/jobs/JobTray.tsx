@@ -101,32 +101,42 @@ export function RunningJobs() {
   return <RunningJobsCount store={store} />;
 }
 
+const UNKNOWN_TITLE: Record<"reading" | "partial" | "failed", string> = {
+  reading: "The page is still reading the engine's job list.",
+  partial:
+    "The engine's state store was busy, so the page read only the jobs this engine process runs. Another job may be running.",
+  failed: "The page could not read the engine's job list, so a job that runs now may not show here.",
+};
+
 function RunningJobsCount({ store }: { store: JobStore }) {
   const count = useRecords(store).filter(inFlight).length;
   const listRead = useListRead(store);
-  if (count === 0 && listRead === "failed") {
-    return (
-      <span
-        role="status"
-        title="The page could not read the engine's job list, so a job that runs now may not show here."
-        className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-muted"
-      >
-        Running jobs unknown
-      </span>
-    );
-  }
-  if (count === 0) return null;
+  const unknown = listRead === "reading" || listRead === "partial" || listRead === "failed";
+  if (count === 0 && !unknown) return null;
   return (
-    <span
-      role="status"
-      title="Jobs started in this tab, and those running on the engine when the page loaded. A job started elsewhere after that is not counted."
-      className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
-    >
-      <span
-        aria-hidden="true"
-        className="size-2.5 animate-spin rounded-full border-2 border-run border-r-transparent"
-      />
-      {count === 1 ? "1 job running" : `${count} jobs running`}
+    <span className="inline-flex items-center gap-2">
+      {count > 0 && (
+        <span
+          role="status"
+          title="Jobs started in this tab, and those running on the engine when the page loaded. A job started elsewhere after that is not counted."
+          className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
+        >
+          <span
+            aria-hidden="true"
+            className="size-2.5 animate-spin rounded-full border-2 border-run border-r-transparent"
+          />
+          {count === 1 ? "1 job running" : `${count} jobs running`}
+        </span>
+      )}
+      {unknown && (
+        <span
+          role="status"
+          title={UNKNOWN_TITLE[listRead]}
+          className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-muted"
+        >
+          {count === 0 ? "Running jobs unknown" : "Other jobs unknown"}
+        </span>
+      )}
     </span>
   );
 }

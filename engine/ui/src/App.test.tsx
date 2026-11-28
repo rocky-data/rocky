@@ -19,7 +19,7 @@ import type { JobListClient } from "./jobs/store";
 
 /** A job client for the shell: an empty job list, and nothing else is read. */
 const noJobs: JobListClient = {
-  list: async () => ({ jobs: [] }),
+  list: async () => ({ jobs: [], complete: true }),
   submit: async () => {
     throw new Error("no job is submitted in an App test");
   },

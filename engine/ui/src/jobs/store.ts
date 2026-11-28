@@ -43,9 +43,11 @@ export interface JobListClient extends JobClient {
 
 /**
  * Whether the page has read the engine's job list. Until it has, the page
- * does not know which jobs run, so nothing may read as "no jobs".
+ * does not know which jobs run, so nothing may read as "no jobs". `partial`:
+ * the engine answered from memory only (its state store was busy), so the
+ * jobs it can cancel are known and any other job is not.
  */
-export type JobListRead = "unread" | "reading" | "read" | "failed";
+export type JobListRead = "unread" | "reading" | "read" | "partial" | "failed";
 
 /** How long a status read may take before it counts as a failed read. */
 export const JOB_STATUS_TIMEOUT_MS = 15_000;
@@ -286,7 +288,7 @@ export class JobStore {
     this.setListed("reading");
     client
       .list()
-      .then(({ jobs }) => {
+      .then(({ jobs, complete }) => {
         if (this.disposed) return;
         for (const job of jobs) {
           if (job.state !== "running" && job.state !== "queued") continue;
@@ -314,12 +316,24 @@ export class JobStore {
           });
           this.follow(key, job.job_id, client);
         }
-        this.setListed("read");
+        this.setListed(complete ? "read" : "partial");
       })
       .catch(() => {
         if (this.disposed) return;
         this.setListed("failed");
       });
+  }
+
+  /** Remove the card the job list made for `jobId`, if any. Its reads stop. */
+  private dropListed(jobId: string): void {
+    const key = listedJobKey(jobId);
+    if (!this.records.has(key)) return;
+    const timer = this.closeTimers.get(key);
+    if (timer !== undefined) clearTimeout(timer);
+    this.closeTimers.delete(key);
+    this.records.delete(key);
+    this.list = [...this.records.values()];
+    for (const listener of [...this.listeners]) listener();
   }
 
   /** Whether a record already follows the job `jobId`. */
@@ -458,6 +472,9 @@ export class JobStore {
       .submit(kind, body)
       .then(({ job_id }) => {
         if (this.disposed) return;
+        // The job list can answer before the submit does and adopt the same
+        // job under its own key. This slot is the one the page shows.
+        this.dropListed(job_id);
         this.update(key, (record) => ({ ...record, view: { kind: "running", jobId: job_id } }));
         this.follow(key, job_id, client);
       })
