@@ -9,7 +9,7 @@ use rocky_core::config::RockyConfig;
 
 use super::PreviewFailure;
 use super::preview_rows::require_warehouse_consent;
-use crate::registry::{AdapterRegistry, WarehouseUnavailable};
+use crate::registry::{AdapterRegistry, DuckDbSeal, WarehouseUnavailable};
 
 /// Who is asking for a warehouse read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub(crate) enum WarehouseAccess {
     Cli,
     /// A `GET` route a read-only viewer may call. Remote adapters need
     /// `allow_warehouse`, only the adapters the call can query are built,
-    /// DuckDB is opened read-only, and the answer carries no warehouse error
-    /// text.
+    /// DuckDB is opened read-only (and sealed without `allow_warehouse`), and
+    /// the answer carries no warehouse error text.
     ReadRoute {
         allow_warehouse: bool,
         /// No new warehouse statement starts after this instant. The one in
@@ -82,7 +82,15 @@ impl WarehouseAccess {
             require_warehouse_consent(action, name, adapter_type, allow_warehouse)
                 .map_err(ReadRouteError::Consent)?;
         }
-        AdapterRegistry::from_config_read_only(config, touched).map_err(|e| {
+        // Without consent a local DuckDB read is sealed: a view over a file
+        // outside the database, or over a URL, is refused, and no extension
+        // is installed. With consent it reads as `rocky` on the command line.
+        let seal = if allow_warehouse {
+            DuckDbSeal::Open
+        } else {
+            DuckDbSeal::Sealed
+        };
+        AdapterRegistry::from_config_read_only_as(config, touched, seal).map_err(|e| {
             match e.downcast::<WarehouseUnavailable>() {
                 Ok(unavailable) => anyhow::Error::new(unavailable),
                 Err(other) => anyhow::Error::new(ReadRouteError::Adapter(format!("{other:#}"))),

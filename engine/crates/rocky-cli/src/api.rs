@@ -863,8 +863,10 @@ fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError
             missing,
             ..
         }) => ApiError::state_needs_migration(found, expected, &missing),
-        Ok(other) => ApiError::internal(other.to_string()),
-        Err(other) => ApiError::internal(other.to_string()),
+        // A state-store error names the store's absolute path, so a `500`
+        // passes on only the sanitized text.
+        Ok(other) => ApiError::internal(sanitize_job_text(&other.to_string())),
+        Err(other) => ApiError::internal(sanitize_job_text(&other.to_string())),
     }
 }
 
@@ -2224,13 +2226,19 @@ where
         }
         Ok(Ok(Err(error))) => Err(error),
         Ok(Err(join)) => Err(map_join_err(&join)),
-        Err(_) => Err(ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            timeout_code,
-            format!("the read did not finish within {timeout:?}"),
-            Some("the warehouse may still be running the query; retry once it has finished"),
-        )),
+        Err(_) => Err(read_timed_out(timeout_code, timeout)),
     }
+}
+
+/// The `504` of a warehouse read that passed its time limit, whether the
+/// route's timer fired or the read itself stopped at its deadline.
+fn read_timed_out(timeout_code: &str, timeout: std::time::Duration) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        timeout_code,
+        format!("the read did not finish within {timeout:?}"),
+        Some("the warehouse may still be running the query; retry once it has finished"),
+    )
 }
 
 /// One line of a read route's message: no absolute path, no registered secret.
@@ -2239,8 +2247,13 @@ fn route_text(text: &str, state: &ServerState) -> String {
 }
 
 /// Map an error of the estimate or freshness read, with the statuses and codes
-/// of [`sample_failure_to_api_error`].
-fn map_warehouse_read_err(error: anyhow::Error, state: &ServerState) -> ApiError {
+/// of [`sample_failure_to_api_error`]. A read that stopped at its deadline is
+/// the same `504` as the route's timer, `timeout_code` included.
+fn map_warehouse_read_err(
+    error: anyhow::Error,
+    state: &ServerState,
+    timeout_code: &str,
+) -> ApiError {
     use crate::commands::{PreviewFailure, ReadRouteError};
     let failure = |kind: &str, message: String| {
         sample_failure_to_api_error(PreviewFailure {
@@ -2257,9 +2270,10 @@ fn map_warehouse_read_err(error: anyhow::Error, state: &ServerState) -> ApiError
         Ok(ReadRouteError::Pipeline(message)) => {
             return failure("pipeline_error", route_text(&message, state));
         }
-        // The route already answered `504`; nothing reads this.
-        Ok(deadline @ ReadRouteError::Deadline) => {
-            return ApiError::internal(deadline.to_string());
+        // The read can see its deadline pass before the route's timer
+        // fires, so it answers the same `504`, never a `500`.
+        Ok(ReadRouteError::Deadline) => {
+            return read_timed_out(timeout_code, state.sample_timeout());
         }
         Err(other) => other,
     };
@@ -2330,7 +2344,7 @@ async fn estimate(
             query.model.as_deref(),
         )
         .await
-        .map_err(|e| map_warehouse_read_err(e, &shared))?
+        .map_err(|e| map_warehouse_read_err(e, &shared, "estimate_timeout"))?
         .output;
         for gap in output.skipped.iter_mut().chain(&mut output.explain_failed) {
             gap.reason = route_text(&gap.reason, &shared);
@@ -2379,7 +2393,7 @@ async fn freshness(
             chrono::Utc::now(),
         )
         .await
-        .map_err(|e| map_warehouse_read_err(e, &shared))?;
+        .map_err(|e| map_warehouse_read_err(e, &shared, "freshness_timeout"))?;
         for check in output.sources.iter_mut().chain(&mut output.models) {
             if let Some(message) = &mut check.message {
                 *message = route_text(message, &shared);
@@ -14312,6 +14326,177 @@ mod tests {
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("\"engine_busy\""), "{body}");
         drop(held);
+    }
+
+    /// Run `sql` on the project's database with a writable handle, then close it.
+    #[cfg(feature = "duckdb")]
+    async fn write_warehouse(project: &ReadProject, sql: &str) {
+        use rocky_core::traits::WarehouseAdapter;
+        rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&project.database())
+            .unwrap()
+            .execute_statement(sql)
+            .await
+            .unwrap();
+    }
+
+    /// GET `path` with or without the warehouse consent header.
+    #[cfg(feature = "duckdb")]
+    async fn get_with_consent(url: String, consent: bool) -> (u16, String) {
+        let mut request = reqwest::Client::new().get(url);
+        if consent {
+            request = request.header("x-rocky-allow-warehouse", "true");
+        }
+        let resp = request.send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    /// Without consent a DuckDB read is sealed: a view over a file outside
+    /// the database is refused on both routes. With consent it is read, as
+    /// on the command line.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_view_over_an_outside_file_is_read_only_with_consent() {
+        let project = ReadProject::new(false).await;
+        let csv = project.dir.path().join("loaded.csv");
+        std::fs::write(&csv, "ts\n2026-01-02 00:00:00\n").unwrap();
+        write_warehouse(
+            &project,
+            &format!(
+                "CREATE VIEW over_file AS SELECT CAST(ts AS TIMESTAMP) AS ts FROM read_csv('{}')",
+                csv.display()
+            ),
+        )
+        .await;
+        project.model(
+            "over_file",
+            "SELECT ts FROM warehouse.main.over_file",
+            "time_column = \"ts\"\n",
+        );
+        let base = spawn_router(project.server()).await;
+        let over_file = |body: &str| -> serde_json::Value {
+            let report: serde_json::Value = serde_json::from_str(body).unwrap();
+            report["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "over_file")
+                .cloned()
+                .unwrap()
+        };
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), false).await;
+        assert_eq!(status, 200, "{body}");
+        let sealed = over_file(&body);
+        assert_eq!(sealed["status"], "runtime_error", "{body}");
+        assert!(sealed["max_loaded_at"].is_null(), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), true).await;
+        assert_eq!(status, 200, "{body}");
+        let open = over_file(&body);
+        assert!(open["max_loaded_at"].is_string(), "{body}");
+
+        let estimate = format!("{base}/api/v1/estimate?model=over_file");
+        let (status, body) = get_with_consent(estimate.clone(), false).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"model_name\": \"over_file\""), "{body}");
+        assert!(body.contains("\"estimates\": []"), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(estimate, true).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"total_models\": 1"), "{body}");
+    }
+
+    /// The freshness route reads run history through the request-scoped
+    /// funnel, once per request.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_opens_the_store_through_the_request_scoped_funnel() {
+        let project = ReadProject::new(false).await;
+        let base = spawn_router(project.server()).await;
+        let before = crate::commands::open_probe::budgets_for(&project.state_path()).len();
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"state_store\""), "{body}");
+        let opens = crate::commands::open_probe::budgets_for(&project.state_path());
+        assert_eq!(
+            opens.len(),
+            before + 1,
+            "freshness opened the store off the funnel"
+        );
+        assert_eq!(
+            opens.last(),
+            Some(&crate::commands::StoreBudget::RequestScoped)
+        );
+    }
+
+    /// A `time_column` value that is not a timestamp is not echoed by the
+    /// route.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_never_echoes_a_non_timestamp_value() {
+        const SENTINEL: &str = "warehouse-text-not-a-time";
+        let project = ReadProject::new(false).await;
+        write_warehouse(
+            &project,
+            &format!("CREATE TABLE text_column AS SELECT '{SENTINEL}' AS ts"),
+        )
+        .await;
+        project.model("text_column", "SELECT 1 AS a", "time_column = \"ts\"\n");
+        let base = spawn_router(project.server()).await;
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("could not read the newest value as a timestamp"),
+            "{body}"
+        );
+        assert!(!body.contains(SENTINEL), "{body}");
+    }
+
+    /// A read that stops at its own deadline answers the timer's `504`, with
+    /// the route's code, never a `500`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_read_past_its_deadline_is_the_timers_504() {
+        let project = ReadProject::new(false).await;
+        let state = project.server();
+        for code in ["estimate_timeout", "freshness_timeout"] {
+            let mapped = map_warehouse_read_err(
+                anyhow::Error::new(crate::commands::ReadRouteError::Deadline),
+                &state,
+                code,
+            );
+            let timer = read_timed_out(code, state.sample_timeout());
+            assert_eq!(mapped.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(mapped.status, timer.status);
+            assert_eq!(mapped.envelope.code, code);
+            assert_eq!(mapped.envelope.message, timer.envelope.message);
+            assert_eq!(
+                mapped.envelope.remediation_hint,
+                timer.envelope.remediation_hint
+            );
+        }
+    }
+
+    /// A state store stamped by a newer Rocky is a `500` on every state
+    /// route, and the message names no local path: the store's own error
+    /// quotes its absolute path, and this store sits outside the project.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path() {
+        let project = ReadProject::new(false).await;
+        rocky_core::state::force_schema_version(&project.state_path(), "9999");
+        let base = spawn_router(project.server()).await;
+        for path in ["/api/v1/freshness", "/api/v1/runs"] {
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 500, "{path}: {body}");
+            assert!(body.contains("\"internal_error\""), "{path}: {body}");
+            assert!(body.contains("schema version"), "{path}: {body}");
+            project.assert_no_local_path(&body);
+        }
     }
 
     /// A project whose `[adapter.far]` is remote and cannot be built: it has
