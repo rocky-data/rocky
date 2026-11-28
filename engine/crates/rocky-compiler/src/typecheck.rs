@@ -4703,6 +4703,10 @@ pub(crate) struct SelectInference {
     /// own way, so such a name says nothing about a real column of that
     /// name.
     synthesized_names: HashSet<usize>,
+    /// Outputs whose projection is a quoted string literal (`'2024-01-01'`),
+    /// looking through parentheses. A warehouse casts such a branch of a set
+    /// operation to the other branches' type, so `W072` does not judge it.
+    string_literal_outputs: HashSet<usize>,
     /// The query is a `UNION` / `INTERSECT` / `EXCEPT`: its columns combine
     /// every branch, while lineage reads only the first (#2303).
     set_operation: bool,
@@ -4718,6 +4722,9 @@ pub(crate) struct SelectInference {
 struct SetBranches {
     /// The type of each branch, in order.
     types: Vec<RockyType>,
+    /// For each branch, in the same order: whether it is a quoted string
+    /// literal.
+    literals: Vec<bool>,
     /// Whether any branch is nullable, before the over-cap bit is added.
     nullable: bool,
 }
@@ -4752,6 +4759,9 @@ impl SelectInference {
         // from it.
         if is_cast_expr(expr) {
             self.cast_outputs.insert(self.columns.len());
+        }
+        if is_string_literal(expr) {
+            self.string_literal_outputs.insert(self.columns.len());
         }
 
         self.columns.push(TypedColumn {
@@ -5228,9 +5238,20 @@ fn combine_set_operation(
         // A set over 38 digits is `Unknown` and nullable (ADR-TYPES §1):
         // the warehouse casts every branch to one type, and a value that
         // does not fit can overflow to NULL with ANSI mode off.
-        let mut branches = set_branches_of(&left.set_branches, index, l);
-        let right_branches = set_branches_of(&right.set_branches, index, r);
+        let mut branches = set_branches_of(
+            &left.set_branches,
+            index,
+            l,
+            left.string_literal_outputs.contains(&index),
+        );
+        let right_branches = set_branches_of(
+            &right.set_branches,
+            index,
+            r,
+            right.string_literal_outputs.contains(&index),
+        );
         branches.types.extend(right_branches.types);
+        branches.literals.extend(right_branches.literals);
         branches.nullable |= right_branches.nullable;
         let inferred = common_supertype_of(&branches.types);
         let data_type = inferred.ty;
@@ -5265,6 +5286,9 @@ fn combine_set_operation(
         coalesce_outputs: HashSet::new(),
         exact_null_outputs: HashSet::new(),
         synthesized_names: std::mem::take(&mut left.synthesized_names),
+        // A combined column is not a literal; its branches keep their own
+        // bit in `set_branches`.
+        string_literal_outputs: HashSet::new(),
         set_operation: true,
         set_branches,
     })
@@ -5303,7 +5327,16 @@ fn check_set_branch_types<'a>(
     }
     let mut out = Vec::new();
     for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
-        if !set_branch_types_conflict(&branches.types) {
+        // A quoted string literal branch is cast to the other branches' type
+        // by every warehouse: judge only the rest.
+        let judged: Vec<RockyType> = branches
+            .types
+            .iter()
+            .zip(&branches.literals)
+            .filter(|(_, literal)| !**literal)
+            .map(|(ty, _)| ty.clone())
+            .collect();
+        if !set_branch_types_conflict(&judged) {
             continue;
         }
         let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
@@ -5325,41 +5358,52 @@ fn check_set_branch_types<'a>(
 /// Whether a set-operation column's branch types have no common supertype,
 /// with every branch typed and not all of them numeric.
 ///
-/// Also exempt, as likely portable: a composite branch (`ARRAY`, `MAP`,
-/// `STRUCT`, `VARIANT`), whose element types Rocky does not unify, and a
-/// string with a date or timestamp, the shape of a quoted literal
-/// (`'2024-01-01'`) that every warehouse casts.
+/// Fewer than two branches (the rest were string literals) is not a
+/// conflict. Also exempt: a set with a `VARIANT` branch, and a set whose
+/// branches are all the same composite kind (`ARRAY`, `MAP`, `STRUCT`),
+/// whose element types Rocky does not unify.
 fn set_branch_types_conflict(types: &[RockyType]) -> bool {
-    if types.contains(&RockyType::Unknown) || types.iter().all(RockyType::is_numeric) {
+    if types.len() < 2
+        || types.contains(&RockyType::Unknown)
+        || types.iter().all(RockyType::is_numeric)
+        || types.contains(&RockyType::Variant)
+    {
         return false;
     }
-    let composite = |t: &RockyType| {
-        matches!(
-            t,
-            RockyType::Array(_) | RockyType::Map(..) | RockyType::Struct(_) | RockyType::Variant
-        )
-    };
-    if types.iter().any(composite) {
-        return false;
-    }
-    let string_or_temporal = |t: &RockyType| {
-        matches!(
-            t,
-            RockyType::String | RockyType::Date | RockyType::Timestamp | RockyType::TimestampNtz
-        )
-    };
-    if types.contains(&RockyType::String) && types.iter().all(string_or_temporal) {
+    if types.iter().all(|t| matches!(t, RockyType::Array(_)))
+        || types.iter().all(|t| matches!(t, RockyType::Map(..)))
+        || types.iter().all(|t| matches!(t, RockyType::Struct(_)))
+    {
         return false;
     }
     let inferred = common_supertype_of(types);
     inferred.ty == RockyType::Unknown && !inferred.over_cap
 }
 
-fn set_branches_of(sides: &[SetBranches], index: usize, column: &TypedColumn) -> SetBranches {
+fn set_branches_of(
+    sides: &[SetBranches],
+    index: usize,
+    column: &TypedColumn,
+    string_literal: bool,
+) -> SetBranches {
     sides.get(index).cloned().unwrap_or_else(|| SetBranches {
         types: vec![column.data_type.clone()],
+        literals: vec![string_literal],
         nullable: column.nullable,
     })
+}
+
+/// Whether `expr` is a quoted string literal, looking through parentheses.
+fn is_string_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_string_literal(inner),
+        Expr::Value(value) => matches!(
+            value.value,
+            sqlparser::ast::Value::SingleQuotedString(_)
+                | sqlparser::ast::Value::DoubleQuotedString(_)
+        ),
+        _ => false,
+    }
 }
 
 /// The type of a set-operation column whose lineage edge saw only the first
@@ -7975,6 +8019,8 @@ mod tests {
                         false,
                     ),
                     ("arr", RockyType::Array(Box::new(RockyType::Int32)), false),
+                    ("arr64", RockyType::Array(Box::new(RockyType::Int64)), false),
+                    ("s", RockyType::String, false),
                 ])
             };
             let sources = HashMap::from([("t".to_string(), schema()), ("u".to_string(), schema())]);
@@ -8016,6 +8062,12 @@ mod tests {
             // Rocky has no common type for DATE with TIMESTAMP. DuckDB casts
             // the date; BigQuery coerces a DATE only to DATETIME.
             "SELECT d AS c FROM t UNION ALL SELECT ts FROM u",
+            // A string literal is not judged, but the other branches are.
+            "SELECT d AS c FROM t UNION ALL SELECT ts FROM u UNION ALL SELECT '2024-01-01' FROM u",
+            // A string column is not a literal: BigQuery refuses DATE with it.
+            "SELECT d AS c FROM t UNION ALL SELECT s FROM u",
+            // A composite with a scalar.
+            "SELECT arr AS c FROM t UNION ALL SELECT n FROM u",
         ] {
             assert_eq!(w072(sql, duckdb()).len(), 1, "{sql}");
         }
@@ -8025,9 +8077,10 @@ mod tests {
             // Rocky has no common type for a float with a decimal, but every
             // warehouse runs it: numeric sets are exempt.
             "SELECT f AS c FROM t UNION ALL SELECT dc FROM u",
-            // A composite branch, and a string with a date (a quoted literal).
-            "SELECT arr AS c FROM t UNION ALL SELECT n FROM u",
+            // The same composite kind, and a quoted literal with a date.
+            "SELECT arr AS c FROM t UNION ALL SELECT arr64 FROM u",
             "SELECT d AS c FROM t UNION ALL SELECT '2024-01-01' FROM u",
+            "SELECT d AS c FROM t UNION ALL SELECT ('2024-01-01') FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT NULL FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT missing FROM u",
             "SELECT x AS c FROM t",

@@ -568,11 +568,7 @@ impl RockyLsp {
                 let kept_targets = if changed_files
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
-                    && compile_result
-                        .read()
-                        .await
-                        .as_ref()
-                        .is_some_and(|previous| !refused_a_model(previous))
+                    && is_incremental_base(compile_result.read().await.as_ref())
                 {
                     cast_targets.kept(&config.models_dir)
                 } else {
@@ -594,27 +590,24 @@ impl RockyLsp {
                 // An edit that leaves a model unparseable fails the strict
                 // incremental path; the full compile below refuses only that
                 // model, off the async runtime (#2618).
-                let new_result = if let Some(Ok(result)) = incremental {
-                    Some((result, None))
-                } else if incremental
-                    .as_ref()
-                    .is_some_and(|outcome| !outcome.as_ref().is_err_and(is_parse_failure))
-                {
-                    None
-                } else {
-                    let mut config_for_blocking = config.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let resolved = CastTargets::resolve(&config_for_blocking.models_dir);
-                        config_for_blocking.target_dialects = resolved.targets.clone();
-                        rocky_compiler::compile::compile_refusing_unparseable_models(
-                            &config_for_blocking,
-                        )
+                let new_result = match route_incremental(incremental) {
+                    IncrementalStep::Use(result) => Some((*result, None)),
+                    IncrementalStep::Fail => None,
+                    IncrementalStep::CompileInFull => {
+                        let mut config_for_blocking = config.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let resolved = CastTargets::resolve(&config_for_blocking.models_dir);
+                            config_for_blocking.target_dialects = resolved.targets.clone();
+                            rocky_compiler::compile::compile_refusing_unparseable_models(
+                                &config_for_blocking,
+                            )
+                            .ok()
+                            .map(|result| (result, Some(resolved)))
+                        })
+                        .await
                         .ok()
-                        .map(|result| (result, Some(resolved)))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                        .flatten()
+                    }
                 };
 
                 if let Some((mut result, resolved)) = new_result {
@@ -5758,6 +5751,36 @@ fn refused_a_model(result: &CompileResult) -> bool {
         .any(|d| &*d.code == rocky_compiler::diagnostic::E074)
 }
 
+/// Whether `previous` can be the base of an incremental compile: it exists
+/// and holds the whole project (no `E074`, #2618).
+fn is_incremental_base(previous: Option<&CompileResult>) -> bool {
+    previous.is_some_and(|previous| !refused_a_model(previous))
+}
+
+/// What the LSP does after the incremental step.
+enum IncrementalStep {
+    /// The incremental compile succeeded: store its result.
+    Use(Box<CompileResult>),
+    /// It failed for a reason a full compile would not fix: keep the
+    /// stored result.
+    Fail,
+    /// No incremental compile ran, or it refused an unparseable model:
+    /// compile in full, refusing only that model (#2618).
+    CompileInFull,
+}
+
+/// Route the outcome of the incremental step (`None` when it did not run).
+fn route_incremental(
+    outcome: Option<std::result::Result<CompileResult, rocky_compiler::compile::CompileError>>,
+) -> IncrementalStep {
+    match outcome {
+        Some(Ok(result)) => IncrementalStep::Use(Box::new(result)),
+        Some(Err(error)) if is_parse_failure(&error) => IncrementalStep::CompileInFull,
+        Some(Err(_)) => IncrementalStep::Fail,
+        None => IncrementalStep::CompileInFull,
+    }
+}
+
 // ── Server entry point ──────────────────────────────────────────────────────
 
 /// Start the LSP server on stdin/stdout.
@@ -5867,17 +5890,29 @@ mod tests {
             ..Default::default()
         };
         let healthy = compile_refusing_unparseable_models(&config).expect("compile");
-        assert!(!refused_a_model(&healthy));
+        assert!(is_incremental_base(Some(&healthy)));
+        assert!(!is_incremental_base(None));
 
         write("up", "SELECT FROM WHERE (");
         let changed = [models.join("up.sql")];
-        let error = compile_incremental(&changed, &healthy, &config)
-            .err()
-            .expect("the strict incremental path refuses");
-        assert!(is_parse_failure(&error), "{error}");
+        let outcome = compile_incremental(&changed, &healthy, &config);
+        assert!(
+            matches!(
+                route_incremental(Some(outcome)),
+                IncrementalStep::CompileInFull
+            ),
+            "a parse failure sends the LSP to its full compile"
+        );
+        assert!(matches!(
+            route_incremental(None),
+            IncrementalStep::CompileInFull
+        ));
 
         let broken = compile_refusing_unparseable_models(&config).expect("full");
-        assert!(refused_a_model(&broken));
+        assert!(
+            !is_incremental_base(Some(&broken)),
+            "a result with E074 is never an incremental base"
+        );
         let mut refused: Vec<&str> = broken
             .diagnostics
             .iter()
@@ -5898,6 +5933,20 @@ mod tests {
         }
 
         assert!(broken.project.model("other_00").is_some());
+
+        // Fixed again: the incremental path from the healthy base succeeds.
+        write("up", "SELECT 1 AS id");
+        let outcome = compile_incremental(&changed, &healthy, &config);
+        assert!(matches!(
+            route_incremental(Some(outcome)),
+            IncrementalStep::Use(_)
+        ));
+        // Another failure keeps the stored result.
+        let other = rocky_compiler::compile::CompileError::SemanticGraph("boom".to_string());
+        assert!(matches!(
+            route_incremental(Some(Err(other))),
+            IncrementalStep::Fail
+        ));
     }
 
     /// #1817 / #1822 round four: a startup compile that fails must reach the

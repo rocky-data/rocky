@@ -1733,6 +1733,9 @@ class RockyClient:
         Raises:
             ValueError: ``model_filter`` is used with ``server_url`` (the HTTP
                 compile endpoint compiles the whole project only).
+            RockyCommandError: the output holds an ``E074`` diagnostic: a
+                model's SQL does not parse, so it and its readers are missing
+                from the result. ``stderr_tail`` lists each ``E074``.
         """
         if self.server_url is not None and model_filter is not None:
             raise ValueError("model_filter is not supported when server_url is set")

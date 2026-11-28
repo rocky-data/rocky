@@ -327,8 +327,9 @@ pub const W071: &str = "W071";
 /// common supertype, such as `INTEGER` with `VARCHAR` (#2661). DuckDB casts
 /// the branches and runs the query; another warehouse may refuse it or fail
 /// on a value. A warning on every dialect. A branch of unknown type, a set
-/// of numeric types, a composite branch, and a string with a date or
-/// timestamp (a quoted literal) are not reported. Emitted by `rocky compile` from
+/// of numeric types, a set with a `VARIANT` branch and a set of one
+/// composite kind are not reported; a quoted string literal branch is not
+/// judged. Emitted by `rocky compile` from
 /// `typecheck.rs` for the model's own query body; a set operation inside a
 /// CTE or a subquery is not checked.
 pub const W072: &str = "W072";

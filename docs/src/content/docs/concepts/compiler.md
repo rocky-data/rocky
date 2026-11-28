@@ -292,7 +292,8 @@ These are not reported:
 
 - a branch whose type Rocky does not know;
 - a set of numeric types, even one Rocky has no common type for (a float with a decimal): every warehouse has a numeric type for it;
-- a composite branch (`ARRAY`, `MAP`, `STRUCT`, `VARIANT`), and a string with a date or timestamp, the shape of a quoted literal (`'2024-01-01'`) that every warehouse casts;
+- a set with a `VARIANT` branch, or whose branches are all one composite kind (`ARRAY`, `MAP` or `STRUCT`): Rocky does not unify their element types;
+- a quoted string literal branch (`'2024-01-01'`): every warehouse casts it, so only the other branches are judged;
 - a set operation inside a CTE or a subquery. Only the model's own query is checked, nested set operations included.
 
 #### A model whose SQL does not parse (`E074`)

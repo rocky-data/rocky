@@ -502,8 +502,12 @@ fn compile_inner(
     {
         return Err(anyhow::Error::new(ModelNotFound(filter.to_string())));
     }
+    let refused_models = result
+        .diagnostics
+        .iter()
+        .any(|d| &*d.code == diagnostic::E074);
     let selected: Option<std::collections::BTreeSet<String>> = match selection {
-        Some(args) if args.is_active() => Some(crate::selection::resolve(
+        Some(args) if args.is_active() => match crate::selection::resolve(
             args,
             &result.project,
             models_dir,
@@ -512,7 +516,14 @@ fn compile_inner(
                 state_path,
                 cache_ttl_override,
             },
-        )?),
+        ) {
+            Ok(set) => Some(set),
+            // The selection resolves against the project without the
+            // refused models, so naming one matches nothing. Report the
+            // `E074`s, which are always in scope, rather than that (#2618).
+            Err(_) if refused_models => Some(std::collections::BTreeSet::new()),
+            Err(error) => return Err(error),
+        },
         _ => None,
     };
     let in_scope = |name: &str| {
@@ -3696,7 +3707,11 @@ schema_template = "s"
             .unwrap();
             std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
         }
-        let run = |filter: Option<&str>, parse_failures| {
+        let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
+            let selection = select.map(|s| crate::selection::SelectionArgs {
+                select: vec![s.to_string()],
+                ..Default::default()
+            });
             compile_inner(
                 None,
                 &dir.path().join("state.redb"),
@@ -3711,25 +3726,34 @@ schema_template = "s"
                 &rocky_core::run_vars::RunVars::new(),
                 false,
                 false,
-                None,
+                selection.as_ref(),
                 parse_failures,
             )
             .map(|(output, _)| output)
         };
         assert!(
-            run(None, compile::ParseFailures::RefuseProject).is_err(),
+            run(None, None, compile::ParseFailures::RefuseProject).is_err(),
             "the strict callers still refuse the project"
         );
-        for filter in [None, Some("good"), Some("bad")] {
-            let output = run(filter, compile::ParseFailures::RefuseModel)
-                .unwrap_or_else(|e| panic!("{filter:?}: {e:#}"));
-            assert!(output.has_errors, "{filter:?}: the compile fails");
+        for (filter, select) in [
+            (None, None),
+            (Some("good"), None),
+            (Some("bad"), None),
+            (None, Some("good")),
+            (None, Some("bad")),
+        ] {
+            let output = run(filter, select, compile::ParseFailures::RefuseModel)
+                .unwrap_or_else(|e| panic!("{filter:?} {select:?}: {e:#}"));
+            assert!(
+                output.has_errors,
+                "{filter:?} {select:?}: the compile fails"
+            );
             assert!(
                 output
                     .diagnostics
                     .iter()
                     .any(|d| &*d.code == "E074" && d.model == "bad"),
-                "{filter:?}: {:?}",
+                "{filter:?} {select:?}: {:?}",
                 output.diagnostics
             );
         }
