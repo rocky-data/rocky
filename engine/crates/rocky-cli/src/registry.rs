@@ -386,6 +386,74 @@ pub(crate) fn postgres_dialect_for_config(
     }
 }
 
+/// How [`AdapterRegistry`] opens a DuckDB database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckDbOpen {
+    CreateIfMissing,
+    ReadOnly,
+}
+
+/// A warehouse a read-only call cannot open without writing something.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct WarehouseUnavailable(pub(crate) String);
+
+#[cfg(feature = "duckdb")]
+fn open_duckdb_read_only(
+    name: &str,
+    adapter_cfg: &rocky_core::config::AdapterConfig,
+    extensions: &rocky_duckdb::ExtensionOptions,
+) -> Result<DuckDbWarehouseAdapter> {
+    let unavailable =
+        |why: String| anyhow::Error::new(WarehouseUnavailable(format!("adapters.{name}: {why}")));
+    // Attaching a DuckLake catalog can create its files.
+    if !adapter_cfg.attach.is_empty() {
+        return Err(unavailable(
+            "a DuckDB adapter that attaches catalogs cannot be opened without writing".to_string(),
+        ));
+    }
+    let path = adapter_cfg
+        .path
+        .as_ref()
+        .map(rocky_core::env_string::EnvString::expose)
+        .filter(|p| !p.is_empty() && *p != ":memory:");
+    let adapter = match path {
+        None => DuckDbWarehouseAdapter::in_memory_with(extensions),
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            // The path is a `${VAR}`-capable value, so no message names it.
+            if let Err(e) = std::fs::metadata(path) {
+                let absent = e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        rocky_core::path_presence::classify_not_found(path),
+                        rocky_core::path_presence::PathPresence::Absent
+                    );
+                return Err(unavailable(
+                    if absent {
+                        "its database file does not exist; run the pipeline first"
+                    } else {
+                        "its database file cannot be read"
+                    }
+                    .to_string(),
+                ));
+            }
+            DuckDbWarehouseAdapter::open_read_only_with(path, extensions)
+        }
+    };
+    // DuckDB's own message names the database path, so none of it is passed on.
+    adapter.map_err(|e| {
+        tracing::debug!(
+            adapter = name,
+            "read-only DuckDB open failed: {}",
+            rocky_core::secret_registry::render_placeholders(&e.to_string())
+        );
+        unavailable(
+            "the DuckDB database could not be opened read-only; another process may be writing it"
+                .to_string(),
+        )
+    })
+}
+
 /// Holds constructed adapter instances, keyed by name from the config.
 pub struct AdapterRegistry {
     warehouse: HashMap<String, Arc<dyn WarehouseAdapter>>,
@@ -435,6 +503,26 @@ impl AdapterRegistry {
 
     /// Build the registry from a `RockyConfig`.
     pub fn from_config(config: &RockyConfig) -> Result<Self> {
+        Self::build(config, DuckDbOpen::CreateIfMissing)
+    }
+
+    /// Build only the adapters in `names`, for a call that must not write.
+    ///
+    /// A DuckDB database is opened read-only and is never created. The error
+    /// is [`WarehouseUnavailable`] when a DuckDB adapter cannot be opened
+    /// that way: its file does not exist, or it attaches catalogs.
+    pub(crate) fn from_config_read_only(
+        config: &RockyConfig,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Result<Self> {
+        let mut config = config.clone();
+        config.adapters.retain(|name, _| names.contains(name));
+        Self::build(&config, DuckDbOpen::ReadOnly)
+    }
+
+    fn build(config: &RockyConfig, duckdb_open: DuckDbOpen) -> Result<Self> {
+        #[cfg(not(feature = "duckdb"))]
+        let _ = duckdb_open;
         let mut warehouse = HashMap::new();
         let mut discovery = HashMap::new();
         let mut connectors = HashMap::new();
@@ -542,7 +630,9 @@ impl AdapterRegistry {
                     // The message prints the path as `${NAME}`; only the
                     // open call sees the plaintext (#1919).
                     let extensions = rocky_duckdb::ExtensionOptions::from_adapter(adapter_cfg);
-                    let warehouse_adapter = if let Some(p) = adapter_cfg.path.as_ref() {
+                    let warehouse_adapter = if duckdb_open == DuckDbOpen::ReadOnly {
+                        open_duckdb_read_only(name, adapter_cfg, &extensions)?
+                    } else if let Some(p) = adapter_cfg.path.as_ref() {
                         // DuckDB's own IO error names the plaintext path, so
                         // it is rendered here instead of chained as the source.
                         DuckDbWarehouseAdapter::open_with(
@@ -1203,8 +1293,10 @@ impl AdapterRegistry {
 
     /// Build a BigQuery `LoaderAdapter` wrapping the registered warehouse adapter.
     ///
-    /// Returns an INSERT-fallback loader (CSV-only, small datasets). Production-
-    /// scale loading will require the Storage Write API (deferred).
+    /// A `gs://` URI loads through a native load job; a local CSV falls back
+    /// to batched `INSERT`s. The loader shares the registered adapter, so its
+    /// jobs are listed with the adapter's other statements, and a forced exit
+    /// cancels them (#2787).
     pub fn bigquery_loader(&self, name: &str) -> Result<Box<dyn LoaderAdapter>> {
         let adapter_cfg = self
             .adapter_config(name)
@@ -1215,22 +1307,11 @@ impl AdapterRegistry {
                 adapter_cfg.adapter_type
             );
         }
-
-        let project_id = adapter_cfg
-            .project_id
-            .expose_opt()
-            .context(format!("adapters.{name}: project_id required for bigquery"))?;
-        let location = adapter_cfg.location.expose_opt().unwrap_or("US");
-
-        let bq_auth = rocky_bigquery::auth::BigQueryAuth::from_env()
-            .context(format!("adapters.{name}: auth configuration error"))?;
-
-        let adapter =
-            rocky_bigquery::connector::BigQueryAdapter::new(project_id, location, bq_auth)
-                .with_timeout(adapter_cfg.timeout_secs.unwrap_or(300))
-                .with_retry(adapter_cfg.retry.clone());
+        let adapter = self.bigquery_adapters.get(name).cloned().context(format!(
+            "adapters.{name}: no BigQuery adapter is registered"
+        ))?;
         Ok(Box::new(rocky_bigquery::BigQueryLoaderAdapter::new(
-            Arc::new(adapter),
+            adapter,
         )))
     }
 
@@ -1630,5 +1711,117 @@ password = "p"
         let tracked = crate::statement_cancel::tracked_statements();
         assert!(tracked.contains(&(dbx, StatementHandle::new("dbx-1"))));
         assert!(tracked.contains(&(snow, StatementHandle::new("snow-1"))));
+    }
+
+    /// A forced exit during a long BigQuery load job sends `jobs.cancel` for
+    /// that job (#2787). The loader must wrap the registered adapter: a
+    /// loader that builds its own adapter lists its jobs on a list no forced
+    /// exit reads. The adapter is registered by hand, against a mock server,
+    /// the way `from_config` registers and tracks it.
+    #[tokio::test]
+    async fn a_forced_exit_cancels_a_running_bigquery_load_job() {
+        use rocky_adapter_sdk::{LoadOptions, LoadSource, TableRef};
+        use rocky_core::statement_cancel::StatementHandle;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _serial = crate::testing::FORCED_EXIT_TESTS.lock().await;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("bq-{suffix}");
+        let job_id = format!("load-{suffix}");
+        let jobs = "/bigquery/v2/projects/test-project/jobs";
+        let running = serde_json::json!({
+            "jobReference": {"projectId": "test-project", "jobId": job_id},
+            "status": {"state": "RUNNING"}
+        });
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(jobs))
+            .respond_with(ResponseTemplate::new(200).set_body_json(running.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{jobs}/{job_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(running))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{jobs}/{job_id}/cancel")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let adapter = Arc::new(
+            BigQueryAdapter::new(
+                "test-project",
+                "US",
+                rocky_bigquery::auth::BigQueryAuth::Bearer(
+                    rocky_core::redacted::RedactedString::new("test".into()),
+                ),
+            )
+            .with_base_url(server.uri())
+            .with_timeout(120),
+        );
+        let cfg: RockyConfig = toml::from_str("").unwrap();
+        let mut registry = AdapterRegistry::from_config(&cfg).expect("an empty registry");
+        registry
+            .adapter_configs
+            .insert(name.clone(), cfg_for("bigquery"));
+        registry
+            .bigquery_adapters
+            .insert(name.clone(), adapter.clone());
+        let as_warehouse: Arc<dyn WarehouseAdapter> = adapter;
+        registry
+            .warehouse
+            .insert(name.clone(), as_warehouse.clone());
+        crate::statement_cancel::track(&name, &as_warehouse);
+
+        let loader = registry
+            .bigquery_loader(&name)
+            .expect("the loader wraps the registered adapter");
+        let load = tokio::spawn(async move {
+            let target = TableRef {
+                catalog: "test-project".into(),
+                schema: "ds".into(),
+                table: "t".into(),
+            };
+            loader
+                .load(
+                    &LoadSource::CloudUri("gs://bucket/data.csv".into()),
+                    &target,
+                    &LoadOptions::default(),
+                )
+                .await
+        });
+
+        let handle = StatementHandle::new(job_id.clone());
+        let listed = (name.clone(), handle.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !crate::statement_cancel::tracked_statements().contains(&listed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the running load job was never listed for a forced exit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let results = crate::statement_cancel::cancel_before_exit("test").await;
+        load.abort();
+
+        assert!(
+            results.iter().any(|c| c.adapter == name
+                && c.handle == handle
+                && c.result == crate::statement_cancel::CancelResult::Requested),
+            "the forced exit must cancel the load job: {results:?}"
+        );
+        let cancel_path = format!("{jobs}/{job_id}/cancel");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.method.as_str() == "POST" && r.url.path() == cancel_path),
+            "jobs.cancel was not sent for {job_id}"
+        );
     }
 }
