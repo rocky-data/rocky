@@ -473,7 +473,7 @@ impl SnowflakeConnector {
         handle: &str,
         partition: usize,
     ) -> Result<Vec<Vec<serde_json::Value>>, ConnectorError> {
-        let url = format!("{}/{}", self.base_url(), handle);
+        let url = format!("{}/{}", self.base_url()?, handle);
         let retry = &self.config.retry;
         let mut failed: u32 = 0;
         loop {
