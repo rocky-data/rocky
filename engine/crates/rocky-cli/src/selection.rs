@@ -424,6 +424,37 @@ pub fn resolve(
     models_dir: &Path,
     ctx: &StateContext<'_>,
 ) -> Result<BTreeSet<String>> {
+    resolve_inner(args, project, models_dir, ctx, Unmatched::Refuse)
+}
+
+/// [`resolve`] for a project that left out models it refused (`rocky
+/// compile`'s `E074`). A term can name a refused model in any spelling
+/// (`bad`, `bad+`, `name:bad`, a tag only it holds), so a term that matches
+/// nothing, and a `--model` that names nothing, are a warning here, not an
+/// error. Every other selection error still fails.
+pub fn resolve_with_refused_models(
+    args: &SelectionArgs,
+    project: &Project,
+    models_dir: &Path,
+    ctx: &StateContext<'_>,
+) -> Result<BTreeSet<String>> {
+    resolve_inner(args, project, models_dir, ctx, Unmatched::Warn)
+}
+
+/// What [`resolve_inner`] does with a term or `--model` that names nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unmatched {
+    Refuse,
+    Warn,
+}
+
+fn resolve_inner(
+    args: &SelectionArgs,
+    project: &Project,
+    models_dir: &Path,
+    ctx: &StateContext<'_>,
+    unmatched: Unmatched,
+) -> Result<BTreeSet<String>> {
     let saved = load_saved_selectors(ctx.config_path, args)?;
     let select = selector::parse_with(&args.select, &saved)?;
     let exclude = selector::parse_with(&args.exclude, &saved)?;
@@ -445,11 +476,18 @@ pub fn resolve(
         .then(|| ctx.config_path.parent())
         .flatten();
     let graph = build_graph(project, models_dir, project_root);
-    if let Some(name) = &args.required_model {
-        anyhow::ensure!(
-            graph.contains(name),
-            "model '{name}' not found (no transformation model with that name)"
-        );
+    if let Some(name) = &args.required_model
+        && !graph.contains(name)
+    {
+        match unmatched {
+            Unmatched::Refuse => {
+                anyhow::bail!("model '{name}' not found (no transformation model with that name)")
+            }
+            Unmatched::Warn => warn!(
+                "model '{name}' is not in the compiled project; a refused model (E074) is reported \
+                 on its own"
+            ),
+        }
     }
     let selection = selector::select(&graph, &select, &exclude, state.as_ref())?;
     if !selection.empty_consumers.is_empty() {
@@ -470,17 +508,24 @@ pub fn resolve(
     // nothing and report success. Globs and computed sets (`state:`,
     // `config.`) that match nothing stay a warning.
     if !selection.unmatched_named.is_empty() {
-        anyhow::bail!(
-            "--select: selector term(s) that match nothing in this project: {}. Each names a \
-             model, tag, path, file, source or consumer that does not exist. Check the spelling; \
-             `rocky list models` shows the model names",
-            selection
-                .unmatched_named
-                .iter()
-                .map(|t| format!("'{t}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let terms = selection
+            .unmatched_named
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match unmatched {
+            Unmatched::Refuse => anyhow::bail!(
+                "--select: selector term(s) that match nothing in this project: {terms}. Each \
+                 names a model, tag, path, file, source or consumer that does not exist. Check \
+                 the spelling; `rocky list models` shows the model names"
+            ),
+            Unmatched::Warn => warn!(
+                "--select: selector term(s) that match nothing in the compiled project: {terms}. \
+                 A term that names a refused model (E074) matches nothing; otherwise check the \
+                 spelling"
+            ),
+        }
     }
     for w in &selection.warnings {
         warn!("{w}");

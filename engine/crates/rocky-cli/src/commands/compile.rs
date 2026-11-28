@@ -507,31 +507,29 @@ fn compile_inner(
         .iter()
         .any(|d| &*d.code == diagnostic::E074);
     let selected: Option<std::collections::BTreeSet<String>> = match selection {
-        Some(args) if args.is_active() => match crate::selection::resolve(
-            args,
-            &result.project,
-            models_dir,
-            &crate::selection::StateContext {
+        Some(args) if args.is_active() => {
+            let ctx = crate::selection::StateContext {
                 config_path: config_path.unwrap_or_else(|| Path::new("rocky.toml")),
                 state_path,
                 cache_ttl_override,
-            },
-        ) {
-            Ok(set) => Some(set),
+            };
             // The selection resolves against the project without the
-            // refused models (`E074`), so a selector that names one, in any
-            // spelling (`bad`, `bad+`, `name:bad`, a tag), can match nothing.
-            // Report the `E074`s, which are always in scope, and the
-            // compile fails on them (#2618). The selection's own message is
-            // still printed, so a typo is not hidden.
-            Err(error) if refused_models => {
-                tracing::warn!(
-                    "--select could not be resolved while a model is refused (E074): {error:#}"
-                );
-                Some(std::collections::BTreeSet::new())
-            }
-            Err(error) => return Err(error),
-        },
+            // refused models (`E074`), so a term that names one, in any
+            // spelling, matches nothing. Then a term that matches nothing is
+            // a warning: the other terms keep their scope, the `E074`s are
+            // always in scope, and the compile fails on them (#2618). Every
+            // other selection error still fails.
+            Some(if refused_models {
+                crate::selection::resolve_with_refused_models(
+                    args,
+                    &result.project,
+                    models_dir,
+                    &ctx,
+                )?
+            } else {
+                crate::selection::resolve(args, &result.project, models_dir, &ctx)?
+            })
+        }
         _ => None,
     };
     let in_scope = |name: &str| {
@@ -3770,6 +3768,15 @@ schema_template = "s"
                 output.diagnostics
             );
         }
+        // A term that names a refused model does not drop the others.
+        let mixed = run(None, Some("good bad"), compile::ParseFailures::RefuseModel).unwrap();
+        assert!(
+            mixed.models_detail.iter().any(|m| m.name == "good"),
+            "{:?}",
+            mixed.models_detail
+        );
+        // A selector syntax error still fails, refused model or not.
+        assert!(run(None, Some("@bad+"), compile::ParseFailures::RefuseModel).is_err());
         // With no model refused, a selection error is the command's error.
         std::fs::write(models_dir.join("bad.sql"), "SELECT 2 AS id").unwrap();
         let typo = run(None, Some("nosuch"), compile::ParseFailures::RefuseModel)
