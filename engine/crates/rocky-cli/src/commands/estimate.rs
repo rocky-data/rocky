@@ -209,7 +209,7 @@ pub(crate) async fn compute_estimate_as(
                 let reason = match access {
                     WarehouseAccess::Cli => format!("{e:#}"),
                     WarehouseAccess::ReadRoute { .. } => {
-                        route_explain_failure(warehouse_adapter.as_ref(), &e)
+                        route_explain_failure(access, warehouse_adapter.as_ref(), &e)
                     }
                 };
                 explain_failed.push(EstimateGap {
@@ -407,7 +407,14 @@ fn single_explainable_statement(
 
 /// The reason a read route reports for a failed `EXPLAIN`. Fixed text: a
 /// warehouse error quotes SQL, data values and local paths.
-fn route_explain_failure(adapter: &dyn WarehouseAdapter, error: &anyhow::Error) -> String {
+fn route_explain_failure(
+    access: WarehouseAccess,
+    adapter: &dyn WarehouseAdapter,
+    error: &anyhow::Error,
+) -> String {
+    if let Some(why) = access.sealed_refusal(&format!("{error:#}")) {
+        return format!("EXPLAIN failed: {why}");
+    }
     let missing = error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<rocky_core::traits::AdapterError>())

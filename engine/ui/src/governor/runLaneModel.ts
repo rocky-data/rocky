@@ -54,6 +54,35 @@ export function windowPhrase(count: number): string {
     : `of the last ${count} runs`;
 }
 
+/**
+ * Whether a run counts on the Inbox, which reports on production as the
+ * brief does (`commands/brief.rs`, `UnrecordedScope::Count`): a production
+ * run counts, and so does an `unrecorded` one, recorded before runs carried a
+ * scope, because leaving it out could hide a production failure. A shadow or
+ * branch run wrote elsewhere and does not count. A record with no `run_scope`
+ * (an older engine) counts unless it names a Rocky branch, as
+ * `RunScopeKind::of` reads it. A scope this build does not know is left out,
+ * and the card says how many were.
+ */
+export function countsAsProduction(run: RunHistoryRecord): boolean {
+  const scope: string | undefined = run.run_scope;
+  switch (scope) {
+    case "production":
+    case "unrecorded":
+      return true;
+    case undefined:
+      return !run.rocky_branch;
+    default:
+      return false;
+  }
+}
+
+/** The production runs of a read, and how many of its runs were left out. */
+export function productionRuns(runs: RunHistoryRecord[]): { counted: RunHistoryRecord[]; leftOut: number } {
+  const counted = runs.filter(countsAsProduction);
+  return { counted, leftOut: runs.length - counted.length };
+}
+
 export type BucketCounts = Record<RunBucket, number>;
 
 /** Counts per bucket. They always sum to `runs.length`. */

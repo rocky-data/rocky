@@ -488,19 +488,19 @@ async fn read_max(
     filter: Option<&str>,
 ) -> Result<(Option<DateTime<Utc>>, Option<String>), String> {
     let sql = generate_max_loaded_at_sql(catalog, schema, table, field, filter, adapter.dialect())?;
-    let result = adapter
-        .execute_query(&sql)
-        .await
-        .map_err(|e| match access {
-            WarehouseAccess::Cli => format!("the freshness query failed: {e}"),
-            WarehouseAccess::ReadRoute { .. } if adapter.is_missing_object_error(&e) => {
+    let result = adapter.execute_query(&sql).await.map_err(|e| {
+        match (access, access.sealed_refusal(&e.to_string())) {
+            (_, Some(why)) => format!("the freshness query failed: {why}"),
+            (WarehouseAccess::Cli, None) => format!("the freshness query failed: {e}"),
+            (WarehouseAccess::ReadRoute { .. }, None) if adapter.is_missing_object_error(&e) => {
                 "the freshness query failed: the table does not exist".to_string()
             }
-            WarehouseAccess::ReadRoute { .. } => {
+            (WarehouseAccess::ReadRoute { .. }, None) => {
                 "the freshness query failed; run `rocky freshness` on the server for the error"
                     .to_string()
             }
-        })?;
+        }
+    })?;
     let row = result
         .rows
         .first()

@@ -13,6 +13,7 @@ import {
   groupLanes,
   laneHealth,
   modelFill,
+  productionRuns,
   runBucket,
   RUNS_ROUTE_CAP,
   windowPhrase,
@@ -106,7 +107,11 @@ function laneName(pipeline: string | null): ReactNode {
  */
 export function RunLanes({ runs, now }: { runs: Resource<HistoryOutput>; now?: number }) {
   const ready = runs.kind === "ready" ? runs.value : null;
-  const list = ready?.runs ?? null;
+  const read = ready?.runs ?? null;
+  // Every number counts production runs only; the window is still the read.
+  const production = read === null ? null : productionRuns(read);
+  const list = production?.counted ?? null;
+  const span = read === null ? "" : windowPhrase(read.length);
   const unrecorded = ready?.unrecorded_runs ?? [];
 
   return (
@@ -119,12 +124,12 @@ export function RunLanes({ runs, now }: { runs: Resource<HistoryOutput>; now?: n
               window <Missing reason={unreadReason(runs)} />
             </>
           ) : (
-            `One lane per pipeline, one cell per run, ${windowPhrase(list.length)}`
+            `One lane per pipeline, one cell per production run, ${span}`
           )}
         </span>
       </div>
 
-      {list !== null && list.length === 0 ? (
+      {read !== null && read.length === 0 ? (
         <p className="r-row text-sm text-muted">No run is recorded in the state store yet.</p>
       ) : (
         <>
@@ -136,14 +141,21 @@ export function RunLanes({ runs, now }: { runs: Resource<HistoryOutput>; now?: n
                   <Tile
                     label={BUCKET_LABEL[bucket].replace(/^./, (c) => c.toUpperCase())}
                     value={counts === null ? <Missing reason={unreadReason(runs)} /> : counts[bucket]}
-                    sub={list === null ? `of up to the last ${RUNS_ROUTE_CAP} runs, not read` : windowPhrase(list.length)}
+                    sub={list === null ? `of up to the last ${RUNS_ROUTE_CAP} runs, not read` : span}
                   />
                 </li>
               );
             })}
           </ul>
-          {list !== null && <Lanes runs={list} now={now} />}
+          {list !== null && <Lanes runs={list} span={span} now={now} />}
         </>
+      )}
+
+      {production !== null && production.leftOut > 0 && (
+        <p aria-label="Runs left out" className="r-row text-xs text-muted">
+          {production.leftOut} {production.leftOut === 1 ? "run" : "runs"} {span} wrote somewhere other than
+          production (a shadow or branch run), so {production.leftOut === 1 ? "it is" : "they are"} not counted here.
+        </p>
       )}
 
       {unrecorded.length > 0 && (
@@ -160,10 +172,9 @@ export function RunLanes({ runs, now }: { runs: Resource<HistoryOutput>; now?: n
   );
 }
 
-function Lanes({ runs, now }: { runs: RunHistoryRecord[]; now?: number }) {
+function Lanes({ runs, span, now }: { runs: RunHistoryRecord[]; span: string; now?: number }) {
   const lanes = groupLanes(runs);
   const health = laneHealth(lanes);
-  const span = windowPhrase(runs.length);
   return (
     <>
       <ul aria-label="Run lanes" className="space-y-2 border-t border-divider px-5 py-4">
@@ -189,7 +200,7 @@ function Lanes({ runs, now }: { runs: RunHistoryRecord[]; now?: number }) {
 
       <div className="border-t border-divider px-5 py-4">
         <h4 className="text-sm font-semibold text-ink">Health by pipeline</h4>
-        <p className="text-xs text-muted">Each pipeline's newest run {span}, one square per model.</p>
+        <p className="text-xs text-muted">Each pipeline's newest production run {span}, one square per model.</p>
         <ul aria-label="Health by pipeline" className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {health.map((entry) => (
             <li
@@ -228,7 +239,7 @@ function Lanes({ runs, now }: { runs: RunHistoryRecord[]; now?: number }) {
               <p className="mt-1 text-xs text-muted">
                 run <CustodyLink subject={entry.latest.run_id} clip /> · {formatInstant(entry.latest.started_at, now)}
               </p>
-              <p className="mt-1 text-xs text-muted">newest run of this pipeline {span}</p>
+              <p className="mt-1 text-xs text-muted">newest production run of this pipeline {span}</p>
             </li>
           ))}
         </ul>

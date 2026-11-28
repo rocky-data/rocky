@@ -4,7 +4,15 @@ import type { BriefOutput } from "@rocky-types/brief";
 import type { HistoryOutput, RunHistoryRecord } from "@rocky-types/history";
 import { ApiError } from "../api";
 import { BriefScreen } from "./BriefScreen";
-import { bucketCounts, groupLanes, laneHealth, modelFill, runBucket, windowPhrase } from "./runLaneModel";
+import {
+  bucketCounts,
+  countsAsProduction,
+  groupLanes,
+  laneHealth,
+  modelFill,
+  runBucket,
+  windowPhrase,
+} from "./runLaneModel";
 
 const NOW = Date.parse("2026-09-05T08:00:00Z");
 
@@ -105,6 +113,18 @@ describe("run lane mapping", () => {
     expect(health[0].latest.run_id).toBe("run-5");
   });
 
+  it("counts production and unrecorded runs, never shadow or branch ones", () => {
+    const base = run("r", "Success", "2026-09-05T07:00:00Z", "ingest");
+    expect(countsAsProduction({ ...base, run_scope: "production" })).toBe(true);
+    // Recorded before runs carried a scope: counted, as the brief counts it.
+    expect(countsAsProduction({ ...base, run_scope: "unrecorded" })).toBe(true);
+    expect(countsAsProduction({ ...base, run_scope: "shadow" })).toBe(false);
+    expect(countsAsProduction({ ...base, run_scope: "branch" })).toBe(false);
+    // No scope at all (an older engine): a Rocky branch makes it a branch run.
+    expect(countsAsProduction(base)).toBe(true);
+    expect(countsAsProduction({ ...base, rocky_branch: "pr-1" })).toBe(false);
+  });
+
   it("names the window: the route's cap, or all recorded runs when fewer", () => {
     expect(windowPhrase(50)).toBe("of the last 50 runs");
     expect(windowPhrase(5)).toBe("of the last 5 runs (all that are recorded)");
@@ -139,13 +159,32 @@ describe("Recent runs on the Inbox", () => {
 
     const health = screen.getByRole("listitem", { name: "ingest health" });
     expect(health).toHaveTextContent("1 of 2 models ok · products (failed)");
-    expect(health).toHaveTextContent("newest run of this pipeline of the last 5 runs");
+    expect(health).toHaveTextContent("newest production run of this pipeline of the last 5 runs");
     for (const tile of within(screen.getByRole("list", { name: "Health by pipeline" })).getAllByRole("listitem")) {
       expect(tile).toHaveTextContent(/of the last \d+ runs?/);
     }
     expect(within(health).getByRole("link", { name: "run-5" })).toHaveAttribute(
       "href",
       "/ui/governor/custody/run-5",
+    );
+  });
+
+  it("counts only production runs in the tiles and the newest-run health, and says how many it left out", async () => {
+    const runs: RunHistoryRecord[] = [
+      { ...run("shadow-1", "Failure", "2026-09-05T09:00:00Z", "ingest", [["orders", "failed"]]), run_scope: "shadow" },
+      { ...run("branch-1", "Failure", "2026-09-05T08:30:00Z", "ingest"), run_scope: "branch" },
+      ...RUNS.map((r) => ({ ...r, run_scope: "production" as const })),
+    ];
+    const history: HistoryOutput = { ...HISTORY, count: runs.length, runs };
+    render(<BriefScreen load={async () => QUIET} loadRuns={async () => history} now={NOW} />);
+    await screen.findByRole("list", { name: "Run lanes" });
+    const tiles = screen.getByRole("list", { name: "Run health" });
+    expect(within(tiles).getByRole("listitem", { name: "failed tile" })).toHaveTextContent(/^Failed1of the last 7/);
+    const health = screen.getByRole("listitem", { name: "ingest health" });
+    expect(within(health).getByRole("link", { name: "run-5" })).toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "Run lanes" })).getAllByRole("link")).toHaveLength(RUNS.length);
+    expect(screen.getByLabelText("Runs left out")).toHaveTextContent(
+      "2 runs of the last 7 runs (all that are recorded) wrote somewhere other than production",
     );
   });
 

@@ -46,6 +46,41 @@ pub(crate) enum ReadRouteError {
 }
 
 impl WarehouseAccess {
+    /// Why a sealed DuckDB read refused a query, as fixed text that names the
+    /// remedy, read from DuckDB's own `error` text. `None` for any other read
+    /// or error. Only a read without consent is sealed.
+    pub(crate) fn sealed_refusal(self, error: &str) -> Option<String> {
+        const RESEND: &str = "resend with `X-Rocky-Allow-Warehouse: true` to read as the CLI does";
+        let Self::ReadRoute {
+            allow_warehouse: false,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if error.contains("disabled by configuration") {
+            return Some(format!(
+                "it reads a file or URL outside the DuckDB database, which a read without \
+                 consent refuses; {RESEND}"
+            ));
+        }
+        let (_, rest) = error.split_once("but it exists in the ")?;
+        let extension = rest.split_once(" extension")?.0;
+        let named = !extension.is_empty()
+            && extension
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let extension = if named {
+            format!("the DuckDB `{extension}` extension")
+        } else {
+            "a DuckDB extension".to_string()
+        };
+        Some(format!(
+            "it needs {extension}, which is not installed on the server, and a read without \
+             consent never installs one; {RESEND}"
+        ))
+    }
+
     /// Refuse to start another warehouse statement once the deadline passed,
     /// so a read the route gave up on does not keep querying.
     pub(crate) fn check_deadline(self) -> Result<(), ReadRouteError> {
@@ -116,5 +151,69 @@ pub(crate) async fn hold_read_for_test(config_path: &std::path::Path) {
         && held_path == config_path
     {
         tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(all(test, feature = "duckdb"))]
+mod tests {
+    use super::*;
+
+    const UNCONSENTED: WarehouseAccess = WarehouseAccess::ReadRoute {
+        allow_warehouse: false,
+        deadline: None,
+    };
+
+    /// DuckDB's own error from a sealed connection, for `sql`, with the
+    /// extension directory `directory` (an empty one has no extension).
+    fn sealed_error(directory: Option<&std::path::Path>, sql: &str) -> String {
+        let opts = rocky_duckdb::ExtensionOptions {
+            directory: directory.map(std::path::Path::to_path_buf),
+            offline: false,
+        };
+        rocky_duckdb::DuckDbConnector::in_memory_sealed_with(&opts)
+            .unwrap()
+            .execute_sql(sql)
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// A host with no `icu` or `json` for this DuckDB: the sealed read says
+    /// which extension is missing and to resend with the consent header.
+    #[test]
+    fn a_missing_extension_names_it_and_the_header() {
+        let empty = tempfile::tempdir().unwrap();
+        for (sql, extension) in [
+            ("SELECT json_extract('{\"k\": 1}', '$.k')", "json"),
+            ("SELECT current_date + 1", "icu"),
+        ] {
+            let error = sealed_error(Some(empty.path()), sql);
+            let why = UNCONSENTED.sealed_refusal(&error).expect(&error);
+            assert!(
+                why.contains(&format!("the DuckDB `{extension}` extension")),
+                "{why}"
+            );
+            assert!(why.contains("X-Rocky-Allow-Warehouse: true"), "{why}");
+        }
+    }
+
+    /// A file read the seal refused says to resend with the header. A read
+    /// with consent, or on the command line, is never rewritten.
+    #[test]
+    fn a_refused_file_read_names_the_header_only_when_sealed() {
+        let error = sealed_error(None, "SELECT * FROM read_csv('/etc/hosts')");
+        let why = UNCONSENTED.sealed_refusal(&error).expect(&error);
+        assert!(why.contains("outside the DuckDB database"), "{why}");
+        assert!(why.contains("X-Rocky-Allow-Warehouse: true"), "{why}");
+        let consented = WarehouseAccess::ReadRoute {
+            allow_warehouse: true,
+            deadline: None,
+        };
+        assert!(consented.sealed_refusal(&error).is_none());
+        assert!(WarehouseAccess::Cli.sealed_refusal(&error).is_none());
+        assert!(
+            UNCONSENTED
+                .sealed_refusal("Binder Error: column x")
+                .is_none()
+        );
     }
 }

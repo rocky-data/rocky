@@ -410,6 +410,10 @@ fn load_icu(conn: &Connection) {
     }
 }
 
+/// The extensions a sealed connection loads from the local directory before
+/// it is sealed, since it can neither install nor autoload one.
+const SEALED_EXTENSIONS: [&str; 2] = ["icu", "json"];
+
 /// The open settings of a sealed connection: DuckDB never installs or
 /// autoloads an extension. Both default on.
 fn sealed_config() -> Result<duckdb::Config, DuckDbError> {
@@ -421,14 +425,17 @@ fn sealed_config() -> Result<duckdb::Config, DuckDbError> {
 /// Seals a connection opened with [`sealed_config`], before it runs any
 /// other statement.
 ///
-/// `icu` is loaded from the local extension directory only, never
-/// installed; a failure is logged, as in [`load_icu`]. Then external
+/// `icu` and `json` are loaded from the local extension directory only,
+/// never installed; a failure is logged, as in [`load_icu`]. Autoload is
+/// off, so without `json` the `->>` operator and `json_extract` would not
+/// bind at all. A query that needs a missing one fails with DuckDB's "is not
+/// in the catalog, but it exists in the <name> extension". Then external
 /// access is switched off: no statement, a view's body included, can read a
 /// file outside the database or a URL. Last, the configuration is locked,
 /// so no statement can switch autoload or external access back on.
 ///
 /// The order matters. With external access off, DuckDB refuses `LOAD`, so
-/// `icu` must load first. Probed on the bundled DuckDB: a view over a CSV
+/// both must load first. Probed on the bundled DuckDB: a view over a CSV
 /// file is refused with "file system operations are disabled by
 /// configuration", and without the lock `SET autoload_known_extensions =
 /// true` succeeds.
@@ -436,12 +443,15 @@ fn seal_connection(conn: &Connection, opts: &ExtensionOptions) -> Result<(), Duc
     if let Some(dir) = opts.configured_directory() {
         conn.execute_batch(&set_extension_directories_sql(dir))?;
     }
-    if let Err(err) = conn.execute_batch("LOAD icu") {
-        warn!(
-            error = %err,
-            "could not load the DuckDB icu extension from the local directory; a sealed \
-             connection never installs it"
-        );
+    for extension in SEALED_EXTENSIONS {
+        if let Err(err) = conn.execute_batch(&format!("LOAD {extension}")) {
+            warn!(
+                error = %err,
+                extension,
+                "could not load a DuckDB extension from the local directory; a sealed \
+                 connection never installs it"
+            );
+        }
     }
     conn.execute_batch("SET enable_external_access = false; SET lock_configuration = true")?;
     Ok(())
@@ -901,6 +911,61 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("disabled by configuration"), "{refused}");
+    }
+
+    /// A sealed connection opens with DuckDB's extension install and autoload
+    /// switched off, and keeps them off. Both default on.
+    #[test]
+    fn a_sealed_connection_never_installs_or_autoloads() {
+        let setting = |conn: &DuckDbConnector, name: &str| -> String {
+            conn.conn
+                .query_row(
+                    &format!("SELECT current_setting('{name}')::VARCHAR"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let plain = DuckDbConnector::in_memory().unwrap();
+        assert_eq!(setting(&plain, "autoinstall_known_extensions"), "true");
+        assert_eq!(setting(&plain, "autoload_known_extensions"), "true");
+        let sealed = DuckDbConnector::in_memory_sealed_with(&ExtensionOptions::default()).unwrap();
+        for name in [
+            "autoinstall_known_extensions",
+            "autoload_known_extensions",
+            "enable_external_access",
+        ] {
+            assert_eq!(setting(&sealed, name), "false", "{name}");
+        }
+    }
+
+    /// A sealed connection still reads JSON: `json` is loaded from the local
+    /// extension directory before the seal. Skipped, and says so, when the
+    /// machine has no local `json` extension for this DuckDB build.
+    #[test]
+    fn a_sealed_connection_reads_a_json_view() {
+        let probe = Connection::open_in_memory().unwrap();
+        if probe
+            .execute_batch("SET autoinstall_known_extensions = false; LOAD json")
+            .is_err()
+        {
+            eprintln!("SKIPPED: no local DuckDB `json` extension on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("w.duckdb");
+        DuckDbConnector::open(&db)
+            .unwrap()
+            .execute_statement(
+                "CREATE TABLE raw AS SELECT '{\"k\": \"v\"}'::JSON AS j; \
+                 CREATE VIEW extracted AS SELECT j->>'k' AS a, json_extract(j, '$.k') AS b FROM raw",
+            )
+            .unwrap();
+        let sealed =
+            DuckDbConnector::open_sealed_read_only_with(&db, &ExtensionOptions::default()).unwrap();
+        let result = sealed.execute_sql("SELECT a, b FROM extracted").unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], serde_json::json!("v"));
     }
 
     /// DuckDB counts the rows a DML statement changed, including both arms

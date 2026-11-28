@@ -841,14 +841,30 @@ impl IntoResponse for ApiError {
 /// `200` with an empty pipeline list: that asserts "nothing is scheduled" when
 /// the truth is "we cannot tell what is scheduled". State-store failures keep
 /// the existing mapping, including `503` on flock contention.
-fn map_schedule_err(err: ScheduleStatusError, running_job_id: Option<String>) -> ApiError {
+fn map_schedule_err(err: ScheduleStatusError, state: &ServerState) -> ApiError {
     match err {
         ScheduleStatusError::ConfigInvalid(message) => ApiError::config_invalid(&message),
-        ScheduleStatusError::State(e) => map_state_err(e, running_job_id),
+        ScheduleStatusError::State(e) => map_state_err(e, state),
     }
 }
 
-fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError {
+/// [`map_state_err_with`] for a route of `state`: the busy arm names the
+/// permit's current holder, and a `500` message passes through
+/// [`route_text`], so it names neither the project's nor the state store's
+/// absolute path, even one with a space in it.
+fn map_state_err(err: anyhow::Error, state: &ServerState) -> ApiError {
+    map_state_err_with(err, state.mutation_permit.running_job(), &|message| {
+        route_text(message, state)
+    })
+}
+
+/// The mapping of [`map_state_err`], with the `500` message passed through
+/// `scrub`.
+fn map_state_err_with(
+    err: anyhow::Error,
+    running_job_id: Option<String>,
+    scrub: &dyn Fn(&str) -> String,
+) -> ApiError {
     use rocky_core::state::StateError;
     match err.downcast::<StateError>() {
         Ok(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => {
@@ -864,9 +880,9 @@ fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError
             ..
         }) => ApiError::state_needs_migration(found, expected, &missing),
         // A state-store error names the store's absolute path, so a `500`
-        // passes on only the sanitized text.
-        Ok(other) => ApiError::internal(sanitize_job_text(&other.to_string())),
-        Err(other) => ApiError::internal(sanitize_job_text(&other.to_string())),
+        // passes on only the scrubbed text.
+        Ok(other) => ApiError::internal(scrub(&other.to_string())),
+        Err(other) => ApiError::internal(scrub(&other.to_string())),
     }
 }
 
@@ -1248,7 +1264,7 @@ async fn project(
         },
     )
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
 
     Ok(PrettyJson(ProjectOutput {
         name,
@@ -1581,7 +1597,7 @@ async fn list_runs(
         history_runs_output(&state_path, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     withhold_test_errors(&mut output);
     Ok(PrettyJson(output))
 }
@@ -1617,7 +1633,7 @@ async fn model_history(
         model_history_output(&state_path, &name, None, false, 20)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1634,7 +1650,7 @@ async fn model_metrics(
         metrics_output(&state_path, &name, false, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1730,7 +1746,7 @@ async fn list_products(
     let state_path = state_path_for(&state);
     let output = store_read(&state, move || product_list_in(&root, Some(&state_path)))
         .await?
-        .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+        .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1773,7 +1789,7 @@ async fn get_product(
         Ok(Some(status))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(status) => Ok(PrettyJson(status)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1802,7 +1818,7 @@ async fn product_journal(
         product_journal_in(&root, Some(&state_path), &lookup)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(journal) => Ok(PrettyJson(journal)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1850,7 +1866,7 @@ async fn cost_month(
         crate::commands::compute_month_cost(&state_path, &config_path, &month, now)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1874,7 +1890,7 @@ async fn review_queue(
         compute_review_queue(&root, &config, &state_path, &models_dir)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1904,7 +1920,7 @@ async fn review_status(
             .map(|status| ReviewStatusLookup::Found(Box::new(status)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         ReviewStatusLookup::Found(status) => Ok(PrettyJson(*status)),
         ReviewStatusLookup::NoPlan => Err(ApiError::plan_not_found(&plan_id)),
@@ -2067,7 +2083,7 @@ async fn review_diff(
         Ok(output) => Ok(PrettyJson(output)),
         // The reviewability refusal is already handled above, so anything left
         // here is a genuine failure of this server.
-        Err(e) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(e) => Err(ApiError::internal(route_text(&format!("{e:#}"), &state))),
     }
 }
 
@@ -2292,7 +2308,7 @@ fn map_warehouse_read_err(
         .downcast_ref::<rocky_core::state::StateError>()
         .is_some()
     {
-        return map_state_err(error, state.mutation_permit.running_job());
+        return map_state_err(error, state);
     }
     let message = format!("{error:#}");
     if error
@@ -2522,7 +2538,7 @@ async fn governor_brief(
         compute_brief(&root, &state_path, &config, since, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2567,7 +2583,7 @@ async fn audit_scorecard(
         compute_audit_scorecard(&state_path, by, window.as_deref())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2616,7 +2632,7 @@ async fn custody_chain(
             (Some(reject), Some(name)) => {
                 ApiError::product_spec_invalid(name, reject.code, &reject.message)
             }
-            _ => map_state_err(e, state.mutation_permit.running_job()),
+            _ => map_state_err(e, &state),
         }
     })?;
     Ok(PrettyJson(output))
@@ -2702,7 +2718,7 @@ async fn audit_ledger(
             .map(|output| AuditLookup::Found(Box::new(output)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         AuditLookup::Found(output) => Ok(PrettyJson(*output)),
         AuditLookup::NoProduct => Err(ApiError::product_not_found(&product_name)),
@@ -2864,7 +2880,7 @@ async fn replay_check(
                 lookup.to_string(),
                 Some("list the run's models at GET /api/v1/runs"),
             ),
-            None => map_state_err(e, state.mutation_permit.running_job()),
+            None => map_state_err(e, &state),
         }
     })?;
     let output = tokio::task::spawn_blocking(move || crate::commands::classify_replay_facts(facts))
@@ -2903,7 +2919,7 @@ async fn recipe_history(
         )
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2941,6 +2957,14 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
     };
     add(&served_project_root(state));
     add(&state.models_dir);
+    // The state store may live outside the project. Its directory is
+    // replaced as a whole, so a space in it does not cut the path short of
+    // the generic redactor.
+    let state_path = state_path_for(state);
+    add(&state_path);
+    if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        add(parent);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         add(&cwd);
     }
@@ -2996,7 +3020,7 @@ async fn catalog(
         crate::commands::read_run_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
         let lock = shared.compile_result.blocking_read();
@@ -3149,7 +3173,7 @@ async fn gc_derivable(
         crate::commands::read_gc_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let output = tokio::task::spawn_blocking(move || {
         crate::commands::gc_report_from_facts(
             facts,
@@ -3306,13 +3330,12 @@ async fn schedule_status(
     // process cwd — the same derivation the reconciler uses, so a `serve
     // --scheduler` and a cron `rocky tick` are reported against one tick lock.
     let rocky_dir = crate::commands::scheduler::rocky_dir_for_config(&config_path);
-    let running_job_id = state.mutation_permit.running_job();
 
     let output = store_read(&state, move || {
         schedule_status_output(&config_path, &state_path, &rocky_dir, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_schedule_err(e, running_job_id))?;
+    .map_err(|e| map_schedule_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -3559,7 +3582,7 @@ async fn policy_show(
         let running_job_id = state.mutation_permit.running_job();
         let ledger = store_read(&state, move || read_policy_show_ledger(&state_path, remote))
             .await?
-            .map_err(|e| map_state_err(e, running_job_id))?;
+            .map_err(|e| map_state_err_with(e, running_job_id, &|m| route_text(m, &state)))?;
         let markers = load_policy_show_markers(&state_cfg)
             .await
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
@@ -4356,7 +4379,7 @@ async fn list_branches(
         crate::commands::compute_branch_list(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -5632,9 +5655,7 @@ async fn cancel_job(
                     store.get_job(&lookup_id)
                 })
                 .await?
-                .map_err(|e| {
-                    map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job())
-                })?
+                .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?
             }
         }
     };
@@ -6037,7 +6058,7 @@ async fn get_job(
         store.get_job(&lookup_id)
     })
     .await?
-    .map_err(|e| map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?;
 
     match record {
         Some(record) => {
@@ -12429,7 +12450,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, None);
+        let mapped = map_state_err_with(busy, None, &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12442,10 +12463,15 @@ mod tests {
         let held = anyhow::Error::from(StateError::LockHeldByOther {
             path: "x".to_string(),
         });
-        assert_eq!(map_state_err(held, None).envelope.code, "engine_busy");
+        assert_eq!(
+            map_state_err_with(held, None, &sanitize_job_text)
+                .envelope
+                .code,
+            "engine_busy"
+        );
 
         // A genuine, non-lock failure stays a 500.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), None);
+        let other = map_state_err_with(anyhow::anyhow!("disk exploded"), None, &sanitize_job_text);
         assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(other.envelope.code, "internal_error");
     }
@@ -12463,7 +12489,7 @@ mod tests {
             expected: 30,
             missing: vec!["tombstones".to_string(), "schedule_state".to_string()],
         });
-        let mapped = map_state_err(needs_init, Some("job-1".to_string()));
+        let mapped = map_state_err_with(needs_init, Some("job-1".to_string()), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::CONFLICT);
         assert_eq!(mapped.envelope.code, "state_needs_migration");
         assert!(
@@ -12491,7 +12517,9 @@ mod tests {
         })
         .context("opening the state store for the audit ledger");
         assert_eq!(
-            map_state_err(wrapped, None).envelope.code,
+            map_state_err_with(wrapped, None, &sanitize_job_text)
+                .envelope
+                .code,
             "state_needs_migration",
             "a context-wrapped ReadOnlyNeedsInit must still map"
         );
@@ -12512,7 +12540,7 @@ mod tests {
             missing: vec!["metadata".to_string()],
         });
         assert!(
-            map_state_err(unversioned, None)
+            map_state_err_with(unversioned, None, &sanitize_job_text)
                 .envelope
                 .message
                 .contains("stamped unversioned")
@@ -12599,7 +12627,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, permit.running_job());
+        let mapped = map_state_err_with(busy, permit.running_job(), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12608,7 +12636,11 @@ mod tests {
         );
 
         // A non-lock failure ignores the holder entirely.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), permit.running_job());
+        let other = map_state_err_with(
+            anyhow::anyhow!("disk exploded"),
+            permit.running_job(),
+            &sanitize_job_text,
+        );
         assert_eq!(other.envelope.code, "internal_error");
         assert!(other.envelope.running_job_id.is_none());
 
@@ -12618,7 +12650,7 @@ mod tests {
             path: "x".to_string(),
         });
         assert!(
-            map_state_err(busy, permit.running_job())
+            map_state_err_with(busy, permit.running_job(), &sanitize_job_text)
                 .envelope
                 .running_job_id
                 .is_none()
@@ -14388,6 +14420,13 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         let sealed = over_file(&body);
         assert_eq!(sealed["status"], "runtime_error", "{body}");
+        let message = sealed["message"].as_str().unwrap();
+        assert!(message.contains("outside the DuckDB database"), "{message}");
+        assert!(
+            message.contains("X-Rocky-Allow-Warehouse: true"),
+            "{message}"
+        );
+        assert!(!message.contains("on the server"), "{message}");
         assert!(sealed["max_loaded_at"].is_null(), "{body}");
         project.assert_no_local_path(&body);
 
@@ -14402,6 +14441,11 @@ mod tests {
         assert!(body.contains("\"explain_failed\""), "{body}");
         assert!(body.contains("\"model_name\": \"over_file\""), "{body}");
         assert!(body.contains("\"estimates\": []"), "{body}");
+        assert!(
+            body.contains("EXPLAIN failed: it reads a file or URL outside"),
+            "{body}"
+        );
+        assert!(body.contains("X-Rocky-Allow-Warehouse: true"), "{body}");
         project.assert_no_local_path(&body);
 
         let (status, body) = get_with_consent(estimate, true).await;
@@ -14484,6 +14528,29 @@ mod tests {
     /// A state store stamped by a newer Rocky is a `500` on every state
     /// route, and the message names no local path: the store's own error
     /// quotes its absolute path, and this store sits outside the project.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path_even_with_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("state with space");
+        let state_path = store_dir.join("state.redb");
+        let state = pinned_server(dir.path().join("project/models"), None, &state_path);
+        let message = format!(
+            "failed to open state store {}: database has a newer schema",
+            state_path.display()
+        );
+        for text in [
+            map_state_err(anyhow::anyhow!(message.clone()), &state)
+                .envelope
+                .message,
+            route_text(&message, &state),
+        ] {
+            assert!(!text.contains("space"), "the path's tail leaked: {text}");
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
+            assert!(text.contains("newer schema"), "{text}");
+        }
+    }
+
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_state_store_error_names_no_local_path() {
