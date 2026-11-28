@@ -44965,6 +44965,13 @@ auto_create_schemas = true
                 "WITH bad AS (SELECT v FROM bad) SELECT v FROM bad",
                 false,
             ),
+            // A recursive CTE shadows `bad`; DuckDB reads the table in its
+            // body, so the model is withheld.
+            (
+                "shadow_recursive",
+                "WITH RECURSIVE bad AS (SELECT v FROM bad) SELECT v FROM bad",
+                false,
+            ),
             // The CTE shadows `bad` and reads only external data.
             (
                 "shadow_ext",

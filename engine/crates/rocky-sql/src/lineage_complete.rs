@@ -264,10 +264,11 @@ impl Visitor for ReadSetVisitor {
             let mut declared = outer;
             for cte in &with.cte_tables {
                 let name = cte_name(cte);
-                let mut seen = declared.clone();
-                if with.recursive {
-                    seen.extend(name.clone());
-                }
+                // A body never sees its own name, even under `WITH
+                // RECURSIVE`: a warehouse may bind it to the physical table
+                // there (DuckDB does, in the anchor and in a body with no
+                // anchor), so it is kept as a read. Over-listing is safe.
+                let seen = declared.clone();
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
                 declared.extend(name);
             }
@@ -292,6 +293,12 @@ impl Visitor for ReadSetVisitor {
                     let Some(ident) = part.as_ident() else {
                         return self.refuse();
                     };
+                    // A single-quoted name (`FROM 'bad'`) is a table read in
+                    // DuckDB, but its quotes do not fold like an identifier's:
+                    // fail closed.
+                    if ident.quote_style == Some('\'') {
+                        return self.refuse();
+                    }
                     parts.push(ident);
                 }
                 let cte_reference = match parts.as_slice() {
@@ -541,13 +548,18 @@ mod tests {
             reads("WITH b AS (SELECT id FROM raw.x), a AS (SELECT id FROM b) SELECT id FROM a"),
             list(&["raw.x"])
         );
-        // Recursive: the body's own name is the CTE.
+        // Recursive: the body's own name is kept as a read. DuckDB reads the
+        // physical table there when it exists.
         assert_eq!(
             reads(
                 "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
                  SELECT n FROM r"
             ),
-            list(&[])
+            list(&["r"])
+        );
+        assert_eq!(
+            reads("WITH RECURSIVE bad AS (SELECT v + 100 AS v FROM bad) SELECT v FROM bad"),
+            list(&["bad"])
         );
         // A qualified read is never the CTE.
         assert_eq!(
@@ -593,6 +605,9 @@ mod tests {
             "TABLE raw.b",
             "WITH t AS (SELECT * FROM generate_series(1, 3)) SELECT * FROM t",
             "SELECT id FROM raw.a WHERE id IN (SELECT * FROM generate_series(1, 3))",
+            // A single-quoted name is a table read in DuckDB.
+            "SELECT v FROM 'bad'",
+            "SELECT id FROM raw.a WHERE id IN (SELECT v FROM 'bad')",
         ] {
             assert_eq!(reads(sql), None, "{sql}");
         }
