@@ -390,7 +390,18 @@ pub(crate) fn postgres_dialect_for_config(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DuckDbOpen {
     CreateIfMissing,
-    ReadOnly,
+    ReadOnly(DuckDbSeal),
+}
+
+/// Whether a read-only DuckDB connection may reach past its database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuckDbSeal {
+    /// DuckDB's defaults: a statement may read local files and URLs, and
+    /// extensions install and load on demand.
+    Open,
+    /// No file outside the database, no network, no extension install or
+    /// autoload. See [`rocky_duckdb::DuckDbConnector::open_sealed_read_only_with`].
+    Sealed,
 }
 
 /// A warehouse a read-only call cannot open without writing something.
@@ -403,6 +414,7 @@ fn open_duckdb_read_only(
     name: &str,
     adapter_cfg: &rocky_core::config::AdapterConfig,
     extensions: &rocky_duckdb::ExtensionOptions,
+    seal: DuckDbSeal,
 ) -> Result<DuckDbWarehouseAdapter> {
     let unavailable =
         |why: String| anyhow::Error::new(WarehouseUnavailable(format!("adapters.{name}: {why}")));
@@ -418,7 +430,10 @@ fn open_duckdb_read_only(
         .map(rocky_core::env_string::EnvString::expose)
         .filter(|p| !p.is_empty() && *p != ":memory:");
     let adapter = match path {
-        None => DuckDbWarehouseAdapter::in_memory_with(extensions),
+        None => match seal {
+            DuckDbSeal::Open => DuckDbWarehouseAdapter::in_memory_with(extensions),
+            DuckDbSeal::Sealed => DuckDbWarehouseAdapter::in_memory_sealed_with(extensions),
+        },
         Some(path) => {
             let path = std::path::Path::new(path);
             // The path is a `${VAR}`-capable value, so no message names it.
@@ -437,7 +452,12 @@ fn open_duckdb_read_only(
                     .to_string(),
                 ));
             }
-            DuckDbWarehouseAdapter::open_read_only_with(path, extensions)
+            match seal {
+                DuckDbSeal::Open => DuckDbWarehouseAdapter::open_read_only_with(path, extensions),
+                DuckDbSeal::Sealed => {
+                    DuckDbWarehouseAdapter::open_sealed_read_only_with(path, extensions)
+                }
+            }
         }
     };
     // DuckDB's own message names the database path, so none of it is passed on.
@@ -515,9 +535,19 @@ impl AdapterRegistry {
         config: &RockyConfig,
         names: &std::collections::BTreeSet<String>,
     ) -> Result<Self> {
+        Self::from_config_read_only_as(config, names, DuckDbSeal::Open)
+    }
+
+    /// [`Self::from_config_read_only`], with a DuckDB connection sealed or
+    /// not.
+    pub(crate) fn from_config_read_only_as(
+        config: &RockyConfig,
+        names: &std::collections::BTreeSet<String>,
+        seal: DuckDbSeal,
+    ) -> Result<Self> {
         let mut config = config.clone();
         config.adapters.retain(|name, _| names.contains(name));
-        Self::build(&config, DuckDbOpen::ReadOnly)
+        Self::build(&config, DuckDbOpen::ReadOnly(seal))
     }
 
     fn build(config: &RockyConfig, duckdb_open: DuckDbOpen) -> Result<Self> {
@@ -630,8 +660,8 @@ impl AdapterRegistry {
                     // The message prints the path as `${NAME}`; only the
                     // open call sees the plaintext (#1919).
                     let extensions = rocky_duckdb::ExtensionOptions::from_adapter(adapter_cfg);
-                    let warehouse_adapter = if duckdb_open == DuckDbOpen::ReadOnly {
-                        open_duckdb_read_only(name, adapter_cfg, &extensions)?
+                    let warehouse_adapter = if let DuckDbOpen::ReadOnly(seal) = duckdb_open {
+                        open_duckdb_read_only(name, adapter_cfg, &extensions, seal)?
                     } else if let Some(p) = adapter_cfg.path.as_ref() {
                         // DuckDB's own IO error names the plaintext path, so
                         // it is rendered here instead of chained as the source.

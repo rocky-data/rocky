@@ -278,6 +278,45 @@ impl DuckDbWarehouseAdapter {
         })
     }
 
+    /// Create an adapter over an existing database opened read-only and
+    /// sealed. See [`DuckDbConnector::open_sealed_read_only_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DuckDbConnector::open_sealed_read_only_with`].
+    pub fn open_sealed_read_only_with(
+        path: &std::path::Path,
+        opts: &crate::ExtensionOptions,
+    ) -> Result<Self, crate::DuckDbError> {
+        let connector = DuckDbConnector::open_sealed_read_only_with(path, opts)?;
+        Ok(Self {
+            connector: Arc::new(Mutex::new(connector)),
+            dialect: DuckDbSqlDialect::plain(),
+            concurrent_for_test: false,
+            default_catalog: Some(crate::dialect::catalog_name_for_path(
+                &path.to_string_lossy(),
+            )),
+        })
+    }
+
+    /// Create a sealed in-memory adapter. See
+    /// [`DuckDbConnector::in_memory_sealed_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DuckDbConnector::in_memory_sealed_with`].
+    pub fn in_memory_sealed_with(
+        opts: &crate::ExtensionOptions,
+    ) -> Result<Self, crate::DuckDbError> {
+        let connector = DuckDbConnector::in_memory_sealed_with(opts)?;
+        Ok(Self {
+            connector: Arc::new(Mutex::new(connector)),
+            dialect: DuckDbSqlDialect::plain(),
+            concurrent_for_test: false,
+            default_catalog: Some(crate::dialect::catalog_name_for_path(":memory:")),
+        })
+    }
+
     /// Create an adapter from an existing connector.
     pub fn new(connector: DuckDbConnector) -> Self {
         Self {

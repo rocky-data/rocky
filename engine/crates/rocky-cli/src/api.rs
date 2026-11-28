@@ -244,6 +244,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/gc/derivable", get(gc_derivable))
         .route("/api/v1/lint", get(lint))
         .route("/api/v1/doctor", get(doctor_local))
+        .route("/api/v1/estimate", get(estimate))
+        .route("/api/v1/freshness", get(freshness))
         // Webhook ingress. Registered BEFORE the auth layer like every route, but
         // the middleware PREFIX-exempts `/api/v1/hooks/trigger/{pipeline}` from
         // the Bearer token (see `rocky_server::auth`): the handler authenticates
@@ -854,14 +856,30 @@ impl IntoResponse for ApiError {
 /// `200` with an empty pipeline list: that asserts "nothing is scheduled" when
 /// the truth is "we cannot tell what is scheduled". State-store failures keep
 /// the existing mapping, including `503` on flock contention.
-fn map_schedule_err(err: ScheduleStatusError, running_job_id: Option<String>) -> ApiError {
+fn map_schedule_err(err: ScheduleStatusError, state: &ServerState) -> ApiError {
     match err {
         ScheduleStatusError::ConfigInvalid(message) => ApiError::config_invalid(&message),
-        ScheduleStatusError::State(e) => map_state_err(e, running_job_id),
+        ScheduleStatusError::State(e) => map_state_err(e, state),
     }
 }
 
-fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError {
+/// [`map_state_err_with`] for a route of `state`: the busy arm names the
+/// permit's current holder, and a `500` message passes through
+/// [`route_text`], so it names neither the project's nor the state store's
+/// absolute path, even one with a space in it.
+fn map_state_err(err: anyhow::Error, state: &ServerState) -> ApiError {
+    map_state_err_with(err, state.mutation_permit.running_job(), &|message| {
+        route_text(message, state)
+    })
+}
+
+/// The mapping of [`map_state_err`], with the `500` message passed through
+/// `scrub`.
+fn map_state_err_with(
+    err: anyhow::Error,
+    running_job_id: Option<String>,
+    scrub: &dyn Fn(&str) -> String,
+) -> ApiError {
     use rocky_core::state::StateError;
     match err.downcast::<StateError>() {
         Ok(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => {
@@ -876,8 +894,10 @@ fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError
             missing,
             ..
         }) => ApiError::state_needs_migration(found, expected, &missing),
-        Ok(other) => ApiError::internal(other.to_string()),
-        Err(other) => ApiError::internal(other.to_string()),
+        // A state-store error names the store's absolute path, so a `500`
+        // passes on only the scrubbed text.
+        Ok(other) => ApiError::internal(scrub(&other.to_string())),
+        Err(other) => ApiError::internal(scrub(&other.to_string())),
     }
 }
 
@@ -1074,6 +1094,8 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "GET /api/v1/gc/derivable",
         "GET /api/v1/lint",
         "GET /api/v1/doctor",
+        "GET /api/v1/estimate",
+        "GET /api/v1/freshness",
         "POST /api/v1/hooks/trigger/{pipeline}",
     ]
     .into_iter()
@@ -1257,7 +1279,7 @@ async fn project(
         },
     )
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
 
     Ok(PrettyJson(ProjectOutput {
         name,
@@ -1463,7 +1485,7 @@ async fn compile_status(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     Ok(PrettyJson(output))
 }
@@ -1544,7 +1566,7 @@ async fn full_dag(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     let compile = state.compile_result.read().await;
     Ok(PrettyJson(mark_compiled_nodes(output, compile.as_ref())))
@@ -1586,12 +1608,30 @@ async fn list_runs(
     // The redb open + scan are sync work that can sleep on the state flock
     // (see `StateStore::open_redb_with_retry`); move it off the async runtime.
     let state_path = state_path_for(&state);
-    let output = store_read(&state, move || {
+    let mut output = store_read(&state, move || {
         history_runs_output(&state_path, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
+    withhold_test_errors(&mut output);
     Ok(PrettyJson(output))
+}
+
+/// The detail `GET /api/v1/runs` serves for a test that could not run. The
+/// stored detail is the warehouse's error text, which quotes SQL, data values
+/// and local paths.
+const TEST_COULD_NOT_RUN: &str =
+    "the test could not run; run `rocky history --output json` on the server for the error";
+
+/// Replace the detail of every test that did not reach a verdict. A `pass` or
+/// `fail` detail is a count Rocky wrote and is kept; any other status is
+/// withheld.
+fn withhold_test_errors(output: &mut HistoryOutput) {
+    for test in output.runs.iter_mut().flat_map(|run| &mut run.test_results) {
+        if test.status != "pass" && test.status != "fail" && test.detail.is_some() {
+            test.detail = Some(TEST_COULD_NOT_RUN.to_string());
+        }
+    }
 }
 
 /// `GET /api/v1/models/:name/history` — canonical [`ModelHistoryOutput`].
@@ -1608,7 +1648,7 @@ async fn model_history(
         model_history_output(&state_path, &name, None, false, 20)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1625,7 +1665,7 @@ async fn model_metrics(
         metrics_output(&state_path, &name, false, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1721,7 +1761,7 @@ async fn list_products(
     let state_path = state_path_for(&state);
     let output = store_read(&state, move || product_list_in(&root, Some(&state_path)))
         .await?
-        .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+        .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1764,7 +1804,7 @@ async fn get_product(
         Ok(Some(status))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(status) => Ok(PrettyJson(status)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1793,7 +1833,7 @@ async fn product_journal(
         product_journal_in(&root, Some(&state_path), &lookup)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(journal) => Ok(PrettyJson(journal)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1841,7 +1881,7 @@ async fn cost_month(
         crate::commands::compute_month_cost(&state_path, &config_path, &month, now)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1865,7 +1905,7 @@ async fn review_queue(
         compute_review_queue(&root, &config, &state_path, &models_dir)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1895,7 +1935,7 @@ async fn review_status(
             .map(|status| ReviewStatusLookup::Found(Box::new(status)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         ReviewStatusLookup::Found(status) => Ok(PrettyJson(*status)),
         ReviewStatusLookup::NoPlan => Err(ApiError::plan_not_found(&plan_id)),
@@ -1998,8 +2038,9 @@ async fn review_diff(
     // Whether the plan is review-gated at all, asked of the same predicate the
     // CLI's own guard asks — never read out of its error message, which would
     // drift the moment the wording changed.
+    // `read_plan` names the plan file's absolute path.
     let plan = crate::plan_store::read_plan(&root, &plan_id)
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
     if !crate::commands::plan_is_reviewable(&plan) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2058,7 +2099,7 @@ async fn review_diff(
         Ok(output) => Ok(PrettyJson(output)),
         // The reviewability refusal is already handled above, so anything left
         // here is a genuine failure of this server.
-        Err(e) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(e) => Err(ApiError::internal(route_text(&format!("{e:#}"), &state))),
     }
 }
 
@@ -2112,10 +2153,7 @@ async fn model_rows(
         ));
     }
 
-    let consented = headers
-        .get(CONSENT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let consented = warehouse_consent(&headers);
 
     // One sample at a time, refused immediately rather than queued: waiting
     // behind a call that may run the full timeout is worse for the caller than
@@ -2167,6 +2205,238 @@ async fn model_rows(
             Some("the warehouse may still be running the query; narrow the model or lower `limit`"),
         )),
     }
+}
+
+/// Whether the request carries the per-request warehouse consent: the literal
+/// `true`, case-insensitively.
+fn warehouse_consent(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONSENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Run a warehouse read under the bounds of `GET /api/v1/models/{name}/rows`:
+/// one at a time across all three routes, the sample deadline, never a partial
+/// result, and `Cache-Control: no-store`.
+///
+/// The whole read runs on the blocking pool and the permit rides with it, so
+/// the deadline fires even during synchronous work, and a read the route
+/// stopped waiting for keeps the lane until it really ends (#1816).
+async fn bounded_warehouse_read<T, F, Fut>(
+    state: &ServerState,
+    timeout_code: &str,
+    work: F,
+) -> Result<Response, ApiError>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let Ok(permit) = Arc::clone(&state.warehouse_samples).try_acquire_owned() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_busy",
+            "another warehouse read is in flight",
+            Some("retry in a moment; one warehouse read runs at a time"),
+        )
+        .retry_after(5));
+    };
+    let timeout = state.sample_timeout();
+    let runtime = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || {
+        let _held = permit;
+        runtime.block_on(work())
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(Ok(output))) => {
+            let mut response = PrettyJson(output).into_response();
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
+        }
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(join)) => Err(map_join_err(&join)),
+        Err(_) => Err(read_timed_out(timeout_code, timeout)),
+    }
+}
+
+/// The `504` of a warehouse read that passed its time limit, whether the
+/// route's timer fired or the read itself stopped at its deadline.
+fn read_timed_out(timeout_code: &str, timeout: std::time::Duration) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        timeout_code,
+        format!("the read did not finish within {timeout:?}"),
+        Some("the warehouse may still be running the query; retry once it has finished"),
+    )
+}
+
+/// One line of a read route's message: no absolute path, no registered secret.
+fn route_text(text: &str, state: &ServerState) -> String {
+    sanitize_job_text(&scrubbed_message(text, state))
+}
+
+/// Map an error of the estimate or freshness read, with the statuses and codes
+/// of [`sample_failure_to_api_error`]. A read that stopped at its deadline is
+/// the same `504` as the route's timer, `timeout_code` included.
+fn map_warehouse_read_err(
+    error: anyhow::Error,
+    state: &ServerState,
+    timeout_code: &str,
+) -> ApiError {
+    use crate::commands::{PreviewFailure, ReadRouteError};
+    let failure = |kind: &str, message: String| {
+        sample_failure_to_api_error(PreviewFailure {
+            kind: kind.to_string(),
+            message,
+            extra: None,
+        })
+    };
+    let error = match error.downcast::<ReadRouteError>() {
+        Ok(ReadRouteError::Consent(refusal)) => return sample_failure_to_api_error(refusal),
+        Ok(ReadRouteError::Adapter(message)) => {
+            return failure("adapter_error", route_text(&message, state));
+        }
+        Ok(ReadRouteError::Pipeline(message)) => {
+            return failure("pipeline_error", route_text(&message, state));
+        }
+        // The read can see its deadline pass before the route's timer
+        // fires, so it answers the same `504`, never a `500`.
+        Ok(ReadRouteError::Deadline) => {
+            return read_timed_out(timeout_code, state.sample_timeout());
+        }
+        Err(other) => other,
+    };
+    if let Some(unavailable) = error.downcast_ref::<crate::registry::WarehouseUnavailable>() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "warehouse_unavailable",
+            route_text(&unavailable.0, state),
+            None,
+        );
+    }
+    if let Some(unknown) = error.downcast_ref::<crate::commands::ModelNotFound>() {
+        return failure("model_not_found", unknown.to_string());
+    }
+    if error
+        .downcast_ref::<rocky_core::state::StateError>()
+        .is_some()
+    {
+        return map_state_err(error, state);
+    }
+    let message = format!("{error:#}");
+    if error
+        .downcast_ref::<rocky_core::config::ConfigError>()
+        .is_some()
+    {
+        return ApiError::config_invalid(&route_text(&message, state));
+    }
+    ApiError::internal(route_text(&without_config_values(&message), state))
+}
+
+/// Query string of `GET /api/v1/estimate`.
+#[derive(Debug, Deserialize)]
+struct EstimateQuery {
+    /// Estimate this model only.
+    model: Option<String>,
+    /// The pipeline whose target adapter runs the `EXPLAIN`.
+    pipeline: Option<String>,
+}
+
+/// `GET /api/v1/estimate` — canonical [`EstimateOutput`].
+///
+/// `rocky estimate --output json` with `raw_explain` empty and fixed text for
+/// a failed `EXPLAIN`. `EXPLAIN` receives one statement per model or none, and
+/// a DuckDB database is opened read-only, never created. Bounded by
+/// [`bounded_warehouse_read`].
+async fn estimate(
+    State(state): State<Arc<ServerState>>,
+    ApiQuery(query): ApiQuery<EstimateQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let config = state
+        .config_path
+        .clone()
+        .ok_or_else(ApiError::engine_not_ready)?;
+    let access = crate::commands::WarehouseAccess::ReadRoute {
+        allow_warehouse: warehouse_consent(&headers),
+        deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+    };
+    let shared = Arc::clone(&state);
+    bounded_warehouse_read(&state, "estimate_timeout", move || async move {
+        #[cfg(test)]
+        crate::commands::hold_read_for_test(&config).await;
+        let mut output = crate::commands::compute_estimate_as(
+            access,
+            &config,
+            &shared.models_dir,
+            query.pipeline.as_deref(),
+            query.model.as_deref(),
+        )
+        .await
+        .map_err(|e| map_warehouse_read_err(e, &shared, "estimate_timeout"))?
+        .output;
+        for gap in output.skipped.iter_mut().chain(&mut output.explain_failed) {
+            gap.reason = route_text(&gap.reason, &shared);
+        }
+        Ok(output)
+    })
+    .await
+}
+
+/// Query string of `GET /api/v1/freshness`.
+#[derive(Debug, Deserialize)]
+struct FreshnessQuery {
+    /// Check this transformation pipeline only.
+    pipeline: Option<String>,
+}
+
+/// `GET /api/v1/freshness` — canonical [`FreshnessOutput`].
+///
+/// `rocky freshness --output json` with fixed text for a warehouse error. It
+/// reads run history and drops the state store before the first warehouse
+/// query, and opens DuckDB read-only. A failing check is a `200` report, not an
+/// HTTP error. Bounded by [`bounded_warehouse_read`].
+async fn freshness(
+    State(state): State<Arc<ServerState>>,
+    ApiQuery(query): ApiQuery<FreshnessQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let config = state
+        .config_path
+        .clone()
+        .ok_or_else(ApiError::engine_not_ready)?;
+    let access = crate::commands::WarehouseAccess::ReadRoute {
+        allow_warehouse: warehouse_consent(&headers),
+        deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+    };
+    let shared = Arc::clone(&state);
+    bounded_warehouse_read(&state, "freshness_timeout", move || async move {
+        #[cfg(test)]
+        crate::commands::hold_read_for_test(&config).await;
+        let mut output = crate::commands::freshness_read(
+            access,
+            &config,
+            &state_path_for(&shared),
+            query.pipeline.as_deref(),
+            Arc::clone(&shared.store_access),
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|e| map_warehouse_read_err(e, &shared, "freshness_timeout"))?;
+        for check in output.sources.iter_mut().chain(&mut output.models) {
+            if let Some(message) = &mut check.message {
+                *message = route_text(message, &shared);
+            }
+        }
+        for warning in &mut output.warnings {
+            *warning = route_text(warning, &shared);
+        }
+        Ok(output)
+    })
+    .await
 }
 
 /// Map a `PreviewFailure` onto the API error surface, one `error_kind` at a
@@ -2284,7 +2554,7 @@ async fn governor_brief(
         compute_brief(&root, &state_path, &config, since, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2329,7 +2599,7 @@ async fn audit_scorecard(
         compute_audit_scorecard(&state_path, by, window.as_deref())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2378,7 +2648,7 @@ async fn custody_chain(
             (Some(reject), Some(name)) => {
                 ApiError::product_spec_invalid(name, reject.code, &reject.message)
             }
-            _ => map_state_err(e, state.mutation_permit.running_job()),
+            _ => map_state_err(e, &state),
         }
     })?;
     Ok(PrettyJson(output))
@@ -2464,7 +2734,7 @@ async fn audit_ledger(
             .map(|output| AuditLookup::Found(Box::new(output)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         AuditLookup::Found(output) => Ok(PrettyJson(*output)),
         AuditLookup::NoProduct => Err(ApiError::product_not_found(&product_name)),
@@ -2582,9 +2852,11 @@ async fn compliance(
     .map_err(|e| map_join_err(&e))?
     .map_err(|e| match e {
         crate::commands::ComplianceRouteError::Config { .. } => {
-            ApiError::config_invalid(&e.to_string())
+            ApiError::config_invalid(&route_text(&e.to_string(), &state))
         }
-        crate::commands::ComplianceRouteError::Models(_) => ApiError::internal(e.to_string()),
+        crate::commands::ComplianceRouteError::Models(_) => {
+            ApiError::internal(route_text(&e.to_string(), &state))
+        }
     })?;
     Ok(PrettyJson(output))
 }
@@ -2626,7 +2898,7 @@ async fn replay_check(
                 lookup.to_string(),
                 Some("list the run's models at GET /api/v1/runs"),
             ),
-            None => map_state_err(e, state.mutation_permit.running_job()),
+            None => map_state_err(e, &state),
         }
     })?;
     let output = tokio::task::spawn_blocking(move || crate::commands::classify_replay_facts(facts))
@@ -2665,7 +2937,7 @@ async fn recipe_history(
         )
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2703,6 +2975,14 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
     };
     add(&served_project_root(state));
     add(&state.models_dir);
+    // The state store may live outside the project. Its directory is
+    // replaced as a whole, so a space in it does not cut the path short of
+    // the generic redactor.
+    let state_path = state_path_for(state);
+    add(&state_path);
+    if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        add(parent);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         add(&cwd);
     }
@@ -2758,7 +3038,7 @@ async fn catalog(
         crate::commands::read_run_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
         let lock = shared.compile_result.blocking_read();
@@ -2911,7 +3191,7 @@ async fn gc_derivable(
         crate::commands::read_gc_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let output = tokio::task::spawn_blocking(move || {
         crate::commands::gc_report_from_facts(
             facts,
@@ -3068,13 +3348,12 @@ async fn schedule_status(
     // process cwd — the same derivation the reconciler uses, so a `serve
     // --scheduler` and a cron `rocky tick` are reported against one tick lock.
     let rocky_dir = crate::commands::scheduler::rocky_dir_for_config(&config_path);
-    let running_job_id = state.mutation_permit.running_job();
 
     let output = store_read(&state, move || {
         schedule_status_output(&config_path, &state_path, &rocky_dir, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_schedule_err(e, running_job_id))?;
+    .map_err(|e| map_schedule_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -3310,7 +3589,7 @@ async fn policy_show(
         return Err(ApiError::engine_not_ready());
     };
     let (policy, state_cfg) = policy_show_config(&config_path)
-        .map_err(|e| ApiError::config_invalid(&format!("{e:#}")))?;
+        .map_err(|e| ApiError::config_invalid(&route_text(&format!("{e:#}"), &state)))?;
     // With no `[policy]` block the enforcement gate returns NotConfigured
     // before it reads a freeze source. The route reads neither too, so it
     // cannot list a freeze the engine would not honour. Same branch the CLI
@@ -3321,10 +3600,10 @@ async fn policy_show(
         let running_job_id = state.mutation_permit.running_job();
         let ledger = store_read(&state, move || read_policy_show_ledger(&state_path, remote))
             .await?
-            .map_err(|e| map_state_err(e, running_job_id))?;
+            .map_err(|e| map_state_err_with(e, running_job_id, &|m| route_text(m, &state)))?;
         let markers = load_policy_show_markers(&state_cfg)
             .await
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+            .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
         (ledger, markers)
     } else {
         (
@@ -4149,7 +4428,7 @@ async fn list_branches(
         crate::commands::compute_branch_list(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -5420,9 +5699,7 @@ async fn cancel_job(
                     store.get_job(&lookup_id)
                 })
                 .await?
-                .map_err(|e| {
-                    map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job())
-                })?
+                .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?
             }
         }
     };
@@ -5825,7 +6102,7 @@ async fn get_job(
         store.get_job(&lookup_id)
     })
     .await?
-    .map_err(|e| map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?;
 
     match record {
         Some(record) => {
@@ -8710,6 +8987,37 @@ mod tests {
             .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
         assert_eq!(before, after, "a 404 wrote to the plans directory");
+    }
+
+    /// A plan file that does not parse is a `500` whose message names no
+    /// local path, even under a project directory with a space in it.
+    #[tokio::test]
+    async fn review_diff_of_a_corrupt_plan_names_no_local_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("with space");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let (root, config, state_path, _) = review_fixture(&spaced);
+        let plans_dir = root.join(".rocky/plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let plan_id = "a".repeat(64);
+        std::fs::write(plans_dir.join(format!("{plan_id}.json")), "{ not json").unwrap();
+        let base = spawn_router(pinned_server(
+            root.join("models"),
+            Some(config),
+            &state_path,
+        ))
+        .await;
+        let resp = reqwest::get(format!("{base}/api/v1/review/{plan_id}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("is not valid JSON"), "{body}");
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        for local in [dir.path(), real.as_path()] {
+            assert!(!body.contains(&local.display().to_string()), "{body}");
+        }
+        assert!(!body.contains("space"), "the path's tail leaked: {body}");
     }
 
     /// The diff permit admits one caller; a second waits and is then refused
@@ -12453,7 +12761,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, None);
+        let mapped = map_state_err_with(busy, None, &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12466,10 +12774,15 @@ mod tests {
         let held = anyhow::Error::from(StateError::LockHeldByOther {
             path: "x".to_string(),
         });
-        assert_eq!(map_state_err(held, None).envelope.code, "engine_busy");
+        assert_eq!(
+            map_state_err_with(held, None, &sanitize_job_text)
+                .envelope
+                .code,
+            "engine_busy"
+        );
 
         // A genuine, non-lock failure stays a 500.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), None);
+        let other = map_state_err_with(anyhow::anyhow!("disk exploded"), None, &sanitize_job_text);
         assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(other.envelope.code, "internal_error");
     }
@@ -12487,7 +12800,7 @@ mod tests {
             expected: 30,
             missing: vec!["tombstones".to_string(), "schedule_state".to_string()],
         });
-        let mapped = map_state_err(needs_init, Some("job-1".to_string()));
+        let mapped = map_state_err_with(needs_init, Some("job-1".to_string()), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::CONFLICT);
         assert_eq!(mapped.envelope.code, "state_needs_migration");
         assert!(
@@ -12515,7 +12828,9 @@ mod tests {
         })
         .context("opening the state store for the audit ledger");
         assert_eq!(
-            map_state_err(wrapped, None).envelope.code,
+            map_state_err_with(wrapped, None, &sanitize_job_text)
+                .envelope
+                .code,
             "state_needs_migration",
             "a context-wrapped ReadOnlyNeedsInit must still map"
         );
@@ -12536,7 +12851,7 @@ mod tests {
             missing: vec!["metadata".to_string()],
         });
         assert!(
-            map_state_err(unversioned, None)
+            map_state_err_with(unversioned, None, &sanitize_job_text)
                 .envelope
                 .message
                 .contains("stamped unversioned")
@@ -12623,7 +12938,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, permit.running_job());
+        let mapped = map_state_err_with(busy, permit.running_job(), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12632,7 +12947,11 @@ mod tests {
         );
 
         // A non-lock failure ignores the holder entirely.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), permit.running_job());
+        let other = map_state_err_with(
+            anyhow::anyhow!("disk exploded"),
+            permit.running_job(),
+            &sanitize_job_text,
+        );
         assert_eq!(other.envelope.code, "internal_error");
         assert!(other.envelope.running_job_id.is_none());
 
@@ -12642,7 +12961,7 @@ mod tests {
             path: "x".to_string(),
         });
         assert!(
-            map_state_err(busy, permit.running_job())
+            map_state_err_with(busy, permit.running_job(), &sanitize_job_text)
                 .envelope
                 .running_job_id
                 .is_none()
@@ -14047,6 +14366,651 @@ mod tests {
              the cache never evicts in-flight records, so caching it would strand \
              a slot for the life of the process"
         );
+    }
+
+    // --- Warehouse reads: estimate, freshness, and run test results ---
+
+    /// A project with a DuckDB warehouse OUTSIDE the project root, so a leaked
+    /// database path is not hidden by the project-root scrub.
+    #[cfg(feature = "duckdb")]
+    struct ReadProject {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(feature = "duckdb")]
+    const PLAN_LITERAL: &str = "literal-only-a-plan-would-quote";
+
+    #[cfg(feature = "duckdb")]
+    impl ReadProject {
+        /// `leaky` adds models whose warehouse errors name local paths and
+        /// values.
+        async fn new(leaky: bool) -> Self {
+            use rocky_core::traits::WarehouseAdapter;
+
+            let project = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir_all(project.root().join("models")).unwrap();
+            std::fs::create_dir_all(project.outside()).unwrap();
+            std::fs::write(
+                project.config(),
+                format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                     [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                     [[pipeline.p.sources]]\ncatalog = \"warehouse\"\nschema = \"main\"\n\
+                     table = \"src\"\n\n\
+                     [pipeline.p.sources.freshness]\nloaded_at_field = \"ts\"\n\
+                     warn_after = \"1h\"\n\n\
+                     [pipeline.p.target]\n",
+                    project.database().display()
+                ),
+            )
+            .unwrap();
+            let from_source =
+                format!("SELECT ts FROM warehouse.main.src WHERE 'x' <> '{PLAN_LITERAL}'");
+            project.model("by_column", &from_source, "time_column = \"ts\"\n");
+            project.model("by_state", &from_source, "");
+            if leaky {
+                project.model("bad_column", &from_source, "time_column = \"nope\"\n");
+                project.model(
+                    "reads_a_file",
+                    &format!(
+                        "SELECT * FROM read_csv('{}')",
+                        project.outside().join("absent-input.csv").display()
+                    ),
+                    "",
+                );
+            }
+            {
+                let adapter =
+                    rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&project.database())
+                        .unwrap();
+                adapter
+                    .execute_statement(
+                        "CREATE TABLE src AS SELECT TIMESTAMP '2026-01-01 00:00:00' AS ts;
+                         CREATE TABLE by_column AS SELECT TIMESTAMP '2026-01-02 00:00:00' AS ts;
+                         CREATE TABLE bad_column AS SELECT 1 AS a;",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let store = rocky_core::state::StateStore::open(&project.state_path()).unwrap();
+            store.record_run(&tested_run("run-1", "by_state")).unwrap();
+            project
+        }
+
+        fn model(&self, name: &str, sql: &str, freshness: &str) {
+            let models = self.root().join("models");
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "[target]\ncatalog = \"warehouse\"\nschema = \"main\"\ntable = \"{name}\"\n\n\
+                     [freshness]\nwarn_after = \"1d\"\n{freshness}"
+                ),
+            )
+            .unwrap();
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().join("project")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.dir.path().join("outside")
+        }
+
+        fn config(&self) -> PathBuf {
+            self.root().join("rocky.toml")
+        }
+
+        fn database(&self) -> PathBuf {
+            self.outside().join("warehouse.duckdb")
+        }
+
+        fn state_path(&self) -> PathBuf {
+            self.dir.path().join("state.redb")
+        }
+
+        fn server(&self) -> Arc<ServerState> {
+            pinned_server(
+                self.root().join("models"),
+                Some(self.config()),
+                &self.state_path(),
+            )
+        }
+
+        /// Every file beside the database, with its bytes.
+        fn warehouse_files(&self) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            std::fs::read_dir(self.outside())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
+                .collect()
+        }
+
+        /// `body` names neither this project's directory nor a temp path.
+        fn assert_no_local_path(&self, body: &str) {
+            let dir = self.dir.path().display().to_string();
+            let real = std::fs::canonicalize(self.dir.path())
+                .unwrap()
+                .display()
+                .to_string();
+            assert!(
+                !body.contains(&dir) && !body.contains(&real),
+                "a response names a local path"
+            );
+        }
+    }
+
+    /// A run that evaluated one test that passed and one that could not run.
+    fn tested_run(run_id: &str, model: &str) -> rocky_core::state::RunRecord {
+        let at = "2026-01-03T00:00:00Z";
+        serde_json::from_value(serde_json::json!({
+            "run_id": run_id,
+            "started_at": at,
+            "finished_at": at,
+            "status": "Success",
+            "models_executed": [{
+                "model_name": model,
+                "started_at": at,
+                "finished_at": at,
+                "duration_ms": 1,
+                "rows_affected": null,
+                "status": "success",
+                "sql_hash": "h",
+            }],
+            "trigger": "Manual",
+            "config_hash": "h",
+            "hostname": "test",
+            "rocky_version": "0.0.0-test",
+            "test_results": [
+                {"model": model, "test_type": "not_null", "column": "ts",
+                 "severity": "error", "status": "pass"},
+                {"model": model, "test_type": "unique", "column": "ts",
+                 "severity": "error", "status": "error",
+                 "detail": "execution error: value 'warehouse-row-value' in /srv/data/x.db"},
+            ],
+        }))
+        .expect("run record")
+    }
+
+    async fn get_text(url: String) -> (u16, Option<String>, String) {
+        let resp = reqwest::get(url).await.unwrap();
+        let status = resp.status().as_u16();
+        let cache = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, cache, resp.text().await.unwrap())
+    }
+
+    /// Both routes answer without changing the database or the state store,
+    /// are never cached, and carry no plan text, warehouse error or path.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn estimate_and_freshness_answer_without_writing_or_leaking() {
+        let project = ReadProject::new(true).await;
+        let database = project.warehouse_files();
+        let state = project.server();
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        let (status, cache, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(body.contains("\"model_name\": \"by_column\""), "{body}");
+        assert!(body.contains("\"raw_explain\": \"\""), "{body}");
+        assert!(body.contains("\"explain_failed\""), "{body}");
+        // A sealed read refuses the outside file, and says how to read it.
+        assert!(
+            body.contains("EXPLAIN failed: it reads a file or URL outside the DuckDB database"),
+            "{body}"
+        );
+        for leaked in [PLAN_LITERAL, "absent-input"] {
+            assert!(!body.contains(leaked), "estimate leaked a plan or error");
+        }
+        project.assert_no_local_path(&body);
+
+        let (status, _, one) = get_text(format!("{base}/api/v1/estimate?model=by_column")).await;
+        assert_eq!(status, 200, "{one}");
+        assert!(one.contains("\"total_models\": 1"), "{one}");
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate?model=ghost")).await;
+        assert_eq!(status, 404, "{body}");
+        assert!(body.contains("\"model_not_found\""), "{body}");
+
+        let (status, cache, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(body.contains("\"runtime_error\": 1"), "{body}");
+        assert!(body.contains("the freshness query failed"), "{body}");
+        assert!(!body.contains("nope\\\" not found"), "{body}");
+        assert!(!body.contains("Binder Error"), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness?pipeline=nope")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"pipeline_error\""), "{body}");
+
+        assert!(
+            project.warehouse_files() == database,
+            "a read route changed or added a warehouse file"
+        );
+    }
+
+    /// The route's report is the CLI's report for the same instant, the state
+    /// fallback included.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_route_report_equals_the_cli_report() {
+        let project = ReadProject::new(false).await;
+        let now: chrono::DateTime<chrono::Utc> = "2026-01-04T00:00:00Z".parse().unwrap();
+        let route = crate::commands::freshness_read(
+            crate::commands::WarehouseAccess::ReadRoute {
+                allow_warehouse: false,
+                deadline: None,
+            },
+            &project.config(),
+            &project.state_path(),
+            None,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            now,
+        )
+        .await
+        .unwrap();
+        let cfg = rocky_core::config::load_rocky_config(&project.config()).unwrap();
+        let cli = crate::commands::freshness_output(
+            &cfg,
+            &project.config(),
+            &project.state_path(),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reference_bytes(&route), reference_bytes(&cli));
+        assert_eq!(route.sources.len(), 1);
+        let by_state = route.models.iter().find(|m| m.name == "by_state").unwrap();
+        assert_eq!(by_state.measured_from, "state_store");
+        assert!(by_state.max_loaded_at.is_some());
+        let by_column = route.models.iter().find(|m| m.name == "by_column").unwrap();
+        assert_eq!(by_column.measured_from, "warehouse");
+        assert!(by_column.max_loaded_at.is_some());
+    }
+
+    /// An absent DuckDB file is `409` on both routes and is not created.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn warehouse_reads_never_create_the_database() {
+        let project = ReadProject::new(false).await;
+        std::fs::remove_file(project.database()).unwrap();
+        let base = spawn_router(project.server()).await;
+        for path in ["/api/v1/estimate", "/api/v1/freshness"] {
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 409, "{path}: {body}");
+            assert!(body.contains("\"warehouse_unavailable\""), "{body}");
+            project.assert_no_local_path(&body);
+        }
+        assert!(!project.database().exists(), "a read created the database");
+    }
+
+    /// A busy state store is `503`, not a report of `runtime_error` rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_answers_503_on_a_busy_store() {
+        let project = ReadProject::new(false).await;
+        let state = project.server();
+        let base = spawn_router(Arc::clone(&state)).await;
+        let held = {
+            let _gate = store_gate(&state).await;
+            rocky_core::state::StateStore::open(&project.state_path()).unwrap()
+        };
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"engine_busy\""), "{body}");
+        drop(held);
+    }
+
+    /// Run `sql` on the project's database with a writable handle, then close it.
+    #[cfg(feature = "duckdb")]
+    async fn write_warehouse(project: &ReadProject, sql: &str) {
+        use rocky_core::traits::WarehouseAdapter;
+        rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&project.database())
+            .unwrap()
+            .execute_statement(sql)
+            .await
+            .unwrap();
+    }
+
+    /// GET `path` with or without the warehouse consent header.
+    #[cfg(feature = "duckdb")]
+    async fn get_with_consent(url: String, consent: bool) -> (u16, String) {
+        let mut request = reqwest::Client::new().get(url);
+        if consent {
+            request = request.header("x-rocky-allow-warehouse", "true");
+        }
+        let resp = request.send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    /// Without consent a DuckDB read is sealed: a view over a file outside
+    /// the database is refused on both routes. With consent it is read, as
+    /// on the command line.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_view_over_an_outside_file_is_read_only_with_consent() {
+        let project = ReadProject::new(false).await;
+        let csv = project.dir.path().join("loaded.csv");
+        std::fs::write(&csv, "ts\n2026-01-02 00:00:00\n").unwrap();
+        write_warehouse(
+            &project,
+            &format!(
+                "CREATE VIEW over_file AS SELECT CAST(ts AS TIMESTAMP) AS ts FROM read_csv('{}')",
+                csv.display()
+            ),
+        )
+        .await;
+        project.model(
+            "over_file",
+            "SELECT ts FROM warehouse.main.over_file",
+            "time_column = \"ts\"\n",
+        );
+        let base = spawn_router(project.server()).await;
+        let over_file = |body: &str| -> serde_json::Value {
+            let report: serde_json::Value = serde_json::from_str(body).unwrap();
+            report["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "over_file")
+                .cloned()
+                .unwrap()
+        };
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), false).await;
+        assert_eq!(status, 200, "{body}");
+        let sealed = over_file(&body);
+        assert_eq!(sealed["status"], "runtime_error", "{body}");
+        let message = sealed["message"].as_str().unwrap();
+        assert!(message.contains("outside the DuckDB database"), "{message}");
+        assert!(
+            message.contains("X-Rocky-Allow-Warehouse: true"),
+            "{message}"
+        );
+        assert!(!message.contains("on the server"), "{message}");
+        assert!(sealed["max_loaded_at"].is_null(), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), true).await;
+        assert_eq!(status, 200, "{body}");
+        let open = over_file(&body);
+        assert!(open["max_loaded_at"].is_string(), "{body}");
+
+        let estimate = format!("{base}/api/v1/estimate?model=over_file");
+        let (status, body) = get_with_consent(estimate.clone(), false).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"model_name\": \"over_file\""), "{body}");
+        assert!(body.contains("\"estimates\": []"), "{body}");
+        assert!(
+            body.contains("EXPLAIN failed: it reads a file or URL outside"),
+            "{body}"
+        );
+        assert!(body.contains("X-Rocky-Allow-Warehouse: true"), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(estimate, true).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"total_models\": 1"), "{body}");
+    }
+
+    /// The freshness route reads run history through the request-scoped
+    /// funnel, once per request.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_opens_the_store_through_the_request_scoped_funnel() {
+        let project = ReadProject::new(false).await;
+        let base = spawn_router(project.server()).await;
+        let before = crate::commands::open_probe::budgets_for(&project.state_path()).len();
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"state_store\""), "{body}");
+        let opens = crate::commands::open_probe::budgets_for(&project.state_path());
+        assert_eq!(
+            opens.len(),
+            before + 1,
+            "freshness opened the store off the funnel"
+        );
+        assert_eq!(
+            opens.last(),
+            Some(&crate::commands::StoreBudget::RequestScoped)
+        );
+    }
+
+    /// A `time_column` value that is not a timestamp is not echoed by the
+    /// route.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_never_echoes_a_non_timestamp_value() {
+        const SENTINEL: &str = "warehouse-text-not-a-time";
+        let project = ReadProject::new(false).await;
+        write_warehouse(
+            &project,
+            &format!("CREATE TABLE text_column AS SELECT '{SENTINEL}' AS ts"),
+        )
+        .await;
+        project.model("text_column", "SELECT 1 AS a", "time_column = \"ts\"\n");
+        let base = spawn_router(project.server()).await;
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("could not read the newest value as a timestamp"),
+            "{body}"
+        );
+        assert!(!body.contains(SENTINEL), "{body}");
+    }
+
+    /// A read that stops at its own deadline answers the timer's `504`, with
+    /// the route's code, never a `500`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_read_past_its_deadline_is_the_timers_504() {
+        let project = ReadProject::new(false).await;
+        let state = project.server();
+        for code in ["estimate_timeout", "freshness_timeout"] {
+            let mapped = map_warehouse_read_err(
+                anyhow::Error::new(crate::commands::ReadRouteError::Deadline),
+                &state,
+                code,
+            );
+            let timer = read_timed_out(code, state.sample_timeout());
+            assert_eq!(mapped.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(mapped.status, timer.status);
+            assert_eq!(mapped.envelope.code, code);
+            assert_eq!(mapped.envelope.message, timer.envelope.message);
+            assert_eq!(
+                mapped.envelope.remediation_hint,
+                timer.envelope.remediation_hint
+            );
+        }
+    }
+
+    /// A state store stamped by a newer Rocky is a `500` on every state
+    /// route, and the message names no local path: the store's own error
+    /// quotes its absolute path, and this store sits outside the project.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path_even_with_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("state with space");
+        let state_path = store_dir.join("state.redb");
+        let state = pinned_server(dir.path().join("project/models"), None, &state_path);
+        let message = format!(
+            "failed to open state store {}: database has a newer schema",
+            state_path.display()
+        );
+        for text in [
+            map_state_err(anyhow::anyhow!(message.clone()), &state)
+                .envelope
+                .message,
+            route_text(&message, &state),
+        ] {
+            assert!(!text.contains("space"), "the path's tail leaked: {text}");
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
+            assert!(text.contains("newer schema"), "{text}");
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path() {
+        let project = ReadProject::new(false).await;
+        rocky_core::state::force_schema_version(&project.state_path(), "9999");
+        let base = spawn_router(project.server()).await;
+        for path in ["/api/v1/freshness", "/api/v1/runs"] {
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 500, "{path}: {body}");
+            assert!(body.contains("\"internal_error\""), "{path}: {body}");
+            assert!(body.contains("schema version"), "{path}: {body}");
+            project.assert_no_local_path(&body);
+        }
+    }
+
+    /// A project whose `[adapter.far]` is remote and cannot be built: it has
+    /// no credentials. `403` therefore proves the consent gate ran first.
+    fn unbuildable_remote_project(dir: &std::path::Path, as_override: bool) -> (PathBuf, PathBuf) {
+        let root = dir.join("far");
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let config = root.join("rocky.toml");
+        let far = "type = \"databricks\"\nhost = \"example.invalid\"\n\
+                   http_path = \"/sql/1.0/warehouses/x\"\n";
+        let adapters = if as_override {
+            format!("[adapter.default]\ntype = \"duckdb\"\n\n[adapter.far]\n{far}")
+        } else {
+            format!("[adapter]\n{far}")
+        };
+        std::fs::write(
+            &config,
+            format!(
+                "{adapters}\n[pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("models/m.sql"), "SELECT 1 AS a").unwrap();
+        let adapter = if as_override {
+            "adapter = \"far\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            root.join("models/m.toml"),
+            format!(
+                "{adapter}[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
+                 [freshness]\nwarn_after = \"1d\"\ntime_column = \"a\"\n"
+            ),
+        )
+        .unwrap();
+        (root, config)
+    }
+
+    /// Without the consent header a remote adapter is `403` before any adapter
+    /// is built, for the pipeline's adapter and for a model's override.
+    #[tokio::test]
+    async fn warehouse_reads_gate_a_remote_adapter_before_building_it() {
+        for (as_override, paths) in [
+            (false, &["/api/v1/estimate", "/api/v1/freshness"][..]),
+            (true, &["/api/v1/freshness"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config) = unbuildable_remote_project(dir.path(), as_override);
+            let state_path = dir.path().join("state.redb");
+            let base = spawn_router(pinned_server(
+                root.join("models"),
+                Some(config),
+                &state_path,
+            ))
+            .await;
+            let client = reqwest::Client::new();
+            for path in paths {
+                let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+                assert_eq!(resp.status(), 403, "{path} override={as_override}");
+                let err: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(err.code, "warehouse_gated", "{path}");
+
+                // With consent the gate passes and construction is what fails.
+                let resp = client
+                    .get(format!("{base}{path}"))
+                    .header("x-rocky-allow-warehouse", "true")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 502, "{path} override={as_override}");
+                let err: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(err.code, "adapter_error", "{path}: {}", err.message);
+            }
+        }
+    }
+
+    /// A read past the deadline is `504`, keeps the lane until it really ends,
+    /// and a second read meanwhile is `503`.
+    #[tokio::test]
+    async fn a_slow_warehouse_read_times_out_and_keeps_the_lane() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config) = unbuildable_remote_project(dir.path(), false);
+        let hold = Duration::from_millis(1500);
+        *crate::commands::READ_HOLD_FOR_TEST.lock().unwrap() = Some((config.clone(), hold));
+        let state_path = dir.path().join("state.redb");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.set_sample_timeout(Duration::from_millis(100));
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        for (path, code) in [
+            ("/api/v1/estimate", "estimate_timeout"),
+            ("/api/v1/freshness", "freshness_timeout"),
+        ] {
+            let started = Instant::now();
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 504, "{path}: {body}");
+            assert!(body.contains(code), "{body}");
+            assert!(started.elapsed() < hold, "the deadline waited for the read");
+
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 503, "{path}: {body}");
+            assert!(body.contains("\"engine_busy\""), "{body}");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state.warehouse_samples.available_permits() == 0 {
+                assert!(Instant::now() < deadline, "the permit never came back");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    /// `GET /api/v1/runs` carries each run's test results, and withholds the
+    /// warehouse text of a test that could not run.
+    #[tokio::test]
+    async fn runs_carry_test_results_without_warehouse_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.redb");
+        rocky_core::state::StateStore::open(&state_path)
+            .unwrap()
+            .record_run(&tested_run("run-1", "orders"))
+            .unwrap();
+        let state = pinned_server(dir.path().join("models"), None, &state_path);
+        let base = spawn_router(state).await;
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/runs")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"test_results\""), "{body}");
+        assert!(body.contains("\"status\": \"pass\""), "{body}");
+        assert!(body.contains(TEST_COULD_NOT_RUN), "{body}");
+        assert!(!body.contains("warehouse-row-value"), "a value leaked");
+        assert!(!body.contains("/srv/data"), "a path leaked");
     }
 
     // --- Route-table ↔ router anti-drift probes (FIX for silent drift) ---
