@@ -11,7 +11,7 @@ The Snowflake adapter accepts four kinds of credential: a Programmatic Access To
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `account` | string | Yes | Snowflake account identifier (e.g., `"org-account"`). |
+| `account` | string | Yes | Snowflake account identifier (e.g., `"org-account"`). Only ASCII letters, digits, `-`, `_` and `.`, at most 230 bytes, with no leading or trailing `.` or `-` and no `..`. Rocky refuses any other value before it sends a request. |
 | `warehouse` | string | Yes | Warehouse name for query execution. |
 | `database` | string | No | Default database. |
 | `role` | string | No | Role to assume. |

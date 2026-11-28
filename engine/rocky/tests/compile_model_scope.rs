@@ -236,10 +236,21 @@ fn unresolvable_upstream_fails_even_when_another_model_is_selected() {
         !selected.status.success(),
         "an upstream that cannot be parsed fails the run even under a selector"
     );
-    let stderr = String::from_utf8_lossy(&selected.stderr);
+    // `rocky compile` refuses the unparseable model and its reader with
+    // `E074` (#2618): the failure is that diagnostic, on both, whatever
+    // `--model` names.
+    let json = parse_json(&selected);
+    assert_eq!(json["has_errors"], true);
+    let refused: Vec<&str> = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "E074")
+        .map(|d| d["model"].as_str().unwrap())
+        .collect();
     assert!(
-        stderr.contains("failed to parse") || stderr.contains("parser error"),
-        "the failure must be the parse error, not some unrelated non-zero exit: {stderr}"
+        refused.contains(&"upstream") && refused.contains(&"selected"),
+        "the failure must be the parse refusal, not some unrelated non-zero exit: {json}"
     );
 }
 
