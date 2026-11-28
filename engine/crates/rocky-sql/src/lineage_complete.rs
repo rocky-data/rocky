@@ -609,6 +609,9 @@ mod tests {
              SELECT n FROM r",
             "WITH RECURSIVE bad AS (SELECT v + 100 AS v FROM bad) SELECT v FROM bad",
             "SELECT v FROM (WITH RECURSIVE r AS (SELECT 1 AS v) SELECT v FROM r) AS d",
+            "SELECT v FROM raw.a WHERE v IN (WITH RECURSIVE r AS (SELECT 1 AS v) SELECT v FROM r)",
+            "WITH t AS (WITH RECURSIVE r AS (SELECT 1 AS v) SELECT v FROM r) SELECT v FROM t",
+            "SELECT v FROM raw.a UNION ALL (WITH RECURSIVE r AS (SELECT 1 AS v) SELECT v FROM r)",
         ] {
             assert_eq!(reads(sql), None, "{sql}");
         }

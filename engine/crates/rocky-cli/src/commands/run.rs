@@ -44669,9 +44669,10 @@ auto_create_schemas = true
     }
 
     /// Seed a stale `main.orders_current` and write the same-layer *uncertain*
-    /// (CTE) project: `stage_orders` produces `main.orders_current` and fails;
-    /// `rollup` reads it through a CTE, so its read set is unenumerable
-    /// (`lineage_is_provably_complete` is false) and no ordering edge is derived.
+    /// project: `stage_orders` produces `main.orders_current` and fails;
+    /// `rollup` reads it beside a table function, so its read set is
+    /// unenumerable (`containment_read_set` is `None`) and no ordering edge is
+    /// derived.
     /// FIX (serial fail-closed belt): once a mid-layer failure has poisoned
     /// the ledger, a LATER same-layer *uncertain* (a table function — unlistable reads, #2737)
     /// model is re-adjudicated immediately before its serial dispatch and
@@ -44967,6 +44968,9 @@ auto_create_schemas = true
             ),
             // A recursive CTE shadows `bad`; DuckDB reads the table in its
             // body. Any `WITH RECURSIVE` fails closed, so it is withheld.
+            // This case and `quoted_bad` are withheld because `bad` fails
+            // first in this serial layer (the fail-closed belt); the unit
+            // tests in `rocky_sql::lineage_complete` pin the refusal itself.
             (
                 "shadow_recursive",
                 "WITH RECURSIVE bad AS (SELECT v FROM bad) SELECT v FROM bad",
