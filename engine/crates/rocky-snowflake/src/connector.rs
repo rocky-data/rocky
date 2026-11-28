@@ -282,7 +282,7 @@ pub(crate) fn host_label(account: &str) -> Result<String, crate::auth::AuthError
         return Err(invalid("it is empty"));
     }
     if account.len() > MAX_ACCOUNT_HOST_LEN {
-        return Err(invalid("it is longer than 230 characters"));
+        return Err(invalid("it is longer than 230 bytes"));
     }
     if account.starts_with(['.', '-']) || account.ends_with(['.', '-']) {
         return Err(invalid("it starts or ends with '.' or '-'"));
@@ -1359,7 +1359,7 @@ mod tests {
 
     /// Every documented account form is its own host label, byte for byte.
     #[test]
-    fn account_host_keeps_every_documented_form() {
+    fn host_label_keeps_every_documented_form() {
         for candidate in [
             "myorg-myaccount",
             "myorg-my_account",
@@ -1378,7 +1378,7 @@ mod tests {
     /// An account that would move the request to another host, or is not a
     /// host label at all, is refused.
     #[test]
-    fn account_host_refuses_what_would_name_another_host() {
+    fn host_label_refuses_what_would_name_another_host() {
         for candidate in [
             "",
             "evil.example/x?",
@@ -1407,7 +1407,9 @@ mod tests {
     }
 
     /// A connector whose account would name another host sends nothing: the
-    /// submit and the cancel both fail before any request.
+    /// submit and the cancel both fail before any request. (The poll and the
+    /// result-partition read are private and run only after a submit, so the
+    /// submit check covers them; they call the same `base_url`.)
     #[tokio::test]
     async fn an_injected_account_sends_no_request() {
         let auth = Auth::from_config(crate::auth::AuthConfig {
