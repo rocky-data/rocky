@@ -270,7 +270,7 @@ The page never passes `--dry-run`, because that still writes an applicable plan.
 
 ### Jobs in the corner
 
-Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts only the jobs this browser tab started, because the engine has no list of jobs to read.
+Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts the jobs this browser tab started, plus the jobs this server process was running when the page loaded. The page reads that list once, from `GET /api/v1/jobs`. A job started in another tab after that is not counted. If the page cannot read the list, the top bar says "Running jobs unknown", never that no job runs.
 
 | The job | Its card |
 |---|---|
@@ -284,7 +284,7 @@ Every job the page starts also gets a card in the bottom-right corner. The card 
 
 A card never starts a write again. A failed apply, approval or change freeze is started again from its own screen, behind that screen's confirm step.
 
-If you leave a screen while its job runs and come back, the screen shows that job, and how it ended. After you have seen the end and left again, the screen starts clean. Reloading the page drops every card, but a running job keeps running.
+If you leave a screen while its job runs and come back, the screen shows that job, and how it ended. After you have seen the end and left again, the screen starts clean. Reloading the page drops the cards of finished jobs. A job that still runs on this server process comes back as a card, named by its kind ("Run", "Apply"), with **Cancel** at the step the engine reached. Its screen does not show it, because the engine does not record which screen started it. A scheduled run gets no card, because Cancel cannot reach it.
 
 The engine reports no progress while a job runs, and keeps no log the page can read. So a card shows neither.
 
@@ -298,7 +298,7 @@ Force stop ─▶ SIGTERM again: cancel warehouse statements, exit  ─▶ SIGKI
 Force stop ─▶ (pressed again) SIGKILL to the job's process group ─▶ the job stops at once
 ```
 
-The job ends `cancelled`, or `succeeded` if it exits 0 anyway. It keeps the write slot until its process has exited. The error codes (`409 job_not_running`, `409 job_not_cancellable`) are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll). What a cancelled job leaves:
+The button follows the engine's own count of delivered SIGTERMs (`terminates_delivered`, in the cancel answer and in each status read), not the presses the page saw. So a lost answer, or a reload, does not put the button a step behind. The job ends `cancelled`, or `succeeded` if it exits 0 anyway. It keeps the write slot until its process has exited. The error codes (`409 job_not_running`, `409 job_not_cancellable`) are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll). What a cancelled job leaves:
 
 - **A run or apply of a replication pipeline, after Cancel**, stops like Ctrl-C. It starts no new table copies, lets the copies in flight finish, saves their watermarks, marks the other tables `Interrupted` and exits `130`. Run history shows a partial failure. `rocky run --resume-latest` copies the rest.
 - **Any other job, after Cancel** (models, a plan, an approval), stops at once. Rocky has no clean-stop step for these yet ([#1606](https://github.com/rocky-data/rocky/issues/1606)). A warehouse statement in flight is cut, and the warehouse keeps or drops it whole. A state write in flight is all or nothing. Models that finished stay built.

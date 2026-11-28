@@ -5076,6 +5076,102 @@ impl StateStore {
         }
         Ok(jobs)
     }
+
+    /// The job records [`select_recent_jobs`] keeps, newest first: every
+    /// record in flight, plus the `finished_limit` newest finished ones.
+    ///
+    /// Two passes, like [`Self::list_runs`]. The first decodes only each
+    /// row's ordering key ([`JobOrderKey`]), so a record's embedded `result`
+    /// is walked but never materialized. The second decodes only the rows
+    /// kept.
+    pub fn list_recent_jobs(&self, finished_limit: usize) -> Result<Vec<PersistedJob>, StateError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(JOBS)?;
+        let mut keys: Vec<(String, JobOrderKey)> = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let order: JobOrderKey = serde_json::from_slice(value.value())?;
+            keys.push((key.value().to_string(), order));
+        }
+        let kept = select_recent_jobs(
+            keys,
+            |(_, order)| (job_order_time(&order.submitted_at), order.in_flight()),
+            finished_limit,
+        );
+        let mut jobs = Vec::with_capacity(kept.len());
+        for (job_id, _) in kept {
+            if let Some(value) = table.get(job_id.as_str())? {
+                jobs.push(serde_json::from_slice(value.value())?);
+            }
+        }
+        Ok(jobs)
+    }
+}
+
+/// Just enough of a [`PersistedJob`] to order it and tell whether it is in
+/// flight. See [`RunOrderKey`] for why this is not the whole record.
+#[derive(serde::Deserialize)]
+struct JobOrderKey {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    submitted_at: String,
+}
+
+impl JobOrderKey {
+    /// The same rule as [`PersistedJob::is_in_flight`].
+    fn in_flight(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "queued")
+    }
+}
+
+/// A job's `submitted_at` as a time, or `None` when it does not parse as RFC
+/// 3339. `None` sorts after every real time, so a damaged record is the first
+/// to be cut.
+pub fn job_order_time(submitted_at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(submitted_at)
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Utc))
+}
+
+/// Keep every item in flight and the `finished_limit` newest finished items,
+/// and return them newest first.
+///
+/// `key` gives an item's submission time ([`job_order_time`]) and whether it
+/// is in flight. An item in flight is never cut, however old: a list that
+/// dropped a running job would hide the one a reader most needs. Items with
+/// no time sort last. Ties keep their input order.
+pub fn select_recent_jobs<T>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> (Option<chrono::DateTime<chrono::Utc>>, bool),
+    finished_limit: usize,
+) -> Vec<T> {
+    let mut keyed: Vec<(Option<chrono::DateTime<chrono::Utc>>, bool, T)> = items
+        .into_iter()
+        .map(|item| {
+            let (time, in_flight) = key(&item);
+            (time, in_flight, item)
+        })
+        .collect();
+    // Newest first; `None` (no readable time) after every time.
+    keyed.sort_by(|a, b| match (a.0, b.0) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let mut finished = 0;
+    keyed
+        .into_iter()
+        .filter(|(_, in_flight, _)| {
+            if *in_flight {
+                return true;
+            }
+            finished += 1;
+            finished <= finished_limit
+        })
+        .map(|(_, _, item)| item)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -12423,6 +12519,67 @@ mod tests {
         assert!(store.list_jobs().unwrap().is_empty());
         drop(store);
         assert!(!path.exists(), "empty fallback must not create state");
+    }
+
+    /// `list_recent_jobs` keeps every job in flight, however old, and the
+    /// newest finished ones up to the limit, newest first. A record whose
+    /// `submitted_at` does not parse sorts last.
+    #[test]
+    fn list_recent_jobs_keeps_in_flight_and_the_newest_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        let job = |id: &str, state: &str, at: &str| PersistedJob {
+            job_id: id.to_string(),
+            kind: "run".to_string(),
+            state: state.to_string(),
+            submitted_at: at.to_string(),
+            started_at: None,
+            finished_at: None,
+            principal: None,
+            error: None,
+            result: Some(serde_json::json!({ "big": "x".repeat(64) })),
+            redaction_version: Some(CURRENT_REDACTION_VERSION),
+        };
+        for record in [
+            job("old-running", "running", "2026-01-01T00:00:00Z"),
+            job("done-1", "succeeded", "2026-01-02T00:00:00Z"),
+            job("done-2", "failed", "2026-01-03T00:00:00+02:00"),
+            job("done-3", "cancelled", "2026-01-04T00:00:00Z"),
+            job("no-time", "succeeded", "yesterday"),
+            job("queued", "queued", "2026-01-05T00:00:00Z"),
+        ] {
+            store.record_job(&record).unwrap();
+        }
+
+        let ids = |jobs: Vec<PersistedJob>| -> Vec<String> {
+            jobs.into_iter().map(|job| job.job_id).collect()
+        };
+        assert_eq!(
+            ids(store.list_recent_jobs(2).unwrap()),
+            ["queued", "done-3", "done-2", "old-running"],
+            "two finished jobs, both in-flight ones"
+        );
+        assert_eq!(
+            ids(store.list_recent_jobs(10).unwrap()),
+            [
+                "queued",
+                "done-3",
+                "done-2",
+                "done-1",
+                "old-running",
+                "no-time"
+            ],
+        );
+        assert_eq!(
+            ids(store.list_recent_jobs(0).unwrap()),
+            ["queued", "old-running"],
+        );
+        let full = store.list_recent_jobs(1).unwrap();
+        assert_eq!(
+            full[1].result,
+            Some(serde_json::json!({ "big": "x".repeat(64) })),
+            "a kept record comes back whole"
+        );
     }
 
     #[cfg(unix)]

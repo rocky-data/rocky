@@ -194,6 +194,15 @@
     "submitted_at": {
       "description": "When the job was submitted (RFC 3339).",
       "type": "string"
+    },
+    "terminates_delivered": {
+      "description": "How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while this server process runs the job, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

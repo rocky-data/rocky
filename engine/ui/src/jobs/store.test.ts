@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import type { JobKind, JobState, JobStatus } from "@rocky-types/job_status";
 import { ApiError } from "../api";
-import { JobStore, defaultJobClient, jobKey, type JobClient } from "./store";
+import {
+  JobStore,
+  defaultJobClient,
+  jobKey,
+  listedJobKey,
+  type CancelAnswer,
+  type JobClient,
+  type JobListClient,
+} from "./store";
 
 function job(kind: JobKind, state: JobState, id = "job_1"): JobStatus {
   return {
@@ -90,7 +98,7 @@ describe("JobStore", () => {
   });
 
   it("drops a late cancel answer once a newer job holds the slot", async () => {
-    let answer: (value: { job_id: string; signal: "terminate" }) => void = () => {};
+    let answer: (value: CancelAnswer) => void = () => {};
     let n = 0;
     let asked = false;
     const client: JobClient = {
@@ -98,7 +106,7 @@ describe("JobStore", () => {
       status: vi.fn(async (id: string) => job("run", id === "job_1" && asked ? "cancelled" : "running", id)),
       cancel: vi.fn(
         () =>
-          new Promise<{ job_id: string; signal: "terminate" }>((resolve) => {
+          new Promise<CancelAnswer>((resolve) => {
             answer = resolve;
           }),
       ),
@@ -114,7 +122,7 @@ describe("JobStore", () => {
       const view = store.get("run")?.view;
       return view?.kind === "running" && view.jobId === "job_2";
     });
-    answer({ job_id: "job_1", signal: "terminate" });
+    answer({ job_id: "job_1", signal: "terminate", terminates_delivered: 1 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(store.get("run")?.stopping).toBe(false);
     expect(store.get("run")?.cancel.kind).toBe("idle");
@@ -429,5 +437,110 @@ describe("defaultJobClient deadlines", () => {
       timeout.mockRestore();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("JobStore.adopt", () => {
+  /** A listing client over `jobs`, whose status reads answer `status`. */
+  function lister(jobs: JobStatus[], status: (id: string) => JobStatus): JobListClient {
+    return {
+      list: vi.fn(async () => ({ jobs })),
+      submit: vi.fn(),
+      status: vi.fn(async (id: string) => status(id)),
+      cancel: vi.fn(),
+    };
+  }
+
+  it("follows each running job this engine runs, with its Cancel step, and reads the list once", async () => {
+    const mine = { ...job("run", "running", "job_mine"), submitted_at: "2026-11-26T09:00:00Z", terminates_delivered: 1 };
+    const scheduled = job("run", "running", "job_scheduled");
+    const finished = { ...job("plan", "succeeded", "job_done"), terminates_delivered: undefined };
+    const client = lister([mine, scheduled, finished], (id) => job("run", "running", id));
+    const store = new JobStore(5, 60_000);
+    expect(store.listRead()).toBe("unread");
+    store.adopt(client);
+    expect(store.listRead()).toBe("reading");
+    await until(() => store.listRead() === "read");
+    store.adopt(client);
+    expect(client.list).toHaveBeenCalledTimes(1);
+
+    const record = store.get(listedJobKey("job_mine"));
+    expect(record?.view).toEqual({ kind: "running", jobId: "job_mine" });
+    expect(record?.cancellable).toBe(true);
+    expect(record?.terminates).toBe(1);
+    expect(record?.stopping).toBe(true);
+    expect(record?.label).toBe("Run");
+    expect(record?.closed).toBe(false);
+    expect(record?.submittedAt).toBe(Date.parse("2026-11-26T09:00:00Z"));
+    // A scheduled run (no count: this process cannot cancel it) and a
+    // finished job are not shown again.
+    expect(store.all().map((r) => r.key)).toEqual([listedJobKey("job_mine")]);
+    await until(() => (client.status as ReturnType<typeof vi.fn>).mock.calls.length > 0);
+    store.dispose();
+  });
+
+  it("keeps a failed list read failed, and never reads it again", async () => {
+    const client = lister([], (id) => job("run", "running", id));
+    client.list = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const store = new JobStore(5, 60_000);
+    store.adopt(client);
+    await until(() => store.listRead() === "failed");
+    store.adopt(client);
+    expect(client.list).toHaveBeenCalledTimes(1);
+    expect(store.all()).toEqual([]);
+    store.dispose();
+  });
+
+  it("does not follow a job twice when the tab already follows it", async () => {
+    const started: JobClient = {
+      submit: vi.fn(async () => ({ job_id: "job_1" })),
+      status: vi.fn(async () => job("run", "running")),
+      cancel: vi.fn(),
+    };
+    const store = new JobStore(5, 60_000);
+    store.start("run", "run", "Run the project", started);
+    await until(() => store.get("run")?.view.kind === "running");
+    store.adopt(lister([{ ...job("run", "running"), terminates_delivered: 0 }], () => job("run", "running")));
+    await until(() => store.listRead() === "read");
+    expect(store.all().map((r) => r.key)).toEqual(["run"]);
+    store.dispose();
+  });
+});
+
+describe("JobStore terminate count", () => {
+  it("takes the count from the cancel answer, not from its own presses", async () => {
+    const client: JobClient = {
+      submit: vi.fn(async () => ({ job_id: "job_1" })),
+      status: vi.fn(async () => job("run", "running")),
+      cancel: vi.fn(async () => ({ job_id: "job_1", signal: "terminate" as const, terminates_delivered: 2 })),
+    };
+    const store = new JobStore(5, 60_000);
+    store.start("run", "run", "Run", client);
+    await until(() => store.get("run")?.view.kind === "running");
+    store.cancel("run");
+    await until(() => store.get("run")?.cancel.kind === "sent");
+    expect(store.get("run")?.terminates).toBe(2);
+    store.dispose();
+  });
+
+  it("follows the count each status read carries, so a lost cancel answer is made up", async () => {
+    let terminates: number | undefined;
+    const client: JobClient = {
+      submit: vi.fn(async () => ({ job_id: "job_1" })),
+      status: vi.fn(async () => ({ ...job("run", "running"), terminates_delivered: terminates })),
+      cancel: vi.fn(),
+    };
+    const store = new JobStore(2, 60_000);
+    store.start("run", "run", "Run", client);
+    await until(() => store.get("run")?.view.kind === "running");
+    expect(store.get("run")?.stopping).toBe(false);
+    terminates = 1;
+    await until(() => store.get("run")?.terminates === 1);
+    expect(store.get("run")?.stopping).toBe(true);
+    terminates = 2;
+    await until(() => store.get("run")?.terminates === 2);
+    store.dispose();
   });
 });

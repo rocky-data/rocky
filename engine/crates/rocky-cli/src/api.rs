@@ -36,7 +36,9 @@
 //! POST /api/v1/jobs/product_approve             → approve a product spec (= rocky product approve) → 202 {job_id}
 //! POST /api/v1/jobs/compact                     → plan a compaction (= rocky compact) → 202 {job_id}
 //! POST /api/v1/jobs/diff                        → structural model diff (= rocky ci-diff) → 202 {job_id}
+//! GET  /api/v1/jobs                             → jobs in flight + the newest finished, newest first
 //! GET  /api/v1/jobs/:id                          → job status (+ embedded result when done)
+//! POST /api/v1/jobs/:id/cancel                   → stop a job this process started → 202 {job_id, signal, terminates_delivered}
 //! ```
 //!
 //! ## Contract (`/api/v1`)
@@ -121,10 +123,10 @@ use crate::output::{
 use crate::output::{
     ColumnLineageOutput, CompileOutput, DagExecutionOutput, DagLayersOutput, DagNodeResultOutput,
     DagNodeStatusOutput, DagOutput, DagStatusOutput, ErrorEnvelope, HealthOutput, HistoryOutput,
-    JobKind, JobState, JobStatus, LineageOutput, MetaOutput, MetricsOutput, ModelColumnOutput,
-    ModelDetailOutput, ModelHistoryOutput, ModelListEntry, ModelListOutput, ScheduleSpoolOutput,
-    ScheduleStatusOutput, SettingsOutput, TokenScopeLabel, TokenSettings, TypedColumnOutput,
-    WebhookSecretStatus, cap_model_sql,
+    JOB_LIST_FINISHED_LIMIT, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
+    MetaOutput, MetricsOutput, ModelColumnOutput, ModelDetailOutput, ModelHistoryOutput,
+    ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
+    TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
 };
 
 use crate::commands::package::PackageListOutput;
@@ -216,6 +218,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/jobs/compact", post(submit_compact))
         .route("/api/v1/jobs/diff", post(submit_diff))
         .route("/api/v1/branches", get(list_branches))
+        .route("/api/v1/jobs", get(list_jobs))
         .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/api/v1/schedule", get(schedule_status))
@@ -1067,6 +1070,7 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "POST /api/v1/jobs/compact",
         "POST /api/v1/jobs/diff",
         "GET /api/v1/branches",
+        "GET /api/v1/jobs",
         "GET /api/v1/jobs/{id}",
         "POST /api/v1/jobs/{id}/cancel",
         "GET /api/v1/schedule",
@@ -4003,6 +4007,17 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
         principal: job.principal,
         error: if legacy { None } else { job.error },
         result: if legacy { None } else { job.result },
+        terminates_delivered: None,
+    }
+}
+
+/// [`job_status_from`], plus how many terminates this process delivered to
+/// the job while it still runs it ([`JobStatus::terminates_delivered`]).
+fn job_status_for(state: &ServerState, job: PersistedJob) -> JobStatus {
+    let terminates_delivered = state.job_cancels.terminates(&job.job_id);
+    JobStatus {
+        terminates_delivered,
+        ..job_status_from(job)
     }
 }
 
@@ -5657,6 +5672,7 @@ async fn cancel_job(
     // The state file is the server's own, never derived from the request.
     // Resolve it before the request id is handed to `job_cancels`.
     let state_path = state_path_for(&state);
+    let prior_terminates = state.job_cancels.terminates(&id).unwrap_or(0);
     match state.job_cancels.request(&id) {
         CancelRequest::Sent(signal, answer) => {
             // The job's task answers as soon as its select loop takes the
@@ -5669,15 +5685,25 @@ async fn cancel_job(
             if !delivered {
                 return Err(ApiError::job_not_running(&id));
             }
-            state.job_cancels.delivered(&id);
-            tracing::info!(job_id = %id, ?signal, "job cancel delivered");
+            // Counted under the same lock as the delivery. The job can settle
+            // and unregister between the delivery and this call; its count is
+            // then the one it had before plus this signal.
+            let terminates = state
+                .job_cancels
+                .delivered(&id, signal)
+                .unwrap_or(prior_terminates + u32::from(signal == GroupSignal::Terminate));
+            tracing::info!(job_id = %id, ?signal, terminates, "job cancel delivered");
             let signal = match signal {
                 GroupSignal::Terminate => "terminate",
                 GroupSignal::Kill => "kill",
             };
             return Ok((
                 StatusCode::ACCEPTED,
-                PrettyJson(serde_json::json!({ "job_id": id, "signal": signal })),
+                PrettyJson(serde_json::json!({
+                    "job_id": id,
+                    "signal": signal,
+                    "terminates_delivered": terminates,
+                })),
             )
                 .into_response());
         }
@@ -6088,7 +6114,7 @@ async fn get_job(
     // after that write is not scrubbed from the cached or durable copy here;
     // that known limit is tracked by #1919 and #1920.
     if let Some(record) = state.jobs.get(&id).await {
-        return Ok(PrettyJson(job_status_from(record)));
+        return Ok(PrettyJson(job_status_for(&state, record)));
     }
 
     let state_path = state_path_for(&state);
@@ -6126,10 +6152,61 @@ async fn get_job(
             if !record.is_in_flight() {
                 cache_job(&state, record.clone()).await;
             }
-            Ok(PrettyJson(job_status_from(record)))
+            Ok(PrettyJson(job_status_for(&state, record)))
         }
         None => Err(ApiError::job_not_found(&id)),
     }
+}
+
+/// `GET /api/v1/jobs` — the jobs this server knows, newest first: every job
+/// in flight and the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones.
+///
+/// Each entry is what `GET /api/v1/jobs/{id}` serves for that id. A record
+/// this process caches wins over its durable copy, as on that route. A
+/// durable-only record passes through [`sanitize_for_storage`] first, and
+/// [`job_status_from`] withholds a legacy record's payload. The list never
+/// warms the cache.
+///
+/// The durable table is read whenever the state file exists, and a store
+/// another process holds is `503 engine_busy`: the list never falls back to
+/// the cache alone, which would read as "no other jobs".
+async fn list_jobs(
+    State(state): State<Arc<ServerState>>,
+) -> Result<PrettyJson<JobListOutput>, ApiError> {
+    let state_path = state_path_for(&state);
+    let durable = if state_path.exists() {
+        store_read(&state, move || {
+            let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
+            store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)
+        })
+        .await?
+        .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?
+    } else {
+        Vec::new()
+    };
+
+    let mut records: std::collections::HashMap<String, PersistedJob> = durable
+        .into_iter()
+        .map(|record| (record.job_id.clone(), sanitize_for_storage(record)))
+        .collect();
+    for record in state.jobs.recent(JOB_LIST_FINISHED_LIMIT).await {
+        records.insert(record.job_id.clone(), record);
+    }
+    let records = rocky_core::state::select_recent_jobs(
+        records.into_values().collect(),
+        |job| {
+            (
+                rocky_core::state::job_order_time(&job.submitted_at),
+                job.is_in_flight(),
+            )
+        },
+        JOB_LIST_FINISHED_LIMIT,
+    );
+    let jobs = records
+        .into_iter()
+        .map(|record| job_status_for(&state, record))
+        .collect();
+    Ok(PrettyJson(JobListOutput { jobs }))
 }
 
 #[cfg(test)]
@@ -13934,6 +14011,97 @@ mod tests {
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
 
+    /// `GET /api/v1/jobs` serves each durable-only record through the same
+    /// scrub as `GET /api/v1/jobs/{id}`, lays the cache over the durable
+    /// copy, never warms the cache, and lists newest first. Called on the
+    /// handler, not through the router: the response filter would hide a
+    /// missing scrub.
+    #[tokio::test]
+    async fn list_jobs_scrubs_durable_records_and_prefers_the_cache() {
+        let supplied = "LIST-SCRUB-5c0e7a12";
+        rocky_core::secret_registry::register_substitution("ROCKY_LIST_SCRUB", supplied);
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        let mut raw = persisted_job("cold-list", "failed");
+        raw.principal = Some(supplied.to_string());
+        raw.submitted_at = "2026-07-07T00:00:02Z".to_string();
+        let mut stale = persisted_job("overlaid", "running");
+        stale.submitted_at = "2026-07-07T00:00:01Z".to_string();
+        {
+            let store = rocky_core::state::StateStore::open(&path).unwrap();
+            store.record_job(&raw).unwrap();
+            store.record_job(&stale).unwrap();
+        }
+        let state = pinned_server(models_dir, None, &path);
+        let mut fresh = stale.clone();
+        fresh.state = "succeeded".to_string();
+        cache_job(&state, fresh).await;
+        let mut newest = persisted_job("cache-only", "running");
+        newest.submitted_at = "2026-07-07T00:00:03Z".to_string();
+        cache_job(&state, newest).await;
+        let (_guard, _rx) = state.job_cancels.register("cache-only");
+
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("job list failed"));
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["cache-only", "cold-list", "overlaid"]);
+        let cold = &list.jobs[1];
+        assert!(
+            cold.principal.is_none(),
+            "a durable record listed unscrubbed"
+        );
+        assert!(!serde_json::to_string(&list).unwrap().contains(supplied));
+        assert!(
+            matches!(list.jobs[2].state, JobState::Succeeded),
+            "the cached record wins over its durable copy"
+        );
+        assert_eq!(list.jobs[0].terminates_delivered, Some(0));
+        assert_eq!(cold.terminates_delivered, None);
+        assert!(
+            state.jobs.get("cold-list").await.is_none(),
+            "the list must not warm the cache"
+        );
+    }
+
+    /// A store another process holds is `503 engine_busy`, never the cache
+    /// alone: an empty or cache-only list would read as "no other jobs".
+    #[tokio::test]
+    async fn list_jobs_under_a_held_store_is_503_not_a_partial_list() {
+        use rocky_core::state::StateStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        {
+            let store = StateStore::open(&path).unwrap();
+            store
+                .record_job(&persisted_job("job_durable", "succeeded"))
+                .unwrap();
+        }
+        // Acquired before the server exists, so this open cannot lose a race.
+        let held = StateStore::open(&path).unwrap();
+        let state = pinned_server(models_dir, None, &path);
+        cache_job(&state, persisted_job("job_cached", "running")).await;
+
+        let Err(err) = list_jobs(State(state.clone())).await else {
+            panic!("a held store must not answer a list");
+        };
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.envelope.code, "engine_busy");
+
+        drop(held);
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("the list must answer once the store is free"));
+        let mut ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["job_cached", "job_durable"]);
+    }
+
     /// The restart contract: a job persisted as `running` by a sidecar that
     /// died mid-job can never reach a terminal state on its own (the terminal
     /// write lived in the dead process's background task), so the startup
@@ -17132,13 +17300,28 @@ adapter = "db"
         let body: ErrorEnvelope = resp.json().await.unwrap();
         assert_eq!(body.code, "job_not_running");
 
-        for expected in ["terminate", "terminate", "kill"] {
+        for (expected, terminates) in [("terminate", 1), ("terminate", 2), ("kill", 2)] {
             let resp = cancel().await.unwrap();
             assert_eq!(resp.status(), 202);
             let body: serde_json::Value = resp.json().await.unwrap();
             assert_eq!(body["job_id"], "job_live");
             assert_eq!(body["signal"], expected);
+            assert_eq!(
+                body["terminates_delivered"], terminates,
+                "the engine's own count of delivered terminates"
+            );
         }
+        // The status read carries the same count while this process runs
+        // the job.
+        let status: JobStatus = client
+            .get(format!("{base}/api/v1/jobs/job_live"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status.terminates_delivered, Some(2));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![

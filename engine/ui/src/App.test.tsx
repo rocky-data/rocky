@@ -15,6 +15,21 @@ import {
 import { AREAS, NOT_YET_HEADING, areaFromPath } from "./areas";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { OPERATOR_MODE_LABEL, READ_ONLY_REASON } from "./operator";
+import type { JobListClient } from "./jobs/store";
+
+/** A job client for the shell: an empty job list, and nothing else is read. */
+const noJobs: JobListClient = {
+  list: async () => ({ jobs: [] }),
+  submit: async () => {
+    throw new Error("no job is submitted in an App test");
+  },
+  status: async () => {
+    throw new Error("no job is read in an App test");
+  },
+  cancel: async () => {
+    throw new Error("no job is cancelled in an App test");
+  },
+};
 
 const META: MetaOutput = {
   version: "1.74.0",
@@ -165,6 +180,7 @@ describe("App", () => {
   const slots = {
     // Every App test gets a fake count, so none reaches jsdom's fetch.
     fetchWaiting: async () => w(0),
+    jobClient: noJobs,
     engine: <span>engine slot</span>,
     estate: <span>estate slot</span>,
     review: <span>review slot</span>,

@@ -134,6 +134,8 @@ struct CancelSlot {
     sender: tokio::sync::mpsc::UnboundedSender<CancelMessage>,
     /// How many signals the job's task has delivered.
     delivered: u32,
+    /// How many of those were a terminate (`SIGTERM`).
+    terminates: u32,
 }
 
 /// What [`JobCancels::request`] did.
@@ -176,6 +178,7 @@ impl JobCancels {
                 CancelSlot {
                     sender,
                     delivered: 0,
+                    terminates: 0,
                 },
             );
         (
@@ -207,17 +210,29 @@ impl JobCancels {
         CancelRequest::Sent(signal, answer)
     }
 
-    /// Record that the job's task delivered a signal. After two, the next
-    /// request escalates to a kill.
-    pub fn delivered(&self, job_id: &str) {
-        if let Some(slot) = self
-            .slots
+    /// Record that the job's task delivered `signal`, and return how many
+    /// terminates it has delivered now. After two deliveries, the next
+    /// request escalates to a kill. `None` when the job is no longer
+    /// registered: it settled after the delivery.
+    pub fn delivered(&self, job_id: &str, signal: rocky_core::process::GroupSignal) -> Option<u32> {
+        let mut slots = self.slots.lock().expect("job cancels mutex poisoned");
+        let slot = slots.get_mut(job_id)?;
+        slot.delivered += 1;
+        if signal == rocky_core::process::GroupSignal::Terminate {
+            slot.terminates += 1;
+        }
+        Some(slot.terminates)
+    }
+
+    /// How many terminates (`SIGTERM`) the job's task has delivered to
+    /// `job_id`, or `None` when this process is not running the job. Shutdown's
+    /// [`terminate_all`](Self::terminate_all) counts too.
+    pub fn terminates(&self, job_id: &str) -> Option<u32> {
+        self.slots
             .lock()
             .expect("job cancels mutex poisoned")
-            .get_mut(job_id)
-        {
-            slot.delivered += 1;
-        }
+            .get(job_id)
+            .map(|slot| slot.terminates)
     }
 
     /// Ask every registered job that has not been signalled yet to
@@ -238,6 +253,7 @@ impl JobCancels {
                 .is_ok()
             {
                 slot.delivered = 1;
+                slot.terminates = 1;
                 answers.push(answer);
             }
         }
@@ -468,6 +484,29 @@ impl JobRegistry {
         self.inner.read().await.records.get(job_id).cloned()
     }
 
+    /// The cached records [`rocky_core::state::select_recent_jobs`] keeps,
+    /// newest first: every one in flight and the `finished_limit` newest
+    /// finished ones. Only the kept records are cloned.
+    ///
+    /// `GET /api/v1/jobs` lays these over the durable records, so a job whose
+    /// last persist failed still lists as this process last saw it.
+    pub async fn recent(&self, finished_limit: usize) -> Vec<PersistedJob> {
+        let cache = self.inner.read().await;
+        rocky_core::state::select_recent_jobs(
+            cache.records.values().collect(),
+            |job| {
+                (
+                    rocky_core::state::job_order_time(&job.submitted_at),
+                    job.is_in_flight(),
+                )
+            },
+            finished_limit,
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
     /// How many records are currently cached.
     ///
     /// The capacity bound is only worth as much as it is checkable, and the
@@ -537,6 +576,25 @@ mod tests {
         done.state = "succeeded".to_string();
         reg.upsert(done).await;
         assert_eq!(reg.get("j").await.unwrap().state, "succeeded");
+    }
+
+    /// `recent` keeps every in-flight record and the newest finished ones,
+    /// newest first.
+    #[tokio::test]
+    async fn recent_keeps_in_flight_and_the_newest_finished() {
+        let reg = JobRegistry::new();
+        for (id, state, at) in [
+            ("old-running", "running", "2026-07-01T00:00:00Z"),
+            ("done-1", "succeeded", "2026-07-02T00:00:00Z"),
+            ("done-2", "failed", "2026-07-03T00:00:00Z"),
+            ("done-3", "succeeded", "2026-07-04T00:00:00Z"),
+        ] {
+            let mut record = job(id, state);
+            record.submitted_at = at.to_string();
+            reg.upsert(record).await;
+        }
+        let ids: Vec<String> = reg.recent(2).await.into_iter().map(|j| j.job_id).collect();
+        assert_eq!(ids, ["done-3", "done-2", "old-running"]);
     }
 
     /// The bound itself: past capacity the map stops growing, and for ids that
@@ -828,14 +886,21 @@ mod tests {
             GroupSignal::Terminate,
             "nothing was delivered yet, so no escalation"
         );
-        cancels.delivered("j");
+        assert_eq!(cancels.terminates("j"), Some(0));
+        assert_eq!(cancels.delivered("j", GroupSignal::Terminate), Some(1));
         assert_eq!(
             sent_signal(&cancels.request("j")),
             GroupSignal::Terminate,
             "the second delivery is a terminate too, so the child's cancel hook runs"
         );
-        cancels.delivered("j");
+        assert_eq!(cancels.delivered("j", GroupSignal::Terminate), Some(2));
         assert_eq!(sent_signal(&cancels.request("j")), GroupSignal::Kill);
+        assert_eq!(
+            cancels.delivered("j", GroupSignal::Kill),
+            Some(2),
+            "a kill is delivered but is not a terminate"
+        );
+        assert_eq!(cancels.terminates("j"), Some(2));
         let (signal, _reply) = rx.try_recv().unwrap();
         assert_eq!(signal, GroupSignal::Terminate);
 
@@ -844,6 +909,8 @@ mod tests {
         drop(guard);
         assert!(matches!(cancels.request("j"), CancelRequest::NotRegistered));
         assert!(!cancels.contains("j"));
+        assert_eq!(cancels.terminates("j"), None);
+        assert_eq!(cancels.delivered("j", GroupSignal::Terminate), None);
     }
 
     /// Shutdown terminates each job not yet signalled, once, and hands back
@@ -854,14 +921,19 @@ mod tests {
         let cancels = JobCancels::new();
         let (_a, mut a) = cancels.register("a");
         let (_b, mut b) = cancels.register("b");
-        cancels.delivered("b");
+        cancels.delivered("b", GroupSignal::Terminate);
         assert_eq!(cancels.terminate_all().len(), 1);
+        assert_eq!(
+            cancels.terminates("a"),
+            Some(1),
+            "shutdown's terminate counts"
+        );
         assert!(cancels.terminate_all().is_empty());
         assert_eq!(a.try_recv().unwrap().0, GroupSignal::Terminate);
         assert!(a.try_recv().is_err(), "one terminate, not two");
         assert!(b.try_recv().is_err(), "b was already signalled");
         assert_eq!(sent_signal(&cancels.request("a")), GroupSignal::Terminate);
-        cancels.delivered("a");
+        cancels.delivered("a", GroupSignal::Terminate);
         assert_eq!(sent_signal(&cancels.request("a")), GroupSignal::Kill);
     }
 }

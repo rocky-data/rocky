@@ -1,4 +1,5 @@
 import type { JobKind, JobStatus } from "@rocky-types/job_status";
+import type { JobListOutput } from "@rocky-types/job_list";
 import { ApiError, apiGet, apiPost } from "../api";
 
 /** One job as the page follows it. */
@@ -18,12 +19,33 @@ export type JobView =
 /** What `POST /api/v1/jobs/{id}/cancel` asked the job to do. */
 export type CancelSignal = "terminate" | "kill";
 
+/**
+ * What `POST /api/v1/jobs/{id}/cancel` answers: the signal it delivered, and
+ * how many terminates the engine has delivered to the job, this one included.
+ */
+export interface CancelAnswer {
+  job_id: string;
+  signal: CancelSignal;
+  terminates_delivered: number;
+}
+
 /** The routes a job is submitted to, read from and cancelled at. Tests hand in fakes. */
 export interface JobClient {
   submit: (kind: JobKind, body: Record<string, unknown>) => Promise<{ job_id: string }>;
   status: (jobId: string) => Promise<JobStatus>;
-  cancel: (jobId: string) => Promise<{ job_id: string; signal: CancelSignal }>;
+  cancel: (jobId: string) => Promise<CancelAnswer>;
 }
+
+/** A job client that can also list the engine's jobs (`GET /api/v1/jobs`). */
+export interface JobListClient extends JobClient {
+  list: () => Promise<JobListOutput>;
+}
+
+/**
+ * Whether the page has read the engine's job list. Until it has, the page
+ * does not know which jobs run, so nothing may read as "no jobs".
+ */
+export type JobListRead = "unread" | "reading" | "read" | "failed";
 
 /** How long a status read may take before it counts as a failed read. */
 export const JOB_STATUS_TIMEOUT_MS = 15_000;
@@ -43,12 +65,13 @@ function isTimeout(error: unknown): boolean {
   return error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError");
 }
 
-export const defaultJobClient: JobClient = {
+export const defaultJobClient: JobListClient = {
+  list: () => apiGet<JobListOutput>("jobs", { fetch: fetchWithin(JOB_STATUS_TIMEOUT_MS) }),
   submit: (kind, body) => apiPost<{ job_id: string }>(`jobs/${kind}`, body),
   status: (jobId) =>
     apiGet<JobStatus>(`jobs/${encodeURIComponent(jobId)}`, { fetch: fetchWithin(JOB_STATUS_TIMEOUT_MS) }),
   cancel: (jobId) =>
-    apiPost<{ job_id: string; signal: CancelSignal }>(
+    apiPost<CancelAnswer>(
       `jobs/${encodeURIComponent(jobId)}/cancel`,
       {},
       { fetch: fetchWithin(JOB_CANCEL_TIMEOUT_MS) },
@@ -96,11 +119,18 @@ export interface JobRecord {
   /** A stop was delivered to this job, so Cancel now offers a forced stop. */
   stopping: boolean;
   /**
-   * How many terminates the engine delivered: 1 is the stop, 2 the forced
-   * stop. After the second the engine kills the job if it has not exited
-   * 15 s later, and one more press kills it at once.
+   * How many terminates the engine says it delivered: 1 is the stop, 2 the
+   * forced stop. After the second the engine kills the job if it has not
+   * exited 15 s later, and one more press kills it at once. Read from the
+   * cancel answer and from each status read, never counted by the page.
    */
   terminates: number;
+  /**
+   * This engine process runs the job, so Cancel can reach it. A job started
+   * in this tab always is; one read from the job list only when the engine
+   * said so (`terminates_delivered` was present).
+   */
+  cancellable: boolean;
   /** The client the job was submitted with: its reads and cancel go there too. */
   client: JobClient | null;
   /** What the job was submitted with, so a page that comes back can show what it was for. */
@@ -129,6 +159,7 @@ export function idleRecord(key: string, kind: JobKind, label: string): JobRecord
     cancel: { kind: "idle" },
     stopping: false,
     terminates: 0,
+    cancellable: false,
     client: null,
     body: null,
     submittedAt: 0,
@@ -142,6 +173,31 @@ export function idleRecord(key: string, kind: JobKind, label: string): JobRecord
 export function settled(record: JobRecord): boolean {
   const kind = record.view.kind;
   return kind !== "submitting" && kind !== "running";
+}
+
+/**
+ * What a job read from the engine's list is called on its card. The page
+ * that started it is not known, so neither is its subject.
+ */
+export const LISTED_JOB_LABEL: Record<JobKind, string> = {
+  run: "Run",
+  plan: "Plan",
+  apply: "Apply",
+  approve: "Approve a change",
+  test: "Test",
+  ci: "CI check",
+  freeze: "Freeze",
+  unfreeze: "Unfreeze",
+  preview: "Preview branch",
+  promote: "Plan a promote",
+  product_approve: "Approve a product",
+  compact: "Plan a compaction",
+  diff: "Diff",
+};
+
+/** The slot a job read from the engine's list lives in: its own, by id. */
+export function listedJobKey(jobId: string): string {
+  return `listed:${jobId}`;
 }
 
 /** The slot a job of `kind` about `subject` lives in. */
@@ -190,6 +246,7 @@ export class JobStore {
   private heldBy = new Map<string, string>();
   private disposed = false;
   private list: JobRecord[] = [];
+  private listed: JobListRead = "unread";
 
   constructor(
     private readonly pollMs: number = JOB_POLL_MS,
@@ -209,6 +266,71 @@ export class JobStore {
 
   /** Every record, oldest first. The same array until something changes. */
   all = (): JobRecord[] => this.list;
+
+  /** Whether the engine's job list was read. */
+  listRead = (): JobListRead => this.listed;
+
+  private setListed(listed: JobListRead): void {
+    this.listed = listed;
+    for (const listener of [...this.listeners]) listener();
+  }
+
+  /**
+   * Read the engine's job list once, and follow every job in it that this
+   * engine process runs and the store does not follow yet: after a reload,
+   * a running job comes back with its Cancel step. Finished jobs are not
+   * shown again. A later call does nothing; a failed read stays failed.
+   */
+  adopt(client: JobListClient): void {
+    if (this.disposed || this.listed !== "unread") return;
+    this.setListed("reading");
+    client
+      .list()
+      .then(({ jobs }) => {
+        if (this.disposed) return;
+        for (const job of jobs) {
+          if (job.state !== "running" && job.state !== "queued") continue;
+          const terminates = job.terminates_delivered;
+          if (terminates == null) continue;
+          if (this.follows(job.job_id)) continue;
+          const key = listedJobKey(job.job_id);
+          const submitted = Date.parse(job.submitted_at);
+          this.put({
+            key,
+            kind: job.kind,
+            label: LISTED_JOB_LABEL[job.kind],
+            from: "",
+            view: { kind: "running", jobId: job.job_id },
+            cancel: { kind: "idle" },
+            stopping: terminates >= 1,
+            terminates,
+            cancellable: true,
+            client,
+            body: null,
+            submittedAt: Number.isFinite(submitted) ? submitted : Date.now(),
+            closed: false,
+            forgotten: false,
+            failedReads: 0,
+          });
+          this.follow(key, job.job_id, client);
+        }
+        this.setListed("read");
+      })
+      .catch(() => {
+        if (this.disposed) return;
+        this.setListed("failed");
+      });
+  }
+
+  /** Whether a record already follows the job `jobId`. */
+  private follows(jobId: string): boolean {
+    for (const record of this.records.values()) {
+      const view = record.view;
+      if (view.kind === "running" && view.jobId === jobId) return true;
+      if (view.kind === "done" && view.job.job_id === jobId) return true;
+    }
+    return false;
+  }
 
   /**
    * A page shows `key`. Returns the detach: when the last page leaves and
@@ -324,6 +446,7 @@ export class JobStore {
       cancel: { kind: "idle" },
       stopping: false,
       terminates: 0,
+      cancellable: true,
       client,
       body,
       submittedAt: Date.now(),
@@ -365,6 +488,15 @@ export class JobStore {
             this.update(key, (record) => ({ ...record, failedReads: 0 }));
           }
           if (job.state === "running" || job.state === "queued") {
+            // The engine's own count: it also covers a cancel answer the page lost.
+            const terminates = job.terminates_delivered;
+            if (terminates != null && terminates !== this.records.get(key)?.terminates) {
+              this.update(key, (record) => ({
+                ...record,
+                terminates,
+                stopping: record.stopping || terminates >= 1,
+              }));
+            }
             setTimeout(tick, wait);
             return;
           }
@@ -407,15 +539,14 @@ export class JobStore {
     this.update(key, (r) => ({ ...r, cancel: { kind: "sending" } }));
     client
       .cancel(jobId)
-      .then(({ signal }) => {
+      .then(({ signal, terminates_delivered }) => {
         if (!current()) return;
-        // This counts the terminates whose answers arrived, not the engine's
-        // own count. A lost answer (a timeout, a dropped connection) can leave
-        // the engine one step ahead of the card. Not reconciled yet.
+        // The engine's count, not this page's presses. A lost answer is made
+        // up by the next status read, which carries the same count.
         this.update(key, (r) => ({
           ...r,
-          stopping: r.stopping || signal === "terminate",
-          terminates: r.terminates + (signal === "terminate" ? 1 : 0),
+          stopping: r.stopping || terminates_delivered >= 1,
+          terminates: Math.max(r.terminates, terminates_delivered),
           cancel: { kind: "sent", signal },
         }));
       })
