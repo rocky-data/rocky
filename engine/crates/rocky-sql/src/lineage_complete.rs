@@ -158,8 +158,8 @@ impl Visitor for CompletenessVisitor {
 ///
 /// A one-part, unquoted name that a `WITH` clause in scope defines is a
 /// reference to that CTE, not a read. The scope follows SQL: a CTE body sees
-/// the CTEs declared before it (and itself under `WITH RECURSIVE`); the query
-/// body, its sub-queries and its derived tables see every CTE of the clause.
+/// the CTEs declared before it; the query body, its sub-queries and its
+/// derived tables see every CTE of the clause.
 /// A quoted CTE name, or a quoted reference, is never taken as the CTE, so
 /// the name stays a read. Any doubt keeps the read: an extra read can only
 /// withhold a model, a missing one could let it build on stale output.
@@ -171,7 +171,12 @@ impl Visitor for CompletenessVisitor {
 ///   parenthesised join (a table function, `PIVOT`, `UNPIVOT`, `UNNEST`, a
 ///   JSON table, any future variant);
 /// - a table name has a part that is not a plain identifier
-///   (`IDENTIFIER('t')`);
+///   (`IDENTIFIER('t')`), or a part in single quotes (`FROM 't'`, which
+///   DuckDB reads as table `t`);
+/// - any `WITH` clause is `WITH RECURSIVE`: warehouses bind a recursive
+///   body's own name differently (DuckDB reads the physical table in the
+///   anchor and the CTE in the recursive term), so the read set is not
+///   listed;
 /// - any query body is `TABLE t` or a DML form.
 #[must_use]
 pub fn containment_read_set(sql: &str) -> Option<Vec<String>> {
@@ -261,13 +266,14 @@ impl Visitor for ReadSetVisitor {
         let mut scope = outer.clone();
         let mut cte_scopes = Vec::new();
         if let Some(with) = &query.with {
+            // A recursive body's own name binds to the CTE or to the table
+            // depending on the warehouse and the branch: fail closed.
+            if with.recursive {
+                return self.refuse();
+            }
             let mut declared = outer;
             for cte in &with.cte_tables {
                 let name = cte_name(cte);
-                // A body never sees its own name, even under `WITH
-                // RECURSIVE`: a warehouse may bind it to the physical table
-                // there (DuckDB does, in the anchor and in a body with no
-                // anchor), so it is kept as a read. Over-listing is safe.
                 let seen = declared.clone();
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
                 declared.extend(name);
@@ -520,7 +526,7 @@ mod tests {
     }
 
     /// A CTE name is a CTE only where SQL scopes it: a body sees the CTEs
-    /// before it, not itself (unless recursive); a quoted name is kept as a
+    /// before it, not itself; a quoted name is kept as a
     /// read. A CTE that shadows a produced table never hides a real read.
     #[test]
     fn a_cte_name_hides_a_read_only_in_its_scope() {
@@ -547,19 +553,6 @@ mod tests {
         assert_eq!(
             reads("WITH b AS (SELECT id FROM raw.x), a AS (SELECT id FROM b) SELECT id FROM a"),
             list(&["raw.x"])
-        );
-        // Recursive: the body's own name is kept as a read. DuckDB reads the
-        // physical table there when it exists.
-        assert_eq!(
-            reads(
-                "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
-                 SELECT n FROM r"
-            ),
-            list(&["r"])
-        );
-        assert_eq!(
-            reads("WITH RECURSIVE bad AS (SELECT v + 100 AS v FROM bad) SELECT v FROM bad"),
-            list(&["bad"])
         );
         // A qualified read is never the CTE.
         assert_eq!(
@@ -607,7 +600,15 @@ mod tests {
             "SELECT id FROM raw.a WHERE id IN (SELECT * FROM generate_series(1, 3))",
             // A single-quoted name is a table read in DuckDB.
             "SELECT v FROM 'bad'",
+            "SELECT v FROM 'c'.t",
             "SELECT id FROM raw.a WHERE id IN (SELECT v FROM 'bad')",
+            "SELECT v FROM (SELECT v FROM 'bad') AS d",
+            "SELECT v FROM raw.a UNION ALL SELECT v FROM 'bad'",
+            // Any recursive clause fails closed, whatever its body reads.
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
+             SELECT n FROM r",
+            "WITH RECURSIVE bad AS (SELECT v + 100 AS v FROM bad) SELECT v FROM bad",
+            "SELECT v FROM (WITH RECURSIVE r AS (SELECT 1 AS v) SELECT v FROM r) AS d",
         ] {
             assert_eq!(reads(sql), None, "{sql}");
         }

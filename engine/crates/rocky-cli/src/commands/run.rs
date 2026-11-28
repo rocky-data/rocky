@@ -44966,12 +44966,14 @@ auto_create_schemas = true
                 false,
             ),
             // A recursive CTE shadows `bad`; DuckDB reads the table in its
-            // body, so the model is withheld.
+            // body. Any `WITH RECURSIVE` fails closed, so it is withheld.
             (
                 "shadow_recursive",
                 "WITH RECURSIVE bad AS (SELECT v FROM bad) SELECT v FROM bad",
                 false,
             ),
+            // DuckDB reads a single-quoted name as a table: fails closed.
+            ("quoted_bad", "SELECT v FROM 'bad'", false),
             // The CTE shadows `bad` and reads only external data.
             (
                 "shadow_ext",

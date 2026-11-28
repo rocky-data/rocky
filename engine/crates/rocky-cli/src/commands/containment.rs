@@ -35,7 +35,7 @@
 //!    stale — no edge, build allowed.
 //! 2. **Unprovable read sets.** If a model's reads cannot be fully enumerated
 //!    (`rocky_sql::lineage_complete::containment_read_set` is `None` — a table
-//!    function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name,
+//!    function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name, `WITH RECURSIVE`,
 //!    unparseable SQL; CTE bodies, sub-queries and set-operation branches are
 //!    listed, #2737) or a physical read is
 //!    ambiguous (matches producers in more than one catalog), we cannot *prove*
