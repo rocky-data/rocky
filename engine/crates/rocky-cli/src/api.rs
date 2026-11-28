@@ -14251,8 +14251,9 @@ mod tests {
         assert!(body.contains("\"model_name\": \"by_column\""), "{body}");
         assert!(body.contains("\"raw_explain\": \"\""), "{body}");
         assert!(body.contains("\"explain_failed\""), "{body}");
+        // A sealed read refuses the outside file, and says how to read it.
         assert!(
-            body.contains("EXPLAIN failed; run `rocky estimate` on the server"),
+            body.contains("EXPLAIN failed: it reads a file or URL outside the DuckDB database"),
             "{body}"
         );
         for leaked in [PLAN_LITERAL, "absent-input"] {
