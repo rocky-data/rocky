@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **serve:** `GET /api/v1/estimate` (`?model=`, `?pipeline=`) and `GET /api/v1/freshness` (`?pipeline=`). Both query the warehouse, so a remote adapter needs `X-Rocky-Allow-Warehouse: true` on every request, one warehouse read runs at a time (`503 engine_busy`, shared with the sample route), and a call past 30 seconds answers `504` with no partial result and starts no further statement. Both open DuckDB read-only and create no database file (`409 warehouse_unavailable`). No response carries warehouse error text or an absolute local path, and the estimate route leaves `raw_explain` empty.
 - `rocky history --output json` and `GET /api/v1/runs` gain `test_results` on each run: the `[[tests]]` outcomes the run recorded, passes included. Omitted when the run recorded none. The route replaces the `detail` of a test that could not run with fixed text.
+- **ui:** the Inbox now has a Recent runs card from `GET /api/v1/runs`, between the Waiting on you card and the details. Tiles count the runs that succeeded, partly failed and failed, and each tile names its window ("of the last 50 runs"). There is one lane per pipeline, with one cell per run that links to its custody. A tile per pipeline shows its newest run model by model. The page reads the route once and does not poll it. A read that fails shows a grey `-`, never zero.
 
 ### Fixed
 
