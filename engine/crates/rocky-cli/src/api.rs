@@ -1470,7 +1470,7 @@ async fn compile_status(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     Ok(PrettyJson(output))
 }
@@ -1551,7 +1551,7 @@ async fn full_dag(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     let compile = state.compile_result.read().await;
     Ok(PrettyJson(mark_compiled_nodes(output, compile.as_ref())))
@@ -2023,8 +2023,9 @@ async fn review_diff(
     // Whether the plan is review-gated at all, asked of the same predicate the
     // CLI's own guard asks — never read out of its error message, which would
     // drift the moment the wording changed.
+    // `read_plan` names the plan file's absolute path.
     let plan = crate::plan_store::read_plan(&root, &plan_id)
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
     if !crate::commands::plan_is_reviewable(&plan) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2836,9 +2837,11 @@ async fn compliance(
     .map_err(|e| map_join_err(&e))?
     .map_err(|e| match e {
         crate::commands::ComplianceRouteError::Config { .. } => {
-            ApiError::config_invalid(&e.to_string())
+            ApiError::config_invalid(&route_text(&e.to_string(), &state))
         }
-        crate::commands::ComplianceRouteError::Models(_) => ApiError::internal(e.to_string()),
+        crate::commands::ComplianceRouteError::Models(_) => {
+            ApiError::internal(route_text(&e.to_string(), &state))
+        }
     })?;
     Ok(PrettyJson(output))
 }
@@ -3571,7 +3574,7 @@ async fn policy_show(
         return Err(ApiError::engine_not_ready());
     };
     let (policy, state_cfg) = policy_show_config(&config_path)
-        .map_err(|e| ApiError::config_invalid(&format!("{e:#}")))?;
+        .map_err(|e| ApiError::config_invalid(&route_text(&format!("{e:#}"), &state)))?;
     // With no `[policy]` block the enforcement gate returns NotConfigured
     // before it reads a freeze source. The route reads neither too, so it
     // cannot list a freeze the engine would not honour. Same branch the CLI
@@ -3585,7 +3588,7 @@ async fn policy_show(
             .map_err(|e| map_state_err_with(e, running_job_id, &|m| route_text(m, &state)))?;
         let markers = load_policy_show_markers(&state_cfg)
             .await
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+            .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
         (ledger, markers)
     } else {
         (
@@ -8889,6 +8892,37 @@ mod tests {
             .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
         assert_eq!(before, after, "a 404 wrote to the plans directory");
+    }
+
+    /// A plan file that does not parse is a `500` whose message names no
+    /// local path, even under a project directory with a space in it.
+    #[tokio::test]
+    async fn review_diff_of_a_corrupt_plan_names_no_local_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("with space");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let (root, config, state_path, _) = review_fixture(&spaced);
+        let plans_dir = root.join(".rocky/plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let plan_id = "a".repeat(64);
+        std::fs::write(plans_dir.join(format!("{plan_id}.json")), "{ not json").unwrap();
+        let base = spawn_router(pinned_server(
+            root.join("models"),
+            Some(config),
+            &state_path,
+        ))
+        .await;
+        let resp = reqwest::get(format!("{base}/api/v1/review/{plan_id}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("is not valid JSON"), "{body}");
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        for local in [dir.path(), real.as_path()] {
+            assert!(!body.contains(&local.display().to_string()), "{body}");
+        }
+        assert!(!body.contains("space"), "the path's tail leaked: {body}");
     }
 
     /// The diff permit admits one caller; a second waits and is then refused
