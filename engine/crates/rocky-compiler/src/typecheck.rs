@@ -5327,13 +5327,28 @@ fn check_set_branch_types<'a>(
     }
     let mut out = Vec::new();
     for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
-        // A quoted string literal branch is cast to the other branches' type
-        // by every warehouse: judge only the rest.
+        // A quoted string literal branch with date, timestamp or string
+        // branches is cast to their type by every warehouse: judge only the
+        // rest. With any other type (`x UNION ALL 'N/A'`), it is a string.
+        let string_or_temporal = |t: &RockyType| {
+            matches!(
+                t,
+                RockyType::String
+                    | RockyType::Date
+                    | RockyType::Timestamp
+                    | RockyType::TimestampNtz
+            )
+        };
+        let others_cast_a_literal = branches
+            .types
+            .iter()
+            .zip(&branches.literals)
+            .all(|(ty, literal)| *literal || string_or_temporal(ty));
         let judged: Vec<RockyType> = branches
             .types
             .iter()
             .zip(&branches.literals)
-            .filter(|(_, literal)| !**literal)
+            .filter(|(_, literal)| !(others_cast_a_literal && **literal))
             .map(|(ty, _)| ty.clone())
             .collect();
         if !set_branch_types_conflict(&judged) {
@@ -8068,8 +8083,18 @@ mod tests {
             "SELECT d AS c FROM t UNION ALL SELECT s FROM u",
             // A composite with a scalar.
             "SELECT arr AS c FROM t UNION ALL SELECT n FROM u",
+            // A string literal with an integer is a string.
+            "SELECT x AS c FROM t UNION ALL SELECT 'N/A' FROM u",
+            // A literal inside a right-nested set operation, beside a
+            // conflict in the second column.
+            "SELECT d AS c, x AS e FROM t UNION ALL (SELECT '2024-01-01', s FROM u UNION ALL SELECT d, x FROM u)",
         ] {
             assert_eq!(w072(sql, duckdb()).len(), 1, "{sql}");
+        }
+        {
+            let sql = "SELECT d AS c, x AS e FROM t UNION ALL (SELECT '2024-01-01', s FROM u UNION ALL SELECT d, x FROM u)";
+            let found = w072(sql, duckdb());
+            assert!(found[0].message.contains("`e`"), "{found:?}");
         }
         for sql in [
             "SELECT x AS c FROM t UNION ALL SELECT x FROM u",

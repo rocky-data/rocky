@@ -502,12 +502,28 @@ fn compile_inner(
     {
         return Err(anyhow::Error::new(ModelNotFound(filter.to_string())));
     }
-    let refused_models = result
+    // The selection resolves against the project without the refused
+    // models (`E074`), so a term that names one would match nothing. Drop
+    // such terms: their `E074`s are always in scope (#2618). Every other
+    // term, and every other selection error, is kept.
+    let refused_models: std::collections::BTreeSet<&str> = result
         .diagnostics
         .iter()
-        .any(|d| &*d.code == diagnostic::E074);
-    let selected: Option<std::collections::BTreeSet<String>> = match selection {
-        Some(args) if args.is_active() => match crate::selection::resolve(
+        .filter(|d| &*d.code == diagnostic::E074)
+        .map(|d| d.model.as_str())
+        .collect();
+    let selection = selection.map(|args| {
+        let had_terms = !args.select.is_empty();
+        let mut args = args.clone();
+        args.select
+            .retain(|term| !refused_models.contains(term.as_str()));
+        (args, had_terms)
+    });
+    let selected: Option<std::collections::BTreeSet<String>> = match &selection {
+        // Every `--select` term named a refused model: nothing else is in
+        // scope.
+        Some((args, true)) if args.select.is_empty() => Some(std::collections::BTreeSet::new()),
+        Some((args, _)) if args.is_active() => Some(crate::selection::resolve(
             args,
             &result.project,
             models_dir,
@@ -516,14 +532,7 @@ fn compile_inner(
                 state_path,
                 cache_ttl_override,
             },
-        ) {
-            Ok(set) => Some(set),
-            // The selection resolves against the project without the
-            // refused models, so naming one matches nothing. Report the
-            // `E074`s, which are always in scope, rather than that (#2618).
-            Err(_) if refused_models => Some(std::collections::BTreeSet::new()),
-            Err(error) => return Err(error),
-        },
+        )?),
         _ => None,
     };
     let in_scope = |name: &str| {
@@ -3709,7 +3718,7 @@ schema_template = "s"
         }
         let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
             let selection = select.map(|s| crate::selection::SelectionArgs {
-                select: vec![s.to_string()],
+                select: s.split(' ').map(str::to_string).collect(),
                 ..Default::default()
             });
             compile_inner(
@@ -3741,6 +3750,7 @@ schema_template = "s"
             (Some("bad"), None),
             (None, Some("good")),
             (None, Some("bad")),
+            (None, Some("good bad")),
         ] {
             let output = run(filter, select, compile::ParseFailures::RefuseModel)
                 .unwrap_or_else(|e| panic!("{filter:?} {select:?}: {e:#}"));
@@ -3757,6 +3767,15 @@ schema_template = "s"
                 output.diagnostics
             );
         }
+        // A term that names neither a model nor a refused model is still
+        // the selection's own error.
+        let typo = run(
+            None,
+            Some("bad nosuch"),
+            compile::ParseFailures::RefuseModel,
+        )
+        .expect_err("an unknown term is reported");
+        assert!(format!("{typo:#}").contains("nosuch"), "{typo:#}");
     }
 
     fn compile_seeded(
