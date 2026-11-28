@@ -8036,6 +8036,7 @@ mod tests {
                     ("arr", RockyType::Array(Box::new(RockyType::Int32)), false),
                     ("arr64", RockyType::Array(Box::new(RockyType::Int64)), false),
                     ("s", RockyType::String, false),
+                    ("tsn", RockyType::TimestampNtz, false),
                 ])
             };
             let sources = HashMap::from([("t".to_string(), schema()), ("u".to_string(), schema())]);
@@ -8106,6 +8107,8 @@ mod tests {
             "SELECT arr AS c FROM t UNION ALL SELECT arr64 FROM u",
             "SELECT d AS c FROM t UNION ALL SELECT '2024-01-01' FROM u",
             "SELECT d AS c FROM t UNION ALL SELECT ('2024-01-01') FROM u",
+            "SELECT ts AS c FROM t UNION ALL SELECT '2024-01-01 00:00:00' FROM u",
+            "SELECT tsn AS c FROM t UNION ALL SELECT '2024-01-01 00:00:00' FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT NULL FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT missing FROM u",
             "SELECT x AS c FROM t",

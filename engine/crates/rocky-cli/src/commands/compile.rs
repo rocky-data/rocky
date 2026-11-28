@@ -502,28 +502,12 @@ fn compile_inner(
     {
         return Err(anyhow::Error::new(ModelNotFound(filter.to_string())));
     }
-    // The selection resolves against the project without the refused
-    // models (`E074`), so a term that names one would match nothing. Drop
-    // such terms: their `E074`s are always in scope (#2618). Every other
-    // term, and every other selection error, is kept.
-    let refused_models: std::collections::BTreeSet<&str> = result
+    let refused_models = result
         .diagnostics
         .iter()
-        .filter(|d| &*d.code == diagnostic::E074)
-        .map(|d| d.model.as_str())
-        .collect();
-    let selection = selection.map(|args| {
-        let had_terms = !args.select.is_empty();
-        let mut args = args.clone();
-        args.select
-            .retain(|term| !refused_models.contains(term.as_str()));
-        (args, had_terms)
-    });
-    let selected: Option<std::collections::BTreeSet<String>> = match &selection {
-        // Every `--select` term named a refused model: nothing else is in
-        // scope.
-        Some((args, true)) if args.select.is_empty() => Some(std::collections::BTreeSet::new()),
-        Some((args, _)) if args.is_active() => Some(crate::selection::resolve(
+        .any(|d| &*d.code == diagnostic::E074);
+    let selected: Option<std::collections::BTreeSet<String>> = match selection {
+        Some(args) if args.is_active() => match crate::selection::resolve(
             args,
             &result.project,
             models_dir,
@@ -532,7 +516,22 @@ fn compile_inner(
                 state_path,
                 cache_ttl_override,
             },
-        )?),
+        ) {
+            Ok(set) => Some(set),
+            // The selection resolves against the project without the
+            // refused models (`E074`), so a selector that names one, in any
+            // spelling (`bad`, `bad+`, `name:bad`, a tag), can match nothing.
+            // Report the `E074`s, which are always in scope, and the
+            // compile fails on them (#2618). The selection's own message is
+            // still printed, so a typo is not hidden.
+            Err(error) if refused_models => {
+                tracing::warn!(
+                    "--select could not be resolved while a model is refused (E074): {error:#}"
+                );
+                Some(std::collections::BTreeSet::new())
+            }
+            Err(error) => return Err(error),
+        },
         _ => None,
     };
     let in_scope = |name: &str| {
@@ -3717,8 +3716,9 @@ schema_template = "s"
             std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
         }
         let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
+            // One argv value: the selector parser splits it on whitespace.
             let selection = select.map(|s| crate::selection::SelectionArgs {
-                select: s.split(' ').map(str::to_string).collect(),
+                select: vec![s.to_string()],
                 ..Default::default()
             });
             compile_inner(
@@ -3751,6 +3751,9 @@ schema_template = "s"
             (None, Some("good")),
             (None, Some("bad")),
             (None, Some("good bad")),
+            (None, Some("bad+")),
+            (None, Some("name:bad")),
+            (None, Some("bad nosuch")),
         ] {
             let output = run(filter, select, compile::ParseFailures::RefuseModel)
                 .unwrap_or_else(|e| panic!("{filter:?} {select:?}: {e:#}"));
@@ -3767,14 +3770,10 @@ schema_template = "s"
                 output.diagnostics
             );
         }
-        // A term that names neither a model nor a refused model is still
-        // the selection's own error.
-        let typo = run(
-            None,
-            Some("bad nosuch"),
-            compile::ParseFailures::RefuseModel,
-        )
-        .expect_err("an unknown term is reported");
+        // With no model refused, a selection error is the command's error.
+        std::fs::write(models_dir.join("bad.sql"), "SELECT 2 AS id").unwrap();
+        let typo = run(None, Some("nosuch"), compile::ParseFailures::RefuseModel)
+            .expect_err("an unknown term is reported");
         assert!(format!("{typo:#}").contains("nosuch"), "{typo:#}");
     }
 
