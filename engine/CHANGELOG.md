@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.96.0] — 2026-11-29
+
 ### Security
 
 - Snowflake: an account identifier that would send a request to another host is now refused before any request. The account becomes the host of `https://<account>.snowflakecomputing.com`, so an account such as `evil.example/x?` used to send the bearer token, and on password login the password, to `evil.example`. The account may now hold only ASCII letters, digits, `-`, `_` and `.`, may not start or end with `.` or `-`, may not hold `..`, and is at most 230 bytes (253, the longest host name, less `.snowflakecomputing.com`). Every documented form passes (`myorg-myaccount`, `myorg-my_account`, `xy12345.us-east-1.aws`). The error is the new `AuthError::InvalidAccount`, raised by `Auth::from_config` in every auth mode, and again before each submit, poll, result-partition read, cancel and password login.
