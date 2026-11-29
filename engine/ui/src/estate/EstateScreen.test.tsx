@@ -566,6 +566,16 @@ describe("EstateScreen", () => {
     });
   });
 
+  it("opens the model a ?model= link names, as the catalog links it", async () => {
+    window.history.pushState(null, "", "/ui/estate?model=customer_orders");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      expect(await screen.findByText("SELECT 1 AS id -- customer_orders")).toBeInTheDocument();
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
   it("opens a model's detail under the name the route can serve", async () => {
     render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
     await screen.findByRole("list", { name: "Models in the lineage" });

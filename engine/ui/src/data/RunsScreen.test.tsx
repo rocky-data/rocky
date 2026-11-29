@@ -1,0 +1,175 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HistoryOutput } from "@rocky-types/history";
+import { ApiError } from "../api";
+import { afterTenMinutes } from "../test/noPolling";
+import { run } from "../test/runs";
+import { RunsScreen, rerunCommand, scopeTag } from "./RunsScreen";
+
+const NOW = Date.parse("2026-11-25T23:00:00Z");
+
+const HISTORY: HistoryOutput = {
+  command: "history",
+  version: "1.0.0",
+  count: 3,
+  runs: [
+    run({
+      run_id: "run-20261125-220222-352",
+      started_at: "2026-11-25T22:02:22Z",
+      status: "PartialFailure",
+      models_executed: 3,
+      models: [
+        { model_name: "orders", status: "success", duration_ms: 10, rows_affected: 5 },
+        { model_name: "products", status: "failed", duration_ms: 3, rows_affected: null },
+        { model_name: "customers", status: "success", duration_ms: 12, rows_affected: 7 },
+      ],
+    }),
+    run({
+      run_id: "run-20261125-220221-101",
+      started_at: "2026-11-25T22:02:21Z",
+      pipeline: "reporting",
+      trigger: "Schedule",
+      run_scope: "branch",
+      rocky_branch: "feat",
+      models_executed: 5,
+      duration_ms: 192,
+    }),
+    run({
+      run_id: "run-20261125-220209-781",
+      started_at: "2026-11-25T22:02:09Z",
+      pipeline: null,
+      status: "Failure",
+      models_executed: 1,
+      models: [{ model_name: "fct", status: "failed", duration_ms: 1 }],
+    }),
+  ],
+};
+
+function card(label: string): HTMLElement {
+  return screen.getByText(label, { selector: "div" }).parentElement as HTMLElement;
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("RunsScreen", () => {
+  it("maps each run into the table, newest first", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    const table = await screen.findByRole("table", { name: "Runs" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    const cells = rows.map((row) => within(row).getAllByRole("cell").map((c) => c.textContent));
+    expect([cells[0][0], ...cells[0].slice(2, 5)]).toEqual(["Partly failed", "Manual", "3 · 1 not ok", "82ms"]);
+    expect(cells[0][1]).toMatch(/^ingest/);
+    expect(within(rows[0]).getByRole("button", { name: "Open run run-20261125-220222-352" })).toBeInTheDocument();
+    expect(cells[1][0]).toBe("Succeeded");
+    expect(cells[1][1]).toContain("branch feat");
+    expect(cells[2][0]).toBe("Failed");
+    // A run with no pipeline is a grey dash with its reason, not an empty cell.
+    expect(within(rows[2]).getByRole("img", { name: /no pipeline/ })).toBeInTheDocument();
+  });
+
+  it("names the window in the sentence and on every count", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Of the last 3 runs (all that are recorded): 1 succeeded, 1 partly failed, 1 failed.",
+    );
+    for (const label of ["Succeeded", "Partly failed", "Failed"]) {
+      expect(within(card(label)).getByText("of the last 3 runs (all that are recorded)")).toBeInTheDocument();
+    }
+    expect(within(card("Not production")).getByText("1")).toBeInTheDocument();
+    expect(screen.getByText(/The newest 50 runs/)).toBeInTheDocument();
+  });
+
+  it("says the last 50, not all of history, when the route's cap is reached", async () => {
+    const full: HistoryOutput = {
+      ...HISTORY,
+      count: 50,
+      runs: Array.from({ length: 50 }, (_, i) =>
+        run({ run_id: `run-${String(i).padStart(2, "0")}`, started_at: `2026-11-25T21:${String(i).padStart(2, "0")}:00Z` }),
+      ),
+    };
+    render(<RunsScreen load={async () => full} now={NOW} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Of the last 50 runs: 50 succeeded");
+    expect(screen.getByRole("status")).not.toHaveTextContent("all that are recorded");
+    expect(within(card("Succeeded")).getByText("of the last 50 runs")).toBeInTheDocument();
+  });
+
+  it("opens a run's panel with failed models first, its trace link and its command", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    await screen.findByRole("table", { name: "Runs" });
+    fireEvent.click(screen.getByRole("button", { name: "Open run run-20261125-220222-352" }));
+    const panel = screen.getByRole("complementary", { name: "Run details" });
+    const models = within(within(panel).getByRole("region", { name: "Models of this run" })).getAllByRole("listitem");
+    expect(models.map((li) => li.textContent?.split(/failed|success/)[0])).toEqual(["products", "orders", "customers"]);
+    expect(within(panel).getByText("Models · 2 ok, 1 not ok")).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: "run-20261125-220222-352" })).toHaveAttribute(
+      "href",
+      "/ui/governor/custody/run-20261125-220222-352",
+    );
+    expect(within(panel).getByText("rocky run --pipeline ingest")).toBeInTheDocument();
+    // A missing row count is a dash with its reason.
+    expect(within(panel).getByRole("img", { name: /no row count/ })).toBeInTheDocument();
+  });
+
+  it("offers no command for a run that recorded no pipeline", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    await screen.findByRole("table", { name: "Runs" });
+    fireEvent.click(screen.getByRole("button", { name: "Open run run-20261125-220209-781" }));
+    const panel = screen.getByRole("complementary", { name: "Run details" });
+    expect(within(panel).queryByText(/^rocky run/)).toBeNull();
+    expect(within(panel).getByRole("img", { name: /command that started it is not known/ })).toBeInTheDocument();
+  });
+
+  it("draws no Run or Re-run button: this screen writes nothing", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    await screen.findByRole("table", { name: "Runs" });
+    fireEvent.click(screen.getByRole("button", { name: "Open run run-20261125-220222-352" }));
+    expect(screen.queryByRole("button", { name: /re-?run|run pipeline/i })).toBeNull();
+  });
+
+  it("shows a refused read as the refusal, never as zero runs", async () => {
+    render(
+      <RunsScreen
+        load={async () => {
+          throw new ApiError(503, { code: "engine_busy", message: "state store busy" });
+        }}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("503 engine_busy");
+    expect(screen.queryByText("Succeeded")).toBeNull();
+    expect(screen.queryByText("0")).toBeNull();
+    expect(screen.queryByText("No runs recorded")).toBeNull();
+  });
+
+  it("says the list is incomplete when runs started without a record", async () => {
+    const output: HistoryOutput = {
+      ...HISTORY,
+      unrecorded_runs: [{ run_id: "run-crashed", started_at: "2026-11-25T22:03:00Z", evidence: "run_started", superseded: false }],
+    };
+    render(<RunsScreen load={async () => output} now={NOW} />);
+    expect(await screen.findByText(/1 run started but has no run record/)).toBeInTheDocument();
+  });
+
+  it("reads once and never polls", async () => {
+    const load = vi.fn(async () => HISTORY);
+    await afterTenMinutes(() => render(<RunsScreen load={load} now={NOW} />));
+    expect(screen.getByRole("table", { name: "Runs" })).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("scopeTag and rerunCommand", () => {
+  it("tags only runs that did not write to production", () => {
+    expect(scopeTag(run({ run_scope: "production" }))).toBeNull();
+    expect(scopeTag(run({ run_scope: "shadow" }))).toBe("shadow");
+    expect(scopeTag(run({ run_scope: "unrecorded" }))).toBe("scope not recorded");
+    expect(scopeTag(run({ run_scope: undefined, rocky_branch: "b1" }))).toBe("branch b1");
+  });
+
+  it("repeats the scope a run wrote to", () => {
+    expect(rerunCommand(run({ run_scope: "shadow" }))).toBe("rocky run --pipeline ingest --shadow");
+    expect(rerunCommand(run({ run_scope: "branch", rocky_branch: "feat" }))).toBe(
+      "rocky run --pipeline ingest --branch feat",
+    );
+    expect(rerunCommand(run({ pipeline: null }))).toBeNull();
+  });
+});

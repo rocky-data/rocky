@@ -24,6 +24,7 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
+import { modelFromSearch } from "../router";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
 import { type Resource, useResource } from "./useResource";
@@ -98,7 +99,8 @@ export function EstateScreen({
   const runs = useResource(loaders.runs, [loaders], refreshMs);
   const schedule = useResource(loaders.schedule, [loaders], refreshMs);
   const spool = useResource(loaders.spool, [loaders], refreshMs);
-  const [selected, setSelected] = useState<string | null>(null);
+  // A link from another screen (the catalog) names the model to open.
+  const [selected, setSelected] = useState<string | null>(() => modelFromSearch(window.location.search));
   // Bumped by Refresh, so an open model's detail is read again too.
   const [generation, setGeneration] = useState(0);
 
