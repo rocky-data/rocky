@@ -12,7 +12,7 @@
 
 `rocky test` runs a `[[test]]` on DuckDB, whatever the model's target is. Since #2764 each result for a non-DuckDB target carries a `dialect` notice, and `--strict-dialect` refuses those tests. A user with a Snowflake, BigQuery or Databricks project now has two choices: a result that may be wrong, or no result.
 
-This ADR defines a third: a local result that is known to match the target, for a limited set of SQL. Everything outside the set reads "not verified".
+This ADR defines a third: a local result that is known to match the target, for a limited set of SQL. Everything outside the set reads "unverified".
 
 ### What is already true in-tree
 
@@ -61,7 +61,7 @@ It does not say that the model is correct, that upstream models are correct, or 
 
 ### 1. A fail-closed gate, not a translator
 
-Phase 1 runs the **same SQL** it runs today. It adds a gate that reads the SQL and the types and answers `verified` or `not_verified` with reasons. No SQL is rewritten.
+The test runs the **same SQL** it runs today. The change adds a gate that reads the SQL and the types and answers `verified` or `unverified` with reasons. No SQL is rewritten.
 
 ```
  compiled test SQL + typed inputs + target
@@ -69,29 +69,29 @@ Phase 1 runs the **same SQL** it runs today. It adds a gate that reads the SQL a
           ▼
    lex check ──▶ parse ──▶ typed walk ──▶ every node on the target's list?
       │            │           │                 │
-      └────────────┴───────────┴──── any "no" ───┴──▶ not_verified (reason)
+      └────────────┴───────────┴──── any "no" ───┴──▶ unverified (reason)
                                                  │
                                                 yes ──▶ verified
 ```
 
-Rewrites (Phase 3) come later. Each rewrite rule is a list entry of its own, with its own differential cases.
+Rewrites (Phase 4) come later. Each rewrite rule is a list entry of its own, with its own differential cases.
 
 ### 2. What the gate checks
 
 1. **Text.** The three readers (Rocky's parser, DuckDB, the warehouse) must read the same tokens. The gate accepts a restricted token set and refuses the rest. Candidates to refuse: double-quoted and backtick-quoted tokens, backslashes in string literals, `//` and `#`, and comments in non-standard forms.
 2. **Every AST node.** The walk is an exhaustive `match` with no `_ =>` arm, over statements, query clauses, table factors, join kinds, expressions, operators and literals. A new `sqlparser` variant must fail the build, not pass the gate.
-3. **Types.** A list entry is keyed by construct, operand types and target dialect. A function name alone is never an entry. Any operand of `Unknown` type gives `not_verified`.
+3. **Types.** A list entry is keyed by construct, operand types and target dialect. A function name alone is never an entry. Any operand of `Unknown` type gives `unverified`.
 4. **Names.** Output and input column names that differ only by case are refused. So is any name whose meaning depends on quoting.
-5. **What is executed.** The gate reads the SQL the runner sends to DuckDB, after macro expansion and `local_test_sql`. Project UDFs are `not_verified` in v1. `time_interval` models and models with an incremental placeholder are `not_verified` in v1, because the test SQL differs from the production statement. An ephemeral upstream is mocked by its fixture, and the claim covers only the model under test.
+5. **What is executed.** The gate reads the SQL the runner sends to DuckDB, after macro expansion and `local_test_sql`. Project UDFs are `unverified` in v1. `time_interval` models and models with an incremental placeholder are `unverified` in v1, because the test SQL differs from the production statement. An ephemeral upstream is mocked by its fixture, and the claim covers only the model under test.
 
 The existing typechecker cannot supply item 3: most expression types are `Unknown` on a model's columns (see ADR-TYPES). The gate needs its own derivation over the listed constructs, which returns a type only when it can justify it. It must not change `ModelIr::typed_columns` or any diagnostic. This is the largest single piece of work here.
 
 ### 3. Typed inputs and a typed comparison
 
-A test is `not_verified` unless every input column the model reads has a declared type.
+A test is `unverified` unless every input column the model reads has a declared type.
 
 - Source of the type, in order: a type declared on the fixture, in the target's type names; else the schema cache for that upstream; else none. A type string is read by the ADR-TYPES §5 rule. No second type map is added.
-- A fixture type that disagrees with the schema cache is reported, and the test is `not_verified`.
+- A fixture type that disagrees with the schema cache is reported, and the test is `unverified`.
 - The fixture table is created with those types, and each value is checked to round-trip. A decimal written as a TOML float is refused if the float cannot carry it.
 - `expect` values are cast to the output column's derived type before comparison. `NULL` equals `NULL`.
 - v1 refuses floating-point inputs and outputs, time-zone-aware timestamps, and `expect.ordered`. An ordered claim needs a total order, which needs a check of its own.
@@ -121,12 +121,15 @@ Mutation rule: for each gate refusal there is a test that fails if the refusal i
 ### 6. Output and flags
 
 - `dialect` keeps its three `status` values. No new enum variant (widening an engine enum breaks a released SDK).
-- `UnitTestDialect` gains one optional field, `equivalence`: `{ verdict: "verified" | "not_verified", reasons: [...], evidence_date }`. It is absent when no list exists for the target. This needs the codegen cascade (`just codegen`, fixtures).
+- `UnitTestDialect` gains one optional field, `equivalence`: `{ verdict: "verified" | "unverified", reasons: [...], evidence_date }`. It is absent when no list exists for the target. This needs the codegen cascade (`just codegen`, fixtures).
 - A DuckDB-only model: unchanged, no gate.
 - `multiple_targets`: `verified` only if verified for every target.
 - `unresolved_target` and adapters with no list: never `verified`.
 - `rocky test` default: unchanged. The test runs and is marked; the verdict is added.
-- A new opt-in flag refuses `not_verified` tests and lets `verified` ones run. `--strict-dialect` keeps its meaning (refuse every non-DuckDB test), so a list defect cannot turn an existing refusal into a pass (Open question Q2).
+- The verdict has two values only. Adding a third later would widen an enum. The names follow `IntentVerdict` (`unverified`).
+- A new opt-in flag, `--strict-equivalence` (MCP argument `strict_equivalence`), conflicts with `--declarative` and `--strict-dialect`. It refuses every test that carries a `dialect` notice and is not `verified`, including one with no `equivalence` field and one with an unresolved target. DuckDB-only tests run. Its help says it is weaker than `--strict-dialect`.
+- `--strict-dialect` keeps its meaning (refuse every non-DuckDB test), so a list defect cannot turn an existing refusal into a pass (Open question Q2).
+- `rocky ci` runs no `[[test]]` blocks today, so it gets no verdict and no flag. Adding unit tests to `rocky ci` is outside this ADR.
 - The MCP `test` tool and `rocky fulfill` carry the verdict through `test_output` (see #2765).
 
 ---
@@ -145,11 +148,12 @@ Mutation rule: for each gate refusal there is a test that fails if the refusal i
 | Phase | Content | Size |
 |---|---|---|
 | 0 | Fixture types, typed fixture and `expect` tables | M |
-| 1 | Gate with an empty list (all `not_verified`, with reasons), output field | M |
-| 2 | Suite for the first warehouse, v1 list, opt-in flag | L |
-| 3 | Rewrite rules, one per construct; more entries; second warehouse | per item |
+| 1 | Harness that runs a model with its fixtures on the first warehouse. The suite needs it, and a warehouse-executed test mode would reuse it | M |
+| 2 | Gate with an empty list (all `unverified`, with reasons), output field | M |
+| 3 | Suite for the first warehouse, v1 list, `--strict-equivalence` | L |
+| 4 | Rewrite rules, one per construct; more entries; second warehouse | per item |
 
-Phase 1 on its own tells users why their SQL cannot be checked. Counting those reasons over real projects orders Phase 2 and 3.
+Phase 2 on its own tells users why their SQL cannot be checked. Counting those reasons over real projects orders Phases 3 and 4.
 
 ---
 
@@ -159,7 +163,7 @@ Phase 1 on its own tells users why their SQL cannot be checked. Counting those r
 
 **Use or extend `transpile.rs`.** Rejected. Text replacement cannot see types, and a translation is not evidence of equal behaviour.
 
-**A third-party transpiler.** Rejected for the same reason. It could propose rewrites in Phase 3, each still checked by the suite.
+**A third-party transpiler.** Rejected for the same reason. It could propose rewrites in Phase 4, each still checked by the suite.
 
 **A list of functions and types only** (the issue's wording). Rejected: see the table above.
 
@@ -176,16 +180,16 @@ Phase 1 on its own tells users why their SQL cannot be checked. Counting those r
 
 ## Open questions for ratification
 
-| # | Question | Recommendation |
-|---|---|---|
-| Q1 | Build the local gate first, or warehouse-executed unit tests first? | Warehouse-executed first if users have credentials where they test; it gives exact answers sooner. The local gate if credential-less CI is the goal. |
-| Q2 | What happens to a `not_verified` test? | Default runs and marks, as today. A new opt-in flag refuses. The issue's wording ("run only when provably the same") would instead stop running them by default. |
-| Q3 | Which warehouse first? | The one with a standing test account that can be re-run before releases. |
-| Q4 | Say "verified" with a date, or "proven"? | "Verified". |
+| # | Question | Recommendation | Decides |
+|---|---|---|---|
+| Q1 | Warehouse-executed unit tests, the local gate, or both, and in what order? | Typed fixtures (Phase 0), then the warehouse harness, then the local gate. Offering warehouse execution as a `rocky test` mode is a separate decision. | Maintainer for the mode; the build order is an agent call. |
+| Q2 | What happens to an `unverified` test? | Default runs and marks, as today. `--strict-equivalence` refuses. The issue's wording ("run only when provably the same") would instead stop running them by default. | Maintainer |
+| Q3 | Which warehouse first? | Databricks. Rocky already parses all SQL with `DatabricksDialect`, so the "same tokens" rule (§2) is cheapest there. Its suite runs every case with ANSI mode on and off. | Agent |
+| Q4 | Say "verified" with a date, or "proven"? | "Verified", with the negative value `unverified`. | Maintainer |
 
 ## Least confident about
 
-That the v1 list covers enough real models to be worth the gate and the typed derivation. No corpus was measured. Phase 1's reason counts, or a run of the walk over a corpus before Phase 2, would settle it.
+That the v1 list covers enough real models to be worth the gate and the typed derivation. No corpus was measured. Phase 2's reason counts, or a run of the walk over a corpus before Phase 3, would settle it. It is also unknown whether users have warehouse credentials where they run `rocky test`.
 
 ## Most important thing possibly missed
 
