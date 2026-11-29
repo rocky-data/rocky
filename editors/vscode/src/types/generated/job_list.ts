@@ -34,7 +34,7 @@ export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelle
  */
 export interface JobListOutput {
   /**
-   * `true` when the durable job table was read. `false` when another process held the state store (a `rocky run` holds it for its whole run): `jobs` then holds only what this server process has in memory, which includes every job it can cancel, and other jobs are unknown.
+   * `true` when the durable job table was read whole. `false` when another process held the state store (a `rocky run` holds it for its whole run), or when a durable record did not decode and was left out. `jobs` then still holds every job this server process can cancel, and other jobs are unknown.
    */
   complete: boolean;
   /**

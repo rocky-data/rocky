@@ -270,7 +270,7 @@ The page never passes `--dry-run`, because that still writes an applicable plan.
 
 ### Jobs in the corner
 
-Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts the jobs this browser tab started, plus the jobs this server process was running when the page loaded. The page reads that list once, from `GET /api/v1/jobs`. A job started in another tab after that is not counted. While the page reads the list, or if it cannot, the top bar says "Running jobs unknown", never that no job runs. While a run holds the state store, the server lists only the jobs it can cancel: the page brings those back and the top bar says "Other jobs unknown".
+Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts the jobs this browser tab started, plus the jobs this server process was running when the page read its job list, from `GET /api/v1/jobs`. It does not count a job another process runs, such as a scheduled run, or a job started in another tab after that read. While the page reads the list, or if it cannot, the top bar says "Running jobs unknown", never that no job runs. While a run holds the state store, the server lists only the jobs it can cancel: the page brings those back and the top bar says "Other jobs unknown". After a failed or partial read, the page reads the list again each time a job it follows ends. It never reads the list on a timer.
 
 | The job | Its card |
 |---|---|

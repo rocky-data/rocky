@@ -11819,7 +11819,7 @@
         "description": "The jobs `rocky serve` knows (`GET /api/v1/jobs`), newest first.\n\nEvery job in flight, plus the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones. Each entry is the [`JobStatus`] `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way.",
         "properties": {
           "complete": {
-            "description": "`true` when the durable job table was read. `false` when another process held the state store (a `rocky run` holds it for its whole run): `jobs` then holds only what this server process has in memory, which includes every job it can cancel, and other jobs are unknown.",
+            "description": "`true` when the durable job table was read whole. `false` when another process held the state store (a `rocky run` holds it for its whole run), or when a durable record did not decode and was left out. `jobs` then still holds every job this server process can cancel, and other jobs are unknown.",
             "type": "boolean"
           },
           "jobs": {
@@ -30447,7 +30447,7 @@
     },
     "/api/v1/jobs": {
       "get": {
-        "description": "The jobs this server knows, newest `submitted_at` first: every job in flight, plus the 50 newest finished ones. Each entry is the status `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in flight that this server process runs carries `terminates_delivered`, so its presence says the job can be cancelled here. When another process holds the state store (a `rocky run` holds it for its whole run), the list answers from this process's memory with `complete: false`: every job it can cancel is listed, and other jobs are unknown. Read-only.",
+        "description": "The jobs this server knows, newest `submitted_at` first: every job in flight, plus the 50 newest finished ones. Each entry is the status `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in flight that this server process runs carries `terminates_delivered`, so its presence says the job can be cancelled here. When another process holds the state store (a `rocky run` holds it for its whole run), the list answers from this process's memory with `complete: false`: every job it can cancel is listed, and other jobs are unknown. A durable record that does not decode is left out, and the list also says `complete: false`. Read-only.",
         "operationId": "listJobs",
         "responses": {
           "200": {

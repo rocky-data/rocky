@@ -5083,20 +5083,23 @@ impl StateStore {
     /// Two passes, like [`Self::list_runs`]. The first decodes only each
     /// row's ordering key ([`JobOrderKey`]), so a record's embedded `result`
     /// is walked but never materialized. The second decodes only the rows
-    /// kept. A row that does not decode is skipped with a warning, so one
-    /// damaged record does not make the list unreadable.
+    /// kept. A row that does not decode is skipped with a warning and counted
+    /// in [`RecentJobs::skipped`]. One damaged record does not make the list
+    /// unreadable, and the caller can still say the list is partial.
     ///
     /// The `JOBS` table is never pruned, so pass one is O(rows) over the
     /// server's whole job history.
-    pub fn list_recent_jobs(&self, finished_limit: usize) -> Result<Vec<PersistedJob>, StateError> {
+    pub fn list_recent_jobs(&self, finished_limit: usize) -> Result<RecentJobs, StateError> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(JOBS)?;
         let mut keys: Vec<(String, JobOrderKey)> = Vec::new();
+        let mut skipped = 0;
         for entry in table.iter()? {
             let (key, value) = entry?;
             match serde_json::from_slice::<JobOrderKey>(value.value()) {
                 Ok(order) => keys.push((key.value().to_string(), order)),
                 Err(error) => {
+                    skipped += 1;
                     tracing::warn!(job_id = key.value(), %error, "skipped an unreadable job record");
                 }
             }
@@ -5112,13 +5115,24 @@ impl StateStore {
                 match serde_json::from_slice(value.value()) {
                     Ok(job) => jobs.push(job),
                     Err(error) => {
+                        skipped += 1;
                         tracing::warn!(job_id = %job_id, %error, "skipped an unreadable job record");
                     }
                 }
             }
         }
-        Ok(jobs)
+        Ok(RecentJobs { jobs, skipped })
     }
+}
+
+/// What [`StateStore::list_recent_jobs`] read.
+#[derive(Debug)]
+pub struct RecentJobs {
+    /// The kept records, newest first.
+    pub jobs: Vec<PersistedJob>,
+    /// How many rows did not decode and were left out. A skipped row may be
+    /// a job the list should show, so a nonzero count makes the list partial.
+    pub skipped: usize,
 }
 
 /// Just enough of a [`PersistedJob`] to order it and tell whether it is in
@@ -8339,6 +8353,19 @@ impl StateStore {
         {
             let mut table = txn.open_table(RUN_HISTORY)?;
             table.insert(key, b"{not valid run record json".as_slice())?;
+        }
+        self.commit_write(txn)?;
+        Ok(())
+    }
+
+    /// Test-only: write a byte blob under a `jobs` key that is not valid
+    /// `PersistedJob` JSON, to prove the job list skips it and says so.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_corrupt_job_row(&self, job_id: &str) -> Result<(), StateError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(JOBS)?;
+            table.insert(job_id, b"{not valid job json".as_slice())?;
         }
         self.commit_write(txn)?;
         Ok(())
@@ -12591,13 +12618,23 @@ mod tests {
         let ids = |jobs: Vec<PersistedJob>| -> Vec<String> {
             jobs.into_iter().map(|job| job.job_id).collect()
         };
+        let two = store.list_recent_jobs(2).unwrap();
         assert_eq!(
-            ids(store.list_recent_jobs(2).unwrap()),
+            two.skipped, 2,
+            "the two rows whose ordering key is unreadable"
+        );
+        assert_eq!(
+            ids(two.jobs),
             ["queued", "done-3", "done-2", "old-running"],
             "two finished jobs, both in-flight ones"
         );
+        let ten = store.list_recent_jobs(10).unwrap();
         assert_eq!(
-            ids(store.list_recent_jobs(10).unwrap()),
+            ten.skipped, 3,
+            "and the kept row whose full record is unreadable"
+        );
+        assert_eq!(
+            ids(ten.jobs),
             [
                 "queued",
                 "done-3",
@@ -12608,15 +12645,22 @@ mod tests {
             ],
         );
         assert_eq!(
-            ids(store.list_recent_jobs(0).unwrap()),
+            ids(store.list_recent_jobs(0).unwrap().jobs),
             ["queued", "old-running"],
         );
-        let full = store.list_recent_jobs(1).unwrap();
+        let full = store.list_recent_jobs(1).unwrap().jobs;
         assert_eq!(
             full[1].result,
             Some(serde_json::json!({ "big": "x".repeat(64) })),
             "a kept record comes back whole"
         );
+
+        let clean_dir = tempfile::tempdir().unwrap();
+        let clean = StateStore::open(&clean_dir.path().join("state.redb")).unwrap();
+        clean
+            .record_job(&job("only", "running", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        assert_eq!(clean.list_recent_jobs(5).unwrap().skipped, 0);
     }
 
     #[cfg(unix)]

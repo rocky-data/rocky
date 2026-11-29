@@ -249,6 +249,7 @@ export class JobStore {
   private disposed = false;
   private list: JobRecord[] = [];
   private listed: JobListRead = "unread";
+  private listClient: JobListClient | null = null;
 
   constructor(
     private readonly pollMs: number = JOB_POLL_MS,
@@ -281,10 +282,29 @@ export class JobStore {
    * Read the engine's job list once, and follow every job in it that this
    * engine process runs and the store does not follow yet: after a reload,
    * a running job comes back with its Cancel step. Finished jobs are not
-   * shown again. A later call does nothing; a failed read stays failed.
+   * shown again. A later call does nothing. A failed or partial read is read
+   * again only when a job the store follows ends (see `rereadList`), never
+   * on a timer.
    */
   adopt(client: JobListClient): void {
     if (this.disposed || this.listed !== "unread") return;
+    this.listClient = client;
+    this.readList(client);
+  }
+
+  /**
+   * After a failed or partial list read, read the list again, once, because
+   * a followed job ended: the busy store may be free now. Nothing else
+   * triggers a read, so the page adds no polling.
+   */
+  private rereadList(): void {
+    const client = this.listClient;
+    if (this.disposed || client === null) return;
+    if (this.listed !== "failed" && this.listed !== "partial") return;
+    this.readList(client);
+  }
+
+  private readList(client: JobListClient): void {
     this.setListed("reading");
     client
       .list()
@@ -506,11 +526,14 @@ export class JobStore {
           }
           if (job.state === "running" || job.state === "queued") {
             // The engine's own count: it also covers a cancel answer the page lost.
+            // The count only grows, so a read sent before a cancel that lands
+            // after it never steps the card back.
             const terminates = job.terminates_delivered;
-            if (terminates != null && terminates !== this.records.get(key)?.terminates) {
+            const known = this.records.get(key)?.terminates ?? 0;
+            if (terminates != null && terminates > known) {
               this.update(key, (record) => ({
                 ...record,
-                terminates,
+                terminates: Math.max(record.terminates, terminates),
                 stopping: record.stopping || terminates >= 1,
               }));
             }
@@ -520,6 +543,7 @@ export class JobStore {
           this.update(key, (record) => ({ ...record, view: { kind: "done", job }, cancel: { kind: "idle" } }));
           if (job.state === "succeeded") this.closeLater(key);
           for (const listener of [...(this.doneListeners.get(key) ?? [])]) listener(job);
+          this.rereadList();
         })
         .catch((error: unknown) => {
           if (this.disposed) return;

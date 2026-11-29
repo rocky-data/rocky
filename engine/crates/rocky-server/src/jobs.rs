@@ -195,8 +195,8 @@ impl JobCancels {
     }
 
     /// Ask the job's task to signal its child: a terminate until two have
-    /// been delivered, a kill after that. Call [`delivered`](Self::delivered) when
-    /// the task answers `true`.
+    /// been delivered, a kill after that. The job's task counts each signal it
+    /// delivers through its [`DeliveryRecorder`] (see [`recorder`](Self::recorder)).
     pub fn request(&self, job_id: &str) -> CancelRequest {
         let slots = self.slots.lock().expect("job cancels mutex poisoned");
         let Some(slot) = slots.get(job_id) else {
@@ -363,8 +363,10 @@ pub const DEFAULT_JOB_CACHE_CAPACITY: usize = 512;
 /// - **A miss costs a redb read, never an answer.** `GET /api/v1/jobs/{id}`
 ///   falls through to the durable `jobs` table on a miss and builds its response
 ///   from the same record type, so an evicted job answers exactly as a cached
-///   one does. Nothing else reads this cache: the startup interrupted-job sweep
-///   and the run-history surfaces read the durable table directly. That read is
+///   one does. `GET /api/v1/jobs` also reads this cache, through
+///   [`recent`](Self::recent) and [`get`](Self::get), and never warms it. The
+///   startup interrupted-job sweep and the run-history surfaces read the
+///   durable table directly. The durable read is
 ///   an ordinary state-store read, so it can also answer the retryable
 ///   `503 engine_busy` under lock contention where a cached hit could not —
 ///   already true of any read after a restart, and out of the way of the poll

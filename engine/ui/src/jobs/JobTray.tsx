@@ -91,8 +91,9 @@ function ranFor(record: JobRecord): string | null {
 
 /**
  * "N jobs running", in the top bar while any job the tray follows is in
- * flight: the jobs this tab started, and those the engine's list had running
- * when the page loaded. A job started elsewhere after that is not counted.
+ * flight: the jobs this tab started, and the jobs this engine process was
+ * running when the page read its job list. A job another process runs, and
+ * a job started in another tab after that read, are not counted.
  * If the list could not be read, it says so: no count is not "no jobs".
  */
 export function RunningJobs() {
@@ -118,7 +119,7 @@ function RunningJobsCount({ store }: { store: JobStore }) {
       {count > 0 && (
         <span
           role="status"
-          title="Jobs started in this tab, and those running on the engine when the page loaded. A job started elsewhere after that is not counted."
+          title="Jobs started in this tab, and jobs this engine process was running when the page read its job list. Not counted: jobs another process runs, such as a scheduled run, and jobs started in another tab after that read."
           className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
         >
           <span

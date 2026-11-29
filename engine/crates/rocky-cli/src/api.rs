@@ -6186,10 +6186,15 @@ async fn get_job(
 /// A store another process holds (a `rocky run` holds it for its whole run)
 /// answers from this process's cache alone, with `complete: false`. Every job
 /// this process can cancel is in the cache from submission, so it is never
-/// missing. Only a durable read that succeeded makes `complete: true`, so an
-/// unread store never reads as "no other jobs". An absent store is read as
-/// empty: `open_read_only_or_empty` tells an absent file from an unreadable
-/// one (`classify_not_found`), so no `exists()` probe decides it here.
+/// missing. Only a durable read that succeeded and skipped no unreadable row
+/// makes `complete: true`, so an unread store or a damaged row never reads as
+/// "no other jobs". An absent store is read as empty: the open tells an
+/// absent file from an unreadable one (`classify_not_found`), so no
+/// `exists()` probe decides it here.
+///
+/// The store opens through the request-scoped funnel (`with_store`), with
+/// the same small cache budget as the run history: the `JOBS` table is never
+/// pruned, and its scan must not grow the page cache to redb's default.
 async fn list_jobs(
     State(state): State<Arc<ServerState>>,
 ) -> Result<PrettyJson<JobListOutput>, ApiError> {
@@ -6197,14 +6202,19 @@ async fn list_jobs(
 
     let state_path = state_path_for(&state);
     let read = store_read(&state, move || {
-        let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
-        store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)
+        crate::commands::with_request_scoped_store(&state_path, |store| {
+            Ok(store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)?)
+        })
     })
     .await?;
     let (durable, complete) = match read {
-        Ok(durable) => (durable, true),
-        Err(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => (Vec::new(), false),
-        Err(e) => return Err(map_state_err(anyhow::Error::from(e), &state)),
+        Ok(recent) => (recent.jobs, recent.skipped == 0),
+        Err(e) => match e.downcast_ref::<StateError>() {
+            Some(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => {
+                (Vec::new(), false)
+            }
+            _ => return Err(map_state_err(e, &state)),
+        },
     };
 
     let mut records: std::collections::HashMap<String, PersistedJob> =
@@ -14178,6 +14188,43 @@ mod tests {
         let mut ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["job_cached", "job_durable"]);
+    }
+
+    /// A durable row that does not decode is left out, and the list says it
+    /// is partial: the skipped row may be a job the reader should see. The
+    /// read goes through the request-scoped funnel, once.
+    #[tokio::test]
+    async fn list_jobs_with_an_unreadable_row_says_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        {
+            let store = rocky_core::state::StateStore::open(&path).unwrap();
+            store
+                .record_job(&persisted_job("job_durable", "succeeded"))
+                .unwrap();
+            store.insert_corrupt_job_row("job_damaged").unwrap();
+        }
+        let state = pinned_server(models_dir, None, &path);
+
+        let before = crate::commands::open_probe::budgets_for(&path).len();
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("a damaged row must not fail the list"));
+        let opens = crate::commands::open_probe::budgets_for(&path);
+        assert_eq!(
+            opens.len(),
+            before + 1,
+            "the list opened the store off the funnel"
+        );
+        assert_eq!(
+            opens.last(),
+            Some(&crate::commands::StoreBudget::RequestScoped)
+        );
+        assert!(!list.complete, "a skipped row must not read as complete");
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["job_durable"]);
     }
 
     /// The restart contract: a job persisted as `running` by a sidecar that

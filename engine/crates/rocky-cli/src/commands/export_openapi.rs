@@ -1074,7 +1074,8 @@ fn route_table() -> Vec<Route> {
                  presence says the job can be cancelled here. When another process holds the \
                  state store (a `rocky run` holds it for its whole run), the list answers from \
                  this process's memory with `complete: false`: every job it can cancel is \
-                 listed, and other jobs are unknown. Read-only.",
+                 listed, and other jobs are unknown. A durable record that does not decode \
+                 is left out, and the list also says `complete: false`. Read-only.",
             path_params: &[],
             query_params: &[],
             header_params: &[],

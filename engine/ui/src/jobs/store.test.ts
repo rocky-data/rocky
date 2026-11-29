@@ -479,7 +479,38 @@ describe("JobStore.adopt", () => {
     store.dispose();
   });
 
-  it("keeps a failed list read failed, and never reads it again", async () => {
+  it("reads a partial or failed list again once a followed job ends, and not before", async () => {
+    let state: JobState = "running";
+    let complete = false;
+    const client = lister([], () => job("run", state));
+    client.list = vi.fn(async () => ({ jobs: [], complete }));
+    client.submit = vi.fn(async () => ({ job_id: "job_1" }));
+    const store = new JobStore(2, 60_000);
+    store.adopt(client);
+    await until(() => store.listRead() === "partial");
+    store.start("run", "run", "Run", client);
+    await until(() => (client.status as ReturnType<typeof vi.fn>).mock.calls.length >= 3);
+    expect(client.list).toHaveBeenCalledTimes(1);
+    complete = true;
+    state = "succeeded";
+    await until(() => store.listRead() === "read");
+    expect(client.list).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+
+  it("does not read a complete list again when a followed job ends", async () => {
+    const client = lister([], () => job("run", "succeeded"));
+    client.submit = vi.fn(async () => ({ job_id: "job_1" }));
+    const store = new JobStore(2, 60_000);
+    store.adopt(client);
+    await until(() => store.listRead() === "read");
+    store.start("run", "run", "Run", client);
+    await until(() => store.get("run")?.view.kind === "done");
+    expect(client.list).toHaveBeenCalledTimes(1);
+    store.dispose();
+  });
+
+  it("keeps a failed list read failed, and never reads it again on its own", async () => {
     const client = lister([], (id) => job("run", "running", id));
     client.list = vi.fn(async () => {
       throw new TypeError("Failed to fetch");
@@ -573,6 +604,33 @@ describe("JobStore terminate count", () => {
     expect(store.get("run")?.stopping).toBe(true);
     terminates = 2;
     await until(() => store.get("run")?.terminates === 2);
+    store.dispose();
+  });
+
+  it("never steps the count back when a read sent before a cancel lands after it", async () => {
+    const held: Array<(value: JobStatus) => void> = [];
+    const client: JobClient = {
+      submit: vi.fn(async () => ({ job_id: "job_1" })),
+      status: vi.fn(
+        () =>
+          new Promise<JobStatus>((resolve) => {
+            held.push(resolve);
+          }),
+      ),
+      cancel: vi.fn(async () => ({ job_id: "job_1", signal: "terminate" as const, terminates_delivered: 1 })),
+    };
+    const store = new JobStore(2, 60_000);
+    store.start("run", "run", "Run", client);
+    await until(() => store.get("run")?.view.kind === "running" && held.length === 1);
+    // The read is in flight. The cancel goes out and its answer lands first.
+    store.cancel("run");
+    await until(() => store.get("run")?.cancel.kind === "sent");
+    expect(store.get("run")?.terminates).toBe(1);
+    // Now the older read answers, with the count from before the cancel.
+    held[0]({ ...job("run", "running"), terminates_delivered: 0 });
+    await until(() => held.length === 2);
+    expect(store.get("run")?.terminates).toBe(1);
+    expect(store.get("run")?.stopping).toBe(true);
     store.dispose();
   });
 });
