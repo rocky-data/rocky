@@ -3733,7 +3733,9 @@ pub(crate) struct PromoteTestEvidence {
 /// a long one, but wrote the model first, does not hide the long run's
 /// failure. On a tie, tested evidence wins over untested. A successful
 /// execution is a build only when it names the model in `output_target`, so a
-/// replication copy of a same-named table is not.
+/// replication copy of a same-named table is not. A successful content-addressed
+/// pointer reuse (`reused_from_run_id`) is not a build either: it leaves the
+/// model's evidence as it was (#2632).
 ///
 /// A run that did not touch a model (another model, another pipeline)
 /// leaves that model's evidence as it was.
@@ -3795,7 +3797,11 @@ pub(crate) fn assess_branch_test_evidence(
                 .models_executed
                 .iter()
                 .filter(|e| e.rocky_model_name() == model)
-                .filter(|e| e.status != "success" || e.output_target.is_some())
+                .filter(|e| {
+                    // A pointer reuse built nothing (#2632).
+                    e.status != "success"
+                        || (e.output_target.is_some() && e.reused_from_run_id.is_none())
+                })
                 .collect();
             let written_at = execs.iter().map(|e| e.finished_at).max();
             let results: Vec<_> = run
@@ -3870,11 +3876,14 @@ pub(crate) fn assess_branch_test_evidence(
 /// `--all` has no transformation pipeline of its own).
 ///
 /// Models whose strategy is `content_addressed` (#2632) or `ephemeral` are
-/// left out. The run never evaluates their `[[tests]]`, so they can never
+/// left out of the names. The run never evaluates their `[[tests]]`, so they can never
 /// leave a test result.
 /// Counting them would refuse every promote with no way to cure it.
 ///
-/// Returns the names, a gap, and a notice. The gap is set when some models
+/// The `content_addressed` ones are named in a notice of their own, which only
+/// warns: they are not tested.
+///
+/// Returns the names, a gap, and the notices. The gap is set when some models
 /// could not be loaded, or when the `--models` path cannot be read. The
 /// caller refuses the promote on the gap, unless `--allow-failing-tests`, so
 /// a load failure never reads as "no tested models". The notice is set when
@@ -3887,7 +3896,7 @@ fn models_with_error_tests(
 ) -> (
     std::collections::BTreeSet<String>,
     Option<String>,
-    Option<String>,
+    Vec<String>,
 ) {
     fn runs_tests(strategy: &rocky_core::models::StrategyConfig) -> bool {
         use rocky_core::models::StrategyConfig;
@@ -3911,19 +3920,32 @@ fn models_with_error_tests(
             | StrategyConfig::Snapshot { .. } => true,
         }
     }
-    fn error_tested(models: Vec<rocky_core::models::Model>) -> impl Iterator<Item = String> {
-        models
-            .into_iter()
-            .filter(|m| runs_tests(&m.config.strategy))
-            .filter(|m| {
-                m.config
-                    .tests
-                    .iter()
-                    .any(|t| matches!(t.severity, rocky_core::tests::TestSeverity::Error))
-            })
-            .map(|m| m.config.name)
+    fn add_error_tested(
+        models: Vec<rocky_core::models::Model>,
+        names: &mut std::collections::BTreeSet<String>,
+        content_addressed: &mut std::collections::BTreeSet<String>,
+    ) {
+        for m in models {
+            if !m
+                .config
+                .tests
+                .iter()
+                .any(|t| matches!(t.severity, rocky_core::tests::TestSeverity::Error))
+            {
+                continue;
+            }
+            if runs_tests(&m.config.strategy) {
+                names.insert(m.config.name);
+            } else if matches!(
+                m.config.strategy,
+                rocky_core::models::StrategyConfig::ContentAddressed { .. }
+            ) {
+                content_addressed.insert(m.config.name);
+            }
+        }
     }
     let mut names = std::collections::BTreeSet::new();
+    let mut content_addressed = std::collections::BTreeSet::new();
     let mut problems = Vec::new();
     let mut missing = Vec::new();
     match crate::models_loader::load_transformation_models(config_path, cfg) {
@@ -3934,9 +3956,11 @@ fn models_with_error_tests(
                     dir.display()
                 ));
             }
-            names.extend(error_tested(crate::models_loader::union_by_model_name(
-                &loaded.by_pipeline,
-            )));
+            add_error_tested(
+                crate::models_loader::union_by_model_name(&loaded.by_pipeline),
+                &mut names,
+                &mut content_addressed,
+            );
         }
         Err(e) => problems.push(format!("the models could not be loaded ({e:#})")),
     }
@@ -3955,7 +3979,7 @@ fn models_with_error_tests(
         },
         Ok(true) if models_dir.is_dir() => {
             match rocky_core::models::load_models_from_dir(models_dir, None) {
-                Ok(models) => names.extend(error_tested(models)),
+                Ok(models) => add_error_tested(models, &mut names, &mut content_addressed),
                 Err(e) => problems.push(format!(
                     "--models {} could not be loaded ({e})",
                     models_dir.display()
@@ -3977,13 +4001,22 @@ fn models_with_error_tests(
             problems.join("; ")
         )
     });
-    let notice = (!missing.is_empty()).then(|| {
-        format!(
+    let mut notices = Vec::new();
+    if !missing.is_empty() {
+        notices.push(format!(
             "{}, so its models were not checked for test evidence",
             missing.join("; ")
-        )
-    });
-    (names, gap, notice)
+        ));
+    }
+    if !content_addressed.is_empty() {
+        notices.push(format!(
+            "model(s) that declare error-severity tests use the `content_addressed` \
+             strategy and are not tested: {}. `rocky run --tests` does not run their \
+             `[[tests]]`",
+            content_addressed.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    (names, gap, notices)
 }
 
 /// The branch's test evidence for a promote, from the runs this state store
@@ -4200,7 +4233,7 @@ pub(crate) async fn build_promote_plan_inner(
                     | rocky_core::state::RunStatus::SkippedInFlight
             )
     })?;
-    let (error_test_models, models_load_gap, models_missing_notice) =
+    let (error_test_models, models_load_gap, models_notices) =
         models_with_error_tests(config_path, &rocky_cfg, models_dir);
     let mut evidence = promote_test_evidence(
         branch_name,
@@ -4210,7 +4243,7 @@ pub(crate) async fn build_promote_plan_inner(
         rocky_cfg.state.backend,
     );
     evidence.warnings.extend(models_load_gap);
-    evidence.notices.extend(models_missing_notice);
+    evidence.notices.extend(models_notices);
     let test_audit = |kind: AuditEventKind, reason: String| AuditEvent {
         kind,
         at: Utc::now(),
@@ -4506,21 +4539,20 @@ mod tests {
         )
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (names, gap, notice) =
+        let (names, gap, notices) =
             super::models_with_error_tests(&config_path, &cfg, &tmp.path().join("models"));
         assert!(names.is_empty(), "{names:?}");
         assert!(gap.is_none(), "{gap:?}");
         assert!(
-            notice
-                .as_deref()
-                .is_some_and(|n| n.contains("does not exist")),
-            "{notice:?}"
+            notices.iter().any(|n| n.contains("does not exist")),
+            "{notices:?}"
         );
     }
 
     /// #2632: a content-addressed model never gets test results, and an
     /// ephemeral model is never executed, so neither one's error-severity
-    /// test may create a promote gap.
+    /// test may create a promote gap. The content-addressed one is named in
+    /// a warn-only notice.
     #[test]
     fn content_addressed_model_with_error_test_is_not_a_promote_gap() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4558,11 +4590,13 @@ mod tests {
         )
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (names, _gap, _notice) =
-            super::models_with_error_tests(&config_path, &cfg, &models_dir);
+        let (names, gap, notices) = super::models_with_error_tests(&config_path, &cfg, &models_dir);
         assert!(names.contains("plain"), "{names:?}");
         assert!(!names.contains("ca"), "{names:?}");
         assert!(!names.contains("eph"), "{names:?}");
+        assert!(gap.is_none(), "{gap:?}");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("are not tested: ca."), "{notices:?}");
     }
 
     #[test]
@@ -7228,6 +7262,36 @@ mod promote_test_evidence_tests {
 
     fn tested(models: &[&str]) -> BTreeSet<String> {
         models.iter().map(ToString::to_string).collect()
+    }
+
+    /// #2632: mark every execution of `record` as a pointer reuse.
+    fn reused(mut record: RunRecord) -> RunRecord {
+        for exec in &mut record.models_executed {
+            exec.reused_from_run_id = Some("run-0".to_string());
+        }
+        record
+    }
+
+    /// #2632: a pointer reuse built nothing, so an older failure stands. A
+    /// build of the same model replaces it.
+    #[test]
+    fn a_pointer_reuse_does_not_supersede_a_failure() {
+        let failed = run(
+            "run-1",
+            "Failure",
+            &[("a", "failed")],
+            &[("a", "error", "fail")],
+        );
+        let again = run("run-2", "Success", &[("a", "success")], &[]);
+
+        let runs = [reused(again.clone()), failed.clone()];
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        assert_eq!(ev.failures.len(), 1, "{ev:?}");
+        assert_eq!(ev.failures[0].run_id, "run-1");
+
+        let runs = [again, failed];
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        assert!(ev.failures.is_empty(), "{ev:?}");
     }
 
     #[test]

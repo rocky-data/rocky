@@ -827,6 +827,7 @@ mod tests {
             finished_at: Utc::now() + chrono::Duration::seconds(30),
             status: RunStatus::Success,
             models_executed: vec![ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
                 started_at: Utc::now(),
@@ -1123,6 +1124,7 @@ mod tests {
 
     fn make_exec(duration_ms: u64, rows_affected: Option<u64>, status: &str) -> ModelExecution {
         ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),
             started_at: Utc::now(),

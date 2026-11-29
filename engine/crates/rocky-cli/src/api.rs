@@ -9288,6 +9288,7 @@ mod tests {
                 finished_at: started + chrono::Duration::minutes(1),
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
                     started_at: started,

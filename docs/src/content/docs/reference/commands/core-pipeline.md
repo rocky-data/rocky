@@ -329,7 +329,7 @@ On success the output is a `PlanOutput` with `plan_kind: "promote"` and the `pla
 
 #### The failing-tests gate
 
-After the breaking-change gate, Rocky reads the runs of the branch (`rocky run --branch <name>`) since its creation. Each model's newest evidence decides: a run that recorded a test result for the model, or a run in which every execution of the model succeeded. A run that did not touch a model, or failed any part of its build, leaves that evidence as it was.
+After the breaking-change gate, Rocky reads the runs of the branch (`rocky run --branch <name>`) since its creation. Each model's newest evidence decides: a run that recorded a test result for the model, or a run in which every execution of the model succeeded. A run that did not touch a model, or failed any part of its build, leaves that evidence as it was. So does a `content_addressed` pointer reuse (`[reuse]`): it builds nothing, so an older failed test still stands. `rocky run --branch <name> --no-reuse` builds the model instead.
 
 Rocky refuses the promote (exit `1`, no plan, a `FailingTestsBlocked` audit event naming each reason) when:
 
@@ -338,7 +338,9 @@ Rocky refuses the promote (exit `1`, no plan, a `FailingTestsBlocked` audit even
 - A model with error-severity tests was last built with no recorded test result (for example `--tests off`).
 - Rocky cannot load the models.
 
-Fix the data and re-run `rocky run --branch <name>`, or pass `--allow-failing-tests` (a `WARNING`, a `FailingTestsAllowed` event and one `TestEvidenceMissing` event per gap). Two cases only warn, with a `TestEvidenceMissing` event: the branch has no run in the local store and `[state]` uses a remote backend (`s3`, `gcs`, `valkey` or `tiered`; a local run is still checked), or a transformation pipeline's models directory does not exist.
+Fix the data and re-run `rocky run --branch <name>`, or pass `--allow-failing-tests` (a `WARNING`, a `FailingTestsAllowed` event and one `TestEvidenceMissing` event per gap). Two cases of missing evidence only warn, with a `TestEvidenceMissing` event: the branch has no run in the local store and `[state]` uses a remote backend (`s3`, `gcs`, `valkey` or `tiered`; a local run is still checked), or a transformation pipeline's models directory does not exist.
+
+`content_addressed` models are not tested: `rocky run --tests` does not run their `[[tests]]`. For those that declare error-severity tests, the promote prints a `WARNING` naming them, records a `TestEvidenceMissing` event and does not refuse for it.
 
 ### Examples
 
