@@ -1,6 +1,6 @@
 ---
 title: The Browser UI
-description: "What rocky serve --ui shows: thirteen areas in a sidebar, eight of which open a screen today. How to open it, operator mode, and what it can and cannot do."
+description: "What rocky serve --ui shows: thirteen areas in a sidebar, nine of which open a screen today. How to open it, operator mode, and what it can and cannot do."
 sidebar:
   order: 3
 ---
@@ -9,7 +9,7 @@ sidebar:
 
 ![A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost](/demo-ui-tour.gif)
 
-The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in three groups, each under a small uppercase heading. Eight open a screen today:
+The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Nine open a screen today:
 
 ```
   WORK
@@ -23,9 +23,11 @@ The UI ships inside the release binaries and the container image. A sidebar list
     Data products    each data product, and its history
   GOVERN
     Oversight        agent activity, compliance, trace, audit log
+  SYSTEM
+    Settings         how the server runs, health checks, packages, hooks
 ```
 
-The other five are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
+The other four are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
 
 ## Open the UI
 
@@ -204,9 +206,18 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ![The Trace tab for the model revenue_daily: a table of twelve policy decisions, agent proposals and breaking-change evaluations and the human approvals that applied them](/ui-governor-custody.png)
 
+## Settings
+
+Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails shows the engine's error for that part only.
+
+- **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, allowed hosts and origins, the browser UI, the scheduler, the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
+- **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. **Run checks** reads again. The time shown is when the page got the answer.
+- **Dependencies** (`/ui/settings/dependencies`) reads `GET /api/v1/packages`. Each vendored package shows its version, the wanted range, its model count, and the files that were changed, are missing or have a new upstream copy waiting.
+- **Alerts** (`/ui/settings/alerts`) reads `GET /api/v1/hooks`. A hook shows its program name only, never its arguments. A webhook shows its scheme and host only. Variables and headers show by name, never by value. The page cannot send a test: it shows `rocky hooks test <event>`, which runs the hooks for that event.
+
 ## Areas without a screen
 
-Five of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Four of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
@@ -214,7 +225,6 @@ Five of the thirteen areas open nothing today. The sidebar folds them under **No
 | Scheduler | No page of its own yet. The schedule status is on Project. |
 | Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
-| Settings | No page yet. The engine serves them at `/api/v1/settings`. |
 
 The two API routes named above answer today. The [Embedding guide](/guides/embedding/) covers them.
 
