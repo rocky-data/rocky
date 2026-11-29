@@ -1,8 +1,8 @@
 /**
- * The shell's client router: three lanes under `/ui/`, each with optional
+ * The shell's client router: six lanes under `/ui/`, each with optional
  * sub-routes (`/ui/governor/scorecard`). The server answers the shell for
  * every `/ui/*` path (U2-P1), so a deep link loads; in the page, a route
- * change is a `pushState`, not a reload. The sidebar's eleven areas sit on
+ * change is a `pushState`, not a reload. The sidebar's thirteen areas sit on
  * top of these lanes (`areas.ts`); no route changed for them.
  */
 
@@ -10,7 +10,9 @@ import { useEffect, useState } from "react";
 
 export const UI_BASE = "/ui";
 
-export type Lane = "estate" | "review" | "governor";
+export type Lane = "estate" | "review" | "governor" | "catalog" | "runs" | "quality";
+
+const LANES: readonly Lane[] = ["estate", "review", "governor", "catalog", "runs", "quality"];
 
 /** The segments after `/ui`, empty for the shell's root. */
 export function segmentsFromPath(pathname: string): string[] {
@@ -21,7 +23,7 @@ export function segmentsFromPath(pathname: string): string[] {
 /** The lane a path selects. Anything unknown, including `/ui/`, is the estate. */
 export function laneFromPath(pathname: string): Lane {
   const first = segmentsFromPath(pathname)[0];
-  return first === "review" || first === "governor" ? first : "estate";
+  return LANES.find((lane) => lane === first) ?? "estate";
 }
 
 /** The segment after the lane, or `null`: `/ui/governor/scorecard` → `scorecard`. */
@@ -82,4 +84,18 @@ export function auditPath(product?: string | null): string {
   return product
     ? `${UI_BASE}/governor/audit/${encodeURIComponent(product)}`
     : `${UI_BASE}/governor/audit`;
+}
+
+/**
+ * The Project screen with one model's detail open. The model view has no
+ * route of its own; the estate opens the model this query names.
+ */
+export function estateModelPath(model: string): string {
+  return `${UI_BASE}/estate?model=${encodeURIComponent(model)}`;
+}
+
+/** The model a `?model=` query names, or `null`. */
+export function modelFromSearch(search: string): string | null {
+  const model = new URLSearchParams(search).get("model");
+  return model !== null && model !== "" ? model : null;
 }
