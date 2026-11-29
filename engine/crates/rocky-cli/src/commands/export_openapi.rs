@@ -274,7 +274,8 @@ enum Body {
     /// The `202 Accepted` job-submission body: `{ "job_id": string }`.
     JobAccepted,
     /// The `202 Accepted` job-cancel body:
-    /// `{ "job_id": string, "signal": "terminate" | "kill" }`.
+    /// `{ "job_id": string, "signal": "terminate" | "kill",
+    /// "terminates_delivered": integer }`.
     JobCancelAccepted,
     /// An ad-hoc object explicitly outside the `/api/v1` value contract.
     OutOfContract,
@@ -1062,6 +1063,36 @@ fn route_table() -> Vec<Route> {
         },
         Route {
             method: "get",
+            path: "/api/v1/jobs",
+            operation_id: "listJobs",
+            tag: "jobs",
+            summary: "List jobs",
+            description: "The jobs this server knows, newest `submitted_at` first: every job \
+                 in flight, plus the 50 newest finished ones. Each entry is the status \
+                 `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in \
+                 flight that this server process runs carries `terminates_delivered`, so its \
+                 presence says the job can be cancelled here. When another process holds the \
+                 state store (a `rocky run` holds it for its whole run), the list answers from \
+                 this process's memory with `complete: false`: every job it can cancel is \
+                 listed, and other jobs are unknown. A durable record that does not decode \
+                 is left out, and the list also says `complete: false`. Read-only.",
+            path_params: &[],
+            query_params: &[],
+            header_params: &[],
+            request_body: None,
+            responses: &[
+                Resp {
+                    status: "200",
+                    description: "The jobs, newest first. `complete` is `false` when the \
+                         state store was busy and only this process's memory was read.",
+                    body: Body::Component("JobListOutput"),
+                },
+                STATE_NEEDS_MIGRATION,
+            ],
+            auth_exempt: false,
+        },
+        Route {
+            method: "get",
             path: "/api/v1/jobs/{id}",
             operation_id: "getJob",
             tag: "jobs",
@@ -1094,9 +1125,10 @@ fn route_table() -> Vec<Route> {
             tag: "jobs",
             summary: "Cancel a running job",
             description: "Stop a job this server process started. The first request sends \
-                 the job's process group SIGTERM, which `rocky run` handles like Ctrl-C; \
-                 once that is delivered, a later request sends SIGKILL. On Windows every \
-                 request kills the child. The answer is 202 only after the signal is \
+                 the job's process group SIGTERM, which `rocky run` handles like Ctrl-C. \
+                 The second sends SIGTERM again, which `rocky run` takes as a forced exit; \
+                 if the job is still running 15 s later, the server sends SIGKILL. A later \
+                 request sends SIGKILL at once. On Windows every request kills the child. The answer is 202 only after the signal is \
                  delivered. The job keeps the single-mutating-job permit until its child \
                  has exited. Its final state is `cancelled` when the child then failed, or \
                  `succeeded` when it finished first. Takes no request body.",
@@ -2346,10 +2378,16 @@ fn response_object(resp: &Resp) -> Value {
                     "type": "string",
                     "enum": ["terminate", "kill"],
                     "description": "The signal delivered: \
-                         `terminate` (SIGTERM) until one is delivered, `kill` (SIGKILL) after."
+                         `terminate` (SIGTERM) until two are delivered, `kill` (SIGKILL) after."
+                },
+                "terminates_delivered": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "How many SIGTERMs the server has delivered to the job, \
+                         this one included: `1` is the stop, `2` the forced exit."
                 }
             },
-            "required": ["job_id", "signal"]
+            "required": ["job_id", "signal", "terminates_delivered"]
         }),
         Body::OutOfContract => json!({
             "type": "object",
@@ -2503,6 +2541,7 @@ mod tests {
             "CompileOutput",
             "DagOutput",
             "JobStatus",
+            "JobListOutput",
             "HealthOutput",
             "ModelListOutput",
             "ModelDetailOutput",

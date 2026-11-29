@@ -15,6 +15,7 @@ import {
   WriteAccessProvider,
   accessFromScope,
   failureSummary,
+  type CancelAnswer,
   type JobClient,
   type WriteAccess,
 } from "./operator";
@@ -38,7 +39,7 @@ function fakeJobs(statuses: JobStatus[] = [job("run", "succeeded")]) {
       return { job_id: "job_1" };
     }),
     status: vi.fn(async () => statuses[Math.min(read++, statuses.length - 1)]),
-    cancel: vi.fn(async (jobId: string) => ({ job_id: jobId, signal: "terminate" as const })),
+    cancel: vi.fn(async (jobId: string) => ({ job_id: jobId, signal: "terminate" as const, terminates_delivered: 1 })),
   };
   return { client, submitted };
 }
@@ -623,20 +624,24 @@ describe("Cancel on a running job", () => {
   /** A job that runs until cancelled, then reads `cancelled`. */
   function cancellableJobs() {
     let cancelled = false;
-    let answerCancel: (value: { job_id: string; signal: "terminate" | "kill" }) => void = () => {};
+    let answerCancel: (value: CancelAnswer) => void = () => {};
+    let terminates = 0;
     const client: JobClient = {
       submit: vi.fn(async () => ({ job_id: "job_1" })),
       status: vi.fn(async () => job("run", cancelled ? "cancelled" : "running")),
       cancel: vi.fn(
         () =>
-          new Promise<{ job_id: string; signal: "terminate" | "kill" }>((resolve) => {
+          new Promise<CancelAnswer>((resolve) => {
             answerCancel = resolve;
           }),
       ),
     };
     return {
       client,
-      answer: (signal: "terminate" | "kill") => answerCancel({ job_id: "job_1", signal }),
+      answer: (signal: "terminate" | "kill") => {
+        if (signal === "terminate") terminates += 1;
+        answerCancel({ job_id: "job_1", signal, terminates_delivered: terminates });
+      },
       settle: () => {
         cancelled = true;
       },

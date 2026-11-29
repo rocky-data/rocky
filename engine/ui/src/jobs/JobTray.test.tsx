@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { JobKind, JobState, JobStatus } from "@rocky-types/job_status";
 import { WriteAccessProvider, useJob, type WriteAccess } from "../operator";
 import { JobTray, JobTrayProvider, RunningJobs, shortDuration } from "./JobTray";
-import { JobStore, type JobClient } from "./store";
+import { JobStore, type JobClient, type JobListClient } from "./store";
 
 const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
 
@@ -27,7 +27,7 @@ function controlledJobs(kind: JobKind) {
   const client: JobClient = {
     submit: vi.fn(async () => ({ job_id: "job_1" })),
     status: vi.fn(async () => end ?? job(kind, "running")),
-    cancel: vi.fn(async () => ({ job_id: "job_1", signal: "terminate" as const })),
+    cancel: vi.fn(async () => ({ job_id: "job_1", signal: "terminate" as const, terminates_delivered: 1 })),
   };
   return { client, finish: (state: JobState, error: string | null = null) => (end = job(kind, state, error)) };
 }
@@ -95,8 +95,12 @@ describe("JobTray", () => {
   it("walks the three cancel steps on the card: stop, forced stop, kill", async () => {
     const jobs = controlledJobs("run");
     const signals = ["terminate", "terminate", "kill"] as const;
+    const counts = [1, 2, 2];
     let press = 0;
-    jobs.client.cancel = vi.fn(async () => ({ job_id: "job_1", signal: signals[press++] }));
+    jobs.client.cancel = vi.fn(async () => {
+      const at = press++;
+      return { job_id: "job_1", signal: signals[at], terminates_delivered: counts[at] };
+    });
     render(<Shell store={new JobStore(5, 60_000)} client={jobs.client} />);
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     const card = await screen.findByRole("article", { name: "Apply change abc" });
@@ -247,6 +251,84 @@ describe("useJob on the shared store", () => {
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(onDone).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("JobTray after a reload", () => {
+  function listed(jobs: JobStatus[]): JobListClient {
+    return {
+      list: vi.fn(async () => ({ jobs, complete: true })),
+      submit: vi.fn(),
+      status: vi.fn(async (id: string) => ({ ...job("run", "running"), job_id: id, terminates_delivered: 1 })),
+      cancel: vi.fn(async (id: string) => ({ job_id: id, signal: "terminate" as const, terminates_delivered: 2 })),
+    };
+  }
+
+  it("brings back a running job from the engine's list, on the Cancel step the engine counted", async () => {
+    const client = listed([{ ...job("run", "running"), job_id: "job_7", terminates_delivered: 1 }]);
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+          <JobTray />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    const card = await screen.findByRole("article", { name: "Run" });
+    expect(screen.getByText("1 job running")).toBeInTheDocument();
+    // One terminate delivered before the reload: the next press is the forced stop.
+    fireEvent.click(await within(card).findByRole("button", { name: "Force stop" }));
+    expect(client.cancel).toHaveBeenCalledWith("job_7");
+    expect(await within(card).findByRole("button", { name: "Kill now" })).toBeEnabled();
+    expect(client.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("says the running jobs are unknown when the list could not be read, never none", async () => {
+    const client = listed([]);
+    client.list = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    expect(await screen.findByText("Running jobs unknown")).toBeInTheDocument();
+  });
+
+  it("says the running jobs are unknown while the list is still being read", () => {
+    const client = listed([]);
+    client.list = vi.fn(() => new Promise<never>(() => {}));
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    expect(screen.getByText("Running jobs unknown")).toBeInTheDocument();
+  });
+
+  it("restores the jobs a busy engine still knows, and says the others are unknown", async () => {
+    const client = listed([{ ...job("run", "running"), job_id: "job_7", terminates_delivered: 0 }]);
+    client.list = vi.fn(async () => ({
+      jobs: [{ ...job("run", "running"), job_id: "job_7", terminates_delivered: 0 }],
+      complete: false,
+    }));
+    render(
+      <WriteAccessProvider value={OPERATOR}>
+        <JobTrayProvider store={new JobStore(5, 60_000)} adopt={client}>
+          <RunningJobs />
+          <JobTray />
+        </JobTrayProvider>
+      </WriteAccessProvider>,
+    );
+    const card = await screen.findByRole("article", { name: "Run" });
+    expect(screen.getByText("1 job running")).toBeInTheDocument();
+    expect(screen.getByText("Other jobs unknown")).toBeInTheDocument();
+    expect(await within(card).findByRole("button", { name: "Force stop" })).toBeEnabled(); // the status read counts one
   });
 });
 

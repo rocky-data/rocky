@@ -204,13 +204,13 @@ pub(crate) use gc::{
     AdapterCost, adapter_cost_from_config, gc_report_from_facts, read_gc_facts_request_scoped,
 };
 pub use gc::{run_gc_derivable, run_gc_plan};
-pub(crate) use history::parse_since;
 #[cfg(test)]
 pub(crate) use history::{StoreBudget, open_probe};
 pub use history::{
     history_run_output, history_runs_output, history_runs_output_filtered, model_history_output,
     recipe_history_output, recipe_history_output_request_scoped, run_history,
 };
+pub(crate) use history::{parse_since, with_request_scoped_store};
 pub(crate) use hooks::hooks_list_output_program_only;
 pub use hooks::{run_hooks_list, run_hooks_test};
 pub use import_dbt::run_import_dbt;
