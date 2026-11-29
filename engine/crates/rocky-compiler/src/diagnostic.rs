@@ -793,8 +793,8 @@ pub const W058: &str = "W058";
 /// compiler can prove the nullable bit (known types), so a source with no
 /// schema stays quiet. A warning, not an error, because a column that is
 /// nullable by declaration may never hold NULL in practice. Escalate with
-/// `rocky compile --deny-warnings W075`. `rocky run` logs it and does not
-/// refuse.
+/// `rocky compile --deny-warnings W075`. `rocky run` does not refuse; it logs
+/// the code when its own compile knows the key's type.
 pub const W075: &str = "W075";
 
 /// Every warning code the compile pipeline can emit: the `W###` codes above

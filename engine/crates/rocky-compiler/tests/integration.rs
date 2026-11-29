@@ -3022,12 +3022,21 @@ const MERGE_ID: &str = "type = \"merge\"\nunique_key = [\"id\"]";
 const INCREMENTAL_ID: &str =
     "type = \"incremental\"\ntimestamp_column = \"updated_at\"\nunique_key = [\"id\"]";
 
+/// What the compiler knows about the source `src` in [`compile_keyed`].
+#[derive(Clone, Copy)]
+enum Source {
+    /// Every column typed.
+    Typed,
+    /// No schema at all.
+    Missing,
+}
+
 /// Compile model `leaf` over a source `src` with a nullable `id`, a NOT NULL
-/// `pk` and a NOT NULL `updated_at`; `with_schema = false` leaves `src` unknown.
+/// `pk` and a NOT NULL `updated_at`.
 fn compile_keyed(
     strategy: &str,
     sql: &str,
-    with_schema: bool,
+    source: Source,
 ) -> rocky_compiler::compile::CompileResult {
     use rocky_compiler::types::TypedColumn;
     use rocky_ir::RockyType;
@@ -3050,11 +3059,15 @@ fn compile_keyed(
         data_type,
         nullable,
     };
-    let source_schemas = if with_schema {
+    let id_type = match source {
+        Source::Typed => Some(RockyType::Int64),
+        Source::Missing => None,
+    };
+    let source_schemas = if let Some(id_type) = id_type {
         HashMap::from([(
             "src".to_string(),
             vec![
-                column("id", RockyType::Int64, true),
+                column("id", id_type, true),
                 column("pk", RockyType::Int64, false),
                 column("updated_at", RockyType::Date, false),
             ],
@@ -3083,7 +3096,7 @@ fn w075_count(result: &rocky_compiler::compile::CompileResult) -> usize {
 #[test]
 fn a_nullable_unique_key_warns_w075() {
     for strategy in [MERGE_ID, INCREMENTAL_ID] {
-        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", true);
+        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", Source::Typed);
         assert_eq!(w075_count(&result), 1, "{:?}", result.diagnostics);
         assert!(!result.has_errors, "{:?}", result.diagnostics);
     }
@@ -3091,7 +3104,7 @@ fn a_nullable_unique_key_warns_w075() {
     let result = compile_keyed(
         "type = \"merge\"\nunique_key = [\"pk\", \"id\"]",
         "SELECT pk, id FROM src",
-        true,
+        Source::Typed,
     );
     assert_eq!(w075_count(&result), 1, "{:?}", result.diagnostics);
     // A filter that is not about the key, or does not require it, does not count.
@@ -3100,7 +3113,7 @@ fn a_nullable_unique_key_warns_w075() {
         "SELECT id FROM src WHERE id IS NOT NULL OR pk > 0",
         "SELECT id FROM src WHERE id IS NULL",
     ] {
-        let result = compile_keyed(MERGE_ID, sql, true);
+        let result = compile_keyed(MERGE_ID, sql, Source::Typed);
         assert_eq!(w075_count(&result), 1, "{sql}: {:?}", result.diagnostics);
     }
 }
@@ -3127,27 +3140,41 @@ fn the_w075_remedies_clear_it() {
         ),
     ];
     for (strategy, sql) in cases {
-        let result = compile_keyed(strategy, sql, true);
+        let result = compile_keyed(strategy, sql, Source::Typed);
         assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
     }
 }
 
-/// An unknown source gives a guessed nullable bit, which never warns. Nor does
-/// a cast over an unknown input, or a strategy that does not merge.
+/// A cast over an unknown input has a concrete type and a nullable bit that is
+/// only a guess. The type check lets it through, so the proof check alone keeps
+/// W075 quiet.
+#[test]
+fn w075_ignores_a_guessed_nullable_bit_on_a_typed_key() {
+    let result = compile_keyed(
+        MERGE_ID,
+        "SELECT CAST(id AS DATE) AS id FROM raw.src",
+        Source::Missing,
+    );
+    let key = result.type_check.typed_models["leaf"]
+        .iter()
+        .find(|c| c.name == "id")
+        .expect("leaf.id");
+    assert_eq!(key.data_type, rocky_ir::RockyType::Date);
+    assert!(key.nullable);
+    assert_eq!(w075_count(&result), 0, "{:?}", result.diagnostics);
+}
+
+/// An unknown source gives an unknown type, which never warns. Nor does a
+/// strategy that does not merge.
 #[test]
 fn w075_stays_quiet_without_a_proven_nullable_key() {
-    for sql in [
-        "SELECT id FROM src",
-        "SELECT CAST(id AS BIGINT) AS id FROM src",
-    ] {
-        let result = compile_keyed(MERGE_ID, sql, false);
-        assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
-    }
+    let result = compile_keyed(MERGE_ID, "SELECT id FROM src", Source::Missing);
+    assert_eq!(w075_count(&result), 0, "{:?}", result.diagnostics);
     for strategy in [
         "type = \"full_refresh\"",
         "type = \"incremental\"\ntimestamp_column = \"updated_at\"",
     ] {
-        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", true);
+        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", Source::Typed);
         assert_eq!(w075_count(&result), 0, "{:?}", result.diagnostics);
     }
 }
