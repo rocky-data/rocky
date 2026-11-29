@@ -1103,7 +1103,7 @@ region = "eu-west-1"
 
 ## `[fulfill]`
 
-Configure the experimental `rocky fulfill` loop: the agent driver, brief overrides, and `strict_dialect` (default `false`; [refuses unit tests that would run on DuckDB for another warehouse](/reference/commands/fulfill/#unit-tests-on-a-warehouse-that-is-not-duckdb)). The deterministic commands never read this block. Rocky refuses an unknown field here. See [`rocky fulfill` configuration](/reference/commands/fulfill/#configuration) for the fields and the sandbox caveats.
+Configure the experimental `rocky fulfill` loop: the agent driver, brief overrides, and `strict_dialect`. Set `strict_dialect = true` (default `false`) to [refuse unit tests that would run on DuckDB for another warehouse](/reference/commands/fulfill/#unit-tests-on-a-warehouse-that-is-not-duckdb). The deterministic commands never read this block. Rocky refuses an unknown field here. See [`rocky fulfill` configuration](/reference/commands/fulfill/#configuration) for the fields and the sandbox caveats.
 
 ---
 
