@@ -56608,6 +56608,14 @@ timestamp_column = "ts"
                 "snowflake budget",
                 AdapterError::new(SnE::RetryBudgetExhausted { limit: 3 }),
             ),
+            (
+                "snowflake incomplete result",
+                AdapterError::new(SnE::IncompleteResult {
+                    handle: "h".into(),
+                    expected: 2,
+                    received: 1,
+                }),
+            ),
             ("databricks 503", AdapterError::new(db_api(503))),
             (
                 "databricks budget",

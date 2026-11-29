@@ -1298,6 +1298,9 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
             E::Http(e) => !e.is_connect(),
             E::ApiError { status, .. } => (500..=599).contains(status),
             E::RetryBudgetExhausted { .. } => true,
+            // Built only after the statement ended with a success code, so a
+            // write it made is applied; only the result read fell short.
+            E::IncompleteResult { .. } => true,
             E::Timeout { .. } | E::Abandoned { .. } => true,
             E::Auth(_) | E::StatementFailed { .. } | E::CircuitBreakerOpen { .. } => false,
         });
