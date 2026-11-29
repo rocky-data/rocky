@@ -3458,8 +3458,10 @@ pub struct ModelExecution {
     // --- Pointer reuse (no schema bump) ------------------------------------
     /// The run whose output this execution pointed the table at, when a
     /// content-addressed model reused it instead of running its SQL. A reuse
-    /// is not a build: the failing-tests gate of `rocky plan promote` takes no
-    /// evidence from it, so an older failed test still stands.
+    /// is not a build: in the failing-tests gate of `rocky plan promote` it
+    /// never replaces a recorded failure and never keeps an older pass. No
+    /// branch run records one today, because `rocky run --branch` refuses a
+    /// selected content-addressed model.
     ///
     /// `None` for a build, and for a record written before this field.
     /// Added without a schema bump, like [`Self::due_at`]. Omitted when
