@@ -161,7 +161,7 @@ When an upstream model renames a column, changes a type or adds a column, `rocky
 3. Ask Claude once for an update that keeps the intent and absorbs those changes.
 4. Print the change as a diff.
 
-The printed diff is not validated. `--apply` runs a parse and type check on each proposal alone, and refuses one that fails. It does not retry. That check ignores the rest of the project and the model's own config, so run `rocky compile` after you apply.
+The printed diff is not validated. `--apply` runs a parse and type check on each proposal alone. It does not retry. It stops at the first proposal that fails. Proposals before that one are already written. That check ignores the rest of the project and the model's own config, so run `rocky compile` after you apply.
 
 The baseline lives next to the state store, in `<state>.ai-sync.json`. On a model's first sync no baseline exists. Rocky says so, proposes from intent alone, and saves the current upstream schemas as the baseline. After that, a baseline advances only when `--apply` writes its proposal.
 
