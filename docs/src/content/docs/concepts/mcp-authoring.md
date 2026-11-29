@@ -135,5 +135,5 @@ One case sits below the envelope. A request that fails to parse before the tool 
 
 ## Related
 
-- [AI and Intent](/concepts/ai-intent/): the compile-verify loop both surfaces use.
+- [AI Features](/guides/ai-features/): the `rocky ai*` commands and their compile-verify loop.
 - [Preview a PR](/guides/preview-a-pr/) and [Verify a Run](/guides/verify-a-run/): the review and audit steps after a proposed plan.

@@ -3,11 +3,11 @@
   "type": "module",
   "version": "0.0.1",
   "scripts": {
-    "predev": "node scripts/count-pocs.mjs",
+    "predev": "node scripts/count-pocs.mjs && node scripts/check-sidebar.mjs",
     "dev": "astro dev",
-    "prestart": "node scripts/count-pocs.mjs",
+    "prestart": "node scripts/count-pocs.mjs && node scripts/check-sidebar.mjs",
     "start": "astro dev",
-    "prebuild": "node scripts/count-pocs.mjs",
+    "prebuild": "node scripts/count-pocs.mjs && node scripts/check-sidebar.mjs",
     "build": "astro build",
     "preview": "astro preview",
     "astro": "astro"

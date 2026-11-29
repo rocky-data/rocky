@@ -495,4 +495,4 @@ The preventive layer needs an adapter that resolves external object ids, such as
 
 ## AI-generated tests
 
-`rocky ai-test` generates assertions from a model's intent and schema, each a SQL query that returns 0 rows when it holds. Rocky saves them to a `tests/` directory. See [AI and Intent](/concepts/ai-intent/).
+`rocky ai-test` generates assertions from a model's intent and schema, each a SQL query that returns 0 rows when it holds. Rocky saves them to a `tests/` directory. See [AI Features](/guides/ai-features/#6-generate-test-assertions).

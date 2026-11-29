@@ -1,11 +1,21 @@
 ---
 title: AI Features
-description: Generate models from a plain-English description, sync schema changes, and generate tests with Rocky's AI commands.
+description: Generate models from a plain-English description, sync schema changes, and draft tests and contracts with Rocky's AI commands.
 sidebar:
   order: 16
 ---
 
-Rocky's AI commands call Claude to generate models, describe existing models, propagate schema changes, and write test assertions. Treat generated files as a draft. Review them and run relevant checks before execution. Flags and JSON output: [AI Commands](/reference/commands/ai/). The mechanism: [AI and Intent](/concepts/ai-intent/).
+Rocky's AI commands call Claude to help you write models. Rocky does not call a model at run time. No AI feature runs on its own: you always type a `rocky ai*` command. Treat generated files as a draft. Review them and run checks before execution.
+
+| Command | What it does |
+|---|---|
+| `rocky ai "intent"` | Writes a new model (Rocky DSL, or SQL with `--format sql`) and its `.toml` sidecar into `--models` (default `models`). |
+| `rocky ai-explain` | Writes an intent description for existing models. `--save` stores it in the sidecar. |
+| `rocky ai-sync` | Proposes updates to models that carry intent, as a diff. `--apply` writes it. |
+| `rocky ai-test` | Writes SQL assertions from intent, column schema and target table. |
+| `rocky ai-contract` | Drafts a `.contract.toml` from the profile of the target table. |
+
+Flags and JSON output: [AI Commands](/reference/commands/ai/). To let an agent drive Rocky instead, see [Operating Rocky with Agents](/concepts/operating-rocky-with-agents/) and [MCP Authoring](/concepts/mcp-authoring/).
 
 ## 1. Setup
 
@@ -13,7 +23,7 @@ Rocky's AI commands call Claude to generate models, describe existing models, pr
 export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
-Add it to your shell profile to keep it. Rocky uses `claude-sonnet-4-6` by default. Nothing else needs configuring.
+Add it to your shell profile to keep it. Rocky uses `claude-sonnet-4-6`. The provider, model and attempt limit are fixed. Nothing else needs configuring.
 
 Each command runs the compile-verify loop for up to 3 attempts and caps output tokens across them. The default budget is `4096`. Raise it in `rocky.toml`:
 
@@ -88,6 +98,8 @@ Pass `-o json` for the machine-readable result.
                                 files written for review
 ```
 
+A diagnostic carries a code and a suggested fix, which Rocky sends back to the model on the next attempt. `rocky ai-sync` runs its proposals through the same loop.
+
 Validation does not make generated code safe to accept:
 
 - The type checker is lenient about unresolved columns. A missing reference can produce `Unknown`, which suppresses type-based findings. `I002` reports only a partially unknown output schema.
@@ -140,7 +152,15 @@ A good intent helps `ai-sync` and `ai-test`. Write it for a colleague who has no
 
 ## 5. Schema change sync
 
-When an upstream model renames a column, changes a type or adds a column, `rocky ai-sync` proposes matching edits to the downstream models that carry intent. How it works: [AI and Intent](/concepts/ai-intent/#rocky-ai-sync).
+When an upstream model renames a column, changes a type or adds a column, `rocky ai-sync` proposes matching edits to the downstream models that carry intent. It works in five steps:
+
+1. Compile the project to build the semantic graph and typed schemas.
+2. Compare each model's upstream column types with a stored baseline.
+3. Ask Claude for an update that keeps the intent and absorbs those changes.
+4. Run the proposal through the compile-verify loop.
+5. Print the change as a diff. `--apply` writes it.
+
+The baseline lives next to the state store, in `<state>.ai-sync.json`. On a model's first sync no baseline exists. Rocky says so, proposes from intent alone, and saves the current upstream schemas as the baseline. After that, a baseline advances only when `--apply` writes its proposal.
 
 ```bash
 rocky ai-sync --models models           # dry run
@@ -180,6 +200,24 @@ HAVING n > 1
 
 `rocky test` and `rocky ci` do **not** pick these files up. `rocky test` runs your models on DuckDB and the `[[tests]]` in model sidecars, and never reads `tests/`. Run the assertions yourself against DuckDB, wire them into your own CI step, or rewrite them as `[[tests]]` blocks.
 
-## 7. Intent in the IDE
+## 7. Draft a data contract
+
+`rocky ai-contract` profiles a model's target table and drafts a contract from what it sees. It compiles the draft to check it.
+
+```bash
+rocky ai-contract fct_daily_revenue          # print
+rocky ai-contract fct_daily_revenue --save   # write <model>.contract.toml
+```
+
+By default only the schema and aggregate counts (rows, nulls, distinct values) leave the machine. `--with-data` also sends min and max values, and samples of columns with few distinct values.
+
+## 8. Adopt intent on an existing project
+
+1. Run `rocky ai-explain --all --save` to write an intent for every model.
+2. Read the intents and edit anything that reads wrong.
+3. Run `rocky ai-test --all --save` to write a baseline set of assertions.
+4. From here, `rocky ai-sync` proposes updates from each model's intent and its upstream schema changes.
+
+## 9. Intent in the IDE
 
 The [VS Code extension](/guides/ide-setup/) shows a model's intent on hover (above the column list) and as the model's first child in the Outline panel.

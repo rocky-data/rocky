@@ -7,7 +7,7 @@ sidebar:
 
 **Rocky is the typed graph between your code and your warehouse.** You write SQL and TOML. Rocky compiles them and reports supported static problems across the project graph. A later run sends generated SQL to the warehouse.
 
-Your warehouse keeps storage and compute: Databricks, Snowflake, BigQuery, DuckDB, or another [supported adapter](/guides/adapter-sdk/). Rocky owns the graph between the two.
+Your warehouse keeps storage and compute: Databricks, Snowflake, BigQuery, DuckDB, or another [supported warehouse](/guides/connect-a-warehouse/). Rocky owns the graph between the two.
 
 ```
    your SQL + rocky.toml
@@ -28,14 +28,20 @@ Rocky is not a warehouse, not a table format, and not a query engine.
 
 ## Start here
 
+Do the first two steps in order. Then take the row that matches your case. The sidebar groups follow the same tasks.
+
 | Step | Page |
 |---|---|
-| Install | [Installation](/getting-started/installation/) |
-| Run a first project, no credentials | [Playground](/guides/playground/) |
-| Copy real tables into a warehouse | [Quickstart](/getting-started/quickstart/) |
+| 1. Install | [Installation](/getting-started/installation/) |
+| 2. Run a first project, no credentials | [Playground](/guides/playground/) |
+| Copy real tables into a warehouse | [Your first warehouse pipeline](/getting-started/quickstart/) |
+| Move over a dbt Core project | [Migrate from dbt](/guides/migrate-from-dbt/) |
+| Write models | [Silver layer](/concepts/silver-layer/) |
 | See the project in a browser | [Browser UI](/guides/browser-ui/): `rocky serve --ui` |
 | Get types and errors in the editor | [VS Code extension](/guides/ide-setup/) |
-| Move over a dbt Core project | [Migrate from dbt](/guides/migrate-from-dbt/) |
+| Run on a schedule | [Running without an orchestrator](/guides/running-without-an-orchestrator/) or [Dagster](/dagster/introduction/) |
+| Check a change before you merge it | [Preview a PR](/guides/preview-a-pr/) |
+| Look up a command or a config key | [CLI reference](/reference/cli/), [Configuration](/reference/configuration/) |
 
 ## Why Rocky exists
 
@@ -93,6 +99,7 @@ Rocky is **not** a fit for these groups:
 |---|---|
 | Extract from SaaS sources | No. Use Fivetran, Airbyte, Stitch, or warehouse-native CDC. |
 | Extract from files | Yes. `rocky load` reads CSV, Parquet, and JSONL. |
+| Extract with your own program | Yes. `rocky load` runs a [child connector](/guides/child-connectors/) once and loads the Parquet files it writes. |
 | Load (bronze replication) | Yes. Config-driven replication pipelines. |
 | Transform | Yes. Compiled SQL models. No Jinja, no manifest. |
 | Quality | Yes. Inline checks during `rocky apply`, plus [declarative tests](/concepts/data-quality-checks/). |
@@ -100,7 +107,7 @@ Rocky is **not** a fit for these groups:
 
 ## Next
 
-- [Quickstart](/getting-started/quickstart/)
+- [Playground](/guides/playground/)
 - [Architecture](/concepts/architecture/)
 - [Roadmap](/getting-started/roadmap/)
 - [Benchmarks](/getting-started/benchmarks/)

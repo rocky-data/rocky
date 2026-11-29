@@ -1,11 +1,11 @@
 ---
 title: "Rocky: the typed graph between your code and your warehouse"
-description: "A typed SQL compiler for Databricks, Snowflake, BigQuery, and DuckDB, with contracts, change plans, and local tooling."
+description: "A typed SQL compiler and run engine for your warehouse, with contracts, change plans, and local tooling."
 template: splash
 hero:
   tagline: "The typed graph between your code and whatever warehouse you have chosen. Storage and compute stay where they are."
   actions:
-    - text: Get Started in 60 Seconds
+    - text: Try it locally
       link: /guides/playground/
       icon: right-arrow
       variant: primary
@@ -36,7 +36,7 @@ rocky compile            # type-check
 rocky run                # materialize the DAG on local DuckDB
 ```
 
-You need no credentials. Other platforms: [Installation](/getting-started/installation/). The full walk-through is the [Quickstart](/getting-started/quickstart/).
+You need no credentials. Other platforms: [Installation](/getting-started/installation/). The full walk-through is the [Playground](/guides/playground/). To copy real tables, follow [Your first warehouse pipeline](/getting-started/quickstart/).
 
 ## See the project
 
@@ -61,7 +61,7 @@ Open the browser UI first. It needs no editor. Add the editor extension when you
 
 Rocky is built first for data platform engineers who run production-critical, multi-tenant pipelines on Databricks. That is where it has the most production mileage.
 
-Snowflake and BigQuery adapters are Beta. See the [Roadmap](/getting-started/roadmap/).
+DuckDB powers local work. Every other warehouse adapter is Beta. See [Connect to a warehouse](/guides/connect-a-warehouse/) and the [Roadmap](/getting-started/roadmap/).
 
 ## Next
 

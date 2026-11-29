@@ -22,6 +22,9 @@ export default defineConfig({
     "/dagster/automation/": "/dagster/scheduling/",
     "/dagster/sensors/": "/dagster/scheduling/",
     "/dagster/translator/": "/dagster/assets/",
+    "/concepts/ai-intent/": "/guides/ai-features/",
+    "/guides/open-stack-acceptance/":
+      "https://github.com/rocky-data/rocky/blob/main/examples/playground/pocs/05-orchestration/13-open-stack-acceptance/RUNBOOK.md",
   },
   integrations: [
     starlight({
@@ -44,85 +47,170 @@ export default defineConfig({
       editLink: {
         baseUrl: "https://github.com/rocky-data/rocky/edit/main/docs/",
       },
+      // Groups follow what a reader is doing, not the folder a page sits in.
+      // Add each new page here. `scripts/check-sidebar.mjs` fails the build
+      // for a page that no group lists.
       sidebar: [
         {
-          label: "Getting Started",
-          items: [{ autogenerate: { directory: "getting-started" } }],
-        },
-        {
-          label: "Guides",
-          items: [{ autogenerate: { directory: "guides" } }],
-        },
-        {
-          // Concepts is listed by hand, in groups. Add a new concepts page here,
-          // or it will not appear in the sidebar.
-          label: "Concepts",
+          label: "Start here",
           items: [
-            {
-              label: "Build models",
-              items: [
-                "concepts/silver-layer",
-                "concepts/bronze-layer",
-                "concepts/rocky-dsl",
-                "concepts/compiler",
-                "concepts/dag-dependencies",
-                "concepts/schema-patterns",
-                "concepts/user-defined-functions",
-                "concepts/linters",
-                "concepts/data-quality-checks",
-              ],
-            },
-            {
-              label: "Run pipelines",
-              items: [
-                "concepts/execution-flow",
-                "concepts/incremental",
-                "concepts/time-interval",
-                "concepts/content-addressed",
-                "concepts/schema-drift",
-                "concepts/state-management",
-                "concepts/shadow-mode",
-                "concepts/hooks",
-              ],
-            },
-            {
-              label: "Govern and agents",
-              items: [
-                "concepts/capability-matrix",
-                "concepts/model-governance",
-                "concepts/cross-team-contracts",
-                "concepts/downstream-consumers",
-                "concepts/operating-rocky-with-agents",
-                "concepts/mcp-authoring",
-                "concepts/ai-intent",
-                "concepts/architecture-of-trust",
-              ],
-            },
-            {
-              label: "Internals",
-              items: [
-                "concepts/architecture",
-                "concepts/sql-generation",
-                "concepts/preview-internals",
-              ],
-            },
+            "getting-started/introduction",
+            "getting-started/installation",
+            "guides/playground",
+            "getting-started/quickstart",
+            "guides/connect-a-warehouse",
+            "guides/browser-ui",
+            "guides/ide-setup",
+            "getting-started/examples",
+          ],
+        },
+        {
+          label: "Move from dbt",
+          items: [
+            "guides/migrate-from-dbt",
+            "guides/using-dbt-packages",
+            "guides/dbt-packages",
+          ],
+        },
+        {
+          label: "Build models",
+          items: [
+            "concepts/silver-layer",
+            "concepts/rocky-dsl",
+            "concepts/compiler",
+            "concepts/dag-dependencies",
+            "concepts/user-defined-functions",
+            "concepts/linters",
+            "concepts/data-quality-checks",
+          ],
+        },
+        {
+          label: "Load source data",
+          items: [
+            "concepts/bronze-layer",
+            "concepts/schema-patterns",
+            "guides/child-connectors",
+            "guides/write-a-connector",
+          ],
+        },
+        {
+          label: "Run pipelines",
+          items: [
+            "concepts/execution-flow",
+            "concepts/incremental",
+            "concepts/time-interval",
+            "concepts/content-addressed",
+            "concepts/schema-drift",
+            "concepts/state-management",
+            "concepts/hooks",
+            "guides/running-without-an-orchestrator",
+            "guides/verify-a-run",
+          ],
+        },
+        {
+          label: "Change safely",
+          items: [
+            "guides/edit-one-model-loop",
+            "guides/skip-and-defer",
+            "concepts/shadow-mode",
+            "guides/preview-a-pr",
+            "guides/ci-cd",
+          ],
+        },
+        {
+          label: "Deploy and operate",
+          items: [
+            "guides/run-the-image",
+            "guides/kubernetes",
+            "guides/embedding",
+            "advanced/deployment-contract",
+            "guides/observability",
+            "advanced/troubleshooting",
+            "advanced/failure-modes",
+            "advanced/per-table-error-containment",
+            "advanced/upgrade-notes",
+          ],
+        },
+        {
+          label: "Govern",
+          items: [
+            "concepts/capability-matrix",
+            "guides/governance",
+            "concepts/model-governance",
+            "concepts/cross-team-contracts",
+            "concepts/downstream-consumers",
+            "guides/testing-policies",
+          ],
+        },
+        {
+          label: "AI and agents",
+          items: [
+            "guides/ai-features",
+            "concepts/operating-rocky-with-agents",
+            "concepts/mcp-authoring",
+          ],
+        },
+        {
+          label: "Dagster",
+          collapsed: true,
+          items: [
+            { autogenerate: { directory: "dagster" } },
+          ],
+        },
+        {
+          label: "Python SDK",
+          collapsed: true,
+          items: [
+            { autogenerate: { directory: "python-sdk" } },
           ],
         },
         {
           label: "Reference",
-          items: [{ autogenerate: { directory: "reference" } }],
+          items: [
+            "reference/cli",
+            {
+              label: "Commands",
+              collapsed: true,
+              items: [{ autogenerate: { directory: "reference/commands" } }],
+            },
+            "reference/configuration",
+            "reference/model-format",
+            "reference/node-selection",
+            "reference/filters",
+            "reference/json-output",
+            "advanced/json-contract",
+            {
+              label: "Adapters",
+              collapsed: true,
+              items: [{ autogenerate: { directory: "reference/adapters" } }],
+            },
+            "reference/authentication",
+            "reference/permissions",
+            "reference/fivetran-state-cache",
+            "guides/adapter-sdk",
+            "reference/rocky-manifest-spec",
+            "reference/glossary",
+            "reference/changelog",
+          ],
         },
         {
-          label: "Python SDK",
-          items: [{ autogenerate: { directory: "python-sdk" } }],
+          label: "Evaluate Rocky",
+          items: [
+            "getting-started/comparison",
+            "getting-started/benchmarks",
+            "getting-started/roadmap",
+            "concepts/architecture-of-trust",
+            "guides/no-lock-in",
+          ],
         },
         {
-          label: "Dagster Integration",
-          items: [{ autogenerate: { directory: "dagster" } }],
-        },
-        {
-          label: "Advanced",
-          items: [{ autogenerate: { directory: "advanced" } }],
+          label: "Internals and contributing",
+          items: [
+            "concepts/architecture",
+            "concepts/sql-generation",
+            "concepts/preview-internals",
+            "advanced/contributing",
+          ],
         },
       ],
     }),
