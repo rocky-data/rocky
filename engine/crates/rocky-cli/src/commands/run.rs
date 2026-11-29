@@ -14442,10 +14442,13 @@ async fn execute_models_phase(
     // W041 (a source column missing from a possibly-stale cached schema) and
     // W045 (a source table missing from a possibly-incomplete table list) do
     // not block execution — the warehouse may have it — but say so before the
-    // warehouse is touched, so a failure that follows is explained.
+    // warehouse is touched, so a failure that follows is explained. W075 (a
+    // `unique_key` that can be NULL) is logged too: this run's MERGE inserts
+    // those rows again.
     for d in compile_result.diagnostics.iter().filter(|d| {
         d.code.as_ref() == rocky_compiler::diagnostic::W041
             || d.code.as_ref() == rocky_compiler::diagnostic::W045
+            || d.code.as_ref() == rocky_compiler::diagnostic::W075
     }) {
         warn!(
             model = d.model.as_str(),

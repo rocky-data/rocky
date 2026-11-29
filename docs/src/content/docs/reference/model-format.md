@@ -458,6 +458,7 @@ Rocky can filter the model's output instead: `SELECT * FROM (<model>) AS _rocky_
 | `E037` | `type = "incremental"` with no `timestamp_column`. Rocky could only append every row again on each run. |
 | `E046` | No placeholder and the watermark is not a provable passthrough. Also: the watermark is missing from the model's output, `timestamp_column` or `filter_column` is not a plain column name, or `@incremental_filter` appears in a model of another strategy. |
 | `W046` | `lookback` without `unique_key`. |
+| `W075` | A `unique_key` column can be NULL. See [NULL values in `unique_key`](#null-values-in-unique_key-w075). |
 | `W056` | No `lookback`. The filter is a strict `>`, so a late row whose timestamp equals the target's `MAX` is never loaded. `unique_key` alone does not fix this: it merges only the rows the filter reads. Set `lookback` with `unique_key`. |
 
 `rocky run` records a refused model as a failed table, leaves its existing table alone, and withholds every model that depends on it. With `contain_failures = true` under `[resilience]` (the default), the same holds for a model that fails while it runs. See [`[resilience]`](/reference/configuration/#resilience). On a replication pipeline, `incremental` copies source tables and filters each copy on a watermark in the state store: see [Incremental processing](/concepts/incremental/).
@@ -476,6 +477,22 @@ update_columns = ["customer_name", "email", "segment"]   # default: all non-key 
 ```
 
 Rocky runs `MERGE INTO <target> AS target USING (<model SELECT>) AS source ON target.customer_id = source.customer_id`, sets each `update_columns` column `WHEN MATCHED`, and inserts the row `WHEN NOT MATCHED`.
+
+### NULL values in `unique_key` (`W075`)
+
+`merge` writes with `MERGE ... ON target.key = source.key`. NULL never equals NULL. A source row with a NULL key matches nothing, so every run that reads it inserts it again. The same holds for an `incremental` model with a `unique_key`.
+
+`rocky compile` warns `W075` when a key column can be NULL. It warns only when it knows the column's type from your sources (a schema cache, or `--with-seed`) or from the models upstream. With no known source schema it stays quiet, so the absence of `W075` does not prove the key is never NULL.
+
+Clear the warning in one of these ways:
+
+- Drop NULL keys in the outer `SELECT`: `WHERE order_id IS NOT NULL`, joined by `AND`, with `order_id` selected as a bare column.
+- Fill the key from a NOT NULL column: `COALESCE(order_id, line_id) AS order_id`. Pick a value that keeps the key unique.
+- Read a column that is NOT NULL in the source.
+
+A filter in an upstream model does not clear the warning.
+
+To fail the compile, run `rocky compile --deny-warnings W075`. `rocky run` logs the warning and does not refuse. Add the compile step to CI to stop the duplicates before a run.
 
 ---
 

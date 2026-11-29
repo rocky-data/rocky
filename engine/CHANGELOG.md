@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **compile:** new warning `W075` when a `unique_key` column of a `merge` model, or of an `incremental` model with a `unique_key`, can be NULL (#2769). `MERGE` never matches a NULL key, so those rows are inserted again on every run that reads them. It warns only when the column's nullability rests on known types, and a filter on the key in the model's own `WHERE` clears it. `rocky compile --deny-warnings W075` makes it an error; `rocky run` logs the warning and does not refuse. The generated SQL does not change.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security

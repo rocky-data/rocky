@@ -3015,3 +3015,139 @@ fn a_top_n_min_max_model_column_is_unknown() {
     assert_eq!(i003.len(), 1, "{:?}", result.diagnostics);
     assert!(!result.has_errors, "{:?}", result.diagnostics);
 }
+
+// ---- #2769: a nullable unique_key (W075) ----
+
+const MERGE_ID: &str = "type = \"merge\"\nunique_key = [\"id\"]";
+const INCREMENTAL_ID: &str =
+    "type = \"incremental\"\ntimestamp_column = \"updated_at\"\nunique_key = [\"id\"]";
+
+/// Compile model `leaf` over a source `src` with a nullable `id`, a NOT NULL
+/// `pk` and a NOT NULL `updated_at`; `with_schema = false` leaves `src` unknown.
+fn compile_keyed(
+    strategy: &str,
+    sql: &str,
+    with_schema: bool,
+) -> rocky_compiler::compile::CompileResult {
+    use rocky_compiler::types::TypedColumn;
+    use rocky_ir::RockyType;
+
+    let dir = tempfile::tempdir().unwrap();
+    // `src` is an external source here, not a model, so its schema is given.
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("leaf.sql"), sql).unwrap();
+    std::fs::write(
+        models.join("leaf.toml"),
+        format!(
+            "name = \"leaf\"\n\n[strategy]\n{strategy}\n\n[target]\ncatalog = \"warehouse\"\n\
+             schema = \"s\"\ntable = \"leaf\"\n"
+        ),
+    )
+    .unwrap();
+    let column = |name: &str, data_type: RockyType, nullable: bool| TypedColumn {
+        name: name.to_string(),
+        data_type,
+        nullable,
+    };
+    let source_schemas = if with_schema {
+        HashMap::from([(
+            "src".to_string(),
+            vec![
+                column("id", RockyType::Int64, true),
+                column("pk", RockyType::Int64, false),
+                column("updated_at", RockyType::Date, false),
+            ],
+        )])
+    } else {
+        HashMap::new()
+    };
+    compile(&CompilerConfig {
+        models_dir: models,
+        source_schemas,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn w075_count(result: &rocky_compiler::compile::CompileResult) -> usize {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.code == "W075" && d.model == "leaf")
+        .count()
+}
+
+/// `MERGE ... ON t.k = s.k` never matches NULL, so a nullable key duplicates
+/// its NULL rows on every run. A warning, not an error.
+#[test]
+fn a_nullable_unique_key_warns_w075() {
+    for strategy in [MERGE_ID, INCREMENTAL_ID] {
+        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", true);
+        assert_eq!(w075_count(&result), 1, "{:?}", result.diagnostics);
+        assert!(!result.has_errors, "{:?}", result.diagnostics);
+    }
+    // Only the nullable part of a composite key is named.
+    let result = compile_keyed(
+        "type = \"merge\"\nunique_key = [\"pk\", \"id\"]",
+        "SELECT pk, id FROM src",
+        true,
+    );
+    assert_eq!(w075_count(&result), 1, "{:?}", result.diagnostics);
+    // A filter that is not about the key, or does not require it, does not count.
+    for sql in [
+        "SELECT id FROM src WHERE pk > 0",
+        "SELECT id FROM src WHERE id IS NOT NULL OR pk > 0",
+        "SELECT id FROM src WHERE id IS NULL",
+    ] {
+        let result = compile_keyed(MERGE_ID, sql, true);
+        assert_eq!(w075_count(&result), 1, "{sql}: {:?}", result.diagnostics);
+    }
+}
+
+/// Every remedy the W075 suggestion names clears it.
+#[test]
+fn the_w075_remedies_clear_it() {
+    let cases = [
+        (MERGE_ID, "SELECT id FROM src WHERE id IS NOT NULL"),
+        (
+            MERGE_ID,
+            "SELECT id FROM src WHERE pk > 0 AND id IS NOT NULL",
+        ),
+        (MERGE_ID, "SELECT id FROM src WHERE id > 0"),
+        (MERGE_ID, "SELECT COALESCE(id, pk) AS id FROM src"),
+        // A NOT NULL source column.
+        (
+            "type = \"merge\"\nunique_key = [\"pk\"]",
+            "SELECT pk FROM src",
+        ),
+        (
+            INCREMENTAL_ID,
+            "SELECT id, updated_at FROM src WHERE @incremental_filter AND id IS NOT NULL",
+        ),
+    ];
+    for (strategy, sql) in cases {
+        let result = compile_keyed(strategy, sql, true);
+        assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
+    }
+}
+
+/// An unknown source gives a guessed nullable bit, which never warns. Nor does
+/// a cast over an unknown input, or a strategy that does not merge.
+#[test]
+fn w075_stays_quiet_without_a_proven_nullable_key() {
+    for sql in [
+        "SELECT id FROM src",
+        "SELECT CAST(id AS BIGINT) AS id FROM src",
+    ] {
+        let result = compile_keyed(MERGE_ID, sql, false);
+        assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
+    }
+    for strategy in [
+        "type = \"full_refresh\"",
+        "type = \"incremental\"\ntimestamp_column = \"updated_at\"",
+    ] {
+        let result = compile_keyed(strategy, "SELECT id, updated_at FROM src", true);
+        assert_eq!(w075_count(&result), 0, "{:?}", result.diagnostics);
+    }
+}

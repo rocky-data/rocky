@@ -784,12 +784,25 @@ pub const W057: &str = "W057";
 /// `error_after` line that replaces them.
 pub const W058: &str = "W058";
 
+/// A `unique_key` column of a `merge` model, or of an `incremental` model with a
+/// `unique_key`, can hold NULL (#2769).
+///
+/// Emitted by `rocky compile` (`check_merge_key_nullability` in
+/// `typecheck.rs`). `MERGE ... ON t.k = s.k` never matches NULL, so the NULL-key
+/// rows are inserted again on every run that reads them. Fires only when the
+/// compiler can prove the nullable bit (known types), so a source with no
+/// schema stays quiet. A warning, not an error, because a column that is
+/// nullable by declaration may never hold NULL in practice. Escalate with
+/// `rocky compile --deny-warnings W075`. `rocky run` logs it and does not
+/// refuse.
+pub const W075: &str = "W075";
+
 /// Every warning code the compile pipeline can emit: the `W###` codes above
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
     W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W030, W031, W041, W042, W043, W044,
-    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, P002,
+    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, W075, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so
