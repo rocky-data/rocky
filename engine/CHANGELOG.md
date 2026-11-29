@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **ui:** three screens under the sidebar's Data group, each read once and never polled. **Catalog** (`GET /api/v1/catalog`): asset, column, column-link and `SELECT *` counts, and an assets table with a filter box; a model opens on the Project screen, which now opens the model a `?model=` query names. **Runs** (`GET /api/v1/runs`, the newest 50, said on every count): status, pipeline, trigger, models, duration and start, a tag on shadow and branch runs, and a panel with the run's models (failed first), its trace link and its `rocky run` command. **Quality**: Tests shows the latest recorded result of each test from the runs' `test_results`, and says a run with no results is not "all passed"; Freshness reads `GET /api/v1/freshness` only when you press **Check freshness**, sends `X-Rocky-Allow-Warehouse: true` with that request only, and shows `403`, `503 engine_busy` and `504` as themselves.
+- **doctor:** a `statement_timeout/<adapter>` check reads `STATEMENT_TIMEOUT` on each `databricks` adapter's SQL warehouse (#2774). The Databricks Statement Execution API has no idempotency key, so a submit sent again after a lost answer can leave a second copy running. The timeout bounds how long that copy runs. It does not stop it from writing. The check warns when the value is `0` or empty, or cannot be read. It only reads the value. `--check-set local` skips it. Tested against a mock only, not a live warehouse.
 
 ## [1.96.0] — 2026-11-29
 

@@ -47,7 +47,7 @@ pub enum DoctorCheckSet {
     All,
     /// Only checks that read local files: no network call, no warehouse call
     /// and no write to a remote state backend. It skips `state_rw`,
-    /// `state_concurrency` and `auth`.
+    /// `state_concurrency`, `auth` and `statement_timeout`.
     Local,
 }
 
@@ -703,6 +703,12 @@ async fn collect_health_checks_in(
         }
     }
 
+    // 9. Databricks statement timeout, one check per `databricks` adapter.
+    //    Silent when the project declares none.
+    if run("statement_timeout") {
+        statement_timeout_checks(config_path, &mut checks, &mut suggestions).await;
+    }
+
     // N. Scheduler health (native orchestration). Silent when no pipeline
     //    declares a `[schedule]` — the check simply isn't emitted.
     // The check records its own remediation hints as it decides status, so a
@@ -727,6 +733,175 @@ async fn collect_health_checks_in(
     }
 
     (checks, suggestions)
+}
+
+/// The largest `STATEMENT_TIMEOUT` Databricks accepts, in seconds (2 days).
+/// It is also the system default.
+const DATABRICKS_MAX_STATEMENT_TIMEOUT_SECS: u64 = 172_800;
+
+/// Report the statement timeout of every `databricks` adapter's warehouse.
+///
+/// The Databricks Statement Execution API has no idempotency key. A submit
+/// that is sent again after a lost answer can leave a second copy running. The
+/// warehouse's `STATEMENT_TIMEOUT` is what bounds how long that copy runs
+/// (#2774). It does not stop the copy from writing. This check only reads the
+/// value: Rocky does not set it.
+async fn statement_timeout_checks(
+    config_path: &Path,
+    checks: &mut Vec<HealthCheck>,
+    suggestions: &mut Vec<String>,
+) {
+    let start = Instant::now();
+    let cfg = match rocky_core::config::load_rocky_config(config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            checks.push(config_load_failed(
+                "statement_timeout",
+                &e,
+                start,
+                suggestions,
+            ));
+            return;
+        }
+    };
+    let mut names: Vec<&String> = cfg
+        .adapters
+        .iter()
+        .filter(|(_, adapter)| adapter.adapter_type == "databricks")
+        .map(|(name, _)| name)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    names.sort();
+
+    let registry = match crate::registry::AdapterRegistry::from_config(&cfg) {
+        Ok(registry) => registry,
+        Err(e) => {
+            checks.push(HealthCheck {
+                name: "statement_timeout".into(),
+                status: HealthStatus::Warning,
+                message: format!("Could not read the statement timeout: {e}"),
+                duration_ms: start.elapsed().as_millis() as u64,
+                details: Vec::new(),
+            });
+            return;
+        }
+    };
+    for name in names {
+        match registry.databricks_connector(name) {
+            Ok(connector) => {
+                checks.push(statement_timeout_check(name, &connector, suggestions).await);
+            }
+            Err(e) => checks.push(HealthCheck {
+                name: format!("statement_timeout/{name}"),
+                status: HealthStatus::Warning,
+                message: format!("Could not read the statement timeout: {e}"),
+                duration_ms: start.elapsed().as_millis() as u64,
+                details: Vec::new(),
+            }),
+        }
+    }
+}
+
+/// Read one warehouse's effective `STATEMENT_TIMEOUT` and classify it.
+async fn statement_timeout_check(
+    name: &str,
+    connector: &rocky_databricks::connector::DatabricksConnector,
+    suggestions: &mut Vec<String>,
+) -> HealthCheck {
+    let start = Instant::now();
+    // Rocky sets no session value, so a new statement reads the value the
+    // warehouse or workspace gives every statement Rocky sends.
+    let read = match connector.execute_sql("SET STATEMENT_TIMEOUT").await {
+        Ok(result) => statement_timeout_value(&result),
+        Err(e) => Err(e.to_string()),
+    };
+    let (status, message, details) = classify_statement_timeout(read);
+    if matches!(status, HealthStatus::Warning) {
+        suggestions.push(format!(
+            "statement_timeout/{name}: set a STATEMENT_TIMEOUT between 1 and \
+             {DATABRICKS_MAX_STATEMENT_TIMEOUT_SECS} seconds on the SQL warehouse or \
+             workspace, and check it with `SET STATEMENT_TIMEOUT`"
+        ));
+    }
+    HealthCheck {
+        name: format!("statement_timeout/{name}"),
+        status,
+        message,
+        duration_ms: start.elapsed().as_millis() as u64,
+        details,
+    }
+}
+
+/// The `value` cell of a `SET <parameter>` result. `Ok(None)` is a NULL value.
+fn statement_timeout_value(
+    result: &rocky_databricks::connector::QueryResult,
+) -> Result<Option<String>, String> {
+    let column = result
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case("value"))
+        .ok_or("the result has no `value` column")?;
+    let cell = result
+        .rows
+        .first()
+        .and_then(|row| row.get(column))
+        .ok_or("the result has no row")?;
+    Ok(match cell {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    })
+}
+
+/// Classify a read of `STATEMENT_TIMEOUT`.
+///
+/// A whole number from 1 to 172800 is a bound. `0`, an empty value and NULL
+/// are unbounded. Anything else, a failed read included, is unknown. Both
+/// unbounded and unknown warn; neither is Critical.
+fn classify_statement_timeout(
+    read: Result<Option<String>, String>,
+) -> (HealthStatus, String, Vec<(String, String)>) {
+    const UNBOUNDED: &str = "No statement timeout: nothing bounds how long an orphaned copy of a \
+                             statement can run";
+    let value = match read {
+        Ok(value) => value.unwrap_or_default(),
+        Err(e) => {
+            return (
+                HealthStatus::Warning,
+                format!("Could not read the statement timeout: {e}"),
+                Vec::new(),
+            );
+        }
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return (HealthStatus::Warning, UNBOUNDED.into(), Vec::new());
+    }
+    match value.parse::<u64>() {
+        Ok(0) => (HealthStatus::Warning, UNBOUNDED.into(), Vec::new()),
+        Ok(secs) if secs < DATABRICKS_MAX_STATEMENT_TIMEOUT_SECS => (
+            HealthStatus::Healthy,
+            format!("Statement timeout: {secs}s"),
+            Vec::new(),
+        ),
+        Ok(DATABRICKS_MAX_STATEMENT_TIMEOUT_SECS) => (
+            HealthStatus::Healthy,
+            format!("Statement timeout: {DATABRICKS_MAX_STATEMENT_TIMEOUT_SECS}s (2 days)"),
+            vec![(
+                "note".into(),
+                "this is the system default; a lower value on the warehouse or workspace stops \
+                 an orphaned copy sooner"
+                    .into(),
+            )],
+        ),
+        _ => (
+            HealthStatus::Warning,
+            format!("Unexpected statement timeout value: '{value}'"),
+            Vec::new(),
+        ),
+    }
 }
 
 /// Lost-update exposure of the configured `[state]` backend: can two runs
@@ -1415,6 +1590,163 @@ mod tests {
     // -----------------------------------------------------------------------
     // should_run filter logic
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Databricks statement timeout (#2774)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn statement_timeout_classification() {
+        let status = |raw: Option<&str>| classify_statement_timeout(Ok(raw.map(str::to_owned))).0;
+        for bounded in ["1", "3600", " 86400 ", "172800"] {
+            assert!(
+                matches!(status(Some(bounded)), HealthStatus::Healthy),
+                "{bounded:?}"
+            );
+        }
+        for warns in ["0", "", "  ", "172801", "-1", "48h", "<undefined>"] {
+            assert!(
+                matches!(status(Some(warns)), HealthStatus::Warning),
+                "{warns:?}"
+            );
+        }
+        assert!(matches!(status(None), HealthStatus::Warning));
+        assert!(matches!(
+            classify_statement_timeout(Err("boom".into())).0,
+            HealthStatus::Warning
+        ));
+        // The system default says it is the default; a configured value does not.
+        let details = |raw: &str| classify_statement_timeout(Ok(Some(raw.into()))).2;
+        assert_eq!(details("172800").len(), 1);
+        assert!(details("3600").is_empty());
+    }
+
+    /// The check against a mocked Statement Execution API that answers the
+    /// submit of `SET STATEMENT_TIMEOUT` with `response`.
+    async fn statement_timeout_against(
+        response: wiremock::ResponseTemplate,
+    ) -> (HealthCheck, Vec<String>) {
+        use rocky_databricks::auth::{Auth, AuthConfig};
+        use rocky_databricks::connector::{ConnectorConfig, DatabricksConnector};
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_partial_json(
+                serde_json::json!({ "statement": "SET STATEMENT_TIMEOUT" }),
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = Auth::from_config(AuthConfig {
+            host: "test.databricks.com".into(),
+            token: Some("test-token".into()),
+            client_id: None,
+            client_secret: None,
+        })
+        .unwrap();
+        let connector = DatabricksConnector::new(
+            ConnectorConfig {
+                host: "test.databricks.com".into(),
+                warehouse_id: "wh-1".into(),
+                timeout: std::time::Duration::from_secs(30),
+                retry: rocky_core::config::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            },
+            auth,
+        )
+        .with_base_url(server.uri());
+
+        let mut suggestions = Vec::new();
+        let check = statement_timeout_check("dbx", &connector, &mut suggestions).await;
+        server.verify().await;
+        (check, suggestions)
+    }
+
+    fn set_result(columns: &[&str], rows: &serde_json::Value) -> wiremock::ResponseTemplate {
+        let columns: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                serde_json::json!({ "name": name, "type_name": "STRING", "position": position })
+            })
+            .collect();
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "statement_id": "stmt-1",
+            "status": { "state": "SUCCEEDED" },
+            "manifest": { "schema": { "columns": columns } },
+            "result": { "data_array": rows }
+        }))
+    }
+
+    #[tokio::test]
+    async fn statement_timeout_reads_the_value_column() {
+        let (check, suggestions) = statement_timeout_against(set_result(
+            &["key", "value"],
+            &serde_json::json!([["statement_timeout", "3600"]]),
+        ))
+        .await;
+        assert_eq!(check.name, "statement_timeout/dbx");
+        assert!(matches!(check.status, HealthStatus::Healthy), "{check:?}");
+        assert_eq!(check.message, "Statement timeout: 3600s");
+        assert!(suggestions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_statement_timeout_warns_and_suggests_a_bound() {
+        let (check, suggestions) = statement_timeout_against(set_result(
+            &["key", "value"],
+            &serde_json::json!([["statement_timeout", "0"]]),
+        ))
+        .await;
+        assert!(matches!(check.status, HealthStatus::Warning), "{check:?}");
+        assert!(check.message.starts_with("No statement timeout"));
+        assert_eq!(suggestions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_statement_timeout_that_cannot_be_read_warns() {
+        for response in [
+            wiremock::ResponseTemplate::new(403).set_body_string("denied"),
+            set_result(&["key"], &serde_json::json!([["statement_timeout"]])),
+            set_result(&["key", "value"], &serde_json::json!([])),
+        ] {
+            let (check, _) = statement_timeout_against(response).await;
+            assert!(matches!(check.status, HealthStatus::Warning), "{check:?}");
+            assert!(
+                check
+                    .message
+                    .starts_with("Could not read the statement timeout"),
+                "{check:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn statement_timeout_is_silent_without_a_databricks_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, state) = local_project(dir.path());
+        let (checks, _) =
+            collect_health_checks(&config, &state, Some("statement_timeout"), false).await;
+        assert!(checks.is_empty(), "{checks:?}");
+    }
+
+    #[tokio::test]
+    async fn statement_timeout_with_a_broken_config_is_critical() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(&config, "not = [valid").unwrap();
+        let state = dir.path().join("state.redb");
+        let (checks, _) =
+            collect_health_checks(&config, &state, Some("statement_timeout"), false).await;
+        assert_eq!(checks.len(), 1);
+        assert!(matches!(checks[0].status, HealthStatus::Critical));
+    }
 
     // -----------------------------------------------------------------------
     // Check sets: `--check-set local` skips the remote and warehouse checks.
