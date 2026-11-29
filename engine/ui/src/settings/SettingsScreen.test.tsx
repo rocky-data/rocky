@@ -15,7 +15,7 @@ const SETTINGS: SettingsOutput = {
   allowed_hosts: [],
   allowed_origins: [],
   scheduler: true,
-  ui: true,
+  ui: false,
   webhook_secret: "absent",
   token: null,
   state_backend: "local",
@@ -167,6 +167,15 @@ describe("Settings: General", () => {
     expect(screen.queryByText(/accepts unsigned/)).toBeNull();
   });
 
+  it.each([
+    ["present" as const, "Set", "webhook trigger calls must be signed"],
+    ["set_but_unusable" as const, "Set but unusable", /refuses to start/],
+  ])("reports a webhook secret that is %s", async (webhook_secret, words, note) => {
+    render(<SettingsScreen {...loaders()} loadSettings={async () => ({ ...SETTINGS, webhook_secret })} />);
+    expect(await screen.findByText(words)).toBeInTheDocument();
+    expect(screen.getByText(note)).toBeInTheDocument();
+  });
+
   it("shows the config file name only", async () => {
     render(<SettingsScreen {...loaders()} />);
     const project = await screen.findByRole("region", { name: "Project" });
@@ -222,20 +231,21 @@ describe("Settings: General", () => {
 describe("Settings: Health check", () => {
   beforeEach(() => at("/ui/settings/health"));
 
-  it("shows the verdict, each check and the suggestions", async () => {
+  it("shows the verdict, each check by name, and the command", async () => {
     render(<SettingsScreen {...loaders()} />);
-    expect(await screen.findByText("Working, with 1 warning.")).toBeInTheDocument();
+    expect(await screen.findByText("No critical checks, 1 warning.")).toBeInTheDocument();
     const checks = screen.getByRole("list", { name: "Checks" });
-    expect(within(checks).getByText("No tick yet")).toBeInTheDocument();
+    expect(within(checks).getByText("scheduler")).toBeInTheDocument();
     expect(within(checks).getByText("12 ms")).toBeInTheDocument();
-    expect(within(checks).getByText("free")).toBeInTheDocument();
-    expect(screen.getByText("Run rocky tick once")).toBeInTheDocument();
+    expect(screen.queryByText("No tick yet")).toBeNull();
+    expect(screen.queryByText("free")).toBeNull();
+    expect(screen.queryByText("Run rocky tick once")).toBeNull();
     expect(screen.getByText("rocky doctor --check-set local")).toBeInTheDocument();
   });
 
   it("puts the verdict before the note and the Run checks button", async () => {
     render(<SettingsScreen {...loaders()} />);
-    const verdictText = await screen.findByText("Working, with 1 warning.");
+    const verdictText = await screen.findByText("No critical checks, 1 warning.");
     const button = screen.getByRole("button", { name: "Run checks" });
     expect(verdictText.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
@@ -245,7 +255,7 @@ describe("Settings: Health check", () => {
     await afterTenMinutes(() => render(<SettingsScreen {...reads} />));
     expect(reads.loadDoctor).toHaveBeenCalledTimes(1);
     fireEvent.click(await screen.findByRole("button", { name: "Run checks" }));
-    expect(await screen.findByText("Working, with 1 warning.")).toBeInTheDocument();
+    expect(await screen.findByText("No critical checks, 1 warning.")).toBeInTheDocument();
     expect(reads.loadDoctor).toHaveBeenCalledTimes(2);
   });
 
@@ -260,6 +270,17 @@ describe("Settings: Health check", () => {
     );
     expect(await screen.findByText("engine_busy")).toBeInTheDocument();
     expect(screen.queryByText(/passed/)).toBeNull();
+  });
+
+  it("drops the old report when a second read is refused", async () => {
+    const loadDoctor = vi.fn(async () => DOCTOR);
+    loadDoctor.mockResolvedValueOnce(DOCTOR).mockRejectedValueOnce(refusal(503, "engine_busy"));
+    render(<SettingsScreen {...loaders()} loadDoctor={loadDoctor} />);
+    await screen.findByRole("list", { name: "Checks" });
+    fireEvent.click(screen.getByRole("button", { name: "Run checks" }));
+    expect(await screen.findByText("engine_busy")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Checks" })).toBeNull();
+    expect(screen.queryByText("No critical checks, 1 warning.")).toBeNull();
   });
 
   it("is not working when a check is critical", async () => {
@@ -295,7 +316,7 @@ describe("Settings: Dependencies", () => {
     const reads = loaders();
     reads.loadPackages = vi.fn(async () => ({ ...PACKAGES, packages: [], count: 0 }));
     await afterTenMinutes(() => render(<SettingsScreen {...reads} />));
-    expect(await screen.findByRole("status")).toHaveTextContent("No vendored packages: rocky-packages.lock lists none.");
+    expect(await screen.findByRole("status")).toHaveTextContent("No vendored packages are recorded in rocky-packages.lock.");
     expect(reads.loadPackages).toHaveBeenCalledTimes(1);
   });
 });
@@ -338,5 +359,50 @@ describe("Settings: Alerts", () => {
     await afterTenMinutes(() => render(<SettingsScreen {...reads} />));
     expect(reads.loadHooks).toHaveBeenCalledTimes(1);
     expect(reads.loadSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings: server text", () => {
+  const marker = "MARKER-c2d4";
+  const refused = async (): Promise<never> => {
+    throw new ApiError(500, { code: "internal_error", message: marker, remediation_hint: marker });
+  };
+
+  it.each([
+    ["/ui/settings", "rocky validate"],
+    ["/ui/settings/health", "rocky doctor --check-set local"],
+    ["/ui/settings/dependencies", "rocky package list"],
+    ["/ui/settings/alerts", "rocky hooks list"],
+  ])("shows a refused read on %s by code and command", async (path, command) => {
+    at(path);
+    const { container } = render(
+      <SettingsScreen
+        loadSettings={refused}
+        loadMeta={refused}
+        loadProject={refused}
+        loadDoctor={refused}
+        loadPackages={refused}
+        loadHooks={refused}
+      />,
+    );
+    expect((await screen.findAllByText("internal_error")).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(command).length).toBeGreaterThan(0);
+    expect(container.innerHTML).not.toContain(marker);
+  });
+
+  it("draws no message, detail or suggestion from the health report", async () => {
+    at("/ui/settings/health");
+    const { container } = render(
+      <SettingsScreen
+        {...loaders()}
+        loadDoctor={async () => ({
+          ...DOCTOR,
+          checks: [{ name: "config", status: "critical" as const, message: marker, duration_ms: 1, details: [[marker, marker]] }],
+          suggestions: [marker],
+        })}
+      />,
+    );
+    await screen.findByRole("list", { name: "Checks" });
+    expect(container.innerHTML).not.toContain(marker);
   });
 });

@@ -5,9 +5,9 @@ import type { SettingsOutput, WebhookSecretStatus } from "@rocky-types/settings"
 import { apiGet } from "../api";
 import { CommandBlock } from "../CommandBlock";
 import { Missing } from "../components";
-import { NotRead, StatusSentence, plural, type DataTone } from "../data/shared";
+import { StatusSentence, plural, type DataTone } from "../data/shared";
 import { useResource, type Resource } from "../estate/useResource";
-import { Card, Chips, Loading, Pill, Row } from "./shared";
+import { Card, Chips, Loading, Pill, Row, SettingsNotRead } from "./shared";
 
 export type SettingsLoader = () => Promise<SettingsOutput>;
 export type MetaLoader = () => Promise<MetaOutput>;
@@ -43,7 +43,7 @@ function accessBanner(settings: SettingsOutput): { tone: DataTone; title: string
   return {
     tone: "warn",
     title: "Operator mode: the token has full access.",
-    why: "Anyone holding it can run, approve and apply. With rocky serve --ui on loopback and no --token, the server makes this token itself.",
+    why: "Anyone holding it can run, approve and apply. With rocky serve --ui on loopback, and no token given by --token or ROCKY_SERVE_TOKEN, the server makes one itself.",
   };
 }
 
@@ -84,7 +84,7 @@ function ReadSection<T>({
   children: (value: T) => ReactNode;
 }) {
   if (resource.kind === "loading") return <Loading what={what} />;
-  if (resource.kind !== "ready") return <NotRead resource={resource} what={what} />;
+  if (resource.kind !== "ready") return <SettingsNotRead resource={resource} what={what} command="rocky validate" />;
   return <>{children(resource.value)}</>;
 }
 
@@ -181,9 +181,9 @@ function fileName(path: string): string {
  */
 function ProjectCard({ project }: { project: ProjectOutput }) {
   const loaded = project.config_error === null || project.config_error === undefined;
-  const unread = loaded ? "None in rocky.toml" : "rocky.toml did not load";
+  const unread = !loaded ? "rocky.toml did not load" : project.config_path ? "None in rocky.toml" : "No rocky.toml";
   return (
-    <Card title="Project" detail="Read from the project config">
+    <Card title="Project" detail="Checks rocky.toml in full on each read. The State card keeps what the server read first.">
       <Row label="Name">{project.name}</Row>
       <Row label="Config">
         {project.config_path ? (
@@ -210,7 +210,7 @@ function ProjectCard({ project }: { project: ProjectOutput }) {
         {typeof project.models_compiled === "number" ? (
           plural(project.models_compiled, "model", "models")
         ) : (
-          <Missing reason="No compile result" />
+          <Missing reason="No compile result. Run rocky compile." />
         )}
       </Row>
       <Row label="Branch approval">

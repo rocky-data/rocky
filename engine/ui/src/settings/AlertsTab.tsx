@@ -1,9 +1,9 @@
 import type { HooksListOutput } from "@rocky-types/hooks_list";
 import { apiGet } from "../api";
 import { CommandBlock } from "../CommandBlock";
-import { DATA_TABLE, NotRead, StatusSentence, plural } from "../data/shared";
+import { DATA_TABLE, StatusSentence, plural } from "../data/shared";
 import { useResource } from "../estate/useResource";
-import { Card, Chips, Loading } from "./shared";
+import { Card, Chips, Loading, SettingsNotRead } from "./shared";
 
 export type HooksLoader = () => Promise<HooksListOutput>;
 
@@ -38,7 +38,7 @@ const MONO = `${DATA_TABLE.td} font-mono text-xs`;
 export function AlertsTab({ load = defaultHooksLoader }: { load?: HooksLoader }) {
   const hooks = useResource(load, []);
   if (hooks.kind === "loading") return <Loading what="the hook list" />;
-  if (hooks.kind !== "ready") return <NotRead resource={hooks} what="the hook list" />;
+  if (hooks.kind !== "ready") return <SettingsNotRead resource={hooks} what="the hook list" command="rocky hooks list" />;
   const { hooks: shell, webhooks, total } = hooks.value;
   const events = [...new Set([...shell, ...webhooks].map((entry) => entry.event))];
   return (

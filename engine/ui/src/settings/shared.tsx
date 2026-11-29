@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
+import { CommandBlock } from "../CommandBlock";
 import { Missing } from "../components";
 import { TONE_PILL, type DataTone } from "../data/shared";
+import type { Resource } from "../estate/useResource";
 
 /** A card with a heading, an optional line under it, and its rows. */
 export function Card({ title, detail, children }: { title: string; detail?: ReactNode; children: ReactNode }) {
@@ -41,8 +43,8 @@ export function Chips({ values, none }: { values: string[]; none: string }) {
   if (values.length === 0) return <Missing reason={none} />;
   return (
     <span className="flex flex-wrap gap-1.5">
-      {values.map((value) => (
-        <span key={value} className="rounded-chip bg-surface-2 px-2 py-0.5 font-mono text-xs text-ink-2">
+      {values.map((value, index) => (
+        <span key={`${index}-${value}`} className="rounded-chip bg-surface-2 px-2 py-0.5 font-mono text-xs text-ink-2">
           {value}
         </span>
       ))}
@@ -52,4 +54,37 @@ export function Chips({ values, none }: { values: string[]; none: string }) {
 
 export function Loading({ what }: { what: string }) {
   return <p className="text-sm text-muted">Reading {what}…</p>;
+}
+
+/**
+ * A Settings read that did not land. It shows the status, the error code and a
+ * command, and none of the server's message text.
+ */
+export function SettingsNotRead<T>({
+  resource,
+  what,
+  command,
+}: {
+  resource: Exclude<Resource<T>, { kind: "ready" } | { kind: "loading" }>;
+  what: string;
+  command: string;
+}) {
+  return (
+    <div role="alert" className="rounded-card border border-fail bg-fail-soft p-4 text-sm text-fail-ink">
+      <p className="font-medium">
+        {resource.kind === "unreachable" ? (
+          <>The engine could not be reached, so {what} was not read.</>
+        ) : (
+          <>
+            The engine refused the read ({resource.error.status} <code>{resource.error.envelope.code}</code>), so{" "}
+            {what} was not read.
+          </>
+        )}
+      </p>
+      <div className="mt-2 max-w-xl space-y-1">
+        <p className="text-xs">For the details, in a terminal:</p>
+        <CommandBlock command={command} />
+      </div>
+    </div>
+  );
 }

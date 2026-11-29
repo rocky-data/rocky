@@ -208,10 +208,10 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ## Settings
 
-Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails shows the engine's error for that part only.
+Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails shows the status, the error code and a command to run, for that part only.
 
 - **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, the allowed hosts and origins, the browser UI and the scheduler. It also shows the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
-- **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. **Run checks** reads again. The time shown is when the page got the answer.
+- **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. Each check shows its status, name and time. For its message and suggestions, run the command the page shows. **Run checks** reads again. The time shown is when the page got the answer.
 - **Dependencies** (`/ui/settings/dependencies`) reads `GET /api/v1/packages`. A vendored package is a package copied into your project. Each one shows its version, the wanted range and its model count. It also lists files that were changed, are missing, or have a new upstream copy waiting.
 - **Alerts** (`/ui/settings/alerts`) reads `GET /api/v1/hooks`. A hook shows its program name only, never its arguments. A webhook shows its scheme and host only. Variables and headers show by name, never by value. The page cannot send a test: it shows `rocky hooks test <event>`, which runs the hooks for that event.
 

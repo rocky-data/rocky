@@ -2,9 +2,9 @@ import type { PackageListEntry, PackageListOutput } from "@rocky-types/package_l
 import { apiGet } from "../api";
 import { CommandBlock } from "../CommandBlock";
 import { Missing } from "../components";
-import { DATA_TABLE, NotRead, StatusSentence, plural } from "../data/shared";
+import { DATA_TABLE, StatusSentence, plural } from "../data/shared";
 import { useResource } from "../estate/useResource";
-import { Loading, Pill } from "./shared";
+import { Loading, Pill, SettingsNotRead } from "./shared";
 
 export type PackagesLoader = () => Promise<PackageListOutput>;
 
@@ -18,14 +18,14 @@ function differs(pkg: PackageListEntry): boolean {
 export function DependenciesTab({ load = defaultPackagesLoader }: { load?: PackagesLoader }) {
   const packages = useResource(load, []);
   if (packages.kind === "loading") return <Loading what="the package list" />;
-  if (packages.kind !== "ready") return <NotRead resource={packages} what="the package list" />;
+  if (packages.kind !== "ready") return <SettingsNotRead resource={packages} what="the package list" command="rocky package list" />;
   const { lockfile, packages: entries } = packages.value;
   const drifted = entries.filter(differs).length;
   return (
     <div className="space-y-5">
       {entries.length === 0 ? (
         <StatusSentence tone="none">
-          No vendored packages: <code>{lockfile}</code> lists none.
+          No vendored packages are recorded in <code>{lockfile}</code>.
         </StatusSentence>
       ) : drifted > 0 ? (
         <StatusSentence tone="warn">

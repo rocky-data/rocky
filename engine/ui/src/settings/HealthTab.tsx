@@ -2,10 +2,10 @@ import { useState } from "react";
 import type { DoctorOutput, HealthStatus } from "@rocky-types/doctor";
 import { apiGet } from "../api";
 import { CommandBlock } from "../CommandBlock";
-import { NotRead, StatusSentence, plural, type DataTone } from "../data/shared";
+import { StatusSentence, plural, type DataTone } from "../data/shared";
 import { useResource } from "../estate/useResource";
 import { formatInstant } from "../format";
-import { Card, Loading, Pill } from "./shared";
+import { Loading, Pill, SettingsNotRead } from "./shared";
 
 export type DoctorLoader = () => Promise<DoctorOutput>;
 
@@ -28,7 +28,7 @@ export function verdict(output: DoctorOutput): { tone: DataTone; words: string }
     return { tone: "fail", words: `Not working: ${plural(critical, "critical check", "critical checks")}${also}.` };
   }
   if (warning > 0) {
-    return { tone: "warn", words: `Working, with ${plural(warning, "warning", "warnings")}.` };
+    return { tone: "warn", words: `No critical checks, ${plural(warning, "warning", "warnings")}.` };
   }
   return { tone: "ok", words: `${plural(total, "local check", "local checks")} passed.` };
 }
@@ -48,7 +48,7 @@ export function HealthTab({ load = defaultDoctorLoader, now = Date.now }: { load
       {report.kind === "loading" ? (
         <Loading what="the health report" />
       ) : report.kind !== "ready" ? (
-        <NotRead resource={report} what="the health report" />
+        <SettingsNotRead resource={report} what="the health report" command="rocky doctor --check-set local" />
       ) : (
         <Verdict output={report.value.output} readAt={report.value.readAt} />
       )}
@@ -85,6 +85,10 @@ function Verdict({ output, readAt }: { output: DoctorOutput; readAt: number }) {
   );
 }
 
+/**
+ * Each check by status, name and time. The check's message, details and
+ * suggestions are not drawn: the terminal command prints them.
+ */
 function Report({ output }: { output: DoctorOutput }) {
   return (
     <>
@@ -93,43 +97,19 @@ function Report({ output }: { output: DoctorOutput }) {
           {output.checks.map((check) => (
             <li
               key={check.name}
-              className="grid gap-x-4 gap-y-1 border-t border-divider px-5 py-3 text-sm first:border-t-0 sm:grid-cols-[6rem_12rem_1fr_4rem]"
+              className="grid gap-x-4 gap-y-1 border-t border-divider px-5 py-3 text-sm first:border-t-0 sm:grid-cols-[6rem_1fr_4rem]"
             >
               <span>
-                <Pill tone={STATUS_TONE[check.status]}>{check.status}</Pill>
+                <Pill tone={STATUS_TONE[check.status] ?? "none"}>{check.status}</Pill>
               </span>
               <code className="font-mono text-xs break-all text-ink">{check.name}</code>
-              <div className="min-w-0 text-ink">
-                <p className="break-words whitespace-pre-line">{check.message}</p>
-                {check.details && check.details.length > 0 && (
-                  <dl className="mt-1 text-xs text-muted">
-                    {check.details.map(([key, value], index) => (
-                      <div key={`${index}-${key}`} className="flex flex-wrap gap-x-2">
-                        <dt className="font-mono">{key}</dt>
-                        <dd className="min-w-0 break-all">{value}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-              </div>
               <span className="font-mono text-xs text-muted sm:text-right">{check.duration_ms} ms</span>
             </li>
           ))}
         </ul>
       )}
-      {output.suggestions.length > 0 && (
-        <Card title="Suggestions">
-          <ol className="list-decimal border-t border-divider py-3 pr-5 pl-10 text-sm text-ink">
-            {output.suggestions.map((suggestion, index) => (
-              <li key={index} className="py-0.5 break-words whitespace-pre-line">
-                {suggestion}
-              </li>
-            ))}
-          </ol>
-        </Card>
-      )}
       <div className="max-w-xl space-y-1">
-        <p className="text-xs text-muted">The same checks in a terminal:</p>
+        <p className="text-xs text-muted">For each check's message and suggestions, in a terminal:</p>
         <CommandBlock command="rocky doctor --check-set local" />
       </div>
     </>
