@@ -1805,8 +1805,8 @@ fn route_table() -> Vec<Route> {
             description: "The local health checks: the same report as `rocky doctor \
                  --check-set local --output json`. It covers `config`, `state`, \
                  `state_schema`, `adapters`, `pipelines`, `state_sync`, `scheduler` and \
-                 `spool`. It skips `state_rw`, `state_concurrency` and `auth`, so it makes \
-                 no network call, no warehouse call and no write to a remote state \
+                 `spool`. It skips `state_rw`, `state_concurrency`, `auth` and \
+                 `statement_timeout`, so it makes no network call, no warehouse call and no write to a remote state \
                  backend. A state store another process holds is a `warning` check, not an \
                  error response. A critical check, such as an invalid `rocky.toml`, still \
                  answers `200`: read `overall`. Read-only.",
