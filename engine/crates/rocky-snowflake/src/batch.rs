@@ -7,7 +7,7 @@
 //! through `supports_row_counts()` / `supports_freshness()` so callers fall
 //! back to the per-table [`WarehouseAdapter`] path for those (#1719).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -87,10 +87,11 @@ fn generate_batch_describe_sql(catalog: &str, schema: &str) -> Result<String, Ba
     Ok(format!(
         "SELECT LOWER(c.table_name), LOWER(c.column_name), c.data_type, c.is_nullable,\n\
          c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision,\n\
-         t.table_type, t.is_iceberg, t.is_dynamic\n\
+         t.table_type, t.is_iceberg, t.is_dynamic, c.table_schema, c.table_name\n\
          FROM {database}.information_schema.columns AS c\n\
          LEFT JOIN {database}.information_schema.tables AS t\n\
          ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n\
+         AND UPPER(t.table_schema) = UPPER('{schema}')\n\
          WHERE UPPER(c.table_schema) = UPPER('{schema}')\n\
          ORDER BY c.table_name, c.ordinal_position"
     ))
@@ -164,6 +165,10 @@ fn cell_u64(value: Option<&serde_json::Value>) -> Option<u64> {
 /// column's type spelled as `DESCRIBE TABLE` spells it.
 fn parse_batch_describe_rows(result: &QueryResult) -> HashMap<String, Vec<ColumnInfo>> {
     let mut map: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+    // The map key is the lowercased table name, so tables (or schemas) that
+    // differ only by case share a key. The exact names that fed each key.
+    let mut origins: HashMap<String, (Option<&str>, Option<&str>)> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
 
     for row in &result.rows {
         let table = row
@@ -203,11 +208,27 @@ fn parse_batch_describe_rows(result: &QueryResult) -> HashMap<String, Vec<Column
             continue;
         }
 
+        let origin = (
+            row.get(11).and_then(|v| v.as_str()),
+            row.get(12).and_then(|v| v.as_str()),
+        );
+        if *origins.entry(table.clone()).or_insert(origin) != origin {
+            ambiguous.insert(table.clone());
+        }
+
         map.entry(table).or_default().push(ColumnInfo {
             name: col_name,
             data_type,
             nullable,
         });
+    }
+
+    // Which table a reader of a shared key means is not known, so no column
+    // under it may claim NOT NULL (#2635).
+    for table in &ambiguous {
+        for column in map.get_mut(table).into_iter().flatten() {
+            column.nullable = true;
+        }
     }
 
     map
@@ -522,6 +543,52 @@ mod tests {
         row.truncate(8);
         let map = parse_batch_describe_rows(&query_result(&BATCH_HEADERS, vec![row]));
         assert!(map["t"][0].nullable);
+    }
+
+    /// Both parsers read the kind cells by position, and the join must not let
+    /// a same-named table of another schema vouch for this one.
+    #[test]
+    fn batch_describe_sql_shape() {
+        assert_eq!(
+            generate_batch_describe_sql("db", "raw").unwrap(),
+            "SELECT LOWER(c.table_name), LOWER(c.column_name), c.data_type, c.is_nullable,\n\
+             c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision,\n\
+             t.table_type, t.is_iceberg, t.is_dynamic, c.table_schema, c.table_name\n\
+             FROM \"db\".information_schema.columns AS c\n\
+             LEFT JOIN \"db\".information_schema.tables AS t\n\
+             ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n\
+             AND UPPER(t.table_schema) = UPPER('raw')\n\
+             WHERE UPPER(c.table_schema) = UPPER('raw')\n\
+             ORDER BY c.table_name, c.ordinal_position"
+        );
+    }
+
+    /// Two tables that differ only by case share one lowercase key, so no
+    /// column under it claims NOT NULL. Another key is not affected.
+    #[test]
+    fn batch_not_null_is_dropped_when_two_tables_share_a_key() {
+        let row = |key: &str, schema: &str, name: &str| {
+            let mut row = info_row("c", "TEXT", [None; 4]);
+            row[0] = serde_json::json!(key);
+            row[3] = serde_json::json!("NO");
+            row.push(serde_json::json!(schema));
+            row.push(serde_json::json!(name));
+            row
+        };
+        let map = parse_batch_describe_rows(&query_result(
+            &BATCH_HEADERS,
+            vec![
+                row("orders", "RAW", "ORDERS"),
+                row("orders", "RAW", "orders"),
+                row("events", "RAW", "EVENTS"),
+                row("events", "raw", "EVENTS"),
+                row("users", "RAW", "USERS"),
+            ],
+        ));
+        for key in ["orders", "events"] {
+            assert!(map[key].iter().all(|c| c.nullable), "{key}: {map:?}");
+        }
+        assert!(!map["users"][0].nullable);
     }
 
     #[test]

@@ -666,6 +666,30 @@ mod tests {
         );
     }
 
+    /// The kind cells are read by position, and both name predicates must
+    /// hold: either one alone could vouch for another table.
+    #[test]
+    fn not_null_kind_sql_shape() {
+        let table = |catalog: &str| TableRef {
+            catalog: catalog.into(),
+            schema: "raw".into(),
+            table: "orders".into(),
+        };
+        let rest = ".TABLES WHERE UPPER(table_schema) = UPPER('raw') \
+                    AND UPPER(table_name) = UPPER('orders')";
+        for (catalog, information_schema) in [
+            ("db", "\"db\".INFORMATION_SCHEMA"),
+            ("", "INFORMATION_SCHEMA"),
+        ] {
+            assert_eq!(
+                not_null_kind_sql(&SnowflakeSqlDialect, &table(catalog)),
+                format!(
+                    "SELECT table_type, is_iceberg, is_dynamic FROM {information_schema}{rest}"
+                )
+            );
+        }
+    }
+
     #[test]
     fn promotion_probe_sql_and_kinds() {
         let table = TableRef {
