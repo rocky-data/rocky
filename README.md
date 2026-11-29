@@ -10,7 +10,7 @@
 
 **Rocky checks your SQL models before they run, and helps you review a change before it reaches production.**
 
-You write SQL and TOML. Rocky finds type, reference and contract errors (a contract states the columns and types a model must have) without a warehouse connection, then runs the SQL on yours. Your data stays there. It works with Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
+You write SQL and TOML. Rocky finds type, reference and contract errors without a warehouse connection. (A contract states the columns and types a model must have.) Then it runs the SQL on your warehouse. Your data stays there. It works with Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
 
 ## Install
 
