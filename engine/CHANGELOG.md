@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ui:** three screens under the sidebar's Data group, each read once and never polled. **Catalog** (`GET /api/v1/catalog`): asset, column, column-link and `SELECT *` counts, and an assets table with a filter box; a model opens on the Project screen, which now opens the model a `?model=` query names. **Runs** (`GET /api/v1/runs`, the newest 50, said on every count): status, pipeline, trigger, models, duration and start, a tag on shadow and branch runs, and a panel with the run's models (failed first), its trace link and its `rocky run` command. **Quality**: Tests shows the latest recorded result of each test from the runs' `test_results`, and says a run with no results is not "all passed"; Freshness reads `GET /api/v1/freshness` only when you press **Check freshness**, sends `X-Rocky-Allow-Warehouse: true` with that request only, and shows `403`, `503 engine_busy` and `504` as themselves.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security

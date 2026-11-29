@@ -195,8 +195,10 @@ export function useJob(
   }, []);
   useEffect(() => {
     const waits = pending.current;
-    // Back on a key: its own listener below replaces the pending one.
-    waits.get(key)?.();
+    // Back on a key: its own listener below replaces the pending one. A key can
+    // come from the address (`?model=`), so only a stored function is called.
+    const pendingStop = waits.get(key);
+    if (typeof pendingStop === "function") pendingStop();
     waits.delete(key);
     const stop = store.onDone(key, (job) => done.current?.(job));
     return () => {
