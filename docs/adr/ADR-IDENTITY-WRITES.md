@@ -20,7 +20,7 @@
 
 ### One token, no names
 
-`rocky serve` holds one secret with one scope, `full` or `read-only` (`rocky-server/src/auth.rs::ServeToken`). The browser session cookie is a keyed hash of that one secret and scope (`rocky-server/src/ui_session.rs`). On a non-loopback bind with `--ui`, the token must be read-only (`rocky-cli/src/commands/serve.rs`). So a shared UI bound to the network cannot write today. (An SSH tunnel or port-forward to a loopback server can, because the server cannot see it.) A loopback server named with `--allowed-host` or `--allowed-origin` (a proxy on the same host) is also refused `full` scope. A token-less loopback server without `--ui` accepts writes with no credential. The server terminates no TLS.
+`rocky serve` holds one secret with one scope, `full` or `read-only` (`rocky-server/src/auth.rs::ServeToken`). The browser session cookie is a keyed hash of that one secret and scope (`rocky-server/src/ui_session.rs`). On a non-loopback bind with `--ui`, the token must be read-only (`rocky-cli/src/commands/serve.rs`). So a shared UI bound to the network cannot write today. (An SSH tunnel or port-forward to a loopback server can, because the server cannot see it.) With `--ui`, a loopback server named with `--allowed-host` or `--allowed-origin` (a proxy on the same host) is also refused `full` scope. A token-less loopback server without `--ui` accepts writes with no credential. The server terminates no TLS.
 
 Without `--ui`, a non-loopback server may hold a `full` token. So several people can already share one write secret, and nothing tells them apart.
 
@@ -43,13 +43,13 @@ The UI shows the person behind an approval from the review marker (`engine/ui/sr
 Three kinds of child process inherit the server's `ROCKY_PRINCIPAL_ID`. If the server was started with `ROCKY_PRINCIPAL_ID=alice`, their ledger rows name `alice` whoever asked.
 
 - **HTTP jobs other than `approve`.** `rocky-cli/src/api.rs::job_subprocess_command` removes `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL` only for `approve`.
-- **Scheduled runs and webhook-triggered runs.** `rocky-core/src/schedule/spawn.rs` removes neither. A test pins that on purpose, so a scheduled run is governed like a manual one (`the_child_is_a_bare_rocky_run_with_no_principal_of_its_own`, #1416).
+- **Scheduled runs and webhook-triggered runs.** `rocky-core/src/schedule/spawn.rs` removes neither. A test pins that on purpose, so a scheduled run is governed like a manual one (`the_child_is_a_bare_rocky_run_with_no_principal_of_its_own`, #1416). Whether to change this is R9.
 
 The two variables differ. `ROCKY_PRINCIPAL` is the class, and `docs/src/content/docs/guides/embedding.md` tells operators to set it to `agent` on the server so agent rules fire. Removing it from other job kinds would loosen policy. Only the id is in question. `approve` removes both today, so an HTTP approval is recorded as `human`. The same guide still says the approval row reads the server's `ROCKY_PRINCIPAL_ID`. That is out of date.
 
 ### Writes the server accepts
 
-`run`, `apply`, `approve`, `freeze`, `unfreeze`, `preview`, `promote`, `product_approve`, `compact` jobs; `POST /jobs/{id}/cancel`; `POST /compile`; the webhook trigger. `plan`, `test`, `ci` and `diff` are also `POST`. A read-only token is refused all of them **except the webhook**, which skips the bearer check. It checks an HMAC secret only when one is configured: on loopback without `ROCKY_WEBHOOK_SECRET` it accepts unsigned requests. Cancel records no identity, and any `full` token may cancel any job. `rocky mcp --profile approver` also approves (`mcp-approver`, class `agent`); this design does not change it.
+`run`, `apply`, `approve`, `freeze`, `unfreeze`, `preview`, `promote`, `product_approve`, `compact` jobs; `POST /jobs/{id}/cancel`; `POST /compile`; the webhook trigger. `plan`, `test`, `ci` and `diff` are also `POST`. A read-only token is refused all of them **except the webhook**, which skips the bearer check. It checks an HMAC secret only when one is configured: on loopback without `ROCKY_WEBHOOK_SECRET` it accepts unsigned requests. Cancel records no identity, and any `full` token may cancel any job. `rocky mcp --profile approver` also approves (`mcp-approver`, class `agent`); this design does not change it. That path is an agent approval without OIDC today, and stays outside this design.
 
 ---
 
@@ -69,8 +69,8 @@ A remote caller with a `full` token is not harmless either. It can run jobs with
 
 ### 2. The token file
 
-- One file, given by `--token-file` or `ROCKY_SERVE_TOKEN_FILE`. The server refuses a path inside the project root, because a worker can write there. It refuses a file other local users can write.
-- One entry per token: `token_id`, `name`, `class` (`human` or `agent`), `scope`, `digest`, optional `expires`, optional `revoked`.
+- One file, given by `--token-file` or `ROCKY_SERVE_TOKEN_FILE`. The server refuses a path inside the project root, because a worker can write there. It refuses a file, or a parent directory, that other local users can write. Writers must replace the file atomically.
+- One entry per token: `token_id`, `name`, `class` (`human` or `agent`), `scope`, `digest`, `expires` (a time, or `never`) and `revoked` (`true` or `false`). All fields are required, so an entry cut off by a partial write fails to parse.
 - `name` is the person. It follows the `PrincipalId` grammar. Reserved ids are refused. `token_id` is the credential. This lets one person rotate, or hold a laptop token and a script token.
 - `token_id` and `digest` are unique across the file, or the whole file is refused. A `token_id` is never reused. A retired entry stays with `revoked = true`. The loader cannot detect a deleted entry, so the docs must say not to delete one.
 - A `name` identifies one person for the life of the project. The loader cannot check this. It is an operator rule.
@@ -89,10 +89,10 @@ A remote caller with a `full` token is not harmless either. It can run jobs with
 - The server removes the inherited `ROCKY_PRINCIPAL_ID` from every HTTP job child.
 - `--principal-id` and `ROCKY_PRINCIPAL_ID` can never produce source `serve_token`. This stops mistakes, not a hostile local process (§1).
 - **Class, for jobs other than approvals:** the stricter of the entry's class and the server's `ROCKY_PRINCIPAL`. A token can make a request `agent`. It can never make an agent server `human`.
-- **Class, for `approve` and `product_approve`:** the approver is the token holder, so the entry's class counts and the server's class is ignored, as today. An `agent`-class token is refused (R11).
+- **Class, for `approve` and `product_approve`:** the approver is the token holder, so the entry's class counts and the server's class is ignored. (`approve` drops the server's class today. `product approve` records no class.) An `agent`-class token is refused (R11).
 - The job record gets the authenticated `actor` and `token_id`. `X-Rocky-Principal` stays a separate, unverified label, or is removed (R7).
 - Cancel records `cancelled_by` on the job record.
-- The webhook and the scheduler are machine callers. Their runs are not attributed to a person (R9).
+- The webhook and the scheduler are machine callers. Their rows never carry a token holder's name. They carry the server's own id label, if set (R9).
 
 ### 4. The approval ledger row
 
@@ -114,7 +114,7 @@ Other records:
 
 Product approvals show the record's `actor` in the same way (`engine/ui/src/governor/ProductApprove.tsx`).
 
-When there is no named person, the UI says so, and shows the git identity labelled as the server's.
+When there is no named person, the UI says so. It shows the git identity, labelled as the server's only when the marker's source is `http_api`; otherwise it is the terminal user's. A marker without `decision_ref` (written before this change) shows the person as unknown.
 
 Whether `principal_id_verified` becomes `true` for `serve_token` is R10.
 
@@ -132,9 +132,9 @@ Each one is a security or trust-boundary choice. None is taken. "Yes" always mea
 |---|---|---|---|---|
 | R1 | A token click signs nothing, but ADR-TRUST §2 refuses an unsigned approval. §1 lets a verified id reach a gate only through a signed record or OIDC, yet lists `serve_token` as enforceable. Keep token approvals as record-and-display only for now, and decide their signed form before ADR-TRUST's signed approvals ship? | Yes. | Phase 1 changes no gate on the name. A follow-up picks: (a) the server signs the record, naming the token holder. This conflicts with ADR-TRUST §3, where only the operator can make a human approval, so it needs an amendment. (b) Token approvals are a labelled weaker class a policy may accept. (c) UI approval is refused once signing is required. | Pick (a), (b) or (c) now. (a) also needs a server key and its custody. |
 | R2 | An earlier ruling says a browser token approves only as a named person (2026-10-06). Today the loopback operator token approves as `unnamed`. Refuse `approve` and `product_approve` over HTTP without a named token, loopback included? | Yes. | A solo user needs a one-entry token file to approve in the browser. The terminal path is unchanged. A default changes. | Operator mode still approves as `unnamed`, and the 2026-10-06 ruling needs an exception. |
-| R3 | When a token file is set, close every other way in: refuse `--token`, require auth on loopback, generate no operator token, require a webhook secret? | Yes. `--token` with a token file is a start-up error. | No write is accepted without a named token or a signed webhook. | A shared or anonymous path stays open, and its writes read as `unnamed`. |
-| R4 | Keep refusing `full` tokens on a non-loopback `--ui` server and on a fronted loopback server, through phase 3? | Yes. Later, lift it only with a token file, `--allowed-host` and an explicit flag stating that TLS is terminated in front. | The issue is met for one operator on one host. Shared UI writes wait for phase 4. | Lift the refusal in phase 1. Secrets then cross a path the server cannot secure. |
-| R5 | Add the actor to `RunRecord`, and leave promote, compact, cancel and compile with no replicated actor beyond any policy row? | Yes. No new ledger table. | Runs and apply-runs are traceable on other pods. Promote and compact name a person only through a policy row. | A new replicated record for every mutating request. |
+| R3 | When a token file is set, close every other way in, as one package: refuse `--token`, require auth on loopback, generate no operator token, require a webhook secret? | Yes, all four. `--token` with a token file is a start-up error. "No" to any one part: say which. | No write is accepted without a named token or a signed webhook. | A shared or anonymous path stays open, and its writes read as `unnamed`. |
+| R4 | Through phase 3, refuse `full` named tokens on every non-loopback or fronted server, with or without `--ui`? (The single `--token` keeps its behaviour today.) | Yes. Later, lift it only with `--allowed-host` and an explicit flag stating that TLS is terminated in front. | Personal write secrets do not cross a path the server cannot secure. The issue is met for one operator on one host. Shared writes wait for phase 4. | Allow them from phase 1. An API-only server on the network may take `full` named tokens without TLS of its own. |
+| R5 | Add the actor to `RunRecord` only, and no new replicated record for any other request? | Yes. No new ledger table. | `rocky run` and apply-runs are traceable on other pods. Promote, compact, cancel and compile name a person only through a policy row or the local job record. | A new replicated record for every mutating request. |
 | R6 | Keep two scopes, `full` and `read-only`? | Yes for now. | Anyone who may approve may also run and apply. | Add an `approve` scope and keep a per-route table. |
 | R7 | Remove the unchecked `X-Rocky-Principal` header before 2.0? | Yes. | One identity field. Embedders that send it lose the label. API change. | Keep it, shown apart from `actor` and labelled unverified. |
 | R8 | Remove the inherited `ROCKY_PRINCIPAL_ID` from all HTTP job children now, ahead of named tokens? | Yes. | Those rows read `unnamed`. A server that set the id to label its jobs loses the label. The embedding guide changes. | The wrong name stays until phase 2. |
@@ -157,12 +157,14 @@ Not ruled here, and unchanged: ADR-TRUST's signed approvals, key custody, break-
 | Phase | Content | Needs |
 |---|---|---|
 | 0 | Remove the inherited id from HTTP job children; fix the embedding guide | R8, R9 |
-| 1 | Token file, auth, cookie binding, sign-in form, actor on job records, `cancelled_by` | R3, R6, R7 |
-| 2 | `serve_token` in ledger, product-approval and run records; `decision_ref` in the marker; SDK first, then schema bump | R1, R5, R10, R11 |
+| 1 | Token file, auth, cookie binding, sign-in form, actor on job records, `cancelled_by`, **the class rules of §3 and the refusal of `agent` approvals** | R3, R4, R6, R7, R11 |
+| 2 | The child hand-off channel; `serve_token` in ledger, product-approval and run records; `PersistedPlan` author; `decision_ref` in the marker; SDK first, then schema bump | R1, R5, R10 |
 | 3 | `approved_by` in plan and product status and UI; refuse unnamed HTTP approval | R2 |
-| 4 | Shared writes on a fronted or non-loopback server | R4 |
+| 4 | Shared writes on a fronted or non-loopback server | R4 lifted |
 
-**What "done" means.** Phase 3 meets the issue's tests for an operator on one host. A *shared* server, which is the issue's title, needs phase 4. The issue stays open until then, or Hugo narrows it.
+The class rules ship with the first release that reads `class`. Token class never exists unenforced.
+
+**What "done" means.** Phase 3 meets the issue's tests for an operator on one host. A *shared* server, which is the issue's title, needs phase 4. The issue stays open until then, or the maintainer narrows it.
 
 ---
 
@@ -178,10 +180,13 @@ Each test must fail with its change reverted.
 - A server started with `ROCKY_PRINCIPAL_ID=alice`: no HTTP job started by `bob` writes `alice`.
 - A server with `ROCKY_PRINCIPAL=agent` and a `human` token: an `apply` row has class `agent`; an approval row has class `human`.
 - An `agent` token cannot approve.
-- A hook run by a job child cannot see or use the token holder's identity.
+- A process started by a job child does not inherit the hand-off channel, and cannot write a `serve_token` row through `--principal-id`, the environment or that channel.
 - `--principal-id` and the environment cannot produce source `serve_token`.
 - Same class, named or unnamed: the same gate result.
-- Two approval rows for one plan: status names the one the marker names. A row with no marker: status names nobody.
+- Two approval rows for one plan: status names the one the marker names. A row with no marker, or a marker with no `decision_ref`: status names nobody.
+- A named `run` job writes the actor on its `RunRecord`.
+- Cancel by `bob` writes `cancelled_by: bob` on the job record.
+- A truncated token file is refused.
 - The UI shows that person for a plan approval and for a product approval, not the server's git email.
 - The secret never appears in a log, a job record, the settings route or an error.
 
