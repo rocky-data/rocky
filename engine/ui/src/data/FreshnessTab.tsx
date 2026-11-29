@@ -40,6 +40,16 @@ const STATUS_WORDS: Record<FreshnessStatus, string> = {
   runtime_error: "could not check",
 };
 
+/**
+ * The words for one row. A table with no load time at all (empty, every value
+ * NULL, never built) is graded at its worst limit by the engine; it is not
+ * "too old", it was never loaded.
+ */
+export function statusWords(row: FreshnessCheckResult): string {
+  if ((row.status === "warn" || row.status === "error") && row.age_seconds == null) return "never loaded";
+  return STATUS_WORDS[row.status];
+}
+
 const STATUS_RANK: Record<FreshnessStatus, number> = { error: 0, runtime_error: 1, warn: 2, pass: 3 };
 
 /** Seconds as `3 h 10 m`, `12 m`, `40 s`. A negative age is a clock ahead of the server. */
@@ -219,8 +229,8 @@ function FreshnessBody({ output, now }: { output: FreshnessOutput; now?: number 
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat label="Fresh" value={pass} sub="within limits" tone={pass > 0 ? "ok" : "none"} />
-        <Stat label="Getting old" value={warn} sub="past the warn limit" tone={warn > 0 ? "warn" : "none"} />
-        <Stat label="Too old" value={error} sub="past the error limit" tone={error > 0 ? "fail" : "none"} />
+        <Stat label="Getting old" value={warn} sub="past the warn limit, or never loaded with only a warn limit" tone={warn > 0 ? "warn" : "none"} />
+        <Stat label="Too old" value={error} sub="past the error limit, or never loaded" tone={error > 0 ? "fail" : "none"} />
         <Stat label="Could not check" value={runtime_error} sub="the query failed, or the config is invalid" />
       </div>
 
@@ -288,7 +298,7 @@ function FreshnessTable({ rows, label }: { rows: (FreshnessCheckResult & { kind:
                 </td>
                 <td className={DATA_TABLE.td}>
                   <span data-status={row.status} className={`rounded-chip px-1.5 py-0.5 text-xs font-medium ${TONE_PILL[STATUS_TONE[row.status]]}`}>
-                    {STATUS_WORDS[row.status]}
+                    {statusWords(row)}
                   </span>
                 </td>
               </tr>

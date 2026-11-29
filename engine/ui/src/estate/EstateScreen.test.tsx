@@ -588,6 +588,27 @@ describe("EstateScreen", () => {
     }
   });
 
+  it("follows Back and Forward: the pane shows the model the address names", async () => {
+    window.history.pushState(null, "", "/ui/estate");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      await screen.findByRole("list", { name: "Models in the lineage" });
+      expect(screen.queryByText("SELECT 1 AS id -- customer_orders")).toBeNull();
+      act(() => {
+        window.history.pushState(null, "", "/ui/estate?model=customer_orders");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(await screen.findByText("SELECT 1 AS id -- customer_orders")).toBeInTheDocument();
+      act(() => {
+        window.history.pushState(null, "", "/ui/estate");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await waitFor(() => expect(screen.queryByText("SELECT 1 AS id -- customer_orders")).toBeNull());
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
   it("takes the model out of the address when its detail is closed", async () => {
     window.history.pushState(null, "", "/ui/estate?model=customer_orders");
     try {

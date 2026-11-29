@@ -69,6 +69,11 @@ export function scopeTag(run: RunHistoryRecord): string | null {
 
 export type RerunCommand = { command: string } | { reason: string };
 
+/** A shell word: as it is when it holds only safe characters, else single-quoted. */
+export function shellQuote(word: string): string {
+  return /^[A-Za-z0-9_.-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * The command that runs this run's pipeline again, for a production or a
  * named-branch run only. The route sends a shadow run's scope kind but not its
@@ -78,23 +83,25 @@ export type RerunCommand = { command: string } | { reason: string };
  */
 export function rerunCommand(run: RunHistoryRecord): RerunCommand {
   if (!run.pipeline) return { reason: `${NO_PIPELINE}, so the command that started it is not known` };
-  const base = `rocky run --pipeline ${run.pipeline}`;
+  const base = `rocky run --pipeline ${shellQuote(run.pipeline)}`;
   const scope: string | undefined = run.run_scope;
   switch (scope) {
     case "production":
       return { command: base };
     case "branch":
       return run.rocky_branch
-        ? { command: `${base} --branch ${run.rocky_branch}` }
+        ? { command: `${base} --branch ${shellQuote(run.rocky_branch)}` }
         : { reason: "this branch run recorded no branch name, so the command is not known" };
     case "shadow":
       return {
         reason: "the run history records a shadow run's scope but not its shadow schema or suffix, so the exact command is not known",
       };
     case "unrecorded":
-      return { reason: "this run recorded no scope, so where it wrote, and the command, are not known" };
     case undefined:
-      return run.rocky_branch ? { command: `${base} --branch ${run.rocky_branch}` } : { command: base };
+      // A branch name still proves a branch run; without one, where it wrote is not known.
+      return run.rocky_branch
+        ? { command: `${base} --branch ${shellQuote(run.rocky_branch)}` }
+        : { reason: "this run recorded no scope, so where it wrote, and the command, are not known" };
     default:
       return { reason: `this run's scope (${scope}) is not one this page knows, so the command is not known` };
   }

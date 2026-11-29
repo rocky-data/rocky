@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DagOutput } from "@rocky-types/dag";
 import type { HistoryOutput } from "@rocky-types/history";
 import type { ModelDetailOutput } from "@rocky-types/model_detail";
@@ -102,6 +102,8 @@ export function EstateScreen({
   const spool = useResource(loaders.spool, [loaders], refreshMs);
   // A link from another screen (the catalog) names the model to open.
   const [selected, setSelected] = useState<string | null>(() => modelFromSearch(window.location.search));
+  // Whether the open model came from the address (a link, Back, Forward) or a click.
+  const fromAddress = useRef(selected !== null);
   // Bumped by Refresh, so an open model's detail is read again too.
   const [generation, setGeneration] = useState(0);
 
@@ -132,17 +134,31 @@ export function EstateScreen({
   // drawn as having no detail, and the pane would contradict it.
   const shown = selected !== null && (compiled === "unknown" || compiled.has(selected)) ? selected : null;
   // A model named by a link that the compile does not hold: said, not dropped.
-  const [notFound, setNotFound] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState<{ name: string; fromAddress: boolean } | null>(null);
   useEffect(() => {
     if (selected !== null && shown === null) {
-      setNotFound(selected);
+      setNotFound({ name: selected, fromAddress: fromAddress.current });
       setSelected(null);
     }
   }, [selected, shown]);
   const select = (model: string | null) => {
+    fromAddress.current = false;
     setNotFound(null);
     setSelected(model);
   };
+
+  // Back, Forward and a sidebar link change the address under a mounted
+  // screen: follow it, so the pane and the address agree.
+  useEffect(() => {
+    const onChange = () => {
+      const model = modelFromSearch(window.location.search);
+      fromAddress.current = model !== null;
+      setNotFound(null);
+      setSelected(model);
+    };
+    window.addEventListener("popstate", onChange);
+    return () => window.removeEventListener("popstate", onChange);
+  }, []);
 
   // The address names the open model, so a reload or a shared link opens it
   // again, and a closed one is not reopened by Back. `replaceState`: opening a
@@ -185,8 +201,17 @@ export function EstateScreen({
               <div>
                 {notFound !== null && (
                   <p role="status" className="mb-2 rounded-md border border-warn bg-warn-soft px-3 py-2 text-sm text-warn-ink">
-                    No compiled model is named <span className="font-mono">{notFound}</span>. The link may name a model
-                    that was renamed, removed, or not compiled yet.
+                    {notFound.fromAddress ? (
+                      <>
+                        No compiled model is named <span className="font-mono">{notFound.name}</span>. The link may name
+                        a model that was renamed, removed, or not compiled yet.
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono">{notFound.name}</span> is no longer in the compiled project, so its
+                        detail closed. It was renamed or removed, or the compile has not caught up.
+                      </>
+                    )}
                   </p>
                 )}
                 <DagPanel dag={value} compiled={compiled} onSelect={select} />

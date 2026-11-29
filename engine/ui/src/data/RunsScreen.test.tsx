@@ -4,7 +4,7 @@ import type { HistoryOutput } from "@rocky-types/history";
 import { ApiError } from "../api";
 import { afterTenMinutes } from "../test/noPolling";
 import { run } from "../test/runs";
-import { RunsScreen, rerunCommand, scopeTag } from "./RunsScreen";
+import { RunsScreen, rerunCommand, scopeTag, shellQuote } from "./RunsScreen";
 
 const NOW = Date.parse("2026-11-25T23:00:00Z");
 
@@ -226,5 +226,19 @@ describe("scopeTag and rerunCommand", () => {
     expect(rerunCommand(run({ run_scope: "unrecorded" }))).toEqual({ reason: expect.stringMatching(/no scope/) });
     expect(rerunCommand(run({ run_scope: "branch", rocky_branch: null }))).toHaveProperty("reason");
     expect(rerunCommand(run({ pipeline: null }))).toHaveProperty("reason");
+    // An older record with no scope at all is not taken for production.
+    expect(rerunCommand(run({ run_scope: undefined }))).toEqual({ reason: expect.stringMatching(/no scope/) });
+    expect(rerunCommand(run({ run_scope: undefined, rocky_branch: "b1" }))).toEqual({
+      command: "rocky run --pipeline ingest --branch b1",
+    });
+  });
+
+  it("quotes a pipeline or branch name the shell would split", () => {
+    expect(shellQuote("ingest_v2.daily-1")).toBe("ingest_v2.daily-1");
+    expect(shellQuote("my pipe")).toBe("'my pipe'");
+    expect(shellQuote("a'b;rm")).toBe("'a'\\''b;rm'");
+    expect(rerunCommand(run({ pipeline: "a b", run_scope: "branch", rocky_branch: "x$y" }))).toEqual({
+      command: "rocky run --pipeline 'a b' --branch 'x$y'",
+    });
   });
 });

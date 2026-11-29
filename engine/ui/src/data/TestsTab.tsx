@@ -62,9 +62,9 @@ export interface LatestResult {
   verdict: TestVerdict;
   run: RunHistoryRecord;
   /**
-   * A newer production run that built the model but recorded no result for
-   * this test, or `null`. The result then describes an older build of the
-   * table, not the one in place now.
+   * A newer production run that ran the model (it may have failed) but
+   * recorded no result for this test, or `null`. The result may then
+   * describe an older table than the one in place now.
    */
   rebuiltBy: RunHistoryRecord | null;
 }
@@ -114,11 +114,13 @@ export function readTests(output: HistoryOutput): TestsReading {
   return { latest, runsRead: counted.length, runsWithResults, leftOut };
 }
 
-const TURN_ON = "rocky run --tests";
+/** Records the results without failing a model. `--tests` takes a mode. */
+const RECORD_ONLY = "rocky run --tests report";
 
 /**
  * The Tests tab, from the `test_results` of `GET /api/v1/runs`: the `[[tests]]`
- * results that runs recorded (`[run] tests_on_run` or `rocky run --tests`).
+ * results that runs recorded. `rocky run` runs the tests unless `[run]
+ * tests_on_run` (or `--tests`) is `off`; the default is `enforce`.
  * A run that recorded none says nothing about the tests: it is not "all passed".
  */
 export function TestsTab({ load = defaultRunsLoader, now }: { load?: RunsLoader; now?: number }) {
@@ -144,18 +146,19 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
     return (
       <div className="space-y-4">
         <StatusSentence tone="none">
-          {`No test results recorded, ${span}.${leftOutLine} That is not “all passed”: the tests were off, the built models declare none, or the runs stopped before them.`}
+          {`No test results recorded, ${span}.${leftOutLine} That is not “all passed”: tests_on_run was off, the built models declare no tests, or the runs stopped before them.`}
         </StatusSentence>
         <EmptyState
           title="No test results recorded"
           detail={
             <>
-              Runs record their <code>[[tests]]</code> results when <code>[run] tests_on_run</code> is set in{" "}
-              <code>rocky.toml</code>, or with <code>--tests</code>.
+              A run records its <code>[[tests]]</code> results unless <code>[run] tests_on_run</code> in{" "}
+              <code>rocky.toml</code>, or <code>--tests</code>, is <code>off</code>. The default is{" "}
+              <code>enforce</code>. To record the results without failing a model:
             </>
           }
         />
-        <CommandBlock command={TURN_ON} />
+        <CommandBlock command={RECORD_ONLY} />
       </div>
     );
   }
@@ -180,7 +183,8 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
         {`Latest result of each of ${plural(total, "test", "tests")}, ${span}: ${passed} passed, ${failed} failed, ${warned} warned, ${couldNot} could not run.`}
       </StatusSentence>
       <p className="text-sm text-ink-2">
-        These are the results runs recorded (<code>[run] tests_on_run</code> or <code>rocky run --tests</code>).{" "}
+        These are the results runs recorded. A run records them unless <code>[run] tests_on_run</code> (or{" "}
+        <code>--tests</code>) is <code>off</code>; the default is <code>enforce</code>.{" "}
         {silent > 0 &&
           `${plural(silent, "run", "runs")} of ${reading.runsRead} recorded no test result; ${silent === 1 ? "it says" : "they say"} nothing about the tests and ${silent === 1 ? "is" : "are"} not counted as passed.`}
         {leftOutLine}
@@ -198,7 +202,7 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat label="Passed" value={`${passed} of ${total}`} sub={sub} tone={passed === total ? "ok" : "none"} />
-        <Stat label="Failed" value={failed} sub={`severity error, fails the model; ${sub}`} tone={failed > 0 ? "fail" : "none"} />
+        <Stat label="Failed" value={failed} sub={`severity error, can fail the model (in enforce mode); ${sub}`} tone={failed > 0 ? "fail" : "none"} />
         <Stat label="Warnings" value={warned} sub={`severity warning, does not block; ${sub}`} tone={warned > 0 ? "warn" : "none"} />
         <Stat label="Could not run" value={couldNot} sub={`the test query failed; ${sub}`} />
       </div>
@@ -210,16 +214,16 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
   );
 }
 
-/** Says that the model was built again after this result, by a run that tested nothing. */
+/** Says that the model ran again after this result, in a run that recorded no result for it. The later run may have failed. */
 function OlderMark({ rebuiltBy, now }: { rebuiltBy: RunHistoryRecord | null; now?: number }) {
   if (rebuiltBy === null) return null;
   return (
     <div
       data-older=""
       className="mt-0.5 font-sans text-xs text-warn-ink"
-      title={`The model was built again by run ${rebuiltBy.run_id}, which recorded no result for this test`}
+      title={`The model ran again in run ${rebuiltBy.run_id}, which recorded no result for this test`}
     >
-      older: built again {formatInstant(rebuiltBy.started_at, now)}
+      older: ran again {formatInstant(rebuiltBy.started_at, now)}
     </div>
   );
 }

@@ -106,6 +106,17 @@ describe("Quality: Tests", () => {
     expect(within(card("Passed")).getByText("1 of 2")).toBeInTheDocument();
   });
 
+  it("does not read as all passed when a test could not run", async () => {
+    const output: HistoryOutput = {
+      ...HISTORY,
+      runs: [run({ run_id: "run-e", test_results: [result({ status: "pass" }), result({ column: "x", status: "error" })] })],
+    };
+    render(<QualityScreen loadRuns={async () => output} now={NOW} />);
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("1 passed, 0 failed, 0 warned, 1 could not run.");
+    expect(status).not.toHaveAttribute("data-tone", "ok");
+  });
+
   it("marks a result older than its model's newest production run", async () => {
     const rebuilt: HistoryOutput = {
       ...HISTORY,
@@ -121,7 +132,7 @@ describe("Quality: Tests", () => {
     render(<QualityScreen loadRuns={async () => rebuilt} now={NOW} />);
     const byModel = await screen.findByRole("table", { name: "Tests by model" });
     const orders = within(byModel).getAllByRole("row").find((r) => r.textContent?.startsWith("orders"));
-    expect(orders).toHaveTextContent("older: built again");
+    expect(orders).toHaveTextContent("older: ran again");
     const fct = within(byModel).getAllByRole("row").find((r) => r.textContent?.startsWith("fct_orders"));
     expect(fct).not.toHaveTextContent("older");
     expect(screen.getByText(/1 result is older than its model's newest run/)).toBeInTheDocument();
@@ -172,7 +183,8 @@ describe("Quality: Tests", () => {
       "No test results recorded, of the last 2 runs (all that are recorded). That is not “all passed”",
     );
     expect(screen.queryByText("Passed", { selector: "div" })).toBeNull();
-    expect(screen.getByText("rocky run --tests")).toBeInTheDocument();
+    expect(screen.getByText("rocky run --tests report")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("tests_on_run was off");
   });
 
   it("shows a refused runs read as the refusal, never as zero tests", async () => {
@@ -277,6 +289,22 @@ describe("Quality: Freshness", () => {
     });
     expect(load).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+  });
+
+  it("says never loaded, not too old, for a table with no load time", async () => {
+    at("/ui/quality/freshness");
+    const empty: FreshnessOutput = {
+      ...FRESHNESS,
+      summary: { pass: 0, warn: 0, error: 1, runtime_error: 0 },
+      sources: [],
+      models: [{ name: "empty_t", table: "db.x.empty_t", pipeline: "p", status: "error", age_seconds: null, measured_from: "warehouse", error_after_seconds: 3600 }],
+      warnings: [],
+    };
+    render(<QualityScreen loadRuns={async () => HISTORY} loadFreshness={async () => empty} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: "Check freshness" }));
+    const table = await screen.findByRole("table", { name: "Tables" });
+    expect(within(table).getByText("never loaded")).toBeInTheDocument();
+    expect(within(table).queryByText("too old")).toBeNull();
   });
 
   it("disables the button while a check is running", async () => {
