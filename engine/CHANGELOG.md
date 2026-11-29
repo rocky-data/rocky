@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The run record now marks a `content_addressed` pointer reuse as a reuse (#2632). The mark is state only; no output changes. The failing-tests gate of `rocky plan promote` does not read a reuse as a build: it never replaces a recorded failure and never keeps an older pass. This part is defensive. `rocky run --branch` refuses a selected `content_addressed` model, so no branch run records a reuse today. Runs recorded by an earlier release carry no mark.
-- `rocky plan promote` now warns when a `content_addressed` model with error-severity `[[tests]]` has evidence on the branch, for example from a run made before it took that strategy. Such a model is not tested. The warning records a `TestEvidenceMissing` event and does not itself refuse the promote (#2632).
+- `rocky plan promote` now warns when a `content_addressed` model with error-severity `[[tests]]` has evidence on the branch, for example from a run made before it took that strategy. Such a model is not tested. The warning does not itself refuse the promote. A promote that goes ahead keeps a `TestEvidenceMissing` event for it in the plan's audit (#2632).
 
 ## [1.96.0] — 2026-11-29
 

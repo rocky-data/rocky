@@ -3712,9 +3712,9 @@ pub(crate) struct PromoteTestEvidence {
 ///
 /// `runs_newest_first` are the branch's runs since the branch was created,
 /// skipped runs left out. `error_test_models` are the models that declare at
-/// least one error-severity `[[tests]]` entry. `content_addressed` are those
-/// of them that no run can test; the ones with evidence on the branch are
-/// named in a notice.
+/// least one error-severity `[[tests]]` entry that a run evaluates.
+/// `content_addressed` are the models with such an entry that no run can test;
+/// the ones with evidence on the branch are named in a notice.
 ///
 /// Evidence is per model, not per run. Each run that touched a model leaves
 /// one piece of evidence for it:
