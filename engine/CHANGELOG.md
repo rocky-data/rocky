@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **fulfill:** `[fulfill] strict_dialect` (default `false`). When `true`, `rocky fulfill` refuses each `[[test]]` unit test whose model does not target DuckDB alone, instead of running it on DuckDB. A refusal at verification stops the product as `blocked` with no repair round. Without the key nothing changes, except that the verify notice now names the key.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security
