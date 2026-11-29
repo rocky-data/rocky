@@ -1,10 +1,10 @@
 /**
  * The shell's thirteen areas, and which one a path belongs to.
  *
- * An area either opens a screen that exists, at a route that already existed
- * before the sidebar, or is disabled with its reason. No route was renamed for
- * the sidebar: deep links, the link helpers in `router.ts` and the docs'
- * screenshot script all navigate by address.
+ * An area either opens a screen that exists or is disabled with its reason.
+ * No route was renamed for the sidebar: deep links, the link helpers in
+ * `router.ts` and the docs' screenshot script all navigate by address. Catalog,
+ * Runs and Quality came later, each with a lane of its own.
  */
 
 import type { ComponentType, SVGProps } from "react";

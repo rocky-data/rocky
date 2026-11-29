@@ -256,11 +256,11 @@ function FreshnessTable({ rows, label }: { rows: (FreshnessCheckResult & { kind:
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
+          {rows.map((row, index) => {
             const warnAt = limitText(row.warn_after_seconds);
             const errorAt = limitText(row.error_after_seconds);
             return (
-              <tr key={`${row.kind}:${row.pipeline}:${row.name}`} className={DATA_TABLE.row}>
+              <tr key={`${row.kind}:${row.pipeline}:${row.name}:${index}`} className={DATA_TABLE.row}>
                 <td className={DATA_TABLE.td}>
                   <span className="font-mono">{row.name}</span>
                   {row.message && <div className="max-w-md whitespace-normal text-xs text-muted">{row.message}</div>}

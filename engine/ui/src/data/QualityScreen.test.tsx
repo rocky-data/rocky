@@ -87,6 +87,25 @@ describe("Quality: Tests", () => {
     expect(screen.getByText(/1 shadow or branch run is left out/)).toBeInTheDocument();
   });
 
+  it("keeps two results of one run that share a model, test type and column", async () => {
+    const twin: HistoryOutput = {
+      ...HISTORY,
+      runs: [
+        run({
+          run_id: "run-twin",
+          test_results: [
+            result({ test_type: "composite", column: null, status: "pass" }),
+            result({ test_type: "composite", column: null, status: "fail", detail: "1 row" }),
+          ],
+        }),
+      ],
+    };
+    render(<QualityScreen loadRuns={async () => twin} now={NOW} />);
+    const table = await screen.findByRole("table", { name: "Needs a look" });
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(within(card("Passed")).getByText("1 of 2")).toBeInTheDocument();
+  });
+
   it("puts failures first, then warnings, then could-not-run, each with its run linked", async () => {
     render(<QualityScreen loadRuns={async () => HISTORY} now={NOW} />);
     const table = await screen.findByRole("table", { name: "Needs a look" });

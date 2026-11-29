@@ -1,6 +1,6 @@
 ---
 title: The Browser UI
-description: "What rocky serve --ui shows: eleven areas in a sidebar, five of which open a screen today. How to open it, operator mode, and what it can and cannot do."
+description: "What rocky serve --ui shows: thirteen areas in a sidebar, eight of which open a screen today. How to open it, operator mode, and what it can and cannot do."
 sidebar:
   order: 3
 ---
@@ -102,7 +102,7 @@ The assets table lists each model and source with its kind, column count, upstre
 
 Runs reads `GET /api/v1/runs` once when it opens. The route returns the newest 50 runs, so every count names its window, such as "of the last 50 runs", or "(all that are recorded)" when there are fewer. Older runs are on the command line: `rocky history`. The page does not poll.
 
-The page shows, in order: a sentence with how many runs succeeded, partly failed and failed; a note when runs started but left no record (still running, crashed, or the record write failed); **Needs a look**, the failed and partly failed runs; four cards; and the runs table with status, pipeline, trigger, models, duration and start time. A run that did not write to production is tagged `shadow`, `branch <name>` or `scope not recorded`.
+The page shows, in order: a sentence with how many runs succeeded, partly failed and failed; a note when runs started but left no record (still running, crashed, or the record write failed); **Needs a look**, the failed and partly failed runs; four cards (the last counts shadow and branch runs); and the runs table with status, pipeline, trigger, models, duration and start time. A run that did not write to production is tagged `shadow`, `branch <name>` or `scope not recorded`.
 
 Open a run to see its models, the failed ones first, with each model's duration and row count. The run id links to the run's trace. The panel shows the command that runs the pipeline again (`rocky run --pipeline <name>`, with `--branch` or `--shadow` when the run used it) as copyable code. A run that recorded no pipeline has no command. The page has no Run or Re-run button.
 

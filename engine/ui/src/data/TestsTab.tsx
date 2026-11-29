@@ -63,6 +63,10 @@ export interface LatestResult {
   run: RunHistoryRecord;
 }
 
+function testKey(result: RunTestResultOutput): string {
+  return JSON.stringify([result.model, result.test_type, result.column ?? null]);
+}
+
 export interface TestsReading {
   /** The newest result of each test, from the newest run that recorded it. */
   latest: LatestResult[];
@@ -74,25 +78,29 @@ export interface TestsReading {
 }
 
 /**
- * The latest recorded result of each test, keyed by model, test type and
- * column. One test recurs in every run that ran it, so results are never
- * summed across runs. Shadow and branch runs wrote elsewhere and are left out,
- * as the Inbox leaves them out.
+ * The latest recorded result of each test. One test recurs in every run that
+ * ran it, so results are never summed across runs: a result is dropped when a
+ * newer run recorded one with the same model, test type and column. Inside one
+ * run every result is kept, because two tests can share that key (two
+ * `composite` tests on one model) and one must not hide the other. Shadow and
+ * branch runs wrote elsewhere and are left out, as the Inbox leaves them out.
  */
 export function readTests(output: HistoryOutput): TestsReading {
   const { counted, leftOut } = productionRuns(output.runs);
   const newest = [...counted].sort((a, b) => b.started_at.localeCompare(a.started_at));
-  const seen = new Map<string, LatestResult>();
+  const newer = new Set<string>();
+  const latest: LatestResult[] = [];
   let runsWithResults = 0;
   for (const run of newest) {
     const results = run.test_results ?? [];
     if (results.length > 0) runsWithResults += 1;
-    for (const result of results) {
-      const key = JSON.stringify([result.model, result.test_type, result.column ?? null]);
-      if (!seen.has(key)) seen.set(key, { result, verdict: testVerdict(result), run });
-    }
+    const keys = results.map(testKey);
+    results.forEach((result, i) => {
+      if (!newer.has(keys[i])) latest.push({ result, verdict: testVerdict(result), run });
+    });
+    for (const key of keys) newer.add(key);
   }
-  return { latest: [...seen.values()], runsRead: counted.length, runsWithResults, leftOut };
+  return { latest, runsRead: counted.length, runsWithResults, leftOut };
 }
 
 const TURN_ON = "rocky run --tests";
@@ -176,9 +184,9 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat label="Passed" value={`${passed} of ${total}`} sub={sub} tone={passed === total ? "ok" : "none"} />
-        <Stat label="Failed" value={failed} sub="severity error: fails the model" tone={failed > 0 ? "fail" : "none"} />
-        <Stat label="Warnings" value={warned} sub="severity warning: does not block" tone={warned > 0 ? "warn" : "none"} />
-        <Stat label="Could not run" value={couldNot} sub="the test query failed" />
+        <Stat label="Failed" value={failed} sub={`severity error, fails the model; ${sub}`} tone={failed > 0 ? "fail" : "none"} />
+        <Stat label="Warnings" value={warned} sub={`severity warning, does not block; ${sub}`} tone={warned > 0 ? "warn" : "none"} />
+        <Stat label="Could not run" value={couldNot} sub={`the test query failed; ${sub}`} />
       </div>
 
       <Section label="By model" detail={`The latest recorded result of each test, grouped by model, ${span}.`}>
@@ -210,8 +218,8 @@ function ResultsTable({ rows, label, now }: { rows: LatestResult[]; label: strin
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ result, verdict, run }) => (
-            <tr key={JSON.stringify([result.model, result.test_type, result.column ?? null])} className={DATA_TABLE.row}>
+          {rows.map(({ result, verdict, run }, index) => (
+            <tr key={`${run.run_id}:${testKey(result)}:${index}`} className={DATA_TABLE.row}>
               <td className={DATA_TABLE.td}>
                 <VerdictPill verdict={verdict} />
               </td>

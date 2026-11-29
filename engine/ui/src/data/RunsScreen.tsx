@@ -6,7 +6,16 @@ import { Clip, EmptyState, Missing, ScreenHeader, runStatusLabel } from "../comp
 import { useResource } from "../estate/useResource";
 import { formatDuration, formatInstant } from "../format";
 import { CustodyLink } from "../governor/links";
-import { BUCKET_LABEL, RUNS_ROUTE_CAP, bucketCounts, modelOk, runBucket, windowPhrase, type RunBucket } from "../governor/runLaneModel";
+import {
+  BUCKET_LABEL,
+  RUNS_ROUTE_CAP,
+  bucketCounts,
+  countsAsProduction,
+  modelOk,
+  runBucket,
+  windowPhrase,
+  type RunBucket,
+} from "../governor/runLaneModel";
 import {
   DATA_TABLE,
   NotRead,
@@ -112,7 +121,8 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
   const counts = bucketCounts(runs);
   const span = windowPhrase(runs.length);
   const needsLook = runs.filter((run) => (runBucket(run.status) === "failed" || runBucket(run.status) === "partly_failed"));
-  const elsewhere = runs.filter((run) => scopeTag(run) !== null).length;
+  // As the Inbox counts them: a run recorded before runs carried a scope counts as production.
+  const elsewhere = runs.filter((run) => !countsAsProduction(run)).length;
   const tone: DataTone = counts.failed > 0 ? "fail" : counts.partly_failed > 0 ? "warn" : "ok";
   const extra = [
     counts.skipped > 0 ? `, ${counts.skipped} skipped` : "",
@@ -159,10 +169,10 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
         <Stat label="Succeeded" value={counts.succeeded} sub={span} tone={counts.succeeded > 0 ? "ok" : "none"} />
         <Stat label="Partly failed" value={counts.partly_failed} sub={span} tone={counts.partly_failed > 0 ? "warn" : "none"} />
         <Stat label="Failed" value={counts.failed} sub={span} tone={counts.failed > 0 ? "fail" : "none"} />
-        <Stat label="Not production" value={elsewhere} sub={`shadow, branch or unscoped runs, ${span}`} />
+        <Stat label="Shadow or branch" value={elsewhere} sub={`runs that did not write to production, ${span}`} />
       </div>
 
-      <div className={open ? "grid gap-4 lg:grid-cols-[1fr_360px]" : ""}>
+      <div className={open ? "grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]" : ""}>
         <Section label="All runs" detail={`Newest first, ${span}. Open a run for its models.`}>
           <div className={DATA_TABLE.scroller} tabIndex={0} role="group" aria-label="Runs, scrollable">
             <table className={DATA_TABLE.table} aria-label="Runs">

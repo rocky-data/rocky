@@ -75,7 +75,7 @@ describe("RunsScreen", () => {
     for (const label of ["Succeeded", "Partly failed", "Failed"]) {
       expect(within(card(label)).getByText("of the last 3 runs (all that are recorded)")).toBeInTheDocument();
     }
-    expect(within(card("Not production")).getByText("1")).toBeInTheDocument();
+    expect(within(card("Shadow or branch")).getByText("1")).toBeInTheDocument();
     expect(screen.getByText(/The newest 50 runs/)).toBeInTheDocument();
   });
 
