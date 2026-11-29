@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **doctor:** a `statement_timeout/<adapter>` check reads `STATEMENT_TIMEOUT` on each `databricks` adapter's SQL warehouse (#2774). The Databricks Statement Execution API has no idempotency key, so a submit sent again after a lost answer can leave a second copy running. The timeout bounds how long that copy runs. It does not stop it from writing. The check warns when the value is `0` or empty, or cannot be read. It only reads the value. `--check-set local` skips it. Tested against a mock only, not a live warehouse.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security
