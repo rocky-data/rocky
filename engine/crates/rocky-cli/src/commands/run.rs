@@ -46309,19 +46309,24 @@ auto_create_schemas = true
         (out2, rows, max_ts)
     }
 
-    /// Control: an unfiltered `incremental` model copies every source row,
-    /// so its target's watermark equals the source `MAX(ts)`. Its build
-    /// never reads below that watermark, so a late row below `MAX(ts)`
-    /// leaves its output unchanged and the `MAX(ts)` signal may skip it.
-    /// A filtered model has no such proof (#2795, the tests below).
+    /// #2795: an `incremental` model without a `lookback` that reads a raw
+    /// source always builds, even when its SQL copies every source row. The
+    /// gate does not try to prove that from the SQL.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_incremental_without_lookback_skips_on_unchanged_max() {
+    async fn gate_incremental_without_lookback_builds_on_unchanged_max() {
         let (out2, rows, _) =
             incremental_gate_after("", active_gate(false, 0), LATE_ROW_BELOW_MAX).await;
-        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
-        assert_eq!(out2.tables_skipped, 1);
-        assert_eq!(rows, 10);
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(
+            decision_for(&out2, "inc"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "upstream data may have changed since last build"
+            )),
+        );
+        assert_eq!(rows, 10, "a row below the watermark is not re-read");
     }
 
     /// A filtered model: the newest source row (id 10, 00:10) never reaches
@@ -46387,36 +46392,27 @@ auto_create_schemas = true
         );
     }
 
-    /// #2795: `lookback = "0 days"` is no lookback, so the filtered model
-    /// gets the same rule. With the rowcount fallback on, an `UPDATE` into
-    /// the gap keeps `COUNT(*)` and `MAX(ts)`, and the model still builds.
+    /// #2795: `lookback = "0 days"` is no lookback, so it gets the same rule.
+    /// With the rowcount fallback on and nothing changed in the source, the
+    /// model still builds.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_filtered_incremental_with_zero_lookback_builds_when_count_and_max_hold() {
-        let (out2, rows, _) = incremental_gate_after_sql(
-            FILTERED,
-            9,
+    async fn gate_incremental_with_zero_lookback_builds_when_nothing_changed() {
+        let (out2, rows, _) = incremental_gate_after(
             "lookback = \"0 days\"\n",
             active_gate(true, 0),
-            "UPDATE main.events SET occurred_at = TIMESTAMP '2026-04-01 00:09:30' WHERE id = 3",
+            "CREATE TABLE main.unrelated AS SELECT 1 AS x",
         )
         .await;
-        assert!(
-            built(&out2, "inc"),
-            "a zero lookback must not let COUNT(*) skip a filtered model"
-        );
-        assert_eq!(
-            rows, 10,
-            "the moved row above the target watermark must land"
-        );
+        assert!(built(&out2, "inc"), "a zero lookback must not skip");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(rows, 10);
     }
 
-    /// Control for #2795: the `@incremental_filter` placeholder alone is the
-    /// watermark filter, not a row filter. The model copies every source row
-    /// above its watermark, so it still skips on an unchanged `MAX(ts)`.
+    /// #2795: the `@incremental_filter` placeholder does not change the rule.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_incremental_with_placeholder_only_skips_on_unchanged_max() {
+    async fn gate_incremental_with_placeholder_builds_on_unchanged_max() {
         let (out2, rows, _) = incremental_gate_after_sql(
             "SELECT id, occurred_at FROM main.events WHERE @incremental_filter\n",
             10,
@@ -46425,57 +46421,7 @@ auto_create_schemas = true
             LATE_ROW_BELOW_MAX,
         )
         .await;
-        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
-        assert_eq!(rows, 10);
-    }
-
-    /// #2795: DuckDB ends a `--` comment at a bare carriage return, and the
-    /// parser does not, so it hides this `WHERE` from the parser. The model
-    /// must build, and the late row reaches the target.
-    #[cfg(feature = "duckdb")]
-    #[tokio::test]
-    async fn gate_filter_after_a_bare_carriage_return_builds_on_late_row() {
-        let (out2, rows, _) = incremental_gate_after_sql(
-            "SELECT id, occurred_at FROM main.events -- copy\r WHERE id <> 10\n",
-            9,
-            "",
-            active_gate(false, 0),
-            LATE_ROW_IN_GAP,
-        )
-        .await;
-        assert!(built(&out2, "inc"), "a hidden filter must not skip");
-        assert_eq!(rows, 10);
-    }
-
-    /// Control for #2795: `lookback = "0 days"` is no lookback, so a plain
-    /// copy skips on an unchanged `MAX(ts)` alone.
-    #[cfg(feature = "duckdb")]
-    #[tokio::test]
-    async fn gate_incremental_with_zero_lookback_plain_copy_skips() {
-        let (out2, rows, _) = incremental_gate_after(
-            "lookback = \"0 days\"\n",
-            active_gate(false, 0),
-            LATE_ROW_BELOW_MAX,
-        )
-        .await;
-        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
-        assert_eq!(rows, 10);
-    }
-
-    /// #2795: a plain copy with a `unique_key` upserts on the key. A batch with
-    /// two rows for one key can leave the target's watermark below the source
-    /// `MAX(ts)`, so the model always builds.
-    #[cfg(feature = "duckdb")]
-    #[tokio::test]
-    async fn gate_incremental_with_unique_key_builds_on_unchanged_max() {
-        let (out2, rows, _) = incremental_gate_after(
-            "unique_key = [\"id\"]\n",
-            active_gate(true, 0),
-            "CREATE TABLE main.unrelated AS SELECT 1 AS x",
-        )
-        .await;
-        assert!(built(&out2, "inc"), "a unique_key model must not skip");
-        assert_eq!(out2.tables_skipped, 0);
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
         assert_eq!(rows, 10);
     }
 

@@ -21,32 +21,16 @@ With the gate on, Rocky skips a transformation model only when **both** hold sin
 1. **Logic unchanged (B2).** The model's cosmetic-invariant logic key (a hash of the normalised SQL plus its typed structural facts) matches the recorded one. Reformatting or re-commenting does not count as a change. Altering what the SQL computes does.
 2. **Upstream data unchanged (B3).** Every upstream is provably stable: a Rocky model that was *skipped* this run, or a raw source whose signature matches the recorded one. Only an `incremental` model with a timestamp column has a `MAX(<timestamp>)` to probe. A model of any other strategy (`full_refresh` included) with a raw source can skip only when `skip_rowcount_fallback` is on, which compares `COUNT(*)`.
 
-An `incremental` model that reads a raw source follows one of three rules:
+An `incremental` model that reads a raw source follows one of two rules:
 
 | Model | When it can skip |
 |---|---|
-| `lookback` above `0` | `MAX(<timestamp>)` and `COUNT(*)` are both unchanged, so it needs `skip_rowcount_fallback`. Its build re-reads rows below the watermark. |
-| No `lookback` (or `0`), no `unique_key`, SQL is a plain copy of one table | `MAX(<timestamp>)` is unchanged. |
-| No `lookback` (or `0`), with a `unique_key` or any other SQL | Never. It always builds, and `skip_rowcount_fallback` cannot make it skip. Its target's watermark can sit below the source `MAX(<timestamp>)`, and a late row in that gap changes its output. |
+| `lookback` above `0` | `MAX(<timestamp>)` is within `lag_tolerance_seconds` and `COUNT(*)` is unchanged, so it needs `skip_rowcount_fallback`. Its build re-reads rows below the watermark. |
+| No `lookback` (or `0`) | Never. It always builds, whatever its SQL, and `skip_rowcount_fallback` cannot make it skip. |
 
-A model that reads only project models still follows their verdicts.
+A model without a `lookback` reads only the rows above its target's own `MAX(<timestamp>)`. That value can sit below the source's, for example when the SQL filters or joins rows away, or when a `unique_key` upsert keeps the older of two rows for one key. A late row in that gap changes the output while the source `MAX(<timestamp>)` stays the same. Rocky does not try to prove from the SQL that a model copies every row.
 
-A `unique_key` build upserts on the key. When one batch holds two rows for a key, the upsert can keep the older one, which also leaves the target's watermark below the source.
-
-A **plain copy** is one `SELECT` over one table, with:
-
-- no `JOIN`, table function, alias column list, `TABLESAMPLE`, partition, time travel, table hint or `ONLY`;
-- a table alias only when written with `AS`;
-- no `WITH`, and no `WHERE` other than a lone `@incremental_filter`;
-- no `PREWHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `DISTINCT`, `TOP`, `OFFSET`, `FETCH`, `FOR UPDATE` / `FOR SHARE` or other trailing clause (no `LIMIT` except `LIMIT ALL`; `ORDER BY` only `ALL` or columns, without `WITH FILL`);
-- a projection of plain columns, `*` or `table.*` (`EXCEPT` and `EXCLUDE` allowed), with no other column renamed to the timestamp column;
-- each column qualifier, in the projection or in `filter_column`, naming the table alias, or the table when it has no alias;
-- no `filter_column` other than the timestamp column;
-- the timestamp column and table qualifiers written in their exact case, in a rename, a qualifier and `filter_column`;
-- no string literal, double-quoted name or operator: outside comments and backtick names, only ASCII letters, digits, `_`, whitespace and `, . * ( ) ; @`;
-- no backslash, no carriage return without a line feed, no other unusual control or space character, and no `/*` inside a block comment.
-
-SQL that does not parse is never a plain copy.
+So with `skip_rowcount_fallback` off, a model that reads a raw table does not skip. A model that reads only project models still follows their verdicts. A read whose name matches a project model counts as that model, not as a raw table.
 
 If either is in doubt, the model builds.
 
@@ -120,8 +104,8 @@ skip_rowcount_fallback = false   # default: a non-watermarkable upstream is NOT 
 lag_tolerance_seconds = 0        # default: any MAX(ts) movement forces a rebuild
 ```
 
-- `skip_rowcount_fallback` allows a `COUNT(*)` stability signal: the only signal when an upstream has no timestamp to probe, and a second required one for an `incremental` model with a `lookback`. It does not let an `incremental` model without a `lookback` skip unless it has no `unique_key` and its SQL is a [plain copy of one table](#--skip-unchanged-skip-models-whose-inputs-are-unchanged). Rowcount equality is weaker than a watermark: it can miss a same-size in-place `UPDATE`, or a matched insert plus delete.
-- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
+- `skip_rowcount_fallback` allows a `COUNT(*)` stability signal: the only signal when an upstream has no timestamp to probe, and a second required one for an `incremental` model with a `lookback`. It does not let an `incremental` model without a `lookback` that reads a raw source skip. Rowcount equality is weaker than a watermark: it can miss a same-size in-place `UPDATE`, or a matched insert plus delete.
+- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. Only an `incremental` model with a `lookback` reads it, with `skip_rowcount_fallback` on, and its `COUNT(*)` must also be unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
 
 The full `[run]` reference is in the [configuration reference](/reference/configuration/#run).
 
