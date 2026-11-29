@@ -11815,6 +11815,27 @@
           }
         ]
       },
+      "JobListOutput": {
+        "description": "The jobs `rocky serve` knows (`GET /api/v1/jobs`), newest first.\n\nEvery job in flight, plus the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones. Each entry is the [`JobStatus`] `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way.",
+        "properties": {
+          "complete": {
+            "description": "`true` when the durable job table was read whole. `false` when another process held the state store (a `rocky run` holds it for its whole run), or when a durable record did not decode and was left out. `jobs` then still holds every job this server process can cancel, and other jobs are unknown.",
+            "type": "boolean"
+          },
+          "jobs": {
+            "description": "The jobs, newest `submitted_at` first.",
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "complete",
+          "jobs"
+        ],
+        "type": "object"
+      },
       "JobRequest": {
         "additionalProperties": false,
         "description": "Optional JSON body for a job submission. Every field is optional; an empty body runs the verb with its defaults (all pipelines, no filter). A field the body does not name here is refused `400 bad_request` for every job kind, so a typo never runs the job with its defaults. A `diff` job takes only `base` and `semantic`; any other field is `400` too.\n\nDerives `JsonSchema` (crate-visible) so the OpenAPI generator can emit the `POST /api/v1/jobs/{run|plan|apply}` request-body schema from this single source of truth rather than a hand-copied duplicate. It is deliberately not registered in [`super::commands::export_schemas`], so it stays out of the Pydantic/TypeScript codegen cascade.",
@@ -12023,6 +12044,15 @@
           "submitted_at": {
             "description": "When the job was submitted (RFC 3339).",
             "type": "string"
+          },
+          "terminates_delivered": {
+            "description": "How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while the job is in flight and this server process runs it, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -23748,6 +23778,13 @@
               "null"
             ]
           },
+          "test_results": {
+            "description": "The `[[tests]]` outcomes this run recorded, passes included (`[run] tests_on_run` / `rocky run --tests`). Omitted when the run recorded none. The record does not say why: the tests were off, the built models declare none, or the run stopped before them.",
+            "items": {
+              "$ref": "#/components/schemas/RunTestResultOutput"
+            },
+            "type": "array"
+          },
           "trigger": {
             "type": "string"
           },
@@ -29963,6 +30000,229 @@
         ]
       }
     },
+    "/api/v1/estimate": {
+      "get": {
+        "description": "Runs `EXPLAIN` for each transformation model: `rocky estimate --output json`, except that `raw_explain` is empty and an `explain_failed` reason is fixed text. A model whose SQL cannot be shown to be one statement is listed in `skipped`. A remote adapter requires the `X-Rocky-Allow-Warehouse: true` header. DuckDB is opened read-only and never created. One warehouse read runs at a time, bounded by 30 seconds. The response carries `Cache-Control: no-store`.",
+        "operationId": "getEstimate",
+        "parameters": [
+          {
+            "description": "Estimate this model only.",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Which pipeline's adapter runs the `EXPLAIN`. Required only when the project declares more than one.",
+            "in": "query",
+            "name": "pipeline",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "in": "header",
+            "name": "X-Rocky-Allow-Warehouse",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EstimateOutput"
+                }
+              }
+            },
+            "description": "The estimates, with the models skipped or failed."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An adapter the call can query is remote and the request carried no `X-Rocky-Allow-Warehouse: true` header."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The named model is not in the compiled graph."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A DuckDB adapter cannot be opened without writing: its file does not exist, or it attaches catalogs."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "`rocky.toml` or a model file could not be read."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An adapter could not be built."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No config is loaded, the pipeline cannot be used, another warehouse read is in flight, or the state store is locked."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The read did not finish within 30 seconds. No partial result is returned."
+          }
+        },
+        "summary": "Dry-run cost estimate of the models",
+        "tags": [
+          "estate"
+        ]
+      }
+    },
+    "/api/v1/freshness": {
+      "get": {
+        "description": "Queries each declared freshness check: `rocky freshness --output json`, with fixed text in place of a warehouse error. A failing check is a `200` report. A remote adapter requires the `X-Rocky-Allow-Warehouse: true` header. DuckDB is opened read-only and never created, and the state store is released before the first warehouse query. One warehouse read runs at a time, bounded by 30 seconds. The response carries `Cache-Control: no-store`.",
+        "operationId": "getFreshness",
+        "parameters": [
+          {
+            "description": "Check this transformation pipeline only.",
+            "in": "query",
+            "name": "pipeline",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "in": "header",
+            "name": "X-Rocky-Allow-Warehouse",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreshnessOutput"
+                }
+              }
+            },
+            "description": "The freshness report."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An adapter the call can query is remote and the request carried no `X-Rocky-Allow-Warehouse: true` header."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A DuckDB adapter cannot be opened without writing: its file does not exist, or it attaches catalogs."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "`rocky.toml` or a model file could not be read."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An adapter could not be built."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No config is loaded, the pipeline cannot be used, another warehouse read is in flight, or the state store is locked."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The read did not finish within 30 seconds. No partial result is returned."
+          }
+        },
+        "summary": "Source and model freshness",
+        "tags": [
+          "estate"
+        ]
+      }
+    },
     "/api/v1/gc/derivable": {
       "get": {
         "description": "The derivability inventory: which content-addressed artifacts a recorded recipe could rebuild. The same bytes as `rocky gc --derivable --dry-run --output json`. Reads the artifact ledger and writes nothing: no plan file, no review row, no eviction.",
@@ -30182,6 +30442,38 @@
         "summary": "Trigger a pipeline by webhook",
         "tags": [
           "webhooks"
+        ]
+      }
+    },
+    "/api/v1/jobs": {
+      "get": {
+        "description": "The jobs this server knows, newest `submitted_at` first: every job in flight, plus the 50 newest finished ones. Each entry is the status `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in flight that this server process runs carries `terminates_delivered`, so its presence says the job can be cancelled here. When another process holds the state store (a `rocky run` holds it for its whole run), the list answers from this process's memory with `complete: false`: every job it can cancel is listed, and other jobs are unknown. A durable record that does not decode is left out, and the list also says `complete: false`. Read-only.",
+        "operationId": "listJobs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobListOutput"
+                }
+              }
+            },
+            "description": "The jobs, newest first. `complete` is `false` when the state store was busy and only this process's memory was read."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The state store on disk lacks tables this server reads, and a read never creates them. `rocky serve` migrates the store at startup (its job sweep opens it read-write), so this means the file changed under a running server, or that sweep could not open it. Restart `rocky serve`, or run any read-write command such as `rocky run`, once. Not retryable."
+          }
+        },
+        "summary": "List jobs",
+        "tags": [
+          "jobs"
         ]
       }
     },
@@ -31136,7 +31428,7 @@
     },
     "/api/v1/jobs/{id}/cancel": {
       "post": {
-        "description": "Stop a job this server process started. The first request sends the job's process group SIGTERM, which `rocky run` handles like Ctrl-C; once that is delivered, a later request sends SIGKILL. On Windows every request kills the child. The answer is 202 only after the signal is delivered. The job keeps the single-mutating-job permit until its child has exited. Its final state is `cancelled` when the child then failed, or `succeeded` when it finished first. Takes no request body.",
+        "description": "Stop a job this server process started. The first request sends the job's process group SIGTERM, which `rocky run` handles like Ctrl-C. The second sends SIGTERM again, which `rocky run` takes as a forced exit; if the job is still running 15 s later, the server sends SIGKILL. A later request sends SIGKILL at once. On Windows every request kills the child. The answer is 202 only after the signal is delivered. The job keeps the single-mutating-job permit until its child has exited. Its final state is `cancelled` when the child then failed, or `succeeded` when it finished first. Takes no request body.",
         "operationId": "cancelJob",
         "parameters": [
           {
@@ -31159,17 +31451,23 @@
                       "type": "string"
                     },
                     "signal": {
-                      "description": "The signal delivered: `terminate` (SIGTERM) until one is delivered, `kill` (SIGKILL) after.",
+                      "description": "The signal delivered: `terminate` (SIGTERM) until two are delivered, `kill` (SIGKILL) after.",
                       "enum": [
                         "terminate",
                         "kill"
                       ],
                       "type": "string"
+                    },
+                    "terminates_delivered": {
+                      "description": "How many SIGTERMs the server has delivered to the job, this one included: `1` is the stop, `2` the forced exit.",
+                      "minimum": 0,
+                      "type": "integer"
                     }
                   },
                   "required": [
                     "job_id",
-                    "signal"
+                    "signal",
+                    "terminates_delivered"
                   ],
                   "type": "object"
                 }

@@ -34,8 +34,10 @@
 //!    external table this run does not produce, so a run failure cannot make it
 //!    stale — no edge, build allowed.
 //! 2. **Unprovable read sets.** If a model's reads cannot be fully enumerated
-//!    (`rocky_sql::lineage_complete::lineage_is_provably_complete` is `false` —
-//!    CTEs, sub-queries, set operations, unparseable SQL) or a physical read is
+//!    (`rocky_sql::lineage_complete::containment_read_set` is `None` — a table
+//!    function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name, `WITH RECURSIVE`,
+//!    unparseable SQL; CTE bodies, sub-queries and set-operation branches are
+//!    listed, #2737) or a physical read is
 //!    ambiguous (matches producers in more than one catalog), we cannot *prove*
 //!    the model is disjoint from the failure set. Such a model **fails closed**:
 //!    once any failure has occurred it is contained, never built.
@@ -71,9 +73,9 @@
 //! the closure and the execution ordering, so a downstream of a failure is never
 //! built on its stale/missing output.
 //!
-//! Reads Rocky **cannot enumerate** — a model built on a CTE, sub-query, or set
-//! operation, anything `rocky_sql::lineage_complete::lineage_is_provably_complete`
-//! rejects (an "uncertain" model) — are handled on a **best-effort** basis
+//! Reads Rocky **cannot enumerate** — anything
+//! `rocky_sql::lineage_complete::containment_read_set` returns `None` for (an
+//! "uncertain" model) — are handled on a **best-effort** basis
 //! *identical to a normal fail-fast run*. An uncertain model with a known failed
 //! upstream is contained (the fail-closed belt in [`ContainmentLedger::evaluate`]),
 //! but because its reads yield no ordering edge, under `--parallel` a same-layer

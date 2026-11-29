@@ -1,4 +1,5 @@
 import { JobTray, JobTrayProvider, RunningJobs } from "./jobs/JobTray";
+import { defaultJobClient, type JobListClient } from "./jobs/store";
 import {
   Component,
   useEffect,
@@ -610,6 +611,7 @@ export function App({
   governor,
   fetchMeta = fetchMetaFromEngine,
   fetchWaiting = fetchWaitingFromEngine,
+  jobClient = defaultJobClient,
 }: {
   engine?: ReactNode;
   estate?: ReactNode;
@@ -618,6 +620,8 @@ export function App({
   fetchMeta?: () => Promise<MetaOutput>;
   /** The sidebar's waiting count. Tests hand in a fake. */
   fetchWaiting?: () => Promise<Waiting>;
+  /** What the job tray reads the engine's job list with. Tests hand in a fake. */
+  jobClient?: JobListClient;
 }) {
   const pathname = usePathname();
   const lane: Lane = laneFromPath(pathname);
@@ -660,7 +664,8 @@ export function App({
           }
         }
       >
-      <JobTrayProvider>
+      {/* The job list is read once the engine has answered, as the waiting count is. */}
+      <JobTrayProvider adopt={engineState.kind === "ready" ? jobClient : undefined}>
       <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
         {/* The drawer, below `lg`. Mounted only while open. */}
         <Dialog

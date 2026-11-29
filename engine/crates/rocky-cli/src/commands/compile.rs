@@ -137,6 +137,8 @@ pub fn run_compile_with_options(
         strict_sources,
         strict_contracts,
         selection,
+        // `rocky compile` refuses an unparseable model alone (#2618).
+        compile::ParseFailures::RefuseModel,
     )?;
 
     if deny_warnings(&mut output.diagnostics, deny_warning_codes) {
@@ -285,6 +287,7 @@ fn compile_inner(
     strict_sources: bool,
     strict_contracts: bool,
     selection: Option<&crate::selection::SelectionArgs>,
+    parse_failures: compile::ParseFailures,
 ) -> Result<(CompileOutput, CompileTextData)> {
     // Load the project config ONCE, and let a failure fail the command.
     //
@@ -464,9 +467,17 @@ fn compile_inner(
         }
         config.project = Some(context);
     }
-    let compiled = match whole_project {
-        Some(models) => compile::compile_preloaded_models(models, &config),
-        None => compile::compile(&config),
+    let compiled = match (whole_project, parse_failures) {
+        (Some(models), compile::ParseFailures::RefuseProject) => {
+            compile::compile_preloaded_models(models, &config)
+        }
+        (Some(models), compile::ParseFailures::RefuseModel) => {
+            compile::compile_preloaded_models_refusing_unparseable(models, &config)
+        }
+        (None, compile::ParseFailures::RefuseProject) => compile::compile(&config),
+        (None, compile::ParseFailures::RefuseModel) => {
+            compile::compile_refusing_unparseable_models(&config)
+        }
     };
     let mut result = match compiled {
         Ok(result) => result,
@@ -484,20 +495,41 @@ fn compile_inner(
     if let Some(filter) = model_filter
         && result.project.model(filter).is_none()
         && !result.semantic_graph.functions().declares(filter)
+        && !result
+            .diagnostics
+            .iter()
+            .any(|d| &*d.code == diagnostic::E074 && d.model == filter)
     {
         return Err(anyhow::Error::new(ModelNotFound(filter.to_string())));
     }
+    let refused_models = result
+        .diagnostics
+        .iter()
+        .any(|d| &*d.code == diagnostic::E074);
     let selected: Option<std::collections::BTreeSet<String>> = match selection {
-        Some(args) if args.is_active() => Some(crate::selection::resolve(
-            args,
-            &result.project,
-            models_dir,
-            &crate::selection::StateContext {
+        Some(args) if args.is_active() => {
+            let ctx = crate::selection::StateContext {
                 config_path: config_path.unwrap_or_else(|| Path::new("rocky.toml")),
                 state_path,
                 cache_ttl_override,
-            },
-        )?),
+            };
+            // The selection resolves against the project without the
+            // refused models (`E074`), so a term that names one, in any
+            // spelling, matches nothing. Then a term that matches nothing is
+            // a warning: the other terms keep their scope, the `E074`s are
+            // always in scope, and the compile fails on them (#2618). Every
+            // other selection error still fails.
+            Some(if refused_models {
+                crate::selection::resolve_with_refused_models(
+                    args,
+                    &result.project,
+                    models_dir,
+                    &ctx,
+                )?
+            } else {
+                crate::selection::resolve(args, &result.project, models_dir, &ctx)?
+            })
+        }
         _ => None,
     };
     let in_scope = |name: &str| {
@@ -664,7 +696,10 @@ fn compile_inner(
     let diagnostics: Vec<_> = result
         .diagnostics
         .iter()
-        .filter(|d| in_scope(&d.model))
+        // A refused model (`E074`) stops the project from running, so it is
+        // reported whatever `--model` or `--select` names, as a cycle is
+        // (#2618). A scoped compile must not pass over it.
+        .filter(|d| in_scope(&d.model) || &*d.code == diagnostic::E074)
         .map(|d| Diagnostic {
             message: render_placeholders(&d.message).into(),
             suggestion: d.suggestion.as_deref().map(render_placeholders),
@@ -1547,6 +1582,9 @@ pub fn compile_output(
         // Likewise `[contracts] strict` still applies.
         false,
         None,
+        // These callers (MCP, ci, dag, fulfill) keep the whole-project
+        // refusal (#2618).
+        compile::ParseFailures::RefuseProject,
     )?;
     Ok(output)
 }
@@ -3653,6 +3691,99 @@ schema_template = "s"
         (dir, models_dir)
     }
 
+    /// #2618: `rocky compile` refuses an unparseable model alone with
+    /// `E074`; `compile_output` (MCP, ci, dag) keeps the whole-project
+    /// refusal. A `--model` scope that leaves the refused model out still
+    /// reports its `E074` and fails, and `--model` may name it.
+    #[test]
+    fn rocky_compile_refuses_an_unparseable_model_alone_in_every_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(
+            models_dir.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        )
+        .unwrap();
+        for (name, sql) in [("good", "SELECT 1 AS id"), ("bad", "SELECT FROM WHERE (")] {
+            std::fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!("name = \"{name}\"\n"),
+            )
+            .unwrap();
+            std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
+        }
+        let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
+            // One argv value: the selector parser splits it on whitespace.
+            let selection = select.map(|s| crate::selection::SelectionArgs {
+                select: vec![s.to_string()],
+                ..Default::default()
+            });
+            compile_inner(
+                None,
+                &dir.path().join("state.redb"),
+                &models_dir,
+                ModelScope::Dir,
+                None,
+                filter,
+                false,
+                None,
+                SeedUse::Never,
+                None,
+                &rocky_core::run_vars::RunVars::new(),
+                false,
+                false,
+                selection.as_ref(),
+                parse_failures,
+            )
+            .map(|(output, _)| output)
+        };
+        assert!(
+            run(None, None, compile::ParseFailures::RefuseProject).is_err(),
+            "the strict callers still refuse the project"
+        );
+        for (filter, select) in [
+            (None, None),
+            (Some("good"), None),
+            (Some("bad"), None),
+            (None, Some("good")),
+            (None, Some("bad")),
+            (None, Some("good bad")),
+            (None, Some("bad+")),
+            (None, Some("name:bad")),
+            (None, Some("bad nosuch")),
+        ] {
+            let output = run(filter, select, compile::ParseFailures::RefuseModel)
+                .unwrap_or_else(|e| panic!("{filter:?} {select:?}: {e:#}"));
+            assert!(
+                output.has_errors,
+                "{filter:?} {select:?}: the compile fails"
+            );
+            assert!(
+                output
+                    .diagnostics
+                    .iter()
+                    .any(|d| &*d.code == "E074" && d.model == "bad"),
+                "{filter:?} {select:?}: {:?}",
+                output.diagnostics
+            );
+        }
+        // A term that names a refused model does not drop the others.
+        let mixed = run(None, Some("good bad"), compile::ParseFailures::RefuseModel).unwrap();
+        assert!(
+            mixed.models_detail.iter().any(|m| m.name == "good"),
+            "{:?}",
+            mixed.models_detail
+        );
+        // A selector syntax error still fails, refused model or not.
+        assert!(run(None, Some("@bad+"), compile::ParseFailures::RefuseModel).is_err());
+        // With no model refused, a selection error is the command's error.
+        std::fs::write(models_dir.join("bad.sql"), "SELECT 2 AS id").unwrap();
+        let typo = run(None, Some("nosuch"), compile::ParseFailures::RefuseModel)
+            .expect_err("an unknown term is reported");
+        assert!(format!("{typo:#}").contains("nosuch"), "{typo:#}");
+    }
+
     fn compile_seeded(
         config: Option<&Path>,
         models_dir: &Path,
@@ -3673,6 +3804,7 @@ schema_template = "s"
             strict_sources,
             false,
             None,
+            compile::ParseFailures::RefuseProject,
         )
         .expect("compile should produce output")
         .0
@@ -3874,6 +4006,7 @@ schema_template = "s"
                 false,
                 false,
                 None,
+                compile::ParseFailures::RefuseProject,
             )
             .unwrap()
             .0
@@ -3958,6 +4091,7 @@ schema_template = "s"
             false,
             false,
             None,
+            compile::ParseFailures::RefuseProject,
         )
         .unwrap()
         .0

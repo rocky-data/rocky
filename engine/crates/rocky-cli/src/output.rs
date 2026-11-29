@@ -969,6 +969,7 @@ impl From<&rocky_snowflake::connector::ConnectorError> for FailureKind {
             // `QuotaExceeded` (budget cap), not `Transient`.
             E::CircuitBreakerOpen { .. } => FailureKind::QuotaExceeded,
             E::RetryBudgetExhausted { .. } => FailureKind::QuotaExceeded,
+            E::IncompleteResult { .. } => FailureKind::Unknown,
         }
     }
 }
@@ -2209,6 +2210,19 @@ pub struct RunTestResultOutput {
     /// What the test found, or why it could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+impl From<&rocky_core::state::RunTestRecord> for RunTestResultOutput {
+    fn from(r: &rocky_core::state::RunTestRecord) -> Self {
+        Self {
+            model: r.model.clone(),
+            test_type: r.test_type.clone(),
+            column: r.column.clone(),
+            severity: r.severity.clone(),
+            status: r.status.clone(),
+            detail: r.detail.clone(),
+        }
+    }
 }
 
 impl From<&RunTestResultOutput> for rocky_core::state::RunTestRecord {
@@ -4011,6 +4025,13 @@ pub struct RunHistoryRecord {
     /// on schema-v5 rows that predate the audit trail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rocky_version: Option<String>,
+
+    /// The `[[tests]]` outcomes this run recorded, passes included
+    /// (`[run] tests_on_run` / `rocky run --tests`). Omitted when the run
+    /// recorded none. The record does not say why: the tests were off, the
+    /// built models declare none, or the run stopped before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_results: Vec<RunTestResultOutput>,
 }
 
 /// Per-model execution record embedded in [`RunHistoryRecord`].
@@ -15477,7 +15498,36 @@ pub struct JobStatus {
     /// shape is the `run` / `plan` / `apply` schema selected by
     /// [`kind`](Self::kind).
     pub result: Option<serde_json::Value>,
+    /// How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's
+    /// shutdown) has delivered to the job: `1` is the stop, `2` the forced
+    /// exit. Present only while the job is in flight and this server process
+    /// runs it, so its
+    /// presence also says the job can be cancelled here. Absent for a
+    /// finished job, a scheduled run, or another process's record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminates_delivered: Option<u32>,
 }
+
+/// The jobs `rocky serve` knows (`GET /api/v1/jobs`), newest first.
+///
+/// Every job in flight, plus the [`JOB_LIST_FINISHED_LIMIT`] newest finished
+/// ones. Each entry is the [`JobStatus`] `GET /api/v1/jobs/{id}` serves for
+/// that id, scrubbed the same way.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobListOutput {
+    /// The jobs, newest `submitted_at` first.
+    pub jobs: Vec<JobStatus>,
+    /// `true` when the durable job table was read whole. `false` when
+    /// another process held the state store (a `rocky run` holds it for its
+    /// whole run), or when a durable record did not decode and was left out.
+    /// `jobs` then still holds every job this server process can cancel, and
+    /// other jobs are unknown.
+    pub complete: bool,
+}
+
+/// How many finished jobs `GET /api/v1/jobs` lists at most. Jobs in flight
+/// are never cut.
+pub const JOB_LIST_FINISHED_LIMIT: usize = 50;
 
 #[cfg(test)]
 mod policy_freeze_source_tests {
