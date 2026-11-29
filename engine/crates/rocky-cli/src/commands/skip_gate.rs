@@ -646,8 +646,8 @@ fn max_ts_is_sufficient(strategy: &rocky_core::models::StrategyConfig) -> bool {
 /// re-reads nothing), so it counts here too. A model with a real lookback
 /// keeps its own rule ([`max_ts_is_sufficient`]).
 ///
-/// A `unique_key` build is a `MERGE`, not a copy. When one batch holds two
-/// rows for a key, the `MERGE` can keep the older one, which also leaves the
+/// A `unique_key` build upserts on the key; it does not copy. When one batch
+/// holds two rows for a key, the upsert can keep the older one, which also leaves the
 /// target's watermark below the source `MAX(ts)`.
 fn max_ts_never_proves(model: &rocky_core::models::Model) -> bool {
     let rocky_core::models::StrategyConfig::Incremental {
@@ -672,14 +672,46 @@ fn max_ts_never_proves(model: &rocky_core::models::Model) -> bool {
     !copies_every_source_row(&model.sql, ts, filter_column.as_deref())
 }
 
-/// Whether `ident` names `name`: equal ignoring ASCII case, and exactly
-/// equal when `ident` is quoted.
-fn ident_is(ident: &sqlparser::ast::Ident, name: &str) -> bool {
-    if ident.quote_style.is_some() {
-        ident.value == name
-    } else {
-        ident.value.eq_ignore_ascii_case(name)
+/// Whether every warehouse lexes `sql` as the parser does, so no clause can
+/// hide in a part the two read differently. Refused:
+/// - a backslash (string, identifier and comment escapes differ);
+/// - a carriage return without a line feed, any other control character
+///   except a tab or line feed, and non-ASCII whitespace (a warehouse can end
+///   a `--` comment there);
+/// - a block comment that holds `/*` (some warehouses nest comments);
+/// - any token but a bare or backtick-quoted word, `,` `.` `*` `(` `)` `;`
+///   `@`, whitespace and comments, so no string or double-quoted name.
+fn lexes_plainly(sql: &str) -> bool {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+
+    let plain_char = |c: char| match c {
+        '\\' => false,
+        '\t' | '\n' | '\r' => true,
+        _ => !c.is_control() && (c.is_ascii() || !c.is_whitespace()),
+    };
+    if !sql.chars().all(plain_char) || sql.replace("\r\n", "\n").contains('\r') {
+        return false;
     }
+    let Ok(tokens) = Tokenizer::new(&rocky_sql::dialect::DatabricksDialect, sql).tokenize() else {
+        return false;
+    };
+    tokens.iter().all(|token| match token {
+        Token::Word(word) => matches!(word.quote_style, None | Some('`')),
+        // `/*/` inside the comment opens a nested one for a nesting lexer.
+        Token::Whitespace(Whitespace::MultiLineComment(comment)) => {
+            !comment.contains("/*") && !comment.ends_with('/')
+        }
+        Token::Whitespace(_)
+        | Token::Comma
+        | Token::Period
+        | Token::Mul
+        | Token::LParen
+        | Token::RParen
+        | Token::SemiColon
+        | Token::AtSign
+        | Token::EOF => true,
+        _ => false,
+    })
 }
 
 /// Whether `sql` is provably a plain copy of one table: every source row,
@@ -687,19 +719,23 @@ fn ident_is(ident: &sqlparser::ast::Ident, name: &str) -> bool {
 /// comparing that column.
 ///
 /// A whitelist, so anything not matched is not a plain copy:
+/// - text every warehouse lexes as the parser does ([`lexes_plainly`]);
 /// - one `SELECT` over one table name, with no `JOIN`, table function,
-///   alias column list, sample, partition, time travel, hint or `ONLY`;
+///   alias without `AS`, alias column list, sample, partition, time travel,
+///   hint or `ONLY`;
 /// - no `WITH`, and no `WHERE` other than a lone `@incremental_filter`
 ///   placeholder (the watermark filter itself);
 /// - no `PREWHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `DISTINCT`, `TOP`,
 ///   `LIMIT`, `OFFSET`, `FETCH`, lock (`FOR UPDATE`) or other trailing
 ///   clause; `ORDER BY` only over columns, without `WITH FILL`;
-/// - a projection of plain columns or `*` only, with no other column renamed
-///   to `ts`;
+/// - a projection of plain columns, `*` or `table.*` (`EXCEPT` and `EXCLUDE`
+///   allowed), with no other column renamed to `ts`;
 /// - a qualified column, `*` or `filter_column` only when the qualifier is
 ///   the table's alias or, with no alias, its trailing name parts, so a
 ///   struct field is never read as a column;
 /// - no `filter_column` other than `ts`.
+///
+/// Names compare in their exact case: a warehouse can hold `ts` and `TS`.
 ///
 /// An unparseable body is not a plain copy. The `Query`, `Select` and table
 /// structs are destructured in full, so a new parser field must be accepted
@@ -711,6 +747,9 @@ fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> 
         TableWithJoins, Value, WildcardAdditionalOptions,
     };
 
+    if !lexes_plainly(sql) {
+        return false;
+    }
     let Ok(Statement::Query(query)) = rocky_sql::parser::parse_single_statement(sql) else {
         return false;
     };
@@ -805,7 +844,7 @@ fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> 
     let alias = match alias {
         None => None,
         Some(TableAlias {
-            explicit: _,
+            explicit: true,
             name,
             columns,
             at: None,
@@ -837,7 +876,7 @@ fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> 
             && names[names.len() - qualifier.len()..]
                 .iter()
                 .zip(qualifier)
-                .all(|(name, q)| ident_is(name, q))
+                .all(|(name, q)| name.value == *q)
     };
     let column_ref = |parts: &[Ident]| -> Option<Ident> {
         let (column, qualifier) = parts.split_last()?;
@@ -864,8 +903,9 @@ fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> 
     };
     let plain_projection = projection.iter().all(|item| match item {
         SelectItem::UnnamedExpr(expr) => column(expr).is_some(),
-        SelectItem::ExprWithAlias { expr, alias } => column(expr)
-            .is_some_and(|col| !alias.value.eq_ignore_ascii_case(ts) || ident_is(&col, ts)),
+        SelectItem::ExprWithAlias { expr, alias } => {
+            column(expr).is_some_and(|col| !alias.value.eq_ignore_ascii_case(ts) || col.value == ts)
+        }
         SelectItem::ExprWithAliases { .. } => false,
         SelectItem::Wildcard(opts) => plain_wildcard(opts),
         SelectItem::QualifiedWildcard(
@@ -911,9 +951,7 @@ fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> 
     // `<table>.<column>`). Another column breaks the proof.
     let filter_compares_ts = filter_column.is_none_or(|filter| {
         let mut qualifier: Vec<&str> = filter.split('.').collect();
-        qualifier
-            .pop()
-            .is_some_and(|col| col.eq_ignore_ascii_case(ts))
+        qualifier.pop().is_some_and(|col| col == ts)
             && (qualifier.is_empty() || is_table(&qualifier))
     });
     plain_projection
@@ -1235,10 +1273,18 @@ mod tests {
     #[test]
     fn filter_column_must_name_the_timestamp_column() {
         let sql = "SELECT * FROM raw.events AS e WHERE @incremental_filter";
-        for filter in [None, Some("ts"), Some("e.TS")] {
+        for filter in [None, Some("ts"), Some("e.ts")] {
             assert!(copies_every_source_row(sql, "ts", filter), "{filter:?}");
         }
-        for filter in ["_synced_at", "e._synced_at", "payload.ts", "events.ts"] {
+        for filter in [
+            "_synced_at",
+            "e._synced_at",
+            "payload.ts",
+            "events.ts",
+            "TS",
+            "e.TS",
+            "E.ts",
+        ] {
             assert!(
                 !copies_every_source_row(sql, "ts", Some(filter)),
                 "{filter}"
@@ -1277,8 +1323,8 @@ mod tests {
         )));
     }
 
-    /// #2795: a `unique_key` build is a `MERGE`, so a plain copy with one is
-    /// never proven. A real `lookback` keeps its own rule.
+    /// #2795: a `unique_key` build upserts on the key, so a plain copy with one
+    /// is never proven. A real `lookback` keeps its own rule.
     #[test]
     fn a_unique_key_never_proves() {
         let sql = "SELECT id, ts FROM raw.events";
@@ -1346,10 +1392,19 @@ mod tests {
             "SELECT id, ts FROM raw.events ORDER BY ts",
             "SELECT events.id, raw.events.ts FROM raw.events",
             "SELECT events.* FROM raw.events",
-            "SELECT e.id, e.ts FROM raw.events e",
+            "SELECT e.id, e.ts FROM raw.events AS e",
             "SELECT e.* FROM raw.events AS e",
             "SELECT id AS order_id, ts FROM raw.events",
             "SELECT id, ts AS ts FROM raw.events",
+            "SELECT id, `ts` AS ts FROM raw.events",
+            "SELECT `id`, ts FROM `raw`.`events`",
+            // These only remove columns, order rows or limit nothing.
+            "SELECT * EXCEPT (id) FROM raw.events",
+            "SELECT * EXCLUDE (id) FROM raw.events",
+            "SELECT * FROM raw.events ORDER BY ALL",
+            "SELECT * FROM raw.events LIMIT ALL",
+            // A comment that every warehouse ends where the parser does.
+            "-- copy\nSELECT id, ts\r\nFROM raw.events /* all rows */;\r\n",
         ] {
             assert!(copies_every_source_row(sql, "ts", None), "{sql}");
         }
@@ -1368,8 +1423,8 @@ mod tests {
             "SELECT id, ts FROM raw.events FETCH FIRST 5 ROWS ONLY",
             "SELECT id, ts FROM raw.events WHERE id <> 10",
             "SELECT id, ts FROM raw.events WHERE @incremental_filter AND id <> 10",
-            "SELECT e.id, e.ts FROM raw.events e JOIN raw.users u ON e.uid = u.id",
-            "SELECT e.id, e.ts FROM raw.events e LEFT JOIN raw.users u ON e.uid = u.id",
+            "SELECT e.id, e.ts FROM raw.events AS e JOIN raw.users AS u ON e.uid = u.id",
+            "SELECT e.id, e.ts FROM raw.events AS e LEFT JOIN raw.users AS u ON e.uid = u.id",
             "SELECT id, ts FROM raw.events, raw.users",
             "SELECT id, MAX(ts) AS ts FROM raw.events GROUP BY id",
             "SELECT id, ts FROM raw.events GROUP BY ALL",
@@ -1389,16 +1444,44 @@ mod tests {
             "SELECT id, main.ts FROM main.events",
             "SELECT id, events.ts FROM main.events AS e",
             "SELECT payload.* FROM main.events",
-            "SELECT id, \"TS\" FROM main.events AS e WHERE e.id > 0",
+            // A double-quoted name, or a single-quoted string.
+            "SELECT id AS 'order_id', ts FROM raw.events",
+            "SELECT id, \"TS\" FROM main.events",
             "SELECT id, \"TS\" AS ts FROM main.events",
+            "SELECT * ILIKE 'i%' FROM main.events",
+            // A rename must name the timestamp column in its exact case.
+            "SELECT id, TS AS ts FROM main.events",
+            "SELECT id, `TS` AS ts FROM main.events",
+            // A qualifier must match the alias or table in its exact case.
+            "SELECT E.ts FROM main.events AS e",
+            // An alias without `AS` can be a clause the parser does not know.
+            "SELECT * FROM raw.events FINAL",
+            "SELECT e.id, e.ts FROM raw.events e",
+            // A comment or character the warehouse may read differently.
+            "SELECT * FROM raw.events -- copy\r WHERE id <> 10",
+            "SELECT * FROM raw.events -- copy\u{2028} WHERE id <> 10",
+            "SELECT * FROM raw.events -- copy\u{b} WHERE id <> 10",
+            "SELECT * FROM raw.events -- copy \\\n",
+            "SELECT * FROM raw.events /* a /* b */",
+            "SELECT * FROM raw.events /* a /*/",
             // Clauses that lock, skip or add rows, or read part of a table.
             "SELECT id, ts FROM raw.events FOR UPDATE SKIP LOCKED",
-            "SELECT id, ts FROM raw.events ORDER BY ts WITH FILL",
             "SELECT id, ts FROM raw.events ORDER BY UNNEST(items)",
-            "SELECT id, ts FROM raw.events PREWHERE id > 1",
-            "SELECT id, ts FROM ONLY raw.events",
             "not sql at all",
         ] {
+            assert!(!copies_every_source_row(sql, "ts", None), "{sql}");
+        }
+        // The parser refuses these, so no later check sees them.
+        for sql in [
+            "SELECT id, ts FROM raw.events AS e FINAL",
+            "SELECT id, ts FROM raw.events ORDER BY ts WITH FILL",
+            "SELECT id, ts FROM raw.events PREWHERE id > 1",
+            "SELECT id, ts FROM ONLY raw.events",
+        ] {
+            assert!(
+                rocky_sql::parser::parse_single_statement(sql).is_err(),
+                "{sql}"
+            );
             assert!(!copies_every_source_row(sql, "ts", None), "{sql}");
         }
     }

@@ -46429,8 +46429,41 @@ auto_create_schemas = true
         assert_eq!(rows, 10);
     }
 
-    /// #2795: a plain copy with a `unique_key` is a `MERGE`. A batch with two
-    /// rows for one key can leave the target's watermark below the source
+    /// #2795: DuckDB ends a `--` comment at a bare carriage return, and the
+    /// parser does not, so it hides this `WHERE` from the parser. The model
+    /// must build, and the late row reaches the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_filter_after_a_bare_carriage_return_builds_on_late_row() {
+        let (out2, rows, _) = incremental_gate_after_sql(
+            "SELECT id, occurred_at FROM main.events -- copy\r WHERE id <> 10\n",
+            9,
+            "",
+            active_gate(false, 0),
+            LATE_ROW_IN_GAP,
+        )
+        .await;
+        assert!(built(&out2, "inc"), "a hidden filter must not skip");
+        assert_eq!(rows, 10);
+    }
+
+    /// Control for #2795: `lookback = "0 days"` is no lookback, so a plain
+    /// copy skips on an unchanged `MAX(ts)` alone.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_zero_lookback_plain_copy_skips() {
+        let (out2, rows, _) = incremental_gate_after(
+            "lookback = \"0 days\"\n",
+            active_gate(false, 0),
+            LATE_ROW_BELOW_MAX,
+        )
+        .await;
+        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
+        assert_eq!(rows, 10);
+    }
+
+    /// #2795: a plain copy with a `unique_key` upserts on the key. A batch with
+    /// two rows for one key can leave the target's watermark below the source
     /// `MAX(ts)`, so the model always builds.
     #[cfg(feature = "duckdb")]
     #[tokio::test]

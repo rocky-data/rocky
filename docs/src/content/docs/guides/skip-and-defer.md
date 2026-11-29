@@ -31,16 +31,22 @@ An `incremental` model that reads a raw source follows one of three rules:
 
 A model that reads only project models still follows their verdicts.
 
-A `unique_key` build is a `MERGE`. When one batch holds two rows for a key, the `MERGE` can keep the older one, which also leaves the target's watermark below the source.
+A `unique_key` build upserts on the key. When one batch holds two rows for a key, the upsert can keep the older one, which also leaves the target's watermark below the source.
 
 A **plain copy** is one `SELECT` over one table, with:
 
 - no `JOIN`, table function, alias column list, `TABLESAMPLE`, partition, time travel, table hint or `ONLY`;
+- a table alias only when written with `AS`;
 - no `WITH`, and no `WHERE` other than a lone `@incremental_filter`;
-- no `PREWHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `DISTINCT`, `TOP`, `LIMIT`, `OFFSET`, `FETCH`, `FOR UPDATE` / `FOR SHARE` or other trailing clause (`ORDER BY` only over columns, without `WITH FILL`);
-- a projection of plain columns or `*` only, with no other column renamed to the timestamp column;
+- no `PREWHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `DISTINCT`, `TOP`, `OFFSET`, `FETCH`, `FOR UPDATE` / `FOR SHARE` or other trailing clause (no `LIMIT` except `LIMIT ALL`; `ORDER BY` only `ALL` or columns, without `WITH FILL`);
+- a projection of plain columns, `*` or `table.*` (`EXCEPT` and `EXCLUDE` allowed), with no other column renamed to the timestamp column;
 - each column qualifier, in the projection or in `filter_column`, naming the table alias, or the table when it has no alias;
-- no `filter_column` other than the timestamp column.
+- no `filter_column` other than the timestamp column;
+- the timestamp column and table qualifiers written in their exact case, in a rename, a qualifier and `filter_column`;
+- no string literal, double-quoted name or operator: outside comments and backtick names, only ASCII letters, digits, `_`, whitespace and `, . * ( ) ; @`;
+- no backslash, no carriage return without a line feed, no other unusual control or space character, and no `/*` inside a block comment.
+
+SQL that does not parse is never a plain copy.
 
 If either is in doubt, the model builds.
 
