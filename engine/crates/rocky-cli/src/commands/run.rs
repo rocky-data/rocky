@@ -57760,7 +57760,8 @@ timestamp_column = "ts"
             .expect_err("the direct-run gate must refuse")
         };
 
-        rt.block_on(harness.download(&harness.pod_b))
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
             .expect("pod B downloads the shared state");
         let rows = harness
             .open_store(&harness.pod_b)
