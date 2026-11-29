@@ -61,6 +61,12 @@ export interface LatestResult {
   result: RunTestResultOutput;
   verdict: TestVerdict;
   run: RunHistoryRecord;
+  /**
+   * A newer production run that built the model but recorded no result for
+   * this test, or `null`. The result then describes an older build of the
+   * table, not the one in place now.
+   */
+  rebuiltBy: RunHistoryRecord | null;
 }
 
 function testKey(result: RunTestResultOutput): string {
@@ -96,9 +102,14 @@ export function readTests(output: HistoryOutput): TestsReading {
     if (results.length > 0) runsWithResults += 1;
     const keys = results.map(testKey);
     results.forEach((result, i) => {
-      if (!newer.has(keys[i])) latest.push({ result, verdict: testVerdict(result), run });
+      if (!newer.has(keys[i])) latest.push({ result, verdict: testVerdict(result), run, rebuiltBy: null });
     });
     for (const key of keys) newer.add(key);
+  }
+  // `newest` is newest first, so the first run that built the model is its newest build.
+  for (const entry of latest) {
+    const build = newest.find((r) => r.models.some((m) => m.model_name === entry.result.model));
+    if (build !== undefined && build.started_at > entry.run.started_at) entry.rebuiltBy = build;
   }
   return { latest, runsRead: counted.length, runsWithResults, leftOut };
 }
@@ -161,6 +172,7 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
     .filter((r) => r.verdict !== "passed")
     .sort((a, b) => VERDICT_RANK[a.verdict] - VERDICT_RANK[b.verdict] || a.result.model.localeCompare(b.result.model));
   const sub = `latest result of each test, ${span}`;
+  const older = reading.latest.filter((r) => r.rebuiltBy !== null).length;
 
   return (
     <div className="space-y-6">
@@ -172,6 +184,8 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
         {silent > 0 &&
           `${plural(silent, "run", "runs")} of ${reading.runsRead} recorded no test result; ${silent === 1 ? "it says" : "they say"} nothing about the tests and ${silent === 1 ? "is" : "are"} not counted as passed.`}
         {leftOutLine}
+        {older > 0 &&
+          ` ${plural(older, "result is", "results are")} older than ${older === 1 ? "its" : "their"} model's newest run, which recorded no result for ${older === 1 ? "it" : "them"}; ${older === 1 ? "it is" : "they are"} marked “older”.`}
       </p>
 
       <Section label="Needs a look" detail="Failures first, then warnings, then tests that could not run.">
@@ -192,6 +206,20 @@ function TestsBody({ output, now }: { output: HistoryOutput; now?: number }) {
       <Section label="By model" detail={`The latest recorded result of each test, grouped by model, ${span}.`}>
         <ByModel latest={reading.latest} now={now} />
       </Section>
+    </div>
+  );
+}
+
+/** Says that the model was built again after this result, by a run that tested nothing. */
+function OlderMark({ rebuiltBy, now }: { rebuiltBy: RunHistoryRecord | null; now?: number }) {
+  if (rebuiltBy === null) return null;
+  return (
+    <div
+      data-older=""
+      className="mt-0.5 font-sans text-xs text-warn-ink"
+      title={`The model was built again by run ${rebuiltBy.run_id}, which recorded no result for this test`}
+    >
+      older: built again {formatInstant(rebuiltBy.started_at, now)}
     </div>
   );
 }
@@ -218,7 +246,7 @@ function ResultsTable({ rows, label, now }: { rows: LatestResult[]; label: strin
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ result, verdict, run }, index) => (
+          {rows.map(({ result, verdict, run, rebuiltBy }, index) => (
             <tr key={`${run.run_id}:${testKey(result)}:${index}`} className={DATA_TABLE.row}>
               <td className={DATA_TABLE.td}>
                 <VerdictPill verdict={verdict} />
@@ -234,6 +262,7 @@ function ResultsTable({ rows, label, now }: { rows: LatestResult[]; label: strin
               <td className={`${DATA_TABLE.td} font-mono text-xs`}>
                 <CustodyLink subject={run.run_id} clip />
                 <div className="text-muted">{formatInstant(run.started_at, now)}</div>
+                <OlderMark rebuiltBy={rebuiltBy} now={now} />
               </td>
             </tr>
           ))}
@@ -253,7 +282,8 @@ function ByModel({ latest, now }: { latest: LatestResult[]; now?: number }) {
   const models = [...byModel].map(([model, rows]) => {
     const worst = rows.reduce((w, r) => (VERDICT_RANK[r.verdict] < VERDICT_RANK[w] ? r.verdict : w), "passed" as TestVerdict);
     const newest = rows.reduce((n, r) => (r.run.started_at > n ? r.run.started_at : n), rows[0].run.started_at);
-    return { model, rows, worst, newest };
+    const rebuiltBy = rows.find((r) => r.rebuiltBy !== null)?.rebuiltBy ?? null;
+    return { model, rows, worst, newest, rebuiltBy };
   });
   models.sort((a, b) => VERDICT_RANK[a.worst] - VERDICT_RANK[b.worst] || a.model.localeCompare(b.model));
   return (
@@ -269,7 +299,7 @@ function ByModel({ latest, now }: { latest: LatestResult[]; now?: number }) {
           </tr>
         </thead>
         <tbody>
-          {models.map(({ model, rows, worst, newest }) => (
+          {models.map(({ model, rows, worst, newest, rebuiltBy }) => (
             <tr key={model} className={DATA_TABLE.row}>
               <td className={`${DATA_TABLE.td} font-mono`}>{model}</td>
               <td className={`${DATA_TABLE.td} tabular-nums`}>
@@ -278,7 +308,10 @@ function ByModel({ latest, now }: { latest: LatestResult[]; now?: number }) {
               <td className={DATA_TABLE.td}>
                 <VerdictPill verdict={worst} />
               </td>
-              <td className={DATA_TABLE.td}>{formatInstant(newest, now)}</td>
+              <td className={DATA_TABLE.td}>
+                {formatInstant(newest, now)}
+                <OlderMark rebuiltBy={rebuiltBy} now={now} />
+              </td>
             </tr>
           ))}
         </tbody>

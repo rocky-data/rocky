@@ -119,6 +119,56 @@ describe("RunsScreen", () => {
     expect(within(panel).getByRole("img", { name: /command that started it is not known/ })).toBeInTheDocument();
   });
 
+  it.each([
+    ["shadow", /shadow schema or suffix/],
+    ["unrecorded", /no scope/],
+  ] as const)("shows a %s run's command as a dash with its reason", async (scope, reason) => {
+    const output: HistoryOutput = { ...HISTORY, runs: [run({ run_id: "run-s", run_scope: scope })] };
+    render(<RunsScreen load={async () => output} now={NOW} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open run run-s" }));
+    const panel = screen.getByRole("complementary", { name: "Run details" });
+    expect(within(panel).queryByText(/^rocky run/)).toBeNull();
+    expect(within(panel).getByRole("img", { name: reason })).toBeInTheDocument();
+  });
+
+  it("says the counts take in every scope, and tags each run that needs a look with its own", async () => {
+    const output: HistoryOutput = {
+      ...HISTORY,
+      runs: [...HISTORY.runs, run({ run_id: "run-sh", status: "Failure", run_scope: "shadow", started_at: "2026-11-25T22:01:00Z" })],
+    };
+    render(<RunsScreen load={async () => output} now={NOW} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("The counts include every scope: production, shadow and branch runs.");
+    const look = within(screen.getByRole("region", { name: "Needs a look" })).getAllByRole("listitem");
+    expect(look).toHaveLength(3);
+    expect(look[2]).toHaveTextContent("shadow");
+    expect(look[0]).not.toHaveTextContent("shadow");
+  });
+
+  it("is green only when some run succeeded", async () => {
+    const skipped: HistoryOutput = { ...HISTORY, runs: [run({ run_id: "run-k", status: "SkippedIdempotent" })] };
+    render(<RunsScreen load={async () => skipped} now={NOW} />);
+    expect(await screen.findByRole("status")).toHaveAttribute("data-tone", "none");
+  });
+
+  it("reads /runs over the real loader with no warehouse consent header", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, headers: init.headers as Record<string, string> });
+        return new Response(JSON.stringify(HISTORY), { status: 200 });
+      }),
+    );
+    try {
+      render(<RunsScreen now={NOW} />);
+      await screen.findByRole("table", { name: "Runs" });
+      expect(calls.map((c) => c.url)).toEqual(["/api/v1/runs"]);
+      expect(Object.keys(calls[0].headers).map((h) => h.toLowerCase())).not.toContain("x-rocky-allow-warehouse");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("draws no Run or Re-run button: this screen writes nothing", async () => {
     render(<RunsScreen load={async () => HISTORY} now={NOW} />);
     await screen.findByRole("table", { name: "Runs" });
@@ -165,11 +215,16 @@ describe("scopeTag and rerunCommand", () => {
     expect(scopeTag(run({ run_scope: undefined, rocky_branch: "b1" }))).toBe("branch b1");
   });
 
-  it("repeats the scope a run wrote to", () => {
-    expect(rerunCommand(run({ run_scope: "shadow" }))).toBe("rocky run --pipeline ingest --shadow");
-    expect(rerunCommand(run({ run_scope: "branch", rocky_branch: "feat" }))).toBe(
-      "rocky run --pipeline ingest --branch feat",
-    );
-    expect(rerunCommand(run({ pipeline: null }))).toBeNull();
+  it("gives a command only for a production or a named-branch run", () => {
+    expect(rerunCommand(run({ run_scope: "production" }))).toEqual({ command: "rocky run --pipeline ingest" });
+    expect(rerunCommand(run({ run_scope: "branch", rocky_branch: "feat" }))).toEqual({
+      command: "rocky run --pipeline ingest --branch feat",
+    });
+    // The route does not carry a shadow run's schema or suffix.
+    expect(rerunCommand(run({ run_scope: "shadow" }))).toEqual({ reason: expect.stringMatching(/shadow schema or suffix/) });
+    // A run with no recorded scope may not have written to production.
+    expect(rerunCommand(run({ run_scope: "unrecorded" }))).toEqual({ reason: expect.stringMatching(/no scope/) });
+    expect(rerunCommand(run({ run_scope: "branch", rocky_branch: null }))).toHaveProperty("reason");
+    expect(rerunCommand(run({ pipeline: null }))).toHaveProperty("reason");
   });
 });

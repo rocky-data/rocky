@@ -84,6 +84,8 @@ describe("CatalogScreen", () => {
     const second = within(table).getAllByRole("row")[2];
     expect(within(second).getByRole("img", { name: /declares no group or owner/ })).toBeInTheDocument();
     expect(screen.getByText(/2 shadow or branch runs were left out/)).toBeInTheDocument();
+    // The engine read only the newest runs: 5 production + 2 left out.
+    expect(within(second).getByRole("img", { name: /no successful production run of this asset in the newest 7 runs read/ })).toBeInTheDocument();
   });
 
   it("says the build time is unknown when the run history was not read, not that it never ran", async () => {

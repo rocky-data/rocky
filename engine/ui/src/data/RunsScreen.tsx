@@ -67,16 +67,37 @@ export function scopeTag(run: RunHistoryRecord): string | null {
   }
 }
 
+export type RerunCommand = { command: string } | { reason: string };
+
 /**
- * The command that runs this run's pipeline again, or `null` when the run
- * recorded no pipeline: then the command that started it is not known.
+ * The command that runs this run's pipeline again, for a production or a
+ * named-branch run only. The route sends a shadow run's scope kind but not its
+ * `--shadow-schema` or `--shadow-suffix`, so plain `--shadow` could write to
+ * another place; a run with no recorded scope may not have written to
+ * production. Neither gets a command, and the reason says why.
  */
-export function rerunCommand(run: RunHistoryRecord): string | null {
-  if (!run.pipeline) return null;
-  const parts = ["rocky run", `--pipeline ${run.pipeline}`];
-  if (run.rocky_branch) parts.push(`--branch ${run.rocky_branch}`);
-  else if (run.run_scope === "shadow") parts.push("--shadow");
-  return parts.join(" ");
+export function rerunCommand(run: RunHistoryRecord): RerunCommand {
+  if (!run.pipeline) return { reason: `${NO_PIPELINE}, so the command that started it is not known` };
+  const base = `rocky run --pipeline ${run.pipeline}`;
+  const scope: string | undefined = run.run_scope;
+  switch (scope) {
+    case "production":
+      return { command: base };
+    case "branch":
+      return run.rocky_branch
+        ? { command: `${base} --branch ${run.rocky_branch}` }
+        : { reason: "this branch run recorded no branch name, so the command is not known" };
+    case "shadow":
+      return {
+        reason: "the run history records a shadow run's scope but not its shadow schema or suffix, so the exact command is not known",
+      };
+    case "unrecorded":
+      return { reason: "this run recorded no scope, so where it wrote, and the command, are not known" };
+    case undefined:
+      return run.rocky_branch ? { command: `${base} --branch ${run.rocky_branch}` } : { command: base };
+    default:
+      return { reason: `this run's scope (${scope}) is not one this page knows, so the command is not known` };
+  }
 }
 
 /** The models of a run, the ones that did not succeed first. */
@@ -123,7 +144,8 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
   const needsLook = runs.filter((run) => (runBucket(run.status) === "failed" || runBucket(run.status) === "partly_failed"));
   // As the Inbox counts them: a run recorded before runs carried a scope counts as production.
   const elsewhere = runs.filter((run) => !countsAsProduction(run)).length;
-  const tone: DataTone = counts.failed > 0 ? "fail" : counts.partly_failed > 0 ? "warn" : "ok";
+  const tone: DataTone =
+    counts.failed > 0 ? "fail" : counts.partly_failed > 0 ? "warn" : counts.succeeded > 0 ? "ok" : "none";
   const extra = [
     counts.skipped > 0 ? `, ${counts.skipped} skipped` : "",
     counts.other > 0 ? `, ${counts.other} with another status` : "",
@@ -132,7 +154,7 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
   return (
     <div className="space-y-6">
       <StatusSentence tone={tone}>
-        {`Of the last ${runs.length} ${runs.length === 1 ? "run" : "runs"}${runs.length < RUNS_ROUTE_CAP ? " (all that are recorded)" : ""}: ${counts.succeeded} succeeded, ${counts.partly_failed} partly failed, ${counts.failed} failed${extra}.`}
+        {`Of the last ${runs.length} ${runs.length === 1 ? "run" : "runs"}${runs.length < RUNS_ROUTE_CAP ? " (all that are recorded)" : ""}: ${counts.succeeded} succeeded, ${counts.partly_failed} partly failed, ${counts.failed} failed${extra}. The counts include every scope: production, shadow and branch runs.`}
       </StatusSentence>
       <Unrecorded runs={unrecorded} />
 
@@ -147,6 +169,7 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
                   {BUCKET_LABEL[runBucket(run.status)]}
                 </span>
                 <span className="text-ink">{run.pipeline ?? <Missing reason={NO_PIPELINE} />}</span>
+                <ScopeChip run={run} />
                 <span className="text-muted">
                   {plural(run.models.filter((m) => !modelOk(m.status)).length, "model", "models")} not ok
                 </span>
@@ -188,7 +211,6 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
               <tbody>
                 {runs.map((run) => {
                   const bucket = runBucket(run.status);
-                  const tag = scopeTag(run);
                   const notOk = run.models.filter((m) => !modelOk(m.status)).length;
                   return (
                     <tr key={run.run_id} data-selected={run.run_id === selected || undefined} className={`${DATA_TABLE.row} ${run.run_id === selected ? "bg-hover" : ""}`}>
@@ -198,9 +220,7 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
                       <td className={DATA_TABLE.td}>
                         <div className="flex flex-wrap items-center gap-2">
                           <span>{run.pipeline ?? <Missing reason={NO_PIPELINE} />}</span>
-                          {tag !== null && (
-                            <span className="rounded-chip border border-line px-1.5 py-0.5 text-xs text-ink-2">{tag}</span>
-                          )}
+                          <ScopeChip run={run} />
                         </div>
                         <button
                           type="button"
@@ -229,6 +249,13 @@ function RunsBody({ output, now }: { output: HistoryOutput; now?: number }) {
       </div>
     </div>
   );
+}
+
+/** Where a run wrote, as a chip; nothing for a production run. */
+function ScopeChip({ run }: { run: RunHistoryRecord }) {
+  const tag = scopeTag(run);
+  if (tag === null) return null;
+  return <span className="rounded-chip border border-line px-1.5 py-0.5 text-xs text-ink-2">{tag}</span>;
 }
 
 /** Runs that started but left no record: the list above is not the whole history. */
@@ -318,12 +345,12 @@ function RunPanel({ run, now, onClose }: { run: RunHistoryRecord; now?: number; 
 
       <div className="space-y-1">
         <p className="text-xs text-muted">Run this pipeline again from a terminal:</p>
-        {command === null ? (
+        {"reason" in command ? (
           <p className="text-sm">
-            <Missing reason={`${NO_PIPELINE}, so the command that started it is not known`} />
+            <Missing reason={command.reason} />
           </p>
         ) : (
-          <CommandBlock command={command} />
+          <CommandBlock command={command.command} />
         )}
       </div>
     </aside>

@@ -25,6 +25,7 @@ import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
 import { modelFromSearch } from "../router";
+import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
 import { type Resource, useResource } from "./useResource";
@@ -130,9 +131,26 @@ export function EstateScreen({
   // An open model the server no longer compiles closes: its node is now
   // drawn as having no detail, and the pane would contradict it.
   const shown = selected !== null && (compiled === "unknown" || compiled.has(selected)) ? selected : null;
+  // A model named by a link that the compile does not hold: said, not dropped.
+  const [notFound, setNotFound] = useState<string | null>(null);
   useEffect(() => {
-    if (selected !== null && shown === null) setSelected(null);
+    if (selected !== null && shown === null) {
+      setNotFound(selected);
+      setSelected(null);
+    }
   }, [selected, shown]);
+  const select = (model: string | null) => {
+    setNotFound(null);
+    setSelected(model);
+  };
+
+  // The address names the open model, so a reload or a shared link opens it
+  // again, and a closed one is not reopened by Back. `replaceState`: opening a
+  // model is not a navigation.
+  useEffect(() => {
+    const next = modelQueryFor(window.location.search, selected);
+    if (next !== null) window.history.replaceState(window.history.state, "", `${window.location.pathname}${next}`);
+  }, [selected]);
 
   const planReason = planUnavailable(project.kind === "ready" ? project.value : null);
 
@@ -165,7 +183,13 @@ export function EstateScreen({
           {(value) => (
             <div className={shown ? "grid gap-4 lg:grid-cols-[1fr_360px]" : ""}>
               <div>
-                <DagPanel dag={value} compiled={compiled} onSelect={setSelected} />
+                {notFound !== null && (
+                  <p role="status" className="mb-2 rounded-md border border-warn bg-warn-soft px-3 py-2 text-sm text-warn-ink">
+                    No compiled model is named <span className="font-mono">{notFound}</span>. The link may name a model
+                    that was renamed, removed, or not compiled yet.
+                  </p>
+                )}
+                <DagPanel dag={value} compiled={compiled} onSelect={select} />
                 <UnknownCompile models={models} />
               </div>
               {shown && (
@@ -176,7 +200,7 @@ export function EstateScreen({
                   runs={runs}
                   replayCheck={loaders.replayCheck}
                   recipeHistory={loaders.recipeHistory}
-                  onClose={() => setSelected(null)}
+                  onClose={() => select(null)}
                   actions={
                     <ProjectActions
                       model={shown}

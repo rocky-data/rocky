@@ -106,6 +106,46 @@ describe("Quality: Tests", () => {
     expect(within(card("Passed")).getByText("1 of 2")).toBeInTheDocument();
   });
 
+  it("marks a result older than its model's newest production run", async () => {
+    const rebuilt: HistoryOutput = {
+      ...HISTORY,
+      runs: [
+        run({
+          run_id: "run-build",
+          started_at: "2026-11-25T22:30:00Z",
+          models: [{ model_name: "orders", status: "success", duration_ms: 1 }],
+        }),
+        ...HISTORY.runs,
+      ],
+    };
+    render(<QualityScreen loadRuns={async () => rebuilt} now={NOW} />);
+    const byModel = await screen.findByRole("table", { name: "Tests by model" });
+    const orders = within(byModel).getAllByRole("row").find((r) => r.textContent?.startsWith("orders"));
+    expect(orders).toHaveTextContent("older: built again");
+    const fct = within(byModel).getAllByRole("row").find((r) => r.textContent?.startsWith("fct_orders"));
+    expect(fct).not.toHaveTextContent("older");
+    expect(screen.getByText(/1 result is older than its model's newest run/)).toBeInTheDocument();
+  });
+
+  it("reads the Tests tab's runs with no warehouse consent header", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, headers: init.headers as Record<string, string> });
+        return new Response(JSON.stringify(HISTORY), { status: 200 });
+      }),
+    );
+    try {
+      render(<QualityScreen now={NOW} />);
+      await screen.findByRole("table", { name: "Tests by model" });
+      expect(calls.map((c) => c.url)).toEqual(["/api/v1/runs"]);
+      expect(Object.keys(calls[0].headers).map((h) => h.toLowerCase())).not.toContain("x-rocky-allow-warehouse");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("puts failures first, then warnings, then could-not-run, each with its run linked", async () => {
     render(<QualityScreen loadRuns={async () => HISTORY} now={NOW} />);
     const table = await screen.findByRole("table", { name: "Needs a look" });

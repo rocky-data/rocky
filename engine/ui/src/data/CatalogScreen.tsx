@@ -77,10 +77,13 @@ function CatalogBody({ output, now }: { output: CatalogOutput; now?: number }) {
   const high = edges.filter((e) => e.confidence === "High").length;
   const shown = assets.filter((a) => matchesFilter(a, filter));
   // Without the run history the build times are unknown, not absent.
-  const historyRead = output.run_scope != null;
-  const builtReason = historyRead
-    ? "no successful production run of this asset is recorded"
-    : "the run history could not be read, so the last build is not known";
+  // The engine reads only the newest runs, so "never built" is not known.
+  const scope = output.run_scope;
+  const runsRead = scope == null ? 0 : scope.production_runs + scope.unrecorded_runs + scope.excluded_runs;
+  const builtReason =
+    scope == null
+      ? "the run history could not be read, so the last build is not known"
+      : `no successful production run of this asset in the newest ${plural(runsRead, "run", "runs")} read`;
 
   return (
     <div className="space-y-6">
