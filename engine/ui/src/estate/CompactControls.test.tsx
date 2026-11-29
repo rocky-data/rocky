@@ -51,7 +51,7 @@ function fakeJobs(answers: Partial<Record<JobKind, JobStatus>>) {
       if (answer === undefined) throw new Error(`no answer for ${jobId}`);
       return answer;
     }),
-    cancel: vi.fn(async (jobId: string) => ({ job_id: jobId, signal: "terminate" as const })),
+    cancel: vi.fn(async (jobId: string) => ({ job_id: jobId, signal: "terminate" as const, terminates_delivered: 1 })),
   };
   return { client, submitted };
 }

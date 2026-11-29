@@ -95,6 +95,8 @@ Read routes return the same payloads as the matching CLI command, byte for byte.
 | `GET /api/v1/lint` | `rocky lint --output json` | Never `--fix`. It lints every pipeline's models directory. File paths are relative to the project root. |
 | `GET /api/v1/doctor` | `rocky doctor --check-set local --output json` | It runs the local checks only (`config`, `state`, `state_schema`, `adapters`, `pipelines`, `state_sync`, `scheduler`, `spool`). It skips `state_rw`, `state_concurrency` and `auth`, so it makes no network or warehouse call. A store another process holds is a `warning` check, never a `503`. An invalid `rocky.toml` is a `critical` check in a `200` answer, with no quoted TOML source line and paths relative to the project root. It creates no file. When a pipeline has a `[schedule]`, the `scheduler` check tries `.rocky/tick.lock` for an instant, so a `rocky tick` at that moment skips once. |
 | `GET /api/v1/policy` | `rocky policy show --output json` | See below |
+| `GET /api/v1/freshness` (`?pipeline=`) | `rocky freshness --output json` | `checked_at`. Error messages are fixed text with no warehouse error, paths are cut, and it creates no DuckDB file. A busy state store is `503 engine_busy`. See below. |
+| `GET /api/v1/estimate` (`?model=`, `?pipeline=`) | `rocky estimate --output json` | `raw_explain` is empty, `explain_failed` reasons are fixed text, and it creates no DuckDB file. See below. |
 
 To approve a plan, use `POST /api/v1/jobs/approve` or `rocky review <plan-id> --approve`.
 
@@ -131,6 +133,18 @@ A sample that cannot be masked is refused. Rocky can express a mask on Databrick
 
 Ad-hoc SQL is not exposed over HTTP. The CLI's `--sql-file` has no route.
 
+`GET /api/v1/estimate` runs `EXPLAIN` for the project's transformation models, or for `?model=` only. `GET /api/v1/freshness` runs one `MAX(..)` query per declared check. Both query the warehouse, so they carry the sample route's bounds:
+
+- **Consent, per request.** If any adapter the call can query is remote, send `X-Rocky-Allow-Warehouse: true`. Without it the answer is `403 warehouse_gated`, before any adapter is built. A DuckDB adapter needs none. For freshness this covers each pipeline's target adapter and each model's `adapter` override.
+- **A timeout, and one at a time.** The call gets 30 seconds. After that the answer is `504`, never a partial report. The statement in flight runs to its end and no further one starts. It keeps the one warehouse-read lane until then, shared with the sample route. A second call gets `503 engine_busy` with a `Retry-After`.
+- **No writes.** A DuckDB database is opened read-only. A database file that does not exist is `409 warehouse_unavailable` and is not created. An adapter with `[[adapter.<name>.attach]]` catalogs is refused the same way, because attaching can create files.
+- **Only the database itself, without the header.** Without `X-Rocky-Allow-Warehouse: true`, DuckDB reads only the database file. A view over a local file or a URL fails, and so does a query that needs a DuckDB extension other than `icu` and `json`, which a read without consent does not load. Rocky never installs an extension for this read, and loads those two only if they are already on the server. The failed check or `explain_failed` entry says why and tells you to send the header. With the header, DuckDB reads as `rocky freshness` and `rocky estimate` do on the command line.
+- **No caching.** The response carries `Cache-Control: no-store`.
+
+`EXPLAIN` covers one statement. A model whose SQL is more than one statement, or cannot be parsed to prove it is one, is listed in `skipped` with the reason. On DuckDB, `EXPLAIN` covers the query over the model's input, not the write, because the database is read-only. A model whose `EXPLAIN` failed is listed in `explain_failed`. An empty `estimates` list always comes with a `message`.
+
+`GET /api/v1/runs` also carries each run's `test_results`: one entry per declared test the run evaluated, passes included. A run with no `test_results` has no test evidence. The record does not say why: `tests_on_run` was off, the built models declare no tests, or the run stopped first. The route replaces the `detail` of a test that could not run with fixed text.
+
 ### Mutations are jobs you poll
 
 A mutating route does not block. You submit the work, get an id back, and poll for the result:
@@ -155,6 +169,8 @@ A mutating route does not block. You submit the work, get an id back, and poll f
 ```
 
 The polled result is the same payload the CLI would have produced. A submitted job becomes `running` right away. The schema also declares `queued`, but this server never uses it. Poll until the state is `succeeded`, `failed` or `cancelled`.
+
+`GET /api/v1/jobs` lists the jobs the server knows, newest `submitted_at` first: every job in flight, and the 50 newest finished ones. A job in flight is never cut. The body is `{"jobs": [...], "complete": true}`, and each entry is what `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A read-only token can read it. A `rocky run` holds the state store for its whole run. While another process holds it, the list answers from the server's memory with `"complete": false`: every job this server process can cancel is listed, and any other job is unknown. Never read `"complete": false` as "no other jobs". A record that cannot be decoded is left out of the list, with a warning in the server log, and the list then says `"complete": false` too. While this server process runs a job, its entry, and its `GET /api/v1/jobs/{id}`, carry `terminates_delivered`: how many SIGTERMs have been delivered to it. A job without that field cannot be cancelled here.
 
 The routes `/jobs/promote`, `/jobs/compact` and `/jobs/diff` are not in the diagram. They plan or read, and mutate nothing. Every route validates its body first and answers `400 bad_request` before the job starts, or before it takes the lock. A field no job takes answers `400` on every route; it is never ignored. All sit behind the same write gate as `run`: a read-only token gets `403`.
 
@@ -197,7 +213,7 @@ A plan it cannot read goes on to the child, which fails on it. `/jobs/apply` and
 
 **Approver identity.** An approval records the approver as `<server git email> (http_api)`: the channel, not the person. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. The ledger row names the server's principal id, read from `ROCKY_PRINCIPAL_ID` in the server's environment (else `unnamed`; a `--principal-id` flag on `rocky serve` does not reach the job).
 
-`POST /api/v1/jobs/{id}/cancel` stops a job this server process started. It takes no body. The first request sends the job's process group `SIGTERM` and answers `202 {"job_id": ..., "signal": "terminate"}`. A run of a replication pipeline handles it like Ctrl-C: it finishes the copies in flight, saves their state and exits. Other jobs stop at once. The second request sends `SIGTERM` again and also answers `"signal": "terminate"`. A run takes it as a forced exit: it cancels the warehouse statements it still waits on, then exits. If the job is still running 15 seconds later, the server sends `SIGKILL`. A third request sends `SIGKILL` at once and answers `"signal": "kill"`. On Windows every request kills the job. The route answers `202` only after the signal reached the job. The job then ends `cancelled`, or `succeeded` if it still exits 0. It keeps the mutation lane until its subprocess has exited. Errors:
+`POST /api/v1/jobs/{id}/cancel` stops a job this server process started. It takes no body. The first request sends the job's process group `SIGTERM` and answers `202 {"job_id": ..., "signal": "terminate", "terminates_delivered": 1}`. `terminates_delivered` is the server's own count of SIGTERMs delivered to the job, this one included. A run of a replication pipeline handles it like Ctrl-C: it finishes the copies in flight, saves their state and exits. Other jobs stop at once. The second request sends `SIGTERM` again and also answers `"signal": "terminate"`. A run takes it as a forced exit: it cancels the warehouse statements it still waits on, then exits. If the job is still running 15 seconds later, the server sends `SIGKILL`. A third request sends `SIGKILL` at once and answers `"signal": "kill"`. On Windows every request kills the job. The route answers `202` only after the signal reached the job. The job then ends `cancelled`, or `succeeded` if it still exits 0. It keeps the mutation lane until its subprocess has exited. Errors:
 
 | Status | When |
 |---|---|

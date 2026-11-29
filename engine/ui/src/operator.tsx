@@ -99,7 +99,7 @@ export function OperatorBanner({ access, jobs }: { access: WriteAccess; jobs?: R
   );
 }
 
-export type { CancelSignal, CancelView, JobClient, JobView } from "./jobs/store";
+export type { CancelAnswer, CancelSignal, CancelView, JobClient, JobView } from "./jobs/store";
 export { JOB_POLL_MS, defaultJobClient } from "./jobs/store";
 
 /** The cancel control `useJob` hands to `JobLine`. */

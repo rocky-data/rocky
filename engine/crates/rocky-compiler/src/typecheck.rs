@@ -19,7 +19,7 @@ use sqlparser::parser::Parser;
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
     Diagnostic, E001, E020, E021, E022, E023, E024, E025, E026, E035, E037, E046, I001, I002,
-    SourceSpan, W001, W002, W004, W005, W006, W046, W056,
+    SourceSpan, W001, W002, W004, W005, W006, W046, W056, W072,
 };
 use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
 use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
@@ -1064,6 +1064,13 @@ fn compute_model_typecheck(
         // E071: set-operation branches with different column counts.
         diagnostics.extend(crate::set_operation::check_set_operation_widths(
             model_name, &model.sql,
+        ));
+        // W072: set-operation branch types with no common supertype.
+        diagnostics.extend(check_set_branch_types(
+            model_name,
+            &model.sql,
+            &|name| relations.get(model_name, name),
+            target,
         ));
         // E029: a bare column name two joined relations both provably have.
         diagnostics.extend(crate::ambiguous::check_ambiguous_columns(
@@ -4696,6 +4703,10 @@ pub(crate) struct SelectInference {
     /// own way, so such a name says nothing about a real column of that
     /// name.
     synthesized_names: HashSet<usize>,
+    /// Outputs whose projection is a quoted string literal (`'2024-01-01'`),
+    /// looking through parentheses. A warehouse casts such a branch of a set
+    /// operation to the other branches' type, so `W072` does not judge it.
+    string_literal_outputs: HashSet<usize>,
     /// The query is a `UNION` / `INTERSECT` / `EXCEPT`: its columns combine
     /// every branch, while lineage reads only the first (#2303).
     set_operation: bool,
@@ -4711,6 +4722,9 @@ pub(crate) struct SelectInference {
 struct SetBranches {
     /// The type of each branch, in order.
     types: Vec<RockyType>,
+    /// For each branch, in the same order: whether it is a quoted string
+    /// literal.
+    literals: Vec<bool>,
     /// Whether any branch is nullable, before the over-cap bit is added.
     nullable: bool,
 }
@@ -4745,6 +4759,9 @@ impl SelectInference {
         // from it.
         if is_cast_expr(expr) {
             self.cast_outputs.insert(self.columns.len());
+        }
+        if is_string_literal(expr) {
+            self.string_literal_outputs.insert(self.columns.len());
         }
 
         self.columns.push(TypedColumn {
@@ -5221,9 +5238,20 @@ fn combine_set_operation(
         // A set over 38 digits is `Unknown` and nullable (ADR-TYPES §1):
         // the warehouse casts every branch to one type, and a value that
         // does not fit can overflow to NULL with ANSI mode off.
-        let mut branches = set_branches_of(&left.set_branches, index, l);
-        let right_branches = set_branches_of(&right.set_branches, index, r);
+        let mut branches = set_branches_of(
+            &left.set_branches,
+            index,
+            l,
+            left.string_literal_outputs.contains(&index),
+        );
+        let right_branches = set_branches_of(
+            &right.set_branches,
+            index,
+            r,
+            right.string_literal_outputs.contains(&index),
+        );
         branches.types.extend(right_branches.types);
+        branches.literals.extend(right_branches.literals);
         branches.nullable |= right_branches.nullable;
         let inferred = common_supertype_of(&branches.types);
         let data_type = inferred.ty;
@@ -5258,6 +5286,9 @@ fn combine_set_operation(
         coalesce_outputs: HashSet::new(),
         exact_null_outputs: HashSet::new(),
         synthesized_names: std::mem::take(&mut left.synthesized_names),
+        // A combined column is not a literal; its branches keep their own
+        // bit in `set_branches`.
+        string_literal_outputs: HashSet::new(),
         set_operation: true,
         set_branches,
     })
@@ -5265,11 +5296,129 @@ fn combine_set_operation(
 
 /// The branches behind column `index` of one side of a set operation: the
 /// side's own branches when it is a set operation, else the column alone.
-fn set_branches_of(sides: &[SetBranches], index: usize, column: &TypedColumn) -> SetBranches {
+/// `W072`: a column of the model's set operation whose branch types have no
+/// common supertype (#2661), such as `INTEGER` with `VARCHAR`.
+///
+/// DuckDB casts such branches and runs the query; other warehouses may refuse
+/// it or fail on a value at run time. So it is a warning on every dialect.
+/// A branch of `Unknown` type leaves the column unchecked. A set of numeric
+/// types is not reported: every warehouse has a numeric type for it, even
+/// where [`common_supertype_of`] has none (a float with a decimal). Only the
+/// model's own query body is read, through nested set operations; a set
+/// operation inside a CTE or a subquery is not checked.
+fn check_set_branch_types<'a>(
+    model_name: &str,
+    sql: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
+    target: &OperandTarget,
+) -> Vec<Diagnostic> {
+    let lower = sql.to_ascii_lowercase();
+    if !["union", "intersect", "except", "minus"]
+        .iter()
+        .any(|op| lower.contains(op))
+    {
+        return Vec::new();
+    }
+    let Ok(inferred) = infer_select_types_with_lookup(sql, lookup, target) else {
+        return Vec::new();
+    };
+    if !inferred.set_operation {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
+        // A quoted string literal branch with date, timestamp or string
+        // branches is cast to their type by every warehouse: judge only the
+        // rest. With any other type (`x UNION ALL 'N/A'`), it is a string.
+        let string_or_temporal = |t: &RockyType| {
+            matches!(
+                t,
+                RockyType::String
+                    | RockyType::Date
+                    | RockyType::Timestamp
+                    | RockyType::TimestampNtz
+            )
+        };
+        let others_cast_a_literal = branches
+            .types
+            .iter()
+            .zip(&branches.literals)
+            .all(|(ty, literal)| *literal || string_or_temporal(ty));
+        let judged: Vec<RockyType> = branches
+            .types
+            .iter()
+            .zip(&branches.literals)
+            .filter(|(_, literal)| !(others_cast_a_literal && **literal))
+            .map(|(ty, _)| ty.clone())
+            .collect();
+        if !set_branch_types_conflict(&judged) {
+            continue;
+        }
+        let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
+        out.push(Diagnostic::warning(
+            W072,
+            model_name,
+            format!(
+                "the branches of this set operation give column `{}` the types {}, \
+                 which have no common type. DuckDB casts them; another warehouse \
+                 may refuse the query or fail on a value. Cast the branches to one type",
+                column.name,
+                types.join(", ")
+            ),
+        ));
+    }
+    out
+}
+
+/// Whether a set-operation column's branch types have no common supertype,
+/// with every branch typed and not all of them numeric.
+///
+/// Fewer than two branches (the rest were string literals) is not a
+/// conflict. Also exempt: a set with a `VARIANT` branch, and a set whose
+/// branches are all the same composite kind (`ARRAY`, `MAP`, `STRUCT`),
+/// whose element types Rocky does not unify.
+fn set_branch_types_conflict(types: &[RockyType]) -> bool {
+    if types.len() < 2
+        || types.contains(&RockyType::Unknown)
+        || types.iter().all(RockyType::is_numeric)
+        || types.contains(&RockyType::Variant)
+    {
+        return false;
+    }
+    if types.iter().all(|t| matches!(t, RockyType::Array(_)))
+        || types.iter().all(|t| matches!(t, RockyType::Map(..)))
+        || types.iter().all(|t| matches!(t, RockyType::Struct(_)))
+    {
+        return false;
+    }
+    let inferred = common_supertype_of(types);
+    inferred.ty == RockyType::Unknown && !inferred.over_cap
+}
+
+fn set_branches_of(
+    sides: &[SetBranches],
+    index: usize,
+    column: &TypedColumn,
+    string_literal: bool,
+) -> SetBranches {
     sides.get(index).cloned().unwrap_or_else(|| SetBranches {
         types: vec![column.data_type.clone()],
+        literals: vec![string_literal],
         nullable: column.nullable,
     })
+}
+
+/// Whether `expr` is a quoted string literal, looking through parentheses.
+fn is_string_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_string_literal(inner),
+        Expr::Value(value) => matches!(
+            value.value,
+            sqlparser::ast::Value::SingleQuotedString(_)
+                | sqlparser::ast::Value::DoubleQuotedString(_)
+        ),
+        _ => false,
+    }
 }
 
 /// The type of a set-operation column whose lineage edge saw only the first
@@ -7861,6 +8010,113 @@ mod tests {
         let rows =
             typecheck_over_t_and_u("SELECT CAST(n AS INT) AS c FROM t UNION ALL SELECT x FROM u");
         assert_eq!(rows[0].1, RockyType::Int32, "{rows:?}");
+    }
+
+    /// #2661: set-operation branch types with no common supertype are the
+    /// warning `W072` on every dialect, one per column. Numeric sets, agreeing
+    /// branches and an unknown branch stay silent.
+    #[test]
+    fn set_operation_branch_types_with_no_common_type_warn() {
+        let w072 = |sql: &str, dialect: OperandTarget| -> Vec<Diagnostic> {
+            let schema = || {
+                source_schema(&[
+                    ("x", RockyType::Int32, false),
+                    ("n", RockyType::String, false),
+                    ("f", RockyType::Float64, false),
+                    ("d", RockyType::Date, false),
+                    ("ts", RockyType::Timestamp, false),
+                    (
+                        "dc",
+                        RockyType::Decimal {
+                            precision: 10,
+                            scale: 2,
+                        },
+                        false,
+                    ),
+                    ("arr", RockyType::Array(Box::new(RockyType::Int32)), false),
+                    ("arr64", RockyType::Array(Box::new(RockyType::Int64)), false),
+                    ("s", RockyType::String, false),
+                    ("tsn", RockyType::TimestampNtz, false),
+                ])
+            };
+            let sources = HashMap::from([("t".to_string(), schema()), ("u".to_string(), schema())]);
+            let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            typecheck_project_for_targets(
+                &graph,
+                &sources,
+                &project.models,
+                None,
+                &TargetDialects::uniform(dialect),
+            )
+            .diagnostics
+            .into_iter()
+            .filter(|d| &*d.code == "W072")
+            .collect()
+        };
+        for dialect in [
+            OperandDialect::DuckDb,
+            OperandDialect::BigQuery,
+            OperandDialect::Snowflake,
+        ] {
+            let found = w072(
+                "SELECT x AS c FROM t UNION ALL SELECT n FROM u",
+                Some(dialect).into(),
+            );
+            assert_eq!(found.len(), 1, "{dialect:?}: {found:?}");
+            assert_eq!(
+                found[0].severity,
+                crate::diagnostic::Severity::Warning,
+                "{found:?}"
+            );
+            assert!(found[0].message.contains("`c`"), "{found:?}");
+        }
+        for sql in [
+            // A third branch, through a nested set operation.
+            "SELECT x AS c FROM t UNION ALL (SELECT x FROM u UNION ALL SELECT n FROM u)",
+            "SELECT x AS c, n AS d FROM t INTERSECT SELECT x, x FROM u",
+            // Rocky has no common type for DATE with TIMESTAMP. DuckDB casts
+            // the date; BigQuery coerces a DATE only to DATETIME.
+            "SELECT d AS c FROM t UNION ALL SELECT ts FROM u",
+            // A string literal is not judged, but the other branches are.
+            "SELECT d AS c FROM t UNION ALL SELECT ts FROM u UNION ALL SELECT '2024-01-01' FROM u",
+            // A string column is not a literal: BigQuery refuses DATE with it.
+            "SELECT d AS c FROM t UNION ALL SELECT s FROM u",
+            // A composite with a scalar.
+            "SELECT arr AS c FROM t UNION ALL SELECT n FROM u",
+            // A string literal with an integer is a string.
+            "SELECT x AS c FROM t UNION ALL SELECT 'N/A' FROM u",
+            // A literal inside a right-nested set operation, beside a
+            // conflict in the second column.
+            "SELECT d AS c, x AS e FROM t UNION ALL (SELECT '2024-01-01', s FROM u UNION ALL SELECT d, x FROM u)",
+        ] {
+            assert_eq!(w072(sql, duckdb()).len(), 1, "{sql}");
+        }
+        {
+            let sql = "SELECT d AS c, x AS e FROM t UNION ALL (SELECT '2024-01-01', s FROM u UNION ALL SELECT d, x FROM u)";
+            let found = w072(sql, duckdb());
+            assert!(found[0].message.contains("`e`"), "{found:?}");
+        }
+        for sql in [
+            "SELECT x AS c FROM t UNION ALL SELECT x FROM u",
+            "SELECT x AS c FROM t UNION ALL SELECT f FROM u",
+            // Rocky has no common type for a float with a decimal, but every
+            // warehouse runs it: numeric sets are exempt.
+            "SELECT f AS c FROM t UNION ALL SELECT dc FROM u",
+            // The same composite kind, and a quoted literal with a date.
+            "SELECT arr AS c FROM t UNION ALL SELECT arr64 FROM u",
+            "SELECT d AS c FROM t UNION ALL SELECT '2024-01-01' FROM u",
+            "SELECT d AS c FROM t UNION ALL SELECT ('2024-01-01') FROM u",
+            "SELECT ts AS c FROM t UNION ALL SELECT '2024-01-01 00:00:00' FROM u",
+            "SELECT tsn AS c FROM t UNION ALL SELECT '2024-01-01 00:00:00' FROM u",
+            "SELECT x AS c FROM t UNION ALL SELECT NULL FROM u",
+            "SELECT x AS c FROM t UNION ALL SELECT missing FROM u",
+            "SELECT x AS c FROM t",
+            // Not the model's own body: not checked.
+            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT c FROM w",
+        ] {
+            assert!(w072(sql, duckdb()).is_empty(), "{sql}");
+        }
     }
 
     /// #2304: lineage reads a CTE column as the same-named column of a source

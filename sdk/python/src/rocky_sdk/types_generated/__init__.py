@@ -242,6 +242,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "ImportDbtOutput": ("import_dbt_schema", "ImportDbtOutput"),
     "ImportDbtWarning": ("import_dbt_schema", "ImportDbtWarning"),
     "IncompleteLineageRecord": ("lineage_schema", "IncompleteLineageRecord"),
+    "JobListOutput": ("job_list_schema", "JobListOutput"),
     "JobStatus": ("job_status_schema", "JobStatus"),
     "LineageColumnChange": ("lineage_diff_schema", "LineageColumnChange"),
     "LineageColumnDef": ("lineage_schema", "LineageColumnDef"),
@@ -492,6 +493,7 @@ if TYPE_CHECKING:
     )
     from .column_lineage_schema import ColumnLineageOutput
     from .error_envelope_schema import ErrorEnvelope
+    from .job_list_schema import JobListOutput
     from .job_status_schema import JobStatus
     from .lint_schema import LintCounts, LintFinding, LintOutput
     from .meta_schema import MetaOutput
@@ -983,6 +985,7 @@ __all__ = [
     "ColumnLineageOutput",
     "DocsOutput",
     "ErrorEnvelope",
+    "JobListOutput",
     "JobStatus",
     "LintCounts",
     "LintFinding",

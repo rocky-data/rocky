@@ -1,6 +1,8 @@
 /**
  * The job tray: one card per job this tab started, stacked bottom-right,
- * kept across page changes (design: "Job progress pattern").
+ * kept across page changes (design: "Job progress pattern"). When the page
+ * loads, it reads the engine's job list once (`GET /api/v1/jobs`), so a job
+ * this engine process runs comes back after a reload, with its Cancel step.
  *
  * What the engine can say decides what a card says. `GET /api/v1/jobs/{id}`
  * has the state, the times and the final output, so a card shows how long a
@@ -18,20 +20,40 @@ import { ApiError } from "../api";
 import { failureSummary, useWriteAccess } from "../operator";
 import { navigateTo, usePathname } from "../router";
 import { JobStoreContext } from "./context";
-import { JobStore, UNREACHABLE_AFTER, type JobRecord } from "./store";
+import { JobStore, UNREACHABLE_AFTER, type JobListClient, type JobRecord } from "./store";
 
-/** The shell's job store, for the whole tab. Tests hand one in. */
-export function JobTrayProvider({ store, children }: { store?: JobStore; children: ReactNode }) {
+/**
+ * The shell's job store, for the whole tab. Tests hand one in. `adopt` is
+ * the client the engine's job list is read with, once, as soon as it is
+ * given: the shell gives it when the engine has answered, so the page knows
+ * it has a session. Without it the list is never read.
+ */
+export function JobTrayProvider({
+  store,
+  adopt,
+  children,
+}: {
+  store?: JobStore;
+  adopt?: JobListClient;
+  children: ReactNode;
+}) {
   const [own] = useState(() => store ?? new JobStore());
   useEffect(() => {
     own.revive();
     return () => own.dispose();
   }, [own]);
+  useEffect(() => {
+    if (adopt !== undefined) own.adopt(adopt);
+  }, [own, adopt]);
   return <JobStoreContext.Provider value={own}>{children}</JobStoreContext.Provider>;
 }
 
 function useRecords(store: JobStore): JobRecord[] {
   return useSyncExternalStore(store.subscribe, store.all);
+}
+
+function useListRead(store: JobStore) {
+  return useSyncExternalStore(store.subscribe, store.listRead);
 }
 
 function inFlight(record: JobRecord): boolean {
@@ -68,8 +90,11 @@ function ranFor(record: JobRecord): string | null {
 }
 
 /**
- * "N jobs running", in the top bar while any job this tab started is in
- * flight. Only this tab's: the engine has no list of jobs to read.
+ * "N jobs running", in the top bar while any job the tray follows is in
+ * flight: the jobs this tab started, and the jobs this engine process was
+ * running when the page read its job list. A job another process runs, and
+ * a job started in another tab after that read, are not counted.
+ * If the list could not be read, it says so: no count is not "no jobs".
  */
 export function RunningJobs() {
   const store = useContext(JobStoreContext);
@@ -77,20 +102,42 @@ export function RunningJobs() {
   return <RunningJobsCount store={store} />;
 }
 
+const UNKNOWN_TITLE: Record<"reading" | "partial" | "failed", string> = {
+  reading: "The page is still reading the engine's job list.",
+  partial:
+    "The engine's state store was busy, so the page read only the jobs this engine process runs. Another job may be running.",
+  failed: "The page could not read the engine's job list, so a job that runs now may not show here.",
+};
+
 function RunningJobsCount({ store }: { store: JobStore }) {
   const count = useRecords(store).filter(inFlight).length;
-  if (count === 0) return null;
+  const listRead = useListRead(store);
+  const unknown = listRead === "reading" || listRead === "partial" || listRead === "failed";
+  if (count === 0 && !unknown) return null;
   return (
-    <span
-      role="status"
-      title="Jobs started in this tab. A job started elsewhere is not counted."
-      className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
-    >
-      <span
-        aria-hidden="true"
-        className="size-2.5 animate-spin rounded-full border-2 border-run border-r-transparent"
-      />
-      {count === 1 ? "1 job running" : `${count} jobs running`}
+    <span className="inline-flex items-center gap-2">
+      {count > 0 && (
+        <span
+          role="status"
+          title="Jobs started in this tab, and jobs this engine process was running when the page read its job list. Not counted: jobs another process runs, such as a scheduled run, and jobs started in another tab after that read."
+          className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
+        >
+          <span
+            aria-hidden="true"
+            className="size-2.5 animate-spin rounded-full border-2 border-run border-r-transparent"
+          />
+          {count === 1 ? "1 job running" : `${count} jobs running`}
+        </span>
+      )}
+      {unknown && (
+        <span
+          role="status"
+          title={UNKNOWN_TITLE[listRead]}
+          className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-muted"
+        >
+          {count === 0 ? "Running jobs unknown" : "Other jobs unknown"}
+        </span>
+      )}
     </span>
   );
 }
@@ -283,9 +330,9 @@ function Card({
           </pre>
         </details>
       )}
-      {(running && access.kind === "operator") || (failed && elsewhere) ? (
+      {(running && access.kind === "operator" && record.cancellable) || (failed && elsewhere) ? (
         <div className="flex flex-wrap gap-2 px-4 pb-3.5 pl-13">
-          {running && access.kind === "operator" && (
+          {running && access.kind === "operator" && record.cancellable && (
             <button
               type="button"
               className={CARD_BUTTON}

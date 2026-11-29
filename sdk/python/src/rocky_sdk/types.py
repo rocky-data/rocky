@@ -1578,6 +1578,7 @@ from .types_generated import (  # noqa: E402, F401
     FulfillOutput,
     GcApplyOutput,
     HistoryOutput,
+    JobListOutput,
     JobStatus,
     LineageColumnChange,
     LineageColumnDef,

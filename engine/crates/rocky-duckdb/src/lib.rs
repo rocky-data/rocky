@@ -410,6 +410,53 @@ fn load_icu(conn: &Connection) {
     }
 }
 
+/// The extensions a sealed connection loads from the local directory before
+/// it is sealed, since it can neither install nor autoload one.
+const SEALED_EXTENSIONS: [&str; 2] = ["icu", "json"];
+
+/// The open settings of a sealed connection: DuckDB never installs or
+/// autoloads an extension. Both default on.
+fn sealed_config() -> Result<duckdb::Config, DuckDbError> {
+    Ok(duckdb::Config::default()
+        .enable_autoload_extension(false)?
+        .with("autoinstall_known_extensions", "false")?)
+}
+
+/// Seals a connection opened with [`sealed_config`], before it runs any
+/// other statement.
+///
+/// `icu` and `json` are loaded from the local extension directory only,
+/// never installed; a failure is logged, as in [`load_icu`]. Autoload is
+/// off, so without `json` the `->>` operator and `json_extract` would not
+/// bind at all. A query that needs a missing one fails with DuckDB's "is not
+/// in the catalog, but it exists in the <name> extension". Then external
+/// access is switched off: no statement, a view's body included, can read a
+/// file outside the database or a URL. Last, the configuration is locked,
+/// so no statement can switch autoload or external access back on.
+///
+/// The order matters. With external access off, DuckDB refuses `LOAD`, so
+/// both must load first. Probed on the bundled DuckDB: a view over a CSV
+/// file is refused with "file system operations are disabled by
+/// configuration", and without the lock `SET autoload_known_extensions =
+/// true` succeeds.
+fn seal_connection(conn: &Connection, opts: &ExtensionOptions) -> Result<(), DuckDbError> {
+    if let Some(dir) = opts.configured_directory() {
+        conn.execute_batch(&set_extension_directories_sql(dir))?;
+    }
+    for extension in SEALED_EXTENSIONS {
+        if let Err(err) = conn.execute_batch(&format!("LOAD {extension}")) {
+            warn!(
+                error = %err,
+                extension,
+                "could not load a DuckDB extension from the local directory; a sealed \
+                 connection never installs it"
+            );
+        }
+    }
+    conn.execute_batch("SET enable_external_access = false; SET lock_configuration = true")?;
+    Ok(())
+}
+
 /// DuckDB local connector for testing and development.
 pub struct DuckDbConnector {
     conn: Connection,
@@ -461,6 +508,40 @@ impl DuckDbConnector {
         let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
         let conn = Connection::open_with_flags(path, config)?;
         prepare_extensions(&conn, opts)?;
+        Ok(DuckDbConnector {
+            conn,
+            profile_file: std::cell::RefCell::new(None),
+        })
+    }
+
+    /// Opens an existing database read-only and sealed: no statement can
+    /// reach a file outside the database, the network, or the extension
+    /// repository. See [`seal_connection`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_read_only_with`], or a seal setting was refused.
+    pub fn open_sealed_read_only_with(
+        path: &Path,
+        opts: &ExtensionOptions,
+    ) -> Result<Self, DuckDbError> {
+        let config = sealed_config()?.access_mode(duckdb::AccessMode::ReadOnly)?;
+        let conn = Connection::open_with_flags(path, config)?;
+        seal_connection(&conn, opts)?;
+        Ok(DuckDbConnector {
+            conn,
+            profile_file: std::cell::RefCell::new(None),
+        })
+    }
+
+    /// An in-memory database, sealed as [`Self::open_sealed_read_only_with`].
+    ///
+    /// # Errors
+    ///
+    /// A seal setting was refused.
+    pub fn in_memory_sealed_with(opts: &ExtensionOptions) -> Result<Self, DuckDbError> {
+        let conn = Connection::open_in_memory_with_flags(sealed_config()?)?;
+        seal_connection(&conn, opts)?;
         Ok(DuckDbConnector {
             conn,
             profile_file: std::cell::RefCell::new(None),
@@ -770,6 +851,122 @@ fn counts_changed_rows(sql: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sealed connection reads its own tables, refuses a view over a file
+    /// outside the database and a URL, installs nothing, and cannot unseal
+    /// itself. The plain read-only open reads the same view.
+    #[test]
+    fn a_sealed_connection_reads_only_its_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.csv");
+        std::fs::write(&outside, "a\n7\n").unwrap();
+        let db = dir.path().join("w.duckdb");
+        DuckDbConnector::open(&db)
+            .unwrap()
+            .execute_statement(&format!(
+                "CREATE TABLE t AS SELECT 1 AS a; \
+                 CREATE VIEW v AS SELECT * FROM read_csv({})",
+                sql_literal(&outside.display().to_string())
+            ))
+            .unwrap();
+        let opts = ExtensionOptions::default();
+
+        let open = DuckDbConnector::open_read_only_with(&db, &opts).unwrap();
+        assert_eq!(open.execute_sql("SELECT a FROM v").unwrap().rows.len(), 1);
+        drop(open);
+
+        let sealed = DuckDbConnector::open_sealed_read_only_with(&db, &opts).unwrap();
+        assert_eq!(sealed.execute_sql("SELECT a FROM t").unwrap().rows.len(), 1);
+        let refused = sealed
+            .execute_sql("SELECT a FROM v")
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("disabled by configuration"), "{refused}");
+        let url = sealed
+            .execute_sql("SELECT count(*) FROM 'https://example.invalid/x.parquet'")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !url.contains("HTTP") && !url.contains("hostname"),
+            "a sealed connection tried the network: {url}"
+        );
+        for unseal in [
+            "INSTALL icu",
+            "SET enable_external_access = true",
+            "SET autoload_known_extensions = true",
+            "SET autoinstall_known_extensions = true",
+        ] {
+            assert!(
+                sealed.execute_statement(unseal).is_err(),
+                "a sealed connection ran `{unseal}`"
+            );
+        }
+
+        let memory = DuckDbConnector::in_memory_sealed_with(&opts).unwrap();
+        let refused = memory
+            .execute_sql(&format!(
+                "SELECT * FROM read_csv({})",
+                sql_literal(&outside.display().to_string())
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("disabled by configuration"), "{refused}");
+    }
+
+    /// A sealed connection opens with DuckDB's extension install and autoload
+    /// switched off, and keeps them off. Both default on.
+    #[test]
+    fn a_sealed_connection_never_installs_or_autoloads() {
+        let setting = |conn: &DuckDbConnector, name: &str| -> String {
+            conn.conn
+                .query_row(
+                    &format!("SELECT current_setting('{name}')::VARCHAR"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let plain = DuckDbConnector::in_memory().unwrap();
+        assert_eq!(setting(&plain, "autoinstall_known_extensions"), "true");
+        assert_eq!(setting(&plain, "autoload_known_extensions"), "true");
+        let sealed = DuckDbConnector::in_memory_sealed_with(&ExtensionOptions::default()).unwrap();
+        for name in [
+            "autoinstall_known_extensions",
+            "autoload_known_extensions",
+            "enable_external_access",
+        ] {
+            assert_eq!(setting(&sealed, name), "false", "{name}");
+        }
+    }
+
+    /// A sealed connection still reads JSON: `json` is loaded from the local
+    /// extension directory before the seal. Skipped, and says so, when the
+    /// machine has no local `json` extension for this DuckDB build.
+    #[test]
+    fn a_sealed_connection_reads_a_json_view() {
+        let probe = Connection::open_in_memory().unwrap();
+        if probe
+            .execute_batch("SET autoinstall_known_extensions = false; LOAD json")
+            .is_err()
+        {
+            eprintln!("SKIPPED: no local DuckDB `json` extension on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("w.duckdb");
+        DuckDbConnector::open(&db)
+            .unwrap()
+            .execute_statement(
+                "CREATE TABLE raw AS SELECT '{\"k\": \"v\"}'::JSON AS j; \
+                 CREATE VIEW extracted AS SELECT j->>'k' AS a, json_extract(j, '$.k') AS b FROM raw",
+            )
+            .unwrap();
+        let sealed =
+            DuckDbConnector::open_sealed_read_only_with(&db, &ExtensionOptions::default()).unwrap();
+        let result = sealed.execute_sql("SELECT a, b FROM extracted").unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], serde_json::json!("v"));
+    }
 
     /// DuckDB counts the rows a DML statement changed, including both arms
     /// of a MERGE. Other statements report no count rather than zero.

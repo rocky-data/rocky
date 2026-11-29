@@ -69,6 +69,12 @@ The sidebar shows a badge on Inbox when something waits on you, and on Changes w
 
 The page shows the digest that `rocky brief` prints, for a window you pick (7 days by default). The UI and the CLI use different words: the Inbox is `rocky brief` (it prints "Needs you"), an approval request is an escalation, and an action is a capability. A summary line comes first: decisions waiting, how the runs went, and whether a change freeze or degraded rule is in force. Cards follow. The first lists each change that waits for approval as a row with a **Review change** button. The others are agent activity (with a bar of allowed, needed approval and blocked), runs, agent limits (degraded rules and active change freezes), cost, drift, freshness, quality and the scheduler.
 
+The **Recent runs** card sits below **Waiting on you**. It reads `GET /api/v1/runs`, which returns the newest 50 runs, so it does not use the window you picked. Three tiles count the runs that succeeded, partly failed and failed. Each tile says its window, such as "of the last 50 runs". A skipped tile appears only when some run was skipped.
+
+Below the tiles is one lane per pipeline, with one cell per run, oldest on the left. Green is succeeded, amber is partly failed, red is failed and grey is skipped. Click a cell to open that run's custody chain. Runs that recorded no pipeline (a model-only run, for example) share one lane. **Health by pipeline** shows each pipeline's newest run, one square per model, and names any model that did not succeed.
+
+The page reads the runs once when it opens, and again when you press **Refresh**. It does not poll them, because the route locks the state file for a moment. If the read fails, each tile shows a grey `-`.
+
 ![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a bar over ten agent decisions, five allowed and five that needed approval](/ui-governor-brief.png)
 
 A card says so when its data was not available. A signal the engine could not read shows as a grey `-`, and hovering it gives the reason. It is never shown as zero. A part with nothing in the window says so in its own words, such as "no runs in the window".
@@ -264,7 +270,7 @@ The page never passes `--dry-run`, because that still writes an applicable plan.
 
 ### Jobs in the corner
 
-Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts only the jobs this browser tab started, because the engine has no list of jobs to read.
+Every job the page starts also gets a card in the bottom-right corner. The card stays when you open another screen. While any job runs, the top bar says how many: "1 job running". It counts the jobs this browser tab started, plus the jobs this server process was running when the page read its job list, from `GET /api/v1/jobs`. It does not count a job another process runs, such as a scheduled run, or a job started in another tab after that read. While the page reads the list, or if it cannot, the top bar says "Running jobs unknown", never that no job runs. While a run holds the state store, the server lists only the jobs it can cancel: the page brings those back and the top bar says "Other jobs unknown". After a failed or partial read, the page reads the list again each time a job it follows ends. It never reads the list on a timer.
 
 | The job | Its card |
 |---|---|
@@ -278,7 +284,7 @@ Every job the page starts also gets a card in the bottom-right corner. The card 
 
 A card never starts a write again. A failed apply, approval or change freeze is started again from its own screen, behind that screen's confirm step.
 
-If you leave a screen while its job runs and come back, the screen shows that job, and how it ended. After you have seen the end and left again, the screen starts clean. Reloading the page drops every card, but a running job keeps running.
+If you leave a screen while its job runs and come back, the screen shows that job, and how it ended. After you have seen the end and left again, the screen starts clean. Reloading the page drops the cards of finished jobs. A job that still runs on this server process comes back as a card, named by its kind ("Run", "Apply"), with **Cancel** at the step the engine reached. Its screen does not show it, because the engine does not record which screen started it. A scheduled run gets no card, because Cancel cannot reach it.
 
 The engine reports no progress while a job runs, and keeps no log the page can read. So a card shows neither.
 
@@ -292,7 +298,7 @@ Force stop ─▶ SIGTERM again: cancel warehouse statements, exit  ─▶ SIGKI
 Force stop ─▶ (pressed again) SIGKILL to the job's process group ─▶ the job stops at once
 ```
 
-The job ends `cancelled`, or `succeeded` if it exits 0 anyway. It keeps the write slot until its process has exited. The error codes (`409 job_not_running`, `409 job_not_cancellable`) are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll). What a cancelled job leaves:
+The button follows the engine's own count of delivered SIGTERMs (`terminates_delivered`, in the cancel answer and in each status read), not the presses the page saw. So a lost answer, or a reload, does not put the button a step behind. The job ends `cancelled`, or `succeeded` if it exits 0 anyway. It keeps the write slot until its process has exited. The error codes (`409 job_not_running`, `409 job_not_cancellable`) are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll). What a cancelled job leaves:
 
 - **A run or apply of a replication pipeline, after Cancel**, stops like Ctrl-C. It starts no new table copies, lets the copies in flight finish, saves their watermarks, marks the other tables `Interrupted` and exits `130`. Run history shows a partial failure. `rocky run --resume-latest` copies the rest.
 - **Any other job, after Cancel** (models, a plan, an approval), stops at once. Rocky has no clean-stop step for these yet ([#1606](https://github.com/rocky-data/rocky/issues/1606)). A warehouse statement in flight is cut, and the warehouse keeps or drops it whole. A state write in flight is all or nothing. Models that finished stay built.

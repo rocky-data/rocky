@@ -27,16 +27,17 @@ use crate::output::{
     CompactOutput, CompareOutput, CompileOutput, ComplianceOutput, CostOutput, DagLayersOutput,
     DagOutput, DagRunOutput, DagStatusOutput, DiscoverOutput, ErrorEnvelope, EstimateOutput,
     GcApplyOutput, GcPlanOutput, GcReportOutput, HealthOutput, HistoryOutput, HooksListOutput,
-    HooksTestOutput, ImportDbtOutput, JobStatus, LineageDiffOutput, LineageOutput, LintOutput,
-    LoadOutput, MetaOutput, MetricsOutput, ModelDetailOutput, ModelHistoryOutput, ModelListOutput,
-    OptimizeOutput, PlanOutput, PolicyCheckOutput, PolicyFreezeOutput, PolicyRulesOutput,
-    PolicyTestOutput, PreviewCostOutput, PreviewCreateOutput, PreviewDiffOutput, PreviewRowsOutput,
-    ProductMonthCostOutput, ProfileOutput, ProfileStorageOutput, PromotePlan, RecipeHistoryOutput,
-    ReconcileWatermarkOutput, ReplayCheckOutput, ReplayExecuteOutput, ReplayOutput,
-    RestoreApplyOutput, RestorePlanOutput, RetentionStatusOutput, RetentionSweepOutput,
-    ReviewOutput, ReviewQueueOutput, ReviewStatusOutput, RunOutput, ScheduleHoldOutput,
-    ScheduleSpoolOutput, ScheduleStatusOutput, SeedOutput, StateOutput, TestAdapterOutput,
-    TestOutput, TickOutput, TraceOutput, ValidateMigrationOutput, ValidateOutput,
+    HooksTestOutput, ImportDbtOutput, JobListOutput, JobStatus, LineageDiffOutput, LineageOutput,
+    LintOutput, LoadOutput, MetaOutput, MetricsOutput, ModelDetailOutput, ModelHistoryOutput,
+    ModelListOutput, OptimizeOutput, PlanOutput, PolicyCheckOutput, PolicyFreezeOutput,
+    PolicyRulesOutput, PolicyTestOutput, PreviewCostOutput, PreviewCreateOutput, PreviewDiffOutput,
+    PreviewRowsOutput, ProductMonthCostOutput, ProfileOutput, ProfileStorageOutput, PromotePlan,
+    RecipeHistoryOutput, ReconcileWatermarkOutput, ReplayCheckOutput, ReplayExecuteOutput,
+    ReplayOutput, RestoreApplyOutput, RestorePlanOutput, RetentionStatusOutput,
+    RetentionSweepOutput, ReviewOutput, ReviewQueueOutput, ReviewStatusOutput, RunOutput,
+    ScheduleHoldOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SeedOutput, StateOutput,
+    TestAdapterOutput, TestOutput, TickOutput, TraceOutput, ValidateMigrationOutput,
+    ValidateOutput,
 };
 
 /// Top-level command output types currently covered by schemars.
@@ -71,6 +72,7 @@ pub(crate) fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         entry::<ErrorEnvelope>("error_envelope"),
         entry::<MetaOutput>("meta"),
         entry::<JobStatus>("job_status"),
+        entry::<JobListOutput>("job_list"),
         // HTTP-only: `GET /api/v1/schedule` has no CLI verb, but embedders still
         // need generated bindings for the payload.
         entry::<ScheduleHoldOutput>("state_schedule_hold"),
