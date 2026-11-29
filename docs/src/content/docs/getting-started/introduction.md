@@ -86,7 +86,7 @@ Adapter list and capabilities: [Capability matrix](/concepts/capability-matrix/)
 
 Rocky is built first for the lead data platform engineer who runs production-critical, multi-tenant pipelines on Databricks. A silent failure costs real money there, and Rocky has the most production mileage there.
 
-The next ring out is Snowflake and BigQuery teams evaluating SQLMesh. See the [comparison](/getting-started/comparison/).
+The next ring out is Snowflake and BigQuery teams evaluating SQLMesh.
 
 Rocky is **not** a fit for these groups:
 

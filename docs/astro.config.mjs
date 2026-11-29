@@ -12,7 +12,8 @@ export default defineConfig({
     "/features/authentication/": "/reference/authentication/",
     "/features/permissions/": "/reference/permissions/",
     "/features/fivetran-state-cache/": "/reference/fivetran-state-cache/",
-    "/features/comparison/": "/getting-started/comparison/",
+    "/features/comparison/": "/getting-started/introduction/",
+    "/getting-started/comparison/": "/getting-started/introduction/",
     "/features/benchmarks/": "/getting-started/benchmarks/",
     "/features/all-features/": "/getting-started/introduction/",
     "/concepts/testing/": "/concepts/data-quality-checks/",
@@ -67,7 +68,6 @@ export default defineConfig({
         {
           label: "Evaluate Rocky",
           items: [
-            "getting-started/comparison",
             "getting-started/benchmarks",
             "getting-started/roadmap",
             "concepts/architecture-of-trust",
