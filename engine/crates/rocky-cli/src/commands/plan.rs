@@ -3701,9 +3701,10 @@ pub(crate) struct PromoteTestEvidence {
     /// like a failure, unless `--allow-failing-tests`.
     pub warnings: Vec<String>,
     /// What Rocky could not check here, which only warns: the branch's runs
-    /// may live in a remote `[state]` backend, or a pipeline's models
-    /// directory does not exist. A run seen locally, or a model that loads,
-    /// still refuses on a gap.
+    /// may live in a remote `[state]` backend, a pipeline's models directory
+    /// does not exist, or a `content_addressed` model with evidence on the
+    /// branch is not tested. A run seen locally, or a model that loads, still
+    /// refuses on a gap.
     pub notices: Vec<String>,
 }
 
@@ -3711,7 +3712,9 @@ pub(crate) struct PromoteTestEvidence {
 ///
 /// `runs_newest_first` are the branch's runs since the branch was created,
 /// skipped runs left out. `error_test_models` are the models that declare at
-/// least one error-severity `[[tests]]` entry.
+/// least one error-severity `[[tests]]` entry. `content_addressed` are those
+/// of them that no run can test; the ones with evidence on the branch are
+/// named in a notice.
 ///
 /// Evidence is per model, not per run. Each run that touched a model leaves
 /// one piece of evidence for it:
@@ -3734,8 +3737,9 @@ pub(crate) struct PromoteTestEvidence {
 /// failure. On a tie, tested evidence wins over untested. A successful
 /// execution is a build only when it names the model in `output_target`, so a
 /// replication copy of a same-named table is not. A successful content-addressed
-/// pointer reuse (`reused_from_run_id`) is not a build either: it leaves the
-/// model's evidence as it was (#2632).
+/// pointer reuse (`reused_from_run_id`) is not a build either (#2632). It
+/// never displaces a recorded failure, and never preserves a pass: a reuse
+/// newer than a pass, or with no other evidence, leaves the model untested.
 ///
 /// A run that did not touch a model (another model, another pipeline)
 /// leaves that model's evidence as it was.
@@ -3747,6 +3751,7 @@ pub(crate) fn assess_branch_test_evidence(
     branch: &str,
     runs_newest_first: &[rocky_core::state::RunRecord],
     error_test_models: &std::collections::BTreeSet<String>,
+    content_addressed: &std::collections::BTreeSet<String>,
 ) -> PromoteTestEvidence {
     use rocky_core::state::RunStatus;
     use std::collections::{BTreeMap, BTreeSet};
@@ -3781,6 +3786,8 @@ pub(crate) fn assess_branch_test_evidence(
     }
 
     let mut current: BTreeMap<String, Evidence> = BTreeMap::new();
+    // Each model's newest pointer reuse (#2632), applied after the ranking.
+    let mut reuses: BTreeMap<String, (chrono::DateTime<chrono::Utc>, String)> = BTreeMap::new();
     for run in runs_newest_first {
         let mut models: BTreeSet<&str> = run
             .models_executed
@@ -3789,6 +3796,19 @@ pub(crate) fn assess_branch_test_evidence(
             .collect();
         models.extend(run.test_results.iter().map(|t| t.model.as_str()));
         for model in models {
+            let reused_at = run
+                .models_executed
+                .iter()
+                .filter(|e| e.rocky_model_name() == model)
+                .filter(|e| e.status == "success" && e.output_target.is_some())
+                .filter(|e| e.reused_from_run_id.is_some())
+                .map(|e| e.finished_at)
+                .max();
+            if let Some(at) = reused_at
+                && reuses.get(model).is_none_or(|(old, _)| at > *old)
+            {
+                reuses.insert(model.to_string(), (at, run.run_id.clone()));
+            }
             // A successful execution is a build of the model only when it
             // names the model in `output_target`: a replication copy of a
             // table that shares the model's name is not. A failed execution
@@ -3847,6 +3867,40 @@ pub(crate) fn assess_branch_test_evidence(
         }
     }
 
+    // A reuse repoints the table without testing it. A recorded failure
+    // stands; a pass no longer describes the table. On a tie, tested wins.
+    for (model, (at, run_id)) in reuses {
+        let drops_pass = current
+            .get(&model)
+            .is_none_or(|old| old.tested && old.failures.is_empty() && at > old.at);
+        if drops_pass {
+            current.insert(
+                model,
+                Evidence {
+                    at,
+                    tested: false,
+                    run_id,
+                    failures: Vec::new(),
+                },
+            );
+        }
+    }
+
+    let evidenced_content_addressed: Vec<&str> = content_addressed
+        .iter()
+        .map(String::as_str)
+        .filter(|model| current.contains_key(*model))
+        .collect();
+    let mut notices = Vec::new();
+    if !evidenced_content_addressed.is_empty() {
+        notices.push(format!(
+            "model(s) that declare error-severity tests use the `content_addressed` \
+             strategy and are not tested: {}. `rocky run --tests` does not run their \
+             `[[tests]]`",
+            evidenced_content_addressed.join(", ")
+        ));
+    }
+
     let mut failures = Vec::new();
     let mut untested = Vec::new();
     for (model, evidence) in current {
@@ -3866,8 +3920,18 @@ pub(crate) fn assess_branch_test_evidence(
     PromoteTestEvidence {
         failures,
         warnings,
-        notices: Vec::new(),
+        notices,
     }
+}
+
+/// What [`models_with_error_tests`] found.
+struct ErrorTestedModels {
+    /// Models with an error-severity test that a run evaluates.
+    names: std::collections::BTreeSet<String>,
+    /// `content_addressed` models with an error-severity test (#2632).
+    content_addressed: std::collections::BTreeSet<String>,
+    gap: Option<String>,
+    notice: Option<String>,
 }
 
 /// The models that declare at least one error-severity `[[tests]]` entry:
@@ -3876,28 +3940,21 @@ pub(crate) fn assess_branch_test_evidence(
 /// `--all` has no transformation pipeline of its own).
 ///
 /// Models whose strategy is `content_addressed` (#2632) or `ephemeral` are
-/// left out of the names. The run never evaluates their `[[tests]]`, so they can never
-/// leave a test result.
-/// Counting them would refuse every promote with no way to cure it.
+/// left out of the names. The run never evaluates their `[[tests]]`, so they
+/// can never leave a test result. Counting them would refuse every promote
+/// with no way to cure it. The `content_addressed` ones are returned apart.
 ///
-/// The `content_addressed` ones are named in a notice of their own, which only
-/// warns: they are not tested.
-///
-/// Returns the names, a gap, and the notices. The gap is set when some models
-/// could not be loaded, or when the `--models` path cannot be read. The
-/// caller refuses the promote on the gap, unless `--allow-failing-tests`, so
-/// a load failure never reads as "no tested models". The notice is set when
-/// a pipeline's models directory does not exist. It only warns: a pipeline
-/// with no models directory has no model to test.
+/// The gap is set when some models could not be loaded, or when the
+/// `--models` path cannot be read. The caller refuses the promote on the gap,
+/// unless `--allow-failing-tests`, so a load failure never reads as "no tested
+/// models". The notice is set when a pipeline's models directory does not
+/// exist. It only warns: a pipeline with no models directory has no model to
+/// test.
 fn models_with_error_tests(
     config_path: &Path,
     cfg: &rocky_core::config::RockyConfig,
     models_dir: &Path,
-) -> (
-    std::collections::BTreeSet<String>,
-    Option<String>,
-    Vec<String>,
-) {
+) -> ErrorTestedModels {
     fn runs_tests(strategy: &rocky_core::models::StrategyConfig) -> bool {
         use rocky_core::models::StrategyConfig;
         match strategy {
@@ -4001,22 +4058,18 @@ fn models_with_error_tests(
             problems.join("; ")
         )
     });
-    let mut notices = Vec::new();
-    if !missing.is_empty() {
-        notices.push(format!(
+    let notice = (!missing.is_empty()).then(|| {
+        format!(
             "{}, so its models were not checked for test evidence",
             missing.join("; ")
-        ));
+        )
+    });
+    ErrorTestedModels {
+        names,
+        content_addressed,
+        gap,
+        notice,
     }
-    if !content_addressed.is_empty() {
-        notices.push(format!(
-            "model(s) that declare error-severity tests use the `content_addressed` \
-             strategy and are not tested: {}. `rocky run --tests` does not run their \
-             `[[tests]]`",
-            content_addressed.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    (names, gap, notices)
 }
 
 /// The branch's test evidence for a promote, from the runs this state store
@@ -4030,12 +4083,18 @@ fn promote_test_evidence(
     branch: &str,
     branch_runs: &[rocky_core::state::RunRecord],
     error_test_models: &std::collections::BTreeSet<String>,
+    content_addressed: &std::collections::BTreeSet<String>,
     state_path: &Path,
     backend: rocky_core::config::StateBackend,
 ) -> PromoteTestEvidence {
     use rocky_core::config::StateBackend;
     if !branch_runs.is_empty() {
-        return assess_branch_test_evidence(branch, branch_runs, error_test_models);
+        return assess_branch_test_evidence(
+            branch,
+            branch_runs,
+            error_test_models,
+            content_addressed,
+        );
     }
     let remote = match backend {
         StateBackend::Local => false,
@@ -4233,17 +4292,17 @@ pub(crate) async fn build_promote_plan_inner(
                     | rocky_core::state::RunStatus::SkippedInFlight
             )
     })?;
-    let (error_test_models, models_load_gap, models_notices) =
-        models_with_error_tests(config_path, &rocky_cfg, models_dir);
+    let tested_models = models_with_error_tests(config_path, &rocky_cfg, models_dir);
     let mut evidence = promote_test_evidence(
         branch_name,
         &branch_runs,
-        &error_test_models,
+        &tested_models.names,
+        &tested_models.content_addressed,
         state_path,
         rocky_cfg.state.backend,
     );
-    evidence.warnings.extend(models_load_gap);
-    evidence.notices.extend(models_notices);
+    evidence.warnings.extend(tested_models.gap);
+    evidence.notices.extend(tested_models.notice);
     let test_audit = |kind: AuditEventKind, reason: String| AuditEvent {
         kind,
         at: Utc::now(),
@@ -4433,7 +4492,7 @@ mod tests {
             StateBackend::Valkey,
             StateBackend::Tiered,
         ] {
-            let ev = super::promote_test_evidence("pr1", &[], &none, path, backend);
+            let ev = super::promote_test_evidence("pr1", &[], &none, &none, path, backend);
             assert!(ev.failures.is_empty() && ev.warnings.is_empty(), "{ev:?}");
             assert_eq!(ev.notices.len(), 1, "{ev:?}");
             assert!(
@@ -4442,7 +4501,7 @@ mod tests {
             );
             assert!(ev.notices[0].contains("goes ahead"), "{ev:?}");
         }
-        let ev = super::promote_test_evidence("pr1", &[], &none, path, StateBackend::Local);
+        let ev = super::promote_test_evidence("pr1", &[], &none, &none, path, StateBackend::Local);
         assert!(ev.notices.is_empty(), "{ev:?}");
         assert!(ev.warnings[0].contains("no recorded run"), "{ev:?}");
     }
@@ -4455,7 +4514,7 @@ mod tests {
         let path = std::path::Path::new("state.redb");
         let runs = [branch_run("pr1", "Failure")];
         for backend in [StateBackend::Local, StateBackend::S3] {
-            let ev = super::promote_test_evidence("pr1", &runs, &none, path, backend);
+            let ev = super::promote_test_evidence("pr1", &runs, &none, &none, path, backend);
             assert!(ev.notices.is_empty(), "{ev:?}");
             assert!(
                 ev.warnings.iter().any(|w| w.contains("did not succeed")),
@@ -4478,7 +4537,7 @@ mod tests {
         let file = tmp.path().join("models");
         std::fs::write(&file, "not a directory").unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (_names, gap, _notice) = super::models_with_error_tests(&config_path, &cfg, &file);
+        let gap = super::models_with_error_tests(&config_path, &cfg, &file).gap;
         assert!(
             gap.as_deref()
                 .is_some_and(|g| g.contains("is not a directory")),
@@ -4501,7 +4560,7 @@ mod tests {
         let link = tmp.path().join("models");
         std::os::unix::fs::symlink(tmp.path().join("nowhere"), &link).unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (_names, gap, _notice) = super::models_with_error_tests(&config_path, &cfg, &link);
+        let gap = super::models_with_error_tests(&config_path, &cfg, &link).gap;
         assert!(
             gap.as_deref().is_some_and(|g| g.contains("cannot be read")),
             "{gap:?}"
@@ -4521,7 +4580,7 @@ mod tests {
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
         let absent = tmp.path().join("models");
-        let (_names, gap, _notice) = super::models_with_error_tests(&config_path, &cfg, &absent);
+        let gap = super::models_with_error_tests(&config_path, &cfg, &absent).gap;
         assert!(gap.is_none(), "{gap:?}");
     }
 
@@ -4539,20 +4598,23 @@ mod tests {
         )
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (names, gap, notices) =
-            super::models_with_error_tests(&config_path, &cfg, &tmp.path().join("models"));
-        assert!(names.is_empty(), "{names:?}");
-        assert!(gap.is_none(), "{gap:?}");
+        let found = super::models_with_error_tests(&config_path, &cfg, &tmp.path().join("models"));
+        assert!(found.names.is_empty(), "{:?}", found.names);
+        assert!(found.gap.is_none(), "{:?}", found.gap);
         assert!(
-            notices.iter().any(|n| n.contains("does not exist")),
-            "{notices:?}"
+            found
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("does not exist")),
+            "{:?}",
+            found.notice
         );
     }
 
     /// #2632: a content-addressed model never gets test results, and an
     /// ephemeral model is never executed, so neither one's error-severity
-    /// test may create a promote gap. The content-addressed one is named in
-    /// a warn-only notice.
+    /// test may create a promote gap. The content-addressed one is returned
+    /// apart, for the notice.
     #[test]
     fn content_addressed_model_with_error_test_is_not_a_promote_gap() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4590,13 +4652,18 @@ mod tests {
         )
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
-        let (names, gap, notices) = super::models_with_error_tests(&config_path, &cfg, &models_dir);
+        let found = super::models_with_error_tests(&config_path, &cfg, &models_dir);
+        let names = &found.names;
         assert!(names.contains("plain"), "{names:?}");
         assert!(!names.contains("ca"), "{names:?}");
         assert!(!names.contains("eph"), "{names:?}");
-        assert!(gap.is_none(), "{gap:?}");
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("are not tested: ca."), "{notices:?}");
+        assert!(found.gap.is_none(), "{:?}", found.gap);
+        assert_eq!(
+            found.content_addressed.iter().collect::<Vec<_>>(),
+            ["ca"],
+            "{:?}",
+            found.content_addressed
+        );
     }
 
     #[test]
@@ -7272,8 +7339,8 @@ mod promote_test_evidence_tests {
         record
     }
 
-    /// #2632: a pointer reuse built nothing, so an older failure stands. A
-    /// build of the same model replaces it.
+    /// #2632: a pointer reuse never displaces a recorded failure. A build of
+    /// the same model does.
     #[test]
     fn a_pointer_reuse_does_not_supersede_a_failure() {
         let failed = run(
@@ -7283,15 +7350,75 @@ mod promote_test_evidence_tests {
             &[("a", "error", "fail")],
         );
         let again = run("run-2", "Success", &[("a", "success")], &[]);
+        let none = BTreeSet::new();
 
         let runs = [reused(again.clone()), failed.clone()];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &none);
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
         assert_eq!(ev.failures[0].run_id, "run-1");
+        assert!(ev.warnings.is_empty(), "{ev:?}");
 
         let runs = [again, failed];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &none);
         assert!(ev.failures.is_empty(), "{ev:?}");
+    }
+
+    /// #2632: a pointer reuse never preserves an older pass. A pass newer
+    /// than the reuse still counts.
+    #[test]
+    fn a_pointer_reuse_does_not_preserve_a_pass() {
+        let passed = run(
+            "run-1",
+            "Success",
+            &[("a", "success")],
+            &[("a", "error", "pass")],
+        );
+        let again = reused(run("run-2", "Success", &[("a", "success")], &[]));
+        let none = BTreeSet::new();
+
+        let runs = [again.clone(), passed.clone()];
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &none);
+        assert!(ev.failures.is_empty(), "{ev:?}");
+        assert_eq!(ev.warnings.len(), 1, "{ev:?}");
+        assert!(ev.warnings[0].contains("a (run run-2)"), "{ev:?}");
+
+        let later = run(
+            "run-3",
+            "Success",
+            &[("a", "success")],
+            &[("a", "error", "pass")],
+        );
+        let runs = [later, again, passed];
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &none);
+        assert!(ev.warnings.is_empty(), "{ev:?}");
+    }
+
+    /// #2632: a branch whose only run of a model is a reuse never tested it.
+    #[test]
+    fn a_pointer_reuse_alone_is_untested() {
+        let runs = [reused(run("run-1", "Success", &[("a", "success")], &[]))];
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
+        assert!(ev.failures.is_empty(), "{ev:?}");
+        assert_eq!(ev.warnings.len(), 1, "{ev:?}");
+        assert!(ev.warnings[0].contains("a (run run-1)"), "{ev:?}");
+    }
+
+    /// #2632: the "not tested" notice names only the `content_addressed`
+    /// models with evidence on the branch, and never refuses.
+    #[test]
+    fn the_content_addressed_notice_needs_evidence_on_the_branch() {
+        let ca = tested(&["ca"]);
+        let none = BTreeSet::new();
+
+        let other = [run("run-1", "Success", &[("b", "success")], &[])];
+        let ev = assess_branch_test_evidence("b", &other, &none, &ca);
+        assert!(ev.notices.is_empty(), "{ev:?}");
+
+        let own = [reused(run("run-1", "Success", &[("ca", "success")], &[]))];
+        let ev = assess_branch_test_evidence("b", &own, &none, &ca);
+        assert_eq!(ev.notices.len(), 1, "{ev:?}");
+        assert!(ev.notices[0].contains("are not tested: ca."), "{ev:?}");
+        assert!(ev.failures.is_empty() && ev.warnings.is_empty(), "{ev:?}");
     }
 
     #[test]
@@ -7306,7 +7433,7 @@ mod promote_test_evidence_tests {
                 &[("a", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
         assert_eq!(ev.failures[0].run_id, "run-1");
         assert_eq!(ev.failures[0].test.model, "a");
@@ -7323,7 +7450,7 @@ mod promote_test_evidence_tests {
                 &[("a", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
         assert!(ev.warnings.iter().any(|w| w.contains("did not succeed")));
     }
@@ -7344,7 +7471,7 @@ mod promote_test_evidence_tests {
                 &[("a", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert!(ev.failures.is_empty(), "{ev:?}");
         assert!(ev.warnings.is_empty(), "{ev:?}");
     }
@@ -7360,7 +7487,7 @@ mod promote_test_evidence_tests {
                 &[("a", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert!(ev.failures.is_empty(), "{ev:?}");
         assert_eq!(ev.warnings.len(), 1, "{ev:?}");
         assert!(ev.warnings[0].contains("a (run run-2)"), "{ev:?}");
@@ -7378,7 +7505,7 @@ mod promote_test_evidence_tests {
                 ("d", "warning", "fail"),
             ],
         )];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a", "c"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a", "c"]), &BTreeSet::new());
         let models: Vec<_> = ev.failures.iter().map(|f| f.test.model.as_str()).collect();
         assert_eq!(models, ["a", "c"], "{ev:?}");
     }
@@ -7398,7 +7525,7 @@ mod promote_test_evidence_tests {
                 &[("a", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
         assert_eq!(ev.failures[0].run_id, "run-10");
     }
@@ -7420,7 +7547,7 @@ mod promote_test_evidence_tests {
                 &[("daily", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["daily"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["daily"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
         assert_eq!(ev.failures[0].run_id, "run-1");
     }
@@ -7436,7 +7563,7 @@ mod promote_test_evidence_tests {
                 &[("orders", "error", "fail")],
             ),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["orders"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["orders"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
     }
 
@@ -7451,7 +7578,7 @@ mod promote_test_evidence_tests {
             untested,
             run_writing_at("run-20", 20, "Failure", &[], &[("a", "error", "fail")]),
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
     }
 
@@ -7472,13 +7599,13 @@ mod promote_test_evidence_tests {
             run_writing_at("run-2", 15, "Success", &[("a", "success")], &[]),
             long,
         ];
-        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &runs, &tested(&["a"]), &BTreeSet::new());
         assert_eq!(ev.failures.len(), 1, "{ev:?}");
     }
 
     #[test]
     fn no_run_warns() {
-        let ev = assess_branch_test_evidence("b", &[], &tested(&["a"]));
+        let ev = assess_branch_test_evidence("b", &[], &tested(&["a"]), &BTreeSet::new());
         assert!(ev.failures.is_empty());
         assert!(ev.warnings[0].contains("no recorded run"), "{ev:?}");
     }
