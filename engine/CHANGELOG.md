@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Snowflake: a described column is NOT NULL only on a standard table (#2635). Snowflake documents that it does not enforce NOT NULL on external tables, so such a NOT NULL could clear a contract's `nullable = false` check (`E012`) over a column that holds NULLs. Both describe paths now keep NOT NULL only for a `BASE TABLE` that is neither Iceberg nor dynamic. External, Iceberg, dynamic and event tables, views and materialized views report every column as nullable, and so does a table whose kind cannot be read. A contract over one of them can now fail where it passed. `DESCRIBE TABLE` gains one `INFORMATION_SCHEMA.TABLES` query, only when a column reports NOT NULL; the batched schema describe joins that view in its one query. Schema-cache entries and plans saved before this change keep the old answer until they are refreshed or planned again.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security

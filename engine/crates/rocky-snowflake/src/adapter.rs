@@ -30,6 +30,7 @@ use rocky_core::traits::{
 use rocky_ir::{ColumnInfo, TableRef};
 use rocky_sql::validation;
 
+use crate::batch::kind_enforces_not_null;
 use crate::connector::SnowflakeConnector;
 use crate::dialect::SnowflakeSqlDialect;
 
@@ -41,6 +42,29 @@ pub struct SnowflakeWarehouseAdapter {
 }
 
 impl SnowflakeWarehouseAdapter {
+    /// Whether `table` is a kind whose reported NOT NULL Snowflake enforces.
+    ///
+    /// Fails closed: a failed lookup, no row, or more than one row is `false`.
+    /// It never fails the describe, because callers read a describe error as
+    /// "the table is absent".
+    async fn not_null_is_enforced(&self, table: &TableRef) -> bool {
+        let sql = not_null_kind_sql(&self.dialect, table);
+        match self.connector.execute_sql(&sql).await {
+            Ok(result) => match result.rows.as_slice() {
+                [row] => kind_enforces_not_null(row.first(), row.get(1), row.get(2)),
+                _ => false,
+            },
+            Err(error) => {
+                tracing::warn!(
+                    table = %table.full_name(),
+                    %error,
+                    "could not read the table kind; treating its columns as nullable"
+                );
+                false
+            }
+        }
+    }
+
     pub fn new(connector: SnowflakeConnector) -> Self {
         Self {
             connector,
@@ -77,6 +101,30 @@ fn promotion_queries(
             predicate("table_name", &name)
         ),
     ))
+}
+
+/// The kind of one table, for [`kind_enforces_not_null`].
+///
+/// The names must already have passed `format_table_ref`. An empty catalog
+/// reads the session database, as the two-part `DESCRIBE` does. The schema and
+/// table match in any case, so both settings of
+/// `QUOTED_IDENTIFIERS_IGNORE_CASE` find the table. Two tables that differ only
+/// by case give two rows, which the caller reads as not enforced.
+fn not_null_kind_sql(dialect: &dyn SqlDialect, table: &TableRef) -> String {
+    let information_schema = if table.catalog.is_empty() {
+        "INFORMATION_SCHEMA".to_string()
+    } else {
+        format!(
+            "{}.INFORMATION_SCHEMA",
+            dialect.quote_identifier(&table.catalog)
+        )
+    };
+    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema);
+    let name = rocky_core::sql_gen::string_literal(dialect, &table.table);
+    format!(
+        "SELECT table_type, is_iceberg, is_dynamic FROM {information_schema}.TABLES \
+         WHERE UPPER(table_schema) = UPPER({schema}) AND UPPER(table_name) = UPPER({name})"
+    )
 }
 
 fn promotion_kind(result: &QueryResult) -> AdapterResult<Option<ObjectKind>> {
@@ -254,7 +302,16 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
             .await
             .map_err(AdapterError::new)?;
 
-        Ok(parse_describe_columns(&result))
+        let mut columns = parse_describe_columns(&result);
+        // `DESCRIBE` does not say what kind of table it described, and
+        // Snowflake does not enforce NOT NULL on every kind (#2635). Ask only
+        // when a column claims NOT NULL.
+        if columns.iter().any(|c| !c.nullable) && !self.not_null_is_enforced(table).await {
+            for column in &mut columns {
+                column.nullable = true;
+            }
+        }
+        Ok(columns)
     }
 
     async fn ping(&self) -> AdapterResult<()> {
