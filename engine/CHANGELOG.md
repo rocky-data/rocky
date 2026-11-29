@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ui:** three screens under the sidebar's Data group, each read once and never polled. **Catalog** (`GET /api/v1/catalog`): asset, column, column-link and `SELECT *` counts, and an assets table with a filter box; a model opens on the Project screen, which now opens the model a `?model=` query names. **Runs** (`GET /api/v1/runs`, the newest 50, said on every count): status, pipeline, trigger, models, duration and start, a tag on shadow and branch runs, and a panel with the run's models (failed first), its trace link and its `rocky run` command. **Quality**: Tests shows the latest recorded result of each test from the runs' `test_results`, and says a run with no results is not "all passed"; Freshness reads `GET /api/v1/freshness` only when you press **Check freshness**, sends `X-Rocky-Allow-Warehouse: true` with that request only, and shows `403`, `503 engine_busy` and `504` as themselves.
+
 ### Fixed
 
 - **Behaviour change:** under `rocky run --skip-unchanged`, an `incremental` model with no `lookback` (or `0`) that reads a raw source now always builds, whatever its SQL (#2795). `skip_rowcount_fallback` cannot make it skip. Its build reads the rows above the target's own `MAX(<timestamp>)`. That watermark can sit below the source `MAX(<timestamp>)`, for example when the SQL drops source rows or a `unique_key` upsert keeps an older row. A build then loads a late row in the gap, but the gate skipped the model on the unchanged source `MAX`. A model that copied every row, which used to skip, now builds too. A model that reads only project models still follows their verdicts. With `skip_rowcount_fallback` off, a model that reads a raw table no longer skips, and `lag_tolerance_seconds` now affects only an `incremental` model with a `lookback` when `skip_rowcount_fallback` is on.
