@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **policy:** a refused replication run now keeps its decision rows on a remote `[state]` backend (`s3`, `gcs`, `valkey`, `tiered`). The in-run gate (`rocky apply` of a replication run plan, and an agent's `rocky run`) recorded the rows locally and the refused run uploaded nothing, so the next state download dropped them and `rocky audit` listed no decision. The run now publishes those rows, and nothing else, through the ledger seam before it exits. Without compare-and-swap that is one download and one upload, so a run on another host that uploads between the two can still be overwritten. If the publish fails, or the run's state upload is suppressed, the refusal is unchanged and an `error` log says the rows were not published (#2622).
+
 ## [1.96.0] — 2026-11-29
 
 ### Security

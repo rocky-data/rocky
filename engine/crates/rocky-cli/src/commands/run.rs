@@ -4195,6 +4195,10 @@ pub(crate) async fn run_with_direct_gate(
     // post-body sweep hook can read it.
     let mut skip_end_of_run_sweep = false;
 
+    // Decision rows of a refused in-run replication gate. The body fills it;
+    // the error exit below publishes them to the remote ledger (#2622).
+    let mut refused_gate_rows = Vec::new();
+
     // FR-004 F1: wrap the entire run body so that any `?` / `bail!` /
     // early error return *after the claim* still releases the idempotency
     // stamp. Without this wrapper, a run that errored before the existing
@@ -5995,6 +5999,7 @@ pub(crate) async fn run_with_direct_gate(
             &state_store,
             rocky_cfg,
             &entry_marker_freezes,
+            &mut refused_gate_rows,
         )?;
     }
     // The direct-run counterpart (#2610): the same post-discovery target set,
@@ -6025,6 +6030,7 @@ pub(crate) async fn run_with_direct_gate(
             &replication_targets,
             &entry_marker_freezes,
             shadow_config.is_some_and(|c| c.branch.is_some()),
+            &mut refused_gate_rows,
         )?;
     }
 
@@ -9293,11 +9299,23 @@ pub(crate) async fn run_with_direct_gate(
         // `Ok` result the happy path already finalized (took the session), so
         // there is nothing here to consume — and a hypothetical Ok-path leak
         // should trip the tripwire, not be silently abandoned.
+        let mut upload_suppressed = None;
         if let Some(session) = session_opt.take() {
+            upload_suppressed = session.suppress_reason();
             session
                 .abandon("run exited before terminal state writes")
                 .await;
         }
+        // A refusal's decision rows are the one thing an abandoned session
+        // still owes the remote ledger. After the abandon, so no periodic
+        // uploader is live; the body's state store is already dropped.
+        super::apply::publish_refused_gate_rows(
+            &loaded.config,
+            state_path,
+            refused_gate_rows,
+            upload_suppressed,
+        )
+        .await;
     }
 
     // Every exit of the body block ran (or no-oped) past the idempotency
@@ -57668,6 +57686,112 @@ timestamp_column = "ts"
         )
         .await
         .map(|_| ())
+    }
+
+    /// Drive a refused replication `run()` against the harness "S3" and return
+    /// the refusal plus the policy rows another pod then downloads (#2622).
+    /// `governed` picks the governed apply gate, else the direct-run gate.
+    #[cfg(feature = "duckdb")]
+    fn refused_replication_run_on_pod_a(
+        governed: bool,
+    ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>) {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let raw = std::fs::read_to_string(&config).unwrap().replace(
+            "backend = \"local\"",
+            "backend = \"s3\"\ns3_bucket = \"test\"\n\n[state.retry]\nmax_retries = 0\n\n\
+             [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"apply\"\nscope = { any = true }\neffect = \"deny\"\n\n\
+             [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+             scope = { any = true }\neffect = \"deny\"",
+        );
+        std::fs::write(&config, raw).unwrap();
+
+        let error = if governed {
+            rt.block_on(checkpoint_ordering_run(
+                &config,
+                &harness.pod_a.state_path,
+                "refused-governed",
+                true,
+            ))
+            .expect_err("the governed gate must refuse")
+        } else {
+            let gate = crate::commands::run_policy_gate::DirectRunGate {
+                principal: rocky_core::config::PolicyPrincipal::Agent,
+                actor: rocky_core::config::PrincipalRef::unnamed(),
+                pregated: false,
+            };
+            rt.block_on(super::run_with_direct_gate(
+                &config,
+                std::sync::Arc::new(
+                    rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                ),
+                None,
+                Some("rep"),
+                &harness.pod_a.state_path,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &PartitionRunOptions::default(),
+                None,
+                None,
+                None,
+                None,
+                &DeferOptions::default(),
+                &SkipRunOptions::default(),
+                &rocky_core::run_vars::RunVars::new(),
+                Some("refused-direct"),
+                None,
+                false,
+                None,
+                None,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                None,
+                Some(&gate),
+            ))
+            .map(|_| ())
+            .expect_err("the direct-run gate must refuse")
+        };
+
+        rt.block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let rows = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        (format!("{error:#}"), rows)
+    }
+
+    /// #2622: the governed in-run gate's deny row reaches the remote ledger.
+    /// Fails without the publish at `run()`'s error exit: the abandoned
+    /// session uploads nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_refused_governed_replication_run_publishes_its_deny_row() {
+        let (error, rows) = refused_replication_run_on_pod_a(true);
+        assert!(error.contains("policy DENIES"), "{error}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].effect, rocky_core::config::PolicyEffect::Deny);
+        assert_eq!(rows[0].model, "t00");
+        assert_eq!(rows[0].plan_id, "checkpoint-ordering-legacy-plan");
+    }
+
+    /// #2622: the same for the direct-run gate (an agent's `rocky run`).
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_refused_direct_replication_run_publishes_its_deny_row() {
+        let (error, rows) = refused_replication_run_on_pod_a(false);
+        assert!(error.contains("policy DENIES"), "{error}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].effect, rocky_core::config::PolicyEffect::Deny);
+        assert_eq!(rows[0].plan_id, "run:refused-direct");
     }
 
     #[cfg(feature = "duckdb")]
