@@ -10,7 +10,7 @@
 
 **Rocky checks your SQL models before they run, and helps you review a change before it reaches production.**
 
-You write SQL and TOML. Rocky finds type, reference and contract errors without a warehouse connection, then runs the SQL on yours. Your data stays there. It works with Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
+You write SQL and TOML. Rocky finds type, reference and contract errors (a contract states the columns and types a model must have) without a warehouse connection, then runs the SQL on yours. Your data stays there. It works with Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
 
 ## Install
 
@@ -62,7 +62,7 @@ Rocky stops with error `E039`, before any SQL runs:
 error[E039]: column 'amount' does not exist in complete upstream model 'raw_orders'
 ```
 
-The model that still reads `amount` is `customer_orders`. Undo the edit before you continue. More: [the compiler](https://rocky-data.dev/concepts/compiler/).
+The model that still reads `amount` is `customer_orders`. It is a `.rocky` file, Rocky's optional language, which compiles to SQL. Undo the edit before you continue. More: [the compiler](https://rocky-data.dev/concepts/compiler/).
 
 ### Ship a change through a branch
 
@@ -71,10 +71,11 @@ A branch builds your models into a separate schema. You can check the result bef
 ```bash
 rocky branch create pr1     # once per branch
 rocky run --branch pr1      # builds into schema branch__pr1, runs [[tests]]
+rocky branch compare pr1    # compares the branch with production
 rocky plan promote pr1      # saves the production change as a plan
 ```
 
-The last command prints the `rocky apply <plan-id>` line that ships the plan. By default, `rocky plan promote` refuses a branch with a failing test or no successful run ([exact rules](https://rocky-data.dev/reference/commands/core-pipeline/)). The playground declares no tests.
+The last command prints the `rocky apply <plan-id>` line that ships the plan. With no edit, the branch matches production. The steps are the same for a real change. By default, `rocky plan promote` refuses a branch with no run, a failed newest run, or a failing error-severity test ([exact rules](https://rocky-data.dev/reference/commands/core-pipeline/#the-failing-tests-gate)). The playground declares no tests.
 
 Next: the [playground guide](https://rocky-data.dev/guides/playground/), then [connect your warehouse](https://rocky-data.dev/guides/connect-a-warehouse/).
 
@@ -96,13 +97,17 @@ Open the address it prints. You see your models and their lineage, recent runs, 
 
 ## What else Rocky does
 
+Find your task, then follow the link.
+
 | You want to | Use | Read more |
 |---|---|---|
 | See what a change breaks downstream | `rocky lineage-diff main`, on committed changes | [Lineage diff](https://rocky-data.dev/reference/commands/modeling/) |
 | Test your data | Checks and `[[tests]]` | [Checks and tests](https://rocky-data.dev/concepts/data-quality-checks/) |
-| See what each run cost | `rocky cost` | [Administration commands](https://rocky-data.dev/reference/commands/administration/) |
+| Estimate what a run cost | `rocky cost latest` | [Administration commands](https://rocky-data.dev/reference/commands/administration/) |
 | Let AI agents work under rules | `rocky mcp` and `[policy]`: allow, require review or deny | [Operating Rocky with agents](https://rocky-data.dev/concepts/operating-rocky-with-agents/) |
-| Declare a data product | `rocky product`. `rocky fulfill` is experimental. | [Products](https://rocky-data.dev/reference/commands/products/) |
+| Declare a data product | `rocky product` | [Products](https://rocky-data.dev/reference/commands/products/) |
+| Fill a data product with an agent (experimental) | `rocky fulfill` | [Fulfill](https://rocky-data.dev/reference/commands/fulfill/) |
+| Copy source tables into your warehouse | A replication pipeline. `rocky plan` previews it, and works only for this pipeline type. | [Quickstart](https://rocky-data.dev/getting-started/quickstart/) |
 | Move from dbt Core | `rocky import-dbt` | [Migrate from dbt](https://rocky-data.dev/guides/migrate-from-dbt/) |
 | Leave Rocky | `rocky emit-sql` writes plain SQL | [No lock-in](https://rocky-data.dev/guides/no-lock-in/) |
 
@@ -113,11 +118,13 @@ Runnable demos: [`examples/playground/pocs/`](examples/playground/pocs/).
 - A clean compile does not prove that every query runs or returns correct values.
 - A check that runs after a warehouse write cannot undo that write.
 - An AI-written plan needs an approval marker. The marker shows that someone approved on that machine. It does not prove who, and it is not a signature.
-- Rocky adds the grants you declare and never revokes one.
+- Rocky adds the grants you declare and never revokes one ([permissions](https://rocky-data.dev/reference/permissions/)).
 
 See [Who enforces what](https://rocky-data.dev/concepts/capability-matrix/).
 
 ## Warehouses
+
+Maturity differs by adapter.
 
 | Status | Adapters |
 |---|---|
