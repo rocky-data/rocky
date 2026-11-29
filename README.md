@@ -106,8 +106,8 @@ Find your task, then follow the link.
 | Estimate what a run cost | `rocky cost latest` | [Administration commands](https://rocky-data.dev/reference/commands/administration/) |
 | Let AI agents work under rules | `rocky mcp` and `[policy]`: allow, require review or deny | [Operating Rocky with agents](https://rocky-data.dev/concepts/operating-rocky-with-agents/) |
 | Declare a data product | `rocky product` | [Products](https://rocky-data.dev/reference/commands/products/) |
-| Fill a data product with an agent (experimental) | `rocky fulfill` | [Fulfill](https://rocky-data.dev/reference/commands/fulfill/) |
-| Copy source tables into your warehouse | A replication pipeline. `rocky plan` previews it, and works only for this pipeline type. | [Quickstart](https://rocky-data.dev/getting-started/quickstart/) |
+| Have an agent draft a data product, with your approval (experimental) | `rocky fulfill` | [Fulfill](https://rocky-data.dev/reference/commands/fulfill/) |
+| Copy source tables into your warehouse | A replication pipeline. Plain `rocky plan` previews it; `rocky plan promote` is the branch form. | [Quickstart](https://rocky-data.dev/getting-started/quickstart/) |
 | Move from dbt Core | `rocky import-dbt` | [Migrate from dbt](https://rocky-data.dev/guides/migrate-from-dbt/) |
 | Leave Rocky | `rocky emit-sql` writes plain SQL | [No lock-in](https://rocky-data.dev/guides/no-lock-in/) |
 
