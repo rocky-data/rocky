@@ -316,7 +316,7 @@ describe("Settings: Dependencies", () => {
     const reads = loaders();
     reads.loadPackages = vi.fn(async () => ({ ...PACKAGES, packages: [], count: 0 }));
     await afterTenMinutes(() => render(<SettingsScreen {...reads} />));
-    expect(await screen.findByRole("status")).toHaveTextContent("No vendored packages are recorded in rocky-packages.lock.");
+    expect(await screen.findByRole("status")).toHaveTextContent("No vendored packages are recorded.");
     expect(reads.loadPackages).toHaveBeenCalledTimes(1);
   });
 });
@@ -403,6 +403,40 @@ describe("Settings: server text", () => {
       />,
     );
     await screen.findByRole("list", { name: "Checks" });
+    expect(container.innerHTML).not.toContain(marker);
+  });
+
+  it.each(["/ui/settings", "/ui/settings/health", "/ui/settings/dependencies", "/ui/settings/alerts"])(
+    "draws no network error text on %s",
+    async (path) => {
+      at(path);
+      const down = async (): Promise<never> => {
+        throw new Error(marker);
+      };
+      const { container } = render(
+        <SettingsScreen
+          loadSettings={down}
+          loadMeta={down}
+          loadProject={down}
+          loadDoctor={down}
+          loadPackages={down}
+          loadHooks={down}
+        />,
+      );
+      expect((await screen.findAllByText(/could not be reached/)).length).toBeGreaterThan(0);
+      expect(container.innerHTML).not.toContain(marker);
+    },
+  );
+
+  it("draws a webhook method only when it is an HTTP method", async () => {
+    at("/ui/settings/alerts");
+    const { container } = render(
+      <SettingsScreen
+        {...loaders()}
+        loadHooks={async () => ({ ...HOOKS, webhooks: HOOKS.webhooks.map((hook) => ({ ...hook, method: marker })) })}
+      />,
+    );
+    await screen.findByRole("table", { name: "Webhooks" });
     expect(container.innerHTML).not.toContain(marker);
   });
 });

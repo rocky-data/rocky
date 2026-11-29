@@ -9,6 +9,9 @@ export type HooksLoader = () => Promise<HooksListOutput>;
 
 export const defaultHooksLoader: HooksLoader = () => apiGet<HooksListOutput>("hooks");
 
+/** `method` is free text in `rocky.toml`, so only a known method is drawn. */
+const HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+
 /** A timeout in the largest unit that keeps it exact. */
 export function formatTimeout(ms: number): string {
   return ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`;
@@ -81,7 +84,7 @@ export function AlertsTab({ load = defaultHooksLoader }: { load?: HooksLoader })
                     <td className={MONO}>{hook.event}</td>
                     <td className={MONO}>{hook.url}</td>
                     <td className={DATA_TABLE.td}>
-                      {hook.method}
+                      {HTTP_METHODS.has(hook.method.toUpperCase()) ? hook.method : "…"}
                       {hook.async_mode && <span className="text-muted"> · async</span>}
                     </td>
                     <td className={DATA_TABLE.td}>{hook.on_failure}</td>

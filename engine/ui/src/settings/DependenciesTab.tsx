@@ -25,7 +25,7 @@ export function DependenciesTab({ load = defaultPackagesLoader }: { load?: Packa
     <div className="space-y-5">
       {entries.length === 0 ? (
         <StatusSentence tone="none">
-          No vendored packages are recorded in <code>{lockfile}</code>.
+          No vendored packages are recorded.
         </StatusSentence>
       ) : drifted > 0 ? (
         <StatusSentence tone="warn">

@@ -208,7 +208,7 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ## Settings
 
-Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails shows the status, the error code and a command to run, for that part only.
+Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails affects that part only. A refused read shows the status and the error code, and often a command to run.
 
 - **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, the allowed hosts and origins, the browser UI and the scheduler. It also shows the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
 - **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. Each check shows its status, name and time. For its message and suggestions, run the command the page shows. **Run checks** reads again. The time shown is when the page got the answer.

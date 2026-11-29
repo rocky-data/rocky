@@ -57,8 +57,8 @@ export function Loading({ what }: { what: string }) {
 }
 
 /**
- * A Settings read that did not land. It shows the status, the error code and a
- * command, and none of the server's message text.
+ * A Settings read that did not land. A refusal shows the status, the error code
+ * and the command, if there is one that explains it. It draws no message text.
  */
 export function SettingsNotRead<T>({
   resource,
@@ -67,7 +67,7 @@ export function SettingsNotRead<T>({
 }: {
   resource: Exclude<Resource<T>, { kind: "ready" } | { kind: "loading" }>;
   what: string;
-  command: string;
+  command?: string;
 }) {
   return (
     <div role="alert" className="rounded-card border border-fail bg-fail-soft p-4 text-sm text-fail-ink">
@@ -81,10 +81,16 @@ export function SettingsNotRead<T>({
           </>
         )}
       </p>
-      <div className="mt-2 max-w-xl space-y-1">
-        <p className="text-xs">For the details, in a terminal:</p>
-        <CommandBlock command={command} />
-      </div>
+      {resource.kind === "unreachable" ? (
+        <p className="mt-1 text-xs">Check that rocky serve is running, then reload the page.</p>
+      ) : command === undefined ? (
+        <p className="mt-1 text-xs">Reload the page to read it again.</p>
+      ) : (
+        <div className="mt-2 max-w-xl space-y-1">
+          <p className="text-xs">For the details, in a terminal:</p>
+          <CommandBlock command={command} />
+        </div>
+      )}
     </div>
   );
 }

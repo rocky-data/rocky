@@ -77,14 +77,16 @@ function webhookSecret(settings: SettingsOutput): { tone: DataTone; words: strin
 function ReadSection<T>({
   resource,
   what,
+  command,
   children,
 }: {
   resource: Resource<T>;
   what: string;
+  command?: string;
   children: (value: T) => ReactNode;
 }) {
   if (resource.kind === "loading") return <Loading what={what} />;
-  if (resource.kind !== "ready") return <SettingsNotRead resource={resource} what={what} command="rocky validate" />;
+  if (resource.kind !== "ready") return <SettingsNotRead resource={resource} what={what} command={command} />;
   return <>{children(resource.value)}</>;
 }
 
@@ -183,7 +185,7 @@ function ProjectCard({ project }: { project: ProjectOutput }) {
   const loaded = project.config_error === null || project.config_error === undefined;
   const unread = !loaded ? "rocky.toml did not load" : project.config_path ? "None in rocky.toml" : "No rocky.toml";
   return (
-    <Card title="Project" detail="Checks rocky.toml in full on each read. The State card keeps what the server read first.">
+    <Card title="Project" detail="A full check of rocky.toml, which needs every ${VAR} in it to be set. The State card reads less of the file, once, so it can show a value when this check fails.">
       <Row label="Name">{project.name}</Row>
       <Row label="Config">
         {project.config_path ? (
@@ -210,7 +212,7 @@ function ProjectCard({ project }: { project: ProjectOutput }) {
         {typeof project.models_compiled === "number" ? (
           plural(project.models_compiled, "model", "models")
         ) : (
-          <Missing reason="No compile result. Run rocky compile." />
+          <Missing reason="This server has no compile result yet" />
         )}
       </Row>
       <Row label="Branch approval">
@@ -244,7 +246,7 @@ export function GeneralTab({
       <ReadSection resource={settings} what="the server setup">
         {(value) => <ServerSections settings={value} meta={meta} />}
       </ReadSection>
-      <ReadSection resource={project} what="the project">
+      <ReadSection resource={project} what="the project" command="rocky validate">
         {(value) => <ProjectCard project={value} />}
       </ReadSection>
       <ReadSection resource={meta} what="the engine version">
