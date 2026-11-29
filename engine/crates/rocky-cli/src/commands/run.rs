@@ -57706,7 +57706,9 @@ timestamp_column = "ts"
              [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
              capability = \"apply\"\nscope = { any = true }\neffect = \"deny\"\n\n\
              [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
-             scope = { any = true }\neffect = \"deny\"",
+             scope = { models = [\"t00\"] }\neffect = \"deny\"\n\n\
+             [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+             scope = { models = [\"another_table\"] }\neffect = \"allow\"",
         );
         std::fs::write(&config, raw).unwrap();
 
@@ -57784,14 +57786,18 @@ timestamp_column = "ts"
         assert_eq!(rows[0].plan_id, "checkpoint-ordering-legacy-plan");
     }
 
-    /// #2622: the same for the direct-run gate (an agent's `rocky run`).
+    /// #2622: the same for the direct-run gate (an agent's `rocky run`). The
+    /// `allow` rule on another table gets the run past the pre-run gate, which
+    /// publishes its own rows, so the refusal comes from the in-run gate.
     #[cfg(feature = "duckdb")]
     #[test]
     fn a_refused_direct_replication_run_publishes_its_deny_row() {
         let (error, rows) = refused_replication_run_on_pod_a(false);
         assert!(error.contains("policy DENIES"), "{error}");
+        assert!(error.contains("model 't00'"), "{error}");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].effect, rocky_core::config::PolicyEffect::Deny);
+        assert_eq!(rows[0].model, "t00");
         assert_eq!(rows[0].plan_id, "run:refused-direct");
     }
 
