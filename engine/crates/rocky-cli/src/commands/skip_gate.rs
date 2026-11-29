@@ -389,12 +389,12 @@ impl<'a> SkipGate<'a> {
         prior: &ModelExecution,
         current_sigs: &[UpstreamSig],
     ) -> bool {
-        // A filtered `incremental` model without a `lookback` (#2795): its
-        // target's watermark can sit below a raw source's `MAX(ts)`, and a
-        // late row in that gap is loaded by a build while `MAX(ts)` and
-        // `COUNT(*)` both hold. No raw-source signal proves it unchanged:
-        // always build. A model that reads only skipped project models gets
-        // no late row, so the recursion below still decides it.
+        // An `incremental` model without a `lookback` that has a `unique_key`
+        // or is not a plain copy of one table (#2795): its target's watermark can sit below a
+        // raw source's `MAX(ts)`, and a late row in that gap is loaded by a
+        // build while `MAX(ts)` and `COUNT(*)` both hold. No raw-source
+        // signal proves it unchanged: always build. A model that reads only
+        // project models still follows their verdicts, in the recursion below.
         if !current_sigs.is_empty() && max_ts_never_proves(model) {
             return false;
         }
@@ -636,21 +636,26 @@ fn max_ts_is_sufficient(strategy: &rocky_core::models::StrategyConfig) -> bool {
 }
 
 /// Whether no raw-source signal can prove this model unchanged: an
-/// `incremental` model without a `lookback` whose SQL may drop source rows
-/// (#2795).
+/// `incremental` model without a `lookback` that is not a plain copy of one
+/// table ([`copies_every_source_row`], #2795), or that has a `unique_key`.
 ///
 /// Its build reads only the rows above the target's own `MAX(ts)`. When the
 /// SQL drops rows, that watermark can sit below the source `MAX(ts)`, so a
 /// late row between the two changes the output while the source `MAX(ts)`
-/// and `COUNT(*)` stay put. Such a model always builds. A `lookback` of `0`
-/// is no lookback (the build re-reads nothing), so it counts here too. A
-/// model with a real lookback keeps its own rule ([`max_ts_is_sufficient`]).
+/// and `COUNT(*)` stay put. A `lookback` of `0` is no lookback (the build
+/// re-reads nothing), so it counts here too. A model with a real lookback
+/// keeps its own rule ([`max_ts_is_sufficient`]).
+///
+/// A `unique_key` build is a `MERGE`, not a copy. When one batch holds two
+/// rows for a key, the `MERGE` can keep the older one, which also leaves the
+/// target's watermark below the source `MAX(ts)`.
 fn max_ts_never_proves(model: &rocky_core::models::Model) -> bool {
     let rocky_core::models::StrategyConfig::Incremental {
         timestamp_column,
+        unique_key,
         filter_column,
         lookback,
-        ..
+        on_schema_change: _,
     } = &model.config.strategy
     else {
         return false;
@@ -658,113 +663,263 @@ fn max_ts_never_proves(model: &rocky_core::models::Model) -> bool {
     if lookback.is_some_and(|lb| lb.amount > 0) {
         return false;
     }
+    if !unique_key.is_empty() {
+        return true;
+    }
     let Some(ts) = timestamp_column.as_deref() else {
         return true;
     };
-    !(filter_compares_ts(filter_column.as_deref(), ts) && keeps_every_source_row(&model.sql, ts))
+    !copies_every_source_row(&model.sql, ts, filter_column.as_deref())
 }
 
-/// Whether the placeholder compares the probed `ts` column. It compares
-/// `filter_column` when set (`<alias>.<column>` or `<column>`); a different
-/// column from the probed `timestamp_column` breaks the proof.
-fn filter_compares_ts(filter_column: Option<&str>, ts: &str) -> bool {
-    filter_column.is_none_or(|f| {
-        f.rsplit('.')
-            .next()
-            .is_some_and(|c| c.eq_ignore_ascii_case(ts))
-    })
+/// Whether `ident` names `name`: equal ignoring ASCII case, and exactly
+/// equal when `ident` is quoted.
+fn ident_is(ident: &sqlparser::ast::Ident, name: &str) -> bool {
+    if ident.quote_style.is_some() {
+        ident.value == name
+    } else {
+        ident.value.eq_ignore_ascii_case(name)
+    }
 }
 
-/// Whether `sql` provably copies every row of its one source table, with
-/// the watermark column `ts` unchanged.
+/// Whether `sql` is provably a plain copy of one table: every source row,
+/// with the watermark column `ts` unchanged, and `@incremental_filter`
+/// comparing that column.
 ///
-/// A whitelist, so anything not matched counts as filtered:
-/// - one `SELECT` over one bare table (no table function, sample,
-///   partition or time-travel clause), with no `JOIN`;
-/// - no `WHERE` other than a lone `@incremental_filter` placeholder (the
-///   watermark filter itself);
+/// A whitelist, so anything not matched is not a plain copy:
+/// - one `SELECT` over one table name, with no `JOIN`, table function,
+///   alias column list, sample, partition, time travel, hint or `ONLY`;
+/// - no `WITH`, and no `WHERE` other than a lone `@incremental_filter`
+///   placeholder (the watermark filter itself);
 /// - no `PREWHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `DISTINCT`, `TOP`,
-///   `LIMIT`, `OFFSET` or `FETCH`;
-/// - a projection of plain column references or `*` only, so no expression
-///   can change `ts`, aggregate rows or expand them, and no other column is
-///   renamed to `ts`.
+///   `LIMIT`, `OFFSET`, `FETCH`, lock (`FOR UPDATE`) or other trailing
+///   clause; `ORDER BY` only over columns, without `WITH FILL`;
+/// - a projection of plain columns or `*` only, with no other column renamed
+///   to `ts`;
+/// - a qualified column, `*` or `filter_column` only when the qualifier is
+///   the table's alias or, with no alias, its trailing name parts, so a
+///   struct field is never read as a column;
+/// - no `filter_column` other than `ts`.
 ///
-/// An unparseable body counts as filtered.
-fn keeps_every_source_row(sql: &str, ts: &str) -> bool {
+/// An unparseable body is not a plain copy. The `Query`, `Select` and table
+/// structs are destructured in full, so a new parser field must be accepted
+/// or refused here before this compiles.
+fn copies_every_source_row(sql: &str, ts: &str, filter_column: Option<&str>) -> bool {
     use sqlparser::ast::{
-        Expr, GroupByExpr, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-        TableFactor, Value, WildcardAdditionalOptions,
+        Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
+        SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
+        TableWithJoins, Value, WildcardAdditionalOptions,
     };
 
     let Ok(Statement::Query(query)) = rocky_sql::parser::parse_single_statement(sql) else {
         return false;
     };
-    if query.with.is_some()
-        || query.limit_clause.is_some()
-        || query.fetch.is_some()
-        || !query.pipe_operators.is_empty()
+    let Query {
+        with: None,
+        body,
+        order_by,
+        limit_clause: None,
+        fetch: None,
+        locks,
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators,
+    } = query.as_ref()
+    else {
+        return false;
+    };
+    if !locks.is_empty() || !pipe_operators.is_empty() {
+        return false;
+    }
+    let SetExpr::Select(select) = body.as_ref() else {
+        return false;
+    };
+    let Select {
+        select_token: _,
+        optimizer_hints,
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: _,
+        projection,
+        exclude: None,
+        into: None,
+        from,
+        lateral_views,
+        prewhere: None,
+        selection,
+        connect_by,
+        group_by: GroupByExpr::Expressions(group_exprs, group_modifiers),
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having: None,
+        named_window,
+        qualify: None,
+        window_before_qualify: _,
+        value_table_mode: None,
+        flavor: _,
+    } = select.as_ref()
+    else {
+        return false;
+    };
+    if !(optimizer_hints.is_empty()
+        && lateral_views.is_empty()
+        && connect_by.is_empty()
+        && group_exprs.is_empty()
+        && group_modifiers.is_empty()
+        && cluster_by.is_empty()
+        && distribute_by.is_empty()
+        && sort_by.is_empty()
+        && named_window.is_empty())
     {
         return false;
     }
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let [TableWithJoins { relation, joins }] = from.as_slice() else {
         return false;
     };
-    let [from] = select.from.as_slice() else {
+    let TableFactor::Table {
+        name: ObjectName(name_parts),
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_directives,
+        inheritance: None,
+    } = relation
+    else {
         return false;
+    };
+    if !(joins.is_empty()
+        && with_hints.is_empty()
+        && partitions.is_empty()
+        && index_directives.is_empty())
+    {
+        return false;
+    }
+    let alias = match alias {
+        None => None,
+        Some(TableAlias {
+            explicit: _,
+            name,
+            columns,
+            at: None,
+        }) if columns.is_empty() => Some(name),
+        Some(_) => return false,
+    };
+    let part_ident = |part: &'_ ObjectNamePart| -> Option<Ident> {
+        match part {
+            ObjectNamePart::Identifier(ident) => Some(ident.clone()),
+            ObjectNamePart::Function(_) => None,
+        }
+    };
+    let Some(table) = name_parts
+        .iter()
+        .map(part_ident)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    // The names a qualifier may use: the alias, or else the table's own
+    // trailing name parts.
+    let is_table = |qualifier: &[&str]| -> bool {
+        let names: Vec<&Ident> = match alias {
+            Some(alias) => vec![alias],
+            None => table.iter().collect(),
+        };
+        !qualifier.is_empty()
+            && qualifier.len() <= names.len()
+            && names[names.len() - qualifier.len()..]
+                .iter()
+                .zip(qualifier)
+                .all(|(name, q)| ident_is(name, q))
+    };
+    let column_ref = |parts: &[Ident]| -> Option<Ident> {
+        let (column, qualifier) = parts.split_last()?;
+        let qualifier: Vec<&str> = qualifier.iter().map(|q| q.value.as_str()).collect();
+        (qualifier.is_empty() || is_table(&qualifier)).then(|| column.clone())
+    };
+    let column = |expr: &Expr| match expr {
+        Expr::Identifier(ident) => Some(ident.clone()),
+        Expr::CompoundIdentifier(parts) => column_ref(parts),
+        _ => None,
+    };
+    let plain_wildcard = |opts: &WildcardAdditionalOptions| {
+        let WildcardAdditionalOptions {
+            wildcard_token: _,
+            // These three only remove columns.
+            opt_ilike: _,
+            opt_exclude: _,
+            opt_except: _,
+            opt_replace,
+            opt_rename,
+            opt_alias,
+        } = opts;
+        opt_replace.is_none() && opt_rename.is_none() && opt_alias.is_none()
+    };
+    let plain_projection = projection.iter().all(|item| match item {
+        SelectItem::UnnamedExpr(expr) => column(expr).is_some(),
+        SelectItem::ExprWithAlias { expr, alias } => column(expr)
+            .is_some_and(|col| !alias.value.eq_ignore_ascii_case(ts) || ident_is(&col, ts)),
+        SelectItem::ExprWithAliases { .. } => false,
+        SelectItem::Wildcard(opts) => plain_wildcard(opts),
+        SelectItem::QualifiedWildcard(
+            SelectItemQualifiedWildcardKind::ObjectName(ObjectName(parts)),
+            opts,
+        ) => {
+            parts
+                .iter()
+                .map(part_ident)
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|parts| {
+                    let qualifier: Vec<&str> = parts.iter().map(|q| q.value.as_str()).collect();
+                    is_table(&qualifier)
+                })
+                && plain_wildcard(opts)
+        }
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(_), _) => false,
+    });
+    // `ORDER BY` drops no row, but an expression in it can (a set-returning
+    // function), and `WITH FILL` adds rows.
+    let plain_order = match order_by {
+        None => true,
+        Some(OrderBy {
+            kind,
+            interpolate: None,
+        }) => match kind {
+            OrderByKind::All(_) => true,
+            OrderByKind::Expressions(exprs) => exprs.iter().all(|order| {
+                order.with_fill.is_none()
+                    && matches!(
+                        order.expr,
+                        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                    )
+            }),
+        },
+        Some(_) => false,
     };
     let lone_placeholder = |expr: &Expr| {
         matches!(expr, Expr::Value(v) if matches!(&v.value, Value::Placeholder(p)
             if p == rocky_core::incremental_filter::PLACEHOLDER))
     };
-    let no_group_by = match &select.group_by {
-        GroupByExpr::Expressions(exprs, modifiers) => exprs.is_empty() && modifiers.is_empty(),
-        GroupByExpr::All(_) => false,
-    };
-    let bare_table = matches!(
-        &from.relation,
-        TableFactor::Table {
-            args: None,
-            sample: None,
-            version: None,
-            json_path: None,
-            partitions,
-            with_hints,
-            ..
-        } if partitions.is_empty() && with_hints.is_empty()
-    );
-    let column_name = |expr: &Expr| match expr {
-        Expr::Identifier(ident) => Some(ident.value.clone()),
-        Expr::CompoundIdentifier(parts) => parts.last().map(|ident| ident.value.clone()),
-        _ => None,
-    };
-    let plain_wildcard = |opts: &WildcardAdditionalOptions| {
-        opts.opt_replace.is_none() && opts.opt_rename.is_none() && opts.opt_alias.is_none()
-    };
-    let plain_projection = select.projection.iter().all(|item| match item {
-        SelectItem::UnnamedExpr(expr) => column_name(expr).is_some(),
-        SelectItem::ExprWithAlias { expr, alias } => column_name(expr).is_some_and(|col| {
-            !alias.value.eq_ignore_ascii_case(ts) || col.eq_ignore_ascii_case(ts)
-        }),
-        SelectItem::ExprWithAliases { .. } => false,
-        SelectItem::Wildcard(opts) => plain_wildcard(opts),
-        SelectItem::QualifiedWildcard(kind, opts) => {
-            matches!(kind, SelectItemQualifiedWildcardKind::ObjectName(_)) && plain_wildcard(opts)
-        }
+    // The placeholder compares `filter_column` when set (`<column>` or
+    // `<table>.<column>`). Another column breaks the proof.
+    let filter_compares_ts = filter_column.is_none_or(|filter| {
+        let mut qualifier: Vec<&str> = filter.split('.').collect();
+        qualifier
+            .pop()
+            .is_some_and(|col| col.eq_ignore_ascii_case(ts))
+            && (qualifier.is_empty() || is_table(&qualifier))
     });
-    bare_table
-        && plain_projection
-        && select.exclude.is_none()
-        && select.into.is_none()
-        && from.joins.is_empty()
-        && select.selection.as_ref().is_none_or(lone_placeholder)
-        && select.prewhere.is_none()
-        && select.having.is_none()
-        && select.qualify.is_none()
-        && select.distinct.is_none()
-        && select.top.is_none()
-        && select.lateral_views.is_empty()
-        && select.connect_by.is_empty()
-        && no_group_by
+    plain_projection
+        && plain_order
+        && filter_compares_ts
+        && selection.as_ref().is_none_or(lone_placeholder)
 }
 
 /// The timestamp column a strategy tracks, if any. Used to issue the B3
@@ -1075,32 +1230,128 @@ mod tests {
         );
     }
 
-    /// #2795: the placeholder must compare the probed timestamp column.
+    /// #2795: the placeholder must compare the probed timestamp column, as
+    /// a column of the source table.
     #[test]
     fn filter_column_must_name_the_timestamp_column() {
-        assert!(filter_compares_ts(None, "ts"));
-        assert!(filter_compares_ts(Some("ts"), "ts"));
-        assert!(filter_compares_ts(Some("e.TS"), "ts"));
-        assert!(!filter_compares_ts(Some("_synced_at"), "ts"));
-        assert!(!filter_compares_ts(Some("e._synced_at"), "ts"));
+        let sql = "SELECT * FROM raw.events AS e WHERE @incremental_filter";
+        for filter in [None, Some("ts"), Some("e.TS")] {
+            assert!(copies_every_source_row(sql, "ts", filter), "{filter:?}");
+        }
+        for filter in ["_synced_at", "e._synced_at", "payload.ts", "events.ts"] {
+            assert!(
+                !copies_every_source_row(sql, "ts", Some(filter)),
+                "{filter}"
+            );
+        }
+    }
+
+    fn incremental_model(sql: &str, strategy_extra: &str) -> rocky_core::models::Model {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), sql).unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            format!(
+                "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+                 {strategy_extra}\n[target]\ncatalog = \"c\"\nschema = \"s\"\n"
+            ),
+        )
+        .unwrap();
+        rocky_core::models::load_models_from_dir(tmp.path(), None)
+            .unwrap()
+            .remove(0)
+    }
+
+    /// #2795, use site: the model's `filter_column` reaches the check.
+    #[test]
+    fn a_filter_column_other_than_the_timestamp_never_proves() {
+        let sql = "SELECT * FROM raw.events WHERE @incremental_filter";
+        assert!(!max_ts_never_proves(&incremental_model(sql, "")));
+        assert!(!max_ts_never_proves(&incremental_model(
+            sql,
+            "filter_column = \"ts\""
+        )));
+        assert!(max_ts_never_proves(&incremental_model(
+            sql,
+            "filter_column = \"_synced_at\""
+        )));
+    }
+
+    /// #2795: a `unique_key` build is a `MERGE`, so a plain copy with one is
+    /// never proven. A real `lookback` keeps its own rule.
+    #[test]
+    fn a_unique_key_never_proves() {
+        let sql = "SELECT id, ts FROM raw.events";
+        assert!(!max_ts_never_proves(&incremental_model(sql, "")));
+        assert!(max_ts_never_proves(&incremental_model(
+            sql,
+            "unique_key = [\"id\"]"
+        )));
+        assert!(!max_ts_never_proves(&incremental_model(
+            sql,
+            "unique_key = [\"id\"]\nlookback = \"1 day\""
+        )));
+    }
+
+    /// #2795: the always-build rule needs a raw source. A filtered model
+    /// that reads only skipped project models still follows their verdicts.
+    #[test]
+    fn the_filtered_incremental_rule_needs_a_raw_source() {
+        let model = incremental_model("SELECT id, ts FROM raw.events WHERE id <> 10", "");
+        assert!(max_ts_never_proves(&model));
+        let project = rocky_compiler::project::Project::from_models(vec![model.clone()]).unwrap();
+        let gate = SkipGate::new(
+            super::super::run::SkipGateConfig {
+                feature_enabled: true,
+                force_rebuild: false,
+                rowcount_fallback: true,
+                lag_tolerance_seconds: 0,
+                shadow_or_branch: false,
+                full_refresh: false,
+                tests_on_run: Default::default(),
+                test_batching: Default::default(),
+            },
+            &project,
+        );
+        let sig = serde_json::json!({
+            "upstream_key": "raw.events",
+            "max_ts": "2026-05-01T00:00:00Z",
+            "row_count": 10,
+        });
+        let prior: ModelExecution = serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-05-01T00:00:00Z",
+            "finished_at": "2026-05-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": [sig.clone()],
+        }))
+        .unwrap();
+        let current: UpstreamSig = serde_json::from_value(sig).unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &[]));
+        assert!(!gate.upstream_unchanged(&model, &prior, &[current]));
     }
 
     /// #2795: only SQL that provably passes every source row through counts
     /// as unfiltered. Every row-dropping clause, and anything unparseable,
     /// counts as filtered, so the model builds.
     #[test]
-    fn keeps_every_source_row_is_a_whitelist() {
+    fn copies_every_source_row_is_a_whitelist() {
         for sql in [
             "SELECT id, ts FROM raw.events",
             "SELECT * FROM raw.events",
             "SELECT id, ts FROM raw.events WHERE @incremental_filter",
             "SELECT id, ts FROM raw.events ORDER BY ts",
+            "SELECT events.id, raw.events.ts FROM raw.events",
+            "SELECT events.* FROM raw.events",
             "SELECT e.id, e.ts FROM raw.events e",
             "SELECT e.* FROM raw.events AS e",
             "SELECT id AS order_id, ts FROM raw.events",
             "SELECT id, ts AS ts FROM raw.events",
         ] {
-            assert!(keeps_every_source_row(sql, "ts"), "{sql}");
+            assert!(copies_every_source_row(sql, "ts", None), "{sql}");
         }
         for sql in [
             // The projection changes, aggregates, expands or renames rows.
@@ -1130,9 +1381,25 @@ mod tests {
             "SELECT id, ts FROM raw.events UNION ALL SELECT id, ts FROM raw.more",
             "WITH e AS (SELECT * FROM raw.events) SELECT * FROM e",
             "SELECT id, ts FROM (SELECT * FROM raw.events WHERE id > 1) t",
+            // An alias column list renames columns, so `ts` may be another one.
+            "SELECT id, ts FROM main.events AS e(id, created, ts)",
+            // A qualifier that is not the table reads a struct field.
+            "SELECT id, payload.ts FROM main.events",
+            "SELECT id, payload.ts AS ts FROM main.events",
+            "SELECT id, main.ts FROM main.events",
+            "SELECT id, events.ts FROM main.events AS e",
+            "SELECT payload.* FROM main.events",
+            "SELECT id, \"TS\" FROM main.events AS e WHERE e.id > 0",
+            "SELECT id, \"TS\" AS ts FROM main.events",
+            // Clauses that lock, skip or add rows, or read part of a table.
+            "SELECT id, ts FROM raw.events FOR UPDATE SKIP LOCKED",
+            "SELECT id, ts FROM raw.events ORDER BY ts WITH FILL",
+            "SELECT id, ts FROM raw.events ORDER BY UNNEST(items)",
+            "SELECT id, ts FROM raw.events PREWHERE id > 1",
+            "SELECT id, ts FROM ONLY raw.events",
             "not sql at all",
         ] {
-            assert!(!keeps_every_source_row(sql, "ts"), "{sql}");
+            assert!(!copies_every_source_row(sql, "ts", None), "{sql}");
         }
     }
 

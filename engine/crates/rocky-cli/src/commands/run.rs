@@ -46429,6 +46429,23 @@ auto_create_schemas = true
         assert_eq!(rows, 10);
     }
 
+    /// #2795: a plain copy with a `unique_key` is a `MERGE`. A batch with two
+    /// rows for one key can leave the target's watermark below the source
+    /// `MAX(ts)`, so the model always builds.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_unique_key_builds_on_unchanged_max() {
+        let (out2, rows, _) = incremental_gate_after(
+            "unique_key = [\"id\"]\n",
+            active_gate(true, 0),
+            "CREATE TABLE main.unrelated AS SELECT 1 AS x",
+        )
+        .await;
+        assert!(built(&out2, "inc"), "a unique_key model must not skip");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(rows, 10);
+    }
+
     /// B3a: an `incremental` model with a `lookback` re-reads the rows below
     /// the watermark, so a late row inside the window changes its output
     /// while the source `MAX(ts)` stays put. The gate must not skip it on
