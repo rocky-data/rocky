@@ -482,7 +482,7 @@ Rocky runs `MERGE INTO <target> AS target USING (<model SELECT>) AS source ON ta
 
 `merge` writes with `MERGE ... ON target.key = source.key`. NULL never equals NULL. A source row with a NULL key matches nothing, so every run that reads it inserts it again. The same holds for an `incremental` model with a `unique_key`.
 
-`rocky compile` warns `W075` when a key column can be NULL. It warns only when it knows the column's type from your sources (a schema cache, or `--with-seed`) or from the models upstream. With no known source schema it stays quiet. Some queries also leave the key's type unknown even with schemas (for example a derived table, a window function such as `LAG`, or a scalar subquery), and Rocky stays quiet there too. The absence of `W075` does not prove the key is never NULL.
+`rocky compile` warns `W075` when a key column can be NULL. It warns only when it knows the column's type from your source schemas: the schema cache, or `data/seed.sql`. With no known source schema it stays quiet. Some queries also leave the key's type unknown even with schemas (for example a derived table, a window function such as `LAG`, or a scalar subquery), and Rocky stays quiet there too. The absence of `W075` does not prove the key is never NULL.
 
 Clear the warning in one of these ways:
 
@@ -492,9 +492,9 @@ Clear the warning in one of these ways:
 
 A filter in an upstream model does not clear the warning.
 
-To fail the compile, run `rocky compile --deny-warnings W075`. The step needs source schemas, or it passes without checking. A fresh CI checkout has no schema cache: fill it first with `rocky discover --with-schemas`, or give the sources in a seed and pass `--with-seed`. DuckDB does not fill the cache, so use a seed there.
+To fail the compile, run `rocky compile --deny-warnings W075`. The step needs source schemas, or it passes without checking. A fresh CI checkout has no schema cache, so give the sources in `data/seed.sql` and pass `--with-seed`. `rocky discover --with-schemas` fills the cache only for a replication pipeline on Databricks, Snowflake or BigQuery.
 
-`rocky run` does not refuse. It logs `W075` only when its own compile knows the key's type, from the schema cache or from upstream models.
+`rocky run` does not refuse. It logs `W075` only when its own compile knows the key's type from the schema cache. It does not read a seed.
 
 ---
 
