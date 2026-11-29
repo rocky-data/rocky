@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **serve:** no job submitted over HTTP inherits the server's `ROCKY_PRINCIPAL_ID` (#2832). That variable names whoever started the server, not the caller, so a job could record the wrong actor in the decision ledger. Before, only the approve job dropped it. Rows written by a job now read `unnamed`. A server that used the id as a job label loses that label, and a `${ROCKY_PRINCIPAL_ID}` in `rocky.toml` or a hook in a job now sees it unset. A malformed server value no longer fails a job. Unchanged: `ROCKY_PRINCIPAL`, the class policy evaluates, is still inherited by every job but approve, and scheduled and webhook-triggered runs still inherit the id.
+
 ## [1.96.0] — 2026-11-29
 
 ### Security
