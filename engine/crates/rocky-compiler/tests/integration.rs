@@ -3178,3 +3178,23 @@ fn w075_stays_quiet_without_a_proven_nullable_key() {
         assert_eq!(w075_count(&result), 0, "{:?}", result.diagnostics);
     }
 }
+
+/// A key built by a function Rocky does not type is nullable only by default,
+/// even over typed, NOT NULL inputs. Hashed keys are common, and a warning
+/// here would refuse a correct model under `--deny-warnings`.
+#[test]
+fn w075_ignores_a_key_of_unknown_type() {
+    for sql in [
+        "SELECT MD5(CAST(pk AS VARCHAR)) AS id FROM src",
+        "SELECT CONCAT(pk, '-', pk) AS id FROM src",
+    ] {
+        let result = compile_keyed(MERGE_ID, sql, Source::Typed);
+        let key = result.type_check.typed_models["leaf"]
+            .iter()
+            .find(|c| c.name == "id")
+            .expect("leaf.id");
+        assert_eq!(key.data_type, rocky_ir::RockyType::Unknown, "{sql}");
+        assert!(key.nullable, "{sql}");
+        assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
+    }
+}
