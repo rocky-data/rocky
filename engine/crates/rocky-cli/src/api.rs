@@ -36,7 +36,9 @@
 //! POST /api/v1/jobs/product_approve             → approve a product spec (= rocky product approve) → 202 {job_id}
 //! POST /api/v1/jobs/compact                     → plan a compaction (= rocky compact) → 202 {job_id}
 //! POST /api/v1/jobs/diff                        → structural model diff (= rocky ci-diff) → 202 {job_id}
+//! GET  /api/v1/jobs                             → jobs in flight + the newest finished, newest first
 //! GET  /api/v1/jobs/:id                          → job status (+ embedded result when done)
+//! POST /api/v1/jobs/:id/cancel                   → stop a job this process started → 202 {job_id, signal, terminates_delivered}
 //! ```
 //!
 //! ## Contract (`/api/v1`)
@@ -121,10 +123,10 @@ use crate::output::{
 use crate::output::{
     ColumnLineageOutput, CompileOutput, DagExecutionOutput, DagLayersOutput, DagNodeResultOutput,
     DagNodeStatusOutput, DagOutput, DagStatusOutput, ErrorEnvelope, HealthOutput, HistoryOutput,
-    JobKind, JobState, JobStatus, LineageOutput, MetaOutput, MetricsOutput, ModelColumnOutput,
-    ModelDetailOutput, ModelHistoryOutput, ModelListEntry, ModelListOutput, ScheduleSpoolOutput,
-    ScheduleStatusOutput, SettingsOutput, TokenScopeLabel, TokenSettings, TypedColumnOutput,
-    WebhookSecretStatus, cap_model_sql,
+    JOB_LIST_FINISHED_LIMIT, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
+    MetaOutput, MetricsOutput, ModelColumnOutput, ModelDetailOutput, ModelHistoryOutput,
+    ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
+    TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
 };
 
 use crate::commands::package::PackageListOutput;
@@ -135,7 +137,7 @@ use crate::output::{
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
 use rocky_server::auth::TokenScope;
-use rocky_server::jobs::{CancelMessage, CancelRequest};
+use rocky_server::jobs::{CancelMessage, CancelRequest, DeliveryRecorder};
 
 /// Bind config for [`serve`].
 ///
@@ -216,6 +218,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/jobs/compact", post(submit_compact))
         .route("/api/v1/jobs/diff", post(submit_diff))
         .route("/api/v1/branches", get(list_branches))
+        .route("/api/v1/jobs", get(list_jobs))
         .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/api/v1/schedule", get(schedule_status))
@@ -244,6 +247,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/gc/derivable", get(gc_derivable))
         .route("/api/v1/lint", get(lint))
         .route("/api/v1/doctor", get(doctor_local))
+        .route("/api/v1/estimate", get(estimate))
+        .route("/api/v1/freshness", get(freshness))
         // Webhook ingress. Registered BEFORE the auth layer like every route, but
         // the middleware PREFIX-exempts `/api/v1/hooks/trigger/{pipeline}` from
         // the Bearer token (see `rocky_server::auth`): the handler authenticates
@@ -710,6 +715,21 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message, None)
     }
 
+    /// `413` — a job request body over [`crate::ui::MAX_REQUEST_BODY_BYTES`].
+    /// The same code, message and hint as the router's own `413` envelope
+    /// ([`crate::ui::envelope_payload_too_large`]).
+    fn job_request_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!(
+                "the request body exceeds the {}-byte limit",
+                crate::ui::MAX_REQUEST_BODY_BYTES
+            ),
+            Some("send a smaller body; a job request is a few hundred bytes"),
+        )
+    }
+
     /// `409` — `products/<name>.toml` exists but the spec loader rejects it,
     /// so the product's output model cannot be resolved. An integrity fault of
     /// a custody file, like a malformed review marker, not a server fault.
@@ -839,14 +859,30 @@ impl IntoResponse for ApiError {
 /// `200` with an empty pipeline list: that asserts "nothing is scheduled" when
 /// the truth is "we cannot tell what is scheduled". State-store failures keep
 /// the existing mapping, including `503` on flock contention.
-fn map_schedule_err(err: ScheduleStatusError, running_job_id: Option<String>) -> ApiError {
+fn map_schedule_err(err: ScheduleStatusError, state: &ServerState) -> ApiError {
     match err {
         ScheduleStatusError::ConfigInvalid(message) => ApiError::config_invalid(&message),
-        ScheduleStatusError::State(e) => map_state_err(e, running_job_id),
+        ScheduleStatusError::State(e) => map_state_err(e, state),
     }
 }
 
-fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError {
+/// [`map_state_err_with`] for a route of `state`: the busy arm names the
+/// permit's current holder, and a `500` message passes through
+/// [`route_text`], so it names neither the project's nor the state store's
+/// absolute path, even one with a space in it.
+fn map_state_err(err: anyhow::Error, state: &ServerState) -> ApiError {
+    map_state_err_with(err, state.mutation_permit.running_job(), &|message| {
+        route_text(message, state)
+    })
+}
+
+/// The mapping of [`map_state_err`], with the `500` message passed through
+/// `scrub`.
+fn map_state_err_with(
+    err: anyhow::Error,
+    running_job_id: Option<String>,
+    scrub: &dyn Fn(&str) -> String,
+) -> ApiError {
     use rocky_core::state::StateError;
     match err.downcast::<StateError>() {
         Ok(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => {
@@ -861,8 +897,10 @@ fn map_state_err(err: anyhow::Error, running_job_id: Option<String>) -> ApiError
             missing,
             ..
         }) => ApiError::state_needs_migration(found, expected, &missing),
-        Ok(other) => ApiError::internal(other.to_string()),
-        Err(other) => ApiError::internal(other.to_string()),
+        // A state-store error names the store's absolute path, so a `500`
+        // passes on only the scrubbed text.
+        Ok(other) => ApiError::internal(scrub(&other.to_string())),
+        Err(other) => ApiError::internal(scrub(&other.to_string())),
     }
 }
 
@@ -1032,6 +1070,7 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "POST /api/v1/jobs/compact",
         "POST /api/v1/jobs/diff",
         "GET /api/v1/branches",
+        "GET /api/v1/jobs",
         "GET /api/v1/jobs/{id}",
         "POST /api/v1/jobs/{id}/cancel",
         "GET /api/v1/schedule",
@@ -1059,6 +1098,8 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "GET /api/v1/gc/derivable",
         "GET /api/v1/lint",
         "GET /api/v1/doctor",
+        "GET /api/v1/estimate",
+        "GET /api/v1/freshness",
         "POST /api/v1/hooks/trigger/{pipeline}",
     ]
     .into_iter()
@@ -1242,7 +1283,7 @@ async fn project(
         },
     )
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
 
     Ok(PrettyJson(ProjectOutput {
         name,
@@ -1448,7 +1489,7 @@ async fn compile_status(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     Ok(PrettyJson(output))
 }
@@ -1529,7 +1570,7 @@ async fn full_dag(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
     let compile = state.compile_result.read().await;
     Ok(PrettyJson(mark_compiled_nodes(output, compile.as_ref())))
@@ -1571,12 +1612,30 @@ async fn list_runs(
     // The redb open + scan are sync work that can sleep on the state flock
     // (see `StateStore::open_redb_with_retry`); move it off the async runtime.
     let state_path = state_path_for(&state);
-    let output = store_read(&state, move || {
+    let mut output = store_read(&state, move || {
         history_runs_output(&state_path, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
+    withhold_test_errors(&mut output);
     Ok(PrettyJson(output))
+}
+
+/// The detail `GET /api/v1/runs` serves for a test that could not run. The
+/// stored detail is the warehouse's error text, which quotes SQL, data values
+/// and local paths.
+const TEST_COULD_NOT_RUN: &str =
+    "the test could not run; run `rocky history --output json` on the server for the error";
+
+/// Replace the detail of every test that did not reach a verdict. A `pass` or
+/// `fail` detail is a count Rocky wrote and is kept; any other status is
+/// withheld.
+fn withhold_test_errors(output: &mut HistoryOutput) {
+    for test in output.runs.iter_mut().flat_map(|run| &mut run.test_results) {
+        if test.status != "pass" && test.status != "fail" && test.detail.is_some() {
+            test.detail = Some(TEST_COULD_NOT_RUN.to_string());
+        }
+    }
 }
 
 /// `GET /api/v1/models/:name/history` — canonical [`ModelHistoryOutput`].
@@ -1593,7 +1652,7 @@ async fn model_history(
         model_history_output(&state_path, &name, None, false, 20)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1610,7 +1669,7 @@ async fn model_metrics(
         metrics_output(&state_path, &name, false, None, false)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1706,7 +1765,7 @@ async fn list_products(
     let state_path = state_path_for(&state);
     let output = store_read(&state, move || product_list_in(&root, Some(&state_path)))
         .await?
-        .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+        .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1749,7 +1808,7 @@ async fn get_product(
         Ok(Some(status))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(status) => Ok(PrettyJson(status)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1778,7 +1837,7 @@ async fn product_journal(
         product_journal_in(&root, Some(&state_path), &lookup)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         Some(journal) => Ok(PrettyJson(journal)),
         None => Err(ApiError::product_not_found(&name)),
@@ -1826,7 +1885,7 @@ async fn cost_month(
         crate::commands::compute_month_cost(&state_path, &config_path, &month, now)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1850,7 +1909,7 @@ async fn review_queue(
         compute_review_queue(&root, &config, &state_path, &models_dir)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -1880,7 +1939,7 @@ async fn review_status(
             .map(|status| ReviewStatusLookup::Found(Box::new(status)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         ReviewStatusLookup::Found(status) => Ok(PrettyJson(*status)),
         ReviewStatusLookup::NoPlan => Err(ApiError::plan_not_found(&plan_id)),
@@ -1983,8 +2042,9 @@ async fn review_diff(
     // Whether the plan is review-gated at all, asked of the same predicate the
     // CLI's own guard asks — never read out of its error message, which would
     // drift the moment the wording changed.
+    // `read_plan` names the plan file's absolute path.
     let plan = crate::plan_store::read_plan(&root, &plan_id)
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
     if !crate::commands::plan_is_reviewable(&plan) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2043,7 +2103,7 @@ async fn review_diff(
         Ok(output) => Ok(PrettyJson(output)),
         // The reviewability refusal is already handled above, so anything left
         // here is a genuine failure of this server.
-        Err(e) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(e) => Err(ApiError::internal(route_text(&format!("{e:#}"), &state))),
     }
 }
 
@@ -2097,10 +2157,7 @@ async fn model_rows(
         ));
     }
 
-    let consented = headers
-        .get(CONSENT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let consented = warehouse_consent(&headers);
 
     // One sample at a time, refused immediately rather than queued: waiting
     // behind a call that may run the full timeout is worse for the caller than
@@ -2152,6 +2209,238 @@ async fn model_rows(
             Some("the warehouse may still be running the query; narrow the model or lower `limit`"),
         )),
     }
+}
+
+/// Whether the request carries the per-request warehouse consent: the literal
+/// `true`, case-insensitively.
+fn warehouse_consent(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONSENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Run a warehouse read under the bounds of `GET /api/v1/models/{name}/rows`:
+/// one at a time across all three routes, the sample deadline, never a partial
+/// result, and `Cache-Control: no-store`.
+///
+/// The whole read runs on the blocking pool and the permit rides with it, so
+/// the deadline fires even during synchronous work, and a read the route
+/// stopped waiting for keeps the lane until it really ends (#1816).
+async fn bounded_warehouse_read<T, F, Fut>(
+    state: &ServerState,
+    timeout_code: &str,
+    work: F,
+) -> Result<Response, ApiError>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let Ok(permit) = Arc::clone(&state.warehouse_samples).try_acquire_owned() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_busy",
+            "another warehouse read is in flight",
+            Some("retry in a moment; one warehouse read runs at a time"),
+        )
+        .retry_after(5));
+    };
+    let timeout = state.sample_timeout();
+    let runtime = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || {
+        let _held = permit;
+        runtime.block_on(work())
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(Ok(output))) => {
+            let mut response = PrettyJson(output).into_response();
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
+        }
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(join)) => Err(map_join_err(&join)),
+        Err(_) => Err(read_timed_out(timeout_code, timeout)),
+    }
+}
+
+/// The `504` of a warehouse read that passed its time limit, whether the
+/// route's timer fired or the read itself stopped at its deadline.
+fn read_timed_out(timeout_code: &str, timeout: std::time::Duration) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        timeout_code,
+        format!("the read did not finish within {timeout:?}"),
+        Some("the warehouse may still be running the query; retry once it has finished"),
+    )
+}
+
+/// One line of a read route's message: no absolute path, no registered secret.
+fn route_text(text: &str, state: &ServerState) -> String {
+    sanitize_job_text(&scrubbed_message(text, state))
+}
+
+/// Map an error of the estimate or freshness read, with the statuses and codes
+/// of [`sample_failure_to_api_error`]. A read that stopped at its deadline is
+/// the same `504` as the route's timer, `timeout_code` included.
+fn map_warehouse_read_err(
+    error: anyhow::Error,
+    state: &ServerState,
+    timeout_code: &str,
+) -> ApiError {
+    use crate::commands::{PreviewFailure, ReadRouteError};
+    let failure = |kind: &str, message: String| {
+        sample_failure_to_api_error(PreviewFailure {
+            kind: kind.to_string(),
+            message,
+            extra: None,
+        })
+    };
+    let error = match error.downcast::<ReadRouteError>() {
+        Ok(ReadRouteError::Consent(refusal)) => return sample_failure_to_api_error(refusal),
+        Ok(ReadRouteError::Adapter(message)) => {
+            return failure("adapter_error", route_text(&message, state));
+        }
+        Ok(ReadRouteError::Pipeline(message)) => {
+            return failure("pipeline_error", route_text(&message, state));
+        }
+        // The read can see its deadline pass before the route's timer
+        // fires, so it answers the same `504`, never a `500`.
+        Ok(ReadRouteError::Deadline) => {
+            return read_timed_out(timeout_code, state.sample_timeout());
+        }
+        Err(other) => other,
+    };
+    if let Some(unavailable) = error.downcast_ref::<crate::registry::WarehouseUnavailable>() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "warehouse_unavailable",
+            route_text(&unavailable.0, state),
+            None,
+        );
+    }
+    if let Some(unknown) = error.downcast_ref::<crate::commands::ModelNotFound>() {
+        return failure("model_not_found", unknown.to_string());
+    }
+    if error
+        .downcast_ref::<rocky_core::state::StateError>()
+        .is_some()
+    {
+        return map_state_err(error, state);
+    }
+    let message = format!("{error:#}");
+    if error
+        .downcast_ref::<rocky_core::config::ConfigError>()
+        .is_some()
+    {
+        return ApiError::config_invalid(&route_text(&message, state));
+    }
+    ApiError::internal(route_text(&without_config_values(&message), state))
+}
+
+/// Query string of `GET /api/v1/estimate`.
+#[derive(Debug, Deserialize)]
+struct EstimateQuery {
+    /// Estimate this model only.
+    model: Option<String>,
+    /// The pipeline whose target adapter runs the `EXPLAIN`.
+    pipeline: Option<String>,
+}
+
+/// `GET /api/v1/estimate` — canonical [`EstimateOutput`].
+///
+/// `rocky estimate --output json` with `raw_explain` empty and fixed text for
+/// a failed `EXPLAIN`. `EXPLAIN` receives one statement per model or none, and
+/// a DuckDB database is opened read-only, never created. Bounded by
+/// [`bounded_warehouse_read`].
+async fn estimate(
+    State(state): State<Arc<ServerState>>,
+    ApiQuery(query): ApiQuery<EstimateQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let config = state
+        .config_path
+        .clone()
+        .ok_or_else(ApiError::engine_not_ready)?;
+    let access = crate::commands::WarehouseAccess::ReadRoute {
+        allow_warehouse: warehouse_consent(&headers),
+        deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+    };
+    let shared = Arc::clone(&state);
+    bounded_warehouse_read(&state, "estimate_timeout", move || async move {
+        #[cfg(test)]
+        crate::commands::hold_read_for_test(&config).await;
+        let mut output = crate::commands::compute_estimate_as(
+            access,
+            &config,
+            &shared.models_dir,
+            query.pipeline.as_deref(),
+            query.model.as_deref(),
+        )
+        .await
+        .map_err(|e| map_warehouse_read_err(e, &shared, "estimate_timeout"))?
+        .output;
+        for gap in output.skipped.iter_mut().chain(&mut output.explain_failed) {
+            gap.reason = route_text(&gap.reason, &shared);
+        }
+        Ok(output)
+    })
+    .await
+}
+
+/// Query string of `GET /api/v1/freshness`.
+#[derive(Debug, Deserialize)]
+struct FreshnessQuery {
+    /// Check this transformation pipeline only.
+    pipeline: Option<String>,
+}
+
+/// `GET /api/v1/freshness` — canonical [`FreshnessOutput`].
+///
+/// `rocky freshness --output json` with fixed text for a warehouse error. It
+/// reads run history and drops the state store before the first warehouse
+/// query, and opens DuckDB read-only. A failing check is a `200` report, not an
+/// HTTP error. Bounded by [`bounded_warehouse_read`].
+async fn freshness(
+    State(state): State<Arc<ServerState>>,
+    ApiQuery(query): ApiQuery<FreshnessQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let config = state
+        .config_path
+        .clone()
+        .ok_or_else(ApiError::engine_not_ready)?;
+    let access = crate::commands::WarehouseAccess::ReadRoute {
+        allow_warehouse: warehouse_consent(&headers),
+        deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+    };
+    let shared = Arc::clone(&state);
+    bounded_warehouse_read(&state, "freshness_timeout", move || async move {
+        #[cfg(test)]
+        crate::commands::hold_read_for_test(&config).await;
+        let mut output = crate::commands::freshness_read(
+            access,
+            &config,
+            &state_path_for(&shared),
+            query.pipeline.as_deref(),
+            Arc::clone(&shared.store_access),
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|e| map_warehouse_read_err(e, &shared, "freshness_timeout"))?;
+        for check in output.sources.iter_mut().chain(&mut output.models) {
+            if let Some(message) = &mut check.message {
+                *message = route_text(message, &shared);
+            }
+        }
+        for warning in &mut output.warnings {
+            *warning = route_text(warning, &shared);
+        }
+        Ok(output)
+    })
+    .await
 }
 
 /// Map a `PreviewFailure` onto the API error surface, one `error_kind` at a
@@ -2269,7 +2558,7 @@ async fn governor_brief(
         compute_brief(&root, &state_path, &config, since, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2314,7 +2603,7 @@ async fn audit_scorecard(
         compute_audit_scorecard(&state_path, by, window.as_deref())
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2363,7 +2652,7 @@ async fn custody_chain(
             (Some(reject), Some(name)) => {
                 ApiError::product_spec_invalid(name, reject.code, &reject.message)
             }
-            _ => map_state_err(e, state.mutation_permit.running_job()),
+            _ => map_state_err(e, &state),
         }
     })?;
     Ok(PrettyJson(output))
@@ -2449,7 +2738,7 @@ async fn audit_ledger(
             .map(|output| AuditLookup::Found(Box::new(output)))
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     match output {
         AuditLookup::Found(output) => Ok(PrettyJson(*output)),
         AuditLookup::NoProduct => Err(ApiError::product_not_found(&product_name)),
@@ -2567,9 +2856,11 @@ async fn compliance(
     .map_err(|e| map_join_err(&e))?
     .map_err(|e| match e {
         crate::commands::ComplianceRouteError::Config { .. } => {
-            ApiError::config_invalid(&e.to_string())
+            ApiError::config_invalid(&route_text(&e.to_string(), &state))
         }
-        crate::commands::ComplianceRouteError::Models(_) => ApiError::internal(e.to_string()),
+        crate::commands::ComplianceRouteError::Models(_) => {
+            ApiError::internal(route_text(&e.to_string(), &state))
+        }
     })?;
     Ok(PrettyJson(output))
 }
@@ -2611,7 +2902,7 @@ async fn replay_check(
                 lookup.to_string(),
                 Some("list the run's models at GET /api/v1/runs"),
             ),
-            None => map_state_err(e, state.mutation_permit.running_job()),
+            None => map_state_err(e, &state),
         }
     })?;
     let output = tokio::task::spawn_blocking(move || crate::commands::classify_replay_facts(facts))
@@ -2650,7 +2941,7 @@ async fn recipe_history(
         )
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -2688,6 +2979,14 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
     };
     add(&served_project_root(state));
     add(&state.models_dir);
+    // The state store may live outside the project. Its directory is
+    // replaced as a whole, so a space in it does not cut the path short of
+    // the generic redactor.
+    let state_path = state_path_for(state);
+    add(&state_path);
+    if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        add(parent);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         add(&cwd);
     }
@@ -2743,7 +3042,7 @@ async fn catalog(
         crate::commands::read_run_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
         let lock = shared.compile_result.blocking_read();
@@ -2896,7 +3195,7 @@ async fn gc_derivable(
         crate::commands::read_gc_facts_request_scoped(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     let output = tokio::task::spawn_blocking(move || {
         crate::commands::gc_report_from_facts(
             facts,
@@ -3053,13 +3352,12 @@ async fn schedule_status(
     // process cwd — the same derivation the reconciler uses, so a `serve
     // --scheduler` and a cron `rocky tick` are reported against one tick lock.
     let rocky_dir = crate::commands::scheduler::rocky_dir_for_config(&config_path);
-    let running_job_id = state.mutation_permit.running_job();
 
     let output = store_read(&state, move || {
         schedule_status_output(&config_path, &state_path, &rocky_dir, chrono::Utc::now())
     })
     .await?
-    .map_err(|e| map_schedule_err(e, running_job_id))?;
+    .map_err(|e| map_schedule_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -3295,7 +3593,7 @@ async fn policy_show(
         return Err(ApiError::engine_not_ready());
     };
     let (policy, state_cfg) = policy_show_config(&config_path)
-        .map_err(|e| ApiError::config_invalid(&format!("{e:#}")))?;
+        .map_err(|e| ApiError::config_invalid(&route_text(&format!("{e:#}"), &state)))?;
     // With no `[policy]` block the enforcement gate returns NotConfigured
     // before it reads a freeze source. The route reads neither too, so it
     // cannot list a freeze the engine would not honour. Same branch the CLI
@@ -3306,10 +3604,10 @@ async fn policy_show(
         let running_job_id = state.mutation_permit.running_job();
         let ledger = store_read(&state, move || read_policy_show_ledger(&state_path, remote))
             .await?
-            .map_err(|e| map_state_err(e, running_job_id))?;
+            .map_err(|e| map_state_err_with(e, running_job_id, &|m| route_text(m, &state)))?;
         let markers = load_policy_show_markers(&state_cfg)
             .await
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+            .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
         (ledger, markers)
     } else {
         (
@@ -3532,6 +3830,37 @@ pub(crate) struct JobRequest {
     semantic: Option<bool>,
 }
 
+/// Parse a job submission body into a [`JobRequest`].
+///
+/// An empty body is the default request. The body is untrusted, so the parse
+/// is bounded here and does not rely on the router's layers alone:
+///
+/// - A body over [`crate::ui::MAX_REQUEST_BODY_BYTES`] is refused `413
+///   payload_too_large` before any parse. The router's `DefaultBodyLimit`
+///   refuses it first in every mode; this check keeps the bound when the
+///   handler is reached some other way.
+/// - [`JobRequest`] is a flat struct of optional strings and one optional
+///   boolean, with `deny_unknown_fields`: no nested, polymorphic or
+///   collection field to grow.
+/// - Trailing bytes after the JSON value are refused (`end()`), and serde_json's
+///   recursion limit applies.
+///
+/// Any parse error is `400 bad_request`, `invalid job request body: <error>`.
+fn parse_job_request(body: &[u8]) -> Result<JobRequest, ApiError> {
+    if body.is_empty() {
+        return Ok(JobRequest::default());
+    }
+    if body.len() > crate::ui::MAX_REQUEST_BODY_BYTES {
+        return Err(ApiError::job_request_too_large());
+    }
+    let invalid =
+        |e: serde_json::Error| ApiError::bad_request(format!("invalid job request body: {e}"));
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let request = JobRequest::deserialize(&mut deserializer).map_err(invalid)?;
+    deserializer.end().map_err(invalid)?;
+    Ok(request)
+}
+
 /// Mint an opaque, collision-resistant job id for this sidecar.
 fn new_job_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3678,6 +4007,21 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
         principal: job.principal,
         error: if legacy { None } else { job.error },
         result: if legacy { None } else { job.result },
+        terminates_delivered: None,
+    }
+}
+
+/// [`job_status_from`], plus how many terminates this process delivered to
+/// the job while it still runs it ([`JobStatus::terminates_delivered`]).
+fn job_status_for(state: &ServerState, job: PersistedJob) -> JobStatus {
+    let terminates_delivered = if job.is_in_flight() {
+        state.job_cancels.terminates(&job.job_id)
+    } else {
+        None
+    };
+    JobStatus {
+        terminates_delivered,
+        ..job_status_from(job)
     }
 }
 
@@ -4103,7 +4447,7 @@ async fn list_branches(
         crate::commands::compute_branch_list(&state_path)
     })
     .await?
-    .map_err(|e| map_state_err(e, state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
 }
 
@@ -4121,12 +4465,7 @@ async fn submit_job(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Response, ApiError> {
-    let request: JobRequest = if body.is_empty() {
-        JobRequest::default()
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|e| ApiError::bad_request(format!("invalid job request body: {e}")))?
-    };
+    let request = parse_job_request(body)?;
     validate_job_plan_id(kind, &request)?;
     validate_freeze_fields(kind, &request)?;
     validate_preview_fields(kind, &request)?;
@@ -4210,6 +4549,7 @@ async fn submit_job(
     // being written is answered `409 job_not_running`, not a `202` for a
     // child that is already gone.
     let (cancel_guard, cancel_rx) = state.job_cancels.register(&job_id);
+    let recorder = state.job_cancels.recorder(&job_id);
     cache_job(&state, record.clone()).await;
     let task_state = state.clone();
     tokio::spawn(async move {
@@ -4220,6 +4560,7 @@ async fn submit_job(
             state_path.clone(),
             request,
             cancel_rx,
+            recorder,
         )
         .await;
 
@@ -5049,6 +5390,7 @@ async fn execute_job_subprocess(
     state_path: std::path::PathBuf,
     request: JobRequest,
     cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
+    recorder: DeliveryRecorder,
 ) -> (JobState, Option<serde_json::Value>, Option<String>) {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -5070,7 +5412,11 @@ async fn execute_job_subprocess(
         &request,
     );
 
-    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER).await {
+    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal| {
+        recorder.record(signal)
+    })
+    .await
+    {
         Ok(output) => output,
         Err(e) => {
             return (
@@ -5170,6 +5516,7 @@ async fn run_job_child(
     mut cmd: tokio::process::Command,
     mut cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     kill_after: std::time::Duration,
+    on_delivered: impl Fn(GroupSignal) + Send,
 ) -> std::io::Result<JobChildOutput> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -5210,6 +5557,9 @@ async fn run_job_child(
                 Some((signal, reply)) => {
                     let delivered = signal_job_child(&mut child, signal);
                     if delivered {
+                        // Counted here, where it was sent, before the answer:
+                        // the cancel route may never read the answer.
+                        on_delivered(signal);
                         signalled = Some(strongest(signalled, signal));
                         match signal {
                             GroupSignal::Terminate => {
@@ -5236,6 +5586,7 @@ async fn run_job_child(
                     "a job child did not exit after its forced-exit terminate; killing it"
                 );
                 if signal_job_child(&mut child, GroupSignal::Kill) {
+                    on_delivered(GroupSignal::Kill);
                     signalled = Some(GroupSignal::Kill);
                 }
             }
@@ -5337,6 +5688,7 @@ async fn cancel_job(
     // The state file is the server's own, never derived from the request.
     // Resolve it before the request id is handed to `job_cancels`.
     let state_path = state_path_for(&state);
+    let prior_terminates = state.job_cancels.terminates(&id).unwrap_or(0);
     match state.job_cancels.request(&id) {
         CancelRequest::Sent(signal, answer) => {
             // The job's task answers as soon as its select loop takes the
@@ -5349,15 +5701,25 @@ async fn cancel_job(
             if !delivered {
                 return Err(ApiError::job_not_running(&id));
             }
-            state.job_cancels.delivered(&id);
-            tracing::info!(job_id = %id, ?signal, "job cancel delivered");
+            // The job's task recorded the delivery before it answered. The job
+            // can settle and unregister after that; its count is then the one
+            // it had before plus this signal.
+            let terminates = state
+                .job_cancels
+                .terminates(&id)
+                .unwrap_or(prior_terminates + u32::from(signal == GroupSignal::Terminate));
+            tracing::info!(job_id = %id, ?signal, terminates, "job cancel delivered");
             let signal = match signal {
                 GroupSignal::Terminate => "terminate",
                 GroupSignal::Kill => "kill",
             };
             return Ok((
                 StatusCode::ACCEPTED,
-                PrettyJson(serde_json::json!({ "job_id": id, "signal": signal })),
+                PrettyJson(serde_json::json!({
+                    "job_id": id,
+                    "signal": signal,
+                    "terminates_delivered": terminates,
+                })),
             )
                 .into_response());
         }
@@ -5379,9 +5741,7 @@ async fn cancel_job(
                     store.get_job(&lookup_id)
                 })
                 .await?
-                .map_err(|e| {
-                    map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job())
-                })?
+                .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?
             }
         }
     };
@@ -5770,7 +6130,7 @@ async fn get_job(
     // after that write is not scrubbed from the cached or durable copy here;
     // that known limit is tracked by #1919 and #1920.
     if let Some(record) = state.jobs.get(&id).await {
-        return Ok(PrettyJson(job_status_from(record)));
+        return Ok(PrettyJson(job_status_for(&state, record)));
     }
 
     let state_path = state_path_for(&state);
@@ -5784,7 +6144,7 @@ async fn get_job(
         store.get_job(&lookup_id)
     })
     .await?
-    .map_err(|e| map_state_err(anyhow::Error::from(e), state.mutation_permit.running_job()))?;
+    .map_err(|e| map_state_err(anyhow::Error::from(e), &state))?;
 
     match record {
         Some(record) => {
@@ -5808,10 +6168,82 @@ async fn get_job(
             if !record.is_in_flight() {
                 cache_job(&state, record.clone()).await;
             }
-            Ok(PrettyJson(job_status_from(record)))
+            Ok(PrettyJson(job_status_for(&state, record)))
         }
         None => Err(ApiError::job_not_found(&id)),
     }
+}
+
+/// `GET /api/v1/jobs` — the jobs this server knows, newest first: every job
+/// in flight and the [`JOB_LIST_FINISHED_LIMIT`] newest finished ones.
+///
+/// Each entry is what `GET /api/v1/jobs/{id}` serves for that id. A record
+/// this process caches wins over its durable copy, by id, for every listed
+/// job, as on that route. A durable-only record passes through
+/// [`sanitize_for_storage`] first, and [`job_status_for`] withholds a legacy
+/// record's payload. The list never warms the cache.
+///
+/// A store another process holds (a `rocky run` holds it for its whole run)
+/// answers from this process's cache alone, with `complete: false`. Every job
+/// this process can cancel is in the cache from submission, so it is never
+/// missing. Only a durable read that succeeded and skipped no unreadable row
+/// makes `complete: true`, so an unread store or a damaged row never reads as
+/// "no other jobs". An absent store is read as empty: the open tells an
+/// absent file from an unreadable one (`classify_not_found`), so no
+/// `exists()` probe decides it here.
+///
+/// The store opens through the request-scoped funnel (`with_store`), with
+/// the same small cache budget as the run history: the `JOBS` table is never
+/// pruned, and its scan must not grow the page cache to redb's default.
+async fn list_jobs(
+    State(state): State<Arc<ServerState>>,
+) -> Result<PrettyJson<JobListOutput>, ApiError> {
+    use rocky_core::state::StateError;
+
+    let state_path = state_path_for(&state);
+    let read = store_read(&state, move || {
+        crate::commands::with_request_scoped_store(&state_path, |store| {
+            Ok(store.list_recent_jobs(JOB_LIST_FINISHED_LIMIT)?)
+        })
+    })
+    .await?;
+    let (durable, complete) = match read {
+        Ok(recent) => (recent.jobs, recent.skipped == 0),
+        Err(e) => match e.downcast_ref::<StateError>() {
+            Some(StateError::Busy { .. } | StateError::LockHeldByOther { .. }) => {
+                (Vec::new(), false)
+            }
+            _ => return Err(map_state_err(e, &state)),
+        },
+    };
+
+    let mut records: std::collections::HashMap<String, PersistedJob> =
+        std::collections::HashMap::with_capacity(durable.len());
+    for record in durable {
+        let record = match state.jobs.get(&record.job_id).await {
+            Some(cached) => cached,
+            None => sanitize_for_storage(record),
+        };
+        records.insert(record.job_id.clone(), record);
+    }
+    for record in state.jobs.recent(JOB_LIST_FINISHED_LIMIT).await {
+        records.insert(record.job_id.clone(), record);
+    }
+    let records = rocky_core::state::select_recent_jobs(
+        records.into_values().collect(),
+        |job| {
+            (
+                rocky_core::state::job_order_time(&job.submitted_at),
+                job.is_in_flight(),
+            )
+        },
+        JOB_LIST_FINISHED_LIMIT,
+    );
+    let jobs = records
+        .into_iter()
+        .map(|record| job_status_for(&state, record))
+        .collect();
+    Ok(PrettyJson(JobListOutput { jobs, complete }))
 }
 
 #[cfg(test)]
@@ -5820,6 +6252,60 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tower::ServiceExt;
+
+    /// The job body parse keeps every refusal `serde_json::from_slice` gave:
+    /// an unknown field, a wrong type and trailing bytes are `400`. A body
+    /// over the request limit is `413` before any parse.
+    #[test]
+    fn parse_job_request_bounds_and_refusals() {
+        let Ok(request) = parse_job_request(b"") else {
+            panic!("an empty body parses");
+        };
+        assert_eq!(request.plan_id, None);
+
+        let Ok(request) = parse_job_request(br#"{"pipeline": "p", "semantic": true}"#) else {
+            panic!("a valid body parses");
+        };
+        assert_eq!(request.pipeline.as_deref(), Some("p"));
+        assert_eq!(request.semantic, Some(true));
+
+        for (body, needle) in [
+            (&br#"{"pipelin": "p"}"#[..], "unknown field"),
+            (&br#"{"semantic": "yes"}"#[..], "invalid type"),
+            (&br#"{"pipeline": "p"} {}"#[..], "trailing characters"),
+            (&br#"{"pipeline": "p"}x"#[..], "trailing characters"),
+            (&b"not json"[..], "expected"),
+        ] {
+            let err = parse_job_request(body).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{needle}");
+            assert_eq!(err.envelope.code, "bad_request", "{needle}");
+            assert!(
+                err.envelope
+                    .message
+                    .starts_with("invalid job request body: ")
+                    && err.envelope.message.contains(needle),
+                "{needle}: {}",
+                err.envelope.message
+            );
+        }
+
+        // Trailing whitespace is not trailing characters, as before.
+        assert!(parse_job_request(b"{}\n  ").is_ok());
+
+        let mut big = br#"{"reason": ""#.to_vec();
+        big.resize(crate::ui::MAX_REQUEST_BODY_BYTES, b'a');
+        big.extend_from_slice(br#""}"#);
+        let err = parse_job_request(&big).unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.envelope.code, "payload_too_large");
+        assert!(err.envelope.remediation_hint.is_some());
+
+        let mut at_limit = br#"{"reason": ""#.to_vec();
+        at_limit.resize(crate::ui::MAX_REQUEST_BODY_BYTES - 2, b'a');
+        at_limit.extend_from_slice(br#""}"#);
+        assert_eq!(at_limit.len(), crate::ui::MAX_REQUEST_BODY_BYTES);
+        assert!(parse_job_request(&at_limit).is_ok());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -6540,6 +7026,98 @@ mod tests {
         serde_json::to_string_pretty(output).unwrap() + "\n"
     }
 
+    /// `text` without the lines that start with any of `prefixes`, joined by
+    /// `\n`. For comparing a served body with its reference modulo a
+    /// clock-derived key, as text: no response body goes through a
+    /// deserializer. Give the prefix with its exact pretty-print indent so
+    /// only the intended key matches.
+    fn without_lines(text: &str, prefixes: &[&str]) -> String {
+        text.lines()
+            .filter(|line| !prefixes.iter().any(|prefix| line.starts_with(prefix)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `text` without the top-level object or array `key`: from its opening
+    /// line (`  "key": {`) through the closing line at the same indent
+    /// (`  }` or `  },`), joined by `\n`. For pretty-printed bodies only.
+    fn without_top_level_block(text: &str, key: &str) -> String {
+        let open = format!("  \"{key}\": ");
+        let mut skipping = false;
+        let mut kept = Vec::new();
+        for line in text.lines() {
+            if skipping {
+                if matches!(line, "  }" | "  }," | "  ]" | "  ],") {
+                    skipping = false;
+                }
+                continue;
+            }
+            if line.starts_with(&open) {
+                skipping = line.ends_with('{') || line.ends_with('[');
+                continue;
+            }
+            kept.push(line);
+        }
+        assert!(!skipping, "`{key}` is never closed in {text}");
+        kept.join("\n")
+    }
+
+    /// The model list the `/models` route builds, from the state's own
+    /// compile result. Lets a test compare the served text against typed
+    /// output instead of parsing the body.
+    async fn expected_model_list(state: &ServerState) -> ModelListOutput {
+        let lock = state.compile_result.read().await;
+        let result = lock.as_ref().expect("the state has compiled");
+        let mut models: Vec<ModelListEntry> = result
+            .semantic_graph
+            .models
+            .iter()
+            .map(|(name, schema)| ModelListEntry {
+                name: name.clone(),
+                columns: schema.columns.len(),
+                has_star: schema.has_star,
+                upstream: schema.upstream.clone(),
+                downstream: schema.downstream.clone(),
+            })
+            .collect();
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        let count = models.len();
+        ModelListOutput { models, count }
+    }
+
+    /// The detail the `/models/:name` route builds, from the state's own
+    /// compile result.
+    async fn expected_model_detail(state: &ServerState, name: &str) -> ModelDetailOutput {
+        let lock = state.compile_result.read().await;
+        let result = lock.as_ref().expect("the state has compiled");
+        let schema = result.semantic_graph.model_schema(name).unwrap();
+        let typed_columns = result.type_check.typed_models.get(name).map(|cols| {
+            cols.iter()
+                .map(TypedColumnOutput::from_typed_column)
+                .collect()
+        });
+        let model = result.project.model(name).unwrap();
+        let (sql, sql_truncated) = cap_model_sql(&model.sql);
+        ModelDetailOutput {
+            name: name.to_string(),
+            sql,
+            sql_truncated,
+            sql_bytes: model.sql.len(),
+            file_path: model.file_path.display().to_string(),
+            columns: schema
+                .columns
+                .iter()
+                .map(|c| ModelColumnOutput {
+                    name: c.name.clone(),
+                })
+                .collect(),
+            typed_columns,
+            has_star: schema.has_star,
+            upstream: schema.upstream.clone(),
+            downstream: schema.downstream.clone(),
+        }
+    }
+
     /// The state path a test should pin, computed **directly**.
     ///
     /// Deliberately not `resolve_state_path`: that resolver prefers a
@@ -6646,12 +7224,13 @@ mod tests {
     async fn test_compile_and_list_models() {
         let state = test_state();
         state.recompile().await;
+        let state_for_list = state.clone();
         let base = spawn_router(state).await;
 
         let resp = reqwest::get(format!("{base}/api/v1/models")).await.unwrap();
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
-        let body: ModelListOutput = serde_json::from_str(&text).unwrap();
+        let body = expected_model_list(&state_for_list).await;
         assert_eq!(body.count, 3);
         assert_eq!(
             body.models.len(),
@@ -6681,7 +7260,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
-        let body: ModelDetailOutput = serde_json::from_str(&text).unwrap();
+        let body = expected_model_detail(&state_for_detail, "raw_orders").await;
         assert_eq!(body.name, "raw_orders");
         assert!(body.sql.contains("SELECT"));
         assert!(!body.sql_truncated, "a fixture-sized model is never cut");
@@ -6745,12 +7324,15 @@ mod tests {
 
         let state = ServerState::new(models, None, Some(config));
         state.recompile().await;
+        let state_for_detail = state.clone();
         let base = spawn_router(state).await;
         let resp = reqwest::get(format!("{base}/api/v1/models/b"))
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
-        let body: ModelDetailOutput = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        let text = resp.text().await.unwrap();
+        let body = expected_model_detail(&state_for_detail, "b").await;
+        assert_eq!(text, reference_bytes(&body));
         let typed = body.typed_columns.expect("b has typed columns");
         let f = typed.iter().find(|c| c.name == "f").expect("column f");
         assert_eq!(f.data_type, rocky_ir::types::RockyType::Float64);
@@ -6928,7 +7510,7 @@ mod tests {
             product_list_in(&root, Some(&state_path)).unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let list: ProductListOutput = serde_json::from_str(&text).unwrap();
+        let list = expected;
         assert_eq!(list.count, 1);
         assert_eq!(list.products[0].name, "revenue_daily");
         assert_eq!(
@@ -7086,14 +7668,24 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
-        let served: ProductMonthCostOutput = serde_json::from_str(&text).unwrap();
-        let mut expected = {
+        let expected = {
             let _gate = store_gate(&state).await;
             crate::commands::compute_month_cost(&state_path, &config, "2026-10", chrono::Utc::now())
                 .unwrap()
         };
-        expected.as_of.clone_from(&served.as_of);
-        assert_eq!(text, reference_bytes(&expected));
+        // Byte equality modulo `as_of` (the request instant), as text.
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("  \"as_of\":"))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            without_lines(&text, &["  \"as_of\":"]),
+            without_lines(&reference_bytes(&expected), &["  \"as_of\":"])
+        );
+        let served = expected;
         assert_eq!(served.command, "cost_by_product");
         let product = served
             .products
@@ -8171,20 +8763,20 @@ mod tests {
     /// Strip the two clock-derived fields from every pending entry and return
     /// their `staleness_seconds` values, so two payloads taken a moment apart
     /// can be compared exactly on everything else.
-    fn without_clock(mut queue: serde_json::Value) -> (serde_json::Value, Vec<i64>) {
-        let mut staleness = Vec::new();
-        if let Some(pending) = queue["pending"].as_array_mut() {
-            for entry in pending {
-                let obj = entry.as_object_mut().expect("entry object");
-                staleness.push(
-                    obj.remove("staleness_seconds")
-                        .and_then(|v| v.as_i64())
-                        .expect("staleness_seconds"),
-                );
-                obj.remove("score").expect("score");
-            }
-        }
-        (queue, staleness)
+    ///
+    /// Works on the pretty-printed text, so no response body goes through a
+    /// deserializer. A pending entry's fields sit at six spaces of indent.
+    fn without_clock(text: &str) -> (String, Vec<i64>) {
+        const STALENESS: &str = "      \"staleness_seconds\": ";
+        let staleness = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(STALENESS))
+            .map(|rest| rest.trim_end_matches(',').parse::<i64>().expect("integer"))
+            .collect();
+        (
+            without_lines(text, &[STALENESS, "      \"score\":"]),
+            staleness,
+        )
     }
 
     /// `/review/queue` answers with the CLI's bytes for the same project,
@@ -8202,14 +8794,16 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
-        let served: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(served["total"], 2, "{text}");
-        assert_eq!(served["excluded_non_plan_rows"], 1);
-        let listed: Vec<&str> = served["pending"]
-            .as_array()
-            .unwrap()
+        let expected = {
+            let _gate = store_gate(&state).await;
+            compute_review_queue(&root, &config, &state_path, &root.join("models")).unwrap()
+        };
+        assert_eq!(expected.total, 2, "{text}");
+        assert_eq!(expected.excluded_non_plan_rows, 1);
+        let listed: Vec<&str> = expected
+            .pending
             .iter()
-            .map(|e| e["plan_id"].as_str().unwrap())
+            .map(|e| e.plan_id.as_str())
             .collect();
         assert!(listed.contains(&a.as_str()) && listed.contains(&b.as_str()));
         assert!(
@@ -8219,14 +8813,10 @@ mod tests {
         // Pretty-printed with a trailing newline, like every canonical route.
         assert!(text.ends_with("}\n"), "{text}");
 
-        let expected = {
-            let _gate = store_gate(&state).await;
-            compute_review_queue(&root, &config, &state_path, &root.join("models")).unwrap()
-        };
-        let (served_json, served_stale) = without_clock(served);
-        let (expected_json, expected_stale) =
-            without_clock(serde_json::to_value(&expected).unwrap());
-        assert_eq!(served_json, expected_json);
+        let (served_text, served_stale) = without_clock(&text);
+        let (expected_text, expected_stale) = without_clock(&reference_bytes(&expected));
+        assert_eq!(served_stale.len(), expected.pending.len(), "{text}");
+        assert_eq!(served_text, expected_text);
         for (s, e) in served_stale.iter().zip(&expected_stale) {
             assert!((s - e).abs() <= 5, "staleness drifted: {s} vs {e}");
         }
@@ -8446,8 +9036,7 @@ mod tests {
                 .expect("the core computes the same diff")
         };
         assert_eq!(text, reference_bytes(&expected));
-        let diff: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(diff["approved"], false, "the route must never approve");
+        assert!(!expected.approved, "the route must never approve");
 
         // A kind the review flow does not gate: the CLI refuses it, so the
         // route answers 409 rather than pretending there is a diff.
@@ -8512,6 +9101,37 @@ mod tests {
             .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
         assert_eq!(before, after, "a 404 wrote to the plans directory");
+    }
+
+    /// A plan file that does not parse is a `500` whose message names no
+    /// local path, even under a project directory with a space in it.
+    #[tokio::test]
+    async fn review_diff_of_a_corrupt_plan_names_no_local_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("with space");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let (root, config, state_path, _) = review_fixture(&spaced);
+        let plans_dir = root.join(".rocky/plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let plan_id = "a".repeat(64);
+        std::fs::write(plans_dir.join(format!("{plan_id}.json")), "{ not json").unwrap();
+        let base = spawn_router(pinned_server(
+            root.join("models"),
+            Some(config),
+            &state_path,
+        ))
+        .await;
+        let resp = reqwest::get(format!("{base}/api/v1/review/{plan_id}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("is not valid JSON"), "{body}");
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        for local in [dir.path(), real.as_path()] {
+            assert!(!body.contains(&local.display().to_string()), "{body}");
+        }
+        assert!(!body.contains("space"), "the path's tail leaked: {body}");
     }
 
     /// The diff permit admits one caller; a second waits and is then refused
@@ -8597,8 +9217,7 @@ mod tests {
             let text = resp.text().await.unwrap();
             let expected = compute_review_status(&root, plan_id).unwrap();
             assert_eq!(text, reference_bytes(&expected));
-            let status: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(status["reviewed"], reviewed, "{plan_id}");
+            assert_eq!(expected.reviewed, reviewed, "{plan_id}");
         }
 
         // Not a plan id at all, and a well-formed id with no plan file.
@@ -8749,23 +9368,27 @@ mod tests {
     /// Strip the clock-derived fields of a digest and return its
     /// `generated_at` instant, so two digests a moment apart compare exactly
     /// on everything else.
-    fn brief_without_clock(
-        mut brief: serde_json::Value,
-    ) -> (serde_json::Value, chrono::DateTime<chrono::Utc>) {
-        let obj = brief.as_object_mut().expect("brief object");
-        let generated_at = obj
-            .remove("generated_at")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .expect("generated_at");
-        obj.remove("since_timestamp");
-        let at = chrono::DateTime::parse_from_rfc3339(&generated_at)
-            .expect("rfc3339")
-            .with_timezone(&chrono::Utc);
-        (brief, at)
+    ///
+    /// Works on the pretty-printed text: both keys are top-level.
+    fn brief_without_clock(text: &str) -> (String, chrono::DateTime<chrono::Utc>) {
+        let at = top_level_timestamp(text, "generated_at");
+        (
+            without_lines(text, &["  \"generated_at\":", "  \"since_timestamp\":"]),
+            at,
+        )
     }
 
-    fn rfc3339(value: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(value.as_str().expect("timestamp string"))
+    /// The instant in the top-level string field `key` of a pretty-printed
+    /// body, read from its line. Panics when the key is absent.
+    fn top_level_timestamp(text: &str, key: &str) -> chrono::DateTime<chrono::Utc> {
+        let prefix = format!("  \"{key}\": \"");
+        let raw = text
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("no top-level `{key}` in {text}"))
+            .trim_end_matches(',')
+            .trim_end_matches('"');
+        chrono::DateTime::parse_from_rfc3339(raw)
             .expect("rfc3339")
             .with_timezone(&chrono::Utc)
     }
@@ -8840,21 +9463,28 @@ mod tests {
             assert_eq!(resp.status(), 200, "{since}");
             let text = resp.text().await.unwrap();
             assert!(text.ends_with("}\n"), "{text}");
-            let served: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(served["since_mode"], since);
-            assert_eq!(served["runs"]["availability"], "available", "{since}");
-            assert_eq!(
-                served["escalations"]["availability"], "available",
-                "{since}"
+            assert!(
+                text.lines()
+                    .any(|l| l == format!("  \"since_mode\": \"{since}\",")),
+                "{since}: {text}"
             );
             let expected = {
                 let _gate = store_gate(&state).await;
                 compute_brief(&root, &state_path, &config, mode, chrono::Utc::now()).unwrap()
             };
-            let (served_json, served_at) = brief_without_clock(served);
-            let (expected_json, expected_at) =
-                brief_without_clock(serde_json::to_value(&expected).unwrap());
-            assert_eq!(served_json, expected_json, "{since}");
+            assert_eq!(
+                expected.runs.availability,
+                crate::output::SectionAvailability::Available,
+                "{since}"
+            );
+            assert_eq!(
+                expected.escalations.availability,
+                crate::output::SectionAvailability::Available,
+                "{since}"
+            );
+            let (served_text, served_at) = brief_without_clock(&text);
+            let (expected_text, expected_at) = brief_without_clock(&reference_bytes(&expected));
+            assert_eq!(served_text, expected_text, "{since}");
             assert!(
                 (expected_at - served_at).num_seconds().abs() <= 5,
                 "{since}: generated_at drifted"
@@ -8862,13 +9492,16 @@ mod tests {
         }
 
         // No query at all is the MCP tool's `7d`, not the CLI's `last`.
-        let served: serde_json::Value = reqwest::get(format!("{base}/api/v1/brief"))
+        let served = reqwest::get(format!("{base}/api/v1/brief"))
             .await
             .unwrap()
-            .json()
+            .text()
             .await
             .unwrap();
-        assert_eq!(served["since_mode"], "7d");
+        assert!(
+            served.lines().any(|l| l == "  \"since_mode\": \"7d\","),
+            "{served}"
+        );
 
         // Three reads, one of them `last`: the cursor is still unset.
         let cursor = {
@@ -8918,9 +9551,15 @@ mod tests {
                 compute_audit_scorecard(&state_path, dimension, Some("all")).unwrap()
             };
             assert_eq!(text, reference_bytes(&expected), "{by}");
-            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(json["by"], by);
-            assert_eq!(json["availability"], "available", "{by}");
+            assert!(
+                text.lines().any(|l| l == format!("  \"by\": \"{by}\",")),
+                "{by}: {text}"
+            );
+            assert_eq!(
+                expected.availability,
+                crate::output::SectionAvailability::Available,
+                "{by}"
+            );
         }
 
         let text = reqwest::get(format!("{base}/api/v1/audit/scorecard"))
@@ -8939,30 +9578,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
-        let mut served: serde_json::Value = resp.json().await.unwrap();
-        let thirty_days = {
+        let served = resp.text().await.unwrap();
+        let expected = {
             let _gate = store_gate(&state).await;
             compute_audit_scorecard(&state_path, ScorecardDimension::Principal, Some("30d"))
                 .unwrap()
         };
-        let mut expected = serde_json::to_value(thirty_days).unwrap();
-        let served_start = served
-            .as_object_mut()
-            .unwrap()
-            .remove("window_start")
-            .expect("window_start");
-        let expected_start = expected
-            .as_object_mut()
-            .unwrap()
-            .remove("window_start")
-            .expect("window_start");
-        assert_eq!(served, expected);
-        assert!(
-            (rfc3339(&expected_start) - rfc3339(&served_start))
-                .num_seconds()
-                .abs()
-                <= 5
+        let expected_text = reference_bytes(&expected);
+        let served_start = top_level_timestamp(&served, "window_start");
+        let expected_start = top_level_timestamp(&expected_text, "window_start");
+        assert_eq!(
+            without_lines(&served, &["  \"window_start\":"]),
+            without_lines(&expected_text, &["  \"window_start\":"])
         );
+        assert!((expected_start - served_start).num_seconds().abs() <= 5);
 
         for query in ["by=team", "window=fortnight"] {
             let resp = reqwest::get(format!("{base}/api/v1/audit/scorecard?{query}"))
@@ -9016,9 +9645,12 @@ mod tests {
                 compute_audit_for(&root, &config, &state_path, &models, subject).unwrap()
             };
             assert_eq!(text, reference_bytes(&expected), "{subject}");
-            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(json["subject_kind"], kind, "{subject}");
-            assert_eq!(json["resolved"], resolved, "{subject}");
+            assert!(
+                text.lines()
+                    .any(|l| l == format!("  \"subject_kind\": \"{kind}\",")),
+                "{subject}: {text}"
+            );
+            assert_eq!(expected.resolved, resolved, "{subject}");
         }
 
         // #2003: a spec that exists but does not load is the audit route's
@@ -9095,9 +9727,9 @@ mod tests {
             .unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let whole: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(whole.get("product").is_none(), "{text}");
-        assert!(whole["decisions"].as_array().unwrap().len() >= 6, "{text}");
+        let whole = &expected;
+        assert!(whole.product.is_none(), "{text}");
+        assert!(whole.decisions.len() >= 6, "{text}");
 
         let resp = reqwest::get(format!("{base}/api/v1/audit?product=revenue_daily"))
             .await
@@ -9115,10 +9747,13 @@ mod tests {
             .unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let scoped: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(scoped["product"]["output_model"], "revenue_daily");
-        assert_eq!(scoped["decisions"].as_array().unwrap().len(), 1, "{text}");
-        assert_eq!(scoped["decisions"][0]["plan_id"], "plan-revenue-daily");
+        let scoped = &expected;
+        assert_eq!(
+            scoped.product.as_ref().unwrap().output_model,
+            "revenue_daily"
+        );
+        assert_eq!(scoped.decisions.len(), 1, "{text}");
+        assert_eq!(scoped.decisions[0].plan_id, "plan-revenue-daily");
 
         // No spec, a traversal shape, and a name with a space: 404 each,
         // the last two before any path is built.
@@ -9205,18 +9840,14 @@ mod tests {
             compute_audit(&state_path, None, &query).unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let plans: Vec<&str> = out["decisions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d["plan_id"].as_str().unwrap())
-            .collect();
+        let out = &expected;
+        let plans: Vec<&str> = out.decisions.iter().map(|d| d.plan_id.as_str()).collect();
         assert_eq!(plans, vec!["p-alice"], "{text}");
         // The fixture's own id-less rows are recent too, so at least ours.
-        assert!(out["unattributed_skipped"].as_u64().unwrap() >= 1, "{text}");
-        assert_eq!(out["filter"]["actor"], "alice");
-        assert_eq!(out["filter"]["since"], "2026-10-01T00:00:00Z");
+        assert!(out.unattributed_skipped >= 1, "{text}");
+        let filter = out.filter.as_ref().unwrap();
+        assert_eq!(filter.actor.as_deref(), Some("alice"));
+        assert_eq!(filter.since.as_deref(), Some("2026-10-01T00:00:00Z"));
 
         for bad in ["actor=Bad", "actor=a%40b", "since=garbage", "since=all"] {
             let resp = reqwest::get(format!("{base}/api/v1/audit?{bad}"))
@@ -9251,9 +9882,9 @@ mod tests {
                 .expect("known by its spec")
         };
         assert_eq!(text, reference_bytes(&expected));
-        let empty: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(empty["count"], 0, "{text}");
-        assert_eq!(empty["product_id"], "product:revenue_daily");
+        let empty = &expected;
+        assert_eq!(empty.count, 0, "{text}");
+        assert_eq!(empty.product_id, "product:revenue_daily");
 
         // One approval appends one row, which the route shows byte for byte.
         {
@@ -9273,13 +9904,14 @@ mod tests {
                 .expect("known")
         };
         assert_eq!(text, reference_bytes(&expected));
-        let one: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(one["count"], 1, "{text}");
-        assert_eq!(one["rows"][0]["seq"], 1);
-        assert_eq!(one["rows"][0]["to_state"], "spec_approved");
+        let one = &expected;
+        assert_eq!(one.count, 1, "{text}");
+        assert_eq!(one.rows[0].seq, 1);
+        assert_eq!(one.rows[0].to_state, "spec_approved");
         assert!(
-            one["rows"][0]["spec_digest"]
-                .as_str()
+            one.rows[0]
+                .spec_digest
+                .as_deref()
                 .unwrap()
                 .starts_with("sha256:"),
             "{text}"
@@ -9424,7 +10056,13 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
-        let body: DagStatusOutput = serde_json::from_str(&text).unwrap();
+        let recorded = state
+            .dag_status
+            .get()
+            .await
+            .expect("the executor's record is set");
+        let body = dag_status_output(&recorded);
+        assert_eq!(text, reference_bytes(&body));
         assert_eq!(body.result.total_nodes, 2);
         assert_eq!(body.result.failed, 1);
         assert_eq!(body.result.nodes[0].status, DagNodeStatusOutput::Completed);
@@ -9660,12 +10298,11 @@ mod tests {
             shadow.run_scope = Some(rocky_core::state::RunScope::Shadow { schema: None });
             store.record_run(&shadow).unwrap();
         }
-        let base = spawn_router(pinned_server(
-            root.join("models"),
-            Some(config.clone()),
-            &state_path,
-        ))
-        .await;
+        // Let the initial compile settle first, so the served body and the
+        // handler's own output below see the same compile result.
+        let state = pinned_server(root.join("models"), Some(config.clone()), &state_path);
+        wait_for_compile(&state).await;
+        let base = spawn_router(Arc::clone(&state)).await;
 
         let resp = reqwest::get(format!("{base}/api/v1/project"))
             .await
@@ -9673,54 +10310,103 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
         assert!(text.ends_with("}\n"), "{text}");
-        let project: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // The served bytes are the route's own output for the same state.
+        let project = served_project(&state).await;
+        assert_eq!(text, reference_bytes(&project));
         assert_eq!(
-            project["name"],
+            project.name,
             root.file_name().unwrap().to_string_lossy().as_ref()
         );
-        assert_eq!(project["config_path"], config.display().to_string());
-        assert!(project.get("config_error").is_none(), "{text}");
+        assert_eq!(
+            project.config_path.as_deref(),
+            Some(config.display().to_string().as_str())
+        );
+        assert!(project.config_error.is_none(), "{text}");
         assert!(
-            !project["pipelines"].as_array().unwrap().is_empty(),
+            !project.pipelines.is_empty(),
             "the fixture config declares a pipeline: {text}"
         );
         assert!(
-            !project["adapters"].as_array().unwrap().is_empty(),
+            !project.adapters.is_empty(),
             "the fixture config declares an adapter: {text}"
         );
-        assert_eq!(project["last_run"]["run_id"], "run-orders-1", "{text}");
-        assert_eq!(project["last_run"]["status"], "Success");
-        assert_eq!(project["last_run"]["models_executed"], 1);
-        assert_eq!(project["last_run"]["run_scope"], "production");
-        assert!(project["diagnostics"]["total"].is_number());
+        let last_run = project.last_run.as_ref().expect("a last run");
+        assert_eq!(last_run.run_id, "run-orders-1", "{text}");
+        assert_eq!(last_run.status, "Success");
+        assert_eq!(last_run.models_executed, 1);
+        assert_eq!(last_run.run_scope, crate::output::RunScopeKind::Production);
+        assert!(
+            text.lines()
+                .any(|l| l == "    \"run_scope\": \"production\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"diagnostics\": {\n    \"total\": "),
+            "{text}"
+        );
 
         // No config bound: still 200, with nothing config-derived.
-        let base = spawn_router(test_state()).await;
-        let project: serde_json::Value = reqwest::get(format!("{base}/api/v1/project"))
+        let state = test_state();
+        wait_for_compile(&state).await;
+        let base = spawn_router(Arc::clone(&state)).await;
+        let text = reqwest::get(format!("{base}/api/v1/project"))
             .await
             .unwrap()
-            .json()
+            .text()
             .await
             .unwrap();
-        assert_eq!(project["name"], "rocky");
-        assert!(project.get("config_path").is_none());
-        assert_eq!(project["pipelines"], serde_json::json!([]));
-        assert_eq!(project["adapters"], serde_json::json!([]));
+        let project = served_project(&state).await;
+        assert_eq!(text, reference_bytes(&project));
+        assert_eq!(project.name, "rocky");
+        assert!(project.config_path.is_none());
+        assert!(project.pipelines.is_empty());
+        assert!(project.adapters.is_empty());
+        assert!(text.contains("\"pipelines\": [],"), "{text}");
+        assert!(text.contains("\"adapters\": [],"), "{text}");
 
         // A config that does not load: the reason, and empty lists.
         let bad = dir.path().join("broken").join("rocky.toml");
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
         std::fs::write(&bad, "this = [is not toml").unwrap();
-        let base = spawn_router(pinned_server(root.join("models"), Some(bad), &state_path)).await;
-        let project: serde_json::Value = reqwest::get(format!("{base}/api/v1/project"))
+        let state = pinned_server(root.join("models"), Some(bad), &state_path);
+        wait_for_compile(&state).await;
+        let base = spawn_router(Arc::clone(&state)).await;
+        let text = reqwest::get(format!("{base}/api/v1/project"))
             .await
             .unwrap()
-            .json()
+            .text()
             .await
             .unwrap();
-        assert_eq!(project["name"], "broken");
-        assert!(project["config_error"].is_string(), "{project}");
-        assert_eq!(project["pipelines"], serde_json::json!([]));
+        let project = served_project(&state).await;
+        assert_eq!(text, reference_bytes(&project));
+        assert_eq!(project.name, "broken");
+        assert!(project.config_error.is_some(), "{text}");
+        assert!(project.pipelines.is_empty());
+        assert!(text.contains("\"pipelines\": [],"), "{text}");
+    }
+
+    /// Waits for the state's initial background compile to publish a result
+    /// or a failure.
+    async fn wait_for_compile(state: &ServerState) {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while state.compile_result.read().await.is_none()
+                && state.compile_failure.read().await.is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the initial compile settles");
+    }
+
+    /// What the `/project` route builds for `state`: the handler's own typed
+    /// output, so a test compares the served text with it.
+    async fn served_project(state: &Arc<ServerState>) -> ProjectOutput {
+        project(State(Arc::clone(state)))
+            .await
+            .ok()
+            .expect("project response")
+            .0
     }
 
     /// The project route must expose a skipped recompile without replacing
@@ -10241,13 +10927,14 @@ mod tests {
         );
 
         // `compile_timings` is wall-clock and inherently non-deterministic;
-        // normalize it away, then require byte-equality on everything else.
-        let normalize = |s: &str| -> serde_json::Value {
-            let mut v: serde_json::Value = serde_json::from_str(s).unwrap();
-            v["compile_timings"] = serde_json::json!(null);
-            v
-        };
-        assert_eq!(normalize(&api), normalize(&reference));
+        // drop that top-level object from both texts, then require
+        // byte-equality on everything else.
+        assert!(api.contains("\n  \"compile_timings\": {\n"), "{api}");
+        assert!(reference.contains("\n  \"compile_timings\": {\n"));
+        assert_eq!(
+            without_top_level_block(&api, "compile_timings"),
+            without_top_level_block(&reference, "compile_timings")
+        );
     }
 
     #[tokio::test]
@@ -10564,39 +11251,51 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let api = resp.text().await.unwrap();
 
-        let parsed: serde_json::Value = serde_json::from_str(&api).unwrap();
-        let stg = parsed["nodes"]
-            .as_array()
-            .unwrap()
+        // The served body is never deserialized. The load-bearing check comes
+        // first: the custom-root model must reach the served DAG at all.
+        assert!(
+            api.contains("\"label\": \"stg\""),
+            "the custom-root model must reach the served DAG: {api}"
+        );
+
+        // The reference is built from the config and the compile, not from
+        // anything the route served.
+        let compile = state.compile_result.read().await;
+        let expected = mark_compiled_nodes(
+            dag_output(&config_path, &state_path, None, None, None, false, None).unwrap(),
+            compile.as_ref(),
+        );
+        drop(compile);
+        let stg = expected
+            .nodes
             .iter()
-            .find(|n| n["label"] == "stg")
-            .expect("the custom-root model must reach the served DAG");
+            .find(|n| n.label == "stg")
+            .expect("the custom-root model must reach the reference DAG");
 
         // Finding 1: the node existing is not enough. Enrichment reads a flat
         // name-keyed model list, and deriving that from the fallback `models/`
         // while building the graph per pipeline produced a correctly-shaped node
         // whose target and strategy were silently `null`.
+        let target = stg.target.as_ref().expect("node must carry its target");
         assert_eq!(
-            stg["target"]["table"], "stg",
+            target.table, "stg",
             "node must carry its target, not just its name"
         );
-        assert_eq!(stg["target"]["schema"], "s");
+        assert_eq!(target.schema, "s");
         assert!(
-            !stg["strategy"].is_null(),
+            stg.strategy.is_some(),
             "node must carry its materialization strategy"
         );
 
-        let compile = state.compile_result.read().await;
-        let reference = reference_bytes(&mark_compiled_nodes(
-            dag_output(&config_path, &state_path, None, None, None, false, None).unwrap(),
-            compile.as_ref(),
-        ));
-        assert_eq!(api, reference, "GET /dag must match `rocky dag`");
+        assert_eq!(
+            api,
+            reference_bytes(&expected),
+            "GET /dag must match `rocky dag`"
+        );
         // #2011: the graph names `stg` from `transforms/`, and the server
         // compiles the pipeline's own root rather than the defaulted
         // `models/`, which does not exist here.
-        assert_eq!(stg["compiled"], true, "{api}");
-        drop(compile);
+        assert_eq!(stg.compiled, Some(true), "{api}");
 
         // A single custom root is still a root the compiler can read, so
         // `--column-lineage` must keep working here. Asserting on the EDGES,
@@ -12176,7 +12875,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, None);
+        let mapped = map_state_err_with(busy, None, &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12189,10 +12888,15 @@ mod tests {
         let held = anyhow::Error::from(StateError::LockHeldByOther {
             path: "x".to_string(),
         });
-        assert_eq!(map_state_err(held, None).envelope.code, "engine_busy");
+        assert_eq!(
+            map_state_err_with(held, None, &sanitize_job_text)
+                .envelope
+                .code,
+            "engine_busy"
+        );
 
         // A genuine, non-lock failure stays a 500.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), None);
+        let other = map_state_err_with(anyhow::anyhow!("disk exploded"), None, &sanitize_job_text);
         assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(other.envelope.code, "internal_error");
     }
@@ -12210,7 +12914,7 @@ mod tests {
             expected: 30,
             missing: vec!["tombstones".to_string(), "schedule_state".to_string()],
         });
-        let mapped = map_state_err(needs_init, Some("job-1".to_string()));
+        let mapped = map_state_err_with(needs_init, Some("job-1".to_string()), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::CONFLICT);
         assert_eq!(mapped.envelope.code, "state_needs_migration");
         assert!(
@@ -12238,7 +12942,9 @@ mod tests {
         })
         .context("opening the state store for the audit ledger");
         assert_eq!(
-            map_state_err(wrapped, None).envelope.code,
+            map_state_err_with(wrapped, None, &sanitize_job_text)
+                .envelope
+                .code,
             "state_needs_migration",
             "a context-wrapped ReadOnlyNeedsInit must still map"
         );
@@ -12259,7 +12965,7 @@ mod tests {
             missing: vec!["metadata".to_string()],
         });
         assert!(
-            map_state_err(unversioned, None)
+            map_state_err_with(unversioned, None, &sanitize_job_text)
                 .envelope
                 .message
                 .contains("stamped unversioned")
@@ -12346,7 +13052,7 @@ mod tests {
         let busy = anyhow::Error::from(StateError::Busy {
             path: "x".to_string(),
         });
-        let mapped = map_state_err(busy, permit.running_job());
+        let mapped = map_state_err_with(busy, permit.running_job(), &sanitize_job_text);
         assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(mapped.envelope.code, "engine_busy");
         assert_eq!(
@@ -12355,7 +13061,11 @@ mod tests {
         );
 
         // A non-lock failure ignores the holder entirely.
-        let other = map_state_err(anyhow::anyhow!("disk exploded"), permit.running_job());
+        let other = map_state_err_with(
+            anyhow::anyhow!("disk exploded"),
+            permit.running_job(),
+            &sanitize_job_text,
+        );
         assert_eq!(other.envelope.code, "internal_error");
         assert!(other.envelope.running_job_id.is_none());
 
@@ -12365,7 +13075,7 @@ mod tests {
             path: "x".to_string(),
         });
         assert!(
-            map_state_err(busy, permit.running_job())
+            map_state_err_with(busy, permit.running_job(), &sanitize_job_text)
                 .envelope
                 .running_job_id
                 .is_none()
@@ -13338,6 +14048,185 @@ mod tests {
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
 
+    /// `GET /api/v1/jobs` serves each durable-only record through the same
+    /// scrub as `GET /api/v1/jobs/{id}`, lays the cache over the durable
+    /// copy, never warms the cache, and lists newest first. Called on the
+    /// handler, not through the router: the response filter would hide a
+    /// missing scrub.
+    #[tokio::test]
+    async fn list_jobs_scrubs_durable_records_and_prefers_the_cache() {
+        let supplied = "LIST-SCRUB-5c0e7a12";
+        rocky_core::secret_registry::register_substitution("ROCKY_LIST_SCRUB", supplied);
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        let mut raw = persisted_job("cold-list", "failed");
+        raw.principal = Some(supplied.to_string());
+        raw.submitted_at = "2026-07-07T00:00:02Z".to_string();
+        let mut stale = persisted_job("overlaid", "running");
+        stale.submitted_at = "2026-07-07T00:00:01Z".to_string();
+        {
+            let store = rocky_core::state::StateStore::open(&path).unwrap();
+            store.record_job(&raw).unwrap();
+            store.record_job(&stale).unwrap();
+        }
+        let state = pinned_server(models_dir, None, &path);
+        let mut fresh = stale.clone();
+        fresh.state = "succeeded".to_string();
+        cache_job(&state, fresh).await;
+        let mut newest = persisted_job("cache-only", "running");
+        newest.submitted_at = "2026-07-07T00:00:03Z".to_string();
+        cache_job(&state, newest).await;
+        let (_guard, _rx) = state.job_cancels.register("cache-only");
+        let (_settling, _settling_rx) = state.job_cancels.register("overlaid");
+
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("job list failed"));
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["cache-only", "cold-list", "overlaid"]);
+        assert!(list.complete, "the durable table was read");
+        let cold = &list.jobs[1];
+        assert!(
+            cold.principal.is_none(),
+            "a durable record listed unscrubbed"
+        );
+        assert!(!serde_json::to_string(&list).unwrap().contains(supplied));
+        assert!(
+            matches!(list.jobs[2].state, JobState::Succeeded),
+            "the cached record wins over its durable copy"
+        );
+        assert_eq!(list.jobs[0].terminates_delivered, Some(0));
+        assert_eq!(cold.terminates_delivered, None);
+        assert_eq!(
+            list.jobs[2].terminates_delivered, None,
+            "a finished job carries no count, even while still registered"
+        );
+        assert!(
+            state.jobs.get("cold-list").await.is_none(),
+            "the list must not warm the cache"
+        );
+    }
+
+    /// The cache wins by id for every listed record, not only for the newest
+    /// ones the cache would pick itself. A durable `running` copy whose cached
+    /// record finished long ago must not list as running.
+    #[tokio::test]
+    async fn list_jobs_overlays_the_cache_on_every_listed_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        let mut stuck = persisted_job("stuck", "running");
+        stuck.submitted_at = "2026-01-01T00:00:00Z".to_string();
+        rocky_core::state::StateStore::open(&path)
+            .unwrap()
+            .record_job(&stuck)
+            .unwrap();
+        let state = pinned_server(models_dir, None, &path);
+        let mut done = stuck.clone();
+        done.state = "succeeded".to_string();
+        cache_job(&state, done).await;
+        for i in 0..JOB_LIST_FINISHED_LIMIT {
+            let mut newer = persisted_job(&format!("newer-{i:03}"), "succeeded");
+            newer.submitted_at = format!("2026-07-07T00:{:02}:{:02}Z", i / 60, i % 60);
+            cache_job(&state, newer).await;
+        }
+
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("job list failed"));
+        assert!(
+            list.jobs.iter().all(|job| job.job_id != "stuck"),
+            "the stale durable `running` copy was listed over the cached finished record"
+        );
+        assert_eq!(list.jobs.len(), JOB_LIST_FINISHED_LIMIT);
+    }
+
+    /// A store another process holds (a `rocky run` holds it for its whole
+    /// run) answers `200` from this process's cache with `complete: false`:
+    /// every job this process can cancel is still listed, and the reader is
+    /// told the rest are unknown. A free store answers `complete: true`.
+    #[tokio::test]
+    async fn list_jobs_under_a_held_store_lists_memory_and_says_incomplete() {
+        use rocky_core::state::StateStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        {
+            let store = StateStore::open(&path).unwrap();
+            store
+                .record_job(&persisted_job("job_durable", "succeeded"))
+                .unwrap();
+        }
+        // Acquired before the server exists, so this open cannot lose a race.
+        let held = StateStore::open(&path).unwrap();
+        let state = pinned_server(models_dir, None, &path);
+        cache_job(&state, persisted_job("job_cached", "running")).await;
+        let (_guard, _rx) = state.job_cancels.register("job_cached");
+
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("a held store must still answer from memory"));
+        assert!(!list.complete, "an unread store must not read as complete");
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["job_cached"]);
+        assert_eq!(
+            list.jobs[0].terminates_delivered,
+            Some(0),
+            "the cancellable job is listed with its count"
+        );
+
+        drop(held);
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("the list must answer once the store is free"));
+        assert!(list.complete);
+        let mut ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["job_cached", "job_durable"]);
+    }
+
+    /// A durable row that does not decode is left out, and the list says it
+    /// is partial: the skipped row may be a job the reader should see. The
+    /// read goes through the request-scoped funnel, once.
+    #[tokio::test]
+    async fn list_jobs_with_an_unreadable_row_says_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let path = pinned_state_path(&models_dir);
+        {
+            let store = rocky_core::state::StateStore::open(&path).unwrap();
+            store
+                .record_job(&persisted_job("job_durable", "succeeded"))
+                .unwrap();
+            store.insert_corrupt_job_row("job_damaged").unwrap();
+        }
+        let state = pinned_server(models_dir, None, &path);
+
+        let before = crate::commands::open_probe::budgets_for(&path).len();
+        let PrettyJson(list) = list_jobs(State(state.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("a damaged row must not fail the list"));
+        let opens = crate::commands::open_probe::budgets_for(&path);
+        assert_eq!(
+            opens.len(),
+            before + 1,
+            "the list opened the store off the funnel"
+        );
+        assert_eq!(
+            opens.last(),
+            Some(&crate::commands::StoreBudget::RequestScoped)
+        );
+        assert!(!list.complete, "a skipped row must not read as complete");
+        let ids: Vec<&str> = list.jobs.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, ["job_durable"]);
+    }
+
     /// The restart contract: a job persisted as `running` by a sidecar that
     /// died mid-job can never reach a terminal state on its own (the terminal
     /// write lived in the dead process's background task), so the startup
@@ -13770,6 +14659,651 @@ mod tests {
              the cache never evicts in-flight records, so caching it would strand \
              a slot for the life of the process"
         );
+    }
+
+    // --- Warehouse reads: estimate, freshness, and run test results ---
+
+    /// A project with a DuckDB warehouse OUTSIDE the project root, so a leaked
+    /// database path is not hidden by the project-root scrub.
+    #[cfg(feature = "duckdb")]
+    struct ReadProject {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(feature = "duckdb")]
+    const PLAN_LITERAL: &str = "literal-only-a-plan-would-quote";
+
+    #[cfg(feature = "duckdb")]
+    impl ReadProject {
+        /// `leaky` adds models whose warehouse errors name local paths and
+        /// values.
+        async fn new(leaky: bool) -> Self {
+            use rocky_core::traits::WarehouseAdapter;
+
+            let project = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir_all(project.root().join("models")).unwrap();
+            std::fs::create_dir_all(project.outside()).unwrap();
+            std::fs::write(
+                project.config(),
+                format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                     [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                     [[pipeline.p.sources]]\ncatalog = \"warehouse\"\nschema = \"main\"\n\
+                     table = \"src\"\n\n\
+                     [pipeline.p.sources.freshness]\nloaded_at_field = \"ts\"\n\
+                     warn_after = \"1h\"\n\n\
+                     [pipeline.p.target]\n",
+                    project.database().display()
+                ),
+            )
+            .unwrap();
+            let from_source =
+                format!("SELECT ts FROM warehouse.main.src WHERE 'x' <> '{PLAN_LITERAL}'");
+            project.model("by_column", &from_source, "time_column = \"ts\"\n");
+            project.model("by_state", &from_source, "");
+            if leaky {
+                project.model("bad_column", &from_source, "time_column = \"nope\"\n");
+                project.model(
+                    "reads_a_file",
+                    &format!(
+                        "SELECT * FROM read_csv('{}')",
+                        project.outside().join("absent-input.csv").display()
+                    ),
+                    "",
+                );
+            }
+            {
+                let adapter =
+                    rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&project.database())
+                        .unwrap();
+                adapter
+                    .execute_statement(
+                        "CREATE TABLE src AS SELECT TIMESTAMP '2026-01-01 00:00:00' AS ts;
+                         CREATE TABLE by_column AS SELECT TIMESTAMP '2026-01-02 00:00:00' AS ts;
+                         CREATE TABLE bad_column AS SELECT 1 AS a;",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let store = rocky_core::state::StateStore::open(&project.state_path()).unwrap();
+            store.record_run(&tested_run("run-1", "by_state")).unwrap();
+            project
+        }
+
+        fn model(&self, name: &str, sql: &str, freshness: &str) {
+            let models = self.root().join("models");
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "[target]\ncatalog = \"warehouse\"\nschema = \"main\"\ntable = \"{name}\"\n\n\
+                     [freshness]\nwarn_after = \"1d\"\n{freshness}"
+                ),
+            )
+            .unwrap();
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().join("project")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.dir.path().join("outside")
+        }
+
+        fn config(&self) -> PathBuf {
+            self.root().join("rocky.toml")
+        }
+
+        fn database(&self) -> PathBuf {
+            self.outside().join("warehouse.duckdb")
+        }
+
+        fn state_path(&self) -> PathBuf {
+            self.dir.path().join("state.redb")
+        }
+
+        fn server(&self) -> Arc<ServerState> {
+            pinned_server(
+                self.root().join("models"),
+                Some(self.config()),
+                &self.state_path(),
+            )
+        }
+
+        /// Every file beside the database, with its bytes.
+        fn warehouse_files(&self) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            std::fs::read_dir(self.outside())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
+                .collect()
+        }
+
+        /// `body` names neither this project's directory nor a temp path.
+        fn assert_no_local_path(&self, body: &str) {
+            let dir = self.dir.path().display().to_string();
+            let real = std::fs::canonicalize(self.dir.path())
+                .unwrap()
+                .display()
+                .to_string();
+            assert!(
+                !body.contains(&dir) && !body.contains(&real),
+                "a response names a local path"
+            );
+        }
+    }
+
+    /// A run that evaluated one test that passed and one that could not run.
+    fn tested_run(run_id: &str, model: &str) -> rocky_core::state::RunRecord {
+        let at = "2026-01-03T00:00:00Z";
+        serde_json::from_value(serde_json::json!({
+            "run_id": run_id,
+            "started_at": at,
+            "finished_at": at,
+            "status": "Success",
+            "models_executed": [{
+                "model_name": model,
+                "started_at": at,
+                "finished_at": at,
+                "duration_ms": 1,
+                "rows_affected": null,
+                "status": "success",
+                "sql_hash": "h",
+            }],
+            "trigger": "Manual",
+            "config_hash": "h",
+            "hostname": "test",
+            "rocky_version": "0.0.0-test",
+            "test_results": [
+                {"model": model, "test_type": "not_null", "column": "ts",
+                 "severity": "error", "status": "pass"},
+                {"model": model, "test_type": "unique", "column": "ts",
+                 "severity": "error", "status": "error",
+                 "detail": "execution error: value 'warehouse-row-value' in /srv/data/x.db"},
+            ],
+        }))
+        .expect("run record")
+    }
+
+    async fn get_text(url: String) -> (u16, Option<String>, String) {
+        let resp = reqwest::get(url).await.unwrap();
+        let status = resp.status().as_u16();
+        let cache = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, cache, resp.text().await.unwrap())
+    }
+
+    /// Both routes answer without changing the database or the state store,
+    /// are never cached, and carry no plan text, warehouse error or path.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn estimate_and_freshness_answer_without_writing_or_leaking() {
+        let project = ReadProject::new(true).await;
+        let database = project.warehouse_files();
+        let state = project.server();
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        let (status, cache, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(body.contains("\"model_name\": \"by_column\""), "{body}");
+        assert!(body.contains("\"raw_explain\": \"\""), "{body}");
+        assert!(body.contains("\"explain_failed\""), "{body}");
+        // A sealed read refuses the outside file, and says how to read it.
+        assert!(
+            body.contains("EXPLAIN failed: it reads a file or URL outside the DuckDB database"),
+            "{body}"
+        );
+        for leaked in [PLAN_LITERAL, "absent-input"] {
+            assert!(!body.contains(leaked), "estimate leaked a plan or error");
+        }
+        project.assert_no_local_path(&body);
+
+        let (status, _, one) = get_text(format!("{base}/api/v1/estimate?model=by_column")).await;
+        assert_eq!(status, 200, "{one}");
+        assert!(one.contains("\"total_models\": 1"), "{one}");
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate?model=ghost")).await;
+        assert_eq!(status, 404, "{body}");
+        assert!(body.contains("\"model_not_found\""), "{body}");
+
+        let (status, cache, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(body.contains("\"runtime_error\": 1"), "{body}");
+        assert!(body.contains("the freshness query failed"), "{body}");
+        assert!(!body.contains("nope\\\" not found"), "{body}");
+        assert!(!body.contains("Binder Error"), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness?pipeline=nope")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"pipeline_error\""), "{body}");
+
+        assert!(
+            project.warehouse_files() == database,
+            "a read route changed or added a warehouse file"
+        );
+    }
+
+    /// The route's report is the CLI's report for the same instant, the state
+    /// fallback included.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_route_report_equals_the_cli_report() {
+        let project = ReadProject::new(false).await;
+        let now: chrono::DateTime<chrono::Utc> = "2026-01-04T00:00:00Z".parse().unwrap();
+        let route = crate::commands::freshness_read(
+            crate::commands::WarehouseAccess::ReadRoute {
+                allow_warehouse: false,
+                deadline: None,
+            },
+            &project.config(),
+            &project.state_path(),
+            None,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            now,
+        )
+        .await
+        .unwrap();
+        let cfg = rocky_core::config::load_rocky_config(&project.config()).unwrap();
+        let cli = crate::commands::freshness_output(
+            &cfg,
+            &project.config(),
+            &project.state_path(),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reference_bytes(&route), reference_bytes(&cli));
+        assert_eq!(route.sources.len(), 1);
+        let by_state = route.models.iter().find(|m| m.name == "by_state").unwrap();
+        assert_eq!(by_state.measured_from, "state_store");
+        assert!(by_state.max_loaded_at.is_some());
+        let by_column = route.models.iter().find(|m| m.name == "by_column").unwrap();
+        assert_eq!(by_column.measured_from, "warehouse");
+        assert!(by_column.max_loaded_at.is_some());
+    }
+
+    /// An absent DuckDB file is `409` on both routes and is not created.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn warehouse_reads_never_create_the_database() {
+        let project = ReadProject::new(false).await;
+        std::fs::remove_file(project.database()).unwrap();
+        let base = spawn_router(project.server()).await;
+        for path in ["/api/v1/estimate", "/api/v1/freshness"] {
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 409, "{path}: {body}");
+            assert!(body.contains("\"warehouse_unavailable\""), "{body}");
+            project.assert_no_local_path(&body);
+        }
+        assert!(!project.database().exists(), "a read created the database");
+    }
+
+    /// A busy state store is `503`, not a report of `runtime_error` rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_answers_503_on_a_busy_store() {
+        let project = ReadProject::new(false).await;
+        let state = project.server();
+        let base = spawn_router(Arc::clone(&state)).await;
+        let held = {
+            let _gate = store_gate(&state).await;
+            rocky_core::state::StateStore::open(&project.state_path()).unwrap()
+        };
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"engine_busy\""), "{body}");
+        drop(held);
+    }
+
+    /// Run `sql` on the project's database with a writable handle, then close it.
+    #[cfg(feature = "duckdb")]
+    async fn write_warehouse(project: &ReadProject, sql: &str) {
+        use rocky_core::traits::WarehouseAdapter;
+        rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&project.database())
+            .unwrap()
+            .execute_statement(sql)
+            .await
+            .unwrap();
+    }
+
+    /// GET `path` with or without the warehouse consent header.
+    #[cfg(feature = "duckdb")]
+    async fn get_with_consent(url: String, consent: bool) -> (u16, String) {
+        let mut request = reqwest::Client::new().get(url);
+        if consent {
+            request = request.header("x-rocky-allow-warehouse", "true");
+        }
+        let resp = request.send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    /// Without consent a DuckDB read is sealed: a view over a file outside
+    /// the database is refused on both routes. With consent it is read, as
+    /// on the command line.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_view_over_an_outside_file_is_read_only_with_consent() {
+        let project = ReadProject::new(false).await;
+        let csv = project.dir.path().join("loaded.csv");
+        std::fs::write(&csv, "ts\n2026-01-02 00:00:00\n").unwrap();
+        write_warehouse(
+            &project,
+            &format!(
+                "CREATE VIEW over_file AS SELECT CAST(ts AS TIMESTAMP) AS ts FROM read_csv('{}')",
+                csv.display()
+            ),
+        )
+        .await;
+        project.model(
+            "over_file",
+            "SELECT ts FROM warehouse.main.over_file",
+            "time_column = \"ts\"\n",
+        );
+        let base = spawn_router(project.server()).await;
+        let over_file = |body: &str| -> serde_json::Value {
+            let report: serde_json::Value = serde_json::from_str(body).unwrap();
+            report["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "over_file")
+                .cloned()
+                .unwrap()
+        };
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), false).await;
+        assert_eq!(status, 200, "{body}");
+        let sealed = over_file(&body);
+        assert_eq!(sealed["status"], "runtime_error", "{body}");
+        let message = sealed["message"].as_str().unwrap();
+        assert!(message.contains("outside the DuckDB database"), "{message}");
+        assert!(
+            message.contains("X-Rocky-Allow-Warehouse: true"),
+            "{message}"
+        );
+        assert!(!message.contains("on the server"), "{message}");
+        assert!(sealed["max_loaded_at"].is_null(), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(format!("{base}/api/v1/freshness"), true).await;
+        assert_eq!(status, 200, "{body}");
+        let open = over_file(&body);
+        assert!(open["max_loaded_at"].is_string(), "{body}");
+
+        let estimate = format!("{base}/api/v1/estimate?model=over_file");
+        let (status, body) = get_with_consent(estimate.clone(), false).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"model_name\": \"over_file\""), "{body}");
+        assert!(body.contains("\"estimates\": []"), "{body}");
+        assert!(
+            body.contains("EXPLAIN failed: it reads a file or URL outside"),
+            "{body}"
+        );
+        assert!(body.contains("X-Rocky-Allow-Warehouse: true"), "{body}");
+        project.assert_no_local_path(&body);
+
+        let (status, body) = get_with_consent(estimate, true).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("\"explain_failed\""), "{body}");
+        assert!(body.contains("\"total_models\": 1"), "{body}");
+    }
+
+    /// The freshness route reads run history through the request-scoped
+    /// funnel, once per request.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_opens_the_store_through_the_request_scoped_funnel() {
+        let project = ReadProject::new(false).await;
+        let base = spawn_router(project.server()).await;
+        let before = crate::commands::open_probe::budgets_for(&project.state_path()).len();
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"state_store\""), "{body}");
+        let opens = crate::commands::open_probe::budgets_for(&project.state_path());
+        assert_eq!(
+            opens.len(),
+            before + 1,
+            "freshness opened the store off the funnel"
+        );
+        assert_eq!(
+            opens.last(),
+            Some(&crate::commands::StoreBudget::RequestScoped)
+        );
+    }
+
+    /// A `time_column` value that is not a timestamp is not echoed by the
+    /// route.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn freshness_never_echoes_a_non_timestamp_value() {
+        const SENTINEL: &str = "warehouse-text-not-a-time";
+        let project = ReadProject::new(false).await;
+        write_warehouse(
+            &project,
+            &format!("CREATE TABLE text_column AS SELECT '{SENTINEL}' AS ts"),
+        )
+        .await;
+        project.model("text_column", "SELECT 1 AS a", "time_column = \"ts\"\n");
+        let base = spawn_router(project.server()).await;
+        let (status, _, body) = get_text(format!("{base}/api/v1/freshness")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("could not read the newest value as a timestamp"),
+            "{body}"
+        );
+        assert!(!body.contains(SENTINEL), "{body}");
+    }
+
+    /// A read that stops at its own deadline answers the timer's `504`, with
+    /// the route's code, never a `500`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_read_past_its_deadline_is_the_timers_504() {
+        let project = ReadProject::new(false).await;
+        let state = project.server();
+        for code in ["estimate_timeout", "freshness_timeout"] {
+            let mapped = map_warehouse_read_err(
+                anyhow::Error::new(crate::commands::ReadRouteError::Deadline),
+                &state,
+                code,
+            );
+            let timer = read_timed_out(code, state.sample_timeout());
+            assert_eq!(mapped.status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(mapped.status, timer.status);
+            assert_eq!(mapped.envelope.code, code);
+            assert_eq!(mapped.envelope.message, timer.envelope.message);
+            assert_eq!(
+                mapped.envelope.remediation_hint,
+                timer.envelope.remediation_hint
+            );
+        }
+    }
+
+    /// A state store stamped by a newer Rocky is a `500` on every state
+    /// route, and the message names no local path: the store's own error
+    /// quotes its absolute path, and this store sits outside the project.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path_even_with_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("state with space");
+        let state_path = store_dir.join("state.redb");
+        let state = pinned_server(dir.path().join("project/models"), None, &state_path);
+        let message = format!(
+            "failed to open state store {}: database has a newer schema",
+            state_path.display()
+        );
+        for text in [
+            map_state_err(anyhow::anyhow!(message.clone()), &state)
+                .envelope
+                .message,
+            route_text(&message, &state),
+        ] {
+            assert!(!text.contains("space"), "the path's tail leaked: {text}");
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
+            assert!(text.contains("newer schema"), "{text}");
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_state_store_error_names_no_local_path() {
+        let project = ReadProject::new(false).await;
+        rocky_core::state::force_schema_version(&project.state_path(), "9999");
+        let base = spawn_router(project.server()).await;
+        for path in ["/api/v1/freshness", "/api/v1/runs"] {
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 500, "{path}: {body}");
+            assert!(body.contains("\"internal_error\""), "{path}: {body}");
+            assert!(body.contains("schema version"), "{path}: {body}");
+            project.assert_no_local_path(&body);
+        }
+    }
+
+    /// A project whose `[adapter.far]` is remote and cannot be built: it has
+    /// no credentials. `403` therefore proves the consent gate ran first.
+    fn unbuildable_remote_project(dir: &std::path::Path, as_override: bool) -> (PathBuf, PathBuf) {
+        let root = dir.join("far");
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let config = root.join("rocky.toml");
+        let far = "type = \"databricks\"\nhost = \"example.invalid\"\n\
+                   http_path = \"/sql/1.0/warehouses/x\"\n";
+        let adapters = if as_override {
+            format!("[adapter.default]\ntype = \"duckdb\"\n\n[adapter.far]\n{far}")
+        } else {
+            format!("[adapter]\n{far}")
+        };
+        std::fs::write(
+            &config,
+            format!(
+                "{adapters}\n[pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("models/m.sql"), "SELECT 1 AS a").unwrap();
+        let adapter = if as_override {
+            "adapter = \"far\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            root.join("models/m.toml"),
+            format!(
+                "{adapter}[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
+                 [freshness]\nwarn_after = \"1d\"\ntime_column = \"a\"\n"
+            ),
+        )
+        .unwrap();
+        (root, config)
+    }
+
+    /// Without the consent header a remote adapter is `403` before any adapter
+    /// is built, for the pipeline's adapter and for a model's override.
+    #[tokio::test]
+    async fn warehouse_reads_gate_a_remote_adapter_before_building_it() {
+        for (as_override, paths) in [
+            (false, &["/api/v1/estimate", "/api/v1/freshness"][..]),
+            (true, &["/api/v1/freshness"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config) = unbuildable_remote_project(dir.path(), as_override);
+            let state_path = dir.path().join("state.redb");
+            let base = spawn_router(pinned_server(
+                root.join("models"),
+                Some(config),
+                &state_path,
+            ))
+            .await;
+            let client = reqwest::Client::new();
+            for path in paths {
+                let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+                assert_eq!(resp.status(), 403, "{path} override={as_override}");
+                let err: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(err.code, "warehouse_gated", "{path}");
+
+                // With consent the gate passes and construction is what fails.
+                let resp = client
+                    .get(format!("{base}{path}"))
+                    .header("x-rocky-allow-warehouse", "true")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 502, "{path} override={as_override}");
+                let err: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(err.code, "adapter_error", "{path}: {}", err.message);
+            }
+        }
+    }
+
+    /// A read past the deadline is `504`, keeps the lane until it really ends,
+    /// and a second read meanwhile is `503`.
+    #[tokio::test]
+    async fn a_slow_warehouse_read_times_out_and_keeps_the_lane() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config) = unbuildable_remote_project(dir.path(), false);
+        let hold = Duration::from_millis(1500);
+        *crate::commands::READ_HOLD_FOR_TEST.lock().unwrap() = Some((config.clone(), hold));
+        let state_path = dir.path().join("state.redb");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.set_sample_timeout(Duration::from_millis(100));
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        for (path, code) in [
+            ("/api/v1/estimate", "estimate_timeout"),
+            ("/api/v1/freshness", "freshness_timeout"),
+        ] {
+            let started = Instant::now();
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 504, "{path}: {body}");
+            assert!(body.contains(code), "{body}");
+            assert!(started.elapsed() < hold, "the deadline waited for the read");
+
+            let (status, _, body) = get_text(format!("{base}{path}")).await;
+            assert_eq!(status, 503, "{path}: {body}");
+            assert!(body.contains("\"engine_busy\""), "{body}");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state.warehouse_samples.available_permits() == 0 {
+                assert!(Instant::now() < deadline, "the permit never came back");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    /// `GET /api/v1/runs` carries each run's test results, and withholds the
+    /// warehouse text of a test that could not run.
+    #[tokio::test]
+    async fn runs_carry_test_results_without_warehouse_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.redb");
+        rocky_core::state::StateStore::open(&state_path)
+            .unwrap()
+            .record_run(&tested_run("run-1", "orders"))
+            .unwrap();
+        let state = pinned_server(dir.path().join("models"), None, &state_path);
+        let base = spawn_router(state).await;
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/runs")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"test_results\""), "{body}");
+        assert!(body.contains("\"status\": \"pass\""), "{body}");
+        assert!(body.contains(TEST_COULD_NOT_RUN), "{body}");
+        assert!(!body.contains("warehouse-row-value"), "a value leaked");
+        assert!(!body.contains("/srv/data"), "a path leaked");
     }
 
     // --- Route-table ↔ router anti-drift probes (FIX for silent drift) ---
@@ -15729,7 +17263,7 @@ adapter = "db"
         tx.send(message).unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER),
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}),
         )
         .await
         .expect("the cancelled child must exit long before `sleep 30` would")
@@ -15743,6 +17277,33 @@ adapter = "db"
         );
     }
 
+    /// The job task records a delivered terminate where it sends it, so the
+    /// count holds when nobody reads the answer: the cancel route's client
+    /// disconnected, or its wait timed out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delivered_terminate_is_counted_when_nobody_reads_the_answer() {
+        let cancels = rocky_server::jobs::JobCancels::new();
+        let (_guard, _unused) = cancels.register("job_dropped");
+        let recorder = cancels.recorder("job_dropped");
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (message, answer) = cancel_message(GroupSignal::Terminate);
+        drop(answer);
+        tx.send(message).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal| {
+                recorder.record(signal)
+            }),
+        )
+        .await
+        .expect("the cancelled child must exit")
+        .expect("spawn sleep");
+        assert_eq!(cancels.terminates("job_dropped"), Some(1));
+    }
+
     /// A child that ignores SIGINT still stops on a cancel. A shell starts a
     /// background command with SIGINT ignored and `exec` keeps the ignore, so
     /// a `rocky serve` started that way passes it to every job; a cancel that
@@ -15753,7 +17314,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("trap '' INT; sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Terminate);
         tx.send(message).unwrap();
@@ -15777,7 +17338,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         // Let the shell start its background sleep before the kill lands.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Kill);
@@ -15803,7 +17364,7 @@ adapter = "db"
         cmd.arg("-c").arg("trap '' TERM; sleep 30");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let kill_after = std::time::Duration::from_millis(300);
-        let run = tokio::spawn(run_job_child(cmd, rx, kill_after));
+        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_| {}));
         // Let the shell install its trap before the first terminate lands.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -15839,7 +17400,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 3 & exit 0");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !run.is_finished(),
@@ -15865,14 +17426,18 @@ adapter = "db"
         let (_guard, mut rx) = state.job_cancels.register("job_live");
         cache_job(&state, persisted_job("job_live", "running")).await;
         // The job's task, played by hand: refuse the first request, deliver
-        // the rest.
+        // and record the rest, as `run_job_child` does.
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let seen = Arc::clone(&seen);
+            let recorder = state.job_cancels.recorder("job_live");
             tokio::spawn(async move {
                 let mut first = true;
                 while let Some((signal, reply)) = rx.recv().await {
                     seen.lock().unwrap().push(signal);
+                    if !first {
+                        recorder.record(signal);
+                    }
                     let _ = reply.send(!first);
                     first = false;
                 }
@@ -15891,13 +17456,28 @@ adapter = "db"
         let body: ErrorEnvelope = resp.json().await.unwrap();
         assert_eq!(body.code, "job_not_running");
 
-        for expected in ["terminate", "terminate", "kill"] {
+        for (expected, terminates) in [("terminate", 1), ("terminate", 2), ("kill", 2)] {
             let resp = cancel().await.unwrap();
             assert_eq!(resp.status(), 202);
             let body: serde_json::Value = resp.json().await.unwrap();
             assert_eq!(body["job_id"], "job_live");
             assert_eq!(body["signal"], expected);
+            assert_eq!(
+                body["terminates_delivered"], terminates,
+                "the engine's own count of delivered terminates"
+            );
         }
+        // The status read carries the same count while this process runs
+        // the job.
+        let status: JobStatus = client
+            .get(format!("{base}/api/v1/jobs/job_live"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status.terminates_delivered, Some(2));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -16462,8 +18042,7 @@ adapter = "db"
             crate::commands::compute_branch_list(&state_path).unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let served: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(served["total"], 2, "{text}");
+        assert_eq!(expected.total, 2, "{text}");
     }
 
     /// `GET /api/v1/project` reports whether the config requires a branch

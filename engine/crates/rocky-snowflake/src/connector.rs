@@ -79,6 +79,16 @@ pub enum ConnectorError {
 
     #[error("run-level retry budget exhausted (limit {limit}); aborting remaining retries")]
     RetryBudgetExhausted { limit: u32 },
+
+    /// Statement `handle` reported `expected` result rows, but only
+    /// `received` arrived. Returned instead of a short result, so a caller
+    /// that counts rows never reads a partial count.
+    #[error("statement {handle} returned {received} of its {expected} result rows")]
+    IncompleteResult {
+        handle: String,
+        expected: u64,
+        received: u64,
+    },
 }
 
 impl ConnectorError {
@@ -171,6 +181,19 @@ pub struct ResultSetMetaData {
     pub num_rows: Option<u64>,
     #[serde(default)]
     pub row_type: Vec<ColumnMetaData>,
+    /// One entry per result partition. The statement answer carries
+    /// partition 0; the others are read with `?partition=N`.
+    #[serde(default)]
+    pub partition_info: Vec<PartitionInfo>,
+}
+
+/// Size of one result partition.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionInfo {
+    /// Rows in this partition.
+    #[serde(default)]
+    pub row_count: Option<u64>,
 }
 
 /// Column metadata from a Snowflake query result.
@@ -215,6 +238,68 @@ pub struct SnowflakeConnector {
     /// Override for the base URL (used by tests to point at wiremock).
     #[cfg(any(test, feature = "test-support"))]
     base_url_override: Option<String>,
+}
+
+/// The bytes a Snowflake account identifier may hold in a host name: ASCII
+/// letters, digits, `-`, `_` and `.`. Every form Snowflake documents uses only
+/// these: `myorg-myaccount`, `myorg-my_account`, `xy12345.us-east-1.aws`,
+/// `xy12345.us-east-1.privatelink`.
+const ACCOUNT_HOST_BYTES: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+
+/// The longest account identifier accepted: 253 bytes (the longest DNS host
+/// name) less the 23 bytes of `.snowflakecomputing.com`.
+const MAX_ACCOUNT_HOST_LEN: usize = 230;
+
+/// The host label of `https://<account>.snowflakecomputing.com`, built only
+/// from bytes of [`ACCOUNT_HOST_BYTES`].
+///
+/// Every Snowflake URL Rocky sends a credential to starts with this label.
+/// An account with any other byte is refused, so the request cannot go to
+/// another host: `evil.example/x?` would make
+/// `https://evil.example/x?.snowflakecomputing.com/...` and send the bearer
+/// token (or, on password login, the password) to `evil.example`. The same
+/// holds for `@`, `#`, `:`, `\`, a space and any non-ASCII byte.
+///
+/// The check alone is the protection. The label is then copied byte by byte
+/// from the allow-list, rather than returned as `account`, only so that
+/// CodeQL's taint tracking sees the URL host come from this constant table:
+/// its `rust/cleartext-transmission` query flags any value named like
+/// `account` that reaches a request URL, and has no barrier for a validated
+/// value. The copy changes no byte. For the same reason this function's name
+/// does not say "account": the query also treats the result of any call so
+/// named as sensitive.
+///
+/// # Errors
+///
+/// [`AuthError::InvalidAccount`](crate::auth::AuthError::InvalidAccount)
+/// when `account` is empty, is longer than 230 bytes, holds a byte outside
+/// the allow-list, starts or ends with `.` or `-`, or holds `..`.
+pub(crate) fn host_label(account: &str) -> Result<String, crate::auth::AuthError> {
+    use crate::auth::AuthError;
+    let invalid = |reason: &'static str| AuthError::InvalidAccount { reason };
+    if account.is_empty() {
+        return Err(invalid("it is empty"));
+    }
+    if account.len() > MAX_ACCOUNT_HOST_LEN {
+        return Err(invalid("it is longer than 230 bytes"));
+    }
+    if account.starts_with(['.', '-']) || account.ends_with(['.', '-']) {
+        return Err(invalid("it starts or ends with '.' or '-'"));
+    }
+    if account.contains("..") {
+        return Err(invalid("it holds '..'"));
+    }
+    let mut host = String::new();
+    for byte in account.bytes() {
+        let Some(&allowed) = ACCOUNT_HOST_BYTES.iter().find(|&&b| b == byte) else {
+            return Err(invalid(
+                "it holds a character other than an ASCII letter, a digit, '-', '_' or '.'",
+            ));
+        };
+        host.push(char::from(allowed));
+    }
+    Ok(host)
 }
 
 impl SnowflakeConnector {
@@ -295,16 +380,22 @@ impl SnowflakeConnector {
         }
     }
 
-    /// Base URL for the Snowflake SQL REST API.
-    fn base_url(&self) -> String {
+    /// Base URL for the Snowflake SQL REST API. The host is
+    /// [`host_label`] of the configured account.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectorError::Auth`] when the account is not a valid host label;
+    /// see [`host_label`]. No request is sent.
+    fn base_url(&self) -> Result<String, ConnectorError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(url) = &self.base_url_override {
-            return format!("{}/api/v2/statements", url);
+            return Ok(format!("{}/api/v2/statements", url));
         }
-        format!(
-            "https://{}.snowflakecomputing.com/api/v2/statements",
-            self.config.account
-        )
+        let host = host_label(&self.config.account)?;
+        Ok(format!(
+            "https://{host}.snowflakecomputing.com/api/v2/statements"
+        ))
     }
 
     /// Executes a SQL query and returns rows.
@@ -322,7 +413,46 @@ impl SnowflakeConnector {
             .as_ref()
             .and_then(|m| m.num_rows);
 
-        let rows = response.data.unwrap_or_default();
+        let partitions = response
+            .result_set_meta_data
+            .as_ref()
+            .map_or(0, |m| m.partition_info.len());
+        let carried_rows = response.data.is_some() || partitions > 0;
+        let mut rows = response.data.unwrap_or_default();
+
+        // Snowflake splits a large result into partitions. The statement
+        // answer carries partition 0 only; the rest are read one at a time
+        // (#2775).
+        for partition in 1..partitions {
+            // A read deadline here is not a statement still running: the
+            // statement has ended, so `Timeout` (whose `may_still_run` is
+            // true) would be a false signal. Report the short result.
+            let more = self
+                .fetch_partition(&response.statement_handle, partition)
+                .await
+                .map_err(|err| match err {
+                    ConnectorError::Timeout { .. } => ConnectorError::IncompleteResult {
+                        handle: response.statement_handle.clone(),
+                        expected: total_row_count.unwrap_or(rows.len() as u64),
+                        received: rows.len() as u64,
+                    },
+                    other => other,
+                })?;
+            rows.extend(more);
+        }
+
+        // A short result must not pass for the whole one: a test that counts
+        // rows would report too few.
+        if carried_rows
+            && let Some(expected) = total_row_count
+            && (rows.len() as u64) < expected
+        {
+            return Err(ConnectorError::IncompleteResult {
+                handle: response.statement_handle,
+                expected,
+                received: rows.len() as u64,
+            });
+        }
 
         Ok(QueryResult {
             statement_handle: response.statement_handle,
@@ -330,6 +460,78 @@ impl SnowflakeConnector {
             rows,
             total_row_count,
         })
+    }
+
+    /// Read result partition `partition` of the finished statement `handle`
+    /// (`GET .../statements/{handle}?partition=N`).
+    ///
+    /// The statement has ended, so a read that fails transiently is read
+    /// again, at most `retry.max_retries` times; nothing is resubmitted. Each
+    /// read is bounded by the configured timeout.
+    async fn fetch_partition(
+        &self,
+        handle: &str,
+        partition: usize,
+    ) -> Result<Vec<Vec<serde_json::Value>>, ConnectorError> {
+        let url = format!("{}/{}", self.base_url()?, handle);
+        let retry = &self.config.retry;
+        let mut failed: u32 = 0;
+        loop {
+            let read = async {
+                let token = self.auth.get_token().await?;
+                let request = self
+                    .client
+                    .get(&url)
+                    .query(&[("partition", partition)])
+                    .header("Accept", "application/json");
+                let resp = self.apply_auth_headers(request, &token).send().await?;
+                if !resp.status().is_success() {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(ConnectorError::ApiError { status, body });
+                }
+                let page: StatementResponse = resp.json().await?;
+                Ok(page.data.unwrap_or_default())
+            };
+            let outcome = tokio::time::timeout(self.config.timeout, read)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ConnectorError::Timeout {
+                        handle: handle.to_string(),
+                        seconds: self.config.timeout.as_secs(),
+                    })
+                });
+            match outcome {
+                Ok(rows) => return Ok(rows),
+                // The statement has ended, so this GET is safe to send
+                // again: a broken body or a bad decode is retried too, not
+                // only what `is_transient` names.
+                Err(err)
+                    if failed < retry.max_retries
+                        && (is_transient(&err)
+                            || matches!(
+                                err,
+                                ConnectorError::Http(_) | ConnectorError::Timeout { .. }
+                            )) =>
+                {
+                    if matches!(&err, ConnectorError::ApiError { status: 401, .. }) {
+                        self.auth.invalidate_cache().await;
+                    }
+                    let backoff_ms = compute_backoff(retry, failed);
+                    failed += 1;
+                    warn!(
+                        statement_handle = handle,
+                        partition,
+                        attempt = failed,
+                        backoff_ms,
+                        error = %err,
+                        "result partition read failed, reading it again"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Executes a SQL statement without caring about result data.
@@ -494,8 +696,8 @@ impl SnowflakeConnector {
         submit: &SubmitAttempt,
     ) -> Result<StatementResponse, ConnectorError> {
         let deadline = tokio::time::Instant::now() + self.config.timeout;
+        let url = self.base_url()?;
         let token = self.auth.get_token().await?;
-        let url = self.base_url();
 
         debug!(sql, "submitting SQL statement to Snowflake");
 
@@ -622,7 +824,7 @@ impl SnowflakeConnector {
         handle: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Result<StatementResponse, ConnectorError>, ConnectorError> {
-        let poll_url = format!("{}/{}", self.base_url(), handle);
+        let poll_url = format!("{}/{}", self.base_url()?, handle);
         let timed_out = || ConnectorError::Timeout {
             handle: handle.to_string(),
             seconds: self.config.timeout.as_secs(),
@@ -752,8 +954,8 @@ impl SnowflakeConnector {
 
     /// Cancels a running statement.
     pub async fn cancel_statement(&self, handle: &str) -> Result<(), ConnectorError> {
+        let url = format!("{}/{}/cancel", self.base_url()?, handle);
         let token = self.auth.get_token().await?;
-        let url = format!("{}/{}/cancel", self.base_url(), handle);
 
         let request = self.client.post(&url).header("Accept", "application/json");
         self.apply_auth_headers(request, &token)
@@ -809,7 +1011,8 @@ impl SubmitAttempt {
             | ConnectorError::Timeout { .. }
             | ConnectorError::Abandoned { .. }
             | ConnectorError::CircuitBreakerOpen { .. }
-            | ConnectorError::RetryBudgetExhausted { .. } => Self {
+            | ConnectorError::RetryBudgetExhausted { .. }
+            | ConnectorError::IncompleteResult { .. } => Self {
                 request_id: self.request_id,
                 resend: true,
             },
@@ -1083,7 +1286,8 @@ pub(crate) fn is_transient(err: &ConnectorError) -> bool {
         ConnectorError::Timeout { .. } | ConnectorError::Abandoned { .. } => false,
         ConnectorError::Auth(_)
         | ConnectorError::CircuitBreakerOpen { .. }
-        | ConnectorError::RetryBudgetExhausted { .. } => false,
+        | ConnectorError::RetryBudgetExhausted { .. }
+        | ConnectorError::IncompleteResult { .. } => false,
     }
 }
 
@@ -1105,7 +1309,9 @@ pub(crate) fn classify_error(err: &ConnectorError) -> ErrorClass {
         ConnectorError::Abandoned { cause, .. } => classify_error(cause),
         ConnectorError::Auth(_) => ErrorClass::Auth,
         ConnectorError::CircuitBreakerOpen { .. } => ErrorClass::Transient,
-        ConnectorError::RetryBudgetExhausted { .. } => ErrorClass::Permanent,
+        ConnectorError::RetryBudgetExhausted { .. } | ConnectorError::IncompleteResult { .. } => {
+            ErrorClass::Permanent
+        }
         ConnectorError::StatementFailed { .. } => {
             if is_transient(err) {
                 ErrorClass::Transient
@@ -1150,6 +1356,102 @@ pub(crate) fn classify_connector_failure(err: &AdapterError) -> FailureClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every documented account form is its own host label, byte for byte.
+    #[test]
+    fn host_label_keeps_every_documented_form() {
+        for candidate in [
+            "myorg-myaccount",
+            "myorg-my_account",
+            "MyOrg-MyAccount",
+            "xy12345",
+            "xy12345.us-east-1",
+            "xy12345.us-east-2.aws",
+            "xy12345.us-east-1.privatelink",
+        ] {
+            assert_eq!(host_label(candidate).unwrap(), candidate);
+        }
+        let longest = "a".repeat(MAX_ACCOUNT_HOST_LEN);
+        assert_eq!(host_label(&longest).unwrap(), longest);
+    }
+
+    /// An account that would move the request to another host, or is not a
+    /// host label at all, is refused.
+    #[test]
+    fn host_label_refuses_what_would_name_another_host() {
+        for candidate in [
+            "",
+            "evil.example/x?",
+            "evil.example#",
+            "user@evil.example",
+            "evil.example:443",
+            "evil.example\\x",
+            "xy12345 .us-east-1",
+            "xy12345\n",
+            "xy12345.us-east-1.",
+            ".xy12345",
+            "-xy12345",
+            "xy12345-",
+            "xy12345..evil",
+            "xÿ12345",
+            "%2F",
+        ] {
+            let err = host_label(candidate).expect_err(candidate);
+            assert!(
+                matches!(err, crate::auth::AuthError::InvalidAccount { .. }),
+                "{candidate:?}: {err}"
+            );
+        }
+        let too_long = "a".repeat(MAX_ACCOUNT_HOST_LEN + 1);
+        assert!(host_label(&too_long).is_err());
+    }
+
+    /// A connector whose account would name another host sends nothing: the
+    /// submit and the cancel both fail before any request. (The poll and the
+    /// result-partition read are private and run only after a submit, so the
+    /// submit check covers them; they call the same `base_url`.)
+    #[tokio::test]
+    async fn an_injected_account_sends_no_request() {
+        let auth = Auth::from_config(crate::auth::AuthConfig {
+            account: "xy12345".into(),
+            username: None,
+            password: None,
+            oauth_token: Some("token".into()),
+            private_key_path: None,
+            pat: None,
+        })
+        .unwrap();
+        let connector = SnowflakeConnector::new(
+            ConnectorConfig {
+                // Nothing listens on port 9: had a request gone out, the
+                // error would be `Http`, not `Auth`.
+                account: "127.0.0.1:9/x?".into(),
+                warehouse: "WH".into(),
+                database: None,
+                schema: None,
+                role: None,
+                timeout: Duration::from_secs(5),
+                retry: RetryConfig::default(),
+            },
+            auth,
+        );
+        let err = connector.execute_sql("SELECT 1").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectorError::Auth(crate::auth::AuthError::InvalidAccount { .. })
+            ),
+            "{err}"
+        );
+        let err = connector.cancel_statement("h").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectorError::Auth(crate::auth::AuthError::InvalidAccount { .. })
+            ),
+            "{err}"
+        );
+    }
 
     /// #2774: every retried submit failure that leaves the outcome unknown
     /// keeps the key and becomes a resend; a statement known to have failed

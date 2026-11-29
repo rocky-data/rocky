@@ -274,7 +274,8 @@ enum Body {
     /// The `202 Accepted` job-submission body: `{ "job_id": string }`.
     JobAccepted,
     /// The `202 Accepted` job-cancel body:
-    /// `{ "job_id": string, "signal": "terminate" | "kill" }`.
+    /// `{ "job_id": string, "signal": "terminate" | "kill",
+    /// "terminates_delivered": integer }`.
     JobCancelAccepted,
     /// An ad-hoc object explicitly outside the `/api/v1` value contract.
     OutOfContract,
@@ -1062,6 +1063,36 @@ fn route_table() -> Vec<Route> {
         },
         Route {
             method: "get",
+            path: "/api/v1/jobs",
+            operation_id: "listJobs",
+            tag: "jobs",
+            summary: "List jobs",
+            description: "The jobs this server knows, newest `submitted_at` first: every job \
+                 in flight, plus the 50 newest finished ones. Each entry is the status \
+                 `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A job in \
+                 flight that this server process runs carries `terminates_delivered`, so its \
+                 presence says the job can be cancelled here. When another process holds the \
+                 state store (a `rocky run` holds it for its whole run), the list answers from \
+                 this process's memory with `complete: false`: every job it can cancel is \
+                 listed, and other jobs are unknown. A durable record that does not decode \
+                 is left out, and the list also says `complete: false`. Read-only.",
+            path_params: &[],
+            query_params: &[],
+            header_params: &[],
+            request_body: None,
+            responses: &[
+                Resp {
+                    status: "200",
+                    description: "The jobs, newest first. `complete` is `false` when the \
+                         state store was busy and only this process's memory was read.",
+                    body: Body::Component("JobListOutput"),
+                },
+                STATE_NEEDS_MIGRATION,
+            ],
+            auth_exempt: false,
+        },
+        Route {
+            method: "get",
             path: "/api/v1/jobs/{id}",
             operation_id: "getJob",
             tag: "jobs",
@@ -1094,9 +1125,10 @@ fn route_table() -> Vec<Route> {
             tag: "jobs",
             summary: "Cancel a running job",
             description: "Stop a job this server process started. The first request sends \
-                 the job's process group SIGTERM, which `rocky run` handles like Ctrl-C; \
-                 once that is delivered, a later request sends SIGKILL. On Windows every \
-                 request kills the child. The answer is 202 only after the signal is \
+                 the job's process group SIGTERM, which `rocky run` handles like Ctrl-C. \
+                 The second sends SIGTERM again, which `rocky run` takes as a forced exit; \
+                 if the job is still running 15 s later, the server sends SIGKILL. A later \
+                 request sends SIGKILL at once. On Windows every request kills the child. The answer is 202 only after the signal is \
                  delivered. The job keeps the single-mutating-job permit until its child \
                  has exited. Its final state is `cancelled` when the child then failed, or \
                  `succeeded` when it finished first. Takes no request body.",
@@ -1791,6 +1823,143 @@ fn route_table() -> Vec<Route> {
         },
         Route {
             method: "get",
+            path: "/api/v1/estimate",
+            operation_id: "getEstimate",
+            tag: "estate",
+            summary: "Dry-run cost estimate of the models",
+            description: "Runs `EXPLAIN` for each transformation model: `rocky estimate \
+                 --output json`, except that `raw_explain` is empty and an `explain_failed` \
+                 reason is fixed text. A model whose SQL cannot be shown to be one statement \
+                 is listed in `skipped`. A remote adapter requires the \
+                 `X-Rocky-Allow-Warehouse: true` header. DuckDB is opened read-only and \
+                 never created. One warehouse read runs at a time, bounded by 30 seconds. \
+                 The response carries `Cache-Control: no-store`.",
+            path_params: &[],
+            query_params: &[
+                QueryParam {
+                    name: "model",
+                    description: "Estimate this model only.",
+                    allowed: &[],
+                },
+                QueryParam {
+                    name: "pipeline",
+                    description: "Which pipeline's adapter runs the `EXPLAIN`. Required only \
+                         when the project declares more than one.",
+                    allowed: &[],
+                },
+            ],
+            header_params: &["X-Rocky-Allow-Warehouse"],
+            request_body: None,
+            responses: &[
+                Resp {
+                    status: "200",
+                    description: "The estimates, with the models skipped or failed.",
+                    body: Body::Component("EstimateOutput"),
+                },
+                Resp {
+                    status: "403",
+                    description: "An adapter the call can query is remote and the request \
+                         carried no `X-Rocky-Allow-Warehouse: true` header.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                MODEL_NOT_FOUND,
+                Resp {
+                    status: "409",
+                    description: "A DuckDB adapter cannot be opened without writing: its \
+                         file does not exist, or it attaches catalogs.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "500",
+                    description: "`rocky.toml` or a model file could not be read.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "502",
+                    description: "An adapter could not be built.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "503",
+                    description: "No config is loaded, the pipeline cannot be used, another \
+                         warehouse read is in flight, or the state store is locked.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "504",
+                    description: "The read did not finish within 30 seconds. No partial \
+                         result is returned.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+            ],
+            auth_exempt: false,
+        },
+        Route {
+            method: "get",
+            path: "/api/v1/freshness",
+            operation_id: "getFreshness",
+            tag: "estate",
+            summary: "Source and model freshness",
+            description: "Queries each declared freshness check: `rocky freshness --output \
+                 json`, with fixed text in place of a warehouse error. A failing check is a \
+                 `200` report. A remote adapter requires the `X-Rocky-Allow-Warehouse: true` \
+                 header. DuckDB is opened read-only and never created, and the state store \
+                 is released before the first warehouse query. One warehouse read runs at a \
+                 time, bounded by 30 seconds. The response carries `Cache-Control: \
+                 no-store`.",
+            path_params: &[],
+            query_params: &[QueryParam {
+                name: "pipeline",
+                description: "Check this transformation pipeline only.",
+                allowed: &[],
+            }],
+            header_params: &["X-Rocky-Allow-Warehouse"],
+            request_body: None,
+            responses: &[
+                Resp {
+                    status: "200",
+                    description: "The freshness report.",
+                    body: Body::Component("FreshnessOutput"),
+                },
+                Resp {
+                    status: "403",
+                    description: "An adapter the call can query is remote and the request \
+                         carried no `X-Rocky-Allow-Warehouse: true` header.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "409",
+                    description: "A DuckDB adapter cannot be opened without writing: its \
+                         file does not exist, or it attaches catalogs.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "500",
+                    description: "`rocky.toml` or a model file could not be read.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "502",
+                    description: "An adapter could not be built.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "503",
+                    description: "No config is loaded, the pipeline cannot be used, another \
+                         warehouse read is in flight, or the state store is locked.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "504",
+                    description: "The read did not finish within 30 seconds. No partial \
+                         result is returned.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+            ],
+            auth_exempt: false,
+        },
+        Route {
+            method: "get",
             path: "/api/v1/brief",
             operation_id: "getBrief",
             tag: "governor",
@@ -2209,10 +2378,16 @@ fn response_object(resp: &Resp) -> Value {
                     "type": "string",
                     "enum": ["terminate", "kill"],
                     "description": "The signal delivered: \
-                         `terminate` (SIGTERM) until one is delivered, `kill` (SIGKILL) after."
+                         `terminate` (SIGTERM) until two are delivered, `kill` (SIGKILL) after."
+                },
+                "terminates_delivered": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "How many SIGTERMs the server has delivered to the job, \
+                         this one included: `1` is the stop, `2` the forced exit."
                 }
             },
-            "required": ["job_id", "signal"]
+            "required": ["job_id", "signal", "terminates_delivered"]
         }),
         Body::OutOfContract => json!({
             "type": "object",
@@ -2366,6 +2541,7 @@ mod tests {
             "CompileOutput",
             "DagOutput",
             "JobStatus",
+            "JobListOutput",
             "HealthOutput",
             "ModelListOutput",
             "ModelDetailOutput",
@@ -2392,6 +2568,8 @@ mod tests {
             "GcReportOutput",
             "LintOutput",
             "DoctorOutput",
+            "EstimateOutput",
+            "FreshnessOutput",
             "ErrorEnvelope",
             "JobRequest",
         ] {
@@ -2474,6 +2652,8 @@ mod tests {
             ("/api/v1/gc/derivable", "GcReportOutput"),
             ("/api/v1/lint", "LintOutput"),
             ("/api/v1/doctor", "DoctorOutput"),
+            ("/api/v1/estimate", "EstimateOutput"),
+            ("/api/v1/freshness", "FreshnessOutput"),
         ] {
             let schema = &doc["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]
                 ["schema"];

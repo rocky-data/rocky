@@ -562,10 +562,13 @@ impl RockyLsp {
                 // model the edit does not reach, so it needs the targets the
                 // previous compile used. A changed `rocky.toml` can change
                 // them: compile in full then.
+                // A previous result that refused a model (`E074`) is not a
+                // whole project, so the incremental path cannot build on it
+                // (#2618): compile in full then.
                 let kept_targets = if changed_files
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
-                    && compile_result.read().await.is_some()
+                    && is_incremental_base(compile_result.read().await.as_ref())
                 {
                     cast_targets.kept(&config.models_dir)
                 } else {
@@ -573,28 +576,38 @@ impl RockyLsp {
                 };
                 // A full compile also returns the targets it resolved, kept
                 // only once its result is the stored one.
-                let new_result = if let Some(targets) = kept_targets {
+                let incremental = if let Some(targets) = kept_targets {
                     config.target_dialects = targets;
                     let prev = compile_result.read().await;
                     let prev_ref = prev.as_ref().expect("checked use_incremental above");
                     let files = changed_files
                         .as_deref()
                         .expect("checked use_incremental above");
-                    compile_incremental(files, prev_ref, &config)
-                        .ok()
-                        .map(|result| (result, None))
+                    Some(compile_incremental(files, prev_ref, &config))
                 } else {
-                    let mut config_for_blocking = config.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let resolved = CastTargets::resolve(&config_for_blocking.models_dir);
-                        config_for_blocking.target_dialects = resolved.targets.clone();
-                        rocky_compiler::compile::compile(&config_for_blocking)
+                    None
+                };
+                // An edit that leaves a model unparseable fails the strict
+                // incremental path; the full compile below refuses only that
+                // model, off the async runtime (#2618).
+                let new_result = match route_incremental(incremental) {
+                    IncrementalStep::Use(result) => Some((*result, None)),
+                    IncrementalStep::Fail => None,
+                    IncrementalStep::CompileInFull => {
+                        let mut config_for_blocking = config.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let resolved = CastTargets::resolve(&config_for_blocking.models_dir);
+                            config_for_blocking.target_dialects = resolved.targets.clone();
+                            rocky_compiler::compile::compile_refusing_unparseable_models(
+                                &config_for_blocking,
+                            )
                             .ok()
                             .map(|result| (result, Some(resolved)))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
                 };
 
                 if let Some((mut result, resolved)) = new_result {
@@ -1055,7 +1068,7 @@ impl RockyLsp {
         // Read before the generation is taken (see `compile_failed`).
         let stores_at_start = self.published_files.stores();
         let generation = self.published_files.begin_compile();
-        match rocky_compiler::compile::compile(&config) {
+        match rocky_compiler::compile::compile_refusing_unparseable_models(&config) {
             Ok(mut result) => {
                 #[cfg(test)]
                 publish_gate::wait(&dir_path).await;
@@ -5394,6 +5407,13 @@ fn diagnostics_by_uri(result: &CompileResult) -> HashMap<Url, Vec<Diagnostic>> {
                 Some(path) => lexically_normalized(&path),
                 None => continue,
             }
+        } else if &*d.code == rocky_compiler::diagnostic::E074 {
+            // A refused model is not in the project: the diagnostic names
+            // its file in its span (#2618).
+            match d.span.as_ref().filter(|s| !s.file.is_empty()) {
+                Some(span) => lexically_normalized(std::path::Path::new(&span.file)),
+                None => continue,
+            }
         } else if rocky_compiler::consumers::is_consumer_diagnostic(d) {
             // A consumer record is not a model: the diagnostic names the
             // `consumers/<name>.toml` file in its span.
@@ -5707,6 +5727,60 @@ pub fn compile_incremental(
     rocky_compiler::compile::compile_incremental(config, changed_files, previous)
 }
 
+/// Whether `error` is the strict compile's refusal of a model whose SQL does
+/// not parse, which the LSP's full compile reports per model instead
+/// (#2618).
+fn is_parse_failure(error: &rocky_compiler::compile::CompileError) -> bool {
+    use rocky_compiler::compile::CompileError;
+    use rocky_compiler::project::ProjectError;
+    use rocky_compiler::resolve::ResolveError;
+    matches!(
+        error,
+        CompileError::Project(ProjectError::Resolve(
+            ResolveError::LineageExtractionMany { .. }
+        ))
+    )
+}
+
+/// Whether `result` refused a model (`E074`), so it does not hold the whole
+/// project.
+fn refused_a_model(result: &CompileResult) -> bool {
+    result
+        .diagnostics
+        .iter()
+        .any(|d| &*d.code == rocky_compiler::diagnostic::E074)
+}
+
+/// Whether `previous` can be the base of an incremental compile: it exists
+/// and holds the whole project (no `E074`, #2618).
+fn is_incremental_base(previous: Option<&CompileResult>) -> bool {
+    previous.is_some_and(|previous| !refused_a_model(previous))
+}
+
+/// What the LSP does after the incremental step.
+enum IncrementalStep {
+    /// The incremental compile succeeded: store its result.
+    Use(Box<CompileResult>),
+    /// It failed for a reason a full compile would not fix: keep the
+    /// stored result.
+    Fail,
+    /// No incremental compile ran, or it refused an unparseable model:
+    /// compile in full, refusing only that model (#2618).
+    CompileInFull,
+}
+
+/// Route the outcome of the incremental step (`None` when it did not run).
+fn route_incremental(
+    outcome: Option<std::result::Result<CompileResult, rocky_compiler::compile::CompileError>>,
+) -> IncrementalStep {
+    match outcome {
+        Some(Ok(result)) => IncrementalStep::Use(Box::new(result)),
+        Some(Err(error)) if is_parse_failure(&error) => IncrementalStep::CompileInFull,
+        Some(Err(_)) => IncrementalStep::Fail,
+        None => IncrementalStep::CompileInFull,
+    }
+}
+
 // ── Server entry point ──────────────────────────────────────────────────────
 
 /// Start the LSP server on stdin/stdout.
@@ -5780,6 +5854,101 @@ pub async fn run_lsp() {
 
 #[cfg(test)]
 mod tests {
+    /// #2618: an edit that breaks a model's SQL fails the strict incremental
+    /// path with a parse failure, which sends the LSP to its full compile.
+    /// That compile places `E074` on the model and its reader and compiles
+    /// the rest. A result that refused a model is never the base of an
+    /// incremental compile, so the fix compiles in full too.
+    #[test]
+    fn an_unparseable_model_sends_the_lsp_to_a_full_compile() {
+        use rocky_compiler::compile::{CompilerConfig, compile_refusing_unparseable_models};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models = tmp.path().join("models");
+        std::fs::create_dir_all(&models).expect("models dir");
+        std::fs::write(
+            models.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        )
+        .expect("write _defaults.toml");
+        let write = |name: &str, sql: &str| {
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!("name = \"{name}\"\n"),
+            )
+            .expect("write sidecar");
+            std::fs::write(models.join(format!("{name}.sql")), sql).expect("write model");
+        };
+        write("up", "SELECT 1 AS id");
+        write("reader", "SELECT id FROM up");
+        // Enough models that `compile_incremental` does not fall back to a
+        // full compile on its own.
+        for i in 0..12 {
+            write(&format!("other_{i:02}"), "SELECT 2 AS id");
+        }
+        let config = CompilerConfig {
+            models_dir: models.clone(),
+            ..Default::default()
+        };
+        let healthy = compile_refusing_unparseable_models(&config).expect("compile");
+        assert!(is_incremental_base(Some(&healthy)));
+        assert!(!is_incremental_base(None));
+
+        write("up", "SELECT FROM WHERE (");
+        let changed = [models.join("up.sql")];
+        let outcome = compile_incremental(&changed, &healthy, &config);
+        assert!(
+            matches!(
+                route_incremental(Some(outcome)),
+                IncrementalStep::CompileInFull
+            ),
+            "a parse failure sends the LSP to its full compile"
+        );
+        assert!(matches!(
+            route_incremental(None),
+            IncrementalStep::CompileInFull
+        ));
+
+        let broken = compile_refusing_unparseable_models(&config).expect("full");
+        assert!(
+            !is_incremental_base(Some(&broken)),
+            "a result with E074 is never an incremental base"
+        );
+        let mut refused: Vec<&str> = broken
+            .diagnostics
+            .iter()
+            .filter(|d| &*d.code == "E074")
+            .map(|d| d.model.as_str())
+            .collect();
+        refused.sort_unstable();
+        assert_eq!(refused, ["reader", "up"]);
+        let by_uri = diagnostics_by_uri(&broken);
+        for name in ["up", "reader"] {
+            let uri = Url::from_file_path(models.join(format!("{name}.sql"))).unwrap();
+            assert!(
+                by_uri.get(&uri).is_some_and(|d| d
+                    .iter()
+                    .any(|d| d.code == Some(NumberOrString::String("E074".to_string())))),
+                "{name} gets its E074 on its file: {by_uri:?}"
+            );
+        }
+
+        assert!(broken.project.model("other_00").is_some());
+
+        // Fixed again: the incremental path from the healthy base succeeds.
+        write("up", "SELECT 1 AS id");
+        let outcome = compile_incremental(&changed, &healthy, &config);
+        assert!(matches!(
+            route_incremental(Some(outcome)),
+            IncrementalStep::Use(_)
+        ));
+        // Another failure keeps the stored result.
+        let other = rocky_compiler::compile::CompileError::SemanticGraph("boom".to_string());
+        assert!(matches!(
+            route_incremental(Some(Err(other))),
+            IncrementalStep::Fail
+        ));
+    }
+
     /// #1817 / #1822 round four: a startup compile that fails must reach the
     /// EDITOR, not only the server log. Driven at the protocol level — a real
     /// `LspService`, a real `initialize` + `initialized` exchange — so what is
