@@ -34,7 +34,8 @@ Do the first two steps in order. Then take the row that matches your case. The s
 |---|---|
 | 1. Install | [Installation](/getting-started/installation/) |
 | 2. Run a first project, no credentials | [Playground](/guides/playground/) |
-| Copy real tables into a warehouse | [Your first warehouse pipeline](/getting-started/quickstart/) |
+| Copy Fivetran tables into Databricks | [The walk-through](/getting-started/quickstart/) |
+| Connect another warehouse | [Connect to a warehouse](/guides/connect-a-warehouse/) |
 | Move over a dbt Core project | [Migrate from dbt](/guides/migrate-from-dbt/) |
 | Write models | [Silver layer](/concepts/silver-layer/) |
 | See the project in a browser | [Browser UI](/guides/browser-ui/): `rocky serve --ui` |

@@ -20,7 +20,7 @@ const slugs = readdirSync(pages, { recursive: true })
 const missing = slugs.filter((s) => !quoted.has(s) && !dirs.has(s.slice(0, s.lastIndexOf("/"))));
 
 if (missing.length) {
-  console.error(`check-sidebar: ${missing.length} page(s) in no sidebar group:\n  ${missing.join("\n  ")}`);
+  console.error(`check-sidebar: ${missing.length} page(s) in no sidebar group (add each in astro.config.mjs):\n  ${missing.join("\n  ")}`);
   process.exit(1);
 }
 console.log(`check-sidebar: ${slugs.length} pages listed`);

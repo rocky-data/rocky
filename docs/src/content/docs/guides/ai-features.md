@@ -5,7 +5,7 @@ sidebar:
   order: 16
 ---
 
-Rocky's AI commands call Claude to help you write models. Rocky does not call a model at run time. No AI feature runs on its own: you always type a `rocky ai*` command. Treat generated files as a draft. Review them and run checks before execution.
+Rocky's AI commands call Claude to help you write models. Rocky does not call Claude at run time. It calls Claude only when you ask: through a `rocky ai*` command, an AI action in the editor, or an MCP tool. Treat generated files as a draft. Review them and run checks before execution.
 
 | Command | What it does |
 |---|---|
@@ -25,7 +25,7 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 
 Add it to your shell profile to keep it. Rocky uses `claude-sonnet-4-6`. The provider, model and attempt limit are fixed. Nothing else needs configuring.
 
-Each command runs the compile-verify loop for up to 3 attempts and caps output tokens across them. The default budget is `4096`. Raise it in `rocky.toml`:
+`rocky ai` and `rocky ai-contract` check each draft and retry with the errors, for up to 3 attempts. The other three commands make one request for each model. The default output token budget is `4096`. Raise it in `rocky.toml`:
 
 ```toml
 [ai]
@@ -98,7 +98,7 @@ Pass `-o json` for the machine-readable result.
                                 files written for review
 ```
 
-A diagnostic carries a code and a suggested fix, which Rocky sends back to the model on the next attempt. `rocky ai-sync` runs its proposals through the same loop.
+A diagnostic carries a code and a suggested fix. `rocky ai` sends it back to Claude on the next attempt. `rocky ai-sync` does not use this loop: see [Schema change sync](#5-schema-change-sync).
 
 Validation does not make generated code safe to accept:
 
@@ -140,6 +140,8 @@ rocky ai-explain --all --models models         # review only, change no file
 
 `--save` writes each description into the `.toml` sidecar. Models that already have an `intent` are skipped. Read and correct generated intent before you save it.
 
+Intent is optional. A model without it still compiles, tests and runs.
+
 A good intent helps `ai-sync` and `ai-test`. Write it for a colleague who has not seen the model:
 
 - **State the grain:** `Grain: one row per customer per month`.
@@ -152,13 +154,14 @@ A good intent helps `ai-sync` and `ai-test`. Write it for a colleague who has no
 
 ## 5. Schema change sync
 
-When an upstream model renames a column, changes a type or adds a column, `rocky ai-sync` proposes matching edits to the downstream models that carry intent. It works in five steps:
+When an upstream model renames a column, changes a type or adds a column, `rocky ai-sync` proposes matching edits to the downstream models that carry intent. It works in four steps:
 
 1. Compile the project to build the semantic graph and typed schemas.
 2. Compare each model's upstream column types with a stored baseline.
-3. Ask Claude for an update that keeps the intent and absorbs those changes.
-4. Run the proposal through the compile-verify loop.
-5. Print the change as a diff. `--apply` writes it.
+3. Ask Claude once for an update that keeps the intent and absorbs those changes.
+4. Print the change as a diff.
+
+The printed diff is not validated. `--apply` runs a parse and type check on each proposal alone, and refuses one that fails. It does not retry. That check ignores the rest of the project and the model's own config, so run `rocky compile` after you apply.
 
 The baseline lives next to the state store, in `<state>.ai-sync.json`. On a model's first sync no baseline exists. Rocky says so, proposes from intent alone, and saves the current upstream schemas as the baseline. After that, a baseline advances only when `--apply` writes its proposal.
 
@@ -202,7 +205,7 @@ HAVING n > 1
 
 ## 7. Draft a data contract
 
-`rocky ai-contract` profiles a model's target table and drafts a contract from what it sees. It compiles the draft to check it.
+`rocky ai-contract` profiles a model's target table, on any configured warehouse, and drafts a contract from what it sees. It compiles the draft to check it.
 
 ```bash
 rocky ai-contract fct_daily_revenue          # print

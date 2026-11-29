@@ -65,6 +65,16 @@ export default defineConfig({
           ],
         },
         {
+          label: "Evaluate Rocky",
+          items: [
+            "getting-started/comparison",
+            "getting-started/benchmarks",
+            "getting-started/roadmap",
+            "concepts/architecture-of-trust",
+            "guides/no-lock-in",
+          ],
+        },
+        {
           label: "Move from dbt",
           items: [
             "guides/migrate-from-dbt",
@@ -191,16 +201,6 @@ export default defineConfig({
             "reference/rocky-manifest-spec",
             "reference/glossary",
             "reference/changelog",
-          ],
-        },
-        {
-          label: "Evaluate Rocky",
-          items: [
-            "getting-started/comparison",
-            "getting-started/benchmarks",
-            "getting-started/roadmap",
-            "concepts/architecture-of-trust",
-            "guides/no-lock-in",
           ],
         },
         {
