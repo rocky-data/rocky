@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { DoctorOutput, HealthStatus } from "@rocky-types/doctor";
 import { apiGet } from "../api";
 import { CommandBlock } from "../CommandBlock";
-import { READ_BUTTON } from "../components";
 import { NotRead, StatusSentence, plural, type DataTone } from "../data/shared";
 import { useResource } from "../estate/useResource";
 import { formatInstant } from "../format";
@@ -46,37 +45,49 @@ export function HealthTab({ load = defaultDoctorLoader, now = Date.now }: { load
   const running = report.kind === "loading";
   return (
     <div className="space-y-5">
+      {report.kind === "loading" ? (
+        <Loading what="the health report" />
+      ) : report.kind !== "ready" ? (
+        <NotRead resource={report} what="the health report" />
+      ) : (
+        <Verdict output={report.value.output} readAt={report.value.readAt} />
+      )}
       <div className="r-card flex flex-wrap items-center justify-between gap-3 p-4">
         <p className="max-w-2xl text-sm text-ink-2">
           Local checks only: they read files and call no warehouse. Not run here:{" "}
           <code>state_rw</code>, <code>state_concurrency</code>, <code>auth</code> and{" "}
           <code>statement_timeout</code>.
         </p>
-        <button type="button" className={READ_BUTTON} disabled={running} onClick={() => setAttempt((n) => n + 1)}>
+        <button
+          type="button"
+          className="inline-flex h-9 items-center rounded-ctl border border-line bg-surface px-3 text-sm font-medium text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
+          disabled={running}
+          onClick={() => setAttempt((n) => n + 1)}
+        >
           {running ? "Running checks…" : "Run checks"}
         </button>
       </div>
-      {report.kind === "loading" ? (
-        <Loading what="the health checks" />
-      ) : report.kind !== "ready" ? (
-        <NotRead resource={report} what="the health checks" />
-      ) : (
-        <Report output={report.value.output} readAt={report.value.readAt} />
-      )}
+      {report.kind === "ready" && <Report output={report.value.output} />}
     </div>
   );
 }
 
-function Report({ output, readAt }: { output: DoctorOutput; readAt: number }) {
+/** The status sentence, first on the page. */
+function Verdict({ output, readAt }: { output: DoctorOutput; readAt: number }) {
   const { tone, words } = verdict(output);
   const spent = output.checks.reduce((sum, check) => sum + check.duration_ms, 0);
   return (
+    <StatusSentence tone={tone}>
+      <strong className="font-semibold">{words}</strong>{" "}
+      {tone === "ok" ? "" : `${plural(output.checks.length, "check", "checks")} · `}
+      {spent} ms · read {formatInstant(new Date(readAt).toISOString())}
+    </StatusSentence>
+  );
+}
+
+function Report({ output }: { output: DoctorOutput }) {
+  return (
     <>
-      <StatusSentence tone={tone}>
-        <strong className="font-semibold">{words}</strong>{" "}
-        {tone === "ok" ? "" : `${plural(output.checks.length, "check", "checks")} · `}
-        {spent} ms · read {formatInstant(new Date(readAt).toISOString())}
-      </StatusSentence>
       {output.checks.length > 0 && (
         <ul aria-label="Checks" className="r-card">
           {output.checks.map((check) => (

@@ -241,7 +241,7 @@ export function GeneralTab({
   const project = useResource(loadProject, []);
   return (
     <div className="space-y-5">
-      <ReadSection resource={settings} what="the server settings">
+      <ReadSection resource={settings} what="the server setup">
         {(value) => <ServerSections settings={value} meta={meta} />}
       </ReadSection>
       <ReadSection resource={project} what="the project">

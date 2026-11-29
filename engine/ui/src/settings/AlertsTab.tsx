@@ -37,8 +37,8 @@ const MONO = `${DATA_TABLE.td} font-mono text-xs`;
  */
 export function AlertsTab({ load = defaultHooksLoader }: { load?: HooksLoader }) {
   const hooks = useResource(load, []);
-  if (hooks.kind === "loading") return <Loading what="the hooks" />;
-  if (hooks.kind !== "ready") return <NotRead resource={hooks} what="the hooks" />;
+  if (hooks.kind === "loading") return <Loading what="the hook list" />;
+  if (hooks.kind !== "ready") return <NotRead resource={hooks} what="the hook list" />;
   const { hooks: shell, webhooks, total } = hooks.value;
   const events = [...new Set([...shell, ...webhooks].map((entry) => entry.event))];
   return (

@@ -17,8 +17,8 @@ function differs(pkg: PackageListEntry): boolean {
 /** `GET /api/v1/packages`: the vendored packages and how their files compare with the lockfile. */
 export function DependenciesTab({ load = defaultPackagesLoader }: { load?: PackagesLoader }) {
   const packages = useResource(load, []);
-  if (packages.kind === "loading") return <Loading what="the packages" />;
-  if (packages.kind !== "ready") return <NotRead resource={packages} what="the packages" />;
+  if (packages.kind === "loading") return <Loading what="the package list" />;
+  if (packages.kind !== "ready") return <NotRead resource={packages} what="the package list" />;
   const { lockfile, packages: entries } = packages.value;
   const drifted = entries.filter(differs).length;
   return (

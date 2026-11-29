@@ -210,9 +210,9 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails shows the engine's error for that part only.
 
-- **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, allowed hosts and origins, the browser UI, the scheduler, the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
+- **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, the allowed hosts and origins, the browser UI and the scheduler. It also shows the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
 - **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. **Run checks** reads again. The time shown is when the page got the answer.
-- **Dependencies** (`/ui/settings/dependencies`) reads `GET /api/v1/packages`. Each vendored package shows its version, the wanted range, its model count, and the files that were changed, are missing or have a new upstream copy waiting.
+- **Dependencies** (`/ui/settings/dependencies`) reads `GET /api/v1/packages`. A vendored package is a package copied into your project. Each one shows its version, the wanted range and its model count. It also lists files that were changed, are missing, or have a new upstream copy waiting.
 - **Alerts** (`/ui/settings/alerts`) reads `GET /api/v1/hooks`. A hook shows its program name only, never its arguments. A webhook shows its scheme and host only. Variables and headers show by name, never by value. The page cannot send a test: it shows `rocky hooks test <event>`, which runs the hooks for that event.
 
 ## Areas without a screen
@@ -226,7 +226,7 @@ Four of the thirteen areas open nothing today. The sidebar folds them under **No
 | Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
 
-The two API routes named above answer today. The [Embedding guide](/guides/embedding/) covers them.
+The API route named above answers today. The [Embedding guide](/guides/embedding/) covers it.
 
 ## Operator mode
 

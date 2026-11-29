@@ -233,6 +233,13 @@ describe("Settings: Health check", () => {
     expect(screen.getByText("rocky doctor --check-set local")).toBeInTheDocument();
   });
 
+  it("puts the verdict before the note and the Run checks button", async () => {
+    render(<SettingsScreen {...loaders()} />);
+    const verdictText = await screen.findByText("Working, with 1 warning.");
+    const button = screen.getByRole("button", { name: "Run checks" });
+    expect(verdictText.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("reads again on Run checks, and on nothing else", async () => {
     const reads = loaders();
     await afterTenMinutes(() => render(<SettingsScreen {...reads} />));
