@@ -18,6 +18,9 @@
 //! An approval also records one row in the policy-decision ledger. The
 //! server's `ROCKY_PRINCIPAL_ID` / `ROCKY_PRINCIPAL` name its operator, so the
 //! approve child drops them: the row names an `unnamed` human over `http_api`.
+//!
+//! Every other job child drops `ROCKY_PRINCIPAL_ID` too; the freeze job shows
+//! it, since it records a row with no warehouse and no `[policy]` block.
 
 mod common;
 
@@ -155,6 +158,14 @@ fn serve(dir: &Path, root: &Path, gitconfig: &Path, env: &[(&str, &str)]) -> (Se
 
 /// The approval rows `rocky audit` reads from the server's state store.
 fn approval_rows(dir: &Path, root: &Path) -> Vec<serde_json::Value> {
+    ledger_rows(dir, root)
+        .into_iter()
+        .filter(|d| d["kind"] == "approval")
+        .collect()
+}
+
+/// Every decision row `rocky audit` reads from the server's state store.
+fn ledger_rows(dir: &Path, root: &Path) -> Vec<serde_json::Value> {
     let out = rocky()
         .current_dir(root)
         .env_remove("ROCKY_PRINCIPAL_ID")
@@ -173,13 +184,7 @@ fn approval_rows(dir: &Path, root: &Path) -> Vec<serde_json::Value> {
         String::from_utf8_lossy(&out.stderr)
     );
     let audit: serde_json::Value = serde_json::from_slice(&out.stdout).expect("audit JSON");
-    audit["decisions"]
-        .as_array()
-        .expect("decisions")
-        .iter()
-        .filter(|d| d["kind"] == "approval")
-        .cloned()
-        .collect()
+    audit["decisions"].as_array().expect("decisions").clone()
 }
 
 /// Submit an approve job and wait for its terminal record.
@@ -288,4 +293,53 @@ fn the_approve_job_stamps_http_api_and_the_identity_or_refuses_without_one() {
     assert_eq!(row["principal"], "human", "{row}");
     assert_eq!(row["capability"], "backfill", "{row}");
     assert_eq!(row["effect"], "allow", "{row}");
+}
+
+#[test]
+fn a_freeze_job_does_not_record_the_server_principal_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (root, _plan_id) = project_with_a_backfill_plan(dir.path());
+    let gitconfig = dir.path().join("empty.gitconfig");
+    std::fs::write(&gitconfig, "").unwrap();
+    // The backfill plan above may already have recorded rows of its own.
+    let before = ledger_rows(dir.path(), &root);
+
+    let (server, port) = serve(
+        dir.path(),
+        &root,
+        &gitconfig,
+        &[("ROCKY_PRINCIPAL_ID", "operator")],
+    );
+    let (status, body) = http(
+        port,
+        "POST",
+        "/api/v1/jobs/freeze",
+        r#"{"principal":"agent"}"#,
+    );
+    assert!(status.contains("202"), "{status}: {body}");
+    let job_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["job_id"]
+        .as_str()
+        .expect("a job id")
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let job = loop {
+        let (status, body) = http(port, "GET", &format!("/api/v1/jobs/{job_id}"), "");
+        assert!(status.contains("200"), "{status}: {body}");
+        let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if job["state"] != "running" && job["state"] != "queued" {
+            break job;
+        }
+        assert!(Instant::now() < deadline, "the freeze job never finished");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(job["state"], "succeeded", "{job}");
+    drop(server);
+
+    let rows: Vec<_> = ledger_rows(dir.path(), &root)
+        .into_iter()
+        .filter(|row| !before.contains(row))
+        .collect();
+    assert_eq!(rows.len(), 1, "one freeze row: {rows:?}");
+    assert_eq!(rows[0]["principal_id"], "unnamed", "{rows:?}");
+    assert_eq!(rows[0]["principal_id_source"], "default", "{rows:?}");
 }
