@@ -424,7 +424,7 @@ fn an_unknown_reason_is_not_shown() {
 
 /// Only the parse error inside a longer message is rebuilt.
 #[test]
-fn a_parse_error_inside_a_message_is_rebuilt_and_the_rest_kept() {
+fn a_parse_error_inside_a_message_is_rebuilt_and_what_follows_dropped() {
     let toml_error = toml::from_str::<toml::Value>(&format!("name = \"{VALUE}"))
         .expect_err("an unclosed string does not parse");
     let message = format!(
@@ -437,7 +437,7 @@ fn a_parse_error_inside_a_message_is_rebuilt_and_the_rest_kept() {
         redacted.contains("TOML parse error at line 1, column"),
         "{redacted}"
     );
-    assert!(redacted.contains("model 'orders' failed"), "{redacted}");
+    assert!(!redacted.contains("model 'orders' failed"), "{redacted}");
     let other = "model 'orders' is missing target.schema";
     assert_eq!(with_parse_errors_redacted(other), other);
 }
@@ -499,5 +499,65 @@ fn redacting_twice_changes_nothing() {
     let message = format!("model 'm': {syntax}then more");
     let once = with_parse_errors_redacted(&message);
     assert_eq!(with_parse_errors_redacted(&once), once);
-    assert!(once.ends_with("then more"), "{once}");
+    assert!(once.starts_with("model 'm': TOML parse error"), "{once}");
+}
+
+/// A reason that runs over several lines keeps only its first line, inside a
+/// longer message too.
+#[test]
+fn a_multi_line_reason_keeps_only_its_first_line() {
+    let error = toml::from_str::<Strategy>(&format!("[strategy]\ntype = \"\"\"x\n{VALUE}\"\"\"\n"))
+        .expect_err("an unknown variant does not deserialize");
+    let rendered = error.to_string();
+    assert!(rendered.contains(VALUE), "control: {rendered}");
+    for redacted in [
+        redacted_toml_error(&rendered),
+        with_parse_errors_redacted(&format!("model 'm': {rendered}")),
+    ] {
+        assert!(!redacted.contains(VALUE), "{redacted}");
+        assert!(redacted.contains("unknown variant"), "{redacted}");
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+struct Strategy {
+    strategy: StrategyBlock,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+struct StrategyBlock {
+    r#type: StrategyKind,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+enum StrategyKind {
+    #[serde(rename = "full")]
+    Full,
+}
+
+/// A `${...}` placeholder whose text is not a variable name is not shown,
+/// in the error and in the hint of a parse error.
+#[test]
+fn a_placeholder_that_is_not_a_name_is_not_shown() {
+    let error = load_error(&format!(
+        "[adapter]\ntype = \"duckdb\"\n\n[state]\nbackend = \"ab${{{VALUE} x}}cd\"\n"
+    ));
+    let redacted = error.redacted_message();
+    assert!(error.to_string().contains(VALUE), "control: {error}");
+    assert!(!redacted.contains(VALUE), "{redacted}");
+
+    let hint = format!(
+        "\n  hint: these env vars are not set, so their ${{...}} placeholders were left \
+         in the config text: KEYMARK_SET, {VALUE} x"
+    );
+    let error = ConfigError::ParseTomlWithEnvContext {
+        rendered: "invalid value\n".to_string(),
+        env_var_hint: hint,
+    };
+    let redacted = error.redacted_message();
+    assert!(!redacted.contains(VALUE), "{redacted}");
+    assert!(redacted.contains("KEYMARK_SET"), "{redacted}");
 }

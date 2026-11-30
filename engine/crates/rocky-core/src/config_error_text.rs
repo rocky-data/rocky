@@ -182,6 +182,50 @@ fn is_gutter(line: Option<&&str>) -> bool {
     line.is_some_and(|line| line.trim() == "|")
 }
 
+/// Whether `name` is an environment variable name: a letter or `_`, then
+/// letters, digits and `_`. A `${...}` placeholder can hold any text, so a
+/// name that is not one is not shown.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The two lines `format_env_var_hint` in `config.rs` writes, up to the list
+/// of names.
+const ENV_VAR_HINT_LEADS: &[&str] = &[
+    "  hint: config had these env var substitutions — check one is the culprit: ",
+    "  hint: these env vars are not set, so their ${...} placeholders were left \
+     in the config text: ",
+];
+
+/// The env var hint of a parse error with only the names that are
+/// environment variable names. A line that is not one of
+/// [`ENV_VAR_HINT_LEADS`], or that is left with no name, goes.
+fn redacted_env_var_hint(hint: &str) -> String {
+    let mut out = String::new();
+    for line in hint.split('\n') {
+        let Some((lead, names)) = ENV_VAR_HINT_LEADS
+            .iter()
+            .find_map(|lead| line.strip_prefix(lead).map(|names| (lead, names)))
+        else {
+            continue;
+        };
+        let names: Vec<&str> = names
+            .split(", ")
+            .filter(|name| is_env_var_name(name))
+            .collect();
+        if !names.is_empty() {
+            out.push('\n');
+            out.push_str(lead);
+            out.push_str(&names.join(", "));
+        }
+    }
+    out
+}
+
 /// The line and column from a `TOML parse error at line L, column C` header.
 fn parse_error_position(line: &str) -> Option<(u64, u64)> {
     let rest = line.strip_prefix("TOML parse error at line ")?;
@@ -234,47 +278,21 @@ pub fn redacted_toml_error(rendered: &str) -> String {
     }
 }
 
-/// `message` with each `toml` parse error in it rebuilt by
-/// [`redacted_toml_error`]. The text around the errors stays as it is, so a
+/// `message` with its first `toml` parse error rebuilt by
+/// [`redacted_toml_error`]. The text before the error stays as it is, so a
 /// message that names a model file keeps the name.
 ///
-/// Only the parse error is rebuilt: other text in `message` is kept, values
-/// and all. Use it where the message may hold a parse error of a file Rocky
-/// does not otherwise redact, such as a model's sidecar file.
+/// The text after the error goes. A reason can run over several lines (a
+/// multi-line string value inside it), and nothing marks where the reason
+/// ends and other text begins. Only the parse error is rebuilt: other text
+/// before it is kept, values and all. Use it where the message may hold a
+/// parse error of a file Rocky does not otherwise redact, such as a model's
+/// sidecar file.
 pub fn with_parse_errors_redacted(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(at) = rest.find(TOML_PARSE_ERROR) {
-        out.push_str(&rest[..at]);
-        let block = &rest[at..];
-        // A parse error with a header is five lines: header, gutter, source
-        // line, caret and reason. Without the reason line, the error is cut
-        // short and all of what follows is dropped.
-        // A parse error this function already rebuilt is two lines.
-        let second = block.split_inclusive('\n').nth(1);
-        let wanted = if is_gutter(second.as_ref()) { 5 } else { 2 };
-        let mut end = 0;
-        let mut taken = 0;
-        for line in block.split_inclusive('\n') {
-            end += line.len();
-            taken += 1;
-            if taken == wanted {
-                break;
-            }
-        }
-        let (error, tail) = if taken == wanted {
-            block.split_at(end)
-        } else {
-            (block, "")
-        };
-        out.push_str(&redacted_toml_error(error));
-        if error.ends_with('\n') {
-            out.push('\n');
-        }
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
+    let Some(at) = message.find(TOML_PARSE_ERROR) else {
+        return message.to_string();
+    };
+    format!("{}{}", &message[..at], redacted_toml_error(&message[at..]))
 }
 
 impl ConfigError {
@@ -290,7 +308,6 @@ impl ConfigError {
         match self {
             Self::FileNotFound { .. }
             | Self::ReadFile(_)
-            | Self::MissingEnvVar { .. }
             | Self::ManualAdapterNoSchemas { .. }
             | Self::PipelineSourceAdapterNotData { .. }
             | Self::PipelineDiscoveryAdapterNotDiscovery { .. }
@@ -309,6 +326,10 @@ impl ConfigError {
                  unknown region to the AI endpoint."
                     .to_string()
             }
+            Self::MissingEnvVar { name, .. } if is_env_var_name(name) => self.to_string(),
+            Self::MissingEnvVar { .. } => {
+                "an environment variable referenced in config is not set".to_string()
+            }
             Self::UnreadableFile { path, .. } => format!(
                 "config file at '{}' cannot be read: {REASON_NOT_SHOWN}",
                 path.display()
@@ -323,8 +344,9 @@ impl ConfigError {
                 rendered,
                 env_var_hint,
             } => format!(
-                "failed to parse TOML: {}{env_var_hint}",
-                redacted_toml_error(rendered)
+                "failed to parse TOML: {}{}",
+                redacted_toml_error(rendered),
+                redacted_env_var_hint(env_var_hint)
             ),
             Self::InvalidPattern(_) => format!("invalid schema pattern: {REASON_NOT_SHOWN}"),
             Self::AdapterMissingDiscoveryKind { name, .. } => format!(

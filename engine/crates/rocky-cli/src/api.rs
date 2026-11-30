@@ -2357,7 +2357,11 @@ fn map_warehouse_read_err(
     {
         return map_state_err(error, state);
     }
-    let message = redacted_error_chain(error.as_ref()).unwrap_or_else(|| format!("{error:#}"));
+    // A chain with no config error in it is not rebuilt. A model or adapter
+    // error can still quote a value from a file, so its quoted spans are
+    // hidden, as before.
+    let message = redacted_error_chain(error.as_ref())
+        .unwrap_or_else(|| with_quoted_spans_hidden(&format!("{error:#}")));
     if error
         .downcast_ref::<rocky_core::config::ConfigError>()
         .is_some()
@@ -2365,6 +2369,85 @@ fn map_warehouse_read_err(
         return ApiError::config_invalid(&route_text(&message, state));
     }
     ApiError::internal(route_text(&message, state))
+}
+
+/// For an error of a warehouse read route that is not a config error: every
+/// quoted span becomes `<value>`, except one that names a key, field or table.
+/// It cannot tell a value from a name, so it hides both; a config error goes
+/// through [`redacted_error_chain`] instead.
+///
+/// `serde` and the config loader quote the offending value in the reason
+/// (``invalid type: integer `99887766` ``, ``unknown variant `X` ``,
+/// `unsupported pipeline type: 'X'`). This drops the TOML source snippet, then
+/// replaces every quoted span with `<value>`, except a span that names a key,
+/// field or table (``for key `adapter.default.token` ``).
+fn with_quoted_spans_hidden(message: &str) -> String {
+    let message = without_toml_source_snippet(message);
+    let chars: Vec<char> = message.chars().collect();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts_span = matches!(c, '`' | '\'' | '"')
+            && (i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ':' | '(' | '['));
+        let close = starts_span.then(|| closing_quote(&chars, i)).flatten();
+        let Some(close) = close else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+        let before = out.trim_end().to_ascii_lowercase();
+        let names_a_key = ["key", "field", "table", "section"]
+            .iter()
+            .any(|word| before.ends_with(word));
+        if names_a_key {
+            out.extend(&chars[i..=close]);
+        } else {
+            out.push_str("`<value>`");
+        }
+        i = close + 1;
+    }
+    out
+}
+
+/// The index of the quote that closes the one at `open`.
+///
+/// `serde` prints a string value in its `Debug` form, so a double quote inside
+/// the value arrives as `\"` and does not close the span.
+fn closing_quote(chars: &[char], open: usize) -> Option<usize> {
+    let quote = chars[open];
+    let mut k = open + 1;
+    while k < chars.len() {
+        if quote == '"' && chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == quote {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Drop the source lines a TOML parse error quotes.
+///
+/// `toml` renders `TOML parse error at line L, column C`, then a gutter line
+/// (`  |`), the source line (`L | text`), a caret line (`  |   ^`) and the
+/// reason. Only the source line quotes the file, but the whole snippet goes:
+/// the header already gives the line and column.
+fn without_toml_source_snippet(message: &str) -> String {
+    let is_snippet = |line: &str| {
+        let rest = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.trim_start().starts_with('|')
+    };
+    message
+        .lines()
+        .filter(|line| !is_snippet(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Query string of `GET /api/v1/estimate`.
@@ -2979,7 +3062,7 @@ fn config_error_field(text: &str, error: &rocky_core::config::ConfigError) -> St
 
 /// [`config_error_field`] for a field that reports the error of
 /// [`rocky_core::config::load_rocky_config`]. When the config loads now, the
-/// field reports something else and is returned as it is.
+/// field reports an adapter refusal and is replaced by fixed text.
 async fn redact_config_load_error(text: &str, config_path: std::path::PathBuf) -> String {
     let error = tokio::task::spawn_blocking(move || {
         rocky_core::config::load_rocky_config(&config_path).err()
@@ -2989,7 +3072,9 @@ async fn redact_config_load_error(text: &str, config_path: std::path::PathBuf) -
     .flatten();
     match error {
         Some(error) => config_error_field(text, &error),
-        None => text.to_string(),
+        // The config loads, so the adapters refused it. That reason can quote
+        // what the file sets, such as a path.
+        None => format!("the adapter configuration was refused; {REASON_NOT_SHOWN}"),
     }
 }
 
@@ -19012,6 +19097,61 @@ adapter = "db"
             }
         }
         assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A config that loads but that the adapters refuse: the sample route's
+    /// `config_error` names no value from it.
+    #[tokio::test]
+    async fn an_adapter_refusal_does_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let text = std::fs::read_to_string(&config).unwrap().replacen(
+            "type = \"duckdb\"\n",
+            &format!("type = \"duckdb\"\npath = \"/nonexistent-dir/{LOAD_MARKER}/c.duckdb\"\n"),
+            1,
+        );
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(Arc::clone(&state)).await;
+        let rows = reqwest::get(format!("{base}/api/v1/models/m/rows"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(rows.contains("config_error"), "control: {rows}");
+        let quoting = routes_quoting_the_marker(state, "main").await;
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A model error that is not a config error, on a warehouse read route,
+    /// does not quote the value either.
+    #[tokio::test]
+    async fn a_model_error_on_a_read_route_does_not_quote_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(
+            root.join("models/m.toml"),
+            format!(
+                "name = \"m\"\nretention = \"{LOAD_MARKER}\"\n\n\
+                 [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n"
+            ),
+        )
+        .unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        for path in ["estimate?model=m", "freshness"] {
+            let resp = reqwest::get(format!("{base}/api/v1/{path}")).await.unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains(LOAD_MARKER), "{path} [{status}]: {body}");
+        }
     }
 
     /// A DuckLake attach block whose `metadata_path` is `value`.
