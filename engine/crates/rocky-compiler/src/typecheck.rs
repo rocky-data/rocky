@@ -19,7 +19,7 @@ use sqlparser::parser::Parser;
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
     Diagnostic, E001, E020, E021, E022, E023, E024, E025, E026, E035, E037, E046, I001, I002,
-    SourceSpan, W001, W002, W004, W005, W006, W046, W056, W072,
+    SourceSpan, W001, W002, W004, W005, W006, W046, W056, W072, W075,
 };
 use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
 use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
@@ -1157,6 +1157,10 @@ fn compute_model_typecheck(
             &typed_cols,
             model_schema.schema_is_complete(),
         ));
+        // W075 reads nullable bits too, so it asks the same proof as E022.
+        diagnostics.extend(check_merge_key_nullability(model, &typed_cols, |column| {
+            nullability_is_proven(graph, relations, model_name, column)
+        }));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
             model,
             &typed_cols,
@@ -1526,7 +1530,10 @@ fn check_time_interval_strategy(
     // upstream. Skip also when the model's own WHERE compares the column:
     // a comparison is never TRUE on NULL, so no emitted row has a NULL key,
     // whatever the upstream column allows.
-    if type_known && column.nullable && !where_rejects_null_column(&model.sql, time_column) {
+    if type_known
+        && column.nullable
+        && !where_rejects_null_column(&model.sql, time_column, NullFilter::Comparison)
+    {
         diagnostics.push(
             Diagnostic::error(
                 E022,
@@ -1706,6 +1713,66 @@ fn check_merge_strategy(
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
+        })
+        .collect()
+}
+
+/// W075: a `unique_key` column of a model that merges can hold NULL (#2769).
+///
+/// `MERGE ... ON t.k = s.k` never matches a NULL key, so a NULL-key source row
+/// is inserted again on every run that reads it. This covers `merge` models and
+/// `incremental` models with a `unique_key`, which emit the same `MERGE`.
+///
+/// Fires only on a proven nullable bit, as E022 does: the column's type is
+/// known, `nullability_proven` says the bit rests on known types, and the
+/// model's own WHERE does not reject NULL for the column. A guessed bit never
+/// warns. A key that is not an output column is W006's business (or a
+/// `[[surrogate_key]]` column, added at run time).
+fn check_merge_key_nullability(
+    model: &rocky_core::models::Model,
+    typed_cols: &[crate::types::TypedColumn],
+    nullability_proven: impl Fn(&str) -> bool,
+) -> Vec<Diagnostic> {
+    use rocky_core::models::StrategyConfig;
+
+    let (StrategyConfig::Merge { unique_key, .. } | StrategyConfig::Incremental { unique_key, .. }) =
+        &model.config.strategy
+    else {
+        return Vec::new();
+    };
+    let model_name = model.config.name.as_str();
+
+    unique_key
+        .iter()
+        .filter_map(|key| {
+            let column = typed_cols
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(key))?;
+            let name = column.name.as_str();
+            let nullable = column.data_type != crate::types::RockyType::Unknown
+                && column.nullable
+                && nullability_proven(name)
+                && !where_rejects_null_column(&model.sql, name, NullFilter::AlsoIsNotNull);
+            nullable.then(|| {
+                Diagnostic::warning(
+                    W075,
+                    model_name,
+                    format!(
+                        "unique_key column '{key}' of model '{model_name}' can be NULL: \
+                         NULL never matches in MERGE, so every run that reads a NULL-key \
+                         row inserts it again"
+                    ),
+                )
+                // Name only remedies that clear W075.
+                .with_suggestion(format!(
+                    "In the outer SELECT's WHERE, add `{name} IS NOT NULL` (joined by AND) \
+                     and select `{name}` as a bare column. Or COALESCE it with a value that \
+                     keeps the key unique, as in `COALESCE({name}, other_col) AS {name}` \
+                     with a NOT NULL `other_col`. Or declare it NOT NULL in the source. \
+                     A filter in an upstream model does not clear this warning. \
+                     `rocky compile --deny-warnings W075` makes it an error"
+                ))
+            })
         })
         .collect()
 }
@@ -2269,8 +2336,19 @@ fn filter_window_bound(filter: &Expr, scope: &mut CteScope) -> WindowBound {
         })
 }
 
+/// Which WHERE conjuncts count as rejecting NULL for
+/// [`where_rejects_null_column`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullFilter {
+    /// A comparison only (E022).
+    Comparison,
+    /// A comparison, or `column IS NOT NULL` (W075).
+    AlsoIsNotNull,
+}
+
 /// Whether the model emits no row whose `column` is NULL, because its WHERE
-/// requires a comparison on that column to be TRUE.
+/// requires a comparison on that column (or, with
+/// [`NullFilter::AlsoIsNotNull`], `IS NOT NULL`) to be TRUE.
 ///
 /// Holds only for the narrow shape where that is certain: one SELECT (no set
 /// operation), whose projection carries `column` as a bare column reference
@@ -2282,7 +2360,7 @@ fn filter_window_bound(filter: &Expr, scope: &mut CteScope) -> WindowBound {
 /// failure, a set operation, an aliased or computed projection, a comparison
 /// under `OR`, a `GROUP BY` with `ROLLUP`, `CUBE` or `GROUPING SETS` (their
 /// subtotal rows carry a NULL key) — answers `false`.
-fn where_rejects_null_column(sql: &str, column: &str) -> bool {
+fn where_rejects_null_column(sql: &str, column: &str, filter: NullFilter) -> bool {
     let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
         return false;
     };
@@ -2361,6 +2439,7 @@ fn where_rejects_null_column(sql: &str, column: &str) -> bool {
                     | ast::BinaryOperator::GtEq
             ) && (is_projected(left) || is_projected(right))
         }
+        Expr::IsNotNull(inner) => filter == NullFilter::AlsoIsNotNull && is_projected(inner),
         _ => false,
     })
 }
@@ -7226,7 +7305,8 @@ mod tests {
         let filter = "SELECT d, COUNT(*) AS n FROM t WHERE d >= '2024-01-01'";
         assert!(where_rejects_null_column(
             &format!("{filter} GROUP BY d"),
-            "d"
+            "d",
+            NullFilter::Comparison
         ));
         for group_by in [
             "GROUP BY ROLLUP(d)",
@@ -7234,7 +7314,11 @@ mod tests {
             "GROUP BY (CUBE(d))",
         ] {
             assert!(
-                !where_rejects_null_column(&format!("{filter} {group_by}"), "d"),
+                !where_rejects_null_column(
+                    &format!("{filter} {group_by}"),
+                    "d",
+                    NullFilter::Comparison
+                ),
                 "{group_by}"
             );
         }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   auditPath,
+  estateModelPath,
   laneFromPath,
+  modelFromSearch,
   navigateTo,
   pathForLane,
   segmentsFromPath,
@@ -48,7 +50,7 @@ describe("laneFromPath", () => {
   });
 
   it("round-trips through pathForLane", () => {
-    for (const lane of ["estate", "review", "governor"] as const) {
+    for (const lane of ["estate", "review", "governor", "catalog", "runs", "quality"] as const) {
       expect(laneFromPath(pathForLane(lane))).toBe(lane);
     }
   });
@@ -72,5 +74,19 @@ describe("navigateTo", () => {
     navigateTo(pathForLane("review"), win);
     expect(pushed).toEqual(["/ui/review"]);
     expect(events).toEqual(["popstate"]);
+  });
+});
+
+describe("estateModelPath", () => {
+  it("opens the Project screen with the model named in the query, encoded", () => {
+    const path = estateModelPath("a b&c");
+    expect(path).toBe("/ui/estate?model=a%20b%26c");
+    expect(laneFromPath(path.split("?")[0])).toBe("estate");
+    expect(modelFromSearch("?" + path.split("?")[1])).toBe("a b&c");
+  });
+
+  it("reads no model from an empty or missing query", () => {
+    expect(modelFromSearch("")).toBeNull();
+    expect(modelFromSearch("?model=")).toBeNull();
   });
 });

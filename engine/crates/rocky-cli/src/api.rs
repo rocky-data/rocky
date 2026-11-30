@@ -3244,8 +3244,8 @@ async fn lint(State(state): State<Arc<ServerState>>) -> Result<PrettyJson<LintOu
 ///
 /// What `rocky doctor --check-set local --output json` prints: config, state
 /// store, state schema, adapter and pipeline configuration, state backend type,
-/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency` and
-/// `auth`, so it makes no network call, no warehouse call and no write to a
+/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency`,
+/// `auth` and `statement_timeout`, so it makes no network call, no warehouse call and no write to a
 /// remote state backend.
 ///
 /// A plain route, not a job: every check reads a local file, so it answers in
@@ -18852,7 +18852,7 @@ adapter = "db"
         for expected in ["config", "state", "state_schema", "adapters", "pipelines"] {
             assert!(names.contains(&expected), "{expected} missing: {names:?}");
         }
-        for skipped in ["state_rw", "state_concurrency"] {
+        for skipped in ["state_rw", "state_concurrency", "statement_timeout"] {
             assert!(!names.contains(&skipped), "{skipped} ran: {names:?}");
         }
         assert!(
