@@ -34,6 +34,7 @@ use rocky_core::config::{
     PolicyCapability, PolicyEffect, PolicyPrincipal, PrincipalRef, RockyConfig,
 };
 use rocky_core::policy::scope_matches_every_model;
+use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
@@ -379,7 +380,8 @@ pub(crate) async fn gate_subjects(
 
 /// Gate the replication targets a direct run discovered, before any
 /// warehouse statement. Records through the state handle the run holds,
-/// as the governed in-run gate does.
+/// as the governed in-run gate does. On a refusal, `refused_rows` receives
+/// the rows written, for the run to publish after it releases that handle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_replication_targets(
     gate: Option<&DirectRunGate>,
@@ -390,6 +392,7 @@ pub(crate) fn enforce_replication_targets(
     targets: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
+    refused_rows: &mut Vec<PolicyDecisionRecord>,
 ) -> Result<()> {
     let Some(gate) = gate.filter(|g| g.applies(cfg)) else {
         return Ok(());
@@ -402,6 +405,7 @@ pub(crate) fn enforce_replication_targets(
     let models_glob = resolve_config_models_glob(config_path, Some(cfg));
     let plan_id = ledger_id(run_id);
     let eval_cfg = evaluation_config(cfg, branch);
+    let mut recorded = Vec::new();
     let verdict = evaluate_apply_policy_with_store(
         eval_cfg.policy.as_ref(),
         &plan_id,
@@ -415,8 +419,9 @@ pub(crate) fn enforce_replication_targets(
         ledger,
         marker_freezes,
         GateSubjects::ReplicationTargets,
+        &mut recorded,
     );
-    enforce(verdict, &plan_id, branch)
+    enforce(verdict, &plan_id, branch).inspect_err(|_| refused_rows.append(&mut recorded))
 }
 
 /// The refusal of a run whose verdict is `require_review` (and nothing

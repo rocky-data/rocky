@@ -588,7 +588,7 @@ rocky doctor [--check <NAME> | --check-set <SET>] [--verbose]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--check <NAME>` | `string` | (all) | Run only the check with this name, from the table below. A name that matches no check runs nothing. |
-| `--check-set <SET>` | `all` or `local` | `all` | Run a named set of checks. `local` reads local files only: it skips `state_rw`, `state_concurrency` and `auth`, so it makes no network call and no warehouse call. Cannot be combined with `--check`. |
+| `--check-set <SET>` | `all` or `local` | `all` | Run a named set of checks. `local` reads local files only: it skips `state_rw`, `state_concurrency`, `auth` and `statement_timeout`, so it makes no network call and no warehouse call. Cannot be combined with `--check`. |
 | `--verbose` | `bool` | `false` | Add context under each check. In JSON, each check gains a `details` array of `[key, value]` pairs. Without the flag, `details` is left out. |
 
 | Check | What it checks |
@@ -602,6 +602,7 @@ rocky doctor [--check <NAME> | --check-set <SET>] [--verbose]
 | `state_rw` | A put, get and delete of a marker object on the state backend, so access and reachability problems show at start-up. No-op for `local`; `tiered` probes both legs. |
 | `state_concurrency` | Lost-update exposure of a remote `[state]` backend. See below. Silent for `local`. |
 | `auth`, `auth/<adapter>` | Pings each warehouse and discovery adapter to check credentials and connectivity. |
+| `statement_timeout`, `statement_timeout/<adapter>` | The `STATEMENT_TIMEOUT` of each `databricks` adapter's SQL warehouse. See below. Silent without a `databricks` adapter. |
 | `scheduler` | `critical` when the scheduler's `.rocky/tick.lock` is held with a stale heartbeat. A warning when no tick ran for twice the shortest cron interval. Silent when no pipeline has a `[schedule]`. |
 | `spool` | Webhook demands that a tick quarantined as unreadable. Silent when the spool does not exist. A spool that exists but cannot be read is a warning. |
 
@@ -611,6 +612,12 @@ rocky doctor [--check <NAME> | --check-set <SET>] [--verbose]
 - Critical: `"cas"` is explicit, and the probe shows the store ignores conditional writes.
 - Warning, each with its own message: the mode is `"off"` but the `cas-required` marker exists, so uploads will be refused; an unset mode fell back to `"off"`; the probe was inconclusive; `"off"` is explicit; or `"cas"` is set on a backend with no compare-and-swap write.
 - `--verbose` adds `resolved`, `cas_probe` and `cas_required_marker`.
+
+**`statement_timeout`.** The Databricks Statement Execution API has no idempotency key. If a submit is sent again after a lost answer, a second copy of the statement can run. The warehouse's statement timeout bounds how long that copy runs. It does not stop the copy from writing. Rocky reads the value with `SET STATEMENT_TIMEOUT` and does not set it. The read runs on the warehouse, so it can start a stopped one.
+
+- Healthy: the value is 1 to 172800 seconds. 172800 (2 days) is the Databricks system default, and the check says so in its details.
+- Warning: the value is `0` or empty (no timeout), or it cannot be read or understood. The check is never `critical` for a value. A config that does not load is.
+- To set a lower value, use the SQL warehouse's `statement_timeout` field or the workspace SQL configuration parameters. See the [Databricks reference](https://docs.databricks.com/aws/en/sql/language-manual/parameters/statement_timeout).
 
 With `--verbose`, the other checks add the config path, the state file size, each adapter's type and credential signal, each pipeline's kind, and the state backend. The credential signal is one of `token`, `oauth_client`, `oauth_token`, `key_pair`, `password`, `service_account`, `adc`, `env` or `none`.
 

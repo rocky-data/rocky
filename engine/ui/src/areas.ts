@@ -1,15 +1,17 @@
 /**
- * The shell's eleven areas, and which one a path belongs to.
+ * The shell's thirteen areas, and which one a path belongs to.
  *
- * An area either opens a screen that exists, at a route that already existed
- * before the sidebar, or is disabled with its reason. No route was renamed for
- * the sidebar: deep links, the link helpers in `router.ts` and the docs'
- * screenshot script all navigate by address.
+ * An area either opens a screen that exists or is disabled with its reason.
+ * No route was renamed for the sidebar: deep links, the link helpers in
+ * `router.ts` and the docs' screenshot script all navigate by address. Catalog,
+ * Runs and Quality came later, each with a lane of its own.
  */
 
 import type { ComponentType, SVGProps } from "react";
 import {
+  BeakerIcon,
   BellAlertIcon,
+  BookOpenIcon,
   CalendarDaysIcon,
   ClipboardDocumentCheckIcon,
   Cog6ToothIcon,
@@ -31,8 +33,10 @@ export type AreaId =
   | "needs-you"
   | "projects"
   | "estate"
+  | "catalog"
   | "runs"
   | "scheduler"
+  | "quality"
   | "review"
   | "policies"
   | "products"
@@ -77,13 +81,8 @@ export const AREAS: readonly Area[] = [
     reason: "One project for now: the one this server runs.",
   },
   { id: "estate", label: "Project", icon: Squares2X2Icon, kind: "link", href: `${UI_BASE}/estate` },
-  {
-    id: "runs",
-    label: "Runs",
-    icon: PlayCircleIcon,
-    kind: "disabled",
-    reason: "No page of its own yet. The runs table is on Project.",
-  },
+  { id: "catalog", label: "Catalog", icon: BookOpenIcon, kind: "link", href: `${UI_BASE}/catalog` },
+  { id: "runs", label: "Runs", icon: PlayCircleIcon, kind: "link", href: `${UI_BASE}/runs` },
   {
     id: "scheduler",
     label: "Scheduler",
@@ -91,6 +90,7 @@ export const AREAS: readonly Area[] = [
     kind: "disabled",
     reason: "No page of its own yet. The schedule status is on Project.",
   },
+  { id: "quality", label: "Quality", icon: BeakerIcon, kind: "link", href: `${UI_BASE}/quality` },
   {
     id: "review",
     label: "Changes",
@@ -146,7 +146,7 @@ export const AREA_GROUPS: readonly {
   readonly areas: readonly AreaId[];
 }[] = [
   { id: "work", label: "Work", areas: ["needs-you", "review"] },
-  { id: "data", label: "Data", areas: ["estate", "products"] },
+  { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "quality", "products"] },
   { id: "govern", label: "Govern", areas: ["governance"] },
 ];
 
@@ -155,11 +155,13 @@ export const NOT_YET_HEADING = "No page yet";
 
 /**
  * Whether an area's screen carries its own tab bar. Governance does: its
- * Scorecard, Custody and Audit tabs. There the tab is the current page, and
+ * Scorecard, Custody and Audit tabs; Quality does too: Tests and Freshness.
+ * There the tab is the current page, and
  * the sidebar entry is only the current section — two `aria-current="page"`
  * marks on one page would tell a screen reader two different things are it.
  */
 export function areaHasTabs(id: AreaId): boolean {
+  if (id === "quality") return true;
   return GOVERNOR_TABS.filter((tab) => tab.area === id).length > 1;
 }
 
@@ -175,6 +177,12 @@ export function areaFromPath(pathname: string): AreaId {
       return "estate";
     case "review":
       return "review";
+    case "catalog":
+      return "catalog";
+    case "runs":
+      return "runs";
+    case "quality":
+      return "quality";
     case "governor":
       return governorAreaOf(governorTabFromSegment(segmentsFromPath(pathname)[1]));
   }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DagOutput } from "@rocky-types/dag";
 import type { HistoryOutput } from "@rocky-types/history";
 import type { ModelDetailOutput } from "@rocky-types/model_detail";
@@ -24,6 +24,8 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
+import { modelFromSearch } from "../router";
+import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
 import { type Resource, useResource } from "./useResource";
@@ -98,7 +100,10 @@ export function EstateScreen({
   const runs = useResource(loaders.runs, [loaders], refreshMs);
   const schedule = useResource(loaders.schedule, [loaders], refreshMs);
   const spool = useResource(loaders.spool, [loaders], refreshMs);
-  const [selected, setSelected] = useState<string | null>(null);
+  // A link from another screen (the catalog) names the model to open.
+  const [selected, setSelected] = useState<string | null>(() => modelFromSearch(window.location.search));
+  // Whether the open model came from the address (a link, Back, Forward) or a click.
+  const fromAddress = useRef(selected !== null);
   // Bumped by Refresh, so an open model's detail is read again too.
   const [generation, setGeneration] = useState(0);
 
@@ -128,9 +133,40 @@ export function EstateScreen({
   // An open model the server no longer compiles closes: its node is now
   // drawn as having no detail, and the pane would contradict it.
   const shown = selected !== null && (compiled === "unknown" || compiled.has(selected)) ? selected : null;
+  // A model named by a link that the compile does not hold: said, not dropped.
+  const [notFound, setNotFound] = useState<{ name: string; fromAddress: boolean } | null>(null);
   useEffect(() => {
-    if (selected !== null && shown === null) setSelected(null);
+    if (selected !== null && shown === null) {
+      setNotFound({ name: selected, fromAddress: fromAddress.current });
+      setSelected(null);
+    }
   }, [selected, shown]);
+  const select = (model: string | null) => {
+    fromAddress.current = false;
+    setNotFound(null);
+    setSelected(model);
+  };
+
+  // Back, Forward and a sidebar link change the address under a mounted
+  // screen: follow it, so the pane and the address agree.
+  useEffect(() => {
+    const onChange = () => {
+      const model = modelFromSearch(window.location.search);
+      fromAddress.current = model !== null;
+      setNotFound(null);
+      setSelected(model);
+    };
+    window.addEventListener("popstate", onChange);
+    return () => window.removeEventListener("popstate", onChange);
+  }, []);
+
+  // The address names the open model, so a reload or a shared link opens it
+  // again, and a closed one is not reopened by Back. `replaceState`: opening a
+  // model is not a navigation.
+  useEffect(() => {
+    const next = modelQueryFor(window.location.search, selected);
+    if (next !== null) window.history.replaceState(window.history.state, "", `${window.location.pathname}${next}`);
+  }, [selected]);
 
   const planReason = planUnavailable(project.kind === "ready" ? project.value : null);
 
@@ -163,7 +199,22 @@ export function EstateScreen({
           {(value) => (
             <div className={shown ? "grid gap-4 lg:grid-cols-[1fr_360px]" : ""}>
               <div>
-                <DagPanel dag={value} compiled={compiled} onSelect={setSelected} />
+                {notFound !== null && (
+                  <p role="status" className="mb-2 rounded-md border border-warn bg-warn-soft px-3 py-2 text-sm text-warn-ink">
+                    {notFound.fromAddress ? (
+                      <>
+                        No compiled model is named <span className="font-mono">{notFound.name}</span>. The link may name
+                        a model that was renamed, removed, or not compiled yet.
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono">{notFound.name}</span> is no longer in the compiled project, so its
+                        detail closed. It was renamed or removed, or the compile has not caught up.
+                      </>
+                    )}
+                  </p>
+                )}
+                <DagPanel dag={value} compiled={compiled} onSelect={select} />
                 <UnknownCompile models={models} />
               </div>
               {shown && (
@@ -174,7 +225,7 @@ export function EstateScreen({
                   runs={runs}
                   replayCheck={loaders.replayCheck}
                   recipeHistory={loaders.recipeHistory}
-                  onClose={() => setSelected(null)}
+                  onClose={() => select(null)}
                   actions={
                     <ProjectActions
                       model={shown}
