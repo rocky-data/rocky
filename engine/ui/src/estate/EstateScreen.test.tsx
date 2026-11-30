@@ -566,6 +566,65 @@ describe("EstateScreen", () => {
     });
   });
 
+  it("opens the model a ?model= link names, as the catalog links it", async () => {
+    window.history.pushState(null, "", "/ui/estate?model=customer_orders");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      expect(await screen.findByText("SELECT 1 AS id -- customer_orders")).toBeInTheDocument();
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
+  it("says so when a ?model= link names no compiled model", async () => {
+    window.history.pushState(null, "", "/ui/estate?model=nope");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      expect(await screen.findByText(/No compiled model is named/)).toHaveTextContent("nope");
+      // The address no longer names it.
+      await waitFor(() => expect(window.location.search).toBe(""));
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
+  it("follows Back and Forward: the pane shows the model the address names", async () => {
+    window.history.pushState(null, "", "/ui/estate");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      await screen.findByRole("list", { name: "Models in the lineage" });
+      expect(screen.queryByText("SELECT 1 AS id -- customer_orders")).toBeNull();
+      act(() => {
+        window.history.pushState(null, "", "/ui/estate?model=customer_orders");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(await screen.findByText("SELECT 1 AS id -- customer_orders")).toBeInTheDocument();
+      act(() => {
+        window.history.pushState(null, "", "/ui/estate");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await waitFor(() => expect(screen.queryByText("SELECT 1 AS id -- customer_orders")).toBeNull());
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
+  it("takes the model out of the address when its detail is closed", async () => {
+    window.history.pushState(null, "", "/ui/estate?model=customer_orders");
+    try {
+      render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
+      await screen.findByText("SELECT 1 AS id -- customer_orders");
+      const length = window.history.length;
+      fireEvent.click(within(screen.getByRole("complementary")).getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(window.location.search).toBe(""));
+      expect(window.location.pathname).toBe("/ui/estate");
+      // Replaced, not pushed: Back does not reopen it.
+      expect(window.history.length).toBe(length);
+    } finally {
+      window.history.pushState(null, "", "/ui/estate");
+    }
+  });
+
   it("opens a model's detail under the name the route can serve", async () => {
     render(<EstateScreen loaders={loaders()} refreshMs={0} now={NOW} />);
     await screen.findByRole("list", { name: "Models in the lineage" });

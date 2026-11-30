@@ -1,6 +1,6 @@
 ---
 title: The Browser UI
-description: "What rocky serve --ui shows: eleven areas in a sidebar, five of which open a screen today. How to open it, operator mode, and what it can and cannot do."
+description: "What rocky serve --ui shows: thirteen areas in a sidebar, eight of which open a screen today. How to open it, operator mode, and what it can and cannot do."
 sidebar:
   order: 3
 ---
@@ -9,7 +9,7 @@ sidebar:
 
 ![A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost](/demo-ui-tour.gif)
 
-The UI ships inside the release binaries and the container image. A sidebar lists eleven areas in three groups, each under a small uppercase heading. Five open a screen today:
+The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in three groups, each under a small uppercase heading. Eight open a screen today:
 
 ```
   WORK
@@ -17,12 +17,15 @@ The UI ships inside the release binaries and the container image. A sidebar list
     Changes          changes that need approval, one change in full
   DATA
     Project          models, their lineage, runs and schedules
+    Catalog          every model and source, with columns and lineage
+    Runs             the newest 50 runs, one run in full
+    Quality          test results runs recorded, and freshness
     Data products    each data product, and its history
   GOVERN
     Oversight        agent activity, compliance, trace, audit log
 ```
 
-The other six are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
+The other five are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
 
 ## Open the UI
 
@@ -75,7 +78,7 @@ Below the tiles is one lane per pipeline, with one cell per run, oldest on the l
 
 The page reads the runs once when it opens, and again when you press **Refresh**. It does not poll them, because the route locks the state file for a moment. If the read fails, each tile shows a grey `-`.
 
-![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a bar over ten agent decisions, five allowed and five that needed approval](/ui-governor-brief.png)
+![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a Recent runs card with two succeeded, no partly failed and no failed runs, and the health of the newest run](/ui-governor-brief.png)
 
 A card says so when its data was not available. A signal the engine could not read shows as a grey `-`, and hovering it gives the reason. It is never shown as zero. A part with nothing in the window says so in its own words, such as "no runs in the window".
 
@@ -88,6 +91,28 @@ The printed address opens Project, even though Inbox is first in the sidebar. It
 Below the strip, the Lineage panel draws every model and the edges between them. Click a model to open its columns (with types, where the compiler inferred them) and its compiled SQL. The server caps the SQL at 256 KiB and says so when it cuts it. Further down are the recent runs and the pipelines that declare a `[schedule]`. The Schedule panel also shows the queued triggers: webhook calls waiting in the spool that the scheduler has not picked up yet. If the server cannot read the spool, the panel shows that error instead of a count.
 
 An open model also has a **Rebuild check**. It picks the newest run in the runs list that executed the model, reads `GET /api/v1/runs/<run>/replay-check?model=<name>` once, and says whether the recording of that run alone can rebuild the table: a verdict sentence, a Why table (program recorded, program readable by this engine, inputs recorded, same result every time) and an Inputs table. Nothing runs. Rocky writes provenance only when `[reuse] enabled = true`; without it the verdict is "Not recorded" and the other rows are grey dashes, not findings. **Runs of this exact program** reads `GET /api/v1/recipes/<hash>/history` for the recipe hash the runs list holds for that model and run, or shows a grey dash with the reason. The panel shows `rocky replay <run> --check` and `rocky history --recipe <hash>` as copyable code.
+
+## Catalog
+
+Catalog reads `GET /api/v1/catalog` once when it opens. That is the snapshot `rocky catalog --output json` prints, built from the project the server compiled. It reads no warehouse. A sentence at the top gives the asset and column-link counts, when the catalog was built, and how many assets use `SELECT *` (their column lineage is inferred, not parsed). Four cards follow: assets (models and sources), columns (and how many have a type), column links (and how many are high confidence), and assets that use `SELECT *`.
+
+The assets table lists each model and source with its kind, column count, upstream and downstream count, owner and last build. A filter box narrows the table on the page; it reads nothing again. A model's name opens it on the Project screen (`/ui/estate?model=<name>`). The Project screen keeps the open model in the address, and says so when the link names no compiled model. A source has no model page, so it is not a link. Build times count production runs only, and the page says how many shadow or branch runs it left out. If the server could not read the run history, the build time is a grey `-` that says so, not "never built".
+
+## Runs
+
+Runs reads `GET /api/v1/runs` once when it opens. The route returns the newest 50 runs, so every count names its window, such as "of the last 50 runs", or "(all that are recorded)" when there are fewer. Older runs are on the command line: `rocky history`. The page does not poll.
+
+The page shows, in order: a sentence with how many runs succeeded, partly failed and failed (the counts include shadow and branch runs); a note when runs started but left no record (still running, crashed, or the record write failed); **Needs a look**, the failed and partly failed runs; four cards (the last counts shadow and branch runs); and the runs table with status, pipeline, trigger, models, duration and start time. A shadow or branch run is tagged `shadow` or `branch <name>`. A run that recorded no scope is tagged `scope not recorded`: where it wrote is not known.
+
+Open a run to see its models, the failed ones first, with each model's duration and row count. The run id links to the run's trace. For a production or a named-branch run, the panel shows the command that runs the pipeline again (`rocky run --pipeline <name>`, with `--branch <name>` for a branch run) as copyable code. A shadow run, a run with no recorded scope and a run with no pipeline get a grey `-` with the reason: the run history does not record a shadow run's schema or suffix, or where an unscoped run wrote. The page has no Run or Re-run button.
+
+## Quality
+
+Quality has two tabs: **Tests** (`/ui/quality`) and **Freshness** (`/ui/quality/freshness`).
+
+**Tests** shows the `[[tests]]` results that runs recorded, from `test_results` on `GET /api/v1/runs`. A run records them unless `[run] tests_on_run` (or `--tests`) is `off`; the default is `enforce`. To record them without failing a model, run `rocky run --tests report`. The page reads the newest 50 runs once and keeps the latest result of each test (model, test type and column), so a test that ran in ten runs counts once. A result is marked "older" when a newer production run ran the model again (it may have failed) and recorded no result for that test. Shadow and branch runs are left out, and the page says how many. A run with no results says nothing about the tests: it is not "all passed". When no run recorded any result, the page says so and shows `rocky run --tests report`. A `fail` at severity `warning` is amber, a `fail` at severity `error` is red (in `enforce` mode it fails the model), and `error` means the test query could not run. A test that could not run keeps the page from reading as all passed.
+
+**Freshness** reads `GET /api/v1/freshness`, which queries the warehouse: it reads the newest load time of each table with a freshness limit. Nothing is read when the tab opens. Press **Check freshness** to run the check; only that request sends `X-Rocky-Allow-Warehouse: true`. Each press queries again, and the button is disabled while a check runs. The page shows how many tables are fresh, getting old, too old or could not be checked, the tables that need a look first, and every table with its age and limits. A table with no load time at all is "never loaded", not "too old". A refusal is shown as itself and is not retried: `403` (the warehouse read was refused), `503 engine_busy` (another warehouse read is running; press **Check again** in a moment) and `504` (the check passed its time limit).
 
 ## Changes
 
@@ -181,12 +206,11 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ## Areas without a screen
 
-Six of the eleven areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Five of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
 | Projects | One project for now: the one this server runs. |
-| Runs | No page of its own yet. The runs table is on Project. |
 | Scheduler | No page of its own yet. The schedule status is on Project. |
 | Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
