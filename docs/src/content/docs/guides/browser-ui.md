@@ -78,7 +78,7 @@ Below the tiles is one lane per pipeline, with one cell per run, oldest on the l
 
 The page reads the runs once when it opens, and again when you press **Refresh**. It does not poll them, because the route locks the state file for a moment. If the read fails, each tile shows a grey `-`.
 
-![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a bar over ten agent decisions, five allowed and five that needed approval](/ui-governor-brief.png)
+![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a Recent runs card with two succeeded, no partly failed and no failed runs, and the health of the newest run](/ui-governor-brief.png)
 
 A card says so when its data was not available. A signal the engine could not read shows as a grey `-`, and hovering it gives the reason. It is never shown as zero. A part with nothing in the window says so in its own words, such as "no runs in the window".
 
