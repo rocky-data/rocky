@@ -78,6 +78,9 @@ rocky-core = { path = "../rocky-core", features = ["test-support"] }
 rocky-observe = { path = "../rocky-observe", features = ["test-support"] }
 # Let the watermark test drive BigQuery's real REST connector against wiremock.
 rocky-bigquery = { path = "../rocky-bigquery", features = ["test-support"] }
+# Let the `statement_timeout` doctor tests drive the Databricks connector
+# against wiremock.
+rocky-databricks = { path = "../rocky-databricks", features = ["test-support"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 # Capturing Layer for the `scheduler.tick` span assertions — the span surface

@@ -2642,12 +2642,13 @@ enum Command {
 
     /// Run health checks and report system status
     Doctor {
-        /// Run only a specific check (config, state, adapters, pipelines, state_sync)
+        /// Run only a specific check (config, state, adapters, pipelines, state_sync, statement_timeout)
         #[arg(long)]
         check: Option<String>,
         /// Run a named set of checks. `local` reads local files only: it skips
-        /// the remote state probes (`state_rw`, `state_concurrency`) and the
-        /// warehouse and discovery logins (`auth`). Cannot be combined with `--check`.
+        /// the remote state probes (`state_rw`, `state_concurrency`), the
+        /// warehouse and discovery logins (`auth`) and the Databricks
+        /// `statement_timeout` read. Cannot be combined with `--check`.
         #[arg(long, value_enum, default_value_t, conflicts_with = "check")]
         check_set: rocky_cli::commands::DoctorCheckSet,
         /// Print extra context for each check (config path, state file size, adapter type, credential type).
