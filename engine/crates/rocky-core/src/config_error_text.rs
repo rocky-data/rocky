@@ -107,7 +107,13 @@ fn expected_part(line: &str) -> Option<&str> {
 
 /// One line of a `toml` or `serde` reason, rebuilt from parts that hold no
 /// value. A reason Rocky does not recognise becomes [`REASON_NOT_SHOWN`].
+///
+/// A reason this function returns is returned unchanged when it is passed in
+/// again, so a message can be redacted twice.
 fn redacted_reason(line: &str) -> String {
+    if line == REASON_NOT_SHOWN {
+        return line.to_string();
+    }
     let description = line.split(", expected ").next().unwrap_or(line);
     if SYNTAX_DESCRIPTIONS.contains(&description) {
         // The expected tokens come from the parser, never from the file.
@@ -120,19 +126,21 @@ fn redacted_reason(line: &str) -> String {
     {
         return description.to_string();
     }
-    for (prefix, label) in [
-        ("invalid type: ", "invalid type"),
-        ("invalid value: ", "invalid value"),
-        ("invalid length ", "invalid length"),
-    ] {
-        if line.starts_with(prefix) {
+    // `label` then `: `, ` ` or `, `: the first is what `serde` writes, the
+    // last is what this function writes.
+    let starts_with_label = |label: &str| {
+        line.strip_prefix(label)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ', ',']))
+    };
+    for label in ["invalid type", "invalid value", "invalid length"] {
+        if starts_with_label(label) {
             return match expected_part(line) {
                 Some(expected) => format!("{label}, expected {expected}"),
                 None => label.to_string(),
             };
         }
     }
-    if line.starts_with("unknown variant ") {
+    if starts_with_label("unknown variant") {
         return match expected_part(line) {
             Some(expected) => format!("unknown variant, expected {expected}"),
             None => "unknown variant".to_string(),
@@ -154,6 +162,7 @@ fn redacted_reason(line: &str) -> String {
             .and_then(|rest| rest.split('`').next())
             .filter(|name| is_key_text(name));
         let mut out = match name {
+            Some(name) if label == "duplicate key" => format!("{label}: `{name}`"),
             Some(name) => format!("{label} `{name}`"),
             None => label.to_string(),
         };
@@ -166,6 +175,11 @@ fn redacted_reason(line: &str) -> String {
         return out;
     }
     REASON_NOT_SHOWN.to_string()
+}
+
+/// Whether `line` is the empty gutter line `toml` prints under the header.
+fn is_gutter(line: Option<&&str>) -> bool {
+    line.is_some_and(|line| line.trim() == "|")
 }
 
 /// The line and column from a `TOML parse error at line L, column C` header.
@@ -196,9 +210,11 @@ fn parse_error_position(line: &str) -> Option<(u64, u64)> {
 pub fn redacted_toml_error(rendered: &str) -> String {
     let lines: Vec<&str> = rendered.lines().collect();
     if let Some((line, column)) = lines.first().and_then(|first| parse_error_position(first)) {
-        // Header, gutter, source line, caret, then the reason.
+        // Header, gutter, source line, caret, then the reason. A message this
+        // function already rebuilt has the reason right after the header.
+        let reason_at = if is_gutter(lines.get(1)) { 4 } else { 1 };
         let reason = lines
-            .get(4)
+            .get(reason_at)
             .map_or_else(|| REASON_NOT_SHOWN.to_string(), |r| redacted_reason(r));
         return format!("TOML parse error at line {line}, column {column}\n{reason}");
     }
@@ -234,16 +250,19 @@ pub fn with_parse_errors_redacted(message: &str) -> String {
         // A parse error with a header is five lines: header, gutter, source
         // line, caret and reason. Without the reason line, the error is cut
         // short and all of what follows is dropped.
+        // A parse error this function already rebuilt is two lines.
+        let second = block.split_inclusive('\n').nth(1);
+        let wanted = if is_gutter(second.as_ref()) { 5 } else { 2 };
         let mut end = 0;
         let mut taken = 0;
         for line in block.split_inclusive('\n') {
             end += line.len();
             taken += 1;
-            if taken == 5 {
+            if taken == wanted {
                 break;
             }
         }
-        let (error, tail) = if taken == 5 {
+        let (error, tail) = if taken == wanted {
             block.split_at(end)
         } else {
             (block, "")

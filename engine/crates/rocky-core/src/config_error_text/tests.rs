@@ -22,10 +22,10 @@ fn name() -> EnvString {
 /// no form of quoting lets a value through.
 fn every_variant() -> Vec<(ConfigError, bool)> {
     let v = |quote: &str| value_with(quote);
-    let plain = || format!("{VALUE}");
+    let plain = || VALUE.to_string();
     let toml_error = toml::from_str::<toml::Value>(&format!("k = \"{VALUE}"))
         .expect_err("an unclosed string does not parse");
-    let typed_error = toml::Value::from(format!("{VALUE}"))
+    let typed_error = toml::Value::from(VALUE.to_string())
         .try_into::<bool>()
         .expect_err("a string is not a boolean");
     vec![
@@ -472,4 +472,32 @@ fn an_error_chain_keeps_outer_messages_and_redacts_the_config_error() {
     );
     let other = std::io::Error::other("plain");
     assert!(redacted_error_chain(&other).is_none());
+}
+
+/// Routes clean a message more than once. A second pass changes nothing.
+#[test]
+fn redacting_twice_changes_nothing() {
+    let syntax = toml::from_str::<toml::Value>(&format!("k = \"{VALUE}"))
+        .expect_err("an unclosed string does not parse")
+        .to_string();
+    let typed = toml::Value::from(VALUE.to_string())
+        .try_into::<bool>()
+        .expect_err("a string is not a boolean")
+        .to_string();
+    for rendered in [
+        syntax.clone(),
+        format!("{typed}in `a.b`\n"),
+        format!("unknown variant `{VALUE}`, expected one of `a`, `b`"),
+        "duplicate key: `name`".to_string(),
+        "invalid length 3, expected 2 elements".to_string(),
+    ] {
+        let once = redacted_toml_error(&rendered);
+        assert_eq!(redacted_toml_error(&once), once, "{rendered}");
+        assert_ne!(once, REASON_NOT_SHOWN, "{rendered}");
+    }
+    assert_eq!(redacted_toml_error(REASON_NOT_SHOWN), REASON_NOT_SHOWN);
+    let message = format!("model 'm': {syntax}then more");
+    let once = with_parse_errors_redacted(&message);
+    assert_eq!(with_parse_errors_redacted(&once), once);
+    assert!(once.ends_with("then more"), "{once}");
 }
