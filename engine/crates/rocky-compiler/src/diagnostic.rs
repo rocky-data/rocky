@@ -331,8 +331,9 @@ pub const W071: &str = "W071";
 /// composite kind are not reported; a quoted string literal branch beside
 /// only date, timestamp or string branches is not judged. Emitted by
 /// `rocky compile` from
-/// `typecheck.rs` for the model's own query body; a set operation inside a
-/// CTE or a subquery is not checked.
+/// `typecheck.rs` for every set operation in the model, in the query body, a
+/// CTE or a subquery. A column of an outer query read by a correlated
+/// subquery has no known type there.
 pub const W072: &str = "W072";
 /// An aggregate's argument type has no overload on the target dialect, and the
 /// dialect does not cast it implicitly — e.g. `SUM(VARCHAR)` on DuckDB,
