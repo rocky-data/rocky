@@ -9,7 +9,8 @@ name: attribution-comment-gate
 # It cannot stop a post: GitHub has no pre-post hook. Two jobs raise the
 # alert:
 #   check  runs on each post; its failed run shows in the Actions tab.
-#   sweep  runs every 6 hours over the last 7 hours of issues and comments.
+#   sweep  runs every 6 hours over the last 7 hours of issues, PRs,
+#          comments and the reviews of those PRs.
 #          A failed scheduled run notifies the maintainer, which a post by
 #          an app or another person would not.
 # Fix the text by editing the post. Logs name the line, never the text.
@@ -90,9 +91,17 @@ jobs:
           since="$(date -u -d '7 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
           posts="$(mktemp -d)"
           # One JSON object per post: its URL, title (issues only) and body.
+          gh api --paginate "repos/$REPO/issues?state=all&since=$since&per_page=100" \
+            --jq '.[] | {url: .html_url, title: .title, body: (.body // ""), pr: (.pull_request != null), number: .number}' \
+            > "$posts/issues.jsonl"
           {
-            gh api --paginate "repos/$REPO/issues?state=all&since=$since&per_page=100" \
-              --jq '.[] | {url: .html_url, title: .title, body: (.body // "")}'
+            jq -c '{url, title, body}' "$posts/issues.jsonl"
+            # Review bodies have no repository-wide list. A review updates
+            # its PR, so every PR in the list above gets its reviews read.
+            jq -r 'select(.pr) | .number' "$posts/issues.jsonl" | while IFS= read -r number; do
+              gh api --paginate "repos/$REPO/pulls/$number/reviews?per_page=100" \
+                --jq '.[] | {url: .html_url, title: "", body: (.body // "")}'
+            done
             gh api --paginate "repos/$REPO/issues/comments?since=$since&per_page=100" \
               --jq '.[] | {url: .html_url, title: "", body: (.body // "")}'
             gh api --paginate "repos/$REPO/pulls/comments?since=$since&per_page=100" \

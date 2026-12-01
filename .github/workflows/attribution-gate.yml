@@ -58,6 +58,11 @@ jobs:
           AUTHORS_FILE="$(mktemp)"
           export AUTHORS_FILE
           git log --format='%an <%ae>%n%cn <%ce>' HEAD^1..HEAD^2 > "$AUTHORS_FILE"
-          # Main's copy of the script, so a PR cannot weaken the gate that
-          # judges it. scripts-ci.yml tests the PR's own copy.
-          bash <(git show HEAD^1:scripts/attribution_gate.sh)
+          # Run main's copy of the script, so a PR cannot weaken the patterns
+          # that judge it. This guards the script only: the PR can still
+          # edit this workflow file. scripts-ci.yml tests the PR's own copy.
+          # Fail closed: if main has no copy (it has had one since #2412),
+          # `git show` fails, and set -e stops the job before the gate runs.
+          GATE="$(mktemp)"
+          git show HEAD^1:scripts/attribution_gate.sh > "$GATE"
+          bash "$GATE"
