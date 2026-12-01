@@ -879,6 +879,7 @@ pub fn apply_model_target_gates(
 /// authored SQL: E044/W044, E051, E049, E053, E042/E043 and E057. Run them
 /// before ephemeral upstreams are inlined, so an ephemeral's body is not
 /// judged once more inside each consumer.
+#[cfg(feature = "duckdb")]
 pub fn apply_authored_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,
@@ -900,6 +901,7 @@ pub fn apply_authored_model_target_gates(
 /// executes: E054 (SQL Server lifts every CTE to the head of the statement).
 /// Run it after ephemeral upstreams are inlined, on the statement
 /// `rocky run` sends, so a CTE that only inlining adds is found too.
+#[cfg(feature = "duckdb")]
 pub fn apply_inlined_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,

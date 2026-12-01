@@ -298,6 +298,7 @@ pub use state::{
     state_clear_schema_cache, state_reconcile_watermark, state_retention_sweep,
     state_schedule_hold, state_show,
 };
+#[cfg(feature = "duckdb")]
 pub use test::declarative_test_output;
 #[cfg(feature = "duckdb")]
 pub use test::run_declarative_tests;
