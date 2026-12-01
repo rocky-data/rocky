@@ -154,21 +154,14 @@ Rocky validates the top-level adapter fields strictly. An unrecognized key — a
 type = "trino"
 
 [adapter.my_warehouse.extra]
+# Passed through untouched. The built-in Trino adapter reads no key here.
 default_schema = "analytics"
 x_custom_header = "service-account"
 ```
 
 ### Per-adapter setup
 
-Connection fields, authentication and examples live on one page per adapter: [DuckDB](/reference/adapters/duckdb/), [Databricks](/reference/adapters/databricks/), [Snowflake](/reference/adapters/snowflake/), [BigQuery](/reference/adapters/bigquery/), [PostgreSQL](/reference/adapters/postgres/), [SQL Server](/reference/adapters/sqlserver/) (Azure SQL and Fabric Warehouse are Beta), [Redshift](/reference/adapters/redshift/) (Beta), [ClickHouse](/reference/adapters/clickhouse/) (Beta), [Spark](/reference/adapters/spark/) (Beta), [Fivetran](/reference/adapters/fivetran/) and [Airbyte](/reference/adapters/airbyte/) (metadata-only source discovery).
-
-Two types have no page yet. They read these top-level fields:
-
-| `type` | Role | Fields |
-|--------|------|--------|
-| `"trino"` | Warehouse | `host` (coordinator URL, required). `token` for JWT bearer auth, else `username` + `password` for Basic auth. `username` also names the Trino user. `database` sets the default catalog. `timeout_secs` defaults to `300`; when it passes, Rocky cancels the query and does not retry it. |
-| `"iceberg"` | Discovery | `host` (REST catalog URL, required). `token` (optional bearer token). |
-
+Connection fields, authentication and examples live on one page per adapter: [DuckDB](/reference/adapters/duckdb/), [Databricks](/reference/adapters/databricks/), [Snowflake](/reference/adapters/snowflake/), [BigQuery](/reference/adapters/bigquery/), [PostgreSQL](/reference/adapters/postgres/), [SQL Server](/reference/adapters/sqlserver/) (Azure SQL and Fabric Warehouse are Beta), [Redshift](/reference/adapters/redshift/) (Beta), [ClickHouse](/reference/adapters/clickhouse/) (Beta), [Spark](/reference/adapters/spark/) (Beta), [Trino](/reference/adapters/trino/) (Beta), [Fivetran](/reference/adapters/fivetran/), [Airbyte](/reference/adapters/airbyte/) and [Iceberg](/reference/adapters/iceberg/) (metadata-only source discovery).
 
 ### `type = "manual"`
 
@@ -611,7 +604,7 @@ Stamps live in the `IDEMPOTENCY_KEYS` redb table and replicate on tiered backend
 Skip rebuilding a transformation model when neither its logic nor its upstream data appears to have moved since the last successful build. Off unless you turn it on.
 
 :::caution[Best-effort, not a result-equivalence guarantee]
-Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, and `MAX(ts)` or rowcount movement for the upstream data. Any missing, unreadable or ambiguous input rebuilds. It stays off until you set `skip_unchanged = true` or pass `--skip-unchanged`.
+Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, and `MAX(ts)` or rowcount movement for the upstream data. Any missing, unreadable or ambiguous input rebuilds, as does a missing target table or an upstream model built since this model's last build. The [limits of the signals](/guides/skip-and-defer/#what-the-signals-miss) still apply. It stays off until you set `skip_unchanged = true` or pass `--skip-unchanged`.
 :::
 
 | Field | Type | Default | Description |
@@ -619,7 +612,7 @@ Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, an
 | `skip_unchanged` | bool | `false` | Master switch. `--skip-unchanged` turns the gate on for one invocation; `--force-rebuild` overrides both. |
 | `skip_rowcount_fallback` | bool | `false` | Allow a `COUNT(*)` stability signal when an upstream has no timestamp to probe. Only an `incremental` model with a timestamp column has one. For an `incremental` model that reads a raw source: with a `lookback` above `0` it needs `COUNT(*)` as well as `MAX(ts)`, so without this it never skips; with no `lookback` (or `0`) it [always builds](/guides/skip-and-defer/), whatever this is set to. Weaker than a watermark: it can miss a same-size in-place `UPDATE`. |
 | `lag_tolerance_seconds` | integer | `0` | The largest forward move of an upstream `MAX(ts)`, against the prior build, still treated as unchanged. Only an `incremental` model with a `lookback` reads it, and only with `skip_rowcount_fallback` on. `0`: any movement rebuilds. A `MAX(ts)` that went backwards always rebuilds. Not a wait-before-rebuild window like `lag_tolerance` in other tools. |
-| `strict_scheduling` | bool | `false` | Refuse a run instead of warning when Rocky cannot safely resolve the ordering edges it derives from the physical `schema.table` names a model reads: contradicting bare-read pairs, failed reference extraction, colliding targets, a `catalog.schema.table` read of a model with no catalog in its `[target]`, a by-name edge that `rocky run --dag` dropped because an exact read contradicted it, and, with `[resilience] contain_failures = true`, a bare-name read dropped because it would close a cycle (checked on every run, `--shadow` and `--branch` included, before any write). `false` reports warnings and exits `0`, so a consumer that ignores them can read a stale target. It lives on `[run]` because `rocky run --dag` derives ordering across pipelines. |
+| `strict_scheduling` | bool | `false` | Refuse a run instead of warning when Rocky cannot safely resolve the ordering edges it derives from the physical `schema.table` names a model reads: contradicting bare-read pairs, failed reference extraction, colliding targets, a `catalog.schema.table` read of a model with no catalog in its `[target]`, a by-name edge that `rocky run --dag` dropped because an exact read contradicted it, and, with `[resilience] contain_failures = true`, a bare-name read (or, on DuckDB, a `catalog.table` read) dropped because it would close a cycle (checked on every run, `--shadow` and `--branch` included, before any write). `false` reports warnings and exits `0`, so a consumer that ignores them can read a stale target. It lives on `[run]` because `rocky run --dag` derives ordering across pipelines. |
 | `tests_on_run` | `"off"`, `"report"`, `"enforce"` | `"enforce"` | Run each built model's sidecar `[[tests]]` during `rocky run`. `off` runs none. `report` records results under `test_results` and never fails a model. `enforce` fails a model whose error-severity test fails or cannot run, so its downstream models do not build (its table stays). A warning-severity test never fails a model. `rocky run --tests <mode>` overrides it. `rocky plan promote` refuses a branch whose newest test evidence has a failing error-severity test, or none. |
 
 ### What is and is not skip-eligible

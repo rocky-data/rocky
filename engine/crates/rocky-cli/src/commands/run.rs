@@ -1552,13 +1552,17 @@ fn deferred_externalized_edges(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: Option<&BTreeSet<String>>,
     defer_enabled: bool,
+    warehouse: &dyn WarehouseAdapter,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(selected_set) = selected.filter(|_| defer_enabled) else {
         return BTreeMap::new();
     };
+    let reading = super::containment::TwoPartReading::of(warehouse);
     selected_set
         .iter()
-        .flat_map(|name| deferred_externalized_edges_for(compile_result, name, selected_set))
+        .flat_map(|name| {
+            deferred_externalized_edges_for(compile_result, name, selected_set, &reading)
+        })
         .collect()
 }
 
@@ -1568,6 +1572,7 @@ fn deferred_externalized_edges_for(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: &str,
     selected_set: &BTreeSet<String>,
+    reading: &super::containment::TwoPartReading,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(model) = compile_result.project.model(selected) else {
         return BTreeMap::new();
@@ -1612,6 +1617,7 @@ fn deferred_externalized_edges_for(
                 model.config.target.table.as_str(),
             )
         }),
+        reading,
     );
     let mut externalized = BTreeSet::new();
     for dependency in node
@@ -1629,12 +1635,13 @@ fn deferred_externalized_edges_for(
         let retained_local_binding = relations
             .iter()
             .filter(|relation| !is_rewritten(relation))
-            .any(|relation| match producers.resolve(&relation.to_string()) {
-                super::containment::ReadResolution::Edges(models) => {
-                    models.iter().any(|model| model == dependency)
-                }
-                super::containment::ReadResolution::Ambiguous => true,
-                super::containment::ReadResolution::External => false,
+            .any(|relation| {
+                let resolution = producers.resolve(&relation.to_string());
+                resolution.is_ambiguous()
+                    || resolution
+                        .candidates()
+                        .into_iter()
+                        .any(|model| model == dependency)
             });
         if was_rewritten && !retained_local_binding {
             externalized.insert(dependency.clone());
@@ -12937,6 +12944,28 @@ fn backfill_reuse_gates(cfg: &rocky_core::config::RockyConfig) -> (bool, bool) {
     (cfg.reuse.enabled, false)
 }
 
+/// The adapter a backfill applies on: the first transformation pipeline's
+/// target adapter, else the first replication pipeline's, else the adapter
+/// named `default` (the `--model` path's choice). `rocky backfill` reads its
+/// plan's two-part names for this same adapter (#2824).
+pub(crate) fn backfill_target_adapter(cfg: &rocky_core::config::RockyConfig) -> String {
+    use rocky_core::config::PipelineConfig;
+
+    cfg.pipelines
+        .values()
+        .find_map(|p| match p {
+            PipelineConfig::Transformation(t) => Some(t.target.adapter.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            cfg.pipelines.values().find_map(|p| match p {
+                PipelineConfig::Replication(r) => Some(r.target.adapter.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// Execute a supervised backfill over an explicit set of transformation
 /// models — the two-step `rocky apply <backfill-plan>` execution path.
 ///
@@ -13031,26 +13060,7 @@ pub(crate) async fn execute_backfill_set(
             );
 
             let adapter_registry = AdapterRegistry::from_config(rocky_cfg)?;
-            // Mirror the `--model` path: the first transformation pipeline's target
-            // adapter, falling back to the first replication pipeline's.
-            let target_adapter_name = rocky_cfg
-                .pipelines
-                .values()
-                .find_map(|p| match p {
-                    rocky_core::config::PipelineConfig::Transformation(t) => {
-                        Some(t.target.adapter.clone())
-                    }
-                    _ => None,
-                })
-                .or_else(|| {
-                    rocky_cfg.pipelines.values().find_map(|p| match p {
-                        rocky_core::config::PipelineConfig::Replication(r) => {
-                            Some(r.target.adapter.clone())
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| "default".to_string());
+            let target_adapter_name = backfill_target_adapter(rocky_cfg);
 
             let warehouse = adapter_registry.warehouse_adapter(&target_adapter_name)?;
             let state_store = Some(
@@ -14377,6 +14387,7 @@ async fn execute_models_phase(
         &compile_result,
         defer_selection.as_ref(),
         defer_opts.enabled,
+        warehouse,
     );
     if defer_opts.enabled {
         apply_defer_rewrite(
@@ -14748,6 +14759,7 @@ async fn execute_models_phase(
                     m.config.target.table.as_str(),
                 )
             }),
+            &super::containment::TwoPartReading::of(warehouse),
         );
         let dep_by_model: std::collections::HashMap<&str, &[String]> = compile_result
             .project
@@ -14790,11 +14802,11 @@ async fn execute_models_phase(
                             .into_iter()
                             .filter(|read| {
                                 !externalized.is_some_and(|externalized| {
-                                    matches!(
-                                        producers.resolve(read),
-                                        super::containment::ReadResolution::Edges(ref models)
-                                            if models.iter().all(|model| externalized.contains(model))
-                                    )
+                                    let resolution = producers.resolve(read);
+                                    let models = resolution.candidates();
+                                    !resolution.is_ambiguous()
+                                        && !models.is_empty()
+                                        && models.into_iter().all(|m| externalized.contains(m))
                                 })
                             })
                             .collect(),
@@ -16219,6 +16231,9 @@ async fn execute_models_phase(
                         // records this run's input-match entry at R's hash. The
                         // back-link to R is surfaced here for the run log.
                         if let Some(reuse) = &summary.reused_from {
+                            output
+                                .reused_models
+                                .insert(model_name.to_string(), reuse.reused_run_id.clone());
                             info!(
                                 model = model_name,
                                 target = target_table_full_name.as_str(),
@@ -28487,6 +28502,7 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -42431,6 +42447,7 @@ backend = "local"
     /// to another SELECTED model is never externalized or rewritten, an edge
     /// to an unselected model is, and E039 is kept on a model that still reads
     /// a selected (locally built) input.
+    #[cfg(feature = "duckdb")]
     #[test]
     fn multi_model_defer_externalizes_only_unselected_edges() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
@@ -42454,7 +42471,8 @@ backend = "local"
             .expect("compile models");
         let selected: BTreeSet<String> = ["stg", "mart", "wide"].map(String::from).into();
 
-        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true);
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter);
         assert_eq!(
             edges.get("stg"),
             Some(&BTreeSet::from(["orders".to_string()])),
@@ -42469,7 +42487,8 @@ backend = "local"
             "a selected input is never externalized: {edges:?}"
         );
         assert!(
-            super::deferred_externalized_edges(&compiled, Some(&selected), false).is_empty(),
+            super::deferred_externalized_edges(&compiled, Some(&selected), false, &adapter)
+                .is_empty(),
             "inert without --defer"
         );
 
@@ -45068,6 +45087,74 @@ auto_create_schemas = true
         }
     }
 
+    /// #2824: DuckDB binds `<database>.table`. A reader that names a failed
+    /// model's target that way must not build on the stale table.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn containment_contains_catalog_table_read_of_failed_producer() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        let db = tmp.path().join("twopart.duckdb");
+        {
+            let seed = DuckDbWarehouseAdapter::open(&db).expect("seed open");
+            seed.execute_statement("CREATE TABLE main.bad AS SELECT 1 AS v")
+                .await
+                .unwrap();
+        }
+        write_plain_model(&models_dir, "bad", "SELECT * FROM main.does_not_exist_xyz");
+        write_plain_model(&models_dir, "reader", "SELECT v FROM twopart.bad");
+
+        let (out, result) = run_models_with_containment(&models_dir, &db).await;
+        result.expect("containment returns Ok — the failure is recorded, not thrown");
+
+        let contained = out
+            .contained
+            .iter()
+            .find(|c| c.model == "reader")
+            .unwrap_or_else(|| panic!("reader must be withheld: {:?}", out.contained));
+        assert_eq!(contained.blocked_by, vec!["bad".to_string()]);
+        let verify = DuckDbWarehouseAdapter::open(&db).expect("reopen");
+        assert!(!table_exists(&verify, "reader").await);
+    }
+
+    /// #2824: under `--defer`, a retained `<default catalog>.table` read still
+    /// binds the local table, so the dependency is not externalized. The default
+    /// catalog is the one the run's warehouse reports.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn defer_keeps_a_dependency_read_as_default_catalog_table() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        write_model_with_target(&models_dir, "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            &models_dir,
+            "stg",
+            "SELECT o.id FROM orders o JOIN wh.orders p ON o.id = p.id",
+            "main",
+            "stg",
+        );
+        let compiled = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir,
+            ..Default::default()
+        })
+        .expect("compile models");
+        let selected: BTreeSet<String> = ["stg"].map(String::from).into();
+        // DuckDB names the primary catalog after the database file.
+        let edges = |db: &str| {
+            let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&tmp.path().join(db))
+                .expect("open duckdb");
+            super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter)
+        };
+
+        assert!(edges("other.duckdb").contains_key("stg"));
+        assert!(edges("wh.duckdb").is_empty(), "{:?}", edges("wh.duckdb"));
+    }
+
     /// Finding 2 / fail-closed belt: a model whose read set is NOT provably
     /// complete (a table function, #2737) cannot be proven
     /// disjoint from a failure, so once any failure has occurred it must be
@@ -45834,6 +45921,29 @@ auto_create_schemas = true
         run_id: &str,
         persist_status: rocky_core::state::RunStatus,
     ) -> RunOutput {
+        run_with_gate_selected(
+            models_dir,
+            db_path,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            None,
+        )
+        .await
+    }
+
+    /// [`run_with_gate`] with a `--model` filter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_selected(
+        models_dir: &std::path::Path,
+        db_path: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
         let adapter = DuckDbWarehouseAdapter::open(db_path).expect("open duckdb");
@@ -45846,7 +45956,7 @@ auto_create_schemas = true
             Some(state_store),
             &opts,
             run_id,
-            None,
+            model_name_filter,
             None, // model_set: no backfill scope in this test
             &mut output,
             None,
@@ -46670,6 +46780,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
                 started_at: now,
@@ -46993,6 +47104,153 @@ auto_create_schemas = true
             built(&out2, "down"),
             "down must rebuild because its upstream up was rebuilt this run (B3 recursion)"
         );
+    }
+
+    /// #2783 case 2: a `--model` run rebuilds `up` alone. The next full run
+    /// skips `up`, but `down` was built before that rebuild, so it must build.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_downstream_builds_after_a_partial_run_rebuilt_its_upstream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "up", "SELECT id FROM main.src", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM up", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: with nothing changed, both skip.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        seed_src(&db, 4).await;
+        let partial =
+            run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up"))
+                .await;
+        assert!(built(&partial, "up"));
+        assert_eq!(count_rows(&db, "down").await, 3);
+
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"), "up is current");
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+        assert_eq!(count_rows(&db, "down").await, 4);
+
+        // Control: down's new baseline is newer than up's build.
+        let settled = run_with_gate(&models_dir, &db, &state, gate, "run-5", success).await;
+        assert_eq!(settled.tables_skipped, 2);
+    }
+
+    /// #2783 case 3: model `events` reads the bare table `events`
+    /// (`main.events`) and writes elsewhere. The read matches the model's own
+    /// name, which is no dependency edge, so the raw table must be probed.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_read_that_has_the_models_own_name() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        {
+            let seed = DuckDbWarehouseAdapter::open(&db).expect("seed open");
+            for sql in [
+                "CREATE SCHEMA mart",
+                "CREATE TABLE main.events AS SELECT 1 AS id",
+            ] {
+                seed.execute_statement(sql).await.unwrap();
+            }
+        }
+        std::fs::write(models_dir.join("events.sql"), "SELECT id FROM events\n").unwrap();
+        std::fs::write(
+            models_dir.join("events.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\n\
+             schema = \"mart\"\ntable = \"events\"\n",
+        )
+        .unwrap();
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: an unchanged raw source still skips.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 1);
+
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("mutation open")
+            .execute_statement("INSERT INTO main.events VALUES (2)")
+            .await
+            .unwrap();
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-3", success).await;
+        assert!(built(&out, "events"), "the raw table changed");
+    }
+
+    /// A `schema.table` read of a model gets a run-time dependency edge, so it
+    /// follows that model's verdict and build time and is not probed as a raw
+    /// source: with no row-count fallback it still skips.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_treats_a_schema_qualified_model_read_as_a_dependency() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        let gate = active_gate(false, 0);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 1 AS id", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM main.up", "");
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 2 AS id", "");
+        run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up")).await;
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"));
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+    }
+
+    /// #2783 case 4: the target is dropped and the state store is kept.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_builds_a_model_whose_target_was_dropped() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "m", "SELECT id FROM main.src", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("drop open")
+            .execute_statement("DROP TABLE main.m")
+            .await
+            .unwrap();
+
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert!(built(&out, "m"));
+        assert_eq!(
+            decision_for(&out, "m"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            )),
+        );
+        assert_eq!(count_rows(&db, "m").await, 3);
     }
 
     /// E039's production run path refreshes independent models but never lets
@@ -48195,9 +48453,11 @@ auto_create_schemas = true
     /// withhold names why its reads cannot be proven independent.
     #[test]
     fn withheld_model_error_words_the_message_by_cause() {
-        use crate::commands::containment::{ContainmentDecision, ContainmentLedger, ProducerIndex};
+        use crate::commands::containment::{
+            ContainmentDecision, ContainmentLedger, ProducerIndex, TwoPartReading,
+        };
         let mut ledger = ContainmentLedger::new();
-        let producers = ProducerIndex::build(std::iter::empty());
+        let producers = ProducerIndex::build(std::iter::empty(), &TwoPartReading::SchemaTable);
         ledger.add_model("u", &[], &[], false, &producers);
         let compile_origin: BTreeSet<String> = ["g".to_string()].into_iter().collect();
         let decision = |blocked_by: &[&str], fail_closed| ContainmentDecision {
@@ -49567,6 +49827,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49783,6 +50044,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49929,6 +50191,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -50079,6 +50342,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51075,6 +51339,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51394,6 +51659,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),
                 started_at: now,
