@@ -16219,6 +16219,9 @@ async fn execute_models_phase(
                         // records this run's input-match entry at R's hash. The
                         // back-link to R is surfaced here for the run log.
                         if let Some(reuse) = &summary.reused_from {
+                            output
+                                .reused_models
+                                .insert(model_name.to_string(), reuse.reused_run_id.clone());
                             info!(
                                 model = model_name,
                                 target = target_table_full_name.as_str(),
@@ -28487,6 +28490,7 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -46277,6 +46281,26 @@ auto_create_schemas = true
         gate: SkipGateConfig,
         mutation: &str,
     ) -> (RunOutput, i64, String) {
+        incremental_gate_after_sql(
+            "SELECT id, occurred_at FROM main.events\n",
+            10,
+            strategy_extra,
+            gate,
+            mutation,
+        )
+        .await
+    }
+
+    /// [`incremental_gate_after`] with the model SQL given, and the row
+    /// count the first build must leave in the target.
+    #[cfg(feature = "duckdb")]
+    async fn incremental_gate_after_sql(
+        sql: &str,
+        first_rows: i64,
+        strategy_extra: &str,
+        gate: SkipGateConfig,
+        mutation: &str,
+    ) -> (RunOutput, i64, String) {
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
@@ -46295,11 +46319,7 @@ auto_create_schemas = true
             .await
             .unwrap();
         }
-        std::fs::write(
-            models_dir.join("inc.sql"),
-            "SELECT id, occurred_at FROM main.events\n",
-        )
-        .unwrap();
+        std::fs::write(models_dir.join("inc.sql"), sql).unwrap();
         std::fs::write(
             models_dir.join("inc.toml"),
             format!(
@@ -46319,7 +46339,7 @@ auto_create_schemas = true
         )
         .await;
         assert!(built(&out1, "inc"), "first run must build (no baseline)");
-        assert_eq!(count_rows(&db, "inc").await, 10);
+        assert_eq!(count_rows(&db, "inc").await, first_rows);
 
         {
             let a = DuckDbWarehouseAdapter::open(&db).expect("mutation open");
@@ -46347,16 +46367,119 @@ auto_create_schemas = true
         (out2, rows, max_ts)
     }
 
-    /// Control: a plain `incremental` model's build never reads below the
-    /// target's watermark, so a late row below `MAX(ts)` leaves its output
-    /// unchanged and the `MAX(ts)` signal may skip it.
+    /// #2795: an `incremental` model without a `lookback` that reads a raw
+    /// source always builds, even when its SQL copies every source row. The
+    /// gate does not try to prove that from the SQL.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_incremental_without_lookback_skips_on_unchanged_max() {
+    async fn gate_incremental_without_lookback_builds_on_unchanged_max() {
         let (out2, rows, _) =
             incremental_gate_after("", active_gate(false, 0), LATE_ROW_BELOW_MAX).await;
-        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
-        assert_eq!(out2.tables_skipped, 1);
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(
+            decision_for(&out2, "inc"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "upstream data may have changed since last build"
+            )),
+        );
+        assert_eq!(rows, 10, "a row below the watermark is not re-read");
+    }
+
+    /// A filtered model: the newest source row (id 10, 00:10) never reaches
+    /// the target, so the target's watermark (00:09) sits below the source
+    /// `MAX(ts)`.
+    #[cfg(feature = "duckdb")]
+    const FILTERED: &str = "SELECT id, occurred_at FROM main.events WHERE id <> 10\n";
+
+    /// A late row between the target's watermark and the source `MAX(ts)`.
+    /// A build loads it, and the source `MAX(ts)` does not move.
+    #[cfg(feature = "duckdb")]
+    const LATE_ROW_IN_GAP: &str =
+        "INSERT INTO main.events VALUES (100, TIMESTAMP '2026-04-01 00:09:30')";
+
+    /// #2795: a filtered `incremental` model without a `lookback` must not
+    /// skip on an unchanged source `MAX(ts)`. It builds, and the late row
+    /// reaches the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_filtered_incremental_builds_on_late_row_below_source_max() {
+        let (out2, rows, _) =
+            incremental_gate_after_sql(FILTERED, 9, "", active_gate(false, 0), LATE_ROW_IN_GAP)
+                .await;
+        assert!(
+            built(&out2, "inc"),
+            "a filtered model must not skip on an unchanged MAX(ts)"
+        );
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(
+            decision_for(&out2, "inc"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "upstream data may have changed since last build"
+            )),
+        );
+        assert_eq!(
+            rows, 10,
+            "the late row above the target watermark must land"
+        );
+    }
+
+    /// #2795: the rowcount fallback does not rescue the skip. An `UPDATE`
+    /// moves a row into the gap and keeps both `COUNT(*)` and the source
+    /// `MAX(ts)`. The model still builds, and the moved row lands.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_filtered_incremental_builds_when_count_and_max_hold() {
+        let (out2, rows, _) = incremental_gate_after_sql(
+            FILTERED,
+            9,
+            "",
+            active_gate(true, 0),
+            "UPDATE main.events SET occurred_at = TIMESTAMP '2026-04-01 00:09:30' WHERE id = 3",
+        )
+        .await;
+        assert!(
+            built(&out2, "inc"),
+            "unchanged COUNT(*) and MAX(ts) must not skip a filtered model"
+        );
+        assert_eq!(
+            rows, 10,
+            "the moved row above the target watermark must land"
+        );
+    }
+
+    /// #2795: `lookback = "0 days"` is no lookback, so it gets the same rule.
+    /// With the rowcount fallback on and nothing changed in the source, the
+    /// model still builds.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_zero_lookback_builds_when_nothing_changed() {
+        let (out2, rows, _) = incremental_gate_after(
+            "lookback = \"0 days\"\n",
+            active_gate(true, 0),
+            "CREATE TABLE main.unrelated AS SELECT 1 AS x",
+        )
+        .await;
+        assert!(built(&out2, "inc"), "a zero lookback must not skip");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(rows, 10);
+    }
+
+    /// #2795: the `@incremental_filter` placeholder does not change the rule.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_placeholder_builds_on_unchanged_max() {
+        let (out2, rows, _) = incremental_gate_after_sql(
+            "SELECT id, occurred_at FROM main.events WHERE @incremental_filter\n",
+            10,
+            "",
+            active_gate(false, 0),
+            LATE_ROW_BELOW_MAX,
+        )
+        .await;
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
         assert_eq!(rows, 10);
     }
 
@@ -46551,6 +46674,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
                 started_at: now,
@@ -49448,6 +49572,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49664,6 +49789,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49810,6 +49936,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49960,6 +50087,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -50956,6 +51084,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51275,6 +51404,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),
                 started_at: now,
