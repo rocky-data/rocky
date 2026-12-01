@@ -70,7 +70,7 @@
 //! Failure containment is **guaranteed** for dependencies declared with
 //! `depends_on` in a model's sidecar — Rocky has no `ref()`; that is dbt's, and
 //! only the dbt importer parses it — and for physical reads Rocky can
-//! statically resolve — 2-part `schema.table` or `catalog.table`,
+//! statically resolve — 2-part `schema.table` (on DuckDB also `catalog.table`),
 //! 3-part `catalog.schema.table`, quoted or unquoted. Those are folded into both
 //! the closure and the execution ordering, so a downstream of a failure is never
 //! built on its stale/missing output.
@@ -91,6 +91,39 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rocky_core::traits::WarehouseAdapter;
+
+/// How the run's warehouse can bind a two-part name `x.table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TwoPartReading {
+    /// As `schema.table` only: every warehouse but DuckDB.
+    SchemaTable,
+    /// DuckDB: as `schema.table` or `catalog.table` (#2824).
+    SchemaOrCatalogTable {
+        /// Where the warehouse puts a target with an empty catalog
+        /// (`WarehouseAdapter::default_catalog`), or `None` when it cannot
+        /// say. It lets a `<default catalog>.table` read match such a target.
+        default_catalog: Option<String>,
+    },
+}
+
+impl TwoPartReading {
+    /// The reading for a dialect, by its `SqlDialect::name` (the same string as
+    /// its adapter `type`).
+    pub(crate) fn for_dialect(dialect: &str, default_catalog: Option<String>) -> Self {
+        if dialect == "duckdb" {
+            Self::SchemaOrCatalogTable { default_catalog }
+        } else {
+            Self::SchemaTable
+        }
+    }
+
+    /// The reading for the warehouse a run executes on.
+    pub(crate) fn of(warehouse: &dyn WarehouseAdapter) -> Self {
+        Self::for_dialect(warehouse.dialect().name(), warehouse.default_catalog())
+    }
+}
+
 /// Index of every model's produced target, for resolving a physical `FROM` /
 /// `JOIN` read back to the model that produces that table.
 ///
@@ -100,10 +133,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// - `by_schema_table` — a 2-part `schema.table` read omits the catalog; it
 ///   matches producers on `(schema, table)`. More than one producer (across
 ///   catalogs) sharing that `(schema, table)` is *ambiguous* → fail closed.
-/// - `by_catalog_table` — the other reading of a 2-part read. DuckDB also binds
-///   `x.table` as `catalog.table`, in that catalog's default schema (#2824).
-///   Rocky does not model which schema that is, so every schema of the catalog
-///   matches. See [`ReadResolution::CatalogTable`].
+/// - `by_catalog_table` — the other reading of a 2-part read, filled only for a
+///   DuckDB run ([`TwoPartReading`]). DuckDB also binds `x.table` as
+///   `catalog.table`, in that catalog's default schema (#2824). Rocky does not
+///   model which schema that is, so every schema of the catalog matches. See
+///   [`ReadResolution::CatalogTable`].
 /// - `by_table` — a bare 1-part read (`orders_current`) resolved via the
 ///   session default schema. We do NOT model per-dialect `search_path`
 ///   precisely (getting it wrong is the unsound direction); instead a bare read
@@ -122,6 +156,7 @@ pub(crate) struct ProducerIndex {
 }
 
 /// How a single physical read resolves against the produced targets.
+#[derive(Debug)]
 pub(crate) enum ReadResolution {
     /// Resolves to one or more candidate producers — each is added as a
     /// containment edge, so the reader is blocked iff at least one is poisoned.
@@ -175,12 +210,9 @@ impl ReadResolution {
 }
 
 impl ProducerIndex {
-    /// Build from `(model_name, catalog, schema, table)` tuples.
-    ///
-    /// `default_catalog` is where the run's warehouse puts a target with an
-    /// empty catalog (`WarehouseAdapter::default_catalog`), or `None` when it
-    /// cannot say. It lets a `<default catalog>.table` read match such a target.
-    pub(crate) fn build<'a, I>(models: I, default_catalog: Option<&str>) -> Self
+    /// Build from `(model_name, catalog, schema, table)` tuples. `reading`
+    /// says whether a 2-part read can also name a `catalog.table`.
+    pub(crate) fn build<'a, I>(models: I, reading: &TwoPartReading) -> Self
     where
         I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
     {
@@ -188,19 +220,30 @@ impl ProducerIndex {
         let mut by_schema_table: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut by_catalog_table: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut by_table: HashMap<String, Vec<String>> = HashMap::new();
-        let default_catalog = default_catalog.unwrap_or_default().to_lowercase();
+        // `None`: no `catalog.table` reading at all.
+        let default_catalog = match reading {
+            TwoPartReading::SchemaTable => None,
+            TwoPartReading::SchemaOrCatalogTable { default_catalog } => Some(
+                default_catalog
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase(),
+            ),
+        };
         for (name, catalog, schema, table) in models {
             let (c, s, t) = (
                 catalog.to_lowercase(),
                 schema.to_lowercase(),
                 table.to_lowercase(),
             );
-            let read_catalog = if c.is_empty() { &default_catalog } else { &c };
-            if !read_catalog.is_empty() {
-                by_catalog_table
-                    .entry((read_catalog.clone(), t.clone()))
-                    .or_default()
-                    .push(name.to_string());
+            if let Some(default_catalog) = &default_catalog {
+                let read_catalog = if c.is_empty() { default_catalog } else { &c };
+                if !read_catalog.is_empty() {
+                    by_catalog_table
+                        .entry((read_catalog.clone(), t.clone()))
+                        .or_default()
+                        .push(name.to_string());
+                }
             }
             by_full
                 .entry((c, s.clone(), t.clone()))
@@ -791,11 +834,16 @@ mod tests {
     /// Build a ledger from `(name, ref_deps, sql_reads, reads_complete)` tuples
     /// plus producer `(name, catalog, schema, table)` tuples, driving the same
     /// path `execute_models` uses.
+    fn duckdb(default_catalog: Option<&str>) -> TwoPartReading {
+        TwoPartReading::for_dialect("duckdb", default_catalog.map(String::from))
+    }
+
     fn ledger(
         models: &[(&str, &[&str], &[&str], bool)],
         producers: &[(&str, &str, &str, &str)],
     ) -> ContainmentLedger {
-        let index = ProducerIndex::build(producers.iter().copied(), None);
+        // DuckDB, so the tests below see both readings of a 2-part read.
+        let index = ProducerIndex::build(producers.iter().copied(), &duckdb(None));
         let mut led = ContainmentLedger::new();
         for (name, deps, reads, complete) in models {
             let deps: Vec<String> = deps.iter().copied().map(String::from).collect();
@@ -1201,13 +1249,46 @@ mod tests {
     #[test]
     fn default_catalog_table_matches_a_catalogless_target() {
         let producers = [("bad", "", "main", "bad")];
-        let with = ProducerIndex::build(producers, Some("Warehouse"));
+        let with = ProducerIndex::build(producers, &duckdb(Some("Warehouse")));
         assert_eq!(with.resolve("warehouse.bad").candidates(), ["bad"]);
-        let without = ProducerIndex::build(producers, None);
+        let without = ProducerIndex::build(producers, &duckdb(None));
         assert!(matches!(
             without.resolve("warehouse.bad"),
             ReadResolution::External
         ));
+    }
+
+    /// #2824: only DuckDB binds `x.table` as `catalog.table`. Elsewhere a read
+    /// with one `schema.table` match stays a plain edge, also when another
+    /// model writes the same table name in a catalog called `x`.
+    #[test]
+    fn other_warehouses_read_two_parts_as_schema_table_only() {
+        let producers = [
+            ("stg_orders", "analytics", "staging", "orders"),
+            ("orders", "analytics", "analytics", "orders"),
+            ("catalogless", "", "staging", "orders"),
+        ];
+        for dialect in [
+            "bigquery",
+            "clickhouse",
+            "databricks",
+            "postgres",
+            "redshift",
+            "snowflake",
+            "spark",
+            "sqlserver",
+            "trino",
+        ] {
+            let reading = TwoPartReading::for_dialect(dialect, Some("analytics".to_string()));
+            let index = ProducerIndex::build(producers, &reading);
+            let resolution = index.resolve("analytics.orders");
+            assert!(
+                matches!(&resolution, ReadResolution::Edges(m) if m == &["orders"]),
+                "{dialect}: {resolution:?}"
+            );
+        }
+        let index = ProducerIndex::build(producers, &duckdb(Some("analytics")));
+        assert!(index.resolve("analytics.orders").is_ambiguous());
     }
 
     /// #2824: the `catalog.table` reading never turns a runnable project into

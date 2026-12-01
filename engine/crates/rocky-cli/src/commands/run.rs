@@ -1552,15 +1552,16 @@ fn deferred_externalized_edges(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: Option<&BTreeSet<String>>,
     defer_enabled: bool,
-    default_catalog: Option<&str>,
+    warehouse: &dyn WarehouseAdapter,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(selected_set) = selected.filter(|_| defer_enabled) else {
         return BTreeMap::new();
     };
+    let reading = super::containment::TwoPartReading::of(warehouse);
     selected_set
         .iter()
         .flat_map(|name| {
-            deferred_externalized_edges_for(compile_result, name, selected_set, default_catalog)
+            deferred_externalized_edges_for(compile_result, name, selected_set, &reading)
         })
         .collect()
 }
@@ -1571,7 +1572,7 @@ fn deferred_externalized_edges_for(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: &str,
     selected_set: &BTreeSet<String>,
-    default_catalog: Option<&str>,
+    reading: &super::containment::TwoPartReading,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(model) = compile_result.project.model(selected) else {
         return BTreeMap::new();
@@ -1616,7 +1617,7 @@ fn deferred_externalized_edges_for(
                 model.config.target.table.as_str(),
             )
         }),
-        default_catalog,
+        reading,
     );
     let mut externalized = BTreeSet::new();
     for dependency in node
@@ -14383,7 +14384,7 @@ async fn execute_models_phase(
         &compile_result,
         defer_selection.as_ref(),
         defer_opts.enabled,
-        warehouse.default_catalog().as_deref(),
+        warehouse,
     );
     if defer_opts.enabled {
         apply_defer_rewrite(
@@ -14755,7 +14756,7 @@ async fn execute_models_phase(
                     m.config.target.table.as_str(),
                 )
             }),
-            warehouse.default_catalog().as_deref(),
+            &super::containment::TwoPartReading::of(warehouse),
         );
         let dep_by_model: std::collections::HashMap<&str, &[String]> = compile_result
             .project
@@ -42443,6 +42444,7 @@ backend = "local"
     /// to another SELECTED model is never externalized or rewritten, an edge
     /// to an unselected model is, and E039 is kept on a model that still reads
     /// a selected (locally built) input.
+    #[cfg(feature = "duckdb")]
     #[test]
     fn multi_model_defer_externalizes_only_unselected_edges() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
@@ -42466,7 +42468,8 @@ backend = "local"
             .expect("compile models");
         let selected: BTreeSet<String> = ["stg", "mart", "wide"].map(String::from).into();
 
-        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true, None);
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter);
         assert_eq!(
             edges.get("stg"),
             Some(&BTreeSet::from(["orders".to_string()])),
@@ -42481,7 +42484,8 @@ backend = "local"
             "a selected input is never externalized: {edges:?}"
         );
         assert!(
-            super::deferred_externalized_edges(&compiled, Some(&selected), false, None).is_empty(),
+            super::deferred_externalized_edges(&compiled, Some(&selected), false, &adapter)
+                .is_empty(),
             "inert without --defer"
         );
 
@@ -45115,7 +45119,9 @@ auto_create_schemas = true
     }
 
     /// #2824: under `--defer`, a retained `<default catalog>.table` read still
-    /// binds the local table, so the dependency is not externalized.
+    /// binds the local table, so the dependency is not externalized. The default
+    /// catalog is the one the run's warehouse reports.
+    #[cfg(feature = "duckdb")]
     #[test]
     fn defer_keeps_a_dependency_read_as_default_catalog_table() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
@@ -45135,11 +45141,15 @@ auto_create_schemas = true
         })
         .expect("compile models");
         let selected: BTreeSet<String> = ["stg"].map(String::from).into();
-        let edges =
-            |default| super::deferred_externalized_edges(&compiled, Some(&selected), true, default);
+        // DuckDB names the primary catalog after the database file.
+        let edges = |db: &str| {
+            let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&tmp.path().join(db))
+                .expect("open duckdb");
+            super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter)
+        };
 
-        assert!(edges(None).contains_key("stg"));
-        assert!(edges(Some("wh")).is_empty(), "{:?}", edges(Some("wh")));
+        assert!(edges("other.duckdb").contains_key("stg"));
+        assert!(edges("wh.duckdb").is_empty(), "{:?}", edges("wh.duckdb"));
     }
 
     /// Finding 2 / fail-closed belt: a model whose read set is NOT provably
@@ -48270,9 +48280,11 @@ auto_create_schemas = true
     /// withhold names why its reads cannot be proven independent.
     #[test]
     fn withheld_model_error_words_the_message_by_cause() {
-        use crate::commands::containment::{ContainmentDecision, ContainmentLedger, ProducerIndex};
+        use crate::commands::containment::{
+            ContainmentDecision, ContainmentLedger, ProducerIndex, TwoPartReading,
+        };
         let mut ledger = ContainmentLedger::new();
-        let producers = ProducerIndex::build(std::iter::empty(), None);
+        let producers = ProducerIndex::build(std::iter::empty(), &TwoPartReading::SchemaTable);
         ledger.add_model("u", &[], &[], false, &producers);
         let compile_origin: BTreeSet<String> = ["g".to_string()].into_iter().collect();
         let decision = |blocked_by: &[&str], fail_closed| ContainmentDecision {
