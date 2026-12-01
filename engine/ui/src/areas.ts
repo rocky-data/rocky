@@ -4,7 +4,7 @@
  * An area either opens a screen that exists or is disabled with its reason.
  * No route was renamed for the sidebar: deep links, the link helpers in
  * `router.ts` and the docs' screenshot script all navigate by address. Catalog,
- * Runs and Quality came later, each with a lane of its own.
+ * Runs, Quality and Settings came later, each with a lane of its own.
  */
 
 import type { ComponentType, SVGProps } from "react";
@@ -130,15 +130,15 @@ export const AREAS: readonly Area[] = [
     id: "settings",
     label: "Settings",
     icon: Cog6ToothIcon,
-    kind: "disabled",
-    reason: "No page yet. The engine serves them at /api/v1/settings.",
+    kind: "link",
+    href: `${UI_BASE}/settings`,
   },
 ];
 
 /**
  * The sidebar's sections, in order. Each lists only areas that open a screen
  * today: a group never holds a disabled area, so no entry is a dead link.
- * Settings has no screen, so it has no group; it stays under "No page yet".
+ * Settings is in its own group, last, apart from the work and the data.
  */
 export const AREA_GROUPS: readonly {
   readonly id: string;
@@ -148,6 +148,7 @@ export const AREA_GROUPS: readonly {
   { id: "work", label: "Work", areas: ["needs-you", "review"] },
   { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "quality", "products"] },
   { id: "govern", label: "Govern", areas: ["governance"] },
+  { id: "system", label: "System", areas: ["settings"] },
 ];
 
 /** The disclosure that folds the areas that open nothing yet. */
@@ -155,13 +156,13 @@ export const NOT_YET_HEADING = "No page yet";
 
 /**
  * Whether an area's screen carries its own tab bar. Governance does: its
- * Scorecard, Custody and Audit tabs; Quality does too: Tests and Freshness.
- * There the tab is the current page, and
+ * Scorecard, Custody and Audit tabs; Quality does too: Tests and Freshness;
+ * and Settings, with its four. There the tab is the current page, and
  * the sidebar entry is only the current section — two `aria-current="page"`
  * marks on one page would tell a screen reader two different things are it.
  */
 export function areaHasTabs(id: AreaId): boolean {
-  if (id === "quality") return true;
+  if (id === "quality" || id === "settings") return true;
   return GOVERNOR_TABS.filter((tab) => tab.area === id).length > 1;
 }
 
@@ -183,6 +184,8 @@ export function areaFromPath(pathname: string): AreaId {
       return "runs";
     case "quality":
       return "quality";
+    case "settings":
+      return "settings";
     case "governor":
       return governorAreaOf(governorTabFromSegment(segmentsFromPath(pathname)[1]));
   }

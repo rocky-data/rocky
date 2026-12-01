@@ -229,16 +229,16 @@ describe("App", () => {
     }
   });
 
-  it("renders the thirteen areas: eight links, five disabled with their reasons", () => {
+  it("renders the thirteen areas: nine links, four disabled with their reasons", () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
     const nav = liveAreasNav();
-    // Eight that open a screen, then the five that do not, folded under one
+    // Nine that open a screen, then the four that do not, folded under one
     // disclosure. Queried as its own element, not as page text, so the test
     // fails if the summary goes and only a reason still names it.
     const later = within(nav).getByText(NOT_YET_HEADING, { selector: "span" }).closest("summary");
     expect(later).not.toBeNull();
-    // Folded by default: the eight real areas own the rail.
+    // Folded by default: the nine real areas own the rail.
     expect(later?.closest("details")).not.toHaveAttribute("open");
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Inbox",
@@ -249,9 +249,10 @@ describe("App", () => {
       "Quality",
       "Data products",
       "Oversight",
+      "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(5);
+    expect(disabled).toHaveLength(4);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
     expect(within(nav).getByText("No page of its own yet. The schedule status is on Project.")).toBeInTheDocument();
@@ -271,7 +272,7 @@ describe("App", () => {
       });
     }
 
-    it("groups the links as Work, Data and Govern, in that order", () => {
+    it("groups the links as Work, Data, Govern and System, in that order", () => {
       window.history.pushState(null, "", "/ui/estate");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const found = groups();
@@ -279,11 +280,10 @@ describe("App", () => {
         ["Work", ["Inbox", "Changes"]],
         ["Data", ["Project", "Catalog", "Runs", "Quality", "Data products"]],
         ["Govern", ["Oversight"]],
+        ["System", ["Settings"]],
       ]);
       // Each list is named by its own heading.
       for (const group of found) expect(group.list).toBeTruthy();
-      // No Settings group: it has no screen, so no link.
-      expect(within(liveAreasNav()).queryByRole("link", { name: "Settings" })).toBeNull();
     });
 
     it("links only to routes that exist", () => {
@@ -301,6 +301,7 @@ describe("App", () => {
         "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
+        "/ui/settings",
       ]);
       for (const href of hrefs) {
         const area = AREAS.find((entry) => entry.kind === "link" && entry.href === href);
