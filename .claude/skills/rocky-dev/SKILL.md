@@ -73,6 +73,14 @@ When a change touches X, what else moves?
 | `rocky.toml` config schema | `engine/crates/rocky-core/src/config.rs` + `editors/vscode/schemas/rocky-config.schema.json` (for IDE autocompletion) |
 | Test fixture for dagster | `just regen-fixtures` (writes to `integrations/dagster/tests/fixtures_generated/` for drift detection) or `./scripts/regen_fixtures.sh --in-place` to promote to `fixtures/` (destructive) |
 
+## Install the leak check
+
+```bash
+just install-leak-hook
+```
+
+This installs only the commit-msg hook, once per clone; every worktree shares it. It refuses a commit whose message carries agent attribution, an agent session link or a local path, or whose author is an agent identity. Commit under the human owner's git identity: a squash merge credits every commit author as a co-author on public `main`.
+
 ## Optional: install local hooks
 
 ```bash
