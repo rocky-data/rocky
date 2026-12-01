@@ -604,7 +604,7 @@ Stamps live in the `IDEMPOTENCY_KEYS` redb table and replicate on tiered backend
 Skip rebuilding a transformation model when neither its logic nor its upstream data appears to have moved since the last successful build. Off unless you turn it on.
 
 :::caution[Best-effort, not a result-equivalence guarantee]
-Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, and `MAX(ts)` or rowcount movement for the upstream data. Any missing, unreadable or ambiguous input rebuilds. It stays off until you set `skip_unchanged = true` or pass `--skip-unchanged`.
+Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, and `MAX(ts)` or rowcount movement for the upstream data. Any missing, unreadable or ambiguous input rebuilds, as does a missing target table or an upstream model built since this model's last build. The [limits of the signals](/guides/skip-and-defer/#what-the-signals-miss) still apply. It stays off until you set `skip_unchanged = true` or pass `--skip-unchanged`.
 :::
 
 | Field | Type | Default | Description |
