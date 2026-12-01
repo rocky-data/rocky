@@ -42,7 +42,7 @@ skip_rowcount_fallback = true
 
 Rocky probes `MAX(<timestamp>)` only for an `incremental` model with a timestamp column. All five models here are `full_refresh`, so without the second line the staging models never skip, and nothing downstream skips.
 
-With it, Rocky compares the raw table's row count. That is a weaker signal: it can miss an `UPDATE` that keeps the count. `incremental` models with a `timestamp_column` do not need it.
+With it, Rocky compares the raw table's row count. That is a weaker signal: it can miss an `UPDATE` that keeps the count. It does not help an `incremental` model without a `lookback` that reads a raw table: that model [always builds](/guides/skip-and-defer/).
 
 ## Step 2: build once, then edit one model
 
