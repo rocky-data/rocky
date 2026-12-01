@@ -12944,6 +12944,28 @@ fn backfill_reuse_gates(cfg: &rocky_core::config::RockyConfig) -> (bool, bool) {
     (cfg.reuse.enabled, false)
 }
 
+/// The adapter a backfill applies on: the first transformation pipeline's
+/// target adapter, else the first replication pipeline's, else the adapter
+/// named `default` (the `--model` path's choice). `rocky backfill` reads its
+/// plan's two-part names for this same adapter (#2824).
+pub(crate) fn backfill_target_adapter(cfg: &rocky_core::config::RockyConfig) -> String {
+    use rocky_core::config::PipelineConfig;
+
+    cfg.pipelines
+        .values()
+        .find_map(|p| match p {
+            PipelineConfig::Transformation(t) => Some(t.target.adapter.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            cfg.pipelines.values().find_map(|p| match p {
+                PipelineConfig::Replication(r) => Some(r.target.adapter.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// Execute a supervised backfill over an explicit set of transformation
 /// models — the two-step `rocky apply <backfill-plan>` execution path.
 ///
@@ -13038,26 +13060,7 @@ pub(crate) async fn execute_backfill_set(
             );
 
             let adapter_registry = AdapterRegistry::from_config(rocky_cfg)?;
-            // Mirror the `--model` path: the first transformation pipeline's target
-            // adapter, falling back to the first replication pipeline's.
-            let target_adapter_name = rocky_cfg
-                .pipelines
-                .values()
-                .find_map(|p| match p {
-                    rocky_core::config::PipelineConfig::Transformation(t) => {
-                        Some(t.target.adapter.clone())
-                    }
-                    _ => None,
-                })
-                .or_else(|| {
-                    rocky_cfg.pipelines.values().find_map(|p| match p {
-                        rocky_core::config::PipelineConfig::Replication(r) => {
-                            Some(r.target.adapter.clone())
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| "default".to_string());
+            let target_adapter_name = backfill_target_adapter(rocky_cfg);
 
             let warehouse = adapter_registry.warehouse_adapter(&target_adapter_name)?;
             let state_store = Some(

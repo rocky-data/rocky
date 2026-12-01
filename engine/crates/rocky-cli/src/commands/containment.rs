@@ -459,8 +459,8 @@ pub(crate) struct LayerPlan {
     /// They can't be safely ordered, so the caller contains them (fail
     /// closed). Empty in the common acyclic case.
     pub cyclic: Vec<String>,
-    /// `(reader, producer)` bare-read edges skipped because each would close a
-    /// cycle over the edges already placed. Sorted. The reader is still
+    /// `(reader, producer)` bare-read or `catalog.table` edges skipped because
+    /// each would close a cycle over the edges already placed. Sorted. The reader is still
     /// withheld when the producer is poisoned before it runs.
     pub skipped_bare_edges: Vec<(String, String)>,
     /// `(a, b)` pairs, `a < b`, where each model bare-reads the other's table.
@@ -785,7 +785,7 @@ impl ContainmentLedger {
 /// Whether `from` depends, directly or transitively, on `to` over
 /// `depends_on`. The visited set keeps the walk finite when the graph already
 /// holds a cycle of declared or qualified edges.
-fn reaches(
+pub(crate) fn reaches(
     depends_on: &std::collections::BTreeMap<String, BTreeSet<String>>,
     from: &str,
     to: &str,
