@@ -506,16 +506,21 @@ fn compute_closure(
 /// plane's edge set, resolved against the produced-target index. Ref-declared
 /// dependencies are NOT included (the semantic graph already carries them).
 fn physical_reader_edges(compiled: &CompileResult) -> Vec<(String, Vec<String>)> {
-    use crate::commands::containment::{ProducerIndex, ReadResolution};
+    use crate::commands::containment::ProducerIndex;
 
-    let producers = ProducerIndex::build(compiled.project.models.iter().map(|m| {
-        (
-            m.config.name.as_str(),
-            m.config.target.catalog.as_str(),
-            m.config.target.schema.as_str(),
-            m.config.target.table.as_str(),
-        )
-    }));
+    // No warehouse adapter here, so no default catalog: a
+    // `<default catalog>.table` read of a catalogless target stays unmatched.
+    let producers = ProducerIndex::build(
+        compiled.project.models.iter().map(|m| {
+            (
+                m.config.name.as_str(),
+                m.config.target.catalog.as_str(),
+                m.config.target.schema.as_str(),
+                m.config.target.table.as_str(),
+            )
+        }),
+        None,
+    );
 
     compiled
         .project
@@ -529,11 +534,9 @@ fn physical_reader_edges(compiled: &CompileResult) -> Vec<(String, Vec<String>)>
             let mut read_producers: Vec<String> = Vec::new();
             for read in lineage.source_tables {
                 let read = read.name.to_lowercase();
-                if let ReadResolution::Edges(edge_producers) = producers.resolve(&read) {
-                    for producer in edge_producers {
-                        if producer != m.config.name {
-                            read_producers.push(producer);
-                        }
+                for producer in producers.resolve(&read).candidates() {
+                    if *producer != m.config.name {
+                        read_producers.push(producer.clone());
                     }
                 }
             }
@@ -892,6 +895,42 @@ mod tests {
             "physical reader must be layered after its producer: {layers:?}"
         );
         assert!(layer_of("d") < layer_of("e"));
+    }
+
+    /// #2824: a reader that names a seed's target as `catalog.table` joins the
+    /// closure, also when another model matches the same read as
+    /// `schema.table`.
+    #[test]
+    fn closure_includes_catalog_table_readers() {
+        use rocky_compiler::compile::{self, CompilerConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, sql: &str, catalog: &str, schema: &str, table: &str| {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                     [target]\ncatalog = \"{catalog}\"\nschema = \"{schema}\"\n\
+                     table = \"{table}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("a", "SELECT 1 AS id", "c2", "main", "t");
+        write("d", "SELECT id FROM c2.t", "c", "s", "d_tbl");
+        write("other", "SELECT 1 AS id", "z", "c2", "t");
+
+        let config = CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let compiled = compile::compile(&config).unwrap();
+
+        for seed in ["a", "other"] {
+            let closure = compute_closure(&[seed.to_string()], &compiled, true);
+            assert!(closure.contains("d"), "seed {seed}: {closure:?}");
+        }
     }
 
     /// Ordering is dependency-first and drops out-of-closure upstreams.

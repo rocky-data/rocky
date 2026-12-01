@@ -58,17 +58,19 @@
 //! policy as the fail-fast physical-read derivation
 //! (`rocky_core::physical_edges`). When two models bare-read each other's
 //! tables, both directions are dropped, because neither guess outranks the
-//! other. A dropped edge stays in the containment closure, so a producer that
-//! is already failed (a compile failure) still withholds its bare reader. What
-//! it no longer guarantees is the order: the bare reader can run before, or in
-//! the same layer as, the producer it reads.
+//! other. The `catalog.table` reading of a two-part read (#2824) is a guess of
+//! the same strength and follows the same policy. A dropped edge stays in the
+//! containment closure, so a producer that is already failed (a compile
+//! failure) still withholds its bare reader. What it no longer guarantees is
+//! the order: the bare reader can run before, or in the same layer as, the
+//! producer it reads.
 //!
 //! # Guarantee scope
 //!
 //! Failure containment is **guaranteed** for dependencies declared with
 //! `depends_on` in a model's sidecar — Rocky has no `ref()`; that is dbt's, and
 //! only the dbt importer parses it — and for physical reads Rocky can
-//! statically resolve — 2-part `schema.table`,
+//! statically resolve — 2-part `schema.table` or `catalog.table`,
 //! 3-part `catalog.schema.table`, quoted or unquoted. Those are folded into both
 //! the closure and the execution ordering, so a downstream of a failure is never
 //! built on its stale/missing output.
@@ -92,12 +94,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Index of every model's produced target, for resolving a physical `FROM` /
 /// `JOIN` read back to the model that produces that table.
 ///
-/// Three lookups mirror how a physical read can be written:
+/// Four lookups mirror how a physical read can be written:
 /// - `by_full` — an explicit 3-part `catalog.schema.table` read matches a
 ///   producer's full target exactly.
 /// - `by_schema_table` — a 2-part `schema.table` read omits the catalog; it
 ///   matches producers on `(schema, table)`. More than one producer (across
 ///   catalogs) sharing that `(schema, table)` is *ambiguous* → fail closed.
+/// - `by_catalog_table` — the other reading of a 2-part read. DuckDB also binds
+///   `x.table` as `catalog.table`, in that catalog's default schema (#2824).
+///   Rocky does not model which schema that is, so every schema of the catalog
+///   matches. See [`ReadResolution::CatalogTable`].
 /// - `by_table` — a bare 1-part read (`orders_current`) resolved via the
 ///   session default schema. We do NOT model per-dialect `search_path`
 ///   precisely (getting it wrong is the unsound direction); instead a bare read
@@ -111,6 +117,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) struct ProducerIndex {
     by_full: HashMap<(String, String, String), Vec<String>>,
     by_schema_table: HashMap<(String, String), Vec<String>>,
+    by_catalog_table: HashMap<(String, String), Vec<String>>,
     by_table: HashMap<String, Vec<String>>,
 }
 
@@ -122,6 +129,17 @@ pub(crate) enum ReadResolution {
     /// for a bare 1-part read that collides with a producer target table across
     /// schemas.
     Edges(Vec<String>),
+    /// A 2-part read that matches a producer as `catalog.table` (#2824). Every
+    /// candidate is a containment edge. With more than one candidate the read
+    /// also cannot be attributed, so the reader fails closed as well.
+    CatalogTable {
+        /// The one producer the read matches as `schema.table`, when exactly
+        /// one does. Its edge is ordered like any qualified read.
+        schema_edge: Option<String>,
+        /// Every other candidate. Never empty. These edges order the run like
+        /// bare reads: one that would close a cycle is left out of the order.
+        other_edges: Vec<String>,
+    },
     /// A qualified (2/3-part) read matching more than one produced target
     /// (multi-catalog collision), or an un-canonicalizable identity — cannot be
     /// attributed, so the reader fails closed.
@@ -131,21 +149,59 @@ pub(crate) enum ReadResolution {
     External,
 }
 
+impl ReadResolution {
+    /// Every producer the read may bind to. Empty for a read that is external,
+    /// or ambiguous without a known candidate set.
+    pub(crate) fn candidates(&self) -> Vec<&String> {
+        match self {
+            Self::Edges(models) => models.iter().collect(),
+            Self::CatalogTable {
+                schema_edge,
+                other_edges,
+            } => schema_edge.iter().chain(other_edges).collect(),
+            Self::Ambiguous | Self::External => Vec::new(),
+        }
+    }
+
+    /// Whether the read cannot be attributed, so its reader fails closed. A
+    /// bare read with several candidates is not ambiguous in this sense.
+    pub(crate) fn is_ambiguous(&self) -> bool {
+        match self {
+            Self::Ambiguous => true,
+            Self::CatalogTable { .. } => self.candidates().len() > 1,
+            Self::Edges(_) | Self::External => false,
+        }
+    }
+}
+
 impl ProducerIndex {
     /// Build from `(model_name, catalog, schema, table)` tuples.
-    pub(crate) fn build<'a, I>(models: I) -> Self
+    ///
+    /// `default_catalog` is where the run's warehouse puts a target with an
+    /// empty catalog (`WarehouseAdapter::default_catalog`), or `None` when it
+    /// cannot say. It lets a `<default catalog>.table` read match such a target.
+    pub(crate) fn build<'a, I>(models: I, default_catalog: Option<&str>) -> Self
     where
         I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
     {
         let mut by_full: HashMap<(String, String, String), Vec<String>> = HashMap::new();
         let mut by_schema_table: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut by_catalog_table: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut by_table: HashMap<String, Vec<String>> = HashMap::new();
+        let default_catalog = default_catalog.unwrap_or_default().to_lowercase();
         for (name, catalog, schema, table) in models {
             let (c, s, t) = (
                 catalog.to_lowercase(),
                 schema.to_lowercase(),
                 table.to_lowercase(),
             );
+            let read_catalog = if c.is_empty() { &default_catalog } else { &c };
+            if !read_catalog.is_empty() {
+                by_catalog_table
+                    .entry((read_catalog.clone(), t.clone()))
+                    .or_default()
+                    .push(name.to_string());
+            }
             by_full
                 .entry((c, s.clone(), t.clone()))
                 .or_default()
@@ -159,6 +215,7 @@ impl ProducerIndex {
         Self {
             by_full,
             by_schema_table,
+            by_catalog_table,
             by_table,
         }
     }
@@ -178,7 +235,9 @@ impl ProducerIndex {
     /// (`by_table`): a caller-known model name is skipped upstream (it is a
     /// `ref()` edge), so a bare read that reaches here and matches a producer's
     /// target table is a candidate edge to that producer. A qualified read
-    /// (2/3-part) resolves uniquely or is [`ReadResolution::Ambiguous`]; a read
+    /// (2/3-part) resolves uniquely or is [`ReadResolution::Ambiguous`], except
+    /// that a 2-part read matching a producer as `catalog.table` is
+    /// [`ReadResolution::CatalogTable`]; a read
     /// with more than three parts is out of range → [`ReadResolution::External`].
     pub(crate) fn resolve(&self, read: &str) -> ReadResolution {
         let Some(parts) = canonicalize_identifier(read) else {
@@ -194,9 +253,7 @@ impl ProducerIndex {
                 schema.clone(),
                 table.clone(),
             ))),
-            [schema, table] => {
-                Self::qualified(self.by_schema_table.get(&(schema.clone(), table.clone())))
-            }
+            [qualifier, table] => self.two_part(qualifier, table),
             // Bare read: every producer whose target table matches is a
             // candidate — contain iff at least one is poisoned. No match ⇒
             // genuinely external ⇒ build (no over-containment).
@@ -205,6 +262,35 @@ impl ProducerIndex {
                 Some(candidates) => ReadResolution::Edges(candidates.clone()),
             },
             _ => ReadResolution::External,
+        }
+    }
+
+    /// Resolve a 2-part read, which is `schema.table` or `catalog.table`
+    /// (#2824). Without a `catalog.table` match it is a plain qualified read.
+    fn two_part(&self, qualifier: &str, table: &str) -> ReadResolution {
+        let key = (qualifier.to_string(), table.to_string());
+        let by_schema = self.by_schema_table.get(&key);
+        let mut other_edges: Vec<String> = self
+            .by_catalog_table
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|model| !by_schema.is_some_and(|s| s.contains(model)))
+            .cloned()
+            .collect();
+        if other_edges.is_empty() {
+            return Self::qualified(by_schema);
+        }
+        let schema_edge = match by_schema.map(Vec::as_slice) {
+            Some([one]) => Some(one.clone()),
+            several => {
+                other_edges.extend(several.into_iter().flatten().cloned());
+                None
+            }
+        };
+        ReadResolution::CatalogTable {
+            schema_edge,
+            other_edges,
         }
     }
 
@@ -287,8 +373,9 @@ fn canonicalize_identifier(read: &str) -> Option<Vec<String>> {
 pub(crate) struct ContainmentLedger {
     /// `model name → its containment upstreams` (ref-deps ∪ physical edges).
     upstreams: HashMap<String, Vec<String>>,
-    /// `model name → the upstreams it reaches ONLY by a bare (1-part) read` —
-    /// not by a declared dependency and not by a qualified read. A subset of
+    /// `model name → the upstreams it reaches ONLY by a bare (1-part) read or
+    /// by the `catalog.table` reading of a 2-part read` — not by a declared
+    /// dependency and not by another qualified read. A subset of
     /// `upstreams`. [`Self::augmented_layers`] may drop these from the
     /// ordering when they close a cycle; the closure keeps them.
     bare_upstreams: HashMap<String, BTreeSet<String>>,
@@ -366,9 +453,10 @@ impl ContainmentLedger {
     ) {
         self.known.insert(name.to_string());
         let mut ups: BTreeSet<String> = ref_deps.iter().cloned().collect();
-        // Upstreams reached by a bare (1-part) read. Those also reached by a
+        // Upstreams reached by a guess: a bare (1-part) read, or the
+        // `catalog.table` reading of a 2-part read. Those also reached by a
         // declared dependency or a qualified read are removed below: only a
-        // bare-only edge is a guess the ordering may drop.
+        // guess-only edge is one the ordering may drop.
         let mut bare: BTreeSet<String> = BTreeSet::new();
         let mut strong: BTreeSet<String> = ref_deps.iter().cloned().collect();
         // A read set we cannot fully enumerate cannot prove disjointness.
@@ -388,7 +476,12 @@ impl ContainmentLedger {
             if ref_deps.iter().any(|d| d == read) {
                 continue;
             }
-            match producers.resolve(read) {
+            let resolution = producers.resolve(read);
+            if resolution.is_ambiguous() {
+                uncertain = true;
+                ambiguous.insert(read.clone());
+            }
+            match resolution {
                 // A physical read of one-or-more producers' target(s). Each is a
                 // candidate edge (self-reads excluded); the model is blocked iff
                 // at least one candidate is poisoned.
@@ -405,13 +498,24 @@ impl ContainmentLedger {
                         }
                     }
                 }
-                // Cannot attribute the read to a bounded producer set — fail closed.
-                ReadResolution::Ambiguous => {
-                    uncertain = true;
-                    ambiguous.insert(read.clone());
+                // Edges to every candidate, so no reading loses its order or
+                // its block (#2824).
+                ReadResolution::CatalogTable {
+                    schema_edge,
+                    other_edges,
+                } => {
+                    for producer in schema_edge.into_iter().filter(|p| p != name) {
+                        strong.insert(producer.clone());
+                        ups.insert(producer);
+                    }
+                    for producer in other_edges.into_iter().filter(|p| p != name) {
+                        bare.insert(producer.clone());
+                        ups.insert(producer);
+                    }
                 }
-                // Genuinely external — a run failure cannot make it stale.
-                ReadResolution::External => {}
+                // Ambiguous: no bounded producer set (marked uncertain above).
+                // External: a run failure cannot make it stale.
+                ReadResolution::Ambiguous | ReadResolution::External => {}
             }
         }
         self.upstreams
@@ -516,8 +620,9 @@ impl ContainmentLedger {
     /// barrier, every prior failure is poisoned before the next layer is
     /// evaluated.
     ///
-    /// **Bare edge closing a cycle → dropped from the ordering.** Declared and
-    /// qualified edges are placed first. Then, if two models bare-read each
+    /// **Bare edge closing a cycle → dropped from the ordering.** "Bare" here
+    /// includes the `catalog.table` reading of a 2-part read. Declared and
+    /// other qualified edges are placed first. Then, if two models bare-read each
     /// other's tables, both directions are dropped
     /// ([`LayerPlan::mutual_bare_pairs`]). Each remaining bare-only edge is
     /// added in sorted `(reader, producer)` order, and skipped
@@ -690,7 +795,7 @@ mod tests {
         models: &[(&str, &[&str], &[&str], bool)],
         producers: &[(&str, &str, &str, &str)],
     ) -> ContainmentLedger {
-        let index = ProducerIndex::build(producers.iter().copied());
+        let index = ProducerIndex::build(producers.iter().copied(), None);
         let mut led = ContainmentLedger::new();
         for (name, deps, reads, complete) in models {
             let deps: Vec<String> = deps.iter().copied().map(String::from).collect();
@@ -1000,6 +1105,127 @@ mod tests {
             .evaluate("reader")
             .expect("ambiguous read ⇒ fail closed");
         assert!(dec.fail_closed);
+    }
+
+    /// #2824: a 2-part read that only matches as `catalog.table` is an edge:
+    /// contained by the producer itself, and ordered after it.
+    #[test]
+    fn catalog_table_read_of_failed_producer_is_contained() {
+        let mut led = ledger(
+            &[
+                ("bad", &[], &[], true),
+                ("reader", &[], &["c2.bad"], true),
+                ("other", &[], &[], true),
+            ],
+            &[("bad", "c2", "main", "bad")],
+        );
+        let plan = led.augmented_layers();
+        assert!(layer_of(&plan, "reader") > layer_of(&plan, "bad"));
+        led.poison("other");
+        assert!(
+            led.evaluate("reader").is_none(),
+            "one candidate is not ambiguous"
+        );
+        led.poison("bad");
+        let dec = led.evaluate("reader").expect("reads failed `bad`");
+        assert!(!dec.fail_closed);
+        assert_eq!(dec.blocked_by, vec!["bad".to_string()]);
+    }
+
+    /// #2824: a read that matches one producer as `schema.table` and another
+    /// as `catalog.table` fails closed, and keeps both edges and their order.
+    #[test]
+    fn schema_and_catalog_match_fails_closed_and_keeps_both_edges() {
+        let build = || {
+            ledger(
+                &[
+                    ("by_catalog", &[], &[], true),
+                    ("by_schema", &[], &[], true),
+                    ("reader", &[], &["a.t"], true),
+                    ("unrelated", &[], &[], true),
+                ],
+                &[
+                    ("by_catalog", "a", "main", "t"),
+                    ("by_schema", "z", "a", "t"),
+                ],
+            )
+        };
+        let plan = build().augmented_layers();
+        for producer in ["by_catalog", "by_schema"] {
+            assert!(layer_of(&plan, "reader") > layer_of(&plan, producer));
+            let mut led = build();
+            led.poison(producer);
+            let dec = led.evaluate("reader").expect("a candidate failed");
+            assert_eq!(dec.blocked_by, vec![producer.to_string()]);
+        }
+        let mut led = build();
+        led.poison("unrelated");
+        assert!(led.evaluate("reader").expect("ambiguous").fail_closed);
+        assert_eq!(
+            led.uncertain_reads("reader"),
+            "its read(s) a.t cannot be matched to one model"
+        );
+    }
+
+    /// #2824: the catalog's default schema is not modelled, so two schemas of
+    /// one catalog are two candidates.
+    #[test]
+    fn two_schemas_of_one_catalog_fail_closed() {
+        let mut led = ledger(
+            &[
+                ("p1", &[], &[], true),
+                ("p2", &[], &[], true),
+                ("reader", &[], &["c2.t"], true),
+            ],
+            &[("p1", "c2", "main", "t"), ("p2", "c2", "other", "t")],
+        );
+        let plan = led.augmented_layers();
+        assert!(layer_of(&plan, "reader") > layer_of(&plan, "p1"));
+        assert!(layer_of(&plan, "reader") > layer_of(&plan, "p2"));
+        led.poison("something");
+        assert!(led.evaluate("reader").expect("ambiguous").fail_closed);
+    }
+
+    /// A producer that matches both readings (`main.main.t`) is one candidate.
+    #[test]
+    fn one_producer_matching_both_readings_is_not_ambiguous() {
+        let mut led = ledger(
+            &[("p", &[], &[], true), ("reader", &[], &["main.t"], true)],
+            &[("p", "main", "main", "t")],
+        );
+        led.poison("unrelated");
+        assert!(led.evaluate("reader").is_none());
+    }
+
+    /// #2824: a target with no catalog lives in the run's default catalog.
+    #[test]
+    fn default_catalog_table_matches_a_catalogless_target() {
+        let producers = [("bad", "", "main", "bad")];
+        let with = ProducerIndex::build(producers, Some("Warehouse"));
+        assert_eq!(with.resolve("warehouse.bad").candidates(), ["bad"]);
+        let without = ProducerIndex::build(producers, None);
+        assert!(matches!(
+            without.resolve("warehouse.bad"),
+            ReadResolution::External
+        ));
+    }
+
+    /// #2824: the `catalog.table` reading never turns a runnable project into
+    /// a `<cycle>`: an edge that would close one is left out of the order.
+    #[test]
+    fn catalog_table_edge_closing_a_cycle_is_skipped() {
+        let mut led = ledger(
+            &[("A", &["B"], &[], true), ("B", &[], &["c2.a"], true)],
+            &[("A", "c2", "main", "a")],
+        );
+        let plan = led.augmented_layers();
+        assert!(plan.cyclic.is_empty(), "{:?}", plan.cyclic);
+        assert_eq!(
+            plan.skipped_bare_edges,
+            vec![("B".to_string(), "A".to_string())]
+        );
+        led.seed_failed(["A".to_string()]);
+        assert!(led.evaluate("B").is_some(), "the closure keeps the edge");
     }
 
     /// The fail-closed message names why: the ambiguous reads, or a read set
