@@ -1,4 +1,5 @@
----title: Failure modes
+---
+title: Failure modes
 description: The nine ways a Rocky pipeline fails, and the recovery steps for each one
 sidebar:
   order: 2
