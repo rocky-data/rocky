@@ -168,8 +168,8 @@ function UnfreezeRow({
  * and a scope, and lift a freeze in force. Each runs `rocky policy freeze` or
  * `rocky policy unfreeze` on the server. Both are refused (409) while a run,
  * apply or approve is in progress, so retry once it finishes; to stop a
- * running run, use Cancel on that job. The ledger row names the server's principal id, not the
- * person at the page, and does not say the freeze came from the browser.
+ * running run, use Cancel on that job. The ledger row reads `unnamed`: the job drops the server's
+ * principal id. The row does not say the freeze came from the browser.
  */
 export function FreezeControls({
   freezes,
@@ -199,7 +199,7 @@ export function FreezeControls({
       <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">Change freeze</h3>
       <p className="text-xs text-zinc-600 dark:text-zinc-300">
         A change freeze blocks the matching actions until you lift it. It runs{" "}
-        <code>rocky policy freeze</code> on this server and records the server&apos;s actor id. The
+        <code>rocky policy freeze</code> on this server and records an <code>unnamed</code> actor. The
         audit log does not record that the change freeze came from the browser.
       </p>
       <div className="flex flex-wrap items-end gap-3">
