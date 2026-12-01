@@ -56368,6 +56368,9 @@ timestamp_column = "ts"
         /// The source `MAX(ts)` read before the copy answers with the same
         /// 503 once. Nothing was written.
         OnPreCopyRead,
+        /// The copy's `INSERT` runs, then answers with a 429 from the
+        /// connector's resend of a submit whose first attempt was unknown.
+        ResentWrite,
     }
 
     /// Runs every statement on DuckDB, and fails one call with a wrapped
@@ -56409,9 +56412,20 @@ timestamp_column = "ts"
             let stats = self.inner.execute_statement_with_stats(sql).await?;
             if sql.trim_start().starts_with("INSERT INTO") {
                 self.inserts.fetch_add(1, Ordering::SeqCst);
-                if matches!(self.mode, LostAnswer::OnWrite)
+                if matches!(self.mode, LostAnswer::OnWrite | LostAnswer::ResentWrite)
                     && !self.failed_once.swap(true, Ordering::SeqCst)
                 {
+                    if matches!(self.mode, LostAnswer::ResentWrite) {
+                        use rocky_snowflake::connector::ConnectorError as E;
+                        return Err(rocky_core::traits::AdapterError::new(
+                            E::ResentAfterUnknown {
+                                last: Box::new(E::ApiError {
+                                    status: 429,
+                                    body: "Too Many Requests".into(),
+                                }),
+                            },
+                        ));
+                    }
                     return Err(lost_503());
                 }
             }
@@ -56570,6 +56584,20 @@ timestamp_column = "ts"
             "{}",
             entry.error
         );
+    }
+
+    /// #2816: the same lost write, where the connector resent the submit and
+    /// returned the resend's 429. A 429 alone reads as "did not apply", so
+    /// the table was run again.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_copy_resent_after_an_unknown_submit_is_not_run_again() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::ResentWrite).await;
+        assert_eq!(inserts, 1, "the table must not be run twice");
+        assert_eq!(rows, "2", "the delta must be applied once");
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(entry.error.contains("429"), "{}", entry.error);
     }
 
     /// #2800, the known-safe side: the same 503 on a read before the write

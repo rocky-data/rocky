@@ -937,6 +937,7 @@ impl From<&rocky_databricks::connector::ConnectorError> for FailureKind {
             // as `QueryRejected` (the closest "warehouse handed back
             // something we can't use" bucket).
             E::NoArrowChunks { .. } | E::Arrow(_) => FailureKind::QueryRejected,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -970,6 +971,7 @@ impl From<&rocky_snowflake::connector::ConnectorError> for FailureKind {
             E::CircuitBreakerOpen { .. } => FailureKind::QuotaExceeded,
             E::RetryBudgetExhausted { .. } => FailureKind::QuotaExceeded,
             E::IncompleteResult { .. } => FailureKind::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1064,6 +1066,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
             }
             E::RetryBudgetExhausted { .. } => Self::QuotaExceeded,
             E::StorageRead(_) => Self::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1078,7 +1081,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
 /// of the Fivetran `FailedSourceOutput.cooldown_seconds` path.
 fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -> Option<u64> {
     use rocky_databricks::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1088,7 +1091,7 @@ fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -
 
 fn cooldown_from_snowflake(err: &rocky_snowflake::connector::ConnectorError) -> Option<u64> {
     use rocky_snowflake::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1270,62 +1273,18 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
 /// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
 /// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
 /// otherwise.
-///
-/// A transport error (`Http`) that failed to connect never reached the
-/// warehouse. Any other one (a read timeout, a reset, a body that did not
-/// decode) may follow a submit the warehouse accepted.
 fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
     if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
-        use rocky_databricks::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            // Follows a transient error the warehouse may have accepted.
-            E::RetryBudgetExhausted { .. } => true,
-            // The statement ran (or is in a state Rocky does not know), and
-            // its result could not be read.
-            E::UnexpectedState { .. } | E::NoArrowChunks { .. } | E::Arrow(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_)
-            | E::StatementFailed { .. }
-            | E::Canceled { .. }
-            | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_snowflake::connector::ConnectorError>() {
-        use rocky_snowflake::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            E::RetryBudgetExhausted { .. } => true,
-            // Built only after the statement ended with a success code, so a
-            // write it made is applied; only the result read fell short.
-            E::IncompleteResult { .. } => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_) | E::StatementFailed { .. } | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
-        use rocky_bigquery::connector::BigQueryError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => !matches!(
-                status
-                    .split_whitespace()
-                    .next()
-                    .and_then(|code| code.parse::<u16>().ok()),
-                Some(0..=499)
-            ),
-            E::RetryBudgetExhausted { .. } => true,
-            E::StorageRead(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } | E::NoJobReference | E::ResultLost { .. } => {
-                true
-            }
-            E::Auth(_) | E::TableNotFound { .. } | E::JobError { .. } | E::LoadJobError { .. } => {
-                false
-            }
-        });
+        return Some(e.outcome_unknown());
     }
+    // A transport error that failed to connect never reached Trino. The
+    // client does not send a Trino submit again.
     if let Some(e) = cause.downcast_ref::<rocky_trino::connector::TrinoError>() {
         use rocky_trino::connector::TrinoError as E;
         return Some(match e {
@@ -1396,10 +1355,10 @@ pub fn classify_adapter_error_with_cooldown(
 fn api_status_from_cause(cause: &(dyn std::error::Error + 'static)) -> Option<u16> {
     use rocky_databricks::connector::ConnectorError as Dbx;
     use rocky_snowflake::connector::ConnectorError as Sf;
-    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>() {
+    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>().map(Dbx::last_attempt) {
         return Some(*status);
     }
-    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>() {
+    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>().map(Sf::last_attempt) {
         return Some(*status);
     }
     None
