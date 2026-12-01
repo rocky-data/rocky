@@ -2252,6 +2252,7 @@ pub(crate) mod tests {
     ) -> ModelExecution {
         let now = Utc.with_ymd_and_hms(2026, 4, 21, 12, 0, 0).unwrap();
         ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             upstream_reads: None,
             model_name: name.to_string(),

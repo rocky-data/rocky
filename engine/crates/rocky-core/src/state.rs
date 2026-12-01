@@ -3486,6 +3486,21 @@ pub struct ModelExecution {
         deserialize_with = "deserialize_upstream_reads_lenient"
     )]
     pub upstream_reads: Option<UpstreamReads>,
+
+    // --- Pointer reuse (no schema bump) ------------------------------------
+    /// The run whose output this execution pointed the table at, when a
+    /// content-addressed model reused it instead of running its SQL. A reuse
+    /// is not a build: in the failing-tests gate of `rocky plan promote` it
+    /// never replaces a recorded failure and never keeps an older pass. No
+    /// branch run records one today, because `rocky run --branch` refuses a
+    /// selected content-addressed model.
+    ///
+    /// `None` for a build, and for a record written before this field.
+    /// Added without a schema bump, like [`Self::due_at`]. Omitted when
+    /// `None`, so the `ledger_record_serialization_pinned` golden stays
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
 }
 
 impl ModelExecution {
@@ -11973,6 +11988,7 @@ pub fn run_with_output_versions(
         models_executed: models
             .iter()
             .map(|(model, version)| ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: (*model).to_string(),
                 started_at: now,
@@ -13950,6 +13966,7 @@ mod tests {
     fn model_history_matching_filters_runs_before_the_cap() {
         let (store, _dir) = temp_store();
         let exec = |run: &str| ModelExecution {
+            reused_from_run_id: None,
             sql_hash: run.to_string(),
             ..model_execution("m")
         };
@@ -14401,6 +14418,7 @@ mod tests {
         let run = minimal_run_record(
             "run-001",
             vec![ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
                 started_at: Utc::now(),
@@ -14643,6 +14661,7 @@ mod tests {
         let base = Utc::now();
         let models: Vec<ModelExecution> = (0..40)
             .map(|i| ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: format!("model_{i:03}"),
                 started_at: base,
@@ -14948,6 +14967,7 @@ mod tests {
     /// A minimal `ModelExecution` for the named model.
     fn model_execution(model_name: &str) -> ModelExecution {
         ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: model_name.to_string(),
             started_at: Utc::now(),
@@ -15179,6 +15199,7 @@ mod tests {
             "run-001",
             vec![
                 ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
                     started_at: Utc::now(),
@@ -15208,6 +15229,7 @@ mod tests {
                     wait_for_upstream_ms: None,
                 },
                 ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "customers".to_string(),
                     started_at: Utc::now(),
@@ -15252,6 +15274,7 @@ mod tests {
             let run = minimal_run_record(
                 &format!("run-{i}"),
                 vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
                     started_at: Utc::now(),
@@ -15809,6 +15832,7 @@ mod tests {
     #[test]
     fn test_v11_model_execution_round_trips_recipe_identity() {
         let exec = ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),
             started_at: "2024-01-01T12:00:00Z".parse().unwrap(),
@@ -15872,6 +15896,7 @@ mod tests {
         let ts: chrono::DateTime<chrono::Utc> = "2024-01-01T12:00:00Z".parse().unwrap();
 
         let exec = ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),
             started_at: ts,
