@@ -1,4 +1,5 @@
----title: Verify a Run Without Rocky
+---
+title: Verify a Run Without Rocky
 description: Check what a Rocky run did with three general-purpose tools, a small redb reader, a SQL client, and a file hasher. You do not need the rocky binary.
 sidebar:
   order: 14

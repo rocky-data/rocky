@@ -121,6 +121,6 @@ A compile that reports error *diagnostics* is **not** an error envelope. It is a
 ## Related
 
 - [MCP Authoring](/concepts/mcp-authoring/): tool catalog, profiles, data egress.
-- [AI and Intent](/concepts/ai-intent/): the compile-verify loop.
+- [AI Features](/guides/ai-features/): the `rocky ai*` commands and their compile-verify loop.
 - [AI Commands](/reference/commands/ai/): the `rocky ai-*` verbs and `rocky mcp` flags.
 - [`[policy]` reference](/reference/configuration/#policy)
