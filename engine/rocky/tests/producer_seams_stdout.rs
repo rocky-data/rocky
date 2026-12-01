@@ -43,6 +43,7 @@ macro_rules! reference_bytes {
 
 fn exec(name: &str, start: chrono::DateTime<Utc>, dur_ms: i64) -> ModelExecution {
     ModelExecution {
+        reused_from_run_id: None,
         row_count: None,
         model_name: name.to_string(),
         started_at: start,
