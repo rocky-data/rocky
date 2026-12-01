@@ -351,6 +351,7 @@ publish-cli-demo demo:
 #
 # pre-commit: cargo fmt, ruff format, eslint, codegen drift (fast, per-subproject)
 # pre-push:   cargo clippy, ruff check (heavier, per-subproject)
+# commit-msg: the attribution and local-path leak check
 #
 # Skip all hooks: ROCKY_SKIP_HOOKS=1
 # Skip codegen only: ROCKY_SKIP_CODEGEN_HOOK=1
@@ -359,6 +360,12 @@ install-hooks:
     @echo "Installed hooksPath=.git-hooks"
     @echo "Hooks: pre-commit (fmt + codegen) and pre-push (clippy + ruff check)"
     @echo "Skip with ROCKY_SKIP_HOOKS=1 if needed."
+
+# Install only the commit-msg leak check (.git-hooks/commit-msg), not the other
+# hooks. It refuses agent attribution, agent session links, local paths and an
+# agent author identity. One install covers every worktree of the clone.
+install-leak-hook:
+    bash scripts/install-leak-hook.sh
 
 clean:
     cd engine && cargo clean

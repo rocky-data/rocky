@@ -13,12 +13,51 @@
 # It always exits 0: a failed install prints a warning, and the
 # fallback in AGENTS.md ("run the commands inside the justfile recipe
 # directly") still applies. It does not enable .git-hooks/: pre-push runs a
-# cold clippy build, which is too slow for an agent's `git push`.
+# cold clippy build, which is too slow for an agent's `git push`. It does
+# install the commit-msg leak check alone (scripts/install-leak-hook.sh).
+#
+# When git's author identity is an agent's, it sets the clone's identity to
+# the GitHub account `gh` is signed in as. A squash merge credits every commit
+# author as a co-author on public main, so agent-authored commits leak an
+# agent trailer (attribution-gate.yml refuses them).
 #
 # To bump a tool: change its version, download the x86_64 Linux tarball from
 # the URL below, take `sha256sum` of it, cross-check it against the
 # publisher's checksum file, and replace the SHA256 value.
 set -uo pipefail
+
+warn() { echo "setup-agent-tools: $*" >&2; }
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Runs on every platform, before the tool installs below.
+setup_git_leak_guards() {
+  if ! git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    return
+  fi
+  (cd "$REPO_ROOT" && bash scripts/install-leak-hook.sh) \
+    || warn "could not install the commit-msg leak check"
+
+  local ident
+  ident="$(git -C "$REPO_ROOT" var GIT_AUTHOR_IDENT 2>/dev/null || true)"
+  if ! printf '%s' "$ident" | grep -qiE 'claude|anthropic'; then
+    return
+  fi
+  local login id name
+  if command -v gh >/dev/null 2>&1 \
+    && login="$(gh api user --jq .login 2>/dev/null)" && [ -n "$login" ] \
+    && id="$(gh api user --jq .id 2>/dev/null)" && [ -n "$id" ]; then
+    name="$(gh api user --jq '.name // .login' 2>/dev/null)"
+    git -C "$REPO_ROOT" config user.name "${name:-$login}"
+    git -C "$REPO_ROOT" config user.email "${id}+${login}@users.noreply.github.com"
+    echo "setup-agent-tools: git identity set to the GitHub account $login"
+  else
+    warn "git author is an agent identity and gh cannot name the owner;"
+    warn "set git user.name and user.email to the owner's GitHub identity"
+    warn "before committing (attribution-gate.yml refuses agent authors)"
+  fi
+}
+setup_git_leak_guards
 
 # The pinned tarballs are x86_64 Linux builds.
 if [ "$(uname -sm)" != "Linux x86_64" ]; then
@@ -35,8 +74,6 @@ BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$BIN_DIR"
 CALLER_PATH="$PATH"
 export PATH="$BIN_DIR:$PATH"
-
-warn() { echo "setup-agent-tools: $*" >&2; }
 
 # install_tool NAME VERSION_CMD WANT URL SHA256 MEMBER
 install_tool() {

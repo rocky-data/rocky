@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+#
+# Rocky monorepo commit-msg hook: the local copy of the attribution gate.
+#
+# Refuses a commit when:
+#   - its message carries agent attribution, an agent session link or a
+#     private local path;
+#   - its author is an agent identity (a squash merge turns that author into
+#     a co-author trailer on public main);
+#   - a staged line adds the committer's real home directory.
+#
+# The message and author patterns live in scripts/attribution_gate.sh, which
+# attribution-gate.yml also runs, so the two cannot drift apart. This hook is
+# a fast first pass; attribution-gate.yml is the gate.
+#
+# Install it without turning on the other hooks (pre-push runs a cold clippy
+# build): `just install-leak-hook`.
+set -uo pipefail
+
+msg_file="${1:?commit-msg: git passes the message file as the first argument}"
+root="$(git rev-parse --show-toplevel)"
+gate="$root/scripts/attribution_gate.sh"
+
+if [[ ! -r "$gate" ]]; then
+    echo "commit-msg: scripts/attribution_gate.sh is missing on this branch; leak check skipped" >&2
+    exit 0
+fi
+
+# The real home directory as an escaped literal, e.g. /Users/alice/.
+# Placeholder paths in fixtures (/Users/me/...) never match it.
+home_re=""
+if [[ -n "${HOME:-}" && "$HOME" != "/" ]]; then
+    home_re="$(printf '%s/' "${HOME%/}" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+fi
+
+# `git var` prints "name <email> <epoch> <tz>"; keep "name <email>".
+author="$(git var GIT_AUTHOR_IDENT 2>/dev/null | sed -E 's/ [0-9]+ [-+][0-9]+$//')"
+
+failed=0
+if ! out="$(GATE_MODE=commit COMMITS_FILE="$msg_file" AUTHOR_IDENT="$author" \
+    EXTRA_PATTERN="$home_re" bash "$gate" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    failed=1
+fi
+
+if [[ -n "$home_re" ]]; then
+    hits="$(git diff --cached -U0 --no-color --no-ext-diff \
+        | grep -E '^\+' | grep -vE '^\+\+\+ ' | grep -nE -- "$home_re" || true)"
+    if [[ -n "$hits" ]]; then
+        echo "commit-msg: staged lines add your home directory:" >&2
+        printf '%s\n' "$hits" | sed 's/^/    /' >&2
+        echo "Use a placeholder path or a path relative to the repo." >&2
+        failed=1
+    fi
+fi
+
+if [[ "$failed" -ne 0 ]]; then
+    echo "commit-msg: commit refused." >&2
+    exit 1
+fi
+exit 0
