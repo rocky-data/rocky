@@ -11,6 +11,8 @@
 //!   an upstream Rocky model that was *skipped* (not built) this run, or a
 //!   raw source whose `MAX(ts)` (and, behind an opt-in, `COUNT(*)`) matches
 //!   the signature recorded on the prior build.
+//!   An `incremental` model without a `lookback` that reads a raw source is
+//!   never proven unchanged.
 //!
 //! # The load-bearing safety rule
 //!
@@ -389,6 +391,15 @@ impl<'a> SkipGate<'a> {
         prior: &ModelExecution,
         current_sigs: &[UpstreamSig],
     ) -> bool {
+        // An `incremental` model without a `lookback` that reads a raw source
+        // always builds (#2795): its target's watermark can sit below the
+        // source `MAX(ts)`, and a late row in that gap is loaded by a build
+        // while `MAX(ts)` and `COUNT(*)` both hold. A model that reads only
+        // project models still follows their verdicts, in the recursion below.
+        if !current_sigs.is_empty() && reads_above_own_watermark(&model.config.strategy) {
+            return false;
+        }
+
         // A declared dependency on something that is not a model of this
         // project — a seed or load pipeline the `--dag` graph resolved
         // (#2138) — carries no signature the gate can compare, and the
@@ -621,6 +632,24 @@ fn max_ts_is_sufficient(strategy: &rocky_core::models::StrategyConfig) -> bool {
             lookback: Some(_),
             ..
         }
+    )
+}
+
+/// Whether this strategy's build reads only the rows above the target's own
+/// `MAX(ts)`: an `incremental` model with no `lookback`. A `lookback` of `0`
+/// re-reads nothing, so it is no lookback here.
+///
+/// No raw-source signal proves such a model unchanged (#2795). Its target's
+/// watermark can sit below the source `MAX(ts)`, for example when the SQL
+/// filters or joins rows away, or when a `unique_key` upsert keeps the older
+/// of two rows for one key. A late row between the two changes the output
+/// while the source `MAX(ts)` and `COUNT(*)` stay put. The gate does not try
+/// to prove from the SQL that a model copies every row.
+fn reads_above_own_watermark(strategy: &rocky_core::models::StrategyConfig) -> bool {
+    matches!(
+        strategy,
+        rocky_core::models::StrategyConfig::Incremental { lookback, .. }
+            if lookback.is_none_or(|lb| lb.amount == 0)
     )
 }
 
@@ -922,6 +951,85 @@ mod tests {
             toml::from_str("type = \"incremental\"\ntimestamp_column = \"ts\"\n").unwrap();
         assert!(!max_ts_is_sufficient(&lookback));
         assert!(max_ts_is_sufficient(&plain));
+    }
+
+    /// #2795: only an `incremental` strategy with no `lookback` (or `0`) is
+    /// under the always-build rule. A real `lookback` keeps its own rule, and
+    /// no other strategy is touched.
+    #[test]
+    fn only_incremental_without_lookback_reads_above_its_own_watermark() {
+        let strategy = |toml_str: &str| -> rocky_core::models::StrategyConfig {
+            toml::from_str(toml_str).unwrap()
+        };
+        let incremental = "type = \"incremental\"\ntimestamp_column = \"ts\"\n";
+        for extra in [
+            "",
+            "lookback = \"0 days\"",
+            "unique_key = [\"id\"]",
+            "filter_column = \"ts\"",
+        ] {
+            assert!(
+                reads_above_own_watermark(&strategy(&format!("{incremental}{extra}"))),
+                "{extra}"
+            );
+        }
+        assert!(!reads_above_own_watermark(&strategy(&format!(
+            "{incremental}lookback = \"1 day\""
+        ))));
+        assert!(!reads_above_own_watermark(&strategy(
+            "type = \"full_refresh\""
+        )));
+    }
+
+    /// #2795, use site: the rule needs a raw source. The model builds when it
+    /// reads one, whatever its SQL, and follows the project-model verdicts
+    /// when it reads none.
+    #[test]
+    fn the_incremental_rule_needs_a_raw_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), "SELECT id, ts FROM raw.events").unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        let model = rocky_core::models::load_models_from_dir(tmp.path(), None)
+            .unwrap()
+            .remove(0);
+        let project = rocky_compiler::project::Project::from_models(vec![model.clone()]).unwrap();
+        let gate = SkipGate::new(
+            super::super::run::SkipGateConfig {
+                feature_enabled: true,
+                force_rebuild: false,
+                rowcount_fallback: true,
+                lag_tolerance_seconds: 0,
+                shadow_or_branch: false,
+                full_refresh: false,
+                tests_on_run: Default::default(),
+                test_batching: Default::default(),
+            },
+            &project,
+        );
+        let sig = serde_json::json!({
+            "upstream_key": "raw.events",
+            "max_ts": "2026-05-01T00:00:00Z",
+            "row_count": 10,
+        });
+        let prior: ModelExecution = serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-05-01T00:00:00Z",
+            "finished_at": "2026-05-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": [sig.clone()],
+        }))
+        .unwrap();
+        let current: UpstreamSig = serde_json::from_value(sig).unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &[]));
+        assert!(!gate.upstream_unchanged(&model, &prior, &[current]));
     }
 
     #[test]
