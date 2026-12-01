@@ -29,6 +29,7 @@ import { EstateScreen } from "./estate/EstateScreen";
 import { CatalogScreen } from "./data/CatalogScreen";
 import { QualityScreen } from "./data/QualityScreen";
 import { RunsScreen } from "./data/RunsScreen";
+import { SettingsScreen } from "./settings/SettingsScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { ReviewScreen } from "./review/ReviewScreen";
 import { laneFromPath, navigateTo, usePathname, type Lane } from "./router";
@@ -329,6 +330,7 @@ function LaneScreen({
   catalog,
   runs,
   quality,
+  settings,
 }: {
   lane: Lane;
   estate: ReactNode;
@@ -337,6 +339,7 @@ function LaneScreen({
   catalog: ReactNode;
   runs: ReactNode;
   quality: ReactNode;
+  settings: ReactNode;
 }) {
   switch (lane) {
     case "estate":
@@ -351,6 +354,8 @@ function LaneScreen({
       return <>{runs}</>;
     case "quality":
       return <>{quality}</>;
+    case "settings":
+      return <>{settings}</>;
   }
 }
 
@@ -466,9 +471,9 @@ function AreaLink({
 }
 
 /**
- * The thirteen areas: first the eight that open a screen, then the five that do
+ * The thirteen areas: first the nine that open a screen, then the four that do
  * not, folded under one "No page yet" disclosure (`NOT_YET_HEADING`). Six disabled rows with a
- * sentence each filled half the rail and pushed the five real areas into a
+ * sentence each once filled half the rail and pushed the five real areas into a
  * minority of it; folded, they cost one row, and each reason is one click
  * away. A disabled entry is not a link — no tab stop — and says so to
  * assistive technology. The disclosure is a native `<details>`: keyboard and
@@ -627,6 +632,7 @@ export function App({
   catalog,
   runs,
   quality,
+  settings,
   fetchMeta = fetchMetaFromEngine,
   fetchWaiting = fetchWaitingFromEngine,
   jobClient = defaultJobClient,
@@ -638,6 +644,7 @@ export function App({
   catalog?: ReactNode;
   runs?: ReactNode;
   quality?: ReactNode;
+  settings?: ReactNode;
   fetchMeta?: () => Promise<MetaOutput>;
   /** The sidebar's waiting count. Tests hand in a fake. */
   fetchWaiting?: () => Promise<Waiting>;
@@ -753,6 +760,7 @@ export function App({
                 catalog={catalog ?? <CatalogScreen />}
                 runs={runs ?? <RunsScreen />}
                 quality={quality ?? <QualityScreen />}
+                settings={settings ?? <SettingsScreen />}
               />
             )}
           </div>
