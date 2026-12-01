@@ -6082,13 +6082,15 @@ fn job_subprocess_command(
         cmd.env(DIFF_NO_LAZY_FETCH_ENV, "1");
         cmd.env(rocky_observe::traces::TRACE_DISABLE_ENV, "1");
     }
-    // An approval records the approver in the shared policy-decision ledger.
-    // The server's own `ROCKY_PRINCIPAL_ID` / `ROCKY_PRINCIPAL` name the
-    // operator who started `rocky serve`, not the person who clicked approve,
-    // so the child drops them: the row then reads `unnamed` over `http_api`,
-    // which is true, until named tokens can name the browser user.
+    // The server's own `ROCKY_PRINCIPAL_ID` names whoever started
+    // `rocky serve`, not the caller of this request, so no job child inherits
+    // it. Rows the child writes then read `unnamed`, which is true, until
+    // named tokens can name the caller. Scheduled and webhook runs are not
+    // HTTP jobs and still inherit it (`rocky_core::schedule::spawn`).
+    cmd.env_remove("ROCKY_PRINCIPAL_ID");
+    // `ROCKY_PRINCIPAL` is the class that policy evaluates, so removing it
+    // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
-        cmd.env_remove("ROCKY_PRINCIPAL_ID");
         cmd.env_remove("ROCKY_PRINCIPAL");
     }
     // The child runs in the project root: the directory of the bound
@@ -16946,6 +16948,51 @@ adapter = "db"
                 "http_api",
                 "{kind:?}"
             );
+        }
+    }
+
+    /// No HTTP job child inherits the server's `ROCKY_PRINCIPAL_ID`, whatever
+    /// its kind. `ROCKY_PRINCIPAL` is the class policy evaluates: only the
+    /// approve child drops it, and every other kind leaves it alone.
+    #[test]
+    fn no_job_child_inherits_the_server_principal_id() {
+        // The exhaustive match makes a new kind fail to compile here until it
+        // is added to the walk.
+        let kinds = std::iter::successors(Some(JobKind::Run), |kind| match kind {
+            JobKind::Run => Some(JobKind::Plan),
+            JobKind::Plan => Some(JobKind::Apply),
+            JobKind::Apply => Some(JobKind::Approve),
+            JobKind::Approve => Some(JobKind::Test),
+            JobKind::Test => Some(JobKind::Ci),
+            JobKind::Ci => Some(JobKind::Freeze),
+            JobKind::Freeze => Some(JobKind::Unfreeze),
+            JobKind::Unfreeze => Some(JobKind::Preview),
+            JobKind::Preview => Some(JobKind::Promote),
+            JobKind::Promote => Some(JobKind::ProductApprove),
+            JobKind::ProductApprove => Some(JobKind::Compact),
+            JobKind::Compact => Some(JobKind::Diff),
+            JobKind::Diff => None,
+        });
+        for kind in kinds {
+            let command = job_subprocess_command(
+                PathBuf::from("rocky"),
+                kind,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+            );
+            let env_of = |name: &str| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+            };
+            // `Some(None)` is an explicit removal; `None` is "inherited".
+            assert_eq!(env_of("ROCKY_PRINCIPAL_ID"), Some(None), "{kind:?}");
+            let class = (kind == JobKind::Approve).then_some(None);
+            assert_eq!(env_of("ROCKY_PRINCIPAL"), class, "{kind:?}");
         }
     }
 
