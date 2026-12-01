@@ -1841,49 +1841,48 @@ impl LedgerSeamSession {
     /// pending stash before the rename (#2834). This download, or the next one
     /// if this one fails, merges the stash back and deletes it. No ledger-seam
     /// transition writes those tables, so the stash holds committed rows only.
-    /// Both steps run under the writer lock. When another writer holds it, the
-    /// file stays in place: moving it would take that writer's rows with it.
+    /// The stash is taken under the writer lock. Without the lock (another
+    /// writer holds it, or the lock file cannot be used) nothing is stashed,
+    /// but the file is still quarantined and the copy is kept: a writer must
+    /// not upload rows that never committed.
     async fn restore_remote_winner(&self, context: &str) {
         let mut stashed = false;
-        let quarantine = match acquire_publish_lock(&self.state_path).await {
-            Ok(_lock) => {
-                match redb_op_retry(|| stash_local_only_tables(&self.state_path)).await {
-                    Ok(()) => stashed = true,
-                    Err(stash_error) => warn!(
-                        stash_error = %stash_error,
-                        context,
-                        "could not save the local-only tables before restoring the \
-                         winner; they remain in the quarantined copy, which is kept"
-                    ),
-                }
-                // Rename onto an unpredictable, owner-only name reserved with
-                // `O_EXCL` beside the state file. A name planted in advance
-                // cannot redirect or clobber the quarantined copy.
-                match quarantine_aside(&self.state_path) {
-                    Ok(path) => Some(path),
-                    Err(rename_error) => {
-                        warn!(
-                            rename_error = %rename_error,
-                            context,
-                            "could not quarantine the uncommitted local ledger before \
-                             restoring the winner; a concurrent reader may observe \
-                             uncommitted rows until the re-download completes"
-                        );
-                        None
-                    }
-                }
-            }
-            Err(lock_error) => {
-                warn!(
-                    lock_error = %lock_error,
+        // Held until after the rename below.
+        let lock = acquire_publish_lock(&self.state_path).await;
+        match &lock {
+            Ok(_) => match redb_op_retry(|| stash_local_only_tables(&self.state_path)).await {
+                Ok(()) => stashed = true,
+                Err(stash_error) => warn!(
+                    stash_error = %stash_error,
                     context,
-                    "another writer holds the state file, so the uncommitted local \
-                     ledger was not quarantined; a concurrent reader may observe \
-                     uncommitted rows until a download replaces it"
+                    "could not save the local-only tables before restoring the \
+                     winner; they remain in the quarantined copy, which is kept"
+                ),
+            },
+            Err(lock_error) => warn!(
+                lock_error = %lock_error,
+                context,
+                "could not lock the state file, so the local-only tables were not \
+                 saved; they remain in the quarantined copy, which is kept"
+            ),
+        }
+        // Rename onto an unpredictable, owner-only name reserved with `O_EXCL`
+        // beside the state file. A name planted in advance cannot redirect or
+        // clobber the quarantined copy.
+        let quarantine = match quarantine_aside(&self.state_path) {
+            Ok(path) => Some(path),
+            Err(rename_error) => {
+                warn!(
+                    rename_error = %rename_error,
+                    context,
+                    "could not quarantine the uncommitted local ledger before \
+                     restoring the winner; a concurrent reader may observe \
+                     uncommitted rows until the re-download completes"
                 );
                 None
             }
         };
+        drop(lock);
         match download_state(&self.cfg, &self.state_path, self.replicate_schema_cache).await {
             Ok(_) => {
                 if let Some(quarantine) = &quarantine
@@ -2963,7 +2962,7 @@ impl Drop for RemoteStateSession {
 /// [`DownloadOutcome::Restored`] overwrites the file, and a
 /// [`DownloadOutcome::Absent`] would otherwise leave a *stale* local file
 /// authoritative. Neither may be allowed to disturb the machine-local tables in
-/// [`crate::state::LOCAL_ONLY_TABLE_NAMES`] (`jobs`, `schema_cache`), which are
+/// [`crate::state::LOCAL_ONLY_TABLE_NAMES`], which are
 /// stripped from the remote copy on upload and so never travel back down. A
 /// pending local-only stash (left by a failed ledger-seam restore) is merged
 /// into them first:
@@ -3147,7 +3146,18 @@ async fn publish_merged(
     let stash = local_only_stash_path(local_path);
     let pending = stash.exists();
     let merged = if pending && local_path.exists() {
-        Some(redb_op_retry(|| merge_local_only(&stash, local_path)).await?)
+        Some(
+            redb_op_retry(|| merge_local_only(&stash, local_path))
+                .await
+                .inspect_err(|e| {
+                    warn!(
+                        error = %e,
+                        stash = %stash.display(),
+                        "could not merge the pending local-only copy; this download fails \
+                         while that file cannot be read"
+                    );
+                })?,
+        )
     } else {
         None
     };
@@ -3156,7 +3166,17 @@ async fn publish_merged(
         None if pending => Some(stash.as_path()),
         None => local_path.exists().then_some(local_path),
     };
-    let published = publish_from(staged, local_path, source, outcome, replicate_schema_cache).await;
+    let published = publish_from(staged, local_path, source, outcome, replicate_schema_cache)
+        .await
+        .inspect_err(|e| {
+            if pending {
+                warn!(
+                    error = %e,
+                    stash = %stash.display(),
+                    "could not publish downloaded state while a local-only copy is pending"
+                );
+            }
+        });
     if let Some(merged) = &merged {
         let _ = std::fs::remove_file(merged);
     }
@@ -8925,10 +8945,21 @@ mod tests {
         test_support::clear();
     }
 
-    /// While another writer holds the store, the restore leaves the file in
-    /// place instead of moving that writer's rows away.
+    /// The files a restore moved aside, beside `path`.
+    fn quarantined_copies(path: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".unpublished-"))
+            .collect()
+    }
+
+    /// While another writer holds the state file, the restore still moves it
+    /// aside, so that writer cannot upload the uncommitted row. The moved copy
+    /// is kept, with the row and the local-only tables.
     #[tokio::test]
-    async fn restore_does_not_quarantine_a_file_another_writer_holds() {
+    async fn restore_quarantines_a_file_another_writer_holds() {
         let _serial = test_support::serial_guard();
         test_support::clear();
         let harness = local_only_harness(ConcurrencyControl::Cas, true).await;
@@ -8936,14 +8967,43 @@ mod tests {
         let before = local_only_rows(&path);
         let session = LedgerSeamSession::new(&harness.pod_b.cfg, &path, false);
 
-        crate::test_harness::with_held_writer(&path, session.restore_remote_winner("test")).await;
+        let held = StateStore::open(&path).unwrap();
+        held.record_policy_decision(&seam_policy_record("unpublished"))
+            .unwrap();
+        session.restore_remote_winner("test").await;
+        drop(held);
 
-        assert_eq!(local_only_rows(&path), before);
-        let moved = std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains("unpublished"));
-        assert!(!moved);
+        assert!(
+            !path.exists(),
+            "the uncommitted file must not stay in place"
+        );
+        assert!(!local_only_stash_path(&path).exists());
+        let copies = quarantined_copies(&path);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(local_only_rows(&copies[0]), before);
+        assert!(has_decision(&copies[0], "unpublished"));
+        test_support::clear();
+    }
+
+    /// When the local-only tables cannot be saved, the moved copy is kept even
+    /// though the restore download succeeds.
+    #[tokio::test]
+    async fn restore_keeps_the_moved_copy_when_the_stash_fails() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let harness = local_only_harness(ConcurrencyControl::Cas, true).await;
+        let path = harness.pod_b.state_path.clone();
+        // A file redb cannot open, so the stash step fails.
+        std::fs::write(&path, b"not a redb file").unwrap();
+        let session = LedgerSeamSession::new(&harness.pod_b.cfg, &path, false);
+
+        session.restore_remote_winner("test").await;
+
+        assert!(StateStore::open(&path).is_ok(), "the download succeeded");
+        assert!(!local_only_stash_path(&path).exists());
+        let copies = quarantined_copies(&path);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), b"not a redb file");
         test_support::clear();
     }
 

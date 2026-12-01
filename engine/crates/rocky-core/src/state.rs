@@ -12426,6 +12426,19 @@ mod environment_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merging_local_only_values_keeps_the_larger_dropped_count() {
+        let merge = |older: &str, newer: &str| {
+            merge_local_only_value(
+                AI_USAGE.name(),
+                AI_USAGE_DROPPED_KEY,
+                older.as_bytes(),
+                newer.as_bytes(),
+            )
+        };
+        assert_eq!(merge("10", "9"), b"10");
+        assert_eq!(merge("9", "10"), b"10");
+    }
 
     /// A state directory that cannot be created is its own error: it names
     /// the directory and the OS error, not the lock file. A regular file
