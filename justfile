@@ -353,7 +353,7 @@ publish-cli-demo demo:
 # pre-push:   cargo clippy, ruff check (heavier, per-subproject)
 # commit-msg: the attribution and local-path leak check
 #
-# Skip all hooks: ROCKY_SKIP_HOOKS=1
+# Skip all hooks except commit-msg: ROCKY_SKIP_HOOKS=1
 # Skip codegen only: ROCKY_SKIP_CODEGEN_HOOK=1
 install-hooks:
     git config core.hooksPath .git-hooks

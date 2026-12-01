@@ -5,8 +5,8 @@
 # Refuses a commit when:
 #   - its message carries agent attribution, an agent session link or a
 #     private local path;
-#   - its author is an agent identity (a squash merge turns that author into
-#     a co-author trailer on public main);
+#   - its author or committer is an agent identity (a squash merge turns an
+#     agent author into a co-author trailer on public main);
 #   - a staged line adds the committer's real home directory.
 #
 # The message and author patterns live in scripts/attribution_gate.sh, which
@@ -14,7 +14,8 @@
 # a fast first pass; attribution-gate.yml is the gate.
 #
 # Install it without turning on the other hooks (pre-push runs a cold clippy
-# build): `just install-leak-hook`.
+# build): `just install-leak-hook`. ROCKY_SKIP_HOOKS does not skip it: it is
+# a leak guard, not a style check. `git commit --no-verify` still does.
 set -uo pipefail
 
 msg_file="${1:?commit-msg: git passes the message file as the first argument}"
@@ -34,10 +35,14 @@ if [[ -n "${HOME:-}" && "$HOME" != "/" ]]; then
 fi
 
 # `git var` prints "name <email> <epoch> <tz>"; keep "name <email>".
-author="$(git var GIT_AUTHOR_IDENT 2>/dev/null | sed -E 's/ [0-9]+ [-+][0-9]+$//')"
+# Environment variables (GIT_AUTHOR_NAME, ...) win over git config, and
+# `git var` sees both, as the commit will.
+idents="$(for v in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+    git var "$v" 2>/dev/null | sed -E 's/ [0-9]+ [-+][0-9]+$//'
+done)"
 
 failed=0
-if ! out="$(GATE_MODE=commit COMMITS_FILE="$msg_file" AUTHOR_IDENT="$author" \
+if ! out="$(GATE_MODE=commit COMMITS_FILE="$msg_file" AUTHOR_IDENT="$idents" \
     EXTRA_PATTERN="$home_re" bash "$gate" 2>&1)"; then
     printf '%s\n' "$out" >&2
     failed=1

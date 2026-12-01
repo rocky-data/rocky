@@ -28,6 +28,16 @@ if [[ "$hooks_dir" == "$root/.git-hooks" ]]; then
     exit 0
 fi
 
+# Write only into this clone's own hooks directory. A global core.hooksPath
+# points somewhere every repository shares; installing there would run this
+# repository's check in all of them.
+common_hooks="$(git rev-parse --path-format=absolute --git-common-dir)/hooks"
+if [[ "$hooks_dir" != "$common_hooks" ]]; then
+    echo "install-leak-hook: core.hooksPath points at $hooks_dir, outside this clone;" >&2
+    echo "  not installing. Run 'just install-hooks' to use .git-hooks/ instead." >&2
+    exit 1
+fi
+
 target="$hooks_dir/commit-msg"
 if [[ -e "$target" ]] && ! grep -q "$MARKER" "$target"; then
     echo "install-leak-hook: $target exists and is not ours; not overwriting" >&2

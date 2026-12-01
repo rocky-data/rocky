@@ -133,6 +133,8 @@ jobs:
         # attribution-gate.yml is PR-triggered and cannot run locally, so
         # this exercises the script it calls against fixture text.
         run: bash scripts/tests/attribution-gate.test.sh
+      - name: Pin the commit-msg leak hook and its installer end to end
+        run: bash scripts/tests/leak-hook.test.sh
 
   install-sh-fallback:
     name: install.sh API-failure fallback
@@ -157,7 +159,7 @@ jobs:
       - name: Shellcheck the soak harness (full severity)
         # The scripts this workflow exists to protect hold the full bar and
         # already meet it.
-        run: shellcheck scripts/soak-scheduler.sh scripts/soak-docker.sh scripts/tests/ci-change-detector.test.sh scripts/tests/regen-fixtures.test.sh scripts/changelog_gate.sh scripts/tests/changelog-gate.test.sh scripts/attribution_gate.sh scripts/tests/attribution-gate.test.sh scripts/install-leak-hook.sh .git-hooks/commit-msg scripts/tests/soak-jq16-keywords.test.sh scripts/tests/install-sh-fallback.test.sh scripts/setup-agent-tools.sh .claude/hooks/session-start.sh
+        run: shellcheck scripts/soak-scheduler.sh scripts/soak-docker.sh scripts/tests/ci-change-detector.test.sh scripts/tests/regen-fixtures.test.sh scripts/changelog_gate.sh scripts/tests/changelog-gate.test.sh scripts/attribution_gate.sh scripts/tests/attribution-gate.test.sh scripts/install-leak-hook.sh .git-hooks/commit-msg scripts/tests/leak-hook.test.sh scripts/tests/soak-jq16-keywords.test.sh scripts/tests/install-sh-fallback.test.sh scripts/setup-agent-tools.sh .claude/hooks/session-start.sh
       - name: Shellcheck everything else (error severity)
         # Six pre-existing scripts carry SC2155/SC2012/SC2015 warnings today
         # (release.sh, the vendor_* pair, regen_fixtures.sh, build_rocky_linux.sh).

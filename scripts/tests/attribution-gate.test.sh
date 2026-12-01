@@ -116,6 +116,12 @@ See /home/alice/.${c}/projects/x/memory/notes.md"
 run_case "an agent scratch path in the body fails" 1 \
     "docs: x" "Output in /private/tmp/${c}-501/abc/out.txt" "$clean_commit"
 
+run_case "an agent scratch path under /tmp fails" 1 \
+    "docs: x" "Output in /tmp/${c}-501/abc/out.txt" "$clean_commit"
+
+run_case "an agent memory dir named after a home path fails" 1 \
+    "docs: x" "See ~/.${c}/projects/-Users-alice-rocky/memory" "$clean_commit"
+
 run_case "a placeholder home path passes" 0 \
     "docs: x" "Point it at /Users/me/project/rocky.toml" "$clean_commit"
 
@@ -148,6 +154,20 @@ GitHub <noreply@github.com>"
 run_authors "an agent author fails (squash would add a co-author trailer)" 1 \
     "${C} <noreply@anthropic.com>
 ${C} <noreply@anthropic.com>"
+
+run_authors "the agent name with any email fails" 1 \
+    "${C} <x@example.com>"
+
+run_authors "the agent mail domain under any name fails" 1 \
+    "Bot <bot@anthropic.com>"
+
+run_authors "a coding-agent bot fails" 1 \
+    "copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>"
+
+run_authors "a person whose name starts with the agent's passes" 0 \
+    "${C} Dupont <cd@example.com>
+Jean-${C} V <jc@example.com>
+${C}tte X <cx@example.com>"
 
 run_authors "an agent committer alone fails" 1 \
     "Alice <1+alice@users.noreply.github.com>
@@ -187,6 +207,25 @@ run_text "issue title with a session link fails" 1 "from https://${c}.ai/code/se
 
 run_text "empty review body passes" 0 "" ""
 
+# Public CI logs outlive an edit of the post, so text mode names the line,
+# never the leaked text.
+GATE_MODE=text PR_TITLE="" PR_BODY="ok
+see https://${c}.ai/code/session_SECRET" bash "$UNDER_TEST" > "$WORK/out" 2>&1 || true
+if grep -q "session_SECRET" "$WORK/out" || ! grep -q "line 2" "$WORK/out"; then
+    echo "FAIL: text mode must print the line number, not the text" >&2
+    sed 's/^/    /' "$WORK/out" >&2
+    exit 1
+fi
+pass=$((pass + 1))
+
+set +e
+GATE_MODE=text PR_TITLE="" PR_BODY="see /opt/alice/x" EXTRA_PATTERN='/opt/alice/' \
+    bash "$UNDER_TEST" > /dev/null 2>&1
+extra=$?
+set -e
+[[ "$extra" -eq 0 ]] || { echo "FAIL: EXTRA_PATTERN must apply only in commit mode" >&2; exit 1; }
+pass=$((pass + 1))
+
 # --- Commit mode (.git-hooks/commit-msg) -------------------------------------
 
 run_commit() {
@@ -215,8 +254,11 @@ run_commit "co-author trailer fails" 1 "fix: x
 
 Co-Authored-By: ${C} <noreply@anthropic.com>" "$human"
 
-run_commit "a link in a git comment line is ignored" 0 "fix: x
+run_commit "a link in a #-line still fails (commit -m keeps those lines)" 1 "fix: x
 # see https://${c}.ai/code/session_1" "$human"
+
+run_commit "an agent committer fails" 1 "fix: x" "$human
+${C} <noreply@anthropic.com>"
 
 run_commit "the verbose-commit diff below the scissors is ignored" 0 "fix: x
 # ------------------------ >8 ------------------------

@@ -58,4 +58,6 @@ jobs:
           AUTHORS_FILE="$(mktemp)"
           export AUTHORS_FILE
           git log --format='%an <%ae>%n%cn <%ce>' HEAD^1..HEAD^2 > "$AUTHORS_FILE"
-          bash scripts/attribution_gate.sh
+          # Main's copy of the script, so a PR cannot weaken the gate that
+          # judges it. scripts-ci.yml tests the PR's own copy.
+          bash <(git show HEAD^1:scripts/attribution_gate.sh)

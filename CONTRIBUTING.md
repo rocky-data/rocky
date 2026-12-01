@@ -222,8 +222,8 @@ CI is path-filtered. The paths your PR touches decide which workflows run. Every
 | `.agents/skills/**` or `.claude/skills/**` (root, `engine/`, `editors/vscode/`) | `skills-mirror-drift.yml` | diffs each `.agents/skills` tree against its `.claude/skills` twin and fails unless every pair is byte-identical |
 | `engine/**`, `schemas/**`, `justfile`, `examples/playground/pocs/**`, or a generated binding | `codegen-drift.yml` | re-runs `just codegen` and `just regen-fixtures`, then fails on any diff |
 | `examples/playground/pocs/**` | `poc-counts-drift.yml` | recounts the POCs and fails on any diff |
-| every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, an agent session link or a local path, or if a commit author or committer is an agent identity (a squash merge would credit it as a co-author on `main`). A required check. |
-| every issue, comment and review | `attribution-comment-gate.yml` | fails if the posted text carries the same lines or links. It cannot stop the post: the failed run is the alert, and the fix is to edit the post |
+| every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, an agent session link or a local path, or if a commit author or committer is an agent identity (a squash merge would credit it as a co-author on `main`) |
+| every issue, comment and review, plus every 6 hours | `attribution-comment-gate.yml` | fails if the posted text carries the same lines, links or paths. It cannot stop the post. A per-post run fails in the Actions tab; the 6-hourly sweep of recent posts notifies the maintainer. Fix the post by editing it |
 | `engine/evals/**` or `engine/crates/rocky-mcp/**` | `engine-evals.yml` | the eval harness self-test and the structured-error contract |
 | the recipe-manifest surface (`rocky-verify`, `recipe_identity.rs`, `history.rs`, `examples/audit-sample/**`) | `manifest-conformance.yml` | builds `rocky` and `rocky-verify`, then runs the conformance script |
 

@@ -24,7 +24,8 @@
 #                 commit mode: the message file git passes to commit-msg
 #   AUTHORS_FILE  pr mode, optional: one "name <email>" line per commit
 #                 author and committer
-#   AUTHOR_IDENT  commit mode, optional: the author of the commit
+#   AUTHOR_IDENT  commit mode, optional: "name <email>" lines for the
+#                 commit's author and committer
 #   EXTRA_PATTERN commit mode, optional: one more extended regex to refuse,
 #                 such as the user's real home directory
 #
@@ -60,13 +61,18 @@ PATTERNS=(
     # A real checkout or agent-memory path. Placeholder paths such as
     # /Users/me/project do not match: they name neither directory.
     "/(users|home)/[^/[:space:]]+/(developer|\\.${CLAUDE})/"
-    # An agent's per-session scratch directory.
-    "/private/tmp/${CLAUDE}-"
+    # An agent's per-session scratch directory (/tmp or /private/tmp).
+    "/tmp/${CLAUDE}-"
+    # An agent-memory directory, named after the home path it belongs to.
+    "\\.${CLAUDE}/projects/-"
 )
 if [[ "$mode" == "commit" && -n "${EXTRA_PATTERN:-}" ]]; then
     PATTERNS+=("$EXTRA_PATTERN")
 fi
-readonly AGENT_IDENTITY="(${CLAUDE}|anthropic)"
+# Agent git identities. Anchored so a person named Claude Dupont passes: the
+# agent's own name alone, the Anthropic mail domain, or a known coding-agent
+# bot. A squash merge credits each of them as a co-author on main.
+readonly AGENT_IDENTITY="(^(${CLAUDE}|${CLAUDE} code)[[:space:]]*<|@anthropic\\.com>|copilot-swe-agent|devin-ai-integration|^cursor agent[[:space:]]*<)"
 
 found=0
 check() {
@@ -75,7 +81,13 @@ check() {
         hits="$(printf '%s\n' "$text" | grep -inE -- "$pattern" || true)"
         if [[ -n "$hits" ]]; then
             echo "::error::${label} matches /${pattern}/:"
-            printf '%s\n' "$hits" | sed 's/^/    /'
+            if [[ "$mode" == "text" ]]; then
+                # Public CI logs outlive an edit of the post: print where,
+                # never the leaked text itself.
+                printf '%s\n' "$hits" | cut -d: -f1 | sed 's/^/    line /'
+            else
+                printf '%s\n' "$hits" | sed 's/^/    /'
+            fi
             found=1
         fi
     done
@@ -110,12 +122,11 @@ case "$mode" in
         check "the body" "${PR_BODY:-}"
         ;;
     commit)
-        # git keeps comment lines, and with `commit -v` a diff below a
-        # scissors line, in the file until it strips them. Neither is part
-        # of the commit, so neither can leak.
-        check "the commit message" \
-            "$(sed '/^# -* >8 -*$/,$d' "$COMMITS_FILE" | grep -v '^#')"
-        check_identity "the commit author" "${AUTHOR_IDENT:-}"
+        # With `commit -v`, git puts a diff below a scissors line and cuts it
+        # off before committing, so it cannot leak. Other `#` lines stay in:
+        # `commit -m` keeps them.
+        check "the commit message" "$(sed '/^# -* >8 -*$/,$d' "$COMMITS_FILE")"
+        check_identity "the commit author or committer" "${AUTHOR_IDENT:-}"
         ;;
 esac
 
