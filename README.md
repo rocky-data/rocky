@@ -8,93 +8,123 @@
 [![Engine CI](https://github.com/rocky-data/rocky/actions/workflows/engine-ci.yml/badge.svg)](https://github.com/rocky-data/rocky/actions/workflows/engine-ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Rocky checks your SQL models before they run, and helps you review every change before it reaches the warehouse.**
+**Rocky checks your SQL models before they run, and helps you review a change before it reaches production.**
 
-You keep your warehouse and your SQL. Rocky runs on Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
+You write SQL and TOML. Rocky finds type, reference and contract errors without a warehouse connection. (A contract states the columns and types a model must have.) Then it runs the SQL on your warehouse. Your data stays there. It works with Databricks, Snowflake, BigQuery, DuckDB and [more](#warehouses). Apache 2.0.
 
-```
-   edit SQL
-      │
-      ▼
-   rocky compile ............... type and contract errors, before SQL runs anywhere
-      │
-      ▼
-   rocky branch create pr1 ..... once per branch
-      │
-      ▼
-   rocky run --branch pr1 ...... build into a branch schema, not production
-      │
-      ▼
-   rocky plan promote pr1 ...... what will change in production, saved for review
-      │
-      ▼
-   rocky apply <plan-id> ....... the reviewed change reaches the warehouse
-```
+## Install
 
-The branch run runs each model's `[[tests]]` there, because `[run] tests_on_run` defaults to `enforce`. `rocky plan promote` then refuses a branch with a recorded failing test, or with no passing test evidence.
-
-A clean compile finds the problems that your SQL, schemas and config make visible. It does not prove that every query runs or returns correct values.
-
-<p align="center">
-  <img src="docs/public/demo-quickstart.gif" alt="Rocky quickstart: create a project, compile, and run 3 models in under 15s" width="900" />
-</p>
-
-## Try it
+macOS or Linux:
 
 ```bash
-# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/rocky-data/rocky/main/engine/install.sh | bash
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/rocky-data/rocky/main/engine/install.ps1 | iex
-
-rocky playground my-first-project
-cd my-first-project
-rocky compile && rocky test && rocky run
+export PATH="$HOME/.local/bin:$PATH"
+rocky --version
 ```
 
-`rocky run` does `plan` and `apply` in one step. The playground runs on local DuckDB, so you need no credentials. Next: the [playground guide](https://rocky-data.dev/guides/playground/), then [connect a warehouse](https://rocky-data.dev/guides/connect-a-warehouse/).
+Add the `export` line to your shell profile to keep it.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/rocky-data/rocky/main/engine/install.ps1 | iex
+rocky --version
+```
+
+Other options, such as a container image or a source build: [Installation](https://rocky-data.dev/getting-started/installation/).
+
+## Run your first project
+
+This project runs on local DuckDB. You need no credentials.
+
+```bash
+rocky playground my-first-project
+cd my-first-project
+rocky compile
+rocky test
+rocky run
+rocky preview rows --model revenue_summary --limit 5
+```
+
+You get three models, built in dependency order, and five rows of the last one. `rocky compile` shows three `W005` warnings about freshness. They are expected here.
+
+### Catch a broken model
+
+Open `models/raw_orders.sql`. Change the line `amount,` to `amount AS total,`. Then compile:
+
+```bash
+rocky compile
+```
+
+Rocky stops with error `E039`, before any SQL runs:
+
+```
+error[E039]: column 'amount' does not exist in complete upstream model 'raw_orders'
+```
+
+The model that still reads `amount` is `customer_orders`. It is a `.rocky` file, Rocky's optional language, which compiles to SQL. Undo the edit before you continue. More: [the compiler](https://rocky-data.dev/concepts/compiler/).
+
+### Ship a change through a branch
+
+A branch builds your models into a separate schema. You can check the result before production changes.
+
+```bash
+rocky branch create pr1     # once per branch
+rocky run --branch pr1      # builds into schema branch__pr1, runs [[tests]]
+rocky branch compare pr1    # compares the branch with production
+rocky plan promote pr1      # saves the production change as a plan
+```
+
+The last command prints the `rocky apply <plan-id>` line that ships the plan. With no edit, the branch matches production. The steps are the same for a real change. By default, `rocky plan promote` refuses a branch with no run, a failed newest run, or a failing error-severity test ([exact rules](https://rocky-data.dev/reference/commands/core-pipeline/#the-failing-tests-gate)). The playground declares no tests.
+
+Next: the [playground guide](https://rocky-data.dev/guides/playground/), then [connect your warehouse](https://rocky-data.dev/guides/connect-a-warehouse/).
 
 ## See your project
 
-**In your browser.** `rocky serve --ui` shows what needs you, your models and their DAG, recent runs, and plans waiting for review. See the [browser UI guide](https://rocky-data.dev/guides/browser-ui/).
+**In your browser.** From a project directory, run:
 
 ```bash
-rocky serve --ui --token "$(openssl rand -hex 16)" --token-scope read-only
+rocky serve --ui --read-only
 ```
 
-With a read-only token, the page cannot run or approve anything. Plain `rocky serve --ui` on your own machine starts operator mode, where the page can approve and apply plans.
+Open the address it prints. You see your models and their lineage, recent runs, and changes that wait for approval. Without `--read-only`, the page on your own machine can also run, approve and apply. See the [browser UI guide](https://rocky-data.dev/guides/browser-ui/).
 
 <p align="center">
-  <img src="docs/public/demo-ui-tour.gif" alt="A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost" width="900" />
+  <img src="docs/public/demo-ui-tour.gif" alt="A tour of the Rocky browser UI: the project and its lineage, changes that wait for approval, a model's trace, and a data product" width="900" />
 </p>
 
 **In VS Code.** The [Rocky extension](https://marketplace.visualstudio.com/items?itemName=rocky-data.rocky) shows errors as you type, column types on hover, and go-to-definition across models.
 
-## What Rocky does
+## What else Rocky does
 
-| You want to | Rocky gives you | Read more |
+Find your task, then follow the link.
+
+| You want to | Use | Read more |
 |---|---|---|
-| Catch a broken model before it runs | `rocky compile`: types, references and contracts, checked offline | [Compiler](https://rocky-data.dev/concepts/compiler/) |
-| See what a change breaks downstream | `rocky lineage-diff main`: affected tables and columns, as PR-ready Markdown | [Lineage diff](https://rocky-data.dev/reference/commands/modeling/#rocky-lineage-diff) |
-| Review before you write | `rocky plan promote <branch>` saves a branch's change for review. `rocky apply <plan-id>` runs it. A replication pipeline plans its run with `rocky plan`. | [Core pipeline](https://rocky-data.dev/reference/commands/core-pipeline/) |
-| Try a change safely | Named branches and `rocky replay` | [Branches](https://rocky-data.dev/reference/commands/core-pipeline/#rocky-branch) |
-| Load only new rows | `strategy = "incremental"` | [Incremental](https://rocky-data.dev/concepts/incremental/) |
-| Test data | Checks and declarative `[[tests]]` | [Checks and tests](https://rocky-data.dev/concepts/data-quality-checks/) |
-| Control what agents may do | `[policy]` rules: allow, require review or deny. An AI-written plan needs an approval marker. | [Operating Rocky with agents](https://rocky-data.dev/concepts/operating-rocky-with-agents/) |
-| Declare a data product | `products/<name>.toml`, verified and compiled. `rocky fulfill` is experimental. | [Products](https://rocky-data.dev/reference/commands/products/) |
-| Leave | `rocky emit-sql` writes plain SQL. `rocky import-dbt` brings a dbt project in. | [No lock-in](https://rocky-data.dev/guides/no-lock-in/) |
+| See what a change breaks downstream | `rocky lineage-diff main`, on committed changes | [Lineage diff](https://rocky-data.dev/reference/commands/modeling/) |
+| Test your data | Checks and `[[tests]]` | [Checks and tests](https://rocky-data.dev/concepts/data-quality-checks/) |
+| Estimate what a run cost | `rocky cost latest` | [Administration commands](https://rocky-data.dev/reference/commands/administration/) |
+| Let AI agents work under rules | `rocky mcp` and `[policy]`: allow, require review or deny | [Operating Rocky with agents](https://rocky-data.dev/concepts/operating-rocky-with-agents/) |
+| Declare a data product | `rocky product` | [Products](https://rocky-data.dev/reference/commands/products/) |
+| Have an agent draft a data product, with your approval (experimental) | `rocky fulfill` | [Fulfill](https://rocky-data.dev/reference/commands/fulfill/) |
+| Copy source tables into your warehouse | A replication pipeline. Plain `rocky plan` previews it; `rocky plan promote` is the branch form. | [Copy Fivetran tables into Databricks](https://rocky-data.dev/getting-started/quickstart/) |
+| Move from dbt Core | `rocky import-dbt` | [Migrate from dbt](https://rocky-data.dev/guides/migrate-from-dbt/) |
+| Leave Rocky | `rocky emit-sql` writes plain SQL | [No lock-in](https://rocky-data.dev/guides/no-lock-in/) |
 
-Each feature has a runnable demo in [`examples/playground/pocs/`](examples/playground/pocs/).
+Runnable demos: [`examples/playground/pocs/`](examples/playground/pocs/).
 
-**Know the limits:**
+## Know the limits
 
-- **An approval marker is not a signature.** The marker is the file that approves an AI-written plan. It records that someone approved on this machine, not who.
-- **A check that runs after a warehouse write cannot undo that write.**
-- **Rocky adds the grants you declare and never revokes one.**
+- A clean compile does not prove that every query runs or returns correct values.
+- A check that runs after a warehouse write cannot undo that write.
+- An AI-written plan needs an approval marker. The marker shows that someone approved on that machine. It does not prove who, and it is not a signature.
+- Rocky adds the grants you declare and never revokes one ([permissions](https://rocky-data.dev/reference/permissions/)).
 
 See [Who enforces what](https://rocky-data.dev/concepts/capability-matrix/).
 
 ## Warehouses
+
+Maturity differs by adapter.
 
 | Status | Adapters |
 |---|---|
@@ -103,24 +133,12 @@ See [Who enforces what](https://rocky-data.dev/concepts/capability-matrix/).
 | Beta | Snowflake, BigQuery, Trino, PostgreSQL, Redshift, ClickHouse, SQL Server, Apache Spark |
 | Sources (read) | Fivetran, Airbyte, Iceberg REST catalog, a manual table list |
 
-The checker works the same on every warehouse. What runs after it differs: for example, Trino and ClickHouse refuse `strategy = "merge"`. See [Connect a warehouse](https://rocky-data.dev/guides/connect-a-warehouse/) for each adapter's limits.
+`rocky compile` needs no warehouse connection. What `rocky run` supports differs by adapter. For example, Trino and ClickHouse refuse `strategy = "merge"`.
 
-## In this repo
+## In this repository
 
-| Path | What it is |
-|---|---|
-| [`engine/`](engine/) | The `rocky` CLI (Rust), with the browser UI built in ([`engine/ui/`](engine/ui/)) |
-| [`editors/vscode/`](editors/vscode/) | The VS Code extension |
-| [`sdk/python/`](sdk/python/) | `rocky-sdk`, a Python client |
-| [`integrations/dagster/`](integrations/dagster/) | `dagster-rocky`, the Dagster integration |
-| [`examples/playground/`](examples/playground/) | Sample project and runnable demos |
-| [`deploy/`](deploy/) | Docker Compose and Helm for a self-hosted `rocky serve` |
-
-Build from source with `just build`. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+[`engine/`](engine/) is the `rocky` CLI (Rust) and the browser UI. Also here: the [VS Code extension](editors/vscode/), the [Python SDK](sdk/python/), the [Dagster integration](integrations/dagster/), [examples](examples/playground/) and [deployment files](deploy/) (Docker Compose, Helm). To build from source, run `just build`. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Learn more
 
-- **Docs:** [rocky-data.dev](https://rocky-data.dev)
-- **A plain-English tour:** [`ROCKY_EXPLAINED.md`](ROCKY_EXPLAINED.md)
-- **Questions:** [Discussions](https://github.com/rocky-data/rocky/discussions)
-- **Sponsor:** [GitHub Sponsors](https://github.com/sponsors/hugocorreia90)
+[Docs](https://rocky-data.dev) · [A plain-English tour](ROCKY_EXPLAINED.md) · [Discussions](https://github.com/rocky-data/rocky/discussions) · [Sponsor](https://github.com/sponsors/hugocorreia90)
