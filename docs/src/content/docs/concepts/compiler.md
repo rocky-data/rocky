@@ -300,7 +300,7 @@ Every set operation in the model is checked: in the query itself, a CTE, a deriv
 
 #### A model whose SQL does not parse (`E074`)
 
-`rocky compile` and the language server refuse a model whose SQL does not parse with `E074`, and compile the rest of the project. Every model that reads it is refused with `E074` too, through a bare read or a declared `depends_on`, to any depth. A refused model is not type-checked, so its readers get no other errors. `rocky compile` still exits non-zero, and reports every `E074` whatever `--model` or `--select` names. A `--select` term that matches nothing is then a warning, not an error, since a term that names a refused model matches nothing.
+`rocky compile` and the language server refuse a model whose SQL does not parse with `E074`, and compile the rest of the project. Every model that reads it is refused with `E074` too, through a bare read or a declared `depends_on`, to any depth. A refused model is not type-checked, so its readers get no other errors. `rocky compile` still exits non-zero, and reports every `E074` whatever `--model` or `--select` names. A `--select` term that matches nothing is then a warning, not an error, since a term that names a refused model matches nothing. So is a `consumer:` term whose consumer reads only refused models. `--model` may name a refused model; with `--exclude`, any other unknown name still fails.
 
 `rocky run`, `rocky plan` and every other command still refuse the whole project when one model does not parse.
 

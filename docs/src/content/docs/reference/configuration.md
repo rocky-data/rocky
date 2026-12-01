@@ -154,21 +154,14 @@ Rocky validates the top-level adapter fields strictly. An unrecognized key — a
 type = "trino"
 
 [adapter.my_warehouse.extra]
+# Passed through untouched. The built-in Trino adapter reads no key here.
 default_schema = "analytics"
 x_custom_header = "service-account"
 ```
 
 ### Per-adapter setup
 
-Connection fields, authentication and examples live on one page per adapter: [DuckDB](/reference/adapters/duckdb/), [Databricks](/reference/adapters/databricks/), [Snowflake](/reference/adapters/snowflake/), [BigQuery](/reference/adapters/bigquery/), [PostgreSQL](/reference/adapters/postgres/), [SQL Server](/reference/adapters/sqlserver/) (Azure SQL and Fabric Warehouse are Beta), [Redshift](/reference/adapters/redshift/) (Beta), [ClickHouse](/reference/adapters/clickhouse/) (Beta), [Spark](/reference/adapters/spark/) (Beta), [Fivetran](/reference/adapters/fivetran/) and [Airbyte](/reference/adapters/airbyte/) (metadata-only source discovery).
-
-Two types have no page yet. They read these top-level fields:
-
-| `type` | Role | Fields |
-|--------|------|--------|
-| `"trino"` | Warehouse | `host` (coordinator URL, required). `token` for JWT bearer auth, else `username` + `password` for Basic auth. `username` also names the Trino user. `database` sets the default catalog. `timeout_secs` defaults to `300`; when it passes, Rocky cancels the query and does not retry it. |
-| `"iceberg"` | Discovery | `host` (REST catalog URL, required). `token` (optional bearer token). |
-
+Connection fields, authentication and examples live on one page per adapter: [DuckDB](/reference/adapters/duckdb/), [Databricks](/reference/adapters/databricks/), [Snowflake](/reference/adapters/snowflake/), [BigQuery](/reference/adapters/bigquery/), [PostgreSQL](/reference/adapters/postgres/), [SQL Server](/reference/adapters/sqlserver/) (Azure SQL and Fabric Warehouse are Beta), [Redshift](/reference/adapters/redshift/) (Beta), [ClickHouse](/reference/adapters/clickhouse/) (Beta), [Spark](/reference/adapters/spark/) (Beta), [Trino](/reference/adapters/trino/) (Beta), [Fivetran](/reference/adapters/fivetran/), [Airbyte](/reference/adapters/airbyte/) and [Iceberg](/reference/adapters/iceberg/) (metadata-only source discovery).
 
 ### `type = "manual"`
 
