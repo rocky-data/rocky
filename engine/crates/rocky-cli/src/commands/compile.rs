@@ -502,10 +502,12 @@ fn compile_inner(
     {
         return Err(anyhow::Error::new(ModelNotFound(filter.to_string())));
     }
-    let refused_models = result
+    let refused_models: std::collections::BTreeSet<String> = result
         .diagnostics
         .iter()
-        .any(|d| &*d.code == diagnostic::E074);
+        .filter(|d| &*d.code == diagnostic::E074)
+        .map(|d| d.model.clone())
+        .collect();
     let selected: Option<std::collections::BTreeSet<String>> = match selection {
         Some(args) if args.is_active() => {
             let ctx = crate::selection::StateContext {
@@ -519,15 +521,16 @@ fn compile_inner(
             // a warning: the other terms keep their scope, the `E074`s are
             // always in scope, and the compile fails on them (#2618). Every
             // other selection error still fails.
-            Some(if refused_models {
+            Some(if refused_models.is_empty() {
+                crate::selection::resolve(args, &result.project, models_dir, &ctx)?
+            } else {
                 crate::selection::resolve_with_refused_models(
                     args,
                     &result.project,
                     models_dir,
                     &ctx,
+                    &refused_models,
                 )?
-            } else {
-                crate::selection::resolve(args, &result.project, models_dir, &ctx)?
             })
         }
         _ => None,
@@ -3713,12 +3716,11 @@ schema_template = "s"
             .unwrap();
             std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
         }
-        let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
-            // One argv value: the selector parser splits it on whitespace.
-            let selection = select.map(|s| crate::selection::SelectionArgs {
-                select: vec![s.to_string()],
-                ..Default::default()
-            });
+        // A consumer that reads only the refused model (#2823).
+        let consumers = dir.path().join("consumers");
+        std::fs::create_dir_all(&consumers).unwrap();
+        std::fs::write(consumers.join("board.toml"), "depends_on = [\"bad\"]\n").unwrap();
+        let run_selection = |filter: Option<&str>, selection, parse_failures| {
             compile_inner(
                 None,
                 &dir.path().join("state.redb"),
@@ -3733,10 +3735,18 @@ schema_template = "s"
                 &rocky_core::run_vars::RunVars::new(),
                 false,
                 false,
-                selection.as_ref(),
+                Option::as_ref(&selection),
                 parse_failures,
             )
             .map(|(output, _)| output)
+        };
+        let run = |filter: Option<&str>, select: Option<&str>, parse_failures| {
+            // One argv value: the selector parser splits it on whitespace.
+            let selection = select.map(|s| crate::selection::SelectionArgs {
+                select: vec![s.to_string()],
+                ..Default::default()
+            });
+            run_selection(filter, selection, parse_failures)
         };
         assert!(
             run(None, None, compile::ParseFailures::RefuseProject).is_err(),
@@ -3752,6 +3762,7 @@ schema_template = "s"
             (None, Some("bad+")),
             (None, Some("name:bad")),
             (None, Some("bad nosuch")),
+            (None, Some("consumer:board")),
         ] {
             let output = run(filter, select, compile::ParseFailures::RefuseModel)
                 .unwrap_or_else(|e| panic!("{filter:?} {select:?}: {e:#}"));
@@ -3774,6 +3785,32 @@ schema_template = "s"
             mixed.models_detail.iter().any(|m| m.name == "good"),
             "{:?}",
             mixed.models_detail
+        );
+        // `--model` folded into a selection by `--exclude` (#2823): it may
+        // name the refused model, and a name nothing holds still fails.
+        let model_exclude = |model: &str| {
+            let selection = crate::selection::SelectionArgs {
+                exclude: vec!["good".to_string()],
+                ..Default::default()
+            }
+            .with_model(Some(model))
+            .unwrap();
+            run_selection(None, Some(selection), compile::ParseFailures::RefuseModel)
+        };
+        let refused = model_exclude("bad").expect("--model may name the refused model");
+        assert!(refused.has_errors);
+        assert!(
+            refused
+                .diagnostics
+                .iter()
+                .any(|d| &*d.code == "E074" && d.model == "bad"),
+            "{:?}",
+            refused.diagnostics
+        );
+        let missing = model_exclude("nosuch").expect_err("no model and no E074 has this name");
+        assert!(
+            format!("{missing:#}").contains("model 'nosuch' not found"),
+            "{missing:#}"
         );
         // A selector syntax error still fails, refused model or not.
         assert!(run(None, Some("@bad+"), compile::ParseFailures::RefuseModel).is_err());
