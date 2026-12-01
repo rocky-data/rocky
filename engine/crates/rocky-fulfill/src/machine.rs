@@ -578,6 +578,10 @@ pub enum Event {
         /// Reported, never gated: deferred is not a failure, so this
         /// field is deliberately absent from the green pattern below.
         tests_deferred: Option<usize>,
+        /// `[fulfill] strict_dialect` refused a unit test. A repair worker
+        /// cannot change the target, and deleting the test would be its only
+        /// way to green, so this blocks without a repair round.
+        dialect_refused: bool,
         /// Digest over the EXPANDED check set this bundle verified, when
         /// it could be computed. Recorded on the green transition and
         /// re-checked at observation, so an edit to a shared
@@ -1318,6 +1322,25 @@ pub fn decide(observed: &FulfillStateRecord, event: Event, now: DateTime<Utc>) -
                     event: verify_green_event(&detail),
                     task: TaskKind::Propose,
                 }
+            }
+            // Ahead of the repair arm: see `dialect_refused`.
+            Event::VerifyBundle {
+                dialect_refused: true,
+                detail,
+                ..
+            } => {
+                let reason = format!(
+                    "[fulfill] strict_dialect refused a unit test, and a repair round cannot \
+                     change that. Set `strict_dialect = false` or change the model's target, \
+                     then retry: {detail}"
+                );
+                let record = blocked(observed, reason, now);
+                blocked_stop(
+                    record,
+                    "unit test refused by strict_dialect".to_string(),
+                    &product,
+                    &detail,
+                )
             }
             Event::VerifyBundle { detail, .. } => {
                 if observed.repair_rounds >= MAX_REPAIR_ROUNDS {
@@ -3392,6 +3415,7 @@ mod tests {
             tests_deferred: Some(tests_deferred),
             detail: deferred_note(tests_deferred).unwrap_or_default(),
             checks_digest: Some("sha256:verified".to_string()),
+            dialect_refused: false,
         }
     }
 
@@ -3490,6 +3514,7 @@ mod tests {
                 tests_deferred: None,
                 detail: note.clone(),
                 checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: false,
             },
             now(),
         );
@@ -3520,6 +3545,7 @@ mod tests {
                 tests_deferred: Some(6),
                 detail: "test failures: revenue_daily: binder error".into(),
                 checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: false,
             },
             now(),
         );
@@ -3528,6 +3554,37 @@ mod tests {
         };
         assert_eq!(task, TaskKind::Repair, "an execution failure is still red");
         assert_eq!(record.state, FulfillState::Drafting);
+    }
+
+    #[test]
+    fn a_strict_dialect_refusal_blocks_without_a_repair_round() {
+        let mut prior = rec(FulfillState::Verifying);
+        prior.repair_rounds = 0;
+        let d = decide(
+            &prior,
+            Event::VerifyBundle {
+                compile_green: true,
+                test_green: false,
+                posture_green: true,
+                manifest_total: true,
+                tests_deferred: Some(0),
+                detail: "unit test failures: m::t: refused".into(),
+                checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: true,
+            },
+            now(),
+        );
+        let Decision::AdvanceAndStop { record, stop, .. } = d else {
+            panic!("a refusal must stop, got {d:?}");
+        };
+        assert!(
+            matches!(record.state, FulfillState::Blocked { .. }),
+            "{:?}",
+            record.state
+        );
+        assert_eq!(record.repair_rounds, 0);
+        assert!(stop.message.contains("strict_dialect"), "{}", stop.message);
+        assert!(stop.message.contains("m::t"), "{}", stop.message);
     }
 
     #[test]
@@ -3545,6 +3602,7 @@ mod tests {
                 tests_deferred: Some(6),
                 detail: "E012 on revenue_eur".into(),
                 checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: false,
             },
             now(),
         );
@@ -3587,6 +3645,7 @@ mod tests {
                 tests_deferred: None,
                 detail: "E012 on revenue_eur".into(),
                 checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: false,
             },
             now(),
         );
@@ -3696,6 +3755,7 @@ mod tests {
                 tests_deferred: Some(6),
                 detail: "unique(client_id,date) failed".into(),
                 checks_digest: Some("sha256:verified".to_string()),
+                dialect_refused: false,
             },
             now(),
         );
