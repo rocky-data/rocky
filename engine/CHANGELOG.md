@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **schedule:** the cron library (`croner`) moves from 4.0.3 to 5.0.1, and three behaviours change. Run `rocky validate` after you upgrade. (1) A weekday name outside the day-of-week field, a month name outside the month field, and a bare `L` in day-of-week no longer parse. 4.x accepted `0 0 * * jan` and ran it on Mondays. `rocky validate` reports such a `[…schedule]` cron, but `rocky tick` only skips that pipeline as not due, so it stops firing. A product `deliver_by` that no longer parses is refused. (2) A day-of-week range `SUN-SUN` now means Sunday only. It used to match every day. (3) A fixed-time job whose wall-clock time falls in a time zone gap longer than two hours no longer fails to find its next run.
 - **mcp:** `rmcp` moves from 3.10.0 to 3.12.0. `rocky mcp` advertises only tools and prompts. A client that calls `resources/list`, `resources/templates/list` or `completion/complete` now gets error `-32601` (method not found) instead of an empty result.
 
 ### Fixed
