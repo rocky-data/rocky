@@ -328,6 +328,38 @@ const AI_USAGE_DROPPED_KEY: &str = "ai_usage_dropped";
 fn is_ai_usage_reserved_key(key: &str) -> bool {
     key == AI_USAGE_SINCE_KEY || key == AI_USAGE_DROPPED_KEY
 }
+/// The value to keep when two copies of one local-only row are merged (a
+/// pending local-only stash and the current local file, see
+/// `state_sync::publish_merged`). `newer` wins, except for the two reserved
+/// [`AI_USAGE`] rows: recording began at the EARLIER of the two instants (a
+/// recreated file stamps "now"), and the dropped count is the larger one (a
+/// sum would count twice when a merge is replayed).
+pub(crate) fn merge_local_only_value(
+    table: &str,
+    key: &str,
+    older: &[u8],
+    newer: &[u8],
+) -> Vec<u8> {
+    fn parsed<T: std::str::FromStr>(raw: &[u8]) -> Option<T> {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    }
+    let keep_older = table == AI_USAGE.name()
+        && match key {
+            AI_USAGE_SINCE_KEY => {
+                let at = |raw| {
+                    parsed::<String>(raw)
+                        .and_then(|text| chrono::DateTime::parse_from_rfc3339(&text).ok())
+                };
+                match (at(older), at(newer)) {
+                    (Some(older), Some(newer)) => older < newer,
+                    (older, newer) => older.is_some() && newer.is_none(),
+                }
+            }
+            AI_USAGE_DROPPED_KEY => parsed::<u64>(older) > parsed::<u64>(newer),
+            _ => false,
+        };
+    if keep_older { older } else { newer }.to_vec()
+}
 /// The schema version that added [`AI_USAGE`].
 const AI_USAGE_SINCE_SCHEMA_VERSION: u32 = 35;
 /// The table a read-only open tolerates being absent, and only in a store

@@ -1836,19 +1836,50 @@ impl LedgerSeamSession {
     /// of planning against ghosts; the next command's start-download
     /// recreates the file). Failures are logged, never masked — the
     /// caller's original error is what propagates.
+    ///
+    /// The local-only tables never reach the remote, so they are saved to a
+    /// pending stash before the rename (#2834). This download, or the next one
+    /// if this one fails, merges the stash back and deletes it. No ledger-seam
+    /// transition writes those tables, so the stash holds committed rows only.
+    /// Both steps run under the writer lock. When another writer holds it, the
+    /// file stays in place: moving it would take that writer's rows with it.
     async fn restore_remote_winner(&self, context: &str) {
-        // Rename onto an unpredictable, owner-only name reserved with `O_EXCL`
-        // beside the state file. A name planted in advance cannot redirect or
-        // clobber the quarantined copy.
-        let quarantine = match quarantine_aside(&self.state_path) {
-            Ok(path) => Some(path),
-            Err(rename_error) => {
+        let mut stashed = false;
+        let quarantine = match acquire_publish_lock(&self.state_path).await {
+            Ok(_lock) => {
+                match redb_op_retry(|| stash_local_only_tables(&self.state_path)).await {
+                    Ok(()) => stashed = true,
+                    Err(stash_error) => warn!(
+                        stash_error = %stash_error,
+                        context,
+                        "could not save the local-only tables before restoring the \
+                         winner; they remain in the quarantined copy, which is kept"
+                    ),
+                }
+                // Rename onto an unpredictable, owner-only name reserved with
+                // `O_EXCL` beside the state file. A name planted in advance
+                // cannot redirect or clobber the quarantined copy.
+                match quarantine_aside(&self.state_path) {
+                    Ok(path) => Some(path),
+                    Err(rename_error) => {
+                        warn!(
+                            rename_error = %rename_error,
+                            context,
+                            "could not quarantine the uncommitted local ledger before \
+                             restoring the winner; a concurrent reader may observe \
+                             uncommitted rows until the re-download completes"
+                        );
+                        None
+                    }
+                }
+            }
+            Err(lock_error) => {
                 warn!(
-                    rename_error = %rename_error,
+                    lock_error = %lock_error,
                     context,
-                    "could not quarantine the uncommitted local ledger before \
-                     restoring the winner; a concurrent reader may observe \
-                     uncommitted rows until the re-download completes"
+                    "another writer holds the state file, so the uncommitted local \
+                     ledger was not quarantined; a concurrent reader may observe \
+                     uncommitted rows until a download replaces it"
                 );
                 None
             }
@@ -1856,6 +1887,7 @@ impl LedgerSeamSession {
         match download_state(&self.cfg, &self.state_path, self.replicate_schema_cache).await {
             Ok(_) => {
                 if let Some(quarantine) = &quarantine
+                    && stashed
                     && let Err(remove_error) = std::fs::remove_file(quarantine)
                 {
                     warn!(
@@ -2932,7 +2964,9 @@ impl Drop for RemoteStateSession {
 /// [`DownloadOutcome::Absent`] would otherwise leave a *stale* local file
 /// authoritative. Neither may be allowed to disturb the machine-local tables in
 /// [`crate::state::LOCAL_ONLY_TABLE_NAMES`] (`jobs`, `schema_cache`), which are
-/// stripped from the remote copy on upload and so never travel back down:
+/// stripped from the remote copy on upload and so never travel back down. A
+/// pending local-only stash (left by a failed ledger-seam restore) is merged
+/// into them first:
 ///
 /// - **Restored** — the local file is replaced by the remote (which carries the
 ///   authoritative replicated tables but *no* local-only tables). The local-only
@@ -3106,7 +3140,50 @@ async fn publish_merged(
     outcome: DownloadOutcome,
     replicate_schema_cache: bool,
 ) -> Result<(), StateSyncError> {
-    let local_exists = local_path.exists();
+    // Local-only rows a failed ledger-seam restore set aside (#2834). While
+    // that stash is pending it is part of this machine's local-only content:
+    // merge it under the current file's rows, and delete it only after the
+    // publish below succeeded.
+    let stash = local_only_stash_path(local_path);
+    let pending = stash.exists();
+    let merged = if pending && local_path.exists() {
+        Some(redb_op_retry(|| merge_local_only(&stash, local_path)).await?)
+    } else {
+        None
+    };
+    let source = match &merged {
+        Some(merged) => Some(merged.as_path()),
+        None if pending => Some(stash.as_path()),
+        None => local_path.exists().then_some(local_path),
+    };
+    let published = publish_from(staged, local_path, source, outcome, replicate_schema_cache).await;
+    if let Some(merged) = &merged {
+        let _ = std::fs::remove_file(merged);
+    }
+    if published?
+        && pending
+        && let Err(e) = std::fs::remove_file(&stash)
+    {
+        warn!(
+            error = %e,
+            stash = %stash.display(),
+            "published the local-only rows but could not delete their pending copy; \
+             the next download merges it again"
+        );
+    }
+    Ok(())
+}
+
+/// The publish step of [`publish_merged`]. `source` holds the local-only rows
+/// to keep: the local file, a pending stash, or both merged. Returns whether a
+/// file was published.
+async fn publish_from(
+    staged: &Path,
+    local_path: &Path,
+    source: Option<&Path>,
+    outcome: DownloadOutcome,
+    replicate_schema_cache: bool,
+) -> Result<bool, StateSyncError> {
     // The set to take FROM THE LOCAL FILE when a remote copy exists. Under
     // `[cache.schemas] replicate = true` the schema cache is not in it, so the
     // remote's cache survives into the published file instead of being
@@ -3115,17 +3192,22 @@ async fn publish_merged(
     match outcome {
         DownloadOutcome::Restored => {
             // `staged` holds the remote replicated tables. Overwrite its
-            // local-only tables from the current local file, or EMPTY them when
-            // there is none — a pre-this-patch remote snapshot can still carry
+            // local-only tables from this machine's rows, or EMPTY them when
+            // there are none — a pre-this-patch remote snapshot can still carry
             // another pod's `jobs` rows, which must NOT land locally (finding 6a).
-            if local_exists {
-                redb_op_retry(|| copy_named_tables(local_path, staged, tables)).await?;
-            } else {
-                redb_op_retry(|| clear_named_tables(staged, tables)).await?;
+            match source {
+                Some(source) => {
+                    redb_op_retry(|| copy_named_tables(source, staged, tables)).await?;
+                }
+                None => redb_op_retry(|| clear_named_tables(staged, tables)).await?,
             }
-            publish_atomically(staged, local_path)
+            publish_atomically(staged, local_path)?;
+            Ok(true)
         }
-        DownloadOutcome::Absent if local_exists => {
+        DownloadOutcome::Absent => {
+            let Some(source) = source else {
+                return Ok(false);
+            };
             // No remote object: the replicated tables must reset to fresh/empty
             // (finding 6) while the local-only tables are preserved. Build a fresh
             // db carrying ONLY the current local-only tables (`staged` was not
@@ -3139,13 +3221,115 @@ async fn publish_merged(
             // cache every time the remote object is missing. Replication is
             // about sharing the cache, never about discarding it (#1620).
             redb_op_retry(|| {
-                copy_named_tables(local_path, staged, crate::state::LOCAL_ONLY_TABLE_NAMES)
+                copy_named_tables(source, staged, crate::state::LOCAL_ONLY_TABLE_NAMES)
             })
             .await?;
-            publish_atomically(staged, local_path)
+            publish_atomically(staged, local_path)?;
+            Ok(true)
         }
-        DownloadOutcome::Absent => Ok(()),
     }
+}
+
+/// Where the local-only rows of `local_path` wait when a failed ledger-seam
+/// restore moved that file aside: `<state file name>.local-only-pending`.
+fn local_only_stash_path(local_path: &Path) -> PathBuf {
+    let mut name = local_path.file_name().map_or_else(
+        || std::ffi::OsString::from("state.redb"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(".local-only-pending");
+    sibling_scratch_dir(local_path).join(name)
+}
+
+/// Save the local-only tables of `local_path` to its pending stash, so that
+/// moving or losing the file does not lose them. A stash an earlier failure
+/// left is merged, not replaced. MUST be called while holding the writer lock.
+fn stash_local_only_tables(local_path: &Path) -> Result<(), StateSyncError> {
+    if !local_path.exists() {
+        return Ok(());
+    }
+    let stash = local_only_stash_path(local_path);
+    let merged = merge_local_only(&stash, local_path)?;
+    publish_atomically(&merged, &stash).inspect_err(|_| {
+        let _ = std::fs::remove_file(&merged);
+    })
+}
+
+/// Build a new owner-only scratch store holding every local-only table: the
+/// rows of `older` (when it exists) with the rows of `newer` over them. The
+/// caller renames or removes it.
+fn merge_local_only(older: &Path, newer: &Path) -> Result<PathBuf, StateSyncError> {
+    let scratch = crate::private_fs::create_private_temp_in(
+        &sibling_scratch_dir(newer),
+        ".local-only-",
+        ".tmp",
+    )
+    .map_err(StateSyncError::Io)?;
+    let built = [older, newer]
+        .into_iter()
+        .filter(|src| src.exists())
+        .try_for_each(|src| overlay_local_only_tables(src, &scratch));
+    match built {
+        Ok(()) => Ok(scratch),
+        Err(e) => {
+            let _ = std::fs::remove_file(&scratch);
+            Err(e)
+        }
+    }
+}
+
+/// Insert every local-only row of `src` into `dst`, keeping the rows `dst`
+/// already has under other keys. A key both hold is resolved by
+/// [`crate::state::merge_local_only_value`], with `src` as the newer copy.
+/// Every table is created in `dst`, empty when `src` lacks it.
+fn overlay_local_only_tables(src: &Path, dst: &Path) -> Result<(), StateSyncError> {
+    use redb::ReadableTable;
+
+    let io = |ctx: &str, e: &dyn std::fmt::Display| {
+        StateSyncError::Io(std::io::Error::other(format!("{ctx}: {e}")))
+    };
+    let src_db =
+        redb::Database::open(src).map_err(|e| io("redb open src for local-only merge", &e))?;
+    let read = src_db
+        .begin_read()
+        .map_err(|e| io("redb begin_read for local-only merge", &e))?;
+    let dst_db =
+        redb::Database::create(dst).map_err(|e| io("redb create dst for local-only merge", &e))?;
+    let txn = dst_db
+        .begin_write()
+        .map_err(|e| io("redb begin_write for local-only merge", &e))?;
+    for name in crate::state::LOCAL_ONLY_TABLE_NAMES {
+        let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new(name);
+        let mut dst_table = txn
+            .open_table(def)
+            .map_err(|e| io("redb open_table (dst) for local-only merge", &e))?;
+        let src_table = match read.open_table(def) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => continue,
+            Err(e) => return Err(io("redb open_table (src) for local-only merge", &e)),
+        };
+        let iter = src_table
+            .iter()
+            .map_err(|e| io("redb iter for local-only merge", &e))?;
+        for entry in iter {
+            let (k, v) = entry.map_err(|e| io("redb entry for local-only merge", &e))?;
+            let value = match dst_table
+                .get(k.value())
+                .map_err(|e| io("redb get (dst) for local-only merge", &e))?
+            {
+                Some(older) => {
+                    crate::state::merge_local_only_value(name, k.value(), older.value(), v.value())
+                }
+                None => v.value().to_vec(),
+            };
+            dst_table
+                .insert(k.value(), value.as_slice())
+                .map_err(|e| io("redb insert (dst) for local-only merge", &e))?;
+        }
+    }
+    txn.commit()
+        .map_err(|e| io("redb commit (dst) for local-only merge", &e))?;
+    Ok(())
 }
 
 /// Directory that should host the sibling scratch file for `local_path`, so an
@@ -8532,6 +8716,234 @@ mod tests {
             !decisions.iter().any(|row| row.plan_id == "off-unpublished"),
             "a row that never reached the remote must not stay in the local file"
         );
+        test_support::clear();
+    }
+
+    // -- Local-only tables across a failed seam (#2834) ----------------------
+
+    type LocalOnlyRows = std::collections::BTreeMap<(String, String), Vec<u8>>;
+
+    /// Write one row per local-only table, under `key`.
+    fn put_local_only_rows(path: &Path, key: &str) {
+        drop(StateStore::open(path).unwrap());
+        let db = redb::Database::open(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        for name in LOCAL_ONLY_TABLE_NAMES {
+            let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new(name);
+            txn.open_table(def)
+                .unwrap()
+                .insert(key, name.as_bytes())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn local_only_rows(path: &Path) -> LocalOnlyRows {
+        use redb::ReadableTable;
+        let db = redb::Database::open(path).expect("the local state file must exist");
+        let read = db.begin_read().unwrap();
+        let mut rows = LocalOnlyRows::new();
+        for name in LOCAL_ONLY_TABLE_NAMES {
+            let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new(name);
+            for entry in read.open_table(def).unwrap().iter().unwrap() {
+                let (k, v) = entry.unwrap();
+                rows.insert(
+                    (name.to_string(), k.value().to_string()),
+                    v.value().to_vec(),
+                );
+            }
+        }
+        rows
+    }
+
+    fn has_decision(path: &Path, plan_id: &str) -> bool {
+        StateStore::open(path)
+            .unwrap()
+            .list_policy_decisions()
+            .unwrap()
+            .iter()
+            .any(|row| row.plan_id == plan_id)
+    }
+
+    /// A harness whose pod B holds one row in every local-only table, with or
+    /// without a remote state object.
+    async fn local_only_harness(
+        mode: ConcurrencyControl,
+        remote_present: bool,
+    ) -> crate::test_harness::CrossPodHarness {
+        let mut harness = crate::test_harness::CrossPodHarness::new_s3_like();
+        harness.pod_a.cfg.concurrency_control = Some(mode);
+        harness.pod_b.cfg.concurrency_control = Some(mode);
+        if remote_present {
+            seed_state_file(&harness.pod_a.state_path);
+            harness.upload(&harness.pod_a).await.unwrap();
+        }
+        put_local_only_rows(&harness.pod_b.state_path, "mine");
+        harness
+    }
+
+    /// Run a seam that records a decision and then fails, either in the
+    /// transition or on upload. `arm` runs inside the transition, after the
+    /// attempt's own download.
+    async fn fail_seam(
+        harness: &crate::test_harness::CrossPodHarness,
+        fail_transition: bool,
+        arm: crate::fault_store::FaultOp,
+    ) {
+        let faults = harness.faults.clone();
+        LedgerSeamSession::new(&harness.pod_b.cfg, &harness.pod_b.state_path, false)
+            .execute(move |store, _| {
+                faults.arm(arm, crate::fault_store::FaultMode::FailAll);
+                let written = store.record_policy_decision(&seam_policy_record("unpublished"));
+                Box::pin(async move {
+                    written?;
+                    if fail_transition {
+                        return Err(StateSyncError::SeamTransition("refused".into()));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .expect_err("the seam must fail");
+        harness.faults.clear();
+    }
+
+    /// A failed transition or upload keeps every local-only table and drops
+    /// the uncommitted rows, with and without a remote object, under both
+    /// concurrency modes.
+    #[tokio::test]
+    async fn ledger_seam_failure_keeps_the_local_only_tables() {
+        use crate::fault_store::FaultOp;
+        let _serial = test_support::serial_guard();
+        for mode in [ConcurrencyControl::Cas, ConcurrencyControl::Off] {
+            for remote_present in [true, false] {
+                for fail_transition in [true, false] {
+                    let case = format!("{mode:?} remote={remote_present} {fail_transition}");
+                    test_support::clear();
+                    let harness = local_only_harness(mode, remote_present).await;
+                    let path = harness.pod_b.state_path.clone();
+                    let before = local_only_rows(&path);
+                    assert!(before.len() >= LOCAL_ONLY_TABLE_NAMES.len());
+
+                    // A failed transition never uploads; an upload failure
+                    // needs the PUT to fail.
+                    fail_seam(&harness, fail_transition, FaultOp::Put).await;
+
+                    assert!(path.exists(), "{case}");
+                    assert_eq!(local_only_rows(&path), before, "{case}");
+                    assert!(!has_decision(&path, "unpublished"), "{case}");
+                    assert!(!local_only_stash_path(&path).exists(), "{case}");
+                }
+            }
+        }
+        test_support::clear();
+    }
+
+    /// When the restore download fails too, readers see no state file, and the
+    /// next download brings the local-only tables back. Rows another writer
+    /// recorded in between are kept, and "recording began" stays the earlier
+    /// instant.
+    #[tokio::test]
+    async fn ledger_seam_failed_restore_hands_local_only_tables_to_the_next_download() {
+        use crate::fault_store::FaultOp;
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let harness = local_only_harness(ConcurrencyControl::Cas, true).await;
+        let path = harness.pod_b.state_path.clone();
+        let since = chrono::Utc::now() - chrono::Duration::days(400);
+        StateStore::open(&path)
+            .unwrap()
+            .stamp_ai_usage_since(since)
+            .unwrap();
+        let before = local_only_rows(&path);
+        let stash = local_only_stash_path(&path);
+
+        fail_seam(&harness, true, FaultOp::Get).await;
+        assert!(
+            !path.exists(),
+            "a failed restore leaves readers with absence"
+        );
+        assert!(stash.exists());
+
+        // A second failed restore before any download merges into the stash.
+        put_local_only_rows(&path, "between");
+        {
+            let session = LedgerSeamSession::new(&harness.pod_b.cfg, &path, false);
+            harness
+                .faults
+                .arm(FaultOp::Get, crate::fault_store::FaultMode::FailAll);
+            session.restore_remote_winner("test").await;
+            harness.faults.clear();
+        }
+        // And a writer recreates the file with no download.
+        put_local_only_rows(&path, "after");
+        let saved = std::fs::read(&stash).unwrap();
+
+        let _authority = download_state(&harness.pod_b.cfg, &path, false)
+            .await
+            .unwrap();
+        assert!(!stash.exists(), "a published stash is deleted");
+        let rows = local_only_rows(&path);
+        for (key, value) in &before {
+            assert_eq!(rows.get(key), Some(value), "{key:?}");
+        }
+        for name in LOCAL_ONLY_TABLE_NAMES {
+            for key in ["between", "after"] {
+                assert!(rows.contains_key(&(name.to_string(), key.to_string())));
+            }
+        }
+        assert_eq!(
+            StateStore::open(&path).unwrap().ai_usage_since().unwrap(),
+            Some(since)
+        );
+
+        // A stash that survived its publish is merged again without harm.
+        std::fs::write(&stash, saved).unwrap();
+        let _authority = download_state(&harness.pod_b.cfg, &path, false)
+            .await
+            .unwrap();
+        assert_eq!(local_only_rows(&path), rows);
+        test_support::clear();
+    }
+
+    /// The pending stash is applied when no remote object exists either.
+    #[tokio::test]
+    async fn pending_local_only_stash_is_published_when_the_remote_is_absent() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let harness = local_only_harness(ConcurrencyControl::Cas, false).await;
+        let path = harness.pod_b.state_path.clone();
+        let before = local_only_rows(&path);
+        stash_local_only_tables(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let _authority = download_state(&harness.pod_b.cfg, &path, false)
+            .await
+            .unwrap();
+        assert_eq!(local_only_rows(&path), before);
+        assert!(!local_only_stash_path(&path).exists());
+        test_support::clear();
+    }
+
+    /// While another writer holds the store, the restore leaves the file in
+    /// place instead of moving that writer's rows away.
+    #[tokio::test]
+    async fn restore_does_not_quarantine_a_file_another_writer_holds() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let harness = local_only_harness(ConcurrencyControl::Cas, true).await;
+        let path = harness.pod_b.state_path.clone();
+        let before = local_only_rows(&path);
+        let session = LedgerSeamSession::new(&harness.pod_b.cfg, &path, false);
+
+        crate::test_harness::with_held_writer(&path, session.restore_remote_winner("test")).await;
+
+        assert_eq!(local_only_rows(&path), before);
+        let moved = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("unpublished"));
+        assert!(!moved);
         test_support::clear();
     }
 
