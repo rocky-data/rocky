@@ -1834,7 +1834,9 @@ impl LedgerSeamSession {
     /// fails, it is kept for forensics and readers see absence (fail-closed
     /// — audit, brief, and `restore plan` error on a missing store instead
     /// of planning against ghosts; the next command's start-download
-    /// recreates the file). Failures are logged, never masked — the
+    /// recreates the file). When the remote has no state object, the download
+    /// publishes a complete store that holds only the local-only rows, so
+    /// readers see no replicated rows. Failures are logged, never masked — the
     /// caller's original error is what propagates.
     ///
     /// The local-only tables never reach the remote, so they are saved to a
@@ -2982,9 +2984,9 @@ impl Drop for RemoteStateSession {
 ///   schema version down to the floor. For a REMOTE backend the
 ///   replicated tables must become **fresh** (empty) — a switch to an empty
 ///   prefix must not keep stale watermarks (finding 6) — while the local-only
-///   tables are preserved. The pre-download snapshot already holds *only* the
-///   local-only tables, so promoting it to the authoritative file both clears
-///   the replicated tables and keeps `jobs` / `schema_cache`.
+///   tables are preserved. The published file is built from the local-only
+///   rows, with every other table created empty, so a read-only open accepts
+///   it.
 ///
 /// The **Local** backend performs no transfer, so there is nothing to replace
 /// and nothing to preserve — it delegates straight to [`download_state_inner`].
@@ -3121,8 +3123,7 @@ async fn acquire_publish_lock(
         }
     }
     Err(StateSyncError::Io(std::io::Error::other(format!(
-        "could not acquire the state writer lock to publish downloaded state \
-         (another writer holds it): {}",
+        "could not acquire the state writer lock (another writer holds it): {}",
         last.expect("retry loop runs at least once")
     ))))
 }
@@ -3145,7 +3146,7 @@ async fn publish_merged(
     // publish below succeeded.
     let stash = local_only_stash_path(local_path);
     let pending = stash.exists();
-    let merged = if pending && local_path.exists() {
+    let merged = if pending {
         Some(
             redb_op_retry(|| merge_local_only(&stash, local_path))
                 .await
@@ -3163,7 +3164,6 @@ async fn publish_merged(
     };
     let source = match &merged {
         Some(merged) => Some(merged.as_path()),
-        None if pending => Some(stash.as_path()),
         None => local_path.exists().then_some(local_path),
     };
     let published = publish_from(staged, local_path, source, outcome, replicate_schema_cache)
@@ -3230,9 +3230,10 @@ async fn publish_from(
             };
             // No remote object: the replicated tables must reset to fresh/empty
             // (finding 6) while the local-only tables are preserved. Build a fresh
-            // db carrying ONLY the current local-only tables (`staged` was not
-            // written by an `Absent` download, so `copy_named_tables` creates it
-            // with just those tables → replicated tables are empty on next open).
+            // db with the current local-only rows (`staged` was not written by an
+            // `Absent` download, so `copy_named_tables` creates it), then create
+            // every other table empty. A read-only open refuses a store that
+            // lacks a table.
             //
             // This arm deliberately keeps the FULL local-only set even when
             // replicating. There is no remote schema cache to inherit here, and
@@ -3244,6 +3245,8 @@ async fn publish_from(
                 copy_named_tables(source, staged, crate::state::LOCAL_ONLY_TABLE_NAMES)
             })
             .await?;
+            // After the copy, so a kept "recording began" row is not restamped.
+            crate::state::materialize_tables(staged)?;
             publish_atomically(staged, local_path)?;
             Ok(true)
         }
@@ -3285,10 +3288,23 @@ fn merge_local_only(older: &Path, newer: &Path) -> Result<PathBuf, StateSyncErro
         ".tmp",
     )
     .map_err(StateSyncError::Io)?;
-    let built = [older, newer]
+    // `older` is the pending stash. A failure to read it stops every remote
+    // download, so its error names the file and the way out.
+    let built = [(older, true), (newer, false)]
         .into_iter()
-        .filter(|src| src.exists())
-        .try_for_each(|src| overlay_local_only_tables(src, &scratch));
+        .filter(|(src, _)| src.exists())
+        .try_for_each(|(src, is_stash)| {
+            overlay_local_only_tables(src, &scratch).map_err(|e| {
+                if !is_stash {
+                    return e;
+                }
+                StateSyncError::Io(std::io::Error::other(format!(
+                    "could not merge the pending local-only copy {}: {e}. If that file is \
+                     damaged, delete it to continue without its rows",
+                    src.display()
+                )))
+            })
+        });
     match built {
         Ok(()) => Ok(scratch),
         Err(e) => {
@@ -8776,6 +8792,14 @@ mod tests {
         rows
     }
 
+    /// Every read-only open takes the file as it is, with no read-write open
+    /// before it.
+    fn assert_readers_accept(path: &Path, case: &str) {
+        drop(StateStore::open_read_only(path).expect(case));
+        let store = StateStore::open_read_only_or_empty(path).expect(case);
+        assert!(store.list_policy_decisions().is_ok(), "{case}");
+    }
+
     fn has_decision(path: &Path, plan_id: &str) -> bool {
         StateStore::open(path)
             .unwrap()
@@ -8851,8 +8875,11 @@ mod tests {
 
                     assert!(path.exists(), "{case}");
                     assert_eq!(local_only_rows(&path), before, "{case}");
+                    assert_readers_accept(&path, &case);
                     assert!(!has_decision(&path, "unpublished"), "{case}");
                     assert!(!local_only_stash_path(&path).exists(), "{case}");
+                    // The read-write open above kept the rows readable.
+                    assert_eq!(local_only_rows(&path), before, "{case}");
                 }
             }
         }
@@ -8942,6 +8969,71 @@ mod tests {
             .unwrap();
         assert_eq!(local_only_rows(&path), before);
         assert!(!local_only_stash_path(&path).exists());
+        test_support::clear();
+    }
+
+    /// A download with no remote object rebuilds a full local file into one a
+    /// read-only open accepts.
+    #[tokio::test]
+    async fn absent_remote_download_publishes_a_readable_store() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let harness = local_only_harness(ConcurrencyControl::Cas, false).await;
+        let path = harness.pod_b.state_path.clone();
+        let before = local_only_rows(&path);
+
+        let _authority = download_state(&harness.pod_b.cfg, &path, false)
+            .await
+            .unwrap();
+
+        assert_readers_accept(&path, "absent remote");
+        assert_eq!(local_only_rows(&path), before);
+        test_support::clear();
+    }
+
+    /// A publish that fails keeps the pending stash for the next download.
+    #[tokio::test]
+    async fn failed_publish_keeps_the_pending_stash() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".rocky-state.redb");
+        put_local_only_rows(&path, "mine");
+        stash_local_only_tables(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let staged = dir.path().join("staged.redb");
+        std::fs::write(&staged, b"not a redb file").unwrap();
+
+        publish_merged(&staged, &path, DownloadOutcome::Restored, false)
+            .await
+            .expect_err("the staged file cannot be opened");
+
+        assert!(local_only_stash_path(&path).exists());
+        assert!(!path.exists());
+    }
+
+    /// A stash redb cannot open fails the download, and the error names the
+    /// file and what to do, with and without a current local file.
+    #[tokio::test]
+    async fn unreadable_stash_fails_the_download_and_names_the_file() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        for local_file in [true, false] {
+            let harness = local_only_harness(ConcurrencyControl::Cas, true).await;
+            let path = harness.pod_b.state_path.clone();
+            if !local_file {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let stash = local_only_stash_path(&path);
+            std::fs::write(&stash, b"not a redb file").unwrap();
+
+            let error = download_state(&harness.pod_b.cfg, &path, false)
+                .await
+                .expect_err("an unreadable stash must fail the download")
+                .to_string();
+
+            assert!(error.contains(&stash.display().to_string()), "{error}");
+            assert!(error.contains("delete it"), "{error}");
+            assert_eq!(std::fs::read(&stash).unwrap(), b"not a redb file");
+        }
         test_support::clear();
     }
 

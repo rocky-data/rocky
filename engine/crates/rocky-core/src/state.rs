@@ -360,6 +360,15 @@ pub(crate) fn merge_local_only_value(
         };
     if keep_older { older } else { newer }.to_vec()
 }
+/// Create every table the store at `path` lacks and stamp the schema version,
+/// as a read-write open does, without taking a writer lock. For a scratch file
+/// that is about to be published: a read-only open refuses a store that lacks
+/// a table.
+pub(crate) fn materialize_tables(path: &Path) -> Result<(), StateError> {
+    let db = open_redb_with_retry(path, None)?;
+    StateStore::init_db(&db, path, OpenMode::ReadWrite, SchemaMismatchPolicy::Fail)?;
+    Ok(())
+}
 /// The schema version that added [`AI_USAGE`].
 const AI_USAGE_SINCE_SCHEMA_VERSION: u32 = 35;
 /// The table a read-only open tolerates being absent, and only in a store
