@@ -294,7 +294,9 @@ These are not reported:
 - a set of numeric types, even one Rocky has no common type for (a float with a decimal): every warehouse has a numeric type for it;
 - a set with a `VARIANT` branch, or whose branches are all one composite kind (`ARRAY`, `MAP` or `STRUCT`): Rocky does not unify their element types;
 - a quoted string literal branch (`'2024-01-01'`) beside date, timestamp or string branches: every warehouse casts it, so only those branches are judged. Beside any other type it is a string;
-- a set operation inside a CTE or a subquery. Only the model's own query is checked, nested set operations included.
+- a column of an outer query that a correlated subquery reads: Rocky does not resolve its type there.
+
+Every set operation in the model is checked: in the query itself, a CTE, a derived table or a subquery, at any depth. A CTE nothing reads is checked too. The message says where the set operation is.
 
 #### A model whose SQL does not parse (`E074`)
 
@@ -557,7 +559,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W051` | A user-defined function call could not be fully verified (an unknown argument type, or an implicit argument conversion) |
 | `W053` | A `[clickhouse]` `order_by` or `partition_by` column is not in the model's output |
 | `W056` | An `incremental` model sets no `lookback`, so a late row whose timestamp equals the target's `MAX` watermark is never loaded. `unique_key` alone does not fix this |
-| `W072` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` give a column types with no common type. Numeric sets and set operations inside a CTE or subquery are not checked. See [Set-operation branch types](#set-operation-branch-types-with-no-common-type-w072) |
+| `W072` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` give a column types with no common type. CTEs and subqueries are checked too. Numeric sets are not reported. See [Set-operation branch types](#set-operation-branch-types-with-no-common-type-w072) |
 | `W075` | A `unique_key` column of a `merge` model, or of an `incremental` model with a `unique_key`, can be NULL. See [NULL values in `unique_key`](/reference/model-format/#null-values-in-unique_key-w075) |
 | `W058` | `rocky validate` only: a freshness block uses a deprecated spelling (`threshold_seconds`, `max_lag_seconds`, `expected_lag_seconds`, `max_lag`, `severity`). It still works; the message names the `warn_after` / `error_after` replacement |
 | `I001` | Model dependency inferred from SQL |
