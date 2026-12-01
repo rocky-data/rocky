@@ -30,7 +30,7 @@ An `incremental` model that reads a raw source follows one of two rules:
 
 A model without a `lookback` reads only the rows above its target's own `MAX(<timestamp>)`. That value can sit below the source's, for example when the SQL filters or joins rows away, or when a `unique_key` upsert keeps the older of two rows for one key. A late row in that gap changes the output while the source `MAX(<timestamp>)` stays the same. Rocky does not try to prove from the SQL that a model copies every row.
 
-So with `skip_rowcount_fallback` off, a model that reads a raw table does not skip. A model that reads only project models still follows their verdicts. A read counts as a project model only when it resolves to one of the model's dependencies. Any other read counts as a raw table, including a read of a table with the model's own name. This applies to a qualified read such as `FROM main.orders` too: declare the model in [`depends_on`](/reference/model-format/) to have it follow that model's verdict.
+So with `skip_rowcount_fallback` off, a model that reads a raw table does not skip. A model that reads only project models still follows their verdicts. A read counts as a project model only when it resolves to one of the model's dependencies. A `schema.table` read of a model's target is such a dependency. Any other read counts as a raw table, including a read of a table with the model's own name.
 
 If either is in doubt, the model builds.
 

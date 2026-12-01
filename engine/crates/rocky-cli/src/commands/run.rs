@@ -47107,51 +47107,31 @@ auto_create_schemas = true
         assert!(built(&out, "events"), "the raw table changed");
     }
 
-    /// #2783 case 3, the other half: a qualified read of a project model with
-    /// no `depends_on` edge is not covered by any verdict, so it is probed.
+    /// A `schema.table` read of a model gets a run-time dependency edge, so it
+    /// follows that model's verdict and build time and is not probed as a raw
+    /// source: with no row-count fallback it still skips.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_probes_a_model_read_that_is_not_a_dependency_edge() {
+    async fn gate_treats_a_schema_qualified_model_read_as_a_dependency() {
         let tmp = tempfile::TempDir::new().unwrap();
         let models_dir = tmp.path().join("models");
         std::fs::create_dir(&models_dir).unwrap();
         let db = tmp.path().join("g.duckdb");
         let state = StateStore::open(&tmp.path().join("state")).unwrap();
         let success = rocky_core::state::RunStatus::Success;
+        let gate = active_gate(false, 0);
 
-        seed_src(&db, 3).await;
-        write_model_with_skip(&models_dir, "up", "SELECT id FROM main.src", "");
-        run_with_gate(
-            &models_dir,
-            &db,
-            &state,
-            active_gate(false, 0),
-            "run-1",
-            success,
-        )
-        .await;
+        write_model_with_skip(&models_dir, "up", "SELECT 1 AS id", "");
         write_model_with_skip(&models_dir, "down", "SELECT id FROM main.up", "");
-        run_with_gate(
-            &models_dir,
-            &db,
-            &state,
-            active_gate(false, 0),
-            "run-2",
-            success,
-        )
-        .await;
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
 
-        // Without the row-count fallback a probed table has no signal.
-        let out = run_with_gate(
-            &models_dir,
-            &db,
-            &state,
-            active_gate(false, 0),
-            "run-3",
-            success,
-        )
-        .await;
-        assert!(built(&out, "down"), "no edge and no signal proves nothing");
+        write_model_with_skip(&models_dir, "up", "SELECT 2 AS id", "");
+        run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up")).await;
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"));
+        assert!(built(&full, "down"), "down is older than up's rebuild");
     }
 
     /// #2783 case 4: the target is dropped and the state store is kept.
