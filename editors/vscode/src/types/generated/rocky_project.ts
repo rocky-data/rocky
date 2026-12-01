@@ -1412,6 +1412,10 @@ export interface FulfillConfig {
    * The agent driver. `rocky fulfill` refuses to dispatch worker tasks until one is configured.
    */
   driver?: FulfillDriverConfig | null;
+  /**
+   * Refuse, instead of running on DuckDB, each fixture `[[test]]` of the product's model when the model's target warehouse is not DuckDB alone. A refused test fails verification. Same rule as `rocky test --strict-dialect`. Off by default.
+   */
+  strict_dialect?: boolean;
 }
 /**
  * `[gc]` — storage-reclamation settings for `rocky gc` and its review-gated `rocky apply <gc-plan>`.

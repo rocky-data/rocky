@@ -2452,6 +2452,10 @@ class FulfillConfig(BaseModel):
     """
     The agent driver. `rocky fulfill` refuses to dispatch worker tasks until one is configured.
     """
+    strict_dialect: bool | None = None
+    """
+    Refuse, instead of running on DuckDB, each fixture `[[test]]` of the product's model when the model's target warehouse is not DuckDB alone. A refused test fails verification. Same rule as `rocky test --strict-dialect`. Off by default.
+    """
 
 
 class HooksConfig(BaseModel):
