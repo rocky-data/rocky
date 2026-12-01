@@ -45921,6 +45921,29 @@ auto_create_schemas = true
         run_id: &str,
         persist_status: rocky_core::state::RunStatus,
     ) -> RunOutput {
+        run_with_gate_selected(
+            models_dir,
+            db_path,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            None,
+        )
+        .await
+    }
+
+    /// [`run_with_gate`] with a `--model` filter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_selected(
+        models_dir: &std::path::Path,
+        db_path: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
         let adapter = DuckDbWarehouseAdapter::open(db_path).expect("open duckdb");
@@ -45933,7 +45956,7 @@ auto_create_schemas = true
             Some(state_store),
             &opts,
             run_id,
-            None,
+            model_name_filter,
             None, // model_set: no backfill scope in this test
             &mut output,
             None,
@@ -47081,6 +47104,153 @@ auto_create_schemas = true
             built(&out2, "down"),
             "down must rebuild because its upstream up was rebuilt this run (B3 recursion)"
         );
+    }
+
+    /// #2783 case 2: a `--model` run rebuilds `up` alone. The next full run
+    /// skips `up`, but `down` was built before that rebuild, so it must build.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_downstream_builds_after_a_partial_run_rebuilt_its_upstream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "up", "SELECT id FROM main.src", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM up", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: with nothing changed, both skip.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        seed_src(&db, 4).await;
+        let partial =
+            run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up"))
+                .await;
+        assert!(built(&partial, "up"));
+        assert_eq!(count_rows(&db, "down").await, 3);
+
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"), "up is current");
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+        assert_eq!(count_rows(&db, "down").await, 4);
+
+        // Control: down's new baseline is newer than up's build.
+        let settled = run_with_gate(&models_dir, &db, &state, gate, "run-5", success).await;
+        assert_eq!(settled.tables_skipped, 2);
+    }
+
+    /// #2783 case 3: model `events` reads the bare table `events`
+    /// (`main.events`) and writes elsewhere. The read matches the model's own
+    /// name, which is no dependency edge, so the raw table must be probed.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_read_that_has_the_models_own_name() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        {
+            let seed = DuckDbWarehouseAdapter::open(&db).expect("seed open");
+            for sql in [
+                "CREATE SCHEMA mart",
+                "CREATE TABLE main.events AS SELECT 1 AS id",
+            ] {
+                seed.execute_statement(sql).await.unwrap();
+            }
+        }
+        std::fs::write(models_dir.join("events.sql"), "SELECT id FROM events\n").unwrap();
+        std::fs::write(
+            models_dir.join("events.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\n\
+             schema = \"mart\"\ntable = \"events\"\n",
+        )
+        .unwrap();
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: an unchanged raw source still skips.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 1);
+
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("mutation open")
+            .execute_statement("INSERT INTO main.events VALUES (2)")
+            .await
+            .unwrap();
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-3", success).await;
+        assert!(built(&out, "events"), "the raw table changed");
+    }
+
+    /// A `schema.table` read of a model gets a run-time dependency edge, so it
+    /// follows that model's verdict and build time and is not probed as a raw
+    /// source: with no row-count fallback it still skips.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_treats_a_schema_qualified_model_read_as_a_dependency() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        let gate = active_gate(false, 0);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 1 AS id", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM main.up", "");
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 2 AS id", "");
+        run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up")).await;
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"));
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+    }
+
+    /// #2783 case 4: the target is dropped and the state store is kept.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_builds_a_model_whose_target_was_dropped() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "m", "SELECT id FROM main.src", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("drop open")
+            .execute_statement("DROP TABLE main.m")
+            .await
+            .unwrap();
+
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert!(built(&out, "m"));
+        assert_eq!(
+            decision_for(&out, "m"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            )),
+        );
+        assert_eq!(count_rows(&db, "m").await, 3);
     }
 
     /// E039's production run path refreshes independent models but never lets
