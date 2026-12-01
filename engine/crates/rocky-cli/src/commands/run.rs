@@ -16227,6 +16227,9 @@ async fn execute_models_phase(
                         // records this run's input-match entry at R's hash. The
                         // back-link to R is surfaced here for the run log.
                         if let Some(reuse) = &summary.reused_from {
+                            output
+                                .reused_models
+                                .insert(model_name.to_string(), reuse.reused_run_id.clone());
                             info!(
                                 model = model_name,
                                 target = target_table_full_name.as_str(),
@@ -28495,6 +28498,7 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -46740,6 +46744,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
                 started_at: now,
@@ -49637,6 +49642,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49853,6 +49859,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49999,6 +50006,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -50149,6 +50157,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51145,6 +51154,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51464,6 +51474,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),
                 started_at: now,
