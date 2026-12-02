@@ -1,0 +1,510 @@
+//! The text of a config error with no value from the file in it.
+//!
+//! A [`ConfigError`] quotes what the file holds: `toml` prints the source line
+//! a parse error points at, `serde` prints the value it could not convert, and
+//! the validators print the field they refuse. [`ConfigError::redacted_message`]
+//! builds the same report from parts known not to be values: the line and
+//! column, key paths, table and field names, environment variable names and
+//! Rocky's own wording. It does not scan the rendered message for quotes. It
+//! rebuilds it from an allow-list, so a value cannot pass through, whatever
+//! characters it holds.
+//!
+//! The CLI keeps the full report. A surface that is served to other readers,
+//! such as an HTTP response, uses the redacted one.
+
+use crate::config::ConfigError;
+
+/// The reason shown when the reason is not one Rocky knows to be free of
+/// values. It holds no quote character, so a later quote scan cannot
+/// change it.
+pub const REASON_NOT_SHOWN: &str = "reason not shown here; run rocky validate to see it";
+
+/// The text `toml` starts a parse error with.
+const TOML_PARSE_ERROR: &str = "TOML parse error";
+
+/// The fixed descriptions `toml_parser` and `toml` give a syntax error. The
+/// list of expected tokens after them is fixed text too.
+const SYNTAX_DESCRIPTIONS: &[&str] = &[
+    "`_` may only go between digits",
+    "cannot recurse further; max recursion depth met",
+    "carriage return must be followed by newline",
+    "could not allocate for string",
+    "duplicate key",
+    "extra `=`",
+    "extra assignment between key-value pairs",
+    "extra comma in array",
+    "extra comma in inline table",
+    "floating-point number overflowed",
+    "integer number overflowed",
+    "integers with a radix cannot be signed",
+    "invalid basic string",
+    "invalid boolean",
+    "invalid comment character",
+    "invalid date-time",
+    "invalid float",
+    "invalid hexadecimal number",
+    "invalid octal number",
+    "invalid binary number",
+    "invalid inline table element",
+    "invalid integer number",
+    "invalid key-value pair",
+    "invalid literal string",
+    "invalid multi-line basic string",
+    "invalid multi-line literal string",
+    "invalid string",
+    "invalid unquoted key",
+    "invalid value",
+    "key with no value",
+    "keys cannot be multi-line basic strings",
+    "keys cannot be multi-line literal strings",
+    "missing array opening",
+    "missing assignment between key-value pairs",
+    "missing comma between array elements",
+    "missing comma between key-value pairs",
+    "missing comment start",
+    "missing escaped value",
+    "missing inline table opening",
+    "missing key for inline table element",
+    "missing opening quote",
+    "missing table open",
+    "missing value",
+    "missing value for key",
+    "radix must be lowercase",
+    "recursion limit",
+    "redundant integer number prefix",
+    "redundant numeric sign",
+    "string values must be quoted",
+    "too few unicode value digits",
+    "unclosed array",
+    "unclosed array table",
+    "unclosed inline table",
+    "unclosed table",
+    "unexpected `=` in array",
+    "unexpected content",
+    "unexpected content between comment and newline",
+    "unexpected key or value",
+    "unexpected leading zero",
+    "unexpected sign",
+    "unquoted keys cannot be empty",
+    "wanted string or table",
+];
+
+/// A key path, table name or field name: the characters a bare TOML key can
+/// hold, plus the dot that joins the parts of a path.
+fn is_key_text(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// The text after the last `, expected ` in `line`. `serde` and `toml` put
+/// what the code expected there, after any value from the file.
+fn expected_part(line: &str) -> Option<&str> {
+    line.rfind(", expected ")
+        .map(|at| &line[at + ", expected ".len()..])
+}
+
+/// One line of a `toml` or `serde` reason, rebuilt from parts that hold no
+/// value. A reason Rocky does not recognise becomes [`REASON_NOT_SHOWN`].
+///
+/// A reason this function returns is returned unchanged when it is passed in
+/// again, so a message can be redacted twice.
+fn redacted_reason(line: &str) -> String {
+    if line == REASON_NOT_SHOWN {
+        return line.to_string();
+    }
+    let description = line.split(", expected ").next().unwrap_or(line);
+    if SYNTAX_DESCRIPTIONS.contains(&description) {
+        // The expected tokens come from the parser, never from the file.
+        return line.to_string();
+    }
+    if let Some(kind) = description
+        .strip_prefix("cannot extend value of type ")
+        .and_then(|rest| rest.strip_suffix(" with a dotted key"))
+        && kind.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+    {
+        return description.to_string();
+    }
+    // `label` then `: `, ` ` or `, `: the first is what `serde` writes, the
+    // last is what this function writes.
+    let starts_with_label = |label: &str| {
+        line.strip_prefix(label)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ', ',']))
+    };
+    for label in ["invalid type", "invalid value", "invalid length"] {
+        if starts_with_label(label) {
+            return match expected_part(line) {
+                Some(expected) => format!("{label}, expected {expected}"),
+                None => label.to_string(),
+            };
+        }
+    }
+    if starts_with_label("unknown variant") {
+        return match expected_part(line) {
+            Some(expected) => format!("unknown variant, expected {expected}"),
+            None => "unknown variant".to_string(),
+        };
+    }
+    for label in [
+        "unknown field",
+        "missing field",
+        "duplicate field",
+        "duplicate key:",
+    ] {
+        let Some(rest) = line.strip_prefix(label) else {
+            continue;
+        };
+        let label = label.trim_end_matches(':');
+        let name = rest
+            .trim_start()
+            .strip_prefix('`')
+            .and_then(|rest| rest.split('`').next())
+            .filter(|name| is_key_text(name));
+        let mut out = match name {
+            Some(name) if label == "duplicate key" => format!("{label}: `{name}`"),
+            Some(name) => format!("{label} `{name}`"),
+            None => label.to_string(),
+        };
+        if label == "unknown field"
+            && let Some(expected) = expected_part(line)
+        {
+            out.push_str(", expected ");
+            out.push_str(expected);
+        }
+        return out;
+    }
+    REASON_NOT_SHOWN.to_string()
+}
+
+/// Whether `line` is the empty gutter line `toml` prints under the header.
+fn is_gutter(line: Option<&&str>) -> bool {
+    line.is_some_and(|line| line.trim() == "|")
+}
+
+/// Whether `name` is an environment variable name: a letter or `_`, then
+/// letters, digits and `_`. A `${...}` placeholder can hold any text, so a
+/// name that is not one is not shown.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The two lines `format_env_var_hint` in `config.rs` writes, up to the list
+/// of names.
+const ENV_VAR_HINT_LEADS: &[&str] = &[
+    "  hint: config had these env var substitutions — check one is the culprit: ",
+    "  hint: these env vars are not set, so their ${...} placeholders were left \
+     in the config text: ",
+];
+
+/// The env var hint of a parse error with only the names that are
+/// environment variable names. A line that is not one of
+/// [`ENV_VAR_HINT_LEADS`], or that is left with no name, goes.
+fn redacted_env_var_hint(hint: &str) -> String {
+    let mut out = String::new();
+    for line in hint.split('\n') {
+        let Some((lead, names)) = ENV_VAR_HINT_LEADS
+            .iter()
+            .find_map(|lead| line.strip_prefix(lead).map(|names| (lead, names)))
+        else {
+            continue;
+        };
+        let names: Vec<&str> = names
+            .split(", ")
+            .filter(|name| is_env_var_name(name))
+            .collect();
+        if !names.is_empty() {
+            out.push('\n');
+            out.push_str(lead);
+            out.push_str(&names.join(", "));
+        }
+    }
+    out
+}
+
+/// The line and column from a `TOML parse error at line L, column C` header.
+fn parse_error_position(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("TOML parse error at line ")?;
+    let (line_number, column) = rest.split_once(", column ")?;
+    Some((
+        line_number.trim().parse().ok()?,
+        column.trim().parse().ok()?,
+    ))
+}
+
+/// A rendered `toml` error with no value from the file in it.
+///
+/// `toml` renders an error in one of two shapes:
+///
+/// ```text
+/// TOML parse error at line L, column C      <reason>
+///   |                                        in `a.b`
+/// L | <source line>
+///   |   ^
+/// <reason>
+/// ```
+///
+/// The header is rebuilt from its numbers, the source line and the caret go,
+/// the reason goes through an allow-list, and the key line stays only when it
+/// is a key path.
+pub fn redacted_toml_error(rendered: &str) -> String {
+    let lines: Vec<&str> = rendered.lines().collect();
+    if let Some((line, column)) = lines.first().and_then(|first| parse_error_position(first)) {
+        // Header, gutter, source line, caret, then the reason. A message this
+        // function already rebuilt has the reason right after the header.
+        let reason_at = if is_gutter(lines.get(1)) { 4 } else { 1 };
+        let reason = lines
+            .get(reason_at)
+            .map_or_else(|| REASON_NOT_SHOWN.to_string(), |r| redacted_reason(r));
+        return format!("TOML parse error at line {line}, column {column}\n{reason}");
+    }
+    let reason = lines
+        .first()
+        .map_or_else(|| REASON_NOT_SHOWN.to_string(), |r| redacted_reason(r));
+    let key_line = lines
+        .iter()
+        .skip(1)
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| line.strip_prefix("in `")?.strip_suffix('`'))
+        .filter(|path| is_key_text(path));
+    match key_line {
+        Some(path) => format!("{reason}\nin `{path}`"),
+        None => reason,
+    }
+}
+
+/// `message` with its first `toml` parse error rebuilt by
+/// [`redacted_toml_error`]. The text before the error stays as it is, so a
+/// message that names a model file keeps the name.
+///
+/// The text after the error goes. A reason can run over several lines (a
+/// multi-line string value inside it), and nothing marks where the reason
+/// ends and other text begins. Only the parse error is rebuilt: other text
+/// before it is kept, values and all. Use it where the message may hold a
+/// parse error of a file Rocky does not otherwise redact, such as a model's
+/// sidecar file.
+pub fn with_parse_errors_redacted(message: &str) -> String {
+    let Some(at) = message.find(TOML_PARSE_ERROR) else {
+        return message.to_string();
+    };
+    format!("{}{}", &message[..at], redacted_toml_error(&message[at..]))
+}
+
+impl ConfigError {
+    /// This error's report with no value from the config file in it.
+    ///
+    /// Names that are keys stay: pipeline, adapter, connector and table names,
+    /// field paths, environment variable names and rule indices. What the file
+    /// sets as a value goes. The CLI prints the full [`Display`] form; this one
+    /// is for surfaces served to other readers.
+    ///
+    /// [`Display`]: std::fmt::Display
+    pub fn redacted_message(&self) -> String {
+        match self {
+            Self::FileNotFound { .. }
+            | Self::ReadFile(_)
+            | Self::ManualAdapterNoSchemas { .. }
+            | Self::PipelineSourceAdapterNotData { .. }
+            | Self::PipelineDiscoveryAdapterNotDiscovery { .. }
+            | Self::ReplicationMergeMissingKeys { .. }
+            | Self::TableOverrideEmptyMatch { .. }
+            | Self::TableOverrideMergeMissingKeys { .. }
+            | Self::SchemaPatternReservedComponent { .. }
+            | Self::PolicyScopeAnyConflict { .. }
+            | Self::PolicyScopeEmpty { .. }
+            | Self::PolicyRunVerifyAfter { .. }
+            | Self::PolicyBudgetZeroFailures { .. }
+            | Self::ResidencyRegionMissing { .. } => self.to_string(),
+            Self::ResidencyAiRegionUnknown { .. } => {
+                "V062: [residency] enforce = true, and the AI \
+                 request carries data with no known region. Rocky refuses to send data of \
+                 unknown region to the AI endpoint."
+                    .to_string()
+            }
+            Self::MissingEnvVar { name, .. } if is_env_var_name(name) => self.to_string(),
+            Self::MissingEnvVar { .. } => {
+                "an environment variable referenced in config is not set".to_string()
+            }
+            Self::UnreadableFile { path, .. } => format!(
+                "config file at '{}' cannot be read: {REASON_NOT_SHOWN}",
+                path.display()
+            ),
+            Self::ParseToml(error) => {
+                format!(
+                    "failed to parse TOML: {}",
+                    redacted_toml_error(&error.to_string())
+                )
+            }
+            Self::ParseTomlWithEnvContext {
+                rendered,
+                env_var_hint,
+            } => format!(
+                "failed to parse TOML: {}{}",
+                redacted_toml_error(rendered),
+                redacted_env_var_hint(env_var_hint)
+            ),
+            Self::InvalidPattern(_) => format!("invalid schema pattern: {REASON_NOT_SHOWN}"),
+            Self::AdapterMissingDiscoveryKind { name, .. } => format!(
+                "adapter '{name}' is discovery-only; add `kind = \"discovery\"` to the \
+                 [adapter.{name}] block"
+            ),
+            Self::AdapterKindUnsupported { name, .. } => format!(
+                "adapter '{name}' sets a `kind` its type does not support; {REASON_NOT_SHOWN}"
+            ),
+            Self::ManualAdapterInvalidSchema { name, .. } => {
+                format!("adapter '{name}' (type 'manual'): {REASON_NOT_SHOWN}")
+            }
+            Self::DuckDbAttachInvalid { name, .. } => {
+                format!("adapter '{name}': attach: {REASON_NOT_SHOWN}")
+            }
+            Self::AdapterSchemasNotManual { name, .. } => format!(
+                "adapter '{name}' sets `schemas`, which only a type = \"manual\" discovery \
+                 adapter reads; remove the [[adapter.{name}.schemas]] blocks"
+            ),
+            Self::TableOverrideDuplicate {
+                pipeline,
+                first_index,
+                second_index,
+                ..
+            } => format!(
+                "pipeline '{pipeline}' table_overrides have two duplicate fully-specific rules \
+                 at indices {first_index} and {second_index}. Combine them or narrow one further."
+            ),
+            Self::TableOverrideInvalidGlob {
+                pipeline,
+                rule_index,
+                ..
+            } => format!(
+                "pipeline '{pipeline}' table_overrides[{rule_index}] has an invalid glob pattern \
+                 in `match.table`: {REASON_NOT_SHOWN}"
+            ),
+            Self::UnsafeSeparator {
+                pipeline, field, ..
+            } => format!("pipeline '{pipeline}' {field} is outside the allowed set [A-Za-z0-9_.-]"),
+            Self::FivetranCacheMissingField { adapter, field, .. } => {
+                fivetran_missing_field(adapter, "cache", field)
+            }
+            Self::FivetranRatelimitMissingField { adapter, field, .. } => {
+                fivetran_missing_field(adapter, "ratelimit", field)
+            }
+            Self::FivetranStampedeMissingField { adapter, field, .. } => {
+                fivetran_missing_field(adapter, "stampede", field)
+            }
+            Self::FivetranCircuitBreakerMissingField { adapter, field, .. } => {
+                fivetran_missing_field(adapter, "circuit_breaker", field)
+            }
+            Self::PolicyUnsupportedVersion { .. } => {
+                "[policy] version is unsupported; the only supported version is 1".to_string()
+            }
+            Self::PolicyBudgetInvalidWindow { rule_index, .. } => format!(
+                "[policy] rules[{rule_index}] autonomy_budget.window is not a valid duration — \
+                 use a `<N>d` / `<N>h` span (e.g. \"7d\", \"24h\")"
+            ),
+            Self::CostPriceInvalid { key, .. } => {
+                format!("[cost] {key} is not a valid price: it must be a finite number, 0 or more")
+            }
+            Self::ProductBudgetLimitInvalid { product, key, .. } => format!(
+                "[product_budget.{product}] {key} is not a valid limit: it must be a finite \
+                 number, 0 or more"
+            ),
+            Self::SourceSyncInvalid { pipeline, .. } => {
+                format!("[pipeline.{pipeline}.source.discovery.sync] {REASON_NOT_SHOWN}")
+            }
+            Self::ReservedAssertionName { .. } => format!(
+                "[checks] an assertion name is reserved: it collides with one of the engine's \
+                 own check results. {REASON_NOT_SHOWN}"
+            ),
+            Self::DuplicateCheckName { pipeline, .. } => format!(
+                "[checks] two checks of pipeline '{pipeline}' sanitize to the same Dagster \
+                 check name. {REASON_NOT_SHOWN}"
+            ),
+            Self::StateFreezeMarkerWritesUnsupportedBackend { .. } => {
+                "[state] freeze_marker_writes = true requires a backend with a durable object \
+                 tier (s3, gcs, or tiered). Disable the flag or switch the [state] backend."
+                    .to_string()
+            }
+            Self::ConnectorInvalid { name, .. } => {
+                format!("[connector.{name}]: {REASON_NOT_SHOWN}")
+            }
+            Self::ResidencyRegionMalformed { field, .. } => format!(
+                "V060: `{field}` is not a valid region label. A region label uses only \
+                 lowercase letters, digits and hyphens, and starts with a letter or digit \
+                 (e.g. \"eu-west-1\")."
+            ),
+            Self::ResidencyCrossRegion { pipeline, .. } => format!(
+                "V061: pipeline `{pipeline}` reads from one region \
+                 (`pipeline.{pipeline}.source.region`) and writes to another \
+                 (`pipeline.{pipeline}.target.region`). Rocky refuses a plan that moves data \
+                 from one region to another. If the move is deliberate, add it to \
+                 `[residency] allow`."
+            ),
+            Self::ResidencyAiCrossRegion { .. } => "V062: the AI request carries data from one \
+                 region, and the AI endpoint (`ai.region`) is in another. Rocky refuses to send \
+                 data from one region to an AI endpoint in another. If this is deliberate, add \
+                 it to `[residency] allow`."
+                .to_string(),
+            Self::ChecksAnomalyThresholdNotFinite { pipeline, .. } => format!(
+                "pipeline '{pipeline}': checks.anomaly_threshold_pct must be a finite number; \
+                 set it to 0 to disable anomaly detection"
+            ),
+            Self::MetadataColumnValueRefused { pipeline, .. } => format!(
+                "pipeline '{pipeline}': a metadata_columns entry has a value that cannot be \
+                 used. {REASON_NOT_SHOWN}"
+            ),
+        }
+    }
+}
+
+fn fivetran_missing_field(
+    adapter: &crate::env_string::EnvString,
+    block: &str,
+    field: &crate::env_string::EnvString,
+) -> String {
+    format!(
+        "[adapter.{adapter}.{block}] the chosen backend requires `{field}` — set the field \
+         under [adapter.{adapter}.{block}] or change `backend`"
+    )
+}
+
+/// The report of an error chain that holds a [`ConfigError`], with no value
+/// from the config file in it. `None` when no link of the chain is one.
+///
+/// Each link before the config error is kept, with the config error's own
+/// text in it replaced by [`ConfigError::redacted_message`]. The links after
+/// the config error are its sources, such as the `toml` error, and are left
+/// out: the redacted message already covers them. Links are joined with `: `,
+/// as `{:#}` joins an `anyhow` chain.
+pub fn redacted_error_chain(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut links: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
+    let mut config_error = None;
+    let mut current = Some(error);
+    while let Some(link) = current {
+        if let Some(found) = link.downcast_ref::<ConfigError>() {
+            config_error = Some(found);
+            break;
+        }
+        links.push(link);
+        current = link.source();
+    }
+    let config_error = config_error?;
+    let raw = config_error.to_string();
+    let redacted = config_error.redacted_message();
+    let mut parts: Vec<String> = links
+        .iter()
+        .map(|link| link.to_string().replace(&raw, &redacted))
+        .collect();
+    // A wrapper that already printed the config error in its own text needs
+    // no second copy.
+    if !parts.last().is_some_and(|last| last.contains(&redacted)) {
+        parts.push(redacted);
+    }
+    Some(parts.join(": "))
+}
+
+#[cfg(test)]
+mod tests;

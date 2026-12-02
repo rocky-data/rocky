@@ -128,6 +128,9 @@ use crate::output::{
     ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
     TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
 };
+use rocky_core::config_error_text::{
+    REASON_NOT_SHOWN, redacted_error_chain, with_parse_errors_redacted,
+};
 
 use crate::commands::package::PackageListOutput;
 use crate::output::ConfigStatus;
@@ -506,14 +509,16 @@ impl ApiError {
     /// `500` — a `rocky.toml` the engine could not read or parse. Deliberately
     /// not the retryable `503`: retrying will not make an invalid config parse.
     ///
-    /// The message loses the TOML source snippet: the quoted line can hold a
-    /// literal token. The line, column and reason stay. The CLI's report is
-    /// unchanged.
+    /// `message` must already be redacted ([`ConfigError::redacted_message`]
+    /// or [`redacted_error_chain`]): it holds no value from the config file.
+    /// The CLI's report is unchanged.
+    ///
+    /// [`ConfigError::redacted_message`]: rocky_core::config::ConfigError::redacted_message
     fn config_invalid(message: &str) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "config_invalid",
-            without_config_values(message),
+            message.to_string(),
             Some("fix the config and retry; `rocky validate` reports the specific error"),
         )
     }
@@ -861,7 +866,9 @@ impl IntoResponse for ApiError {
 /// the existing mapping, including `503` on flock contention.
 fn map_schedule_err(err: ScheduleStatusError, state: &ServerState) -> ApiError {
     match err {
-        ScheduleStatusError::ConfigInvalid(message) => ApiError::config_invalid(&message),
+        ScheduleStatusError::ConfigInvalid(error) => {
+            ApiError::config_invalid(&route_text(&error.redacted_message(), state))
+        }
         ScheduleStatusError::State(e) => map_state_err(e, state),
     }
 }
@@ -1243,7 +1250,7 @@ impl ProjectConfigPart {
                     .collect();
                 part.branch_approval_required = Some(config.branch.approval.required);
             }
-            Err(e) => part.config_error = Some(format!("{e:#}")),
+            Err(e) => part.config_error = Some(e.redacted_message()),
         }
         part
     }
@@ -1522,7 +1529,7 @@ async fn compile_status(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
+    .map_err(|e| ApiError::internal(read_error_text(&e, &state)))?;
 
     Ok(PrettyJson(output))
 }
@@ -1603,7 +1610,7 @@ async fn full_dag(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
+    .map_err(|e| ApiError::internal(read_error_text(&e, &state)))?;
 
     let compile = state.compile_result.read().await;
     Ok(PrettyJson(mark_compiled_nodes(output, compile.as_ref())))
@@ -1837,6 +1844,14 @@ async fn get_product(
                 &state_path,
                 chrono::Utc::now(),
             );
+            // `cost_month_error` can quote the config load error. A config
+            // that does not load replaces it with the redacted report.
+            if status.cost_month_error.is_some()
+                && let Err(error) =
+                    rocky_core::config::load_optional_project_config(Some(config_path))
+            {
+                status.cost_month_error = Some(error.redacted_message());
+            }
         }
         Ok(Some(status))
     })
@@ -1909,7 +1924,7 @@ async fn cost_month(
         return Err(ApiError::engine_not_ready());
     };
     let state_path = state_path_for(&state);
-    let output = store_read(&state, move || -> anyhow::Result<ProductMonthCostOutput> {
+    let mut output = store_read(&state, move || -> anyhow::Result<ProductMonthCostOutput> {
         let now = chrono::Utc::now();
         let month = match query.month {
             Some(month) => month,
@@ -1919,6 +1934,10 @@ async fn cost_month(
     })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
+    // A warning can carry the reason a model file did not load.
+    for warning in &mut output.warnings {
+        *warning = with_parse_errors_redacted(warning);
+    }
     Ok(PrettyJson(output))
 }
 
@@ -2136,7 +2155,7 @@ async fn review_diff(
         Ok(output) => Ok(PrettyJson(output)),
         // The reviewability refusal is already handled above, so anything left
         // here is a genuine failure of this server.
-        Err(e) => Err(ApiError::internal(route_text(&format!("{e:#}"), &state))),
+        Err(e) => Err(ApiError::internal(read_error_text(&e, &state))),
     }
 }
 
@@ -2234,7 +2253,12 @@ async fn model_rows(
                 .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             Ok(response)
         }
-        Ok(Err(failure)) => Err(sample_failure_to_api_error(failure)),
+        Ok(Err(mut failure)) => {
+            if failure.kind == "config_error" {
+                failure.message = redact_config_load_error(&failure.message, config.clone()).await;
+            }
+            Err(sample_failure_to_api_error(failure))
+        }
         Err(_) => Err(ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "sample_timeout",
@@ -2363,14 +2387,97 @@ fn map_warehouse_read_err(
     {
         return map_state_err(error, state);
     }
-    let message = format!("{error:#}");
+    // A chain with no config error in it is not rebuilt. A model or adapter
+    // error can still quote a value from a file, so its quoted spans are
+    // hidden, as before.
+    let message = redacted_error_chain(error.as_ref())
+        .unwrap_or_else(|| with_quoted_spans_hidden(&format!("{error:#}")));
     if error
         .downcast_ref::<rocky_core::config::ConfigError>()
         .is_some()
     {
         return ApiError::config_invalid(&route_text(&message, state));
     }
-    ApiError::internal(route_text(&without_config_values(&message), state))
+    ApiError::internal(route_text(&message, state))
+}
+
+/// For an error of a warehouse read route that is not a config error: every
+/// quoted span becomes `<value>`, except one that names a key, field or table.
+/// It cannot tell a value from a name, so it hides both; a config error goes
+/// through [`redacted_error_chain`] instead.
+///
+/// `serde` and the config loader quote the offending value in the reason
+/// (``invalid type: integer `99887766` ``, ``unknown variant `X` ``,
+/// `unsupported pipeline type: 'X'`). This drops the TOML source snippet, then
+/// replaces every quoted span with `<value>`, except a span that names a key,
+/// field or table (``for key `adapter.default.token` ``).
+fn with_quoted_spans_hidden(message: &str) -> String {
+    let message = without_toml_source_snippet(message);
+    let chars: Vec<char> = message.chars().collect();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts_span = matches!(c, '`' | '\'' | '"')
+            && (i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ':' | '(' | '['));
+        let close = starts_span.then(|| closing_quote(&chars, i)).flatten();
+        let Some(close) = close else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+        let before = out.trim_end().to_ascii_lowercase();
+        let names_a_key = ["key", "field", "table", "section"]
+            .iter()
+            .any(|word| before.ends_with(word));
+        if names_a_key {
+            out.extend(&chars[i..=close]);
+        } else {
+            out.push_str("`<value>`");
+        }
+        i = close + 1;
+    }
+    out
+}
+
+/// The index of the quote that closes the one at `open`.
+///
+/// `serde` prints a string value in its `Debug` form, so a double quote inside
+/// the value arrives as `\"` and does not close the span.
+fn closing_quote(chars: &[char], open: usize) -> Option<usize> {
+    let quote = chars[open];
+    let mut k = open + 1;
+    while k < chars.len() {
+        if quote == '"' && chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == quote {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Drop the source lines a TOML parse error quotes.
+///
+/// `toml` renders `TOML parse error at line L, column C`, then a gutter line
+/// (`  |`), the source line (`L | text`), a caret line (`  |   ^`) and the
+/// reason. Only the source line quotes the file, but the whole snippet goes:
+/// the header already gives the line and column.
+fn without_toml_source_snippet(message: &str) -> String {
+    let is_snippet = |line: &str| {
+        let rest = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.trim_start().starts_with('|')
+    };
+    message
+        .lines()
+        .filter(|line| !is_snippet(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Query string of `GET /api/v1/estimate`.
@@ -2487,7 +2594,8 @@ async fn freshness(
 /// they can act on, rather than a bare "unmaskable column" they will read as a
 /// bug. The refusal itself is unchanged and stays fail-closed: nothing is ever
 /// served unmasked.
-fn sample_failure_to_api_error(failure: crate::commands::PreviewFailure) -> ApiError {
+fn sample_failure_to_api_error(mut failure: crate::commands::PreviewFailure) -> ApiError {
+    failure.message = with_parse_errors_redacted(&failure.message);
     let status = match failure.kind.as_str() {
         "model_not_found" => StatusCode::NOT_FOUND,
         "warehouse_gated" => StatusCode::FORBIDDEN,
@@ -2589,10 +2697,41 @@ async fn governor_brief(
     let state_path = state_path_for(&state);
     let output = store_read(&state, move || {
         compute_brief(&root, &state_path, &config, since, chrono::Utc::now())
+            .map(|output| without_brief_config_values(output, &config))
     })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
+}
+
+/// The brief carries a config load error in `config_error` and again as the
+/// note of each section that needs the config. Both are replaced by the
+/// redacted report of the same load `rocky brief` runs; `rocky brief` prints
+/// them unchanged.
+fn without_brief_config_values(
+    mut output: BriefOutput,
+    config_path: &std::path::Path,
+) -> BriefOutput {
+    let Some(raw) = output.config_error.take() else {
+        return output;
+    };
+    // `config_error` is set only when the config did not load. If it loads
+    // now, the old text is still not shown.
+    let clean = match rocky_core::config::load_optional_project_config(Some(config_path)) {
+        Err(error) => config_error_field(&raw, &error),
+        Ok(_) => format!("the config did not load; {REASON_NOT_SHOWN}"),
+    };
+    for note in [
+        &mut output.cost.note,
+        &mut output.autonomy.note,
+        &mut output.scheduler.note,
+    ] {
+        if note.as_deref() == Some(raw.as_str()) {
+            *note = Some(clean.clone());
+        }
+    }
+    output.config_error = Some(clean);
+    output
 }
 
 /// `GET /api/v1/audit/scorecard` — canonical [`AuditScorecardOutput`].
@@ -2802,66 +2941,6 @@ struct ComplianceQuery {
     exceptions_only: bool,
 }
 
-/// Drop the source lines a TOML parse error quotes.
-///
-/// `toml` renders `TOML parse error at line L, column C`, then a gutter line
-/// (`  |`), the source line (`L | text`), a caret line (`  |   ^`) and the
-/// reason. Only the source line can carry a literal secret, but the whole
-/// snippet goes: the header already gives the line and column.
-/// What an HTTP route may say about a config error: the line and column, the
-/// key path and a reason with no value in it.
-///
-/// `serde` and the config loader quote the offending value in the reason
-/// (``invalid type: integer `99887766` ``, ``unknown variant `X` ``,
-/// `unsupported pipeline type: 'X'`). A literal token placed in a typed field
-/// shows up there. This drops the TOML source snippet, then replaces every
-/// quoted span with `<value>`, except a span that names a key, field or table
-/// (``for key `adapter.default.token` ``). The CLI's own report is unchanged.
-fn without_config_values(message: &str) -> String {
-    let message = without_toml_source_snippet(message);
-    let chars: Vec<char> = message.chars().collect();
-    let mut out = String::with_capacity(message.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let starts_span = matches!(c, '`' | '\'' | '"')
-            && (i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ':' | '(' | '['));
-        let close = starts_span
-            .then(|| (i + 1..chars.len()).find(|&k| chars[k] == c))
-            .flatten();
-        let Some(close) = close else {
-            out.push(c);
-            i += 1;
-            continue;
-        };
-        let before = out.trim_end().to_ascii_lowercase();
-        let names_a_key = ["key", "field", "table", "section"]
-            .iter()
-            .any(|word| before.ends_with(word));
-        if names_a_key {
-            out.extend(&chars[i..=close]);
-        } else {
-            out.push_str("`<value>`");
-        }
-        i = close + 1;
-    }
-    out
-}
-
-fn without_toml_source_snippet(message: &str) -> String {
-    let is_snippet = |line: &str| {
-        let rest = line
-            .trim_start()
-            .trim_start_matches(|c: char| c.is_ascii_digit());
-        rest.trim_start().starts_with('|')
-    };
-    message
-        .lines()
-        .filter(|line| !is_snippet(line))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// `GET /api/v1/compliance` — canonical [`ComplianceOutput`].
 ///
 /// The same bytes as `rocky compliance --output json` for the project the
@@ -2889,7 +2968,8 @@ async fn compliance(
     .map_err(|e| map_join_err(&e))?
     .map_err(|e| match e {
         crate::commands::ComplianceRouteError::Config { .. } => {
-            ApiError::config_invalid(&route_text(&e.to_string(), &state))
+            let message = redacted_error_chain(&e).unwrap_or_else(|| e.to_string());
+            ApiError::config_invalid(&route_text(&message, &state))
         }
         crate::commands::ComplianceRouteError::Models(_) => {
             ApiError::internal(route_text(&e.to_string(), &state))
@@ -2994,6 +3074,47 @@ fn served_project_root(state: &ServerState) -> std::path::PathBuf {
     }
 }
 
+/// A field that reports `error`, the config load error the same loader gives
+/// now, with no config value in it.
+///
+/// The raw report is replaced by the redacted one where the field quotes it.
+/// A field that reports it some other way is replaced whole, so its text can
+/// never pass through.
+fn config_error_field(text: &str, error: &rocky_core::config::ConfigError) -> String {
+    let raw = error.to_string();
+    let redacted = error.redacted_message();
+    if text.contains(&raw) {
+        text.replace(&raw, &redacted)
+    } else {
+        redacted
+    }
+}
+
+/// [`config_error_field`] for a field that reports the error of
+/// [`rocky_core::config::load_rocky_config`]. When the config loads now, the
+/// field reports an adapter refusal and is replaced by fixed text.
+async fn redact_config_load_error(text: &str, config_path: std::path::PathBuf) -> String {
+    let error = tokio::task::spawn_blocking(move || {
+        rocky_core::config::load_rocky_config(&config_path).err()
+    })
+    .await
+    .ok()
+    .flatten();
+    match error {
+        Some(error) => config_error_field(text, &error),
+        // The config loads, so the adapters refused it. That reason can quote
+        // what the file sets, such as a path.
+        None => format!("the adapter configuration was refused; {REASON_NOT_SHOWN}"),
+    }
+}
+
+/// [`route_text`] of an error chain. A chain that holds a config error also
+/// loses every value it quotes.
+fn read_error_text(err: &anyhow::Error, state: &ServerState) -> String {
+    let message = redacted_error_chain(err.as_ref()).unwrap_or_else(|| format!("{err:#}"));
+    route_text(&message, state)
+}
+
 /// The message of an error that reached a read route's response, with the
 /// absolute project root, models directory and working directory replaced by
 /// `.`, so the body names no absolute local path.
@@ -3031,20 +3152,25 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
             message = message.replace(&root, ".");
         }
     }
-    message
+    with_parse_errors_redacted(&message)
 }
 
 /// Map an error from a pure, config-reading route. A `rocky.toml` the engine
 /// cannot read is `500 config_invalid`; anything else is `500 internal_error`.
 /// Both messages are scrubbed of absolute paths.
 fn map_pure_read_err(err: &anyhow::Error, state: &ServerState) -> ApiError {
-    let message = scrubbed_message(&format!("{err:#}"), state);
+    let lint = err.downcast_ref::<crate::commands::LintConfigError>();
+    let message = scrubbed_message(
+        &lint
+            .map(crate::commands::LintConfigError::redacted_message)
+            .or_else(|| redacted_error_chain(err.as_ref()))
+            .unwrap_or_else(|| format!("{err:#}")),
+        state,
+    );
     if err
         .downcast_ref::<rocky_core::config::ConfigError>()
         .is_some()
-        || err
-            .downcast_ref::<crate::commands::LintConfigError>()
-            .is_some()
+        || lint.is_some()
     {
         ApiError::config_invalid(&message)
     } else {
@@ -3300,25 +3426,26 @@ async fn doctor_local(
     // The local checks await nothing that blocks, so the report is built on the
     // store's blocking thread, behind the same gate every store read takes.
     let output = store_read(&state, move || {
-        tokio::runtime::Handle::current().block_on(crate::commands::doctor_output(
+        let output = tokio::runtime::Handle::current().block_on(crate::commands::doctor_output(
             &config_path,
             &state_path,
             None,
             crate::commands::DoctorCheckSet::Local,
             false,
-        ))
+        ));
+        scrub_doctor_output(output, &config_path_for_scrub, &state_path_for_scrub)
     })
     .await?;
-    Ok(PrettyJson(scrub_doctor_output(
-        output,
-        &config_path_for_scrub,
-        &state_path_for_scrub,
-    )))
+    Ok(PrettyJson(output))
 }
 
-/// Make a doctor report safe to serve: the quoted TOML source lines go (the
-/// same scrub `config_invalid` applies), and the config path and the project
-/// root it sits in become relative to the project root.
+/// Make a doctor report safe to serve: the config error the checks quote is
+/// replaced by its redacted report, and the config path and the project root
+/// it sits in become relative to the project root.
+///
+/// The checks print the error of [`rocky_core::config::load_rocky_config`];
+/// this loads the config the same way to find that text. It reads the file,
+/// so it runs on a blocking thread.
 fn scrub_doctor_output(
     mut output: crate::commands::DoctorOutput,
     config_path: &std::path::Path,
@@ -3342,8 +3469,14 @@ fn scrub_doctor_output(
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
     };
+    let config_error = rocky_core::config::load_rocky_config(config_path)
+        .err()
+        .map(|error| (error.to_string(), error.redacted_message()));
     let scrub = |text: &str| -> String {
-        let text = without_config_values(text);
+        let text = match &config_error {
+            Some((raw, redacted)) => text.replace(raw.as_str(), redacted),
+            None => text.to_string(),
+        };
         let text = text.replace(&state.to_string_lossy().into_owned(), &state_shown);
         let text = text.replace(&state_path.to_string_lossy().into_owned(), &state_shown);
         let text = text.replace(&config.to_string_lossy().into_owned(), &config_name);
@@ -3386,11 +3519,16 @@ async fn schedule_status(
     // --scheduler` and a cron `rocky tick` are reported against one tick lock.
     let rocky_dir = crate::commands::scheduler::rocky_dir_for_config(&config_path);
 
-    let output = store_read(&state, move || {
+    let mut output = store_read(&state, move || {
         schedule_status_output(&config_path, &state_path, &rocky_dir, chrono::Utc::now())
     })
     .await?
     .map_err(|e| map_schedule_err(e, &state))?;
+    for pipeline in &mut output.pipelines {
+        if let Some(reason) = &mut pipeline.config_error {
+            *reason = rocky_core::schedule::demand::ScheduleConfigError::redacted_text(reason);
+        }
+    }
     Ok(PrettyJson(output))
 }
 
@@ -3625,8 +3763,10 @@ async fn policy_show(
     let Some(config_path) = state.config_path.clone() else {
         return Err(ApiError::engine_not_ready());
     };
-    let (policy, state_cfg) = policy_show_config(&config_path)
-        .map_err(|e| ApiError::config_invalid(&route_text(&format!("{e:#}"), &state)))?;
+    let (policy, state_cfg) = policy_show_config(&config_path).map_err(|e| {
+        let message = redacted_error_chain(e.as_ref()).unwrap_or_else(|| format!("{e:#}"));
+        ApiError::config_invalid(&route_text(&message, &state))
+    })?;
     // With no `[policy]` block the enforcement gate returns NotConfigured
     // before it reads a freeze source. The route reads neither too, so it
     // cannot list a freeze the engine would not honour. Same branch the CLI
@@ -3739,7 +3879,10 @@ async fn webhook_trigger(
         };
         let config = match rocky_core::config::load_rocky_config(config_path) {
             Ok(c) => c,
-            Err(e) => return WebhookAccept::Failed(format!("config load failed: {e}")),
+            Err(e) => {
+                let reason = e.redacted_message();
+                return WebhookAccept::Failed(format!("config load failed: {reason}"));
+            }
         };
         if !config.pipelines.contains_key(&pipeline_for_task) {
             return WebhookAccept::PipelineNotFound;
@@ -5070,7 +5213,7 @@ async fn gate_job_against_project(
             let required = tokio::task::spawn_blocking(move || {
                 rocky_core::config::load_rocky_config(&config_path)
                     .map(|config| config.branch.approval.required)
-                    .map_err(|e| format!("{e:#}"))
+                    .map_err(|e| e.redacted_message())
             })
             .await
             .map_err(|e| map_join_err(&e))?
@@ -5090,7 +5233,7 @@ async fn gate_job_against_project(
                 judge_apply(plan.as_ref(), &|| {
                     rocky_core::config::load_rocky_config(&config_path).map_err(Into::into)
                 })
-                .map_err(|e| format!("{e:#}"))
+                .map_err(|e| redacted_error_chain(e.as_ref()).unwrap_or_else(|| format!("{e:#}")))
             })
             .await
             .map_err(|e| map_join_err(&e))?
@@ -5497,10 +5640,45 @@ async fn execute_job_subprocess(
             // Surface the actionable part of stderr as the error: the final
             // `Error:` / `Caused by:` block, never the child's tracing lines.
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = failed_job_error(kind.verb(), &output.status, &stderr);
+            let config_error = job_config_error(config_path).await;
+            let msg = failed_job_message(kind.verb(), &output.status, &stderr, config_error);
             (JobState::Failed, result, Some(msg))
         }
     }
+}
+
+/// The `error` of a failed job. `config_error` is [`job_config_error`]: when
+/// the config does not load, the job reports that, not its stderr.
+fn failed_job_message(
+    verb: &str,
+    status: &impl std::fmt::Display,
+    stderr: &str,
+    config_error: Option<String>,
+) -> String {
+    match config_error {
+        Some(redacted) => {
+            sanitize_job_text(&format!("`rocky {verb}` exited with {status}: {redacted}"))
+        }
+        None => failed_job_error(verb, status, stderr),
+    }
+}
+
+/// The redacted report of the config load error, when the project config
+/// does not load. A failed job's stderr then reports that error, with the
+/// values the file holds, so the job's `error` is this report instead.
+///
+/// The config is loaded when the job fails, with the loader that relaxes only
+/// unset credential variables. An error that loader does not give names
+/// variables, not values. `None` when the config loads or there is none.
+async fn job_config_error(config_path: Option<std::path::PathBuf>) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        rocky_core::config::load_optional_project_config(config_path.as_deref())
+            .err()
+            .map(|error| error.redacted_message())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The terminal state of a job child that exited.
@@ -5838,7 +6016,7 @@ fn sanitize_job_text(text: &str) -> String {
         .filter(|line| !is_backtrace_line(line))
         .map(strip_panic_location)
         .collect();
-    let text = lines.join("\n");
+    let text = with_parse_errors_redacted(&lines.join("\n"));
     let text = redact_absolute_paths(&crate::secret_filter::redact(text.trim()));
     let text = text.trim();
     if text.len() <= JOB_ERROR_MAX_BYTES {
@@ -6505,7 +6683,7 @@ mod tests {
     /// #1897. The filter covers a handler that does not use `PrettyJson`.
     ///
     /// `trigger_compile` hand-builds its body with axum's `Json` and inserts
-    /// `config_error` verbatim — the resolved-value leak path. This is the
+    /// `config_error`, which names the config path. This is the
     /// route a filter installed at the `PrettyJson` responder would have
     /// missed while looking correct, so it is pinned end to end through the
     /// real router rather than by calling `redact` directly.
@@ -6515,14 +6693,12 @@ mod tests {
         rocky_core::secret_registry::register_substitution("ROCKY_OUTERMOST_PROBE", secret);
 
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("rocky.toml");
-        // Valid TOML before substitution, broken after: the parse error then
-        // echoes the line with the RESOLVED value in it.
-        std::fs::write(
-            &config,
-            format!("[adapter]\ntype = \"duckdb\"\npath = {secret}\n"),
-        )
-        .unwrap();
+        // The registered value is a directory name, so `config_error` carries
+        // it in the config path.
+        let project = dir.path().join(secret);
+        std::fs::create_dir(&project).unwrap();
+        let config = project.join("rocky.toml");
+        std::fs::write(&config, "[adapter]\ntype = \"duckdb\"\npath = \n").unwrap();
         let state_path = dir.path().join("state.redb");
         let base = spawn_router(pinned_server(
             dir.path().join("models"),
@@ -18815,22 +18991,6 @@ adapter = "db"
         drop(holder);
     }
 
-    /// `without_config_values` keeps a key path and drops a quoted value.
-    #[test]
-    fn config_values_are_dropped_and_key_paths_kept() {
-        let cleaned = without_config_values(
-            "invalid type: integer `99887766`, expected a string for key `adapter.default.token`\n\
-             unknown variant `SECRETV`, expected one of `a`, `b`\n\
-             unsupported pipeline type: 'SECRETT'\n\
-             it doesn't leak",
-        );
-        assert!(!cleaned.contains("99887766"), "{cleaned}");
-        assert!(!cleaned.contains("SECRETV"), "{cleaned}");
-        assert!(!cleaned.contains("SECRETT"), "{cleaned}");
-        assert!(cleaned.contains("`adapter.default.token`"), "{cleaned}");
-        assert!(cleaned.contains("doesn't leak"), "{cleaned}");
-    }
-
     /// Three error shapes that echo a config value (a wrong type, an unknown
     /// variant, an unsupported pipeline type) reach neither the doctor route
     /// nor the `config_invalid` body with the planted value in it.
@@ -18868,6 +19028,345 @@ adapter = "db"
                 assert!(!body.contains(token), "{shape} {path}: {body}");
             }
         }
+    }
+
+    const LOAD_MARKER: &str = "MARKERVALUE7731";
+
+    /// A transformation project with one model, `m`, a product spec `m` and a
+    /// state store.
+    fn marker_project(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (root, config, state_path) = promote_gate_project(dir, "");
+        std::fs::create_dir_all(root.join("products")).unwrap();
+        std::fs::write(
+            root.join("products/m.toml"),
+            "[product]\nname = \"m\"\nintent = \"one row\"\ndeliver_by = \"0 6 * * *\"\n\
+             timezone = \"UTC\"\n\n[product.source]\ntables = [\"c.s.src\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("models/m.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            root.join("models/m.toml"),
+            "name = \"m\"\n\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        drop(rocky_core::state::StateStore::open(&state_path).unwrap());
+        (root, config, state_path)
+    }
+
+    /// Every safe route and `POST /api/v1/compile` whose body holds the marker.
+    async fn routes_quoting_the_marker(state: Arc<ServerState>, pipeline: &str) -> Vec<String> {
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        let client = reqwest::Client::new();
+        let mut quoting = Vec::new();
+        for route in api_v1_routes() {
+            let Some(path) = route.strip_prefix("GET ") else {
+                continue;
+            };
+            let path = path
+                .replace("{name}", "m")
+                .replace("{plan_id}", &"a".repeat(64))
+                .replace("{id}", "1")
+                .replace("{subject}", "s1")
+                .replace("{column}", "id")
+                .replace("{pipeline}", pipeline);
+            let body = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if body.contains(LOAD_MARKER) {
+                quoting.push(format!("GET {path}: {body}"));
+            }
+        }
+        let body = client
+            .post(format!("{base}/api/v1/compile"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if body.contains(LOAD_MARKER) {
+            quoting.push(format!("POST /api/v1/compile: {body}"));
+        }
+        quoting
+    }
+
+    /// A config that does not load must not have its values quoted back, on
+    /// any safe route or on `POST /api/v1/compile`. Each shape puts a marker
+    /// where an error message would quote it.
+    #[tokio::test]
+    async fn load_errors_do_not_quote_config_values() {
+        let marker = LOAD_MARKER;
+        let duckdb = "[adapter]\ntype = \"duckdb\"\n\n";
+        let mut quoting = Vec::new();
+        for (shape, text) in [
+            ("syntax", format!("{duckdb}token = \"{marker}\n")),
+            (
+                "invalid type",
+                format!("{duckdb}[branch.approval]\nrequired = \"{marker}\"\n"),
+            ),
+            (
+                "escaped quote",
+                format!("{duckdb}[branch.approval]\nrequired = \"a\\\"{marker}\"\n"),
+            ),
+            (
+                "unknown variant",
+                format!("{duckdb}[state]\nbackend = \"{marker}\"\n"),
+            ),
+            (
+                "unsupported type",
+                format!("{duckdb}[pipeline.p]\ntype = \"{marker}\"\n"),
+            ),
+            (
+                "validation, single quote",
+                format!("{duckdb}{}", attach_with(&format!("ab'{marker} host=db"))),
+            ),
+            (
+                "validation, double quote",
+                format!(
+                    "{duckdb}{}",
+                    attach_with(&format!("ab\\\"{marker} host=db"))
+                ),
+            ),
+            (
+                "validation, backtick",
+                format!("{duckdb}{}", attach_with(&format!("ab`{marker} host=db"))),
+            ),
+            (
+                "literal string with a double quote",
+                format!(
+                    "[adapter]\ntype = \"databricks\"\nhost = \"h\"\nhttp_path = \"p\"\n\
+                     token = \"t\"\ntimeout_secs = 'ab\"{marker} tail'\n"
+                ),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config, state_path) = marker_project(dir.path());
+            std::fs::write(&config, &text).unwrap();
+            assert!(
+                rocky_core::config::load_rocky_config(&config).is_err(),
+                "{shape}: the fixture must not load"
+            );
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            // The control: the error is still reported, with its position or
+            // key path.
+            state.recompile().await;
+            let base = spawn_router(Arc::clone(&state)).await;
+            let project: serde_json::Value = reqwest::get(format!("{base}/api/v1/project"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let reason = project["config_error"].as_str().unwrap_or_default();
+            assert!(!reason.is_empty(), "{shape}: {project}");
+            if shape == "invalid type" {
+                assert!(reason.contains("in `branch.approval.required`"), "{reason}");
+                assert!(reason.contains("expected a boolean"), "{reason}");
+            }
+            if shape == "syntax" {
+                assert!(reason.contains("line 4, column"), "{reason}");
+            }
+            if shape.starts_with("validation") {
+                assert!(reason.contains("adapter 'default': attach"), "{reason}");
+            }
+            for found in routes_quoting_the_marker(state, "p").await {
+                quoting.push(format!("[{shape}] {found}"));
+            }
+        }
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A config that loads but that the adapters refuse: the sample route's
+    /// `config_error` names no value from it.
+    #[tokio::test]
+    async fn an_adapter_refusal_does_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let text = std::fs::read_to_string(&config).unwrap().replacen(
+            "type = \"duckdb\"\n",
+            &format!("type = \"duckdb\"\npath = \"/nonexistent-dir/{LOAD_MARKER}/c.duckdb\"\n"),
+            1,
+        );
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(Arc::clone(&state)).await;
+        let rows = reqwest::get(format!("{base}/api/v1/models/m/rows"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(rows.contains("config_error"), "control: {rows}");
+        let quoting = routes_quoting_the_marker(state, "main").await;
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A model error that is not a config error, on a warehouse read route,
+    /// does not quote the value either.
+    #[tokio::test]
+    async fn a_model_error_on_a_read_route_does_not_quote_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(
+            root.join("models/m.toml"),
+            format!(
+                "name = \"m\"\nretention = \"{LOAD_MARKER}\"\n\n\
+                 [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n"
+            ),
+        )
+        .unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        for path in ["estimate?model=m", "freshness"] {
+            let resp = reqwest::get(format!("{base}/api/v1/{path}")).await.unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains(LOAD_MARKER), "{path} [{status}]: {body}");
+        }
+    }
+
+    /// A DuckLake attach block whose `metadata_path` is `value`.
+    fn attach_with(value: &str) -> String {
+        format!(
+            "path = \"c.duckdb\"\n\n[[adapter.attach]]\ntype = \"ducklake\"\nalias = \"lake\"\n\
+             metadata_path = \"postgres:dbname=meta {value}\"\n"
+        )
+    }
+
+    /// The same rule for a model file that does not load, whose reason
+    /// reaches `compile_error`.
+    #[tokio::test]
+    async fn model_load_errors_do_not_quote_config_values() {
+        let marker = LOAD_MARKER;
+        let mut quoting = Vec::new();
+        for (file, text) in [
+            ("m.toml", format!("name = \"{marker}\n")),
+            (
+                "m.toml",
+                format!("name = \"m\"\ndepends_on = \"{marker}\"\n"),
+            ),
+            ("_defaults.toml", format!("name = \"{marker}\n")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config, state_path) = marker_project(dir.path());
+            std::fs::write(root.join("models").join(file), &text).unwrap();
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            for found in routes_quoting_the_marker(state, "main").await {
+                quoting.push(format!("[{file}: {text:?}] {found}"));
+            }
+        }
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A schedule that does not resolve names no config value.
+    #[tokio::test]
+    async fn schedule_errors_do_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{text}\n[pipeline.main.schedule]\ncron = \"{LOAD_MARKER}\"\n"),
+        )
+        .unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let base = spawn_router(state).await;
+        let body = get_retrying_on_busy(&format!("{base}/api/v1/schedule"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains("cron"), "{body}");
+        assert!(!body.contains(LOAD_MARKER), "{body}");
+    }
+
+    /// The webhook and the promote gate load the config on a request.
+    #[tokio::test]
+    async fn request_time_config_loads_do_not_quote_config_values() {
+        let broken = format!("[adapter]\ntype = \"duckdb\"\ntoken = \"{LOAD_MARKER}\n");
+
+        let (state, dir) = webhook_state(None, true, 100.0);
+        std::fs::write(dir.path().join("rocky.toml"), &broken).unwrap();
+        let base = spawn_router(state).await;
+        let webhook = reqwest::Client::new()
+            .post(format!("{base}/api/v1/hooks/trigger/raw"))
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(webhook.contains("config load failed"), "{webhook}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(&config, &broken).unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let gate = gate_job_against_project(
+            JobKind::Promote,
+            &state,
+            &serde_json::from_value(serde_json::json!({})).unwrap(),
+        )
+        .await
+        .expect_err("the config does not load");
+        assert_eq!(gate.envelope.code, "project_read_failed");
+
+        for body in [webhook, gate.envelope.message] {
+            assert!(!body.contains(LOAD_MARKER), "{body}");
+        }
+    }
+
+    /// A job that fails on a config that does not load reports the redacted
+    /// load error, whatever its child printed. With a config that loads, the
+    /// child's own error stays.
+    #[tokio::test]
+    async fn a_failed_job_error_does_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, config, _state) = marker_project(dir.path());
+        for text in [
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n\n[branch.approval]\nrequired = \"{LOAD_MARKER}\"\n"
+            ),
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n{}",
+                attach_with(&format!("ab'{LOAD_MARKER}"))
+            ),
+        ] {
+            std::fs::write(&config, &text).unwrap();
+            let raw = rocky_core::config::load_rocky_config(&config)
+                .expect_err("the fixture must not load")
+                .to_string();
+            assert!(raw.contains(LOAD_MARKER), "control: {raw}");
+            let stderr = format!("Error: {raw}\n\nCaused by:\n    {raw}\n");
+            let config_error = job_config_error(Some(config.clone())).await;
+            let error = failed_job_message("run", &"exit status: 1", &stderr, config_error);
+            assert!(!error.contains(LOAD_MARKER), "{error}");
+            assert!(
+                error.contains("`rocky run` exited with exit status: 1"),
+                "{error}"
+            );
+        }
+
+        std::fs::write(&config, "[adapter]\ntype = \"duckdb\"\n").unwrap();
+        assert_eq!(job_config_error(Some(config)).await, None);
+        let stderr = "Error: the warehouse refused the query\n";
+        assert_eq!(
+            failed_job_message("run", &"exit status: 1", stderr, None),
+            failed_job_error("run", &"exit status: 1", stderr)
+        );
     }
 
     /// `GET /api/v1/doctor` runs the local set only: no `state_rw`,
