@@ -11,6 +11,8 @@
 //!   an upstream Rocky model that was *skipped* (not built) this run, or a
 //!   raw source whose `MAX(ts)` (and, behind an opt-in, `COUNT(*)`) matches
 //!   the signature recorded on the prior build.
+//!   An `incremental` model without a `lookback` that reads a raw source is
+//!   never proven unchanged.
 //!
 //! # The load-bearing safety rule
 //!
@@ -39,7 +41,11 @@
 //! - (D) that prior execution carries a usable `skip_hash`;
 //! - (E) the current IR canonicalises to a `skip_hash`;
 //! - (F) (D) == (E) — **B2**;
-//! - (G) every upstream is provably unchanged — **B3**.
+//! - (G) every upstream is provably unchanged — **B3**. A project-model
+//!   upstream must have been skipped this run, and its latest build must not
+//!   have started after this model's baseline build started. Every table read
+//!   that is not one of the model's dependency edges is probed as a raw source;
+//! - (H) the model's target table exists.
 
 use std::collections::HashMap;
 
@@ -101,6 +107,8 @@ pub(crate) enum GateReason {
     /// Rocky model was rebuilt, or a raw source's freshness signature moved
     /// or could not be proven stable) — **B3** failed.
     UpstreamChanged,
+    /// (H) the target table is missing, or the existence probe failed.
+    TargetNotFound,
 }
 
 impl GateReason {
@@ -116,6 +124,7 @@ impl GateReason {
             GateReason::NoLogicKey => "no_logic_key",
             GateReason::LogicChanged => "logic_changed",
             GateReason::UpstreamChanged => "upstream_changed",
+            GateReason::TargetNotFound => "target_not_found",
         }
     }
 
@@ -136,6 +145,7 @@ impl GateReason {
             GateReason::NoLogicKey => "no comparable logic key",
             GateReason::LogicChanged => "model logic changed since last build",
             GateReason::UpstreamChanged => "upstream data may have changed since last build",
+            GateReason::TargetNotFound => "target table missing or not readable",
         }
     }
 }
@@ -165,11 +175,12 @@ pub(crate) enum GateDecision {
 pub(crate) struct SkipGate<'a> {
     /// Resolved gate configuration (feature flags, tolerances).
     cfg: super::run::SkipGateConfig,
-    /// Lowercased identities that belong to a **project model** — either the
-    /// model's name or its `catalog.schema.table` target. Lets B3 classify a
-    /// referenced table as "produced by a Rocky model" (→ recursion verdict)
-    /// vs "raw source" (→ `MAX(ts)`/`COUNT(*)` freshness probe).
-    model_identities: std::collections::HashSet<String>,
+    /// Lowercased identities that belong to a **project model** (the model's
+    /// name, `schema.table` or `catalog.schema.table` target), each mapped to
+    /// the models that carry it. A read is left to the recursion verdict only
+    /// when every model carrying its identity is a dependency edge of the
+    /// reader; any other read is a raw source (→ freshness probe).
+    model_identities: HashMap<String, std::collections::HashSet<String>>,
     /// `model name` → resolved upstream **model** names (the DAG edges). The
     /// authoritative recursion signal — a name here is always a project model.
     depends_on: HashMap<String, Vec<String>>,
@@ -192,17 +203,24 @@ impl<'a> SkipGate<'a> {
         cfg: super::run::SkipGateConfig,
         project: &'a rocky_compiler::project::Project,
     ) -> Self {
-        let mut model_identities = std::collections::HashSet::new();
+        let mut model_identities: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
         let mut depends_on = HashMap::with_capacity(project.models.len());
         for model in &project.models {
-            model_identities.insert(model.config.name.to_lowercase());
             let t = &model.config.target;
             // Both the fully-qualified `catalog.schema.table` and the
             // schema-qualified `schema.table` form, since a referenced table
             // may be written either way.
-            model_identities
-                .insert(format!("{}.{}.{}", t.catalog, t.schema, t.table).to_lowercase());
-            model_identities.insert(format!("{}.{}", t.schema, t.table).to_lowercase());
+            for identity in [
+                model.config.name.clone(),
+                format!("{}.{}.{}", t.catalog, t.schema, t.table),
+                format!("{}.{}", t.schema, t.table),
+            ] {
+                model_identities
+                    .entry(identity.to_lowercase())
+                    .or_default()
+                    .insert(model.config.name.clone());
+            }
         }
         for node in &project.dag_nodes {
             depends_on.insert(node.name.clone(), node.depends_on.clone());
@@ -317,13 +335,51 @@ impl<'a> SkipGate<'a> {
         }
 
         // (G) — B3. Every upstream provably unchanged.
-        if !self.upstream_unchanged(model, &prior, &upstream_sigs) {
+        if !self.upstream_unchanged(model, &prior, &upstream_sigs)
+            || self.upstream_built_since(model, &prior, store)
+        {
             return build(GateReason::UpstreamChanged);
+        }
+
+        // (H) the target is there. The state store can outlive a dropped
+        // table, and a skip would leave it missing. Any probe error builds.
+        if !target_exists(warehouse, model).await {
+            return build(GateReason::TargetNotFound);
         }
 
         GateDecision::Skip {
             reason: GateReason::Skipped,
         }
+    }
+
+    /// Whether any upstream model's latest build started after this model's
+    /// baseline build started — for example by a `--model` run that rebuilt
+    /// the upstream alone, which a later run then skips. An upstream with no
+    /// readable successful build is treated as rebuilt.
+    ///
+    /// Runs recorded before runs carried a scope count here: a build is
+    /// always the safe answer.
+    ///
+    /// Start times are compared, not finish times: a recorded `finished_at`
+    /// is the start plus a duration whose clock began earlier, so within one
+    /// run it can read later than the next model's start.
+    fn upstream_built_since(
+        &self,
+        model: &rocky_core::models::Model,
+        prior: &ModelExecution,
+        store: &StateStore,
+    ) -> bool {
+        self.depends_on.get(&model.config.name).is_some_and(|deps| {
+            deps.iter().any(|dep| {
+                let latest = store
+                    .get_model_history_matching(dep, 1, |run| {
+                        run.counts_as_production(rocky_core::state::UnrecordedScope::Count)
+                    })
+                    .ok()
+                    .and_then(|mut history| history.pop());
+                latest.is_none_or(|up| up.status != "success" || up.started_at > prior.started_at)
+            })
+        })
     }
 
     /// Mark the models that call a project user-defined function as never
@@ -389,6 +445,15 @@ impl<'a> SkipGate<'a> {
         prior: &ModelExecution,
         current_sigs: &[UpstreamSig],
     ) -> bool {
+        // An `incremental` model without a `lookback` that reads a raw source
+        // always builds (#2795): its target's watermark can sit below the
+        // source `MAX(ts)`, and a late row in that gap is loaded by a build
+        // while `MAX(ts)` and `COUNT(*)` both hold. A model that reads only
+        // project models still follows their verdicts, in the recursion below.
+        if !current_sigs.is_empty() && reads_above_own_watermark(&model.config.strategy) {
+            return false;
+        }
+
         // A declared dependency on something that is not a model of this
         // project — a seed or load pipeline the `--dag` graph resolved
         // (#2138) — carries no signature the gate can compare, and the
@@ -481,10 +546,22 @@ impl<'a> SkipGate<'a> {
         false
     }
 
+    /// Whether the read `lname` resolves to a dependency edge of `reader`.
+    fn reads_a_dependency(&self, reader: &str, lname: &str) -> bool {
+        let (Some(producers), Some(deps)) = (
+            self.model_identities.get(lname),
+            self.depends_on.get(reader),
+        ) else {
+            return false;
+        };
+        producers.iter().all(|p| deps.contains(p))
+    }
+
     /// Compute the current freshness signature for every **raw-source**
-    /// upstream of `model` — the tables it reads in `FROM`/`JOIN` that are
-    /// NOT produced by a project model (those are covered by the B3 recursion
-    /// verdict, not a freshness query).
+    /// upstream of `model` — the tables it reads in `FROM`/`JOIN` that do not
+    /// resolve to one of its dependency edges (those are covered by the B3
+    /// recursion verdict, not a freshness query). A read of a table with the
+    /// model's own name, or of a project model it has no edge to, is probed.
     ///
     /// Returns `None` when the model's upstreams cannot be fully enumerated —
     /// an unknown / incomplete upstream set is unprovable, so the caller must
@@ -544,9 +621,11 @@ impl<'a> SkipGate<'a> {
                 return None;
             }
             let lname = name.to_lowercase();
-            // Produced by a project model ⇒ governed by the recursion verdict,
-            // not a freshness probe. Match by model name or target identity.
-            if self.model_identities.contains(&lname) {
+            // A dependency edge ⇒ governed by the recursion verdict, not a
+            // freshness probe. Match by model name or target identity. A name
+            // match alone proves nothing: a model never depends on itself, and
+            // a bare read of its own name reads some other table.
+            if self.reads_a_dependency(&model.config.name, &lname) {
                 continue;
             }
 
@@ -576,6 +655,24 @@ impl<'a> SkipGate<'a> {
         }
         Some(sigs)
     }
+}
+
+/// Whether the model's target table can be described. A missing table, an
+/// empty description or a probe error all answer `false`.
+async fn target_exists(
+    warehouse: &dyn WarehouseAdapter,
+    model: &rocky_core::models::Model,
+) -> bool {
+    let target = &model.config.target;
+    let table = rocky_ir::TableRef {
+        catalog: target.catalog.clone(),
+        schema: target.schema.clone(),
+        table: target.table.clone(),
+    };
+    warehouse
+        .describe_table(&table)
+        .await
+        .is_ok_and(|columns| !columns.is_empty())
 }
 
 /// Decide whether a `MAX(ts)` reading counts as unchanged since the prior one.
@@ -621,6 +718,24 @@ fn max_ts_is_sufficient(strategy: &rocky_core::models::StrategyConfig) -> bool {
             lookback: Some(_),
             ..
         }
+    )
+}
+
+/// Whether this strategy's build reads only the rows above the target's own
+/// `MAX(ts)`: an `incremental` model with no `lookback`. A `lookback` of `0`
+/// re-reads nothing, so it is no lookback here.
+///
+/// No raw-source signal proves such a model unchanged (#2795). Its target's
+/// watermark can sit below the source `MAX(ts)`, for example when the SQL
+/// filters or joins rows away, or when a `unique_key` upsert keeps the older
+/// of two rows for one key. A late row between the two changes the output
+/// while the source `MAX(ts)` and `COUNT(*)` stay put. The gate does not try
+/// to prove from the SQL that a model copies every row.
+fn reads_above_own_watermark(strategy: &rocky_core::models::StrategyConfig) -> bool {
+    matches!(
+        strategy,
+        rocky_core::models::StrategyConfig::Incremental { lookback, .. }
+            if lookback.is_none_or(|lb| lb.amount == 0)
     )
 }
 
@@ -924,6 +1039,85 @@ mod tests {
         assert!(max_ts_is_sufficient(&plain));
     }
 
+    /// #2795: only an `incremental` strategy with no `lookback` (or `0`) is
+    /// under the always-build rule. A real `lookback` keeps its own rule, and
+    /// no other strategy is touched.
+    #[test]
+    fn only_incremental_without_lookback_reads_above_its_own_watermark() {
+        let strategy = |toml_str: &str| -> rocky_core::models::StrategyConfig {
+            toml::from_str(toml_str).unwrap()
+        };
+        let incremental = "type = \"incremental\"\ntimestamp_column = \"ts\"\n";
+        for extra in [
+            "",
+            "lookback = \"0 days\"",
+            "unique_key = [\"id\"]",
+            "filter_column = \"ts\"",
+        ] {
+            assert!(
+                reads_above_own_watermark(&strategy(&format!("{incremental}{extra}"))),
+                "{extra}"
+            );
+        }
+        assert!(!reads_above_own_watermark(&strategy(&format!(
+            "{incremental}lookback = \"1 day\""
+        ))));
+        assert!(!reads_above_own_watermark(&strategy(
+            "type = \"full_refresh\""
+        )));
+    }
+
+    /// #2795, use site: the rule needs a raw source. The model builds when it
+    /// reads one, whatever its SQL, and follows the project-model verdicts
+    /// when it reads none.
+    #[test]
+    fn the_incremental_rule_needs_a_raw_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), "SELECT id, ts FROM raw.events").unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        let model = rocky_core::models::load_models_from_dir(tmp.path(), None)
+            .unwrap()
+            .remove(0);
+        let project = rocky_compiler::project::Project::from_models(vec![model.clone()]).unwrap();
+        let gate = SkipGate::new(
+            super::super::run::SkipGateConfig {
+                feature_enabled: true,
+                force_rebuild: false,
+                rowcount_fallback: true,
+                lag_tolerance_seconds: 0,
+                shadow_or_branch: false,
+                full_refresh: false,
+                tests_on_run: Default::default(),
+                test_batching: Default::default(),
+            },
+            &project,
+        );
+        let sig = serde_json::json!({
+            "upstream_key": "raw.events",
+            "max_ts": "2026-05-01T00:00:00Z",
+            "row_count": 10,
+        });
+        let prior: ModelExecution = serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-05-01T00:00:00Z",
+            "finished_at": "2026-05-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": [sig.clone()],
+        }))
+        .unwrap();
+        let current: UpstreamSig = serde_json::from_value(sig).unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &[]));
+        assert!(!gate.upstream_unchanged(&model, &prior, &[current]));
+    }
+
     #[test]
     fn gate_reason_tables_are_stable_and_distinct() {
         let all = [
@@ -936,6 +1130,7 @@ mod tests {
             GateReason::NoLogicKey,
             GateReason::LogicChanged,
             GateReason::UpstreamChanged,
+            GateReason::TargetNotFound,
         ];
         let mut tokens = std::collections::HashSet::new();
         for r in all {

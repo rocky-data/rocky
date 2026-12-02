@@ -2337,6 +2337,7 @@ mod tests {
         let models_executed: Vec<ModelExecution> = models
             .into_iter()
             .map(|(name, status)| ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: name.to_string(),
                 started_at: now,
@@ -3305,6 +3306,7 @@ mod tests {
                 finished_at: now,
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: model_ir.name.to_string(),
                     started_at: now,
