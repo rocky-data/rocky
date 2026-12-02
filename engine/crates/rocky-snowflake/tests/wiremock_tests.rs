@@ -1691,15 +1691,18 @@ async fn test_batch_describe_single_query_groups_by_table() {
                     {"name": "CHARACTER_MAXIMUM_LENGTH", "type": "FIXED", "nullable": true},
                     {"name": "NUMERIC_PRECISION", "type": "FIXED", "nullable": true},
                     {"name": "NUMERIC_SCALE", "type": "FIXED", "nullable": true},
-                    {"name": "DATETIME_PRECISION", "type": "FIXED", "nullable": true}
+                    {"name": "DATETIME_PRECISION", "type": "FIXED", "nullable": true},
+                    {"name": "TABLE_TYPE", "type": "TEXT", "nullable": true},
+                    {"name": "IS_ICEBERG", "type": "TEXT", "nullable": true},
+                    {"name": "IS_DYNAMIC", "type": "TEXT", "nullable": true}
                 ]
             },
             // Snowflake returns INFORMATION_SCHEMA values as JSON strings.
             "data": [
-                ["orders", "id", "NUMBER", "NO", null, "38", "0", null],
-                ["orders", "customer", "TEXT", "YES", "16777216", null, null, null],
-                ["events", "event_id", "NUMBER", "YES", null, "10", "0", null],
-                ["events", "created_at", "TIMESTAMP_NTZ", "NO", null, "0", "9", null]
+                ["orders", "id", "NUMBER", "NO", null, "38", "0", null, "BASE TABLE", "NO", "NO"],
+                ["orders", "customer", "TEXT", "YES", "16777216", null, null, null, "BASE TABLE", "NO", "NO"],
+                ["events", "event_id", "NUMBER", "YES", null, "10", "0", null, "BASE TABLE", "NO", "NO"],
+                ["events", "created_at", "TIMESTAMP_NTZ", "NO", null, "0", "9", null, "BASE TABLE", "NO", "NO"]
             ]
         })))
         // Exactly one batched query — not one DESCRIBE per table.
@@ -2582,4 +2585,129 @@ async fn a_definite_answer_after_an_unknown_submit_stays_unknown() {
             adapter.classify_failure(&AdapterError::new(bare)),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-table describe: which NOT NULL answers are trusted (#2635)
+// ---------------------------------------------------------------------------
+
+fn text_result(columns: &[&str], rows: &serde_json::Value) -> ResponseTemplate {
+    let row_type: Vec<_> = columns
+        .iter()
+        .map(|name| serde_json::json!({"name": name, "type": "TEXT", "nullable": true}))
+        .collect();
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "statementHandle": "sf-describe",
+        "code": "00000",
+        "message": "Statement executed successfully.",
+        "statementStatusUrl": "",
+        "resultSetMetaData": { "rowType": row_type },
+        "data": rows
+    }))
+}
+
+/// Run `describe_table` on a two-column table whose `id` reports `null?` as
+/// `id_null`, with `kind` answering the table-kind lookup `lookups` times.
+/// Returns the `nullable` flag of each column.
+async fn describe_with_kind(
+    catalog: &str,
+    id_null: &str,
+    kind: ResponseTemplate,
+    lookups: u64,
+) -> Vec<bool> {
+    use rocky_core::traits::WarehouseAdapter;
+    use rocky_snowflake::adapter::SnowflakeWarehouseAdapter;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("DESCRIBE TABLE"))
+        .respond_with(text_result(
+            &["name", "type", "kind", "null?"],
+            &serde_json::json!([
+                ["id", "NUMBER(38,0)", "COLUMN", id_null],
+                ["note", "VARCHAR(10)", "COLUMN", "Y"]
+            ]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let information_schema = if catalog.is_empty() {
+        "FROM INFORMATION_SCHEMA.TABLES".to_string()
+    } else {
+        format!("FROM \\\"{catalog}\\\".INFORMATION_SCHEMA.TABLES")
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains(information_schema))
+        .and(body_string_contains("UPPER(table_name) = UPPER('orders')"))
+        .respond_with(kind)
+        .expect(lookups)
+        .mount(&server)
+        .await;
+
+    SnowflakeWarehouseAdapter::new(test_connector(&server))
+        .describe_table(&rocky_ir::TableRef {
+            catalog: catalog.to_string(),
+            schema: "raw".to_string(),
+            table: "orders".to_string(),
+        })
+        .await
+        .expect("the describe succeeds whatever the kind lookup answers")
+        .into_iter()
+        .map(|c| c.nullable)
+        .collect()
+}
+
+fn kind_rows(rows: &serde_json::Value) -> ResponseTemplate {
+    text_result(&["table_type", "is_iceberg", "is_dynamic"], rows)
+}
+
+#[tokio::test]
+async fn describe_keeps_not_null_for_a_standard_table() {
+    for catalog in ["db", ""] {
+        let kind = kind_rows(&serde_json::json!([["BASE TABLE", "NO", "NO"]]));
+        assert_eq!(
+            describe_with_kind(catalog, "N", kind, 1).await,
+            [false, true],
+            "catalog {catalog:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_reports_nullable_unless_the_kind_enforces_not_null() {
+    for rows in [
+        serde_json::json!([["EXTERNAL TABLE", "NO", "NO"]]),
+        serde_json::json!([["VIEW", "NO", "NO"]]),
+        serde_json::json!([["BASE TABLE", "YES", "NO"]]),
+        serde_json::json!([["BASE TABLE", "NO", "YES"]]),
+        serde_json::json!([]),
+        // Two tables that differ only by case: which one is not known.
+        serde_json::json!([["BASE TABLE", "NO", "NO"], ["BASE TABLE", "NO", "NO"]]),
+    ] {
+        assert_eq!(
+            describe_with_kind("db", "N", kind_rows(&rows), 1).await,
+            [true, true],
+            "{rows}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_reports_nullable_when_the_kind_lookup_fails() {
+    let failure = ResponseTemplate::new(422).set_body_json(serde_json::json!({
+        "code": "002003",
+        "message": "SQL compilation error"
+    }));
+    assert_eq!(
+        describe_with_kind("db", "N", failure, 1).await,
+        [true, true]
+    );
+}
+
+#[tokio::test]
+async fn describe_with_no_not_null_column_runs_no_kind_lookup() {
+    let kind = kind_rows(&serde_json::json!([["BASE TABLE", "NO", "NO"]]));
+    assert_eq!(describe_with_kind("db", "Y", kind, 0).await, [true, true]);
 }

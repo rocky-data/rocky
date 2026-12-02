@@ -419,6 +419,12 @@ pub struct RunOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) test_failed_models: std::collections::BTreeSet<String>,
+    /// Content-addressed models this run did not build: model -> the run whose
+    /// output it pointed the table at. `to_run_record` records it on the
+    /// execution. Not part of the JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) reused_models: std::collections::BTreeMap<String, String>,
     /// `errors` index -> the model whose measurement in `failed_attempts`
     /// belongs to that entry. Matching by entry, never by name, so a
     /// replication table that shares a model's bare name gets nothing.
@@ -7058,6 +7064,7 @@ impl RunOutput {
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -7447,6 +7454,11 @@ impl RunOutput {
                 stored_bytes: mat.stored_bytes,
                 row_count: mat.volume.as_ref().and_then(|v| v.row_count),
                 upstream_reads: mat.upstream_reads.clone(),
+                // A content-addressed pointer reuse, keyed like `test_failed`.
+                reused_from_run_id: mat
+                    .output_target
+                    .as_ref()
+                    .and_then(|target| self.reused_models.get(&target.model).cloned()),
             });
         }
 
@@ -7481,6 +7493,7 @@ impl RunOutput {
                     .and_then(|m| self.failed_attempts.get(m))
             });
             models.push(rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name,
                 started_at,
@@ -9990,6 +10003,29 @@ mod run_record_tests {
         });
         out.error_models
             .insert(out.errors.len() - 1, model.to_string());
+    }
+
+    /// #2632: a pointer reuse is recorded as a reuse. A build carries no
+    /// mark, and its record has no `reused_from_run_id` key.
+    #[test]
+    fn a_pointer_reuse_is_recorded_as_a_reuse() {
+        let mut out = RunOutput::new(String::new(), 5_000, 1);
+        out.materializations.push(model_mat("daily", "daily_t"));
+        out.materializations.push(model_mat("built", "built"));
+        out.reused_models
+            .insert("daily".to_string(), "run-R".to_string());
+        let record = record_of(&out);
+        let marks: Vec<_> = record
+            .models_executed
+            .iter()
+            .map(|e| (e.rocky_model_name(), e.reused_from_run_id.as_deref()))
+            .collect();
+        assert_eq!(marks, [("daily", Some("run-R")), ("built", None)]);
+
+        let build = serde_json::to_value(&record.models_executed[1]).unwrap();
+        assert!(build.get("reused_from_run_id").is_none(), "{build}");
+        let back: rocky_core::state::ModelExecution = serde_json::from_value(build).unwrap();
+        assert!(back.reused_from_run_id.is_none());
     }
 
     /// An enforce failure with no materialization (a time-interval model that

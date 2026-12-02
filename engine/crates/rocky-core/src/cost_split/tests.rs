@@ -22,6 +22,7 @@ fn october() -> MonthWindow {
 /// A finished execution of `model`, writing `memory.main.<model>`.
 fn exec(model: &str, started: DateTime<Utc>, ms: u64) -> ModelExecution {
     ModelExecution {
+        reused_from_run_id: None,
         row_count: None,
         upstream_reads: None,
         model_name: model.to_string(),

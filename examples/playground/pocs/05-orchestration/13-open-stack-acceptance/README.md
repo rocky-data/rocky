@@ -67,4 +67,4 @@ ACCEPTANCE PASS: connector, source and output volume, delivery on time and late,
 ## Related
 
 - [`07-adapters/08-postgres-child-connector`](../../07-adapters/08-postgres-child-connector/): the connector on its own
-- [Open-stack acceptance runbook](../../../../../docs/src/content/docs/guides/open-stack-acceptance.md): the same steps by hand
+- [Open-stack acceptance runbook](RUNBOOK.md): the same steps by hand

@@ -130,6 +130,9 @@ const CONSUMED_ENGINE_PATHS: &[&str] = &[
     // decisions the loop causes name who acted. DELIBERATE addition: a
     // label only, unverified, read by no gate.
     "rocky_core::config::PrincipalRef",
+    // Test-only: the actor of the `Runner` the `strict_dialect` tests build,
+    // so the config key is tested through the call site that reads it.
+    "rocky_core::config::PrincipalRef::unnamed",
     "rocky_core::config::RockyConfig",
     "rocky_core::config::load_rocky_config",
     // The state vocabulary + the CAS store (WP-E1's tables).
