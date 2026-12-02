@@ -1250,7 +1250,7 @@ impl ProjectConfigPart {
                     .collect();
                 part.branch_approval_required = Some(config.branch.approval.required);
             }
-            Err(e) => part.config_error = Some(format!("{e:#}")),
+            Err(e) => part.config_error = Some(e.redacted_message()),
         }
         part
     }
