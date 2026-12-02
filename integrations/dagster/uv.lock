@@ -275,7 +275,7 @@ wheels = [
 
 [[package]]
 name = "dagster-rocky"
-version = "1.74.0"
+version = "1.75.0"
 source = { editable = "." }
 dependencies = [
     { name = "dagster" },
@@ -1000,7 +1000,7 @@ wheels = [
 
 [[package]]
 name = "rocky-sdk"
-version = "0.34.0"
+version = "0.35.0"
 source = { editable = "../../sdk/python" }
 dependencies = [
     { name = "pydantic" },
@@ -1015,7 +1015,7 @@ provides-extras = ["classify"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "datamodel-code-generator", specifier = ">=0.91.0,<0.96" },
+    { name = "datamodel-code-generator", specifier = ">=0.99.0,<0.100" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.4" },
 ]

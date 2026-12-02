@@ -349,24 +349,41 @@ pub async fn run_fulfill(
     }
 }
 
+/// What one model's local tests say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScopedTests {
+    /// The model executed and no unit test (`[[test]]`) failed or was
+    /// refused.
+    green: bool,
+    /// `[fulfill] strict_dialect` refused at least one unit test. No repair
+    /// round can change that.
+    dialect_refused: bool,
+}
+
 /// Run one model's local tests and note what the verify bundle must say
-/// about them. `true` when the model executed and no unit test
-/// (`[[test]]`) failed or was refused.
+/// about them. `strict_dialect` is `[fulfill] strict_dialect`.
 #[cfg(feature = "duckdb")]
 fn scoped_tests(
     models_dir: &Path,
     model: &str,
     config_path: &Path,
+    strict_dialect: bool,
     detail: &mut Vec<String>,
-) -> bool {
-    match fulfill_api::test_output(models_dir, None, Some(model), config_path, false) {
+) -> ScopedTests {
+    match fulfill_api::test_output(models_dir, None, Some(model), config_path, strict_dialect) {
         Ok(output) => {
             // A unit test that ran on DuckDB for a non-DuckDB target is a
-            // DuckDB pass, not a warehouse pass: say so in the bundle.
-            if let Some(summary) = &output.unit_tests
+            // DuckDB pass, not a warehouse pass: say so in the bundle. Under
+            // strict none ran there: each refusal below says why. The shared
+            // line names the CLI flag; name the config key instead.
+            if !strict_dialect
+                && let Some(summary) = &output.unit_tests
                 && let Some(warning) = fulfill_api::dialect_warning(&summary.results)
             {
-                detail.push(warning);
+                detail.push(warning.replace(
+                    "--strict-dialect refuses them",
+                    "[fulfill] strict_dialect = true refuses them",
+                ));
             }
             if output.failed > 0 {
                 let rendered: Vec<String> = output
@@ -379,26 +396,49 @@ fn scoped_tests(
             // `output.failed` counts model execution only. The fixture
             // `[[test]]` run is in its own summary, so a failing or refused
             // unit test has to be read from there, or it reads as green.
+            let mut dialect_refused = false;
             let unit_failures: Vec<String> = output
                 .unit_tests
                 .iter()
                 .flat_map(|summary| summary.results.iter())
                 .filter(|result| !result.passed)
                 .map(|result| {
-                    let reason = result.error.clone().unwrap_or_else(|| {
-                        format!("{} row(s) did not match `expect`", result.mismatches.len())
-                    });
+                    let reason = match &result.dialect {
+                        // The engine's refusal names `--strict-dialect`, a
+                        // flag this loop does not have.
+                        Some(dialect) if dialect.refused => {
+                            dialect_refused = true;
+                            let why = if dialect.targets.is_empty() {
+                                "no target warehouse is resolved for its model".to_string()
+                            } else {
+                                format!("its model targets {}", dialect.targets.join(", "))
+                            };
+                            format!(
+                                "not run: [fulfill] strict_dialect refuses this unit test, \
+                                 because it would run on DuckDB and {why}"
+                            )
+                        }
+                        _ => result.error.clone().unwrap_or_else(|| {
+                            format!("{} row(s) did not match `expect`", result.mismatches.len())
+                        }),
+                    };
                     format!("{}::{}: {reason}", result.model, result.test)
                 })
                 .collect();
             if !unit_failures.is_empty() {
                 detail.push(format!("unit test failures: {}", unit_failures.join("; ")));
             }
-            output.failed == 0 && unit_failures.is_empty()
+            ScopedTests {
+                green: output.failed == 0 && unit_failures.is_empty(),
+                dialect_refused,
+            }
         }
         Err(err) => {
             detail.push(format!("tests failed to run: {err:#}"));
-            false
+            ScopedTests {
+                green: false,
+                dialect_refused: false,
+            }
         }
     }
 }
@@ -442,9 +482,81 @@ mod unit_test_dialect_notice {
             &tmp.path().join("models"),
             "flagged",
             &tmp.path().join("rocky.toml"),
+            false,
             &mut detail,
-        );
+        )
+        .green;
         (green, detail)
+    }
+
+    const SNOWFLAKE: &str = "[adapter.snow]\ntype = \"snowflake\"\naccount = \"example\"\n\
+         username = \"u\"\npassword = \"p\"\n\
+         [pipeline.trans]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+         [pipeline.trans.target]\nadapter = \"snow\"\n";
+    const DUCKDB: &str = "[adapter]\ntype = \"duckdb\"\n\
+         [pipeline.trans]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+         [pipeline.trans.target]\n";
+    const STRICT: &str = "[fulfill]\nstrict_dialect = true\n";
+
+    /// Through the runner, so the config key is what turns strict on.
+    fn through_runner(tmp: &tempfile::TempDir) -> (super::ScopedTests, Vec<String>) {
+        let root = tmp.path().to_path_buf();
+        let config_path = root.join("rocky.toml");
+        let state_path = root.join(".rocky").join("state.redb");
+        let runner = super::Runner {
+            cfg: rocky_core::config::load_rocky_config(&config_path).unwrap(),
+            models_dir: root.join("models"),
+            store: crate::store::StoreDriver::open(&state_path, "p").unwrap(),
+            state_path,
+            config_path,
+            root,
+            product: "p".to_string(),
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+        };
+        let mut detail = Vec::new();
+        let tests = runner.run_scoped_tests("flagged", &mut detail);
+        (tests, detail)
+    }
+
+    #[test]
+    fn strict_dialect_refuses_a_non_duckdb_target() {
+        let tmp = project(&format!("{SNOWFLAKE}{STRICT}"));
+        let (tests, detail) = through_runner(&tmp);
+        assert!(!tests.green && tests.dialect_refused, "{detail:?}");
+        let text = detail.join(" | ");
+        assert!(text.contains("[fulfill] strict_dialect refuses"), "{text}");
+        assert!(text.contains("Snowflake"), "{text}");
+        assert!(!text.contains("--strict-dialect"), "{text}");
+    }
+
+    #[test]
+    fn without_the_key_a_non_duckdb_target_runs_and_names_the_key() {
+        let tmp = project(SNOWFLAKE);
+        let (tests, detail) = through_runner(&tmp);
+        assert!(tests.green && !tests.dialect_refused, "{detail:?}");
+        let text = detail.join(" | ");
+        assert!(text.contains("[fulfill] strict_dialect = true"), "{text}");
+        assert!(!text.contains("--strict-dialect"), "{text}");
+    }
+
+    #[test]
+    fn strict_dialect_leaves_a_duckdb_project_green() {
+        let tmp = project(&format!("{DUCKDB}{STRICT}"));
+        let (tests, detail) = through_runner(&tmp);
+        assert!(tests.green && !tests.dialect_refused, "{detail:?}");
+        assert!(detail.is_empty(), "{detail:?}");
+    }
+
+    #[test]
+    fn strict_dialect_has_nothing_to_refuse_without_unit_tests() {
+        let tmp = project(&format!("{SNOWFLAKE}{STRICT}"));
+        std::fs::write(
+            tmp.path().join("models").join("flagged.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"wh\"\nschema = \"main\"\n",
+        )
+        .unwrap();
+        let (tests, detail) = through_runner(&tmp);
+        assert!(tests.green && !tests.dialect_refused, "{detail:?}");
     }
 
     #[test]
@@ -842,7 +954,10 @@ impl Runner {
             }
         };
 
-        let test_green = self.scoped_tests_green(&model, &mut detail);
+        let ScopedTests {
+            green: test_green,
+            dialect_refused,
+        } = self.run_scoped_tests(&model, &mut detail);
 
         // The product's declared data checks live in the model sidecar
         // as `[[tests]]`. They execute only via `rocky test
@@ -852,7 +967,7 @@ impl Runner {
         // tests ONLY. Counting the rest here is what keeps the bundle's
         // claim honest: they are reported deferred, never as passed.
         //
-        // Computed in the bundle rather than inside `scoped_tests_green`
+        // Computed in the bundle rather than inside `run_scoped_tests`
         // so the count survives the `#[cfg(not(feature = "duckdb"))]`
         // build, which has no local test surface at all.
         //
@@ -929,6 +1044,7 @@ impl Runner {
             manifest_total,
             tests_deferred,
             checks_digest,
+            dialect_refused,
             detail: detail.join(" | "),
         })
     }
@@ -964,7 +1080,7 @@ impl Runner {
 
     /// Without the duckdb feature there is no declarative surface to ask, so
     /// neither number is invented. This build already fails the verify gate
-    /// closed (see `scoped_tests_green`), and an absent digest makes
+    /// closed (see `run_scoped_tests`), and an absent digest makes
     /// observation HOLD rather than pass.
     #[cfg(not(feature = "duckdb"))]
     fn declared_check_snapshot(
@@ -979,19 +1095,28 @@ impl Runner {
     }
 
     #[cfg(feature = "duckdb")]
-    fn scoped_tests_green(&self, model: &str, detail: &mut Vec<String>) -> bool {
-        scoped_tests(&self.models_dir, model, &self.config_path, detail)
+    fn run_scoped_tests(&self, model: &str, detail: &mut Vec<String>) -> ScopedTests {
+        scoped_tests(
+            &self.models_dir,
+            model,
+            &self.config_path,
+            self.cfg.fulfill.strict_dialect,
+            detail,
+        )
     }
 
     #[cfg(not(feature = "duckdb"))]
-    fn scoped_tests_green(&self, _model: &str, detail: &mut Vec<String>) -> bool {
+    fn run_scoped_tests(&self, _model: &str, detail: &mut Vec<String>) -> ScopedTests {
         // Without the duckdb feature there is no local test surface; the
         // verify gate fails closed rather than skipping silently.
         detail.push(
             "this build has no duckdb feature, so the runner cannot execute its own tests"
                 .to_string(),
         );
-        false
+        ScopedTests {
+            green: false,
+            dialect_refused: false,
+        }
     }
 
     /// The controlled propose: the ONE governed helper, with the product
@@ -1042,6 +1167,7 @@ impl Runner {
                     // A red bundle pins nothing: this arm never reaches
                     // the green transition that records the digest.
                     checks_digest: None,
+                    dialect_refused: false,
                     detail: format!("propose failed before the policy gate: {err}"),
                 });
             }
@@ -1647,7 +1773,7 @@ impl Runner {
         let spec = self.approved_spec()?;
         let model = spec.parsed.output_model().to_string();
         let mut detail: Vec<String> = Vec::new();
-        let test_green = self.scoped_tests_green(&model, &mut detail);
+        let test_green = self.run_scoped_tests(&model, &mut detail).green;
 
         let staleness_ok = match &spec.parsed.product().output.freshness {
             None => None,

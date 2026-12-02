@@ -5375,16 +5375,20 @@ fn combine_set_operation(
 
 /// The branches behind column `index` of one side of a set operation: the
 /// side's own branches when it is a set operation, else the column alone.
-/// `W072`: a column of the model's set operation whose branch types have no
-/// common supertype (#2661), such as `INTEGER` with `VARCHAR`.
+/// `W072`: a column of a set operation whose branch types have no common
+/// supertype (#2661), such as `INTEGER` with `VARCHAR`.
 ///
 /// DuckDB casts such branches and runs the query; other warehouses may refuse
 /// it or fail on a value at run time. So it is a warning on every dialect.
 /// A branch of `Unknown` type leaves the column unchecked. A set of numeric
 /// types is not reported: every warehouse has a numeric type for it, even
-/// where [`common_supertype_of`] has none (a float with a decimal). Only the
-/// model's own query body is read, through nested set operations; a set
-/// operation inside a CTE or a subquery is not checked.
+/// where [`common_supertype_of`] has none (a float with a decimal).
+///
+/// Every set operation in the model is checked: the query body, a CTE body, a
+/// derived table and a subquery in an expression, at any depth (#2810). Each
+/// is typed with the `WITH` names in scope where it sits. A reference to a
+/// column of an outer query (a correlated subquery) is not resolved, so its
+/// type is `Unknown` and it is not judged.
 fn check_set_branch_types<'a>(
     model_name: &str,
     sql: &str,
@@ -5398,55 +5402,182 @@ fn check_set_branch_types<'a>(
     {
         return Vec::new();
     }
-    let Ok(inferred) = infer_select_types_with_lookup(sql, lookup, target) else {
+    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
         return Vec::new();
     };
-    if !inferred.set_operation {
+    let Some(Statement::Query(query)) = statements.first() else {
         return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
-        // A quoted string literal branch with date, timestamp or string
-        // branches is cast to their type by every warehouse: judge only the
-        // rest. With any other type (`x UNION ALL 'N/A'`), it is a string.
-        let string_or_temporal = |t: &RockyType| {
-            matches!(
-                t,
-                RockyType::String
-                    | RockyType::Date
-                    | RockyType::Timestamp
-                    | RockyType::TimestampNtz
-            )
-        };
-        let others_cast_a_literal = branches
-            .types
-            .iter()
-            .zip(&branches.literals)
-            .all(|(ty, literal)| *literal || string_or_temporal(ty));
-        let judged: Vec<RockyType> = branches
-            .types
-            .iter()
-            .zip(&branches.literals)
-            .filter(|(_, literal)| !(others_cast_a_literal && **literal))
-            .map(|(ty, _)| ty.clone())
-            .collect();
-        if !set_branch_types_conflict(&judged) {
-            continue;
+    };
+    let relation = |name: &str| lookup(name).map(RelationRef::from);
+    let env = InferEnv {
+        lookup: &relation,
+        target,
+    };
+    let mut walk = SetBranchWalk {
+        model_name,
+        out: Vec::new(),
+    };
+    walk.query(query, env, None, true);
+    walk.out
+}
+
+/// The walk behind [`check_set_branch_types`].
+///
+/// `place` says where a set operation sits, for the message: `None` is the
+/// model's own query body. `report` is `false` below the root of a set
+/// operation that was typed as a whole, so a nested branch list
+/// (`a UNION (b UNION c)`) is reported once.
+struct SetBranchWalk<'m> {
+    model_name: &'m str,
+    out: Vec<Diagnostic>,
+}
+
+impl SetBranchWalk<'_> {
+    fn query(
+        &mut self,
+        query: &ast::Query,
+        env: InferEnv<'_, '_>,
+        place: Option<&str>,
+        report: bool,
+    ) {
+        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new();
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                // A recursive CTE reads itself, not a table of the same name:
+                // its own name holds no columns inside its body.
+                if with.recursive {
+                    ctes.insert(&cte.alias.name, (Vec::new(), HashSet::new()));
+                }
+                let (mut columns, inexact) = {
+                    let lookup =
+                        |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+                    let inner = InferEnv {
+                        lookup: &lookup,
+                        target: env.target,
+                    };
+                    let place = format!("in CTE `{}`", cte.alias.name.value);
+                    self.query(&cte.query, inner, Some(&place), true);
+                    // A CTE Rocky cannot infer still hides a table of the same
+                    // name: it holds no columns, so a read of it is `Unknown`.
+                    infer_query_types(&cte.query, inner)
+                        .map(|inferred| (inferred.columns, inferred.relation_inexact))
+                        .unwrap_or_default()
+                };
+                rename_relation_columns(&mut columns, &cte.alias);
+                ctes.insert(&cte.alias.name, (columns, inexact));
+            }
         }
-        let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
-        out.push(Diagnostic::warning(
-            W072,
-            model_name,
-            format!(
-                "the branches of this set operation give column `{}` the types {}, \
-                 which have no common type. DuckDB casts them; another warehouse \
-                 may refuse the query or fail on a value. Cast the branches to one type",
-                column.name,
-                types.join(", ")
-            ),
-        ));
+        let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+        let env = InferEnv {
+            lookup: &lookup,
+            target: env.target,
+        };
+        self.body(&query.body, env, place, report);
+        if let Some(order_by) = &query.order_by {
+            self.subqueries(order_by, env);
+        }
     }
-    out
+
+    fn body(&mut self, body: &SetExpr, env: InferEnv<'_, '_>, place: Option<&str>, report: bool) {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => {
+                // A set Rocky cannot type as a whole (`BY NAME`, a `VALUES`
+                // branch) may still hold one it can.
+                let mut report_below = report;
+                if report && let Ok(inferred) = infer_set_expr_types(body, env) {
+                    self.judge(&inferred, place);
+                    report_below = false;
+                }
+                self.body(left, env, place, report_below);
+                self.body(right, env, place, report_below);
+            }
+            SetExpr::Query(query) => self.query(query, env, place, report),
+            SetExpr::Select(select) => self.subqueries(&**select, env),
+            other => self.subqueries(other, env),
+        }
+    }
+
+    /// Check each outermost query inside `node`: a derived table or a
+    /// subquery in an expression. Queries further down are reached by the
+    /// recursion into those.
+    fn subqueries(&mut self, node: &impl ast::Visit, env: InferEnv<'_, '_>) {
+        struct Outermost<'w, 'm, 'e, 'a> {
+            walk: &'w mut SetBranchWalk<'m>,
+            env: InferEnv<'e, 'a>,
+            depth: usize,
+        }
+        impl ast::Visitor for Outermost<'_, '_, '_, '_> {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, query: &ast::Query) -> std::ops::ControlFlow<()> {
+                if self.depth == 0 {
+                    self.walk
+                        .query(query, self.env, Some("in a subquery"), true);
+                }
+                self.depth += 1;
+                std::ops::ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(&mut self, _query: &ast::Query) -> std::ops::ControlFlow<()> {
+                self.depth -= 1;
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let _ = ast::Visit::visit(
+            node,
+            &mut Outermost {
+                walk: self,
+                env,
+                depth: 0,
+            },
+        );
+    }
+
+    fn judge(&mut self, inferred: &SelectInference, place: Option<&str>) {
+        for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
+            // A quoted string literal branch with date, timestamp or string
+            // branches is cast to their type by every warehouse: judge only
+            // the rest. With any other type (`x UNION ALL 'N/A'`), it is a
+            // string.
+            let string_or_temporal = |t: &RockyType| {
+                matches!(
+                    t,
+                    RockyType::String
+                        | RockyType::Date
+                        | RockyType::Timestamp
+                        | RockyType::TimestampNtz
+                )
+            };
+            let others_cast_a_literal = branches
+                .types
+                .iter()
+                .zip(&branches.literals)
+                .all(|(ty, literal)| *literal || string_or_temporal(ty));
+            let judged: Vec<RockyType> = branches
+                .types
+                .iter()
+                .zip(&branches.literals)
+                .filter(|(_, literal)| !(others_cast_a_literal && **literal))
+                .map(|(ty, _)| ty.clone())
+                .collect();
+            if !set_branch_types_conflict(&judged) {
+                continue;
+            }
+            let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
+            let place = place.map(|p| format!(" {p}")).unwrap_or_default();
+            self.out.push(Diagnostic::warning(
+                W072,
+                self.model_name,
+                format!(
+                    "the branches of this set operation{place} give column `{}` the types {}, \
+                     which have no common type. DuckDB casts them; another warehouse \
+                     may refuse the query or fail on a value. Cast the branches to one type",
+                    column.name,
+                    types.join(", ")
+                ),
+            ));
+        }
+    }
 }
 
 /// Whether a set-operation column's branch types have no common supertype,
@@ -8196,8 +8327,99 @@ mod tests {
             "SELECT x AS c FROM t UNION ALL SELECT NULL FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT missing FROM u",
             "SELECT x AS c FROM t",
-            // Not the model's own body: not checked.
-            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT c FROM w",
+        ] {
+            assert!(w072(sql, duckdb()).is_empty(), "{sql}");
+        }
+        // #2810: a set operation below the model's own query body.
+        for (sql, place) in [
+            (
+                "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT c FROM w",
+                "in CTE `w`",
+            ),
+            // An unused CTE, and one that reads an earlier CTE.
+            (
+                "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT x FROM t",
+                "in CTE `w`",
+            ),
+            (
+                "WITH a AS (SELECT n AS c FROM t), b AS (SELECT x AS c FROM t UNION ALL \
+                 SELECT c FROM a) SELECT c FROM b",
+                "in CTE `b`",
+            ),
+            (
+                "WITH o AS (WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+                 SELECT c FROM w) SELECT c FROM o",
+                "in CTE `w`",
+            ),
+            (
+                "SELECT c FROM (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w",
+                "in a subquery",
+            ),
+            (
+                "SELECT t.x FROM t JOIN (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w \
+                 ON w.c = t.x",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t WHERE x IN (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t WHERE EXISTS (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            (
+                "SELECT (SELECT x FROM t UNION ALL SELECT n FROM u) AS c FROM t",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t ORDER BY (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            // A subquery inside a branch of the model's set operation.
+            (
+                "SELECT x FROM t UNION ALL SELECT c FROM \
+                 (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w",
+                "in a subquery",
+            ),
+            // A subquery reads the CTE in scope around it.
+            (
+                "WITH a AS (SELECT n AS c FROM t) SELECT x FROM t WHERE x IN \
+                 (SELECT x FROM t UNION ALL SELECT c FROM a)",
+                "in a subquery",
+            ),
+            // The whole set cannot be typed (`BY NAME`); the part can.
+            (
+                "(SELECT x AS c FROM t UNION ALL SELECT n FROM u) UNION ALL BY NAME \
+                 SELECT x AS c FROM t",
+                "set operation give",
+            ),
+        ] {
+            let found = w072(sql, duckdb());
+            assert_eq!(found.len(), 1, "{sql}: {found:?}");
+            assert!(found[0].message.contains(place), "{sql}: {found:?}");
+        }
+        // Two set operations, two warnings.
+        let sql = "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+                   SELECT d AS c FROM t UNION ALL SELECT s FROM u";
+        assert_eq!(w072(sql, duckdb()).len(), 2, "{sql}");
+        // The same exemptions below the query body, and no guess from a
+        // table that a CTE hides.
+        for sql in [
+            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT f FROM u) SELECT c FROM w",
+            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT missing FROM u) SELECT c FROM w",
+            "SELECT c FROM (SELECT d AS c FROM t UNION ALL SELECT '2024-01-01' FROM u) AS w",
+            // `t` is the CTE of strings, not the source with an integer `x`.
+            "WITH t AS (SELECT n AS x FROM u) SELECT x FROM t WHERE x IN \
+             (SELECT x FROM t UNION ALL SELECT n FROM u)",
+            // A CTE Rocky cannot infer still hides the source.
+            "WITH t AS (VALUES (1)), w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+             SELECT c FROM w",
+            // A recursive CTE reads itself, not the source `t`.
+            "WITH RECURSIVE t AS (SELECT n AS x FROM u UNION ALL SELECT x FROM t) \
+             SELECT x FROM t",
+            // An outer column in a correlated subquery is not resolved.
+            "SELECT x FROM t AS o WHERE EXISTS (SELECT o.x UNION ALL SELECT n FROM u)",
         ] {
             assert!(w072(sql, duckdb()).is_empty(), "{sql}");
         }

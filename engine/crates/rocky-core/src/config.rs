@@ -4620,6 +4620,12 @@ pub struct FulfillConfig {
     /// tasks until one is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<FulfillDriverConfig>,
+    /// Refuse, instead of running on DuckDB, each fixture `[[test]]` of the
+    /// product's model when the model's target warehouse is not DuckDB
+    /// alone. A refused test fails verification. Same rule as
+    /// `rocky test --strict-dialect`. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_dialect: bool,
 }
 
 /// `[fulfill.driver]` — one frozen tagged shape.
@@ -18497,6 +18503,7 @@ adapter = "default"
 
 [fulfill]
 briefs_dir = "briefs"
+strict_dialect = true
 
 [fulfill.driver]
 type = "subprocess"
@@ -18508,6 +18515,7 @@ env_allow = ["ANTHROPIC_API_KEY"]
             cfg.fulfill.briefs_dir.as_deref(),
             Some(std::path::Path::new("briefs"))
         );
+        assert!(cfg.fulfill.strict_dialect);
         match cfg.fulfill.driver.expect("driver") {
             FulfillDriverConfig::Subprocess {
                 command,
@@ -18566,6 +18574,13 @@ adapter = "default"
         let cfg = parse_rocky_config_str(raw).expect("parses");
         assert!(cfg.fulfill.driver.is_none());
         assert!(cfg.fulfill.briefs_dir.is_none());
+        assert!(!cfg.fulfill.strict_dialect);
+        // Unset serializes as before the key existed.
+        assert!(
+            !serde_json::to_string(&cfg.fulfill)
+                .expect("serializes")
+                .contains("strict_dialect")
+        );
 
         // Unknown keys are rejected, never shimmed — in the block and in
         // the driver variant.

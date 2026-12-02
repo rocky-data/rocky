@@ -235,7 +235,7 @@ Limits of this design: the target only appends, so use it for insert-only tables
 
 **Replay mode.** With `replay_fixture` set in the options (a SQL file, relative to `main.py`), the connector builds a local DuckDB catalog `pg` from that file instead of attaching Postgres. It runs the same two queries and reads no `PG*` variable. A missing fixture fails the run and never falls back to Postgres. `rocky connector test pg_events` replays three loads (19, 5 and 0 rows) with no Docker.
 
-The POC runs three loads against a Postgres container, checks row counts, held-back rows and the commit sequence, and checks the password appears nowhere in output, logs, scratch or state. Weekly CI gates on it. The [open-stack acceptance journey](/guides/open-stack-acceptance/) runs the connector in a full project.
+The POC runs three loads against a Postgres container, checks row counts, held-back rows and the commit sequence, and checks the password appears nowhere in output, logs, scratch or state. Weekly CI gates on it. The [open-stack acceptance journey](https://github.com/rocky-data/rocky/blob/main/examples/playground/pocs/05-orchestration/13-open-stack-acceptance/RUNBOOK.md) runs the connector in a full project.
 
 ## Connector shims
 

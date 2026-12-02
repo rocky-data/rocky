@@ -20,7 +20,7 @@ The opt-in model-skip gate, `rocky run --skip-unchanged`, over a transformation 
 A model is skipped only when **both** hold:
 
 - **B2, logic unchanged:** a cosmetic-invariant hash of the compiled logic matches the last successful build.
-- **B3, upstream data unchanged:** every upstream is provably stable: `MAX(ts)` within `lag_tolerance_seconds` for watermarked upstreams, or `COUNT(*)` equality when `skip_rowcount_fallback = true`. A built (not skipped) upstream model counts as changed.
+- **B3, upstream data unchanged:** every upstream is provably stable: `COUNT(*)` equality when `skip_rowcount_fallback = true`. An `incremental` model with a `lookback` also needs `MAX(ts)` within `lag_tolerance_seconds`; one without a `lookback` that reads a raw table always builds. A built (not skipped) upstream model counts as changed.
 
 On any doubt the gate **builds**. A model is **never** skip-eligible when its SQL uses a CTE, a subquery, `PIVOT`/`UNNEST`, a set operation, or any non-deterministic construct (`CURRENT_TIMESTAMP`, `NOW()`, `RANDOM()`, `UUID`, `CURRENT_USER`, `ANY_VALUE`/`ARRAY_AGG`, an unordered `LIMIT`, …). `--force-rebuild` bypasses the gate; per-model `[skip]` sidecar blocks (`eligible` / `deterministic`) override the static scan.
 
