@@ -7,6 +7,9 @@ Technical English), the writing standard used for aircraft maintenance manuals.
 Apply this to every public page: `README.md`, `ROCKY_EXPLAINED.md`, and
 everything under `docs/src/content/docs/`.
 
+Public docs cover only Rocky and what it can do. Do not write comparisons with
+competitor products: competitor facts go stale.
+
 ## The rules
 
 **Sentences**

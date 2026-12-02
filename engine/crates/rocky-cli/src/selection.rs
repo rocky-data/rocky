@@ -427,25 +427,30 @@ pub fn resolve(
     resolve_inner(args, project, models_dir, ctx, Unmatched::Refuse)
 }
 
-/// [`resolve`] for a project that left out models it refused (`rocky
+/// [`resolve`] for a project that left out the `refused` models (`rocky
 /// compile`'s `E074`). A term can name a refused model in any spelling
-/// (`bad`, `bad+`, `name:bad`, a tag only it holds), so a term that matches
-/// nothing, and a `--model` that names nothing, are a warning here, not an
-/// error. Every other selection error still fails.
+/// (`bad`, `bad+`, `name:bad`, a tag only it holds), and a consumer can read
+/// only refused models, so a term that matches nothing is a warning here,
+/// not an error. A `--model` is a warning only when it names a refused
+/// model. Every other selection error still fails.
 pub fn resolve_with_refused_models(
     args: &SelectionArgs,
     project: &Project,
     models_dir: &Path,
     ctx: &StateContext<'_>,
+    refused: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    resolve_inner(args, project, models_dir, ctx, Unmatched::Warn)
+    resolve_inner(args, project, models_dir, ctx, Unmatched::Warn { refused })
 }
 
 /// What [`resolve_inner`] does with a term or `--model` that names nothing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unmatched {
+#[derive(Clone, Copy)]
+enum Unmatched<'a> {
     Refuse,
-    Warn,
+    /// Warn about terms; accept a `--model` that is in `refused`.
+    Warn {
+        refused: &'a BTreeSet<String>,
+    },
 }
 
 fn resolve_inner(
@@ -453,7 +458,7 @@ fn resolve_inner(
     project: &Project,
     models_dir: &Path,
     ctx: &StateContext<'_>,
-    unmatched: Unmatched,
+    unmatched: Unmatched<'_>,
 ) -> Result<BTreeSet<String>> {
     let saved = load_saved_selectors(ctx.config_path, args)?;
     let select = selector::parse_with(&args.select, &saved)?;
@@ -478,59 +483,64 @@ fn resolve_inner(
     let graph = build_graph(project, models_dir, project_root);
     if let Some(name) = &args.required_model
         && !graph.contains(name)
+        && !matches!(unmatched, Unmatched::Warn { refused } if refused.contains(name))
     {
-        match unmatched {
-            Unmatched::Refuse => {
-                anyhow::bail!("model '{name}' not found (no transformation model with that name)")
-            }
-            Unmatched::Warn => warn!(
-                "model '{name}' is not in the compiled project; a refused model (E074) is reported \
-                 on its own"
-            ),
-        }
+        anyhow::bail!("model '{name}' not found (no transformation model with that name)");
     }
     let selection = selector::select(&graph, &select, &exclude, state.as_ref())?;
+    // Atoms this function reports itself. Their per-criterion warning, and
+    // the "Nothing to do" line, would only repeat that report.
+    let mut reported: Vec<&str> = Vec::new();
+    let quoted = |atoms: &[String]| {
+        atoms
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !selection.empty_consumers.is_empty() {
-        anyhow::bail!(
-            "--select: consumer(s) {} exist but read no known model. Their `depends_on` names \
-             nothing that is a model in this project, so there is nothing to select. \
-             `rocky compile` reports each bad entry as E060",
-            selection
-                .empty_consumers
-                .iter()
-                .map(|t| format!("'{t}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let consumers = quoted(&selection.empty_consumers);
+        match unmatched {
+            Unmatched::Refuse => anyhow::bail!(
+                "--select: consumer(s) {consumers} exist but read no known model. Their \
+                 `depends_on` names nothing that is a model in this project, so there is \
+                 nothing to select. `rocky compile` reports each bad entry as E060"
+            ),
+            Unmatched::Warn { .. } => warn!(
+                "--select: consumer(s) {consumers} read no model in the compiled project. A \
+                 refused model (E074) is not in it; otherwise check their `depends_on`"
+            ),
+        }
+        reported.extend(selection.empty_consumers.iter().map(String::as_str));
     }
     // A term that names one model, tag, path, file, source or consumer that does not
     // exist is a typo, not an empty selection: refuse it rather than run
     // nothing and report success. Globs and computed sets (`state:`,
     // `config.`) that match nothing stay a warning.
     if !selection.unmatched_named.is_empty() {
-        let terms = selection
-            .unmatched_named
-            .iter()
-            .map(|t| format!("'{t}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let terms = quoted(&selection.unmatched_named);
         match unmatched {
             Unmatched::Refuse => anyhow::bail!(
                 "--select: selector term(s) that match nothing in this project: {terms}. Each \
                  names a model, tag, path, file, source or consumer that does not exist. Check \
                  the spelling; `rocky list models` shows the model names"
             ),
-            Unmatched::Warn => warn!(
+            Unmatched::Warn { .. } => warn!(
                 "--select: selector term(s) that match nothing in the compiled project: {terms}. \
                  A term that names a refused model (E074) matches nothing; otherwise check the \
                  spelling"
             ),
         }
+        reported.extend(selection.unmatched_named.iter().map(String::as_str));
     }
-    for w in &selection.warnings {
+    let repeats: Vec<String> = reported
+        .iter()
+        .map(|raw| selector::unmatched_select_warning(raw))
+        .collect();
+    for w in selection.warnings.iter().filter(|w| !repeats.contains(w)) {
         warn!("{w}");
     }
-    if selection.models.is_empty() {
+    if selection.models.is_empty() && reported.is_empty() {
         warn!("Nothing to do. Try checking your model configs and model specification args");
     }
     Ok(selection.models)

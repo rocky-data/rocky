@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] — 2026-12-01
+
+For engine 1.97.0.
+
 ### Added
 
+- Generated models gain the fields of the server reads added in engine 1.95.0 and later (estimate, history, hooks, tests, jobs), and `[fulfill] strict_dialect`.
 - Generated model `JobListOutput`, the body of the server's `GET /api/v1/jobs`. `JobStatus` gains the optional `terminates_delivered`, so an older SDK reads the new body unchanged.
 
 ### Changed

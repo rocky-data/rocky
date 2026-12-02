@@ -28,7 +28,7 @@
 //! Once approved, execution reuses the standard run path (classified retry +
 //! failure containment); see [`crate::commands::run::execute_backfill_set`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -41,7 +41,10 @@ use rocky_core::state::StateStore;
 use rocky_ir::dag::{DagNode, execution_layers};
 
 use crate::commands::audit::{blast_radius_of, compile_project};
+use crate::commands::containment::{ProducerIndex, ReadResolution, TwoPartReading, reaches};
 use crate::commands::review::record_plan_review_escalation;
+use crate::commands::run::backfill_target_adapter;
+use crate::commands::run_dag_exec::default_catalog_of;
 use crate::output::{
     BackfillCostEstimate, BackfillModelCost, BackfillOutput, BackfillPartitionScope, RunPlan,
     print_json,
@@ -165,8 +168,44 @@ pub(crate) fn run_backfill_in(
         (seeds, "manual")
     };
 
+    // The project config, loaded ONCE for everything below.
+    //
+    // REFUSE rather than `.ok()` (#1680). A backfill plan is always governed
+    // (`PlanKind::Backfill` forces the `Agent` principal by kind — see
+    // `plan_store::default_principal_for_kind` — so a human apply cannot escape
+    // it) and is stamped `CURRENT_FINGERPRINT_VERSION`, which makes
+    // `GovernedRunContext::require_fingerprint` true. A plan whose
+    // `config_identity` is `None` therefore hits `verify_routing_identity`'s
+    // `None if self.require_fingerprint` arm and is refused at apply, always.
+    // Composing it writes an artifact nobody can use and a review-queue
+    // escalation nobody can clear.
+    //
+    // The STRICT loader is deliberate, and it is the one exception to the
+    // "offline command → tolerant loader" rule. The identity is
+    // `config_policy_identity`, which serializes the whole adapter struct
+    // INCLUDING connection fields, and apply recomputes it from a strict load.
+    // A tolerant load that kept a literal `${DATABRICKS_HOST}` would bind an
+    // identity apply could never match — a false refusal at apply instead of an
+    // honest one here. The comparison must be strict on both sides.
+    //
+    // Loaded HERE, above the closure (which needs the target adapter's type) and
+    // the cost estimate, on purpose: `estimate_cost` used to
+    // do its own `.ok()` load, so the refusal's position was what kept that
+    // second swallow unreachable. One load, passed down, cannot drift.
+    let backfill_cfg = rocky_core::config::load_rocky_config(config_path).with_context(|| {
+        format!(
+            "failed to load config from {} — a backfill plan binds the routing identity \
+             (adapters + pipelines) that `rocky apply` verifies before it executes, so a config \
+             that does not load here could only produce a plan apply would refuse",
+            config_path.display()
+        )
+    })?;
+
+    // How the apply's warehouse binds a two-part read (#2824).
+    let reading = two_part_reading(&backfill_cfg);
+
     // 3. Expand to the downstream lineage closure.
-    let closure = compute_closure(&seeds, &compiled, include_downstream);
+    let closure = compute_closure(&seeds, &compiled, include_downstream, &reading);
 
     // Compilation can return Ok with errors for individual models. Refuse
     // before writing anything when the resolved backfill would include one.
@@ -197,7 +236,11 @@ pub(crate) fn run_backfill_in(
         .iter()
         .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
         .collect();
-    let layers = order_closure(&closure, &dep_by_model, &physical_reader_edges(&compiled))?;
+    let ClosureOrder { layers, skipped } = order_closure(
+        &closure,
+        &dep_by_model,
+        &physical_reader_edges(&compiled, &reading),
+    )?;
     let ordered: Vec<String> = layers.iter().flatten().cloned().collect();
 
     // 5. Partition scope: which closure models are partitioned, and the window.
@@ -228,7 +271,7 @@ pub(crate) fn run_backfill_in(
     // every selected row again or — if the model self-filters against its own
     // target — inserts nothing. The reviewer must know the approved "rebuild"
     // does not repair those members' historical rows.
-    let warnings: Vec<String> = ordered
+    let mut warnings: Vec<String> = ordered
         .iter()
         .filter_map(|name| {
             let strategy = &compiled.project.model(name)?.config.strategy;
@@ -244,38 +287,12 @@ pub(crate) fn run_backfill_in(
             ))
         })
         .collect();
-
-    // The project config, loaded ONCE for everything below.
-    //
-    // REFUSE rather than `.ok()` (#1680). A backfill plan is always governed
-    // (`PlanKind::Backfill` forces the `Agent` principal by kind — see
-    // `plan_store::default_principal_for_kind` — so a human apply cannot escape
-    // it) and is stamped `CURRENT_FINGERPRINT_VERSION`, which makes
-    // `GovernedRunContext::require_fingerprint` true. A plan whose
-    // `config_identity` is `None` therefore hits `verify_routing_identity`'s
-    // `None if self.require_fingerprint` arm and is refused at apply, always.
-    // Composing it writes an artifact nobody can use and a review-queue
-    // escalation nobody can clear.
-    //
-    // The STRICT loader is deliberate, and it is the one exception to the
-    // "offline command → tolerant loader" rule. The identity is
-    // `config_policy_identity`, which serializes the whole adapter struct
-    // INCLUDING connection fields, and apply recomputes it from a strict load.
-    // A tolerant load that kept a literal `${DATABRICKS_HOST}` would bind an
-    // identity apply could never match — a false refusal at apply instead of an
-    // honest one here. The comparison must be strict on both sides.
-    //
-    // Loaded HERE, above the cost estimate, on purpose: `estimate_cost` used to
-    // do its own `.ok()` load, so the refusal's position was what kept that
-    // second swallow unreachable. One load, passed down, cannot drift.
-    let backfill_cfg = rocky_core::config::load_rocky_config(config_path).with_context(|| {
+    warnings.extend(skipped.iter().map(|(reader, producer)| {
         format!(
-            "failed to load config from {} — a backfill plan binds the routing identity \
-             (adapters + pipelines) that `rocky apply` verifies before it executes, so a config \
-             that does not load here could only produce a plan apply would refuse",
-            config_path.display()
+            "'{reader}' may read '{producer}' (a two-part read as catalog.table), but ordering \
+             '{reader}' after it would close a cycle, so the plan's order leaves that edge out"
         )
-    })?;
+    }));
 
     // 6. Cost estimate from historical observations (offline).
     let cost_estimate = estimate_cost(&ordered, store.as_ref(), &backfill_cfg);
@@ -482,12 +499,23 @@ fn last_production_run(store: &StateStore) -> Result<rocky_core::state::RunRecor
         .context("no production runs recorded yet — nothing to backfill from --from-last-run")
 }
 
+/// The two-part reading of the warehouse a backfill apply runs on
+/// ([`backfill_target_adapter`]), with the default catalog its config gives.
+fn two_part_reading(cfg: &rocky_core::config::RockyConfig) -> TwoPartReading {
+    cfg.adapters
+        .get(&backfill_target_adapter(cfg))
+        .map_or(TwoPartReading::SchemaTable, |adapter| {
+            TwoPartReading::for_dialect(&adapter.adapter_type, default_catalog_of(adapter))
+        })
+}
+
 /// The set of models to rebuild: the seeds plus (optionally) their transitive
 /// downstream lineage closure.
 fn compute_closure(
     seeds: &[String],
     compiled: &CompileResult,
     include_downstream: bool,
+    reading: &TwoPartReading,
 ) -> BTreeSet<String> {
     let mut closure: BTreeSet<String> = seeds.iter().cloned().collect();
     if include_downstream {
@@ -496,26 +524,40 @@ fn compute_closure(
                 closure.extend(transitive);
             }
         }
-        extend_with_physical_readers(&mut closure, compiled);
+        extend_with_physical_readers(&mut closure, compiled, reading);
     }
     closure
 }
 
-/// `(reader, producers-it-physically-reads)` for every model whose read set
-/// is provably enumerable — the `physical ∪ bare` half of the containment
-/// plane's edge set, resolved against the produced-target index. Ref-declared
-/// dependencies are NOT included (the semantic graph already carries them).
-fn physical_reader_edges(compiled: &CompileResult) -> Vec<(String, Vec<String>)> {
-    use crate::commands::containment::{ProducerIndex, ReadResolution};
+/// The producers one model reads by name, split by what ordering may do with
+/// the edge.
+#[derive(Debug)]
+struct ReaderEdges {
+    reader: String,
+    /// Ordered like a declared dependency: a cycle through one fails the plan.
+    firm: Vec<String>,
+    /// Reached only by the `catalog.table` reading of a two-part read, which
+    /// may be wrong. [`order_closure`] leaves one out when it closes a cycle,
+    /// as the run's containment ordering does (#2824).
+    catalog_table: Vec<String>,
+}
 
-    let producers = ProducerIndex::build(compiled.project.models.iter().map(|m| {
-        (
-            m.config.name.as_str(),
-            m.config.target.catalog.as_str(),
-            m.config.target.schema.as_str(),
-            m.config.target.table.as_str(),
-        )
-    }));
+/// The [`ReaderEdges`] of every model whose read set is provably enumerable —
+/// the `physical ∪ bare` half of the containment plane's edge set, resolved
+/// against the produced-target index. Ref-declared dependencies are NOT
+/// included (the semantic graph already carries them).
+fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> Vec<ReaderEdges> {
+    let producers = ProducerIndex::build(
+        compiled.project.models.iter().map(|m| {
+            (
+                m.config.name.as_str(),
+                m.config.target.catalog.as_str(),
+                m.config.target.schema.as_str(),
+                m.config.target.table.as_str(),
+            )
+        }),
+        reading,
+    );
 
     compiled
         .project
@@ -526,18 +568,28 @@ fn physical_reader_edges(compiled: &CompileResult) -> Vec<(String, Vec<String>)>
                 return None;
             }
             let lineage = rocky_sql::lineage::extract_lineage(&m.sql).ok()?;
-            let mut read_producers: Vec<String> = Vec::new();
+            let mut firm: Vec<String> = Vec::new();
+            let mut catalog_table: Vec<String> = Vec::new();
             for read in lineage.source_tables {
-                let read = read.name.to_lowercase();
-                if let ReadResolution::Edges(edge_producers) = producers.resolve(&read) {
-                    for producer in edge_producers {
-                        if producer != m.config.name {
-                            read_producers.push(producer);
-                        }
+                match producers.resolve(&read.name.to_lowercase()) {
+                    ReadResolution::Edges(models) => firm.extend(models),
+                    ReadResolution::CatalogTable {
+                        schema_edge,
+                        other_edges,
+                    } => {
+                        firm.extend(schema_edge);
+                        catalog_table.extend(other_edges);
                     }
+                    ReadResolution::Ambiguous | ReadResolution::External => {}
                 }
             }
-            (!read_producers.is_empty()).then(|| (m.config.name.clone(), read_producers))
+            firm.retain(|p| *p != m.config.name);
+            catalog_table.retain(|p| *p != m.config.name && !firm.contains(p));
+            (!firm.is_empty() || !catalog_table.is_empty()).then(|| ReaderEdges {
+                reader: m.config.name.clone(),
+                firm,
+                catalog_table,
+            })
         })
         .collect()
 }
@@ -557,16 +609,22 @@ fn physical_reader_edges(compiled: &CompileResult) -> Vec<(String, Vec<String>)>
 /// cannot be fully enumerated (CTEs, sub-queries — `lineage_is_provably_
 /// complete` rejects them) are best-effort out; declare the dependency with
 /// `ref()` for the hard guarantee.
-fn extend_with_physical_readers(closure: &mut BTreeSet<String>, compiled: &CompileResult) {
-    let physical_edges = physical_reader_edges(compiled);
+fn extend_with_physical_readers(
+    closure: &mut BTreeSet<String>,
+    compiled: &CompileResult,
+    reading: &TwoPartReading,
+) {
+    let physical_edges = physical_reader_edges(compiled, reading);
 
     loop {
         let mut grew = false;
-        for (reader, read_producers) in &physical_edges {
+        for edges in &physical_edges {
+            let reader = &edges.reader;
             if closure.contains(reader) {
                 continue;
             }
-            if read_producers.iter().any(|p| closure.contains(p)) {
+            let mut read_producers = edges.firm.iter().chain(&edges.catalog_table);
+            if read_producers.any(|p| closure.contains(p)) {
                 closure.insert(reader.clone());
                 if let Some((_, transitive)) = blast_radius_of(compiled, reader) {
                     closure.extend(transitive);
@@ -580,50 +638,74 @@ fn extend_with_physical_readers(closure: &mut BTreeSet<String>, compiled: &Compi
     }
 }
 
+/// A closure's execution layers, and the `(reader, producer)`
+/// `catalog.table` edges left out of them because each would close a cycle.
+#[derive(Debug)]
+struct ClosureOrder {
+    layers: Vec<Vec<String>>,
+    skipped: Vec<(String, String)>,
+}
+
 /// Topologically order a closure using only its intra-closure dependencies.
 ///
 /// Upstreams outside the closure are healthy and not rebuilt, so they impose
 /// no ordering constraint on the backfill. The result mirrors the order the
 /// run path builds the closure in (the project's topological layers, filtered
 /// to the set), so the emitted plan and the eventual execution agree.
+///
+/// Declared dependencies and firm reads are placed first. Each
+/// `catalog.table` edge is then added in sorted order, unless it would close a
+/// cycle. The reader stays in the closure either way.
 fn order_closure(
     closure: &BTreeSet<String>,
     dep_by_model: &HashMap<&str, &[String]>,
-    physical_edges: &[(String, Vec<String>)],
-) -> Result<Vec<Vec<String>>> {
+    physical_edges: &[ReaderEdges],
+) -> Result<ClosureOrder> {
     // Physical/bare reads impose the same ordering constraint as `ref()`
     // edges within the closure: a reader rebuilt before its producer would
     // consume the exact stale rows this recovery repairs.
-    let phys_by_reader: HashMap<&str, &Vec<String>> = physical_edges
-        .iter()
-        .map(|(reader, producers)| (reader.as_str(), producers))
-        .collect();
-    let nodes: Vec<DagNode> = closure
+    let mut depends_on: BTreeMap<String, BTreeSet<String>> = closure
         .iter()
         .map(|m| {
-            let mut depends_on: Vec<String> = dep_by_model
-                .get(m.as_str())
-                .copied()
-                .unwrap_or(&[])
+            let declared = dep_by_model.get(m.as_str()).copied().unwrap_or(&[]);
+            let upstreams = declared
                 .iter()
                 .filter(|d| closure.contains(*d))
                 .cloned()
                 .collect();
-            if let Some(producers) = phys_by_reader.get(m.as_str()) {
-                for producer in producers.iter() {
-                    if closure.contains(producer) && !depends_on.contains(producer) {
-                        depends_on.push(producer.clone());
-                    }
-                }
-            }
-            DagNode {
-                name: m.clone(),
-                depends_on,
-            }
+            (m.clone(), upstreams)
         })
         .collect();
-    execution_layers(&nodes)
-        .map_err(|e| anyhow::anyhow!("failed to order the backfill closure: {e:?}"))
+    let mut guesses: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for edges in physical_edges {
+        let Some(upstreams) = depends_on.get_mut(&edges.reader) else {
+            continue;
+        };
+        upstreams.extend(edges.firm.iter().filter(|p| closure.contains(*p)).cloned());
+        for producer in &edges.catalog_table {
+            if closure.contains(producer) {
+                guesses.insert((edges.reader.as_str(), producer.as_str()));
+            }
+        }
+    }
+    let mut skipped = Vec::new();
+    for (reader, producer) in guesses {
+        if reaches(&depends_on, producer, reader) {
+            skipped.push((reader.to_string(), producer.to_string()));
+        } else if let Some(upstreams) = depends_on.get_mut(reader) {
+            upstreams.insert(producer.to_string());
+        }
+    }
+    let nodes: Vec<DagNode> = depends_on
+        .into_iter()
+        .map(|(name, upstreams)| DagNode {
+            name,
+            depends_on: upstreams.into_iter().collect(),
+        })
+        .collect();
+    let layers = execution_layers(&nodes)
+        .map_err(|e| anyhow::anyhow!("failed to order the backfill closure: {e:?}"))?;
+    Ok(ClosureOrder { layers, skipped })
 }
 
 /// Build the persisted `RunPlan` payload for the backfill. The apply path
@@ -807,6 +889,50 @@ mod tests {
 
     /// The smallest `rocky.toml` the strict loader accepts. `rocky backfill`
     /// needs one because the plan binds the routing identity.
+    const DUCKDB: TwoPartReading = TwoPartReading::SchemaOrCatalogTable {
+        default_catalog: None,
+    };
+
+    fn reading_of(config: &str) -> TwoPartReading {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("rocky.toml");
+        std::fs::write(&path, config).unwrap();
+        two_part_reading(&rocky_core::config::load_rocky_config(&path).unwrap())
+    }
+
+    /// #2824: the plan takes the reading of the adapter its apply runs on.
+    #[test]
+    fn two_part_reading_follows_the_target_adapter() {
+        let reading = |warehouse: &str| {
+            reading_of(&format!(
+                "[adapter.wh]\ntype = \"{warehouse}\"\n\n\
+                 [adapter.other]\ntype = \"duckdb\"\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\nadapter = \"wh\"\n"
+            ))
+        };
+
+        assert!(matches!(
+            reading("duckdb"),
+            TwoPartReading::SchemaOrCatalogTable { .. }
+        ));
+        assert_eq!(reading("snowflake"), TwoPartReading::SchemaTable);
+    }
+
+    /// #2824: with no pipeline the apply takes the adapter named `default`,
+    /// and the plan reads names for that same adapter, default catalog
+    /// included.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn two_part_reading_without_a_pipeline_takes_the_default_adapter() {
+        assert_eq!(
+            reading_of("[adapter]\ntype = \"duckdb\"\npath = \"wh.duckdb\"\n"),
+            TwoPartReading::SchemaOrCatalogTable {
+                default_catalog: Some("wh".to_string())
+            }
+        );
+    }
+
     const MINIMAL_CONFIG: &str = "[adapter]\ntype = \"duckdb\"\npath = \"x.duckdb\"\n";
 
     /// Parses as TOML but fails a validator: `fivetran` is discovery-only and
@@ -861,7 +987,7 @@ mod tests {
         };
         let compiled = compile::compile(&config).unwrap();
 
-        let closure = compute_closure(&["a".to_string()], &compiled, true);
+        let closure = compute_closure(&["a".to_string()], &compiled, true, &DUCKDB);
         assert!(closure.contains("a"));
         assert!(
             closure.contains("d"),
@@ -879,8 +1005,13 @@ mod tests {
             .iter()
             .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
             .collect();
-        let layers =
-            order_closure(&closure, &dep_by_model, &physical_reader_edges(&compiled)).unwrap();
+        let layers = order_closure(
+            &closure,
+            &dep_by_model,
+            &physical_reader_edges(&compiled, &DUCKDB),
+        )
+        .unwrap()
+        .layers;
         let layer_of = |name: &str| {
             layers
                 .iter()
@@ -892,6 +1023,129 @@ mod tests {
             "physical reader must be layered after its producer: {layers:?}"
         );
         assert!(layer_of("d") < layer_of("e"));
+    }
+
+    /// #2824: a reader that names a seed's target as `catalog.table` joins the
+    /// closure, also when another model matches the same read as
+    /// `schema.table`.
+    #[test]
+    fn closure_includes_catalog_table_readers() {
+        use rocky_compiler::compile::{self, CompilerConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, sql: &str, catalog: &str, schema: &str, table: &str| {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                     [target]\ncatalog = \"{catalog}\"\nschema = \"{schema}\"\n\
+                     table = \"{table}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("a", "SELECT 1 AS id", "c2", "main", "t");
+        write("d", "SELECT id FROM c2.t", "c", "s", "d_tbl");
+        write("other", "SELECT 1 AS id", "z", "c2", "t");
+
+        let config = CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let compiled = compile::compile(&config).unwrap();
+
+        for seed in ["a", "other"] {
+            let closure = compute_closure(&[seed.to_string()], &compiled, true, &DUCKDB);
+            assert!(closure.contains("d"), "seed {seed}: {closure:?}");
+        }
+
+        // Elsewhere `c2.t` is `schema.table` only: `a` has no reader.
+        let closure = compute_closure(
+            &["a".to_string()],
+            &compiled,
+            true,
+            &TwoPartReading::SchemaTable,
+        );
+        assert!(!closure.contains("d"), "{closure:?}");
+    }
+
+    fn compile_models(models: &[(&str, &str, &str)]) -> (tempfile::TempDir, CompileResult) {
+        use rocky_compiler::compile::{self, CompilerConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        for (name, sql, config) in models {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!("name = \"{name}\"\n{config}"),
+            )
+            .unwrap();
+        }
+        let compiled = compile::compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        (dir, compiled)
+    }
+
+    fn order(compiled: &CompileResult, seed: &str) -> ClosureOrder {
+        let closure = compute_closure(&[seed.to_string()], compiled, true, &DUCKDB);
+        let dep_by_model: HashMap<&str, &[String]> = compiled
+            .project
+            .dag_nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
+            .collect();
+        order_closure(
+            &closure,
+            &dep_by_model,
+            &physical_reader_edges(compiled, &DUCKDB),
+        )
+        .unwrap()
+    }
+
+    /// #2824: `<database>.bad` names the target of a model with no `catalog`,
+    /// so its reader joins the closure of a config with no pipeline.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn closure_includes_default_catalog_readers() {
+        let target = |table: &str| {
+            format!(
+                "\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"\"\nschema = \"s\"\ntable = \"{table}\"\n"
+            )
+        };
+        let (_dir, compiled) = compile_models(&[
+            ("bad", "SELECT 1 AS id", &target("bad")),
+            ("reader", "SELECT id FROM wh.bad", &target("reader_tbl")),
+        ]);
+        let reading = reading_of("[adapter]\ntype = \"duckdb\"\npath = \"wh.duckdb\"\n");
+
+        let closure = compute_closure(&["bad".to_string()], &compiled, true, &reading);
+        assert!(closure.contains("reader"), "{closure:?}");
+    }
+
+    /// #2824: a `catalog.table` edge that closes a cycle is left out of the
+    /// order. Both models stay in the closure and the plan does not fail.
+    #[test]
+    fn order_closure_leaves_out_a_catalog_table_edge_that_closes_a_cycle() {
+        let target = |table: &str| {
+            format!(
+                "\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"c2\"\nschema = \"main\"\ntable = \"{table}\"\n"
+            )
+        };
+        let with_dep = format!("depends_on = [\"b\"]\n{}", target("a"));
+        let (_dir, compiled) = compile_models(&[
+            ("a", "SELECT 1 AS id", &with_dep),
+            ("b", "SELECT id FROM c2.a", &target("b")),
+        ]);
+
+        let order = order(&compiled, "b");
+        assert_eq!(order.layers, vec![vec!["b"], vec!["a"]]);
+        assert_eq!(order.skipped, vec![("b".to_string(), "a".to_string())]);
     }
 
     /// Ordering is dependency-first and drops out-of-closure upstreams.
@@ -907,7 +1161,7 @@ mod tests {
             .collect();
         let closure: BTreeSet<String> = ["b", "c", "d"].iter().map(ToString::to_string).collect();
 
-        let layers = order_closure(&closure, &dep_by_model, &[]).unwrap();
+        let layers = order_closure(&closure, &dep_by_model, &[]).unwrap().layers;
         let flat: Vec<String> = layers.iter().flatten().cloned().collect();
         assert_eq!(flat, vec!["b", "c", "d"]);
         // `a` is never scheduled — it is a healthy upstream, not part of the
@@ -926,7 +1180,7 @@ mod tests {
             .collect();
         let closure: BTreeSet<String> = ["x", "y", "z"].iter().map(ToString::to_string).collect();
 
-        let layers = order_closure(&closure, &dep_by_model, &[]).unwrap();
+        let layers = order_closure(&closure, &dep_by_model, &[]).unwrap().layers;
         assert_eq!(layers.len(), 2, "two topological layers");
         assert!(layers[0].contains(&"x".to_string()));
         assert!(layers[0].contains(&"y".to_string()));

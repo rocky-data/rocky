@@ -1,4 +1,5 @@
----title: Failure modes
+---
+title: Failure modes
 description: The nine ways a Rocky pipeline fails, and the recovery steps for each one
 sidebar:
   order: 2
@@ -184,9 +185,11 @@ A project that cannot compile builds nothing. Causes: SQL that does not parse, a
 
 This is the model graph only. Replicated tables use [`[execution] fail_fast`](/reference/configuration/#pipelinenameexecution) (default `false`). `error_rate_abort_pct` (default 50) aborts the rest once 4 or more tables finish at that failure rate.
 
-**Guarantee scope.** Containment holds for a `depends_on` entry and for a physical read Rocky can resolve statically (`schema.table` or `catalog.schema.table`, quoted or not). Rocky folds both into the withholding closure and the execution order, so under `--parallel` a reader runs after every producer it reads.
+**Guarantee scope.** Containment holds for a `depends_on` entry and for a physical read Rocky can resolve statically (`schema.table` or `catalog.schema.table`, quoted or not; on DuckDB also `catalog.table`). Rocky folds both into the withholding closure and the execution order, so under `--parallel` a reader runs after every producer it reads.
 
-Rocky lists the reads inside CTE bodies, sub-queries, derived tables and set-operation branches, so such a model is withheld only when one of those reads is a failed model's table. Rocky cannot enumerate the reads of a table function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name (`FROM 't'`), any `WITH RECURSIVE` query, or SQL it cannot parse. A physical read that matches producers in more than one catalog is ambiguous. Rocky cannot prove such a model is clear of a failure, so it fails closed: once **any** model in the run has failed, the model is withheld, even when it has no path to the failure.
+On DuckDB, `x.table` can also name `catalog.table`. Rocky matches it against every schema of catalog `x`. A target with no `catalog` counts as being in the run's default catalog, which DuckDB names after the database file. Such a read is ordered after every model it matches, and withheld if one of them fails. If it matches more than one model, it also fails closed: once any model in the run has failed, it is withheld. An edge from this reading that would close a cycle is left out of the order, with a warning. `rocky backfill` finds these readers the same way, and its plan leaves out a cycle-closing edge with a warning. Other warehouses read `x.table` as `schema.table` only.
+
+Rocky lists the reads inside CTE bodies, sub-queries, derived tables and set-operation branches, so such a model is withheld only when one of those reads is a failed model's table. Rocky cannot enumerate the reads of a table function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name (`FROM 't'`), any `WITH RECURSIVE` query, or SQL it cannot parse. A `schema.table` read that matches producers in more than one catalog is ambiguous. Rocky cannot prove such a model is clear of a failure, so it fails closed: once **any** model in the run has failed, the model is withheld, even when it has no path to the failure.
 
 ```
 a fails      b  (SELECT ... FROM raw.x)                          builds
