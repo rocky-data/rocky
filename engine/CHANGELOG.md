@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Snowflake: a described column is NOT NULL only on a standard table (#2635). Snowflake documents that it does not enforce NOT NULL on external tables, so such a NOT NULL could clear a contract's `nullable = false` check (`E012`) over a column that holds NULLs. Both describe paths now keep NOT NULL only for a `BASE TABLE` that is neither Iceberg nor dynamic. External, temporary, Iceberg, dynamic and event tables, views and materialized views report every column as nullable, and so do a table whose kind cannot be read and tables of one schema whose names differ only by case. What can change over one of them: a contract's `nullable = false` check (`E012`) can now fail where it passed, also for a data product's contract. When the schema cache holds such a source, a `time_interval` model that reads its `time_column` from one is refused (`E022`), `[rules] no_new_nullable` can refuse an undeclared column (`E014`), and a `unique_key` that can be NULL warns (`W075`), which fails `rocky compile --deny-warnings W075`. A model refused by an error is not written. `rocky ai-contract` can leave out a `nullable = false` it drafted before. The `E022` and `W075` help also suggests a NOT NULL column from the source. For these kinds that remedy does not work; a `WHERE` comparison on the column in the model's own SQL still clears both. `DESCRIBE TABLE` gains one `INFORMATION_SCHEMA.TABLES` query, only when a column reports NOT NULL; the batched schema describe joins that view in its one query. With `[resilience] auto_apply_additive_drift = true` and a policy that allows it, a column added to one of those sources can now be applied where it was refused as a NOT NULL addition: the target column is added nullable and old rows are not backfilled. Schema-cache entries and plans saved before this change keep the old answer until they are refreshed or planned again.
+
 ## [1.97.0] — 2026-12-01
 
 ### Added
