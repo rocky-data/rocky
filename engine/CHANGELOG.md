@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Schedules: `croner` 4.0.3 to 5.0.1. A schedule's cron expression is now stricter. A weekday name (`MON` to `SUN`) is only valid in the day-of-week field, and a month name (`JAN` to `DEC`) only in the month field. A bare `L` in the day-of-week field is refused. Before, `0 0 * * jan` ran on Mondays and `0 0 * * L` never ran. Now each is refused as an invalid cron expression. A range such as `SUN-SUN` in the day-of-week field also changed: it fired every day, and now fires only on Sundays, with no error. A schedule that croner 5 refuses stops running, and the tick reports it only as `NotDue`, not as an error. This also affects a product spec's `deliver_by` deadline. After you upgrade, run `rocky validate`, and fix any such expression: write `0 0 * * MON` or `0 0 1 JAN *`. Fixed-time jobs also no longer fail in a DST or offset gap longer than two hours. The pin stays exact (`=5.0.1`).
+
 ### Fixed
 
 - Databricks, Snowflake and BigQuery remember an earlier submit attempt whose outcome was unknown (#2816). Each connector returned only its last attempt's error. A `5xx` or a lost response followed by a `429`, `401`, failed connect or failed statement read as "did not apply", so `table_retries` ran the copy again, under a new idempotency key where the adapter has one. The error now keeps the last answer's text and adds `(an earlier attempt of this submit may have been accepted)`. For a copy's write, `failure_kind` is `unknown` and the table is not run again. Reads, existence checks, the circuit breaker and the connector's own retries judge the last answer as before. A `429` or `401` with no earlier unknown attempt behaves as before. Trino does not send a submit again. Tested against mocks, not a live warehouse.
