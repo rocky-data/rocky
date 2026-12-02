@@ -134,6 +134,17 @@ pub enum BigQueryError {
 
     #[error("Storage Read API error: {0}")]
     StorageRead(#[from] StorageReadError),
+
+    /// The statement ended with `last`, but an earlier attempt of the same
+    /// submit got no definite answer, so the warehouse may have accepted it
+    /// (#2816). Only [`Self::outcome_unknown`] reads this; every other
+    /// judgement reads `last` ([`Self::last_attempt`]).
+    #[error("{last} (an earlier attempt of this submit may have been accepted)")]
+    ResentAfterUnknown {
+        /// Not `#[source]`: the message already starts with it, and a source
+        /// would print it twice in an `{:#}` chain.
+        last: Box<BigQueryError>,
+    },
 }
 
 impl BigQueryError {
@@ -146,12 +157,68 @@ impl BigQueryError {
     #[must_use]
     pub fn may_still_run(&self) -> bool {
         matches!(
-            self,
+            self.last_attempt(),
             Self::Timeout { .. }
                 | Self::Abandoned { .. }
                 | Self::NoJobReference
                 | Self::ResultLost { .. }
         )
+    }
+
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the warehouse applied the write (#2800). The connector's submit
+    /// loop asks it of each attempt too, and keeps a `true` across later
+    /// attempts (#2816).
+    ///
+    /// A transport error (`Http`) that failed to connect never reached the
+    /// warehouse. Any other one (a read timeout, a reset, a body that did not
+    /// decode) may follow a submit the warehouse accepted.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_connect(),
+            // A status that does not parse is not a definite answer.
+            Self::ApiError { status, .. } => !matches!(
+                status
+                    .split_whitespace()
+                    .next()
+                    .and_then(|code| code.parse::<u16>().ok()),
+                Some(0..=499)
+            ),
+            Self::RetryBudgetExhausted { .. } => true,
+            Self::StorageRead(_) => true,
+            Self::Timeout { .. }
+            | Self::Abandoned { .. }
+            | Self::NoJobReference
+            | Self::ResultLost { .. }
+            | Self::ResentAfterUnknown { .. } => true,
+            Self::Auth(_)
+            | Self::TableNotFound { .. }
+            | Self::JobError { .. }
+            | Self::LoadJobError { .. } => false,
+        }
+    }
+
+    /// The error of the submit's last attempt: `self`, without the
+    /// [`Self::ResentAfterUnknown`] marker.
+    #[must_use]
+    pub fn last_attempt(&self) -> &Self {
+        match self {
+            Self::ResentAfterUnknown { last } => last.last_attempt(),
+            other => other,
+        }
+    }
+
+    /// Mark the terminal error of a submit loop when an earlier attempt's
+    /// outcome was unknown and this error alone would not say so.
+    fn after_resends(self, earlier_unknown: bool) -> Self {
+        if earlier_unknown && !self.outcome_unknown() {
+            Self::ResentAfterUnknown {
+                last: Box::new(self),
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -422,6 +489,8 @@ impl BigQueryAdapter {
         // `max_retries`, or a large backoff even with 3 retries, can pass
         // 15 minutes, and a resend after that may run a second copy.
         let request_id = new_submit_request_id();
+        // Set when an attempt that is sent again got no definite answer.
+        let mut earlier_unknown = false;
         for attempt in 0..=self.retry.max_retries {
             match self.run_query_once(sql, &request_id).await {
                 Ok(resp) => {
@@ -458,9 +527,10 @@ impl BigQueryAdapter {
                             "transient BigQuery error, retrying"
                         );
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        earlier_unknown |= err.outcome_unknown();
                         continue;
                     }
-                    return Err(err);
+                    return Err(err.after_resends(earlier_unknown));
                 }
             }
         }
@@ -1352,7 +1422,11 @@ impl WarehouseAdapter for BigQueryAdapter {
         fn names_missing_object(message: &str) -> bool {
             message.starts_with("Not found: Table ") || message.starts_with("Not found: Dataset ")
         }
-        match error.inner().downcast_ref::<BigQueryError>() {
+        match error
+            .inner()
+            .downcast_ref::<BigQueryError>()
+            .map(BigQueryError::last_attempt)
+        {
             Some(BigQueryError::TableNotFound { .. }) => true,
             Some(BigQueryError::JobError { reason, message }) => {
                 reason == "notFound" && names_missing_object(message)
@@ -1895,7 +1969,11 @@ fn promotion_sql(dialect: &dyn SqlDialect, table: &TableRef) -> AdapterResult<St
 }
 
 fn bigquery_dataset_not_found(err: &AdapterError) -> bool {
-    match err.inner().downcast_ref::<BigQueryError>() {
+    match err
+        .inner()
+        .downcast_ref::<BigQueryError>()
+        .map(BigQueryError::last_attempt)
+    {
         Some(BigQueryError::ApiError { status, message }) => {
             status.starts_with("404")
                 && message.contains("Dataset ")
@@ -2416,13 +2494,14 @@ pub(crate) fn is_transient(err: &BigQueryError) -> bool {
         | BigQueryError::NoJobReference
         | BigQueryError::RetryBudgetExhausted { .. }
         | BigQueryError::StorageRead(_) => false,
+        BigQueryError::ResentAfterUnknown { last } => is_transient(last),
     }
 }
 
 /// The HTTP status code of an [`BigQueryError::ApiError`], read from the
 /// leading number of its `status` text (`"429 Too Many Requests"`).
 fn api_status_code(err: &BigQueryError) -> Option<u16> {
-    let BigQueryError::ApiError { status, .. } = err else {
+    let BigQueryError::ApiError { status, .. } = err.last_attempt() else {
         return None;
     };
     status.split_whitespace().next()?.parse().ok()
@@ -2444,7 +2523,7 @@ pub(crate) fn classify_bigquery_failure(err: &AdapterError) -> FailureClass {
     if !is_transient(bq_err) {
         return FailureClass::Permanent;
     }
-    let kind = match bq_err {
+    let kind = match bq_err.last_attempt() {
         BigQueryError::ApiError { status, .. } => {
             let code = status
                 .split_whitespace()
