@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Snowflake: a described column is NOT NULL only on a standard table (#2635). Snowflake documents that it does not enforce NOT NULL on external tables, so such a NOT NULL could clear a contract's `nullable = false` check (`E012`) over a column that holds NULLs. Both describe paths now keep NOT NULL only for a `BASE TABLE` that is neither Iceberg nor dynamic. External, temporary, Iceberg, dynamic and event tables, views and materialized views report every column as nullable, and so do a table whose kind cannot be read and tables of one schema whose names differ only by case. What can change over one of them: a contract's `nullable = false` check (`E012`) can now fail where it passed, also for a data product's contract. When the schema cache holds such a source, a `time_interval` model that reads its `time_column` from one is refused (`E022`), `[rules] no_new_nullable` can refuse an undeclared column (`E014`), and a `unique_key` that can be NULL warns (`W075`), which fails `rocky compile --deny-warnings W075`. A model refused by an error is not written. `rocky ai-contract` can leave out a `nullable = false` it drafted before. The `E022` and `W075` help also suggests a NOT NULL column from the source. For these kinds that remedy does not work; a `WHERE` comparison on the column in the model's own SQL still clears both. `DESCRIBE TABLE` gains one `INFORMATION_SCHEMA.TABLES` query, only when a column reports NOT NULL; the batched schema describe joins that view in its one query. With `[resilience] auto_apply_additive_drift = true` and a policy that allows it, a column added to one of those sources can now be applied where it was refused as a NOT NULL addition: the target column is added nullable and old rows are not backfilled. Schema-cache entries and plans saved before this change keep the old answer until they are refreshed or planned again.
 
+### Changed
+
+- **mcp:** `rmcp` moves from 3.10.0 to 3.12.0. `rocky mcp` advertises only tools and prompts. A client that calls `resources/list`, `resources/templates/list` or `completion/complete` now gets error `-32601` (method not found) instead of an empty result.
+
 ## [1.97.0] — 2026-12-01
 
 ### Added
@@ -20,10 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ui:** a **Settings** screen, under a new System group in the sidebar, with four read-only tabs, each read once and never polled. **General** (`GET /api/v1/settings`, `/meta`, `/project`): the access mode first, then the bind host, services, webhook secret, state backend and project. **Health check** (`GET /api/v1/doctor`): one row per local check (status, name and time), a **Run checks** button, and the `rocky doctor` command that prints each message. **Dependencies** (`GET /api/v1/packages`): each vendored package, its wanted range, and files that differ from the lockfile. **Alerts** (`GET /api/v1/hooks`): hooks and webhooks, with variable and header names only, and the `rocky hooks test` command to copy.
 - **doctor:** a `statement_timeout/<adapter>` check reads `STATEMENT_TIMEOUT` on each `databricks` adapter's SQL warehouse (#2774). The Databricks Statement Execution API has no idempotency key, so a submit sent again after a lost answer can leave a second copy running. The timeout bounds how long that copy runs. It does not stop it from writing. The check warns when the value is `0` or empty, or cannot be read. It only reads the value. `--check-set local` skips it. Tested against a mock only, not a live warehouse.
 - **fulfill:** `[fulfill] strict_dialect` (default `false`). When `true`, `rocky fulfill` refuses each `[[test]]` unit test whose model does not target DuckDB alone, instead of running it on DuckDB. A refusal at verification stops the product as `blocked` with no repair round. Without the key nothing changes, except that the verify notice now names the key.
-
-### Changed
-
-- **mcp:** `rmcp` moves from 3.10.0 to 3.12.0. `rocky mcp` advertises only tools and prompts. A client that calls `resources/list`, `resources/templates/list` or `completion/complete` now gets error `-32601` (method not found) instead of an empty result.
 
 ### Fixed
 
