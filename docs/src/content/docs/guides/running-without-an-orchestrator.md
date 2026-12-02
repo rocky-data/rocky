@@ -549,6 +549,8 @@ A scheduled run is a plain `rocky run --pipeline <name>` in a child process. The
 
 The child sets only `ROCKY_RUN_TRIGGER`, `ROCKY_SUBMISSION_ID` and the trace context. It never passes `--principal`, but it inherits `ROCKY_PRINCIPAL`. A scheduler started with `ROCKY_PRINCIPAL=agent` runs its children as an agent, and a `deny` that resolves for `run` refuses the scheduled run. Start it without that variable when it runs on a human's authority.
 
+The child also inherits `ROCKY_PRINCIPAL_ID`, so decision rows from a scheduled or webhook run carry that name. It labels whoever started the scheduler, not whoever sent a webhook. Jobs submitted over the [HTTP API](/guides/embedding/) do not inherit it.
+
 A freeze on a scheduled pipeline does not skip the tick. The child starts, the fence withholds its work, and the run records a failure plus a `hold` (`kind`, `freeze_id`, `scope`, `reason`) in the run record and `rocky run --output json`. The scheduler then:
 
 - Does not retry a held run. `consecutive_failures` does not move, and the cursor records `freeze_hold`.

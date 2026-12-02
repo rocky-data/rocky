@@ -419,6 +419,12 @@ pub struct RunOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) test_failed_models: std::collections::BTreeSet<String>,
+    /// Content-addressed models this run did not build: model -> the run whose
+    /// output it pointed the table at. `to_run_record` records it on the
+    /// execution. Not part of the JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) reused_models: std::collections::BTreeMap<String, String>,
     /// `errors` index -> the model whose measurement in `failed_attempts`
     /// belongs to that entry. Matching by entry, never by name, so a
     /// replication table that shares a model's bare name gets nothing.
@@ -1261,6 +1267,106 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
             return answer;
         }
         if let Some(answer) = probe_wrapped_adapter_cause(cause, cause_may_still_run) {
+            return answer;
+        }
+    }
+    false
+}
+
+/// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
+/// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
+/// otherwise.
+///
+/// A transport error (`Http`) that failed to connect never reached the
+/// warehouse. Any other one (a read timeout, a reset, a body that did not
+/// decode) may follow a submit the warehouse accepted.
+fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
+    if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
+        use rocky_databricks::connector::ConnectorError as E;
+        return Some(match e {
+            E::Http(e) => !e.is_connect(),
+            E::ApiError { status, .. } => (500..=599).contains(status),
+            // Follows a transient error the warehouse may have accepted.
+            E::RetryBudgetExhausted { .. } => true,
+            // The statement ran (or is in a state Rocky does not know), and
+            // its result could not be read.
+            E::UnexpectedState { .. } | E::NoArrowChunks { .. } | E::Arrow(_) => true,
+            E::Timeout { .. } | E::Abandoned { .. } => true,
+            E::Auth(_)
+            | E::StatementFailed { .. }
+            | E::Canceled { .. }
+            | E::CircuitBreakerOpen { .. } => false,
+        });
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_snowflake::connector::ConnectorError>() {
+        use rocky_snowflake::connector::ConnectorError as E;
+        return Some(match e {
+            E::Http(e) => !e.is_connect(),
+            E::ApiError { status, .. } => (500..=599).contains(status),
+            E::RetryBudgetExhausted { .. } => true,
+            // Built only after the statement ended with a success code, so a
+            // write it made is applied; only the result read fell short.
+            E::IncompleteResult { .. } => true,
+            E::Timeout { .. } | E::Abandoned { .. } => true,
+            E::Auth(_) | E::StatementFailed { .. } | E::CircuitBreakerOpen { .. } => false,
+        });
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
+        use rocky_bigquery::connector::BigQueryError as E;
+        return Some(match e {
+            E::Http(e) => !e.is_connect(),
+            E::ApiError { status, .. } => !matches!(
+                status
+                    .split_whitespace()
+                    .next()
+                    .and_then(|code| code.parse::<u16>().ok()),
+                Some(0..=499)
+            ),
+            E::RetryBudgetExhausted { .. } => true,
+            E::StorageRead(_) => true,
+            E::Timeout { .. } | E::Abandoned { .. } | E::NoJobReference | E::ResultLost { .. } => {
+                true
+            }
+            E::Auth(_) | E::TableNotFound { .. } | E::JobError { .. } | E::LoadJobError { .. } => {
+                false
+            }
+        });
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_trino::connector::TrinoError>() {
+        use rocky_trino::connector::TrinoError as E;
+        return Some(match e {
+            E::Http(e) => !e.is_connect(),
+            E::HttpStatus { status, .. } => (500..=599).contains(status),
+            E::MalformedResponse(_)
+            | E::UntrustedNextUri { .. }
+            | E::ArrowEncodingUnavailable
+            | E::ArrowDecode(_) => true,
+            E::Timeout { .. } | E::Abandoned { .. } => true,
+            E::Auth(_) | E::QueryFailed { .. } => false,
+        });
+    }
+    None
+}
+
+/// Whether `err`, returned by a statement that writes, leaves unknown whether
+/// the warehouse applied the write (#2800).
+///
+/// `true` for a connector error that may follow a submit the warehouse
+/// accepted: a 5xx after the connector's own resends, a transport error other
+/// than a failed connect, a run-level retry budget spent on such an error, a
+/// result Rocky could not read, and every error [`statement_may_still_run`]
+/// accepts. `false` for an answer that the write did not apply (the warehouse
+/// rejected or failed the statement, a 4xx, a failed connect, an open breaker,
+/// an auth failure), and when the chain holds no connector error of those four
+/// adapters.
+///
+/// Walks the chain the way [`statement_may_still_run`] does.
+pub fn statement_outcome_unknown(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(answer) = cause_outcome_unknown(cause) {
+            return answer;
+        }
+        if let Some(answer) = probe_wrapped_adapter_cause(cause, cause_outcome_unknown) {
             return answer;
         }
     }
@@ -6999,6 +7105,7 @@ impl RunOutput {
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -7388,6 +7495,11 @@ impl RunOutput {
                 stored_bytes: mat.stored_bytes,
                 row_count: mat.volume.as_ref().and_then(|v| v.row_count),
                 upstream_reads: mat.upstream_reads.clone(),
+                // A content-addressed pointer reuse, keyed like `test_failed`.
+                reused_from_run_id: mat
+                    .output_target
+                    .as_ref()
+                    .and_then(|target| self.reused_models.get(&target.model).cloned()),
             });
         }
 
@@ -7422,6 +7534,7 @@ impl RunOutput {
                     .and_then(|m| self.failed_attempts.get(m))
             });
             models.push(rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name,
                 started_at,
@@ -9931,6 +10044,29 @@ mod run_record_tests {
         });
         out.error_models
             .insert(out.errors.len() - 1, model.to_string());
+    }
+
+    /// #2632: a pointer reuse is recorded as a reuse. A build carries no
+    /// mark, and its record has no `reused_from_run_id` key.
+    #[test]
+    fn a_pointer_reuse_is_recorded_as_a_reuse() {
+        let mut out = RunOutput::new(String::new(), 5_000, 1);
+        out.materializations.push(model_mat("daily", "daily_t"));
+        out.materializations.push(model_mat("built", "built"));
+        out.reused_models
+            .insert("daily".to_string(), "run-R".to_string());
+        let record = record_of(&out);
+        let marks: Vec<_> = record
+            .models_executed
+            .iter()
+            .map(|e| (e.rocky_model_name(), e.reused_from_run_id.as_deref()))
+            .collect();
+        assert_eq!(marks, [("daily", Some("run-R")), ("built", None)]);
+
+        let build = serde_json::to_value(&record.models_executed[1]).unwrap();
+        assert!(build.get("reused_from_run_id").is_none(), "{build}");
+        let back: rocky_core::state::ModelExecution = serde_json::from_value(build).unwrap();
+        assert!(back.reused_from_run_id.is_none());
     }
 
     /// An enforce failure with no materialization (a time-interval model that

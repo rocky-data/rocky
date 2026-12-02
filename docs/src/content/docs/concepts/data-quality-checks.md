@@ -241,7 +241,7 @@ Rocky does not always measure freshness:
 | The table is empty | No freshness check. `MAX()` is `NULL` over no rows. |
 | The table has rows but the timestamp column holds no value | A failed `freshness_not_evaluated` check. Its reason gives the row count. |
 | The query fails, or returns a cell Rocky cannot read as a timestamp or a count | The same failed `freshness_not_evaluated` check. |
-| The newest timestamp is more than 60 seconds in the future | A failed `freshness_not_evaluated` check at warning severity, so it does not fail the run. Up to 60 seconds ahead counts as fresh (clock skew). |
+| The newest timestamp is more than 60 seconds in the future | A failed `freshness_not_evaluated` check, marked warning severity. Like every check that is not evaluated, it still fails the run while `fail_on_error` is on. Up to 60 seconds ahead counts as fresh (clock skew). |
 | `prune_unchanged` is on, the adapter reports a source change-marker, and the source has not changed | No query. The table skips its data checks, freshness included. The check is absent from the JSON. [Schema drift](/concepts/schema-drift/) covers pruning. |
 
 `prune_unchanged` is off by default. An absent check looks the same as a table with no `freshness` configured: it is absent, not failing.
@@ -427,7 +427,7 @@ mode = "split"   # or "tag" or "drop"
 |---|---|
 | `split` | Rocky writes `<target>__valid` (passing rows) and `<target>__quarantine` (failing rows, plus an `_error_<name>` label column per assertion). When the two suffixes name two different tables, each row lands in exactly one. `<target>` is untouched. Point downstream models at `<target>__valid`. Not available on Trino. |
 | `tag` | Rocky rewrites `<target>` in place and adds an `_error_<name>` column per assertion. It is populated on failing rows and NULL on passing rows. Every row stays. It rewrites the source, so use it with care on a raw replication target. Not available on Trino. |
-| `drop` | Rocky writes only `<target>__valid` and discards failing rows. The quarantine count is still in `check_results[]`. On Trino, Rocky drops the previous valid table before it creates the new one. |
+| `drop` | Rocky writes only `<target>__valid` and discards failing rows. The quarantine count is still in `check_results[]`. On Trino, Rocky replaces the valid table with a [staged swap](/reference/adapters/trino/#how-a-full-refresh-replaces-a-table). |
 
 Rocky builds the predicate from every quarantinable assertion, joined with AND. A filter composes as `CASE WHEN (filter) THEN base_valid_pred ELSE TRUE END`, so an out-of-scope row stays on the valid side. Set, table, and referential assertions always run after the fact, whatever the mode.
 
@@ -495,4 +495,4 @@ The preventive layer needs an adapter that resolves external object ids, such as
 
 ## AI-generated tests
 
-`rocky ai-test` generates assertions from a model's intent and schema, each a SQL query that returns 0 rows when it holds. Rocky saves them to a `tests/` directory. See [AI and Intent](/concepts/ai-intent/).
+`rocky ai-test` generates assertions from a model's intent and schema, each a SQL query that returns 0 rows when it holds. Rocky saves them to a `tests/` directory. See [AI Features](/guides/ai-features/#6-generate-test-assertions).

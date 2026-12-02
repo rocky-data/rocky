@@ -4,13 +4,15 @@ import { auditPath, custodyPath } from "./router";
 import { reviewPath } from "./review/paths";
 
 describe("AREAS", () => {
-  it("names the design brief's eleven areas, in its order", () => {
+  it("names the thirteen areas, in the design brief's order", () => {
     expect(AREAS.map((area) => area.label)).toEqual([
       "Inbox",
       "Projects",
       "Project",
+      "Catalog",
       "Runs",
       "Scheduler",
+      "Quality",
       "Changes",
       "Policies",
       "Data products",
@@ -20,20 +22,24 @@ describe("AREAS", () => {
     ]);
   });
 
-  it("links only to routes that existed before the sidebar", () => {
+  it("links only to routes the shell serves", () => {
     const links = AREAS.flatMap((area) => (area.kind === "link" ? [[area.id, area.href]] : []));
     expect(Object.fromEntries(links)).toEqual({
       "needs-you": "/ui/governor/brief",
       estate: "/ui/estate",
+      catalog: "/ui/catalog",
+      runs: "/ui/runs",
+      quality: "/ui/quality",
       review: "/ui/review",
       products: "/ui/governor/products",
       governance: "/ui/governor/scorecard",
+      settings: "/ui/settings",
     });
   });
 
   it("groups only areas that open a screen, each once", () => {
     const grouped = AREA_GROUPS.flatMap((group) => group.areas);
-    expect(AREA_GROUPS.map((group) => group.label)).toEqual(["Work", "Data", "Govern"]);
+    expect(AREA_GROUPS.map((group) => group.label)).toEqual(["Work", "Data", "Govern", "System"]);
     expect(new Set(grouped).size).toBe(grouped.length);
     for (const id of grouped) expect(AREAS.find((area) => area.id === id)?.kind).toBe("link");
     // Every link is in a group, so none is lost.
@@ -62,6 +68,12 @@ describe("areaFromPath", () => {
     ["/ui/nope", "estate"],
     ["/ui/estate", "estate"],
     ["/ui/review", "review"],
+    ["/ui/catalog", "catalog"],
+    ["/ui/runs", "runs"],
+    ["/ui/quality", "quality"],
+    ["/ui/quality/freshness", "quality"],
+    ["/ui/settings", "settings"],
+    ["/ui/settings/alerts", "settings"],
     // A bare governor path opens the brief, so it is Inbox, not Oversight.
     ["/ui/governor", "needs-you"],
     ["/ui/governor/brief", "needs-you"],

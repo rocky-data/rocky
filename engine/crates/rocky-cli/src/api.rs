@@ -1170,133 +1170,166 @@ async fn project(
     State(state): State<Arc<ServerState>>,
 ) -> Result<PrettyJson<ProjectOutput>, ApiError> {
     let read_failure = state.config_read_failure.read().await.clone();
-    let mut branch_approval_required: Option<bool> = None;
-    let (name, config_path, pipelines, adapters, config_error) = match state.config_path.as_deref()
-    {
-        None => ("rocky".to_string(), None, Vec::new(), Vec::new(), None),
-        Some(path) => {
-            let name = path
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .map(|dir| dir.to_string_lossy().to_string())
-                .unwrap_or_else(|| "rocky".to_string());
-            let shown = Some(path.display().to_string());
-            if let Some(reason) = read_failure {
-                (name, shown, Vec::new(), Vec::new(), Some(reason))
-            } else {
-                match rocky_core::config::load_rocky_config(path) {
-                    Ok(config) => {
-                        let pipelines = config
-                            .pipelines
-                            .iter()
-                            .map(|(pipeline, cfg)| crate::output::ProjectPipelineOutput {
-                                name: pipeline.clone(),
-                                pipeline_type: pipeline_type_label(cfg).to_string(),
-                            })
-                            .collect();
-                        let adapters = config
-                            .adapters
-                            .iter()
-                            .map(|(adapter, cfg)| crate::output::ProjectAdapterOutput {
-                                name: adapter.clone(),
-                                adapter_type: cfg.adapter_type.clone(),
-                            })
-                            .collect();
-                        branch_approval_required = Some(config.branch.approval.required);
-                        (name, shown, pipelines, adapters, None)
-                    }
-                    Err(e) => (name, shown, Vec::new(), Vec::new(), Some(format!("{e:#}"))),
-                }
-            }
-        }
-    };
+    let config = ProjectConfigPart::load(state.config_path.as_deref(), read_failure);
 
     // The failure guard is held across the result read, in the writers'
     // order (failure, then result), so this route sees the pair a single
     // recompile published — never an earlier failure beside a newer result.
-    let failure_guard = state.compile_failure.read().await;
-    let compile_error = failure_guard.clone();
-    let (models_compiled, diagnostics) = if compile_error.is_some() {
-        // The last compile produced no result, and `publish_failure` dropped
-        // the previous one with it, so there are no counts to show. Zero
-        // counts, and `has_errors` true: this is not a clean project.
-        (
-            None,
-            crate::output::ProjectDiagnosticsOutput {
-                total: 0,
-                warnings: 0,
-                has_errors: true,
-            },
-        )
-    } else {
-        let lock = state.compile_result.read().await;
-        match lock.as_ref() {
-            Some(result) => (
-                Some(result.semantic_graph.models.len() as u64),
-                crate::output::ProjectDiagnosticsOutput {
-                    total: result.diagnostics.len() as u64,
-                    warnings: result
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.severity == rocky_compiler::diagnostic::Severity::Warning)
-                        .count() as u64,
-                    has_errors: result.has_errors,
-                },
-            ),
-            None => (
-                None,
-                crate::output::ProjectDiagnosticsOutput {
-                    total: 0,
-                    warnings: 0,
-                    has_errors: false,
-                },
-            ),
-        }
+    let compile = {
+        let failure = state.compile_failure.read().await;
+        let result = state.compile_result.read().await;
+        ProjectCompilePart::of(failure.clone(), result.as_ref())
     };
-    drop(failure_guard);
 
     let state_path = state_path_for(&state);
-    let last_run = store_read(
-        &state,
-        move || -> anyhow::Result<Option<crate::output::ProjectRunOutput>> {
-            if !state_path.exists() {
-                return Ok(None);
-            }
-            let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
-            // The project's last PRODUCTION run (#2201); a run recorded
-            // before runs carried a scope is eligible and says so.
-            let latest = store.list_runs_matching(1, |r| {
-                r.counts_as_production(rocky_core::state::UnrecordedScope::Count)
-            })?;
-            Ok(latest
-                .into_iter()
-                .next()
-                .map(|run| crate::output::ProjectRunOutput {
-                    run_scope: crate::output::RunScopeKind::of(&run),
-                    run_id: run.run_id,
-                    started_at: run.started_at.to_rfc3339(),
-                    finished_at: run.finished_at.to_rfc3339(),
-                    status: format!("{:?}", run.status),
-                    models_executed: run.models_executed.len() as u64,
-                    trigger: format!("{:?}", run.trigger),
-                }))
-        },
-    )
+    let output = store_read(&state, move || {
+        compute_project(config, compile, &state_path)
+    })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
+    Ok(PrettyJson(output))
+}
 
-    Ok(PrettyJson(ProjectOutput {
-        name,
-        config_path,
-        config_error,
-        pipelines,
-        adapters,
-        compile_error,
-        models_compiled,
-        diagnostics,
+/// The [`ProjectOutput`] fields that come from the bound config.
+struct ProjectConfigPart {
+    name: String,
+    config_path: Option<String>,
+    config_error: Option<String>,
+    pipelines: Vec<crate::output::ProjectPipelineOutput>,
+    adapters: Vec<crate::output::ProjectAdapterOutput>,
+    branch_approval_required: Option<bool>,
+}
+
+impl ProjectConfigPart {
+    /// Loads the bound config. A recorded `read_failure` is reported as
+    /// `config_error` and the file is not read again.
+    fn load(config_path: Option<&std::path::Path>, read_failure: Option<String>) -> Self {
+        let mut part = Self {
+            name: "rocky".to_string(),
+            config_path: None,
+            config_error: None,
+            pipelines: Vec::new(),
+            adapters: Vec::new(),
+            branch_approval_required: None,
+        };
+        let Some(path) = config_path else {
+            return part;
+        };
+        if let Some(dir) = path.parent().and_then(|dir| dir.file_name()) {
+            part.name = dir.to_string_lossy().to_string();
+        }
+        part.config_path = Some(path.display().to_string());
+        if read_failure.is_some() {
+            part.config_error = read_failure;
+            return part;
+        }
+        match rocky_core::config::load_rocky_config(path) {
+            Ok(config) => {
+                part.pipelines = config
+                    .pipelines
+                    .iter()
+                    .map(|(pipeline, cfg)| crate::output::ProjectPipelineOutput {
+                        name: pipeline.clone(),
+                        pipeline_type: pipeline_type_label(cfg).to_string(),
+                    })
+                    .collect();
+                part.adapters = config
+                    .adapters
+                    .iter()
+                    .map(|(adapter, cfg)| crate::output::ProjectAdapterOutput {
+                        name: adapter.clone(),
+                        adapter_type: cfg.adapter_type.clone(),
+                    })
+                    .collect();
+                part.branch_approval_required = Some(config.branch.approval.required);
+            }
+            Err(e) => part.config_error = Some(format!("{e:#}")),
+        }
+        part
+    }
+}
+
+/// The [`ProjectOutput`] fields that come from the last compile.
+struct ProjectCompilePart {
+    compile_error: Option<String>,
+    models_compiled: Option<u64>,
+    diagnostics: crate::output::ProjectDiagnosticsOutput,
+}
+
+impl ProjectCompilePart {
+    fn of(
+        compile_error: Option<String>,
+        result: Option<&rocky_compiler::compile::CompileResult>,
+    ) -> Self {
+        // A failed compile produced no result, and `publish_failure` dropped
+        // the previous one with it, so there are no counts to show. Zero
+        // counts, and `has_errors` true: this is not a clean project.
+        let result = result.filter(|_| compile_error.is_none());
+        let diagnostics = match result {
+            Some(result) => crate::output::ProjectDiagnosticsOutput {
+                total: result.diagnostics.len() as u64,
+                warnings: result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == rocky_compiler::diagnostic::Severity::Warning)
+                    .count() as u64,
+                has_errors: result.has_errors,
+            },
+            None => crate::output::ProjectDiagnosticsOutput {
+                total: 0,
+                warnings: 0,
+                has_errors: compile_error.is_some(),
+            },
+        };
+        Self {
+            models_compiled: result.map(|r| r.semantic_graph.models.len() as u64),
+            compile_error,
+            diagnostics,
+        }
+    }
+}
+
+/// The body of `GET /api/v1/project`: the two parts above plus the last run
+/// read from the state store at `state_path`. A missing store is no run.
+fn compute_project(
+    config: ProjectConfigPart,
+    compile: ProjectCompilePart,
+    state_path: &std::path::Path,
+) -> anyhow::Result<ProjectOutput> {
+    let last_run = if state_path.exists() {
+        let store = rocky_core::state::StateStore::open_read_only_or_empty(state_path)?;
+        // The project's last PRODUCTION run (#2201); a run recorded
+        // before runs carried a scope is eligible and says so.
+        let latest = store.list_runs_matching(1, |r| {
+            r.counts_as_production(rocky_core::state::UnrecordedScope::Count)
+        })?;
+        latest
+            .into_iter()
+            .next()
+            .map(|run| crate::output::ProjectRunOutput {
+                run_scope: crate::output::RunScopeKind::of(&run),
+                run_id: run.run_id,
+                started_at: run.started_at.to_rfc3339(),
+                finished_at: run.finished_at.to_rfc3339(),
+                status: format!("{:?}", run.status),
+                models_executed: run.models_executed.len() as u64,
+                trigger: format!("{:?}", run.trigger),
+            })
+    } else {
+        None
+    };
+    Ok(ProjectOutput {
+        name: config.name,
+        config_path: config.config_path,
+        config_error: config.config_error,
+        pipelines: config.pipelines,
+        adapters: config.adapters,
+        compile_error: compile.compile_error,
+        models_compiled: compile.models_compiled,
+        diagnostics: compile.diagnostics,
         last_run,
-        branch_approval_required,
-    }))
+        branch_approval_required: config.branch_approval_required,
+    })
 }
 
 /// A pipeline's kind by its config variant, without exposing the enum.
@@ -3244,8 +3277,8 @@ async fn lint(State(state): State<Arc<ServerState>>) -> Result<PrettyJson<LintOu
 ///
 /// What `rocky doctor --check-set local --output json` prints: config, state
 /// store, state schema, adapter and pipeline configuration, state backend type,
-/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency` and
-/// `auth`, so it makes no network call, no warehouse call and no write to a
+/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency`,
+/// `auth` and `statement_timeout`, so it makes no network call, no warehouse call and no write to a
 /// remote state backend.
 ///
 /// A plain route, not a job: every check reads a local file, so it answers in
@@ -6082,13 +6115,15 @@ fn job_subprocess_command(
         cmd.env(DIFF_NO_LAZY_FETCH_ENV, "1");
         cmd.env(rocky_observe::traces::TRACE_DISABLE_ENV, "1");
     }
-    // An approval records the approver in the shared policy-decision ledger.
-    // The server's own `ROCKY_PRINCIPAL_ID` / `ROCKY_PRINCIPAL` name the
-    // operator who started `rocky serve`, not the person who clicked approve,
-    // so the child drops them: the row then reads `unnamed` over `http_api`,
-    // which is true, until named tokens can name the browser user.
+    // The server's own `ROCKY_PRINCIPAL_ID` names whoever started
+    // `rocky serve`, not the caller of this request, so no job child inherits
+    // it. Rows the child writes then read `unnamed`, which is true, until
+    // named tokens can name the caller. Scheduled and webhook runs are not
+    // HTTP jobs and still inherit it (`rocky_core::schedule::spawn`).
+    cmd.env_remove("ROCKY_PRINCIPAL_ID");
+    // `ROCKY_PRINCIPAL` is the class that policy evaluates, so removing it
+    // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
-        cmd.env_remove("ROCKY_PRINCIPAL_ID");
         cmd.env_remove("ROCKY_PRINCIPAL");
     }
     // The child runs in the project root: the directory of the bound
@@ -9288,6 +9323,7 @@ mod tests {
                 finished_at: started + chrono::Duration::minutes(1),
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
                     started_at: started,
@@ -10299,7 +10335,7 @@ mod tests {
             store.record_run(&shadow).unwrap();
         }
         // Let the initial compile settle first, so the served body and the
-        // handler's own output below see the same compile result.
+        // expected output below see the same compile result.
         let state = pinned_server(root.join("models"), Some(config.clone()), &state_path);
         wait_for_compile(&state).await;
         let base = spawn_router(Arc::clone(&state)).await;
@@ -10310,8 +10346,8 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
         assert!(text.ends_with("}\n"), "{text}");
-        // The served bytes are the route's own output for the same state.
-        let project = served_project(&state).await;
+        // The served bytes are the core function's output for the same inputs.
+        let project = expected_project(&state, Some(&config), &state_path).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(
             project.name,
@@ -10355,7 +10391,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let project = served_project(&state).await;
+        let project = expected_project(&state, None, &state_path_for(&state)).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(project.name, "rocky");
         assert!(project.config_path.is_none());
@@ -10368,7 +10404,7 @@ mod tests {
         let bad = dir.path().join("broken").join("rocky.toml");
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
         std::fs::write(&bad, "this = [is not toml").unwrap();
-        let state = pinned_server(root.join("models"), Some(bad), &state_path);
+        let state = pinned_server(root.join("models"), Some(bad.clone()), &state_path);
         wait_for_compile(&state).await;
         let base = spawn_router(Arc::clone(&state)).await;
         let text = reqwest::get(format!("{base}/api/v1/project"))
@@ -10377,7 +10413,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let project = served_project(&state).await;
+        let project = expected_project(&state, Some(&bad), &state_path).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(project.name, "broken");
         assert!(project.config_error.is_some(), "{text}");
@@ -10399,14 +10435,19 @@ mod tests {
         .expect("the initial compile settles");
     }
 
-    /// What the `/project` route builds for `state`: the handler's own typed
-    /// output, so a test compares the served text with it.
-    async fn served_project(state: &Arc<ServerState>) -> ProjectOutput {
-        project(State(Arc::clone(state)))
-            .await
-            .ok()
-            .expect("project response")
-            .0
+    /// What `/project` should serve for `state`, built by the core function
+    /// from a config path and a store path the test names itself.
+    async fn expected_project(
+        state: &ServerState,
+        config: Option<&std::path::Path>,
+        state_path: &std::path::Path,
+    ) -> ProjectOutput {
+        let compile = ProjectCompilePart::of(
+            state.compile_failure.read().await.clone(),
+            state.compile_result.read().await.as_ref(),
+        );
+        compute_project(ProjectConfigPart::load(config, None), compile, state_path)
+            .expect("project output")
     }
 
     /// The project route must expose a skipped recompile without replacing
@@ -16948,6 +16989,51 @@ adapter = "db"
         }
     }
 
+    /// No HTTP job child inherits the server's `ROCKY_PRINCIPAL_ID`, whatever
+    /// its kind. `ROCKY_PRINCIPAL` is the class policy evaluates: only the
+    /// approve child drops it, and every other kind leaves it alone.
+    #[test]
+    fn no_job_child_inherits_the_server_principal_id() {
+        // The exhaustive match makes a new kind fail to compile here until it
+        // is added to the walk.
+        let kinds = std::iter::successors(Some(JobKind::Run), |kind| match kind {
+            JobKind::Run => Some(JobKind::Plan),
+            JobKind::Plan => Some(JobKind::Apply),
+            JobKind::Apply => Some(JobKind::Approve),
+            JobKind::Approve => Some(JobKind::Test),
+            JobKind::Test => Some(JobKind::Ci),
+            JobKind::Ci => Some(JobKind::Freeze),
+            JobKind::Freeze => Some(JobKind::Unfreeze),
+            JobKind::Unfreeze => Some(JobKind::Preview),
+            JobKind::Preview => Some(JobKind::Promote),
+            JobKind::Promote => Some(JobKind::ProductApprove),
+            JobKind::ProductApprove => Some(JobKind::Compact),
+            JobKind::Compact => Some(JobKind::Diff),
+            JobKind::Diff => None,
+        });
+        for kind in kinds {
+            let command = job_subprocess_command(
+                PathBuf::from("rocky"),
+                kind,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+            );
+            let env_of = |name: &str| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+            };
+            // `Some(None)` is an explicit removal; `None` is "inherited".
+            assert_eq!(env_of("ROCKY_PRINCIPAL_ID"), Some(None), "{kind:?}");
+            let class = (kind == JobKind::Approve).then_some(None);
+            assert_eq!(env_of("ROCKY_PRINCIPAL"), class, "{kind:?}");
+        }
+    }
+
     /// A job child runs in the project root (the bound config's directory),
     /// where the review GET routes read plans and markers, with absolute
     /// `--config` and `--state-path`, whatever the server's own cwd is.
@@ -18805,7 +18891,7 @@ adapter = "db"
         for expected in ["config", "state", "state_schema", "adapters", "pipelines"] {
             assert!(names.contains(&expected), "{expected} missing: {names:?}");
         }
-        for skipped in ["state_rw", "state_concurrency"] {
+        for skipped in ["state_rw", "state_concurrency", "statement_timeout"] {
             assert!(!names.contains(&skipped), "{skipped} ran: {names:?}");
         }
         assert!(

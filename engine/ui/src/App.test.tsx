@@ -185,6 +185,9 @@ describe("App", () => {
     estate: <span>estate slot</span>,
     review: <span>review slot</span>,
     governor: <span>governor slot</span>,
+    catalog: <span>catalog slot</span>,
+    runs: <span>runs slot</span>,
+    quality: <span>quality slot</span>,
   };
 
   /**
@@ -226,29 +229,33 @@ describe("App", () => {
     }
   });
 
-  it("renders the eleven areas: five links, six disabled with their reasons", () => {
+  it("renders the thirteen areas: nine links, four disabled with their reasons", () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
     const nav = liveAreasNav();
-    // Five that open a screen, then the six that do not, folded under one
+    // Nine that open a screen, then the four that do not, folded under one
     // disclosure. Queried as its own element, not as page text, so the test
     // fails if the summary goes and only a reason still names it.
     const later = within(nav).getByText(NOT_YET_HEADING, { selector: "span" }).closest("summary");
     expect(later).not.toBeNull();
-    // Folded by default: the five real areas own the rail.
+    // Folded by default: the nine real areas own the rail.
     expect(later?.closest("details")).not.toHaveAttribute("open");
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Inbox",
       "Changes",
       "Project",
+      "Catalog",
+      "Runs",
+      "Quality",
       "Data products",
       "Oversight",
+      "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(6);
+    expect(disabled).toHaveLength(4);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
-    expect(within(nav).getByText("No page of its own yet. The runs table is on Project.")).toBeInTheDocument();
+    expect(within(nav).getByText("No page of its own yet. The schedule status is on Project.")).toBeInTheDocument();
     expect(screen.getByText("engine slot")).toBeInTheDocument();
   });
 
@@ -265,19 +272,18 @@ describe("App", () => {
       });
     }
 
-    it("groups the links as Work, Data and Govern, in that order", () => {
+    it("groups the links as Work, Data, Govern and System, in that order", () => {
       window.history.pushState(null, "", "/ui/estate");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const found = groups();
       expect(found.map(({ heading, links }) => [heading, links])).toEqual([
         ["Work", ["Inbox", "Changes"]],
-        ["Data", ["Project", "Data products"]],
+        ["Data", ["Project", "Catalog", "Runs", "Quality", "Data products"]],
         ["Govern", ["Oversight"]],
+        ["System", ["Settings"]],
       ]);
       // Each list is named by its own heading.
       for (const group of found) expect(group.list).toBeTruthy();
-      // No Settings group: it has no screen, so no link.
-      expect(within(liveAreasNav()).queryByRole("link", { name: "Settings" })).toBeNull();
     });
 
     it("links only to routes that exist", () => {
@@ -290,8 +296,12 @@ describe("App", () => {
         "/ui/governor/brief",
         "/ui/review",
         "/ui/estate",
+        "/ui/catalog",
+        "/ui/runs",
+        "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
+        "/ui/settings",
       ]);
       for (const href of hrefs) {
         const area = AREAS.find((entry) => entry.kind === "link" && entry.href === href);
@@ -311,6 +321,23 @@ describe("App", () => {
           [...liveAreasNav().querySelectorAll("h2")].find((h) => h.textContent === "Work")?.id ?? "",
         )?.nextElementSibling,
       );
+    });
+
+    it.each([
+      ["/ui/catalog", "Catalog", "catalog slot"],
+      ["/ui/runs", "Runs", "runs slot"],
+    ])("opens %s as the %s area", (path, name, slot) => {
+      window.history.pushState(null, "", path);
+      render(<App fetchMeta={readyMeta} {...slots} />);
+      expect(screen.getByText(slot)).toBeInTheDocument();
+      expect(areas().getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+    });
+
+    it("marks Quality as the current section, not the page: its tab is the page", () => {
+      window.history.pushState(null, "", "/ui/quality/freshness");
+      render(<App fetchMeta={readyMeta} {...slots} />);
+      expect(screen.getByText("quality slot")).toBeInTheDocument();
+      expect(areas().getByRole("link", { name: "Quality" })).toHaveAttribute("aria-current", "true");
     });
 
     it("keeps each badge on its link inside the grouped lists", async () => {

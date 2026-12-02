@@ -7,7 +7,7 @@
 //! through `supports_row_counts()` / `supports_freshness()` so callers fall
 //! back to the per-table [`WarehouseAdapter`] path for those (#1719).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,6 +32,26 @@ pub enum BatchError {
     Connector(#[from] ConnectorError),
 }
 
+/// Whether the warehouse enforces the NOT NULL it reports for a table of this
+/// kind, read from one `INFORMATION_SCHEMA.TABLES` row (#2635).
+///
+/// Snowflake documents that it does not enforce NOT NULL on external tables,
+/// so a NOT NULL reported there does not prove the column has no NULL. It
+/// documents enforcement for standard and hybrid tables. Only a `BASE TABLE`
+/// that says it is neither Iceberg nor dynamic keeps NOT NULL. Every other
+/// kind, and a missing or unrecognised value, reports nullable: a false NOT
+/// NULL would clear a contract's nullability check.
+pub(crate) fn kind_enforces_not_null(
+    table_type: Option<&serde_json::Value>,
+    is_iceberg: Option<&serde_json::Value>,
+    is_dynamic: Option<&serde_json::Value>,
+) -> bool {
+    let is = |cell: Option<&serde_json::Value>, expected: &str| {
+        cell.and_then(|v| v.as_str()) == Some(expected)
+    };
+    is(table_type, "BASE TABLE") && is(is_iceberg, "NO") && is(is_dynamic, "NO")
+}
+
 /// Batched check adapter for Snowflake.
 pub struct SnowflakeBatchCheckAdapter {
     connector: Arc<SnowflakeConnector>,
@@ -52,6 +72,10 @@ impl SnowflakeBatchCheckAdapter {
 /// Rocky created as `"acme"` is found (#2413). `table_schema` is matched
 /// case-insensitively.
 ///
+/// Each column row also carries its table's kind from
+/// `INFORMATION_SCHEMA.TABLES`, which [`kind_enforces_not_null`] reads. The
+/// join is a `LEFT JOIN`, so a column with no table row stays in the result.
+///
 /// `data_type` is the bare type name. The length, precision and scale
 /// columns are read too, so [`parse_batch_describe_rows`] can rebuild the
 /// type `DESCRIBE TABLE` prints (#2344).
@@ -61,11 +85,15 @@ fn generate_batch_describe_sql(catalog: &str, schema: &str) -> Result<String, Ba
     let database = SnowflakeSqlDialect.quote_identifier(catalog);
 
     Ok(format!(
-        "SELECT LOWER(table_name), LOWER(column_name), data_type, is_nullable,\n\
-         character_maximum_length, numeric_precision, numeric_scale, datetime_precision\n\
-         FROM {database}.information_schema.columns\n\
-         WHERE UPPER(table_schema) = UPPER('{schema}')\n\
-         ORDER BY table_name, ordinal_position"
+        "SELECT LOWER(c.table_name), LOWER(c.column_name), c.data_type, c.is_nullable,\n\
+         c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision,\n\
+         t.table_type, t.is_iceberg, t.is_dynamic, c.table_schema, c.table_name\n\
+         FROM {database}.information_schema.columns AS c\n\
+         LEFT JOIN {database}.information_schema.tables AS t\n\
+         ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n\
+         AND UPPER(t.table_schema) = UPPER('{schema}')\n\
+         WHERE UPPER(c.table_schema) = UPPER('{schema}')\n\
+         ORDER BY c.table_name, c.ordinal_position"
     ))
 }
 
@@ -137,6 +165,10 @@ fn cell_u64(value: Option<&serde_json::Value>) -> Option<u64> {
 /// column's type spelled as `DESCRIBE TABLE` spells it.
 fn parse_batch_describe_rows(result: &QueryResult) -> HashMap<String, Vec<ColumnInfo>> {
     let mut map: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+    // The map key is the lowercased table name, so tables (or schemas) that
+    // differ only by case share a key. The exact names that fed each key.
+    let mut origins: HashMap<String, (Option<&str>, Option<&str>)> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
 
     for row in &result.rows {
         let table = row
@@ -162,17 +194,26 @@ fn parse_batch_describe_rows(result: &QueryResult) -> HashMap<String, Vec<Column
         };
         // A Snowflake float is 64-bit whatever its name (#2333).
         let data_type = canonical_type(&reported.describe_type());
-        // Snowflake's `is_nullable` is "YES" / "NO".
-        let nullable = row
+        // Snowflake's `is_nullable` is "YES" / "NO". Only an explicit NO on a
+        // table kind that enforces it proves NOT NULL; anything else fails
+        // safe to nullable (#2614, #2635).
+        let declared_not_null = row
             .get(3)
             .and_then(|v| v.as_str())
-            // Only an explicit NO proves NOT NULL; any other value fails
-            // safe to nullable.
-            .map(|s| !s.trim().eq_ignore_ascii_case("NO"))
-            .unwrap_or(true);
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("NO"));
+        let nullable =
+            !(declared_not_null && kind_enforces_not_null(row.get(8), row.get(9), row.get(10)));
 
         if table.is_empty() || col_name.is_empty() {
             continue;
+        }
+
+        let origin = (
+            row.get(11).and_then(|v| v.as_str()),
+            row.get(12).and_then(|v| v.as_str()),
+        );
+        if *origins.entry(table.clone()).or_insert(origin) != origin {
+            ambiguous.insert(table.clone());
         }
 
         map.entry(table).or_default().push(ColumnInfo {
@@ -180,6 +221,14 @@ fn parse_batch_describe_rows(result: &QueryResult) -> HashMap<String, Vec<Column
             data_type,
             nullable,
         });
+    }
+
+    // Which table a reader of a shared key means is not known, so no column
+    // under it may claim NOT NULL (#2635).
+    for table in &ambiguous {
+        for column in map.get_mut(table).into_iter().flatten() {
+            column.nullable = true;
+        }
     }
 
     map
@@ -192,9 +241,10 @@ mod tests {
     #[test]
     fn batch_describe_sql_scopes_to_database_and_schema() {
         let sql = generate_batch_describe_sql("MY_DB", "analytics").unwrap();
-        assert!(sql.contains("FROM \"MY_DB\".information_schema.columns"));
+        assert!(sql.contains("FROM \"MY_DB\".information_schema.columns AS c"));
+        assert!(sql.contains("LEFT JOIN \"MY_DB\".information_schema.tables AS t"));
         assert!(sql.contains("UPPER('analytics')"));
-        assert!(sql.contains("ORDER BY table_name, ordinal_position"));
+        assert!(sql.contains("ORDER BY c.table_name, c.ordinal_position"));
     }
 
     /// #2413: a lowercase database is read as written, not folded to upper.
@@ -258,10 +308,13 @@ mod tests {
             num(precision),
             num(scale),
             num(datetime_precision),
+            serde_json::json!("BASE TABLE"),
+            serde_json::json!("NO"),
+            serde_json::json!("NO"),
         ]
     }
 
-    const BATCH_HEADERS: [&str; 8] = [
+    const BATCH_HEADERS: [&str; 11] = [
         "LOWER(TABLE_NAME)",
         "LOWER(COLUMN_NAME)",
         "DATA_TYPE",
@@ -270,6 +323,9 @@ mod tests {
         "NUMERIC_PRECISION",
         "NUMERIC_SCALE",
         "DATETIME_PRECISION",
+        "TABLE_TYPE",
+        "IS_ICEBERG",
+        "IS_DYNAMIC",
     ];
 
     /// The batch-path type of one column, through the batch row parser.
@@ -442,6 +498,97 @@ mod tests {
         let cols = &map["t"];
         assert!(!cols[0].nullable, "NO is NOT NULL");
         assert!(cols[1..].iter().all(|c| c.nullable), "{cols:?}");
+    }
+
+    /// #2635: a declared NOT NULL counts only on a standard table. Snowflake
+    /// does not enforce it on an external table, and every other kind or an
+    /// unknown answer reads as nullable too.
+    #[test]
+    fn batch_not_null_is_kept_only_for_an_enforcing_table_kind() {
+        let nullable_for = |kind: [serde_json::Value; 3]| {
+            let mut row = info_row("c", "TEXT", [None; 4]);
+            row[3] = serde_json::json!("NO");
+            row.truncate(8);
+            row.extend(kind);
+            parse_batch_describe_rows(&query_result(&BATCH_HEADERS, vec![row]))["t"][0].nullable
+        };
+        let s = |v: &str| serde_json::json!(v);
+        let null = serde_json::Value::Null;
+
+        assert!(!nullable_for([s("BASE TABLE"), s("NO"), s("NO")]));
+
+        for kind in [
+            [s("EXTERNAL TABLE"), s("NO"), s("NO")],
+            [s("VIEW"), s("NO"), s("NO")],
+            [s("MATERIALIZED VIEW"), s("NO"), s("NO")],
+            [s("EVENT TABLE"), s("NO"), s("NO")],
+            [s("TEMPORARY TABLE"), s("NO"), s("NO")],
+            [s("SOMETHING NEW"), s("NO"), s("NO")],
+            [s("BASE TABLE"), s("YES"), s("NO")],
+            [s("BASE TABLE"), s("NO"), s("YES")],
+            [s("BASE TABLE"), null.clone(), s("NO")],
+            [s("BASE TABLE"), s("NO"), null.clone()],
+            // The `LEFT JOIN` found no table row.
+            [null.clone(), null.clone(), null.clone()],
+        ] {
+            assert!(nullable_for(kind.clone()), "{kind:?}");
+        }
+    }
+
+    /// A row with no kind cells at all is nullable.
+    #[test]
+    fn batch_not_null_without_kind_cells_is_nullable() {
+        let mut row = info_row("c", "TEXT", [None; 4]);
+        row[3] = serde_json::json!("NO");
+        row.truncate(8);
+        let map = parse_batch_describe_rows(&query_result(&BATCH_HEADERS, vec![row]));
+        assert!(map["t"][0].nullable);
+    }
+
+    /// Both parsers read the kind cells by position, and the join must not let
+    /// a same-named table of another schema vouch for this one.
+    #[test]
+    fn batch_describe_sql_shape() {
+        assert_eq!(
+            generate_batch_describe_sql("db", "raw").unwrap(),
+            "SELECT LOWER(c.table_name), LOWER(c.column_name), c.data_type, c.is_nullable,\n\
+             c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision,\n\
+             t.table_type, t.is_iceberg, t.is_dynamic, c.table_schema, c.table_name\n\
+             FROM \"db\".information_schema.columns AS c\n\
+             LEFT JOIN \"db\".information_schema.tables AS t\n\
+             ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n\
+             AND UPPER(t.table_schema) = UPPER('raw')\n\
+             WHERE UPPER(c.table_schema) = UPPER('raw')\n\
+             ORDER BY c.table_name, c.ordinal_position"
+        );
+    }
+
+    /// Two tables that differ only by case share one lowercase key, so no
+    /// column under it claims NOT NULL. Another key is not affected.
+    #[test]
+    fn batch_not_null_is_dropped_when_two_tables_share_a_key() {
+        let row = |key: &str, schema: &str, name: &str| {
+            let mut row = info_row("c", "TEXT", [None; 4]);
+            row[0] = serde_json::json!(key);
+            row[3] = serde_json::json!("NO");
+            row.push(serde_json::json!(schema));
+            row.push(serde_json::json!(name));
+            row
+        };
+        let map = parse_batch_describe_rows(&query_result(
+            &BATCH_HEADERS,
+            vec![
+                row("orders", "RAW", "ORDERS"),
+                row("orders", "RAW", "orders"),
+                row("events", "RAW", "EVENTS"),
+                row("events", "raw", "EVENTS"),
+                row("users", "RAW", "USERS"),
+            ],
+        ));
+        for key in ["orders", "events"] {
+            assert!(map[key].iter().all(|c| c.nullable), "{key}: {map:?}");
+        }
+        assert!(!map["users"][0].nullable);
     }
 
     #[test]

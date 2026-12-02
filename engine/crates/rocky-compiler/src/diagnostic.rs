@@ -331,8 +331,9 @@ pub const W071: &str = "W071";
 /// composite kind are not reported; a quoted string literal branch beside
 /// only date, timestamp or string branches is not judged. Emitted by
 /// `rocky compile` from
-/// `typecheck.rs` for the model's own query body; a set operation inside a
-/// CTE or a subquery is not checked.
+/// `typecheck.rs` for every set operation in the model, in the query body, a
+/// CTE or a subquery. A column of an outer query read by a correlated
+/// subquery has no known type there.
 pub const W072: &str = "W072";
 /// An aggregate's argument type has no overload on the target dialect, and the
 /// dialect does not cast it implicitly — e.g. `SUM(VARCHAR)` on DuckDB,
@@ -784,12 +785,25 @@ pub const W057: &str = "W057";
 /// `error_after` line that replaces them.
 pub const W058: &str = "W058";
 
+/// A `unique_key` column of a `merge` model, or of an `incremental` model with a
+/// `unique_key`, can hold NULL (#2769).
+///
+/// Emitted by `rocky compile` (`check_merge_key_nullability` in
+/// `typecheck.rs`). `MERGE ... ON t.k = s.k` never matches NULL, so the NULL-key
+/// rows are inserted again on every run that reads them. Fires only when the
+/// compiler can prove the nullable bit (known types), so a source with no
+/// schema stays quiet. A warning, not an error, because a column that is
+/// nullable by declaration may never hold NULL in practice. Escalate with
+/// `rocky compile --deny-warnings W075`. `rocky run` does not refuse; it logs
+/// the code when its own compile knows the key's type from the schema cache.
+pub const W075: &str = "W075";
+
 /// Every warning code the compile pipeline can emit: the `W###` codes above
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
     W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W030, W031, W041, W042, W043, W044,
-    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, P002,
+    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, W075, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so

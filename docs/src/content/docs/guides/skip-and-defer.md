@@ -11,15 +11,26 @@ sidebar:
 - **`--defer`** builds only the models you selected and reads every unbuilt upstream from production. It serves the local development loop.
 
 :::caution[Skipping is a best-effort optimization, not a correctness guarantee]
-`--skip-unchanged` decides *not to rebuild* from heuristics: a logic hash plus an upstream-freshness signal. A wrong skip is silent production staleness. The gate **fails safe**: every missing, unreadable or ambiguous input forces a **rebuild**. Read the [safety contract](#the-skip-unchanged-safety-contract) before you turn it on.
+`--skip-unchanged` decides *not to rebuild* from heuristics: a logic hash plus an upstream-freshness signal. A wrong skip is silent production staleness. A missing, unreadable or ambiguous input forces a **rebuild**. But a freshness signal can hold while the data changes, and `COUNT(*)` is the weakest one. Read the [safety contract](#the-skip-unchanged-safety-contract) and its [limits](#what-the-signals-miss) before you turn it on.
 :::
 
 ## `--skip-unchanged`: skip models whose inputs are unchanged
 
-With the gate on, Rocky skips a transformation model only when **both** hold since its last *successful* build:
+With the gate on, Rocky skips a transformation model only when **both** of these hold since its last *successful* build, and its target table still exists:
 
 1. **Logic unchanged (B2).** The model's cosmetic-invariant logic key (a hash of the normalised SQL plus its typed structural facts) matches the recorded one. Reformatting or re-commenting does not count as a change. Altering what the SQL computes does.
-2. **Upstream data unchanged (B3).** Every upstream is provably stable: a Rocky model that was *skipped* this run, or a raw source whose `MAX(<timestamp>)` matches the recorded signature. Only an `incremental` model with a timestamp column has one to probe. For an `incremental` model with a `lookback` it is not enough: its build re-reads rows below the watermark, so a late row can change its output while `MAX(<timestamp>)` stays the same. Such a model also needs an unchanged `COUNT(*)`, so with the default settings it always builds when it reads a raw source. A model of any other strategy (`full_refresh` included) with a raw source can skip only when `skip_rowcount_fallback` is on, which compares `COUNT(*)`.
+2. **Upstream data unchanged (B3).** Every upstream looks stable. An upstream model must be *skipped* this run, and its latest build must have started before this model's last build started. A raw source's signature must match the recorded one. Only an `incremental` model with a timestamp column has a `MAX(<timestamp>)` to probe. A model of any other strategy (`full_refresh` included) with a raw source can skip only when `skip_rowcount_fallback` is on, which compares `COUNT(*)`.
+
+An `incremental` model that reads a raw source follows one of two rules:
+
+| Model | When it can skip |
+|---|---|
+| `lookback` above `0` | `MAX(<timestamp>)` is within `lag_tolerance_seconds` and `COUNT(*)` is unchanged, so it needs `skip_rowcount_fallback`. Its build re-reads rows below the watermark. |
+| No `lookback` (or `0`) | Never. It always builds, whatever its SQL, and `skip_rowcount_fallback` cannot make it skip. |
+
+A model without a `lookback` reads only the rows above its target's own `MAX(<timestamp>)`. That value can sit below the source's, for example when the SQL filters or joins rows away, or when a `unique_key` upsert keeps the older of two rows for one key. A late row in that gap changes the output while the source `MAX(<timestamp>)` stays the same. Rocky does not try to prove from the SQL that a model copies every row.
+
+So with `skip_rowcount_fallback` off, a model that reads a raw table does not skip. A model that reads only project models still follows their verdicts. A read counts as a project model only when it resolves to one of the model's dependencies. A `schema.table` read of a model's target is such a dependency. Any other read counts as a raw table, including a read of a table with the model's own name.
 
 If either is in doubt, the model builds.
 
@@ -51,11 +62,20 @@ The gate yields a skip down **exactly one** path. Every other outcome rebuilds.
    ─▶ model skip-eligible (static check below)
    ─▶ a prior SUCCESSFUL build with a usable logic key
    ─▶ B2: current logic key equals the recorded one
-   ─▶ B3: every upstream provably unchanged
+   ─▶ B3: every upstream unchanged, none built since this model
+   ─▶ the target table exists
    ─▶ SKIP        (a "no" at any step ─▶ BUILD)
 ```
 
 A `full_refresh` model **is** eligible. A deterministic full-refresh whose logic and inputs are unchanged produces the same table, so skipping it is safe.
+
+### What the signals miss
+
+- `COUNT(*)` (`skip_rowcount_fallback`) misses any change that keeps the row count: a same-count `UPDATE`, a `DELETE` plus an `INSERT`, a truncate and reload, a view redefinition or a column type change.
+- The upstream build check compares build start times in the state store. Runs from hosts whose clocks disagree can defeat it. So can two runs at once, if the upstream build starts first and finishes after the model reads it.
+- The target check asks only whether the table exists. It does not detect rows changed in the target by hand.
+
+Use `--force-rebuild` when any of these may have happened.
 
 ### Models that are never skipped (always rebuild)
 
@@ -93,8 +113,8 @@ skip_rowcount_fallback = false   # default: a non-watermarkable upstream is NOT 
 lag_tolerance_seconds = 0        # default: any MAX(ts) movement forces a rebuild
 ```
 
-- `skip_rowcount_fallback` allows a `COUNT(*)` stability signal: the only signal when an upstream has no timestamp to probe, and a second required one for an `incremental` model with a `lookback`. Rowcount equality is weaker than a watermark: it can miss a same-size in-place `UPDATE`, or a matched insert plus delete.
-- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
+- `skip_rowcount_fallback` allows a `COUNT(*)` stability signal: the only signal when an upstream has no timestamp to probe, and a second required one for an `incremental` model with a `lookback`. It does not let an `incremental` model without a `lookback` that reads a raw source skip. Rowcount equality is weaker than a watermark: it can miss a same-size in-place `UPDATE`, or a matched insert plus delete.
+- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. Only an `incremental` model with a `lookback` reads it, with `skip_rowcount_fallback` on, and its `COUNT(*)` must also be unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
 
 The full `[run]` reference is in the [configuration reference](/reference/configuration/#run).
 
