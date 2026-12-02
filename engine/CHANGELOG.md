@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Schedules: `croner` 4.0.3 to 5.0.1. A schedule's cron expression is now stricter. A weekday name (`MON` to `SUN`) is only valid in the day-of-week field, and a month name (`JAN` to `DEC`) only in the month field. A bare `L` in the day-of-week field is refused. Before, `0 0 * * jan` ran on Mondays and `0 0 * * L` never ran. Now each is refused as an invalid cron expression, so a config or saved schedule that holds one needs a fix: write `0 0 * * MON` or `0 0 1 JAN *`. Valid expressions fire as before. Fixed-time jobs also no longer fail in a DST or offset gap longer than two hours. The pin stays exact (`=5.0.1`).
+- Schedules: `croner` 4.0.3 to 5.0.1. A schedule's cron expression is now stricter. A weekday name (`MON` to `SUN`) is only valid in the day-of-week field, and a month name (`JAN` to `DEC`) only in the month field. A bare `L` in the day-of-week field is refused. Before, `0 0 * * jan` ran on Mondays and `0 0 * * L` never ran. Now each is refused as an invalid cron expression. A range such as `SUN-SUN` in the day-of-week field also changed: it fired every day, and now fires only on Sundays, with no error. A schedule that croner 5 refuses stops running, and the tick reports it only as `NotDue`, not as an error. This also affects a product spec's `deliver_by` deadline. After you upgrade, run `rocky validate`, and fix any such expression: write `0 0 * * MON` or `0 0 1 JAN *`. Fixed-time jobs also no longer fail in a DST or offset gap longer than two hours. The pin stays exact (`=5.0.1`).
 
 ### Fixed
 
