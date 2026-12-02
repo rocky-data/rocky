@@ -54,6 +54,20 @@ pub use crate::commands::test::declarative_check_digest;
 // bundle needs both, so it takes this.
 #[cfg(feature = "duckdb")]
 pub use crate::commands::test::{DeclarativeCheckSnapshot, declarative_check_snapshot};
+/// The name without the loader. A build with no duckdb feature cannot ask
+/// the runner what it would execute, but the loop still names this type in
+/// the signature that returns the refusal (#2841). Uninhabited, so such a
+/// build cannot produce a count or a digest.
+#[cfg(not(feature = "duckdb"))]
+pub struct DeclarativeCheckSnapshot {
+    /// How many checks the runner would execute.
+    pub count: usize,
+    /// The digest pinning exactly that set.
+    pub digest: String,
+    /// Never read: it is here only so no value can exist.
+    #[allow(dead_code)]
+    never: std::convert::Infallible,
+}
 // The digest's SCHEME predicate. A persisted digest is opaque, so the
 // loop cannot tell "the checks moved" from "this binary hashes a
 // different preimage than the build that pinned this" without asking.
