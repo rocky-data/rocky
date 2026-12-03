@@ -1263,7 +1263,7 @@ fn cause_may_still_run(cause: &(dyn std::error::Error + 'static)) -> Option<bool
 ///
 /// Walks the chain the way [`classify_anyhow_error`] does, through both
 /// `AdapterError` wrappers. The first connector error found decides.
-/// `false` when the chain holds no connector error of the typed adapters.
+/// `false` when the chain holds no connector error of those four adapters.
 pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(answer) = cause_may_still_run(cause) {

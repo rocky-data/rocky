@@ -107,8 +107,12 @@ impl SqlServerError {
     /// whether the server applied the write (#2800).
     ///
     /// A dropped connection (`Transport`) and a client-side `Timeout` can
-    /// follow a statement the server ran. An error the server sent, a failed
-    /// connect and a failed login mean the write did not apply.
+    /// follow a statement the server ran. So can an Azure SQL failover error
+    /// (40197, 40143, 40540, 40613): the service failed while the statement
+    /// ran, and a commit may have finished. A transport number (233, 10053,
+    /// 10054, 10060) sent as a server error is unknown too. Any other error
+    /// the server sent, a failed connect and a failed login mean the write
+    /// did not apply.
     #[must_use]
     pub fn outcome_unknown(&self) -> bool {
         match self {
@@ -119,7 +123,10 @@ impl SqlServerError {
             | SqlServerError::NotFound { .. } => false,
             // The transport numbers in `TRANSIENT_NUMBERS` can arrive as a
             // server error after the statement ran.
-            SqlServerError::Query { number, .. } => matches!(number, 233 | 10053 | 10054 | 10060),
+            SqlServerError::Query { number, .. } => matches!(
+                number,
+                233 | 10053 | 10054 | 10060 | 40143 | 40197 | 40540 | 40613
+            ),
         }
     }
 
@@ -566,7 +573,7 @@ mod tests {
             class: 16,
             message: String::new(),
         };
-        for n in [233, 10053, 10054, 10060] {
+        for n in [233, 10053, 10054, 10060, 40143, 40197, 40540, 40613] {
             assert!(query(n).outcome_unknown(), "{n}");
         }
         assert!(!query(2627).outcome_unknown());

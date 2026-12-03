@@ -102,16 +102,20 @@ pub const TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const AUTHENTICATION_FAILED: i32 = 516;
 
 /// ClickHouse error codes that prove the statement stopped before it wrote
-/// any block: syntax error (62), unknown identifier (47), unknown table (60),
-/// unknown database (81), too many simultaneous queries (202), read-only
-/// session (164), access denied (497) and authentication failed (516).
-const REFUSED_BEFORE_WRITE_CODES: &[i32] = &[47, 60, 62, 81, 164, 202, 497, 516];
+/// any block: syntax error (62), too many simultaneous queries (202),
+/// read-only session (164) and authentication failed (516).
+///
+/// Codes 47, 60, 81 and 497 are left out on purpose. A materialized view that
+/// reads a dropped table, or a distributed source with one shard that lacks a
+/// table or a grant, can fail with them after other blocks were written.
+const REFUSED_BEFORE_WRITE_CODES: &[i32] = &[62, 164, 202, 516];
 
 impl ChError {
     /// Whether retrying the statement is safe and may succeed: the request
     /// never reached the server (connection refused), or the server refused
-    /// it before running it (`TOO_MANY_SIMULTANEOUS_QUERIES`, or a `503`
-    /// with no ClickHouse error code, i.e. a proxy or load balancer).
+    /// it before running it (`TOO_MANY_SIMULTANEOUS_QUERIES`). A `503` with
+    /// no ClickHouse error code (a proxy or load balancer) is retried for a
+    /// read, but is unknown for a write: see [`ChError::outcome_unknown`].
     ///
     /// Deliberately narrow. A timeout or a dropped connection mid-request is
     /// not here: ClickHouse has no transactions, so an `INSERT` the client
@@ -534,7 +538,7 @@ mod tests {
         for code in [159, 241, 319, 394, 210, 209, 999] {
             assert!(server(Some(code), 500).outcome_unknown(), "{code}");
         }
-        for code in [47, 60, 62, 81, 164, 202, 497, 516] {
+        for code in [62, 164, 202, 516] {
             assert!(!server(Some(code), 500).outcome_unknown(), "{code}");
         }
         // A 5xx with no code is a proxy in the middle, 503 included.

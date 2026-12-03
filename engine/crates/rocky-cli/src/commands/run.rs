@@ -57241,6 +57241,14 @@ timestamp_column = "ts"
                 AdapterError::new(ChError::Decode("eof".into())),
             ),
             (
+                "clickhouse proxy 503",
+                AdapterError::new(ch_server(None, 503)),
+            ),
+            (
+                "clickhouse unknown table (a materialized view may have written)",
+                AdapterError::new(ch_server(Some(60), 404)),
+            ),
+            (
                 "clickhouse proxy 502",
                 AdapterError::new(ch_server(None, 502)),
             ),
@@ -57293,11 +57301,7 @@ timestamp_column = "ts"
             ),
             (
                 "clickhouse server error",
-                AdapterError::new(ch_server(Some(60), 404)),
-            ),
-            (
-                "clickhouse refusal before the statement ran",
-                AdapterError::new(ch_server(None, 503)),
+                AdapterError::new(ch_server(Some(62), 400)),
             ),
             (
                 "spark server answer",

@@ -72,8 +72,9 @@ impl SparkError {
     /// starts with a Spark error class (`[PARSE_SYNTAX_ERROR] ...`) is the
     /// server's own answer about the statement, unless its gRPC code is
     /// `Unavailable`, `Cancelled`, `DeadlineExceeded` or `Aborted`, or it is a
-    /// post-commit failure. Any other `Status` may follow a statement the server ran. A
-    /// `Timeout` and an unreadable Arrow batch come after the submit.
+    /// post-commit failure. Any other `Status` may follow a statement the
+    /// server ran. A `Timeout` and an unreadable Arrow batch come after the
+    /// submit.
     #[must_use]
     pub fn outcome_unknown(&self) -> bool {
         match self {
