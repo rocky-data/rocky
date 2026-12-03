@@ -103,6 +103,24 @@ impl SqlServerError {
         }
     }
 
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// A dropped connection (`Transport`) and a client-side `Timeout` can
+    /// follow a statement the server ran. An error the server sent, a failed
+    /// connect and a failed login mean the write did not apply.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            SqlServerError::Transport(_) | SqlServerError::Timeout { .. } => true,
+            SqlServerError::Config(_)
+            | SqlServerError::Auth(_)
+            | SqlServerError::Connect { .. }
+            | SqlServerError::Query { .. }
+            | SqlServerError::NotFound { .. } => false,
+        }
+    }
+
     /// Whether retrying the same statement may succeed.
     ///
     /// Every multi-statement write is one transaction under `XACT_ABORT`, so

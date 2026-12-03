@@ -128,6 +128,30 @@ impl ChError {
         }
     }
 
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// ClickHouse has no transactions, so a lost answer may hide an applied
+    /// `INSERT`. Unknown: a transport error other than a failed connect, a
+    /// client-side `Timeout`, an answer Rocky could not decode, and a
+    /// `5xx` with no ClickHouse error code (a proxy in the middle) other than
+    /// the `503` that [`Self::is_transient`] treats as a refusal before the
+    /// statement ran. A server error with a code, a failed connect, and a
+    /// config or `NotFound` error mean the write did not apply.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            ChError::Transport(e) => !e.is_connect(),
+            ChError::Timeout { .. } | ChError::Decode(_) => true,
+            ChError::Server {
+                code: None, status, ..
+            } => (500..=599).contains(status) && *status != 503,
+            ChError::Server { code: Some(_), .. }
+            | ChError::Config(_)
+            | ChError::NotFound { .. } => false,
+        }
+    }
+
     /// Whether the error proves the table (or its database) is absent.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {

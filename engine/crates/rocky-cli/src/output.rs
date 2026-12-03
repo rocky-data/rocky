@@ -1277,8 +1277,7 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
 }
 
 /// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
-/// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
-/// otherwise.
+/// link is a connector error of one of the typed adapters, `None` otherwise.
 fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
     if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
         return Some(e.outcome_unknown());
@@ -1287,6 +1286,18 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
         return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_postgres::connector::PgError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_clickhouse::connector::ChError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_spark::connector::SparkError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_sqlserver::connector::SqlServerError>() {
         return Some(e.outcome_unknown());
     }
     // A transport error that failed to connect never reached Trino. The

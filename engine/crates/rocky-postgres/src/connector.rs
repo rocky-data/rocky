@@ -112,6 +112,24 @@ impl PgError {
         }
     }
 
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// A dropped connection (`Transport`) and a client-side `Timeout` can
+    /// follow a statement the server ran. An error the server sent, a failed
+    /// connect and a configuration error mean the write did not apply.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            PgError::Transport(_) | PgError::Timeout { .. } => true,
+            PgError::Config(_)
+            | PgError::Tls(_)
+            | PgError::Connect { .. }
+            | PgError::Query { .. }
+            | PgError::NotFound { .. } => false,
+        }
+    }
+
     /// Whether the error says the referenced relation or schema is absent.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {

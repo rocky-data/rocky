@@ -65,6 +65,23 @@ const MISSING_OBJECT_CLASSES: &[&str] = &[
 ];
 
 impl SparkError {
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// A failed connect never reached the server. A `Status` whose message
+    /// starts with a Spark error class (`[PARSE_SYNTAX_ERROR] ...`) is the
+    /// server's own answer about the statement. Any other `Status` (a dropped
+    /// stream, `Unavailable`) may follow a statement the server ran. A
+    /// `Timeout` and an unreadable Arrow batch come after the submit.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Config(_) | Self::Connect(_) => false,
+            Self::Status { message, .. } => !message.trim_start().starts_with('['),
+            Self::Timeout { .. } | Self::Arrow(_) => true,
+        }
+    }
+
     /// Whether the server said the table, view or schema does not exist.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {
