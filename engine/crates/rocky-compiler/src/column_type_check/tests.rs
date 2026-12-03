@@ -300,6 +300,17 @@ fn what_duckdb_binds_is_not_reported() {
         "SELECT lower(q) AS x FROM (SELECT qty AS q FROM raw.orders UNION ALL \
          SELECT label FROM raw.labels) t"
             .into(),
+        // The right branch's integer does not type the whole set operation.
+        "SELECT lower(q) AS x FROM (SELECT label AS q FROM raw.labels UNION ALL \
+         SELECT qty AS q FROM raw.orders) t"
+            .into(),
+        // A merged column is the left relation's.
+        "SELECT lower(qty) AS x FROM other.hidden h JOIN orders o USING (order_id, qty)".into(),
+        "SELECT lower(qty) AS x FROM raw.customers c JOIN raw.orders o USING (order_id, qty)"
+            .into(),
+        "SELECT lower(t.qty) AS x FROM (SELECT * FROM raw.customers c \
+         JOIN raw.orders o USING (order_id, qty)) t"
+            .into(),
         "SELECT array_length(m) AS x FROM (SELECT max(status, 2) AS m FROM raw.orders) t".into(),
         "SELECT lower(t.qty) AS x FROM (SELECT payload.qty FROM raw.orders) t".into(),
         "SELECT lower(t.qty) AS x FROM (SELECT unnest(payload) FROM raw.orders) t".into(),
@@ -342,16 +353,21 @@ fn what_duckdb_binds_is_not_reported() {
 fn a_project_model_is_not_judged() {
     for (sql, target) in [
         ("SELECT lower(qty) AS x FROM up", ("silver", "up")),
+        ("SELECT lower(qty) AS x FROM up", ("silver", "up_v2")),
         ("SELECT lower(qty) AS x FROM main.up", ("main", "up")),
         ("SELECT lower(qty) AS x FROM main.up", ("silver", "up")),
         ("SELECT lower(qty) AS x FROM raw.orders", ("raw", "ORDERS")),
         ("SELECT lower(qty) AS x FROM orders", ("silver", "orders")),
     ] {
-        let mut setup = Setup::new(sql);
-        setup
-            .models
-            .push(model("up", "SELECT CAST('a' AS VARCHAR) AS qty", target));
-        assert!(codes(&setup.run()).is_empty(), "{sql} {target:?}");
+        // A compile types the model over a source of the same key, so the
+        // check alone is run too.
+        for run in [Setup::run, Setup::run_uncompiled] {
+            let mut setup = Setup::new(sql);
+            setup
+                .models
+                .push(model("up", "SELECT CAST('a' AS VARCHAR) AS qty", target));
+            assert!(codes(&run(setup)).is_empty(), "{sql} {target:?}");
+        }
     }
     // A model of the same table name in another schema is not the source.
     let mut setup = Setup::new("SELECT lower(qty) AS x FROM raw.orders");
@@ -441,6 +457,73 @@ fn another_dialect_and_the_projects_own_functions_are_not_judged() {
     assert!(check("SELECT lower(qty, qty) AS x FROM raw.orders").is_empty());
     // A qualified call may be a macro.
     assert!(check("SELECT main.lower(qty) AS x FROM raw.orders").is_empty());
+}
+
+#[test]
+fn a_function_the_project_declares_is_not_judged() {
+    let setup = Setup::new("SELECT lower(qty) AS x FROM raw.orders");
+    let (registry, _) = crate::udf::build_registry(rocky_core::functions::LoadedFunctions {
+        functions: vec![],
+        errors: vec![rocky_core::functions::FunctionLoadError {
+            name: "Lower".into(),
+            file_path: "functions/lower.toml".into(),
+            message: "bad".into(),
+        }],
+    });
+    let judged = |registry: &FunctionRegistry| {
+        codes(&check_column_types(
+            &setup.models,
+            &schemas(&db()).into_iter().collect(),
+            &setup.provenance,
+            registry,
+            &setup.seeds,
+            &|_| setup.target.clone(),
+            None,
+        ))
+    };
+    assert_eq!(judged(&FunctionRegistry::default()), ["E069"]);
+    assert!(judged(&registry).is_empty());
+}
+
+/// Two schemas, or two columns of one, whose names differ only by case: which
+/// one DuckDB reads is not proven.
+#[test]
+fn names_that_differ_only_by_case_are_not_judged() {
+    let column = |name: &str, data_type| TypedColumn {
+        name: name.into(),
+        data_type,
+        nullable: true,
+    };
+    let int = || vec![column("qty", RockyType::Int32)];
+    let twice = || {
+        vec![
+            column("qty", RockyType::String),
+            column("QTY", RockyType::Int32),
+        ]
+    };
+    for (tables, judged) in [
+        (vec![("raw.t", int())], true),
+        (vec![("raw.t", int()), ("RAW.T", int())], false),
+        (vec![("raw.t", twice())], false),
+    ] {
+        let typed: IndexMap<String, Vec<TypedColumn>> =
+            tables.into_iter().map(|(k, c)| (k.into(), c)).collect();
+        let models = [model(
+            "m",
+            "SELECT lower(qty) AS x FROM raw.t",
+            ("silver", "m"),
+        )];
+        let found = check_column_types(
+            &models,
+            &typed,
+            &SourceProvenance::uniform(typed.keys(), &SourceSchemaOrigin::Seed),
+            &FunctionRegistry::default(),
+            &SeedFunctions::default(),
+            &|_| OperandTarget::from(Some(OperandDialect::DuckDb)),
+            None,
+        );
+        assert_eq!(!found.is_empty(), judged, "{typed:?}");
+    }
 }
 
 /// A macro cannot take the place of `COALESCE`, so E070 needs no seed names.
