@@ -5855,7 +5855,8 @@ impl RockyMcpServer {
          last submission and outcome, consecutive failures, active claims, and tick-lock state. \
          Reports stored state only — it does NOT evaluate demand (side-effect free; \
          `rocky tick --dry-run` is the evaluation). `next_fire_at` in the past means an overdue \
-         pipeline, not a future promise. Also reports the webhook demands that are waiting in \
+         pipeline, not a future promise. `planned_fires` lists a cron pipeline's fires in the \
+         next 24 hours (up to 1440 timestamps; left out when paused). Also reports the webhook demands that are waiting in \
          the spool and not yet claimed by a tick, under `spool` (the same reader as GET \
          /api/v1/schedule/spool): `spool.counts.pending` above zero while ticks have stopped \
          means demand is piling up. An unreadable spool is an error, never an empty list. \

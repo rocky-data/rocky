@@ -1263,6 +1263,13 @@ mod delivery_state_tests {
 
         let raw = &status["raw"];
         assert_eq!(raw["next_fire_at"], "2026-05-06T03:00:00Z", "{raw}");
+        // Read at day 5 noon with a daily 03:00 cron: one fire in 24 hours.
+        assert_eq!(
+            raw["planned_fires"],
+            serde_json::json!(["2026-05-06T03:00:00Z"]),
+            "{raw}"
+        );
+        assert!(status["revenue"].get("planned_fires").is_none());
         let latest = &raw["latest_start"];
         assert_eq!(latest["state"], "known", "{latest}");
         assert_eq!(latest["at"], "2026-05-06T03:10:00Z");
