@@ -1263,7 +1263,7 @@ fn cause_may_still_run(cause: &(dyn std::error::Error + 'static)) -> Option<bool
 ///
 /// Walks the chain the way [`classify_anyhow_error`] does, through both
 /// `AdapterError` wrappers. The first connector error found decides.
-/// `false` when the chain holds no connector error of those four adapters.
+/// `false` when the chain holds no connector error of the typed adapters.
 pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(answer) = cause_may_still_run(cause) {
@@ -1327,7 +1327,7 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
 /// result Rocky could not read, and every error [`statement_may_still_run`]
 /// accepts. `false` for an answer that the write did not apply (the warehouse
 /// rejected or failed the statement, a 4xx, a failed connect, an open breaker,
-/// an auth failure), and when the chain holds no connector error of those four
+/// an auth failure), and when the chain holds no connector error of the typed
 /// adapters.
 ///
 /// Walks the chain the way [`statement_may_still_run`] does.

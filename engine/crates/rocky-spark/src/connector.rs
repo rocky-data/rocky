@@ -70,14 +70,23 @@ impl SparkError {
     ///
     /// A failed connect never reached the server. A `Status` whose message
     /// starts with a Spark error class (`[PARSE_SYNTAX_ERROR] ...`) is the
-    /// server's own answer about the statement. Any other `Status` (a dropped
-    /// stream, `Unavailable`) may follow a statement the server ran. A
+    /// server's own answer about the statement, unless its gRPC code is
+    /// `Unavailable`, `Cancelled`, `DeadlineExceeded` or `Aborted`, or it is a
+    /// post-commit failure. Any other `Status` may follow a statement the server ran. A
     /// `Timeout` and an unreadable Arrow batch come after the submit.
     #[must_use]
     pub fn outcome_unknown(&self) -> bool {
         match self {
             Self::Config(_) | Self::Connect(_) => false,
-            Self::Status { message, .. } => !message.trim_start().starts_with('['),
+            Self::Status { code, message } => {
+                use tonic::Code::{Aborted, Cancelled, DeadlineExceeded, Unavailable};
+                // A transport-level code can follow a statement the server
+                // ran. So can Delta's `[DELTA_POST_COMMIT_HOOK_FAILED]`: the
+                // commit succeeded and a later step failed.
+                matches!(code, Unavailable | Cancelled | DeadlineExceeded | Aborted)
+                    || message.contains("POST_COMMIT")
+                    || !message.trim_start().starts_with('[')
+            }
             Self::Timeout { .. } | Self::Arrow(_) => true,
         }
     }
@@ -537,6 +546,27 @@ mod tests {
         assert!(!dropped.is_transient());
         assert!(SparkError::Connect("refused".into()).is_transient());
         assert!(!SparkError::Timeout { secs: 1 }.is_transient());
+    }
+
+    #[test]
+    fn a_status_after_a_commit_or_a_dropped_stream_is_unknown() {
+        let status = |code, message: &str| SparkError::Status {
+            code,
+            message: message.into(),
+        };
+        assert!(
+            !status(tonic::Code::InvalidArgument, "[PARSE_SYNTAX_ERROR] bad").outcome_unknown()
+        );
+        assert!(status(tonic::Code::Unavailable, "[X] gone").outcome_unknown());
+        assert!(status(tonic::Code::Aborted, "[X] aborted").outcome_unknown());
+        assert!(
+            status(
+                tonic::Code::Internal,
+                "[DELTA_POST_COMMIT_HOOK_FAILED] hook"
+            )
+            .outcome_unknown()
+        );
+        assert!(status(tonic::Code::Internal, "stream reset").outcome_unknown());
     }
 
     #[tokio::test]

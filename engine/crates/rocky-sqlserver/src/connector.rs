@@ -116,8 +116,10 @@ impl SqlServerError {
             SqlServerError::Config(_)
             | SqlServerError::Auth(_)
             | SqlServerError::Connect { .. }
-            | SqlServerError::Query { .. }
             | SqlServerError::NotFound { .. } => false,
+            // The transport numbers in `TRANSIENT_NUMBERS` can arrive as a
+            // server error after the statement ran.
+            SqlServerError::Query { number, .. } => matches!(number, 233 | 10053 | 10054 | 10060),
         }
     }
 
@@ -555,6 +557,21 @@ fn numeric_text(n: tiberius::numeric::Numeric) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transport_number_from_the_server_leaves_the_outcome_unknown() {
+        let query = |number| SqlServerError::Query {
+            number,
+            state: 1,
+            class: 16,
+            message: String::new(),
+        };
+        for n in [233, 10053, 10054, 10060] {
+            assert!(query(n).outcome_unknown(), "{n}");
+        }
+        assert!(!query(2627).outcome_unknown());
+        assert!(!query(1205).outcome_unknown());
+    }
 
     #[test]
     fn error_debug_prints_a_resolved_value_as_its_name() {

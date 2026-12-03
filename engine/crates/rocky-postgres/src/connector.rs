@@ -116,8 +116,11 @@ impl PgError {
     /// whether the server applied the write (#2800).
     ///
     /// A dropped connection (`Transport`) and a client-side `Timeout` can
-    /// follow a statement the server ran. An error the server sent, a failed
-    /// connect and a configuration error mean the write did not apply.
+    /// follow a statement the server ran. So can a server error that reports
+    /// a lost connection (class `08`) or an unknown completion (`40003`). Any
+    /// other error the server sent, a failed connect and a configuration
+    /// error mean the write did not apply. A failed setup statement on a new
+    /// connection also reads as `Transport`, so it is unknown too.
     #[must_use]
     pub fn outcome_unknown(&self) -> bool {
         match self {
@@ -125,8 +128,11 @@ impl PgError {
             PgError::Config(_)
             | PgError::Tls(_)
             | PgError::Connect { .. }
-            | PgError::Query { .. }
             | PgError::NotFound { .. } => false,
+            // `08` is a connection-exception class (PgBouncer sends `08P01`
+            // when it drops the server link) and `40003` is "statement
+            // completion unknown": the server may have committed.
+            PgError::Query { sqlstate, .. } => sqlstate.starts_with("08") || sqlstate == "40003",
         }
     }
 
@@ -554,6 +560,23 @@ fn timestamptz_to_rfc3339(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_lost_sqlstate_leaves_the_outcome_unknown() {
+        let query = |sqlstate: &str| PgError::Query {
+            sqlstate: sqlstate.into(),
+            message: String::new(),
+            detail: None,
+            hint: None,
+        };
+        for code in ["08007", "08006", "08P01", "40003"] {
+            assert!(query(code).outcome_unknown(), "{code}");
+        }
+        for code in ["23505", "42601", "42P01", "40001"] {
+            assert!(!query(code).outcome_unknown(), "{code}");
+        }
+        assert!(PgError::Timeout { secs: 1 }.outcome_unknown());
+    }
 
     #[test]
     fn error_debug_prints_a_resolved_value_as_its_name() {
