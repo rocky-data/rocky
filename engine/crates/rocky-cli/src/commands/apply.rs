@@ -2143,15 +2143,16 @@ pub async fn evaluate_apply_policy_durable(
     }
 }
 
-/// Publish the decision rows of a refused in-run replication gate to the
-/// remote `[state]` ledger (#2622).
+/// Publish the decision rows of an in-run replication gate to the remote
+/// `[state]` ledger (#2622, #2833).
 ///
-/// The in-run gate records into the ledger `run` holds, and a refused run
-/// abandons its state session without an upload. The next download would then
+/// The in-run gate records into the ledger `run` holds, and a run that exits
+/// early (a refusal, or a later error after an allow) abandons its state
+/// session without an upload. The next download would then
 /// drop the rows. This publishes ONLY those rows through the ledger seam, so
 /// nothing else from the refused run's local file reaches the remote. The rows
 /// are written verbatim: the gate is not re-evaluated, because the run was
-/// already refused on these verdicts.
+/// already decided on these verdicts.
 ///
 /// No-op for the Local backend or an empty `rows`. `suppressed` is the run
 /// session's upload suppression; a suppressed session publishes nothing.
@@ -2159,7 +2160,7 @@ pub async fn evaluate_apply_policy_durable(
 /// Best effort: the caller's refusal is the error that surfaces, so every
 /// failure here is logged at `error`. Call it only after the run dropped its
 /// state store and consumed its session: the seam replaces the local file.
-pub(crate) async fn publish_refused_gate_rows(
+pub(crate) async fn publish_gate_rows(
     cfg: &rocky_core::config::RockyConfig,
     state_path: &Path,
     rows: Vec<PolicyDecisionRecord>,
@@ -2178,7 +2179,7 @@ pub(crate) async fn publish_refused_gate_rows(
             plan_id,
             rows = count,
             reason,
-            "policy decision rows of a refused run were not published to the remote state: this \
+            "policy decision rows of a run that exited early were not published to the remote state: this \
              run's state upload is suppressed. The next state download drops them"
         );
         return;
@@ -2204,7 +2205,7 @@ pub(crate) async fn publish_refused_gate_rows(
         plan_id,
         rows = count,
         error = %format!("{e:#}"),
-        "policy decision rows of a refused run were not published to the remote state. The next \
+        "policy decision rows of a run that exited early were not published to the remote state. The next \
          state download drops them"
     );
     // A failed seam leaves the remote copy in the local file, without these
@@ -4298,8 +4299,11 @@ impl GovernedRunContext<'_> {
             GateSubjects::ReplicationTargets,
             &mut recorded,
         );
-        apply_policy_gate(self.root, self.plan_id, gate)
-            .inspect_err(|_| refused_rows.append(&mut recorded))?;
+        // Every verdict hands its rows back (#2833): an allowed run that fails
+        // early owes the ledger them as much as a refused one.
+        let verdict = apply_policy_gate(self.root, self.plan_id, gate);
+        refused_rows.append(&mut recorded);
+        verdict?;
 
         // Replication targets are discovered too late for the outer apply gate
         // to resolve their winning rules. Capture their verify-after names here,
@@ -15788,7 +15792,7 @@ autonomy_budget = { failures = 1, window = "7d" }
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
-        super::publish_refused_gate_rows(cfg, state_path, vec![refused], suppressed).await;
+        super::publish_gate_rows(cfg, state_path, vec![refused], suppressed).await;
         drop(guard);
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     }

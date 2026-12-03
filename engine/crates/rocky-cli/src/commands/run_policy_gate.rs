@@ -380,8 +380,8 @@ pub(crate) async fn gate_subjects(
 
 /// Gate the replication targets a direct run discovered, before any
 /// warehouse statement. Records through the state handle the run holds,
-/// as the governed in-run gate does. On a refusal, `refused_rows` receives
-/// the rows written, for the run to publish after it releases that handle.
+/// as the governed in-run gate does. `gate_rows` receives the rows written, on
+/// every verdict, for the run to publish if it exits early (#2833).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_replication_targets(
     gate: Option<&DirectRunGate>,
@@ -421,7 +421,9 @@ pub(crate) fn enforce_replication_targets(
         GateSubjects::ReplicationTargets,
         &mut recorded,
     );
-    enforce(verdict, &plan_id, branch).inspect_err(|_| refused_rows.append(&mut recorded))
+    let outcome = enforce(verdict, &plan_id, branch);
+    refused_rows.append(&mut recorded);
+    outcome
 }
 
 /// The refusal of a run whose verdict is `require_review` (and nothing
