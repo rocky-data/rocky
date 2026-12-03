@@ -417,3 +417,80 @@ fn a_seed_column_of_a_refused_type_is_refused() {
         );
     }
 }
+
+/// `rocky test` and `rocky ci` run the models in the seed's DuckDB session,
+/// and a seed can change how that session reads types. A model DuckDB then
+/// runs is not refused (#2686).
+#[test]
+fn a_seed_that_changes_the_duckdb_session_does_not_refuse_a_model() {
+    let code = |code: &str, model: &str| (code.to_string(), model.to_string());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(
+        tmp.path(),
+        "CREATE SCHEMA raw;\n\
+         CREATE TABLE raw.orders AS SELECT 1::INTEGER AS qty, 'done' AS status;\n\
+         SET old_implicit_casting = true;\n",
+        &[
+            ("call", "SELECT lower(qty) AS x FROM raw.orders"),
+            (
+                "branches",
+                "SELECT coalesce(qty, status) AS x FROM raw.orders",
+            ),
+        ],
+    );
+    let config = tmp.path().join("rocky.toml");
+    for args in [
+        &["compile"][..],
+        &["compile", "--with-seed"],
+        &["ci"],
+        &["test"],
+    ] {
+        let output = rocky(tmp.path(), &config, args);
+        let text = describe(&output);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {text}");
+        let codes = call_codes(&output);
+        assert!(
+            codes.iter().all(|(code, _)| code.starts_with('W')),
+            "{args:?}: {text}"
+        );
+        // `test` lists no warning.
+        if args != ["test"] {
+            assert_eq!(
+                codes,
+                [code("W069", "call"), code("W070", "branches")],
+                "{args:?}: {text}"
+            );
+        }
+    }
+}
+
+/// A seed's `search_path` gives the warning too. `rocky test` and `rocky ci`
+/// set their own path before each model, so there DuckDB reads `main.orders`
+/// and refuses the model itself, as it did before these checks.
+#[test]
+fn a_seed_that_sets_the_search_path_gives_a_warning() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(
+        tmp.path(),
+        "CREATE SCHEMA raw;\n\
+         CREATE TABLE raw.orders AS SELECT 'a' AS qty;\n\
+         CREATE TABLE main.orders AS SELECT 1::INTEGER AS qty;\n\
+         SET search_path = 'raw,main';\n",
+        &[("call", "SELECT lower(qty) AS x FROM orders")],
+    );
+    let config = tmp.path().join("rocky.toml");
+    let warned = [("W069".to_string(), "call".to_string())];
+    for args in [&["compile"][..], &["compile", "--with-seed"]] {
+        let output = rocky(tmp.path(), &config, args);
+        let text = describe(&output);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {text}");
+        assert_eq!(call_codes(&output), warned, "{args:?}: {text}");
+    }
+    let output = rocky(tmp.path(), &config, &["ci"]);
+    let text = describe(&output);
+    assert_eq!(call_codes(&output), warned, "{text}");
+    assert!(text.contains("\"compile_ok\": true"), "{text}");
+    assert!(text.contains("Binder Error"), "{text}");
+}

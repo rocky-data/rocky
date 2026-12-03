@@ -970,7 +970,10 @@ fn apply_operand_gates(
                     .names
                     .extend(rocky_compiler::function_check::seed_function_names_in_text(
                         &sql,
-                    ))
+                    ));
+                seeds.session_change = seeds
+                    .session_change
+                    .or_else(|| rocky_compiler::function_check::seed_session_change_in_text(&sql));
             }
             // The file is there but does not read: its names are unknown.
             // Fail closed (#2753): a DuckDB call the check would refuse may

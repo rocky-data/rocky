@@ -429,6 +429,100 @@ fn only_a_bound_call_over_a_current_schema_is_an_error() {
     assert!(setup.run().is_empty());
 }
 
+/// A seed that may change the DuckDB session makes every finding a warning:
+/// DuckDB accepts each of these queries in the seed's session (#2686).
+#[test]
+fn a_seed_that_changes_the_session_is_not_an_error() {
+    for (sql, session, code) in [
+        (
+            "SELECT lower(qty) AS x FROM raw.orders",
+            "SET old_implicit_casting = true",
+            "069",
+        ),
+        (
+            "SELECT coalesce(qty, status) AS x FROM raw.orders",
+            "SET old_implicit_casting = true",
+            "070",
+        ),
+        // The bare name reads `first.orders`, where `qty` is text.
+        (
+            "SELECT lower(qty) AS x FROM orders",
+            "CREATE SCHEMA first; CREATE TABLE first.orders (qty VARCHAR); \
+             SET search_path = 'first,main'",
+            "069",
+        ),
+        // DuckDB reads the catalog `raw`; Rocky types the schema `x.raw`.
+        (
+            "SELECT lower(qty) AS x FROM raw.orders",
+            "DROP SCHEMA raw CASCADE; ATTACH ':memory:' AS x; CREATE SCHEMA x.raw; \
+             CREATE TABLE x.raw.orders (qty INTEGER); ATTACH ':memory:' AS raw; \
+             CREATE TABLE raw.main.orders (qty VARCHAR)",
+            "069",
+        ),
+    ] {
+        let conn = db();
+        assert!(refusal(&conn, sql).is_some(), "{sql}");
+        conn.execute_batch(session).unwrap();
+        assert_eq!(refusal(&conn, sql), None, "{sql}");
+
+        assert_eq!(check(sql), [format!("E{code}")], "{sql}");
+        let mut setup = Setup::new(sql);
+        setup.seeds.session_change = crate::function_check::seed_session_change_in_text(session);
+        let found = setup.run();
+        assert_eq!(codes(&found), [format!("W{code}")], "{sql}");
+        assert!(
+            found[0].message.contains("`data/seed.sql` may run `"),
+            "{}",
+            found[0].message
+        );
+    }
+    // The warning stays a warning beside a seed that could not be read.
+    let mut setup = Setup::new("SELECT lower(qty) AS x FROM raw.orders");
+    setup.seeds.session_change = Some("SET");
+    setup
+        .seeds
+        .unreadable
+        .push(crate::function_check::UnreadableSeed {
+            path: "data/seed.sql".into(),
+            error: "no".into(),
+        });
+    assert_eq!(codes(&setup.run()), ["W069"]);
+}
+
+/// The message says where the type came from, and why it is a warning.
+#[test]
+fn the_message_names_the_seed_file_and_the_reason() {
+    let text = |sql: &str, origin: SourceSchemaOrigin| {
+        let mut setup = Setup::new(sql);
+        let keys: Vec<String> = setup.provenance.origins.keys().cloned().collect();
+        setup.provenance = SourceProvenance::uniform(keys.iter(), &origin);
+        let found = setup.run();
+        assert_eq!(found.len(), 1, "{sql}");
+        format!(
+            "{} {}",
+            found[0].message,
+            found[0].suggestion.as_deref().unwrap_or_default()
+        )
+    };
+    for sql in [
+        "SELECT lower(qty) AS x FROM raw.orders",
+        "SELECT coalesce(qty, status) AS x FROM raw.orders",
+    ] {
+        let seed = text(sql, SourceSchemaOrigin::Seed);
+        assert!(seed.contains("in the seed file `data/seed.sql`"), "{seed}");
+        assert!(seed.contains("correct the seed file"), "{seed}");
+        let live = text(sql, SourceSchemaOrigin::Live);
+        assert!(!live.contains("seed"), "{live}");
+    }
+    // `TRY` drops no argument, so the reason must not say one is dropped.
+    let call = text(
+        "SELECT try(lower(qty)) AS x FROM raw.orders",
+        SourceSchemaOrigin::Seed,
+    );
+    assert!(call.contains("an argument of another call"), "{call}");
+    assert!(!call.contains("macro drops"), "{call}");
+}
+
 #[test]
 fn another_dialect_and_the_projects_own_functions_are_not_judged() {
     let sql = "SELECT lower(qty) AS x FROM raw.orders";

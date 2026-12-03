@@ -305,8 +305,9 @@ pub const W068: &str = "W068";
 /// source schema is a seed, a live read or a trusted cache entry; otherwise
 /// it is [`W069`].
 pub const E069: &str = "E069";
-/// The warning form of [`E069`]: a call in a place DuckDB may skip, or a
-/// source schema Rocky cannot confirm is current. It never fails a compile
+/// The warning form of [`E069`]: a call in a place DuckDB may skip, a source
+/// schema Rocky cannot confirm is current, or a seed file that may change the
+/// DuckDB session (`SET`, `PRAGMA`, `USE`, ...). It never fails a compile
 /// on its own.
 pub const W069: &str = "W069";
 /// `CASE` or `COALESCE` branches that are columns of types DuckDB has no

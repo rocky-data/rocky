@@ -38,6 +38,13 @@
 //! live read or a schema-cache entry within `[cache.schemas]
 //! trusted_max_age_seconds`. Otherwise a warning. Not bound includes every
 //! CTE body, every ephemeral model, and an argument of another call.
+//!
+//! It is also a warning when the seed's text has a statement that may change
+//! the DuckDB session ([`SeedFunctions::session_change`]). `SET
+//! old_implicit_casting = true` makes DuckDB accept what these checks refuse,
+//! and `SET search_path` makes a bare name read another table. (`rocky test`
+//! and `rocky ci` set their own search path before each model, so there the
+//! second only costs an error DuckDB then gives.)
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -100,8 +107,16 @@ pub fn check_column_types(
 struct Proven {
     class: ArgClass,
     ty: RockyType,
-    /// The source schema is current enough for an error.
+    origin: Origin,
+}
+
+/// Where a source schema came from.
+#[derive(Debug, Clone, Copy)]
+struct Origin {
+    /// Current enough for an error.
     current: bool,
+    /// Read from the seed file, not from the warehouse.
+    seed: bool,
 }
 
 /// What a relation's columns are known to be: every output name, lower-cased,
@@ -118,7 +133,7 @@ struct Rel {
 type Ctes = HashMap<String, Option<Columns>>;
 
 struct Sources<'a> {
-    by_key: HashMap<String, (&'a [TypedColumn], bool)>,
+    by_key: HashMap<String, (&'a [TypedColumn], Origin)>,
     /// Lower-cased model names and target tables.
     model_tables: HashSet<String>,
     /// Lower-cased target schemas, and DuckDB's default schema.
@@ -137,13 +152,15 @@ impl<'a> Sources<'a> {
             let Some(columns) = typed_models.get(key).filter(|c| !c.is_empty()) else {
                 continue;
             };
-            let current = match origin {
-                SourceSchemaOrigin::Seed | SourceSchemaOrigin::Live => true,
-                SourceSchemaOrigin::Cache { trusted, .. } => *trusted,
+            let (current, seed) = match origin {
+                SourceSchemaOrigin::Seed => (true, true),
+                SourceSchemaOrigin::Live => (true, false),
+                SourceSchemaOrigin::Cache { trusted, .. } => (*trusted, false),
             };
+            let origin = Origin { current, seed };
             let lower = key.to_lowercase();
             if by_key
-                .insert(lower.clone(), (columns.as_slice(), current))
+                .insert(lower.clone(), (columns.as_slice(), origin))
                 .is_some()
             {
                 collided.insert(lower);
@@ -177,13 +194,13 @@ impl<'a> Sources<'a> {
         if may_be_model {
             return None;
         }
-        let (columns, current) = self.by_key.get(&parts.join("."))?;
+        let (columns, origin) = self.by_key.get(&parts.join("."))?;
         let mut out = Columns::new();
         for column in *columns {
             let proven = ArgClass::of(&column.data_type).map(|class| Proven {
                 class,
                 ty: column.data_type.clone(),
-                current: *current,
+                origin: *origin,
             });
             if out.insert(column.name.to_lowercase(), proven).is_some() {
                 return None;
@@ -584,7 +601,8 @@ impl Check<'_, '_> {
         };
         let bound = self.is_bound(at);
         if bound
-            && proven.current
+            && proven.origin.current
+            && self.seeds.session_change.is_none()
             && let Some(seed) = self.seeds.unreadable.first()
         {
             // The call may be a macro of the seed that could not be read.
@@ -606,17 +624,19 @@ impl Check<'_, '_> {
             format!(" That argument can be: {}.", accepted.join(", "))
         };
         let message = format!(
-            "DuckDB has no `{name}` that takes {} as argument {} of {count}: `{arg}` is {}.{takes}",
+            "DuckDB has no `{name}` that takes {} as argument {} of {count}: `{arg}` is {}{}.{takes}",
             class_name(proven.class),
             position + 1,
             proven.ty,
+            from_seed(proven),
         );
         let suggestion = format!(
             "cast `{arg}` to a type `{name}` takes, or pass another column. If `{name}` is a \
              macro created outside Rocky, call it schema-qualified (`main.{name}(...)`), which \
              Rocky does not check"
         );
-        let current = proven.current;
+        let current = proven.origin.current;
+        let suggestion = suggestion + seed_hint(proven.origin.seed);
         self.emit(at, E069, W069, bound, current, &message, &suggestion);
     }
 
@@ -644,14 +664,18 @@ impl Check<'_, '_> {
             return;
         };
         let message = format!(
-            "{construct} mixes `{first}` ({}) and `{other}` ({}). DuckDB has no common type for \
-             them.",
-            a.ty, b.ty
+            "{construct} mixes `{first}` ({}{}) and `{other}` ({}{}). DuckDB has no common type \
+             for them.",
+            a.ty,
+            from_seed(a),
+            b.ty,
+            from_seed(b),
         );
-        let suggestion = "cast the branches to one type, or return another column";
-        let current = columns.iter().all(|(_, p)| p.current);
+        let suggestion = "cast the branches to one type, or return another column".to_string()
+            + seed_hint(a.origin.seed || b.origin.seed);
+        let current = columns.iter().all(|(_, p)| p.origin.current);
         let bound = self.is_bound(at);
-        self.emit(at, E070, W070, bound, current, &message, suggestion);
+        self.emit(at, E070, W070, bound, current, &message, &suggestion);
     }
 
     fn is_bound(&self, expr: &Expr) -> bool {
@@ -686,18 +710,25 @@ impl Check<'_, '_> {
         suggestion: &str,
     ) {
         let model = &self.model.config.name;
-        let diagnostic = if bound && current {
+        let diagnostic = if bound && current && self.seeds.session_change.is_none() {
             Diagnostic::error(
                 error,
                 model,
                 format!("{message} DuckDB refuses the query before it reads any data."),
             )
         } else {
-            let why = if current {
-                "The expression is in a place DuckDB may skip, such as a CTE or an argument a \
-                 macro drops, so this is a warning."
-            } else {
+            let why = if !current {
                 "This is a warning because Rocky cannot confirm the source's schema is current."
+                    .to_string()
+            } else if let Some(statement) = self.seeds.session_change.filter(|_| bound) {
+                format!(
+                    "This is a warning because `data/seed.sql` may run `{statement}`, which can \
+                     change the types or the tables DuckDB reads."
+                )
+            } else {
+                "This is a warning because Rocky cannot confirm that DuckDB checks this place, \
+                 such as a CTE or an argument of another call."
+                    .to_string()
             };
             Diagnostic::warning(warning, model, format!("{message} {why}"))
         };
@@ -841,6 +872,24 @@ fn hides_names(expr: &Expr) -> bool {
         }
     }
     crate::set_operation::expands_to_columns(expr) || expr.visit(&mut Finder).is_break()
+}
+
+/// Says in a message that a column's type is the seed file's.
+fn from_seed(column: &Proven) -> &'static str {
+    if column.origin.seed {
+        " in the seed file `data/seed.sql`"
+    } else {
+        ""
+    }
+}
+
+/// The rest of a suggestion when a type is the seed file's.
+fn seed_hint(seed: bool) -> &'static str {
+    if seed {
+        ". If the real table has another type, correct the seed file"
+    } else {
+        ""
+    }
 }
 
 fn class_name(class: ArgClass) -> &'static str {

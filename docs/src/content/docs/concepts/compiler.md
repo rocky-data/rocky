@@ -288,12 +288,22 @@ passes the column on unchanged. It does not check:
 - For `E070`, a list where any branch is not such a column or `NULL`.
 - The same calls `E057` leaves out, such as a macro the seed creates.
 
-It is an error when both of these are true. Otherwise it is the warning
+It is an error when all of these are true. Otherwise it is the warning
 `W069` or `W070`:
 
 - The expression is in a place where `E068` is an error.
 - The source schema is a seed, was read live, or is a schema-cache entry
   younger than `[cache.schemas] trusted_max_age_seconds`.
+- No statement in `data/seed.sql` starts with `SET`, `PRAGMA`, `USE`,
+  `EXPLAIN`, `IMPORT` or `ATTACH`. `rocky test` and `rocky ci` run the models
+  in the seed's DuckDB session, and these can change the types or the tables
+  DuckDB reads there. `SET old_implicit_casting = true`, for example, makes
+  DuckDB accept both queries above. Rocky looks at the seed's text, and counts
+  every `;` as the end of a statement, so a `;` inside a text value can give
+  the warning too.
+
+When a type comes from the seed file, the message says so. If the real table
+has another type, correct the seed.
 
 To fail on the warnings, run `rocky compile --deny-warnings W069,W070`.
 
@@ -580,7 +590,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `E066` | A `WHERE` clause contains a window function, a call with `OVER`. Filter on it with `QUALIFY`, or in a subquery |
 | `E067` | A `GROUP BY` position names no output column (`GROUP BY 3` over two columns, or `GROUP BY 0`) |
 | `E068` / `W068` | A call to a DuckDB built-in passes a number of arguments it does not take, in a place tests show DuckDB checks. Only when the model runs on DuckDB. `W068` in a place DuckDB may skip, such as a CTE body, a named `WINDOW` or an argument of another call. See [Calls with an argument count DuckDB refuses](#calls-with-an-argument-count-duckdb-refuses-e068-w068) |
-| `E069` / `W069` | A source column has a type that a DuckDB function does not take. Only when the model runs on DuckDB. `W069` in a place DuckDB may skip, or when the source schema may be out of date. See [Source column types DuckDB refuses](#source-column-types-duckdb-refuses-e069-w069-e070-w070) |
+| `E069` / `W069` | A source column has a type that a DuckDB function does not take. Only when the model runs on DuckDB. `W069` in a place DuckDB may skip, when the source schema may be out of date, or when the seed file may change the DuckDB session. See [Source column types DuckDB refuses](#source-column-types-duckdb-refuses-e069-w069-e070-w070) |
 | `E070` / `W070` | The branches of a `CASE` or `COALESCE` are source columns with no common DuckDB type. `W070` as for `W069` |
 | `E071` / `W071` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different numbers of columns. `W071` in a place the warehouse may skip. See [Set operations](#set-operations-with-different-column-counts-e071-w071) |
 | `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057`, `E068` or `E069`. The seed may create that name, so the call is refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073) |
