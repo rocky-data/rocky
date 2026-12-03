@@ -515,6 +515,12 @@ class SchedulePipelineStatus(BaseModel):
     """
     The pipeline name.
     """
+    planned_fires: list[AwareDatetime] | None = None
+    """
+    The cron fires planned in the next 24 hours after `now`, oldest first.
+
+    Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet. At most 1440 entries.
+    """
     throttle: ScheduleThrottleStatus | None = None
     """
     The active backoff window, when the pipeline is throttled.

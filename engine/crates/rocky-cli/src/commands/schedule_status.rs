@@ -39,7 +39,8 @@ use rocky_core::config::{RockyConfig, load_rocky_config};
 use rocky_core::delivery::{ChainNode, DirectDeadline, latest_starts};
 use rocky_core::schedule::{
     Catchup, ClaimState, LOCK_TAKEOVER_AFTER, ResolvedSchedule, ScheduleStateRecord, Throttle,
-    next_projected_fire, parse_claim_key, probe_tick_lock, resolve_schedules_detailed,
+    next_projected_fire, parse_claim_key, planned_fires, probe_tick_lock,
+    resolve_schedules_detailed,
 };
 use rocky_core::state::StateStore;
 
@@ -539,6 +540,7 @@ fn build_pipelines(
                       catchup: String,
                       awaiting_first_anchor: bool,
                       next_fire_at: Option<DateTime<Utc>>,
+                      planned: Vec<DateTime<Utc>>,
                       throttle: Option<ScheduleThrottleStatus>| {
             SchedulePipelineStatus {
                 pipeline: name.clone(),
@@ -554,6 +556,7 @@ fn build_pipelines(
                 consecutive_failures: cursor.consecutive_failures,
                 awaiting_first_anchor,
                 next_fire_at,
+                planned_fires: planned.clone(),
                 throttle,
                 claims: claims_here.clone(),
                 config_error,
@@ -584,6 +587,7 @@ fn build_pipelines(
                     catchup_str(schedule.catchup).to_string(),
                     has_cron && cursor.fire_anchor().is_none(),
                     next_projected_fire(&schedule, &cursor, now),
+                    planned_fires(&schedule, &cursor, now, chrono::Duration::hours(24)),
                     throttle,
                 )
             }
@@ -601,6 +605,7 @@ fn build_pipelines(
                 "unknown".to_string(),
                 false,
                 None,
+                Vec::new(),
                 None,
             ),
         });

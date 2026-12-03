@@ -438,6 +438,44 @@ pub fn next_projected_fire(
     }
 }
 
+/// Most fires [`planned_fires`] returns for one schedule. A cron has minute
+/// granularity, so 1440 covers every slot of a 24-hour window.
+pub const PLANNED_FIRES_CAP: usize = 1440;
+
+/// The instants this schedule's cron will fire at in `(now, now + horizon]`,
+/// oldest first.
+///
+/// Starts from [`next_projected_fire`], so it follows the reconciler's own
+/// anchor and catch-up rules. A fire that is already due (at or before `now`)
+/// is not listed: it is not a future plan, and `next_projected_fire` reports
+/// it. Empty when the schedule has no projectable cron. Returns at most
+/// [`PLANNED_FIRES_CAP`] instants.
+pub fn planned_fires(
+    schedule: &ResolvedSchedule,
+    cursor: &ScheduleStateRecord,
+    now: DateTime<Utc>,
+    horizon: chrono::Duration,
+) -> Vec<DateTime<Utc>> {
+    let Some((expr, tz)) = schedule.cron.as_ref() else {
+        return Vec::new();
+    };
+    let Some(mut at) = next_projected_fire(schedule, cursor, now) else {
+        return Vec::new();
+    };
+    let end = now + horizon;
+    let mut out = Vec::new();
+    while at <= end && out.len() < PLANNED_FIRES_CAP {
+        if at > now {
+            out.push(at);
+        }
+        match next_occurrence(expr, *tz, at) {
+            Ok(n) if n > at => at = n,
+            _ => break,
+        }
+    }
+    out
+}
+
 /// Whether `after` is due, and if so the logical timestamp
 /// (`max(upstream success completions)`).
 ///
@@ -739,6 +777,54 @@ mod tests {
             last_fire_logical_ts: Some(at.to_rfc3339()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn planned_fires_lists_every_slot_in_the_window() {
+        let cursor = cursor_fired_at(ts(2026, 5, 1, 9, 0));
+        let now = ts(2026, 5, 1, 9, 30);
+        let fires = planned_fires(
+            &hourly(Catchup::Latest),
+            &cursor,
+            now,
+            chrono::Duration::hours(24),
+        );
+        assert_eq!(fires.len(), 24);
+        assert_eq!(fires[0], ts(2026, 5, 1, 10, 0));
+        assert_eq!(fires[23], ts(2026, 5, 2, 9, 0));
+    }
+
+    #[test]
+    fn planned_fires_leaves_out_an_overdue_slot_and_keeps_later_ones() {
+        let cursor = cursor_fired_at(ts(2026, 5, 1, 8, 0));
+        let now = ts(2026, 5, 1, 12, 30);
+        let fires = planned_fires(
+            &hourly(Catchup::Latest),
+            &cursor,
+            now,
+            chrono::Duration::hours(2),
+        );
+        assert_eq!(fires, vec![ts(2026, 5, 1, 13, 0), ts(2026, 5, 1, 14, 0)]);
+    }
+
+    #[test]
+    fn planned_fires_is_empty_without_an_anchor_or_when_disabled() {
+        let now = ts(2026, 5, 1, 9, 0);
+        let h = chrono::Duration::hours(24);
+        assert!(
+            planned_fires(
+                &hourly(Catchup::Latest),
+                &ScheduleStateRecord::default(),
+                now,
+                h
+            )
+            .is_empty()
+        );
+        let mut disabled = hourly(Catchup::Latest);
+        disabled.enabled = false;
+        assert!(
+            planned_fires(&disabled, &cursor_fired_at(ts(2026, 5, 1, 8, 0)), now, h).is_empty()
+        );
     }
 
     #[test]
