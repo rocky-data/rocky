@@ -296,7 +296,26 @@ pub const E068: &str = "E068";
 /// argument its body does not use), or any place not on the bound list of
 /// [`crate::set_operation`]. It never fails a compile on its own.
 pub const W068: &str = "W068";
-/// A call on DuckDB that [`E057`] or [`E068`] would refuse, in a project
+/// A column argument of a type no DuckDB overload of the function takes at
+/// that position, as in `lower(qty)` over an integer column (#2686). DuckDB
+/// refuses the statement at bind time. Emitted by `rocky compile` from
+/// [`crate::column_type_check`] when the model runs on DuckDB. It is judged
+/// only for a column that provably is a source column, and is an error only
+/// where DuckDB is shown to bind the call (the list [`E068`] uses) and the
+/// source schema is a seed, a live read or a trusted cache entry; otherwise
+/// it is [`W069`].
+pub const E069: &str = "E069";
+/// The warning form of [`E069`]: a call in a place DuckDB may skip, or a
+/// source schema Rocky cannot confirm is current. It never fails a compile
+/// on its own.
+pub const W069: &str = "W069";
+/// `CASE` or `COALESCE` branches that are columns of types DuckDB has no
+/// common type for, as in `coalesce(qty, status)` over an integer and a text
+/// column (#2686). Judged and graded as [`E069`]; the warning is [`W070`].
+pub const E070: &str = "E070";
+/// The warning form of [`E070`], under the rules of [`W069`].
+pub const W070: &str = "W070";
+/// A call on DuckDB that [`E057`], [`E068`] or [`E069`] would refuse, in a project
 /// whose `data/seed.sql` is there but could not be read (not valid UTF-8, a
 /// directory, no permission). The seed may create the name as a function or
 /// macro (#2691), so Rocky cannot tell whether the call is the project's own.
@@ -803,7 +822,8 @@ pub const W075: &str = "W075";
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
     W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W030, W031, W041, W042, W043, W044,
-    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, W075, P002,
+    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072, W075,
+    P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so

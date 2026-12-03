@@ -246,7 +246,7 @@ enum AggregateKind {
     ListAgg,
 }
 
-fn aggregate_kind(name: &str) -> Option<AggregateKind> {
+pub(crate) fn aggregate_kind(name: &str) -> Option<AggregateKind> {
     match name {
         "SUM" | "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
         | "VAR_SAMP" => Some(AggregateKind::Numeric),

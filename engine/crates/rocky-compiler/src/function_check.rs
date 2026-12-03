@@ -61,7 +61,7 @@
 //! of it takes is refused at bind time (`lower(name, 'x')`, #2690). The
 //! counts come from [`crate::duckdb_signatures`], generated from the bundled
 //! engine. The finding is the error `E068` only for a call DuckDB is shown
-//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_calls`]):
+//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_exprs`]):
 //! the select list, `WHERE`, `HAVING` or a join's `ON` of a bound query,
 //! reached only through forms a macro cannot shadow. Anywhere else, a CTE
 //! body, a named `WINDOW`, `ORDER BY`, an argument of another call, it is
@@ -296,7 +296,6 @@ const DUCKDB_WITHIN_GROUP_FORMS: &[&str] = &["percentile_cont", "percentile_disc
 
 /// Whether `lower_name` is a call-position form the parser or the warehouse
 /// rewrites ([`SPECIAL_FORMS`]) or one only DuckDB's grammar has.
-#[cfg(test)]
 pub(crate) fn is_special_form(lower_name: &str) -> bool {
     SPECIAL_FORMS.contains(&lower_name) || DUCKDB_ONLY_FORMS.contains(&lower_name)
 }
@@ -631,7 +630,7 @@ fn check_model(
     ) {
         HashSet::new()
     } else {
-        crate::set_operation::bound_calls(query)
+        crate::set_operation::bound_exprs(query)
     };
     let mut visitor = Calls {
         registry,
@@ -736,7 +735,7 @@ fn check_model(
 /// E073: a DuckDB call the check would refuse (E057, E068), in a project
 /// whose seed file could not be read, so the call may be one of its macros
 /// (#2753). The check fails closed and names the reason.
-fn unreadable_seed_diagnostic(
+pub(crate) fn unreadable_seed_diagnostic(
     model: &rocky_core::models::Model,
     name: &str,
     seed: &UnreadableSeed,
@@ -766,7 +765,7 @@ fn unreadable_seed_diagnostic(
 
 /// E068 / W068: DuckDB has no overload of `name` that takes `count`
 /// arguments. `bound` says whether DuckDB is shown to bind the call
-/// ([`crate::set_operation::bound_calls`]): an error then, else a warning.
+/// ([`crate::set_operation::bound_exprs`]): an error then, else a warning.
 #[allow(clippy::too_many_arguments)]
 fn count_diagnostic(
     model: &rocky_core::models::Model,
@@ -866,14 +865,14 @@ struct Call {
     /// and the call is not a link of a dot-call chain.
     count: Option<usize>,
     /// DuckDB binds the call whenever it binds the model's query
-    /// ([`crate::set_operation::bound_calls`]).
+    /// ([`crate::set_operation::bound_exprs`]).
     bound: bool,
 }
 
 struct Calls<'r> {
     registry: &'r FunctionRegistry,
-    /// The calls DuckDB is shown to bind.
-    bound: HashSet<*const ast::Function>,
+    /// The expressions DuckDB is shown to bind.
+    bound: HashSet<*const Expr>,
     /// Calls that are a link of a dot-call chain (`(x).lower()`).
     chained: HashSet<*const ast::Function>,
     found: Vec<Call>,
@@ -949,7 +948,7 @@ impl Visitor for Calls<'_> {
                 count: (!self.chained.contains(&this))
                     .then(|| plain_argument_count(function))
                     .flatten(),
-                bound: self.bound.contains(&this),
+                bound: self.bound.contains(&std::ptr::from_ref(expr)),
             });
         }
         std::ops::ControlFlow::Continue(())
