@@ -99,6 +99,42 @@ fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
     }
 }
 
+/// Context on an error after an appending copy's write succeeded (for example
+/// the target `MAX` read that follows the `INSERT`). The rows are in the
+/// target. Where watermark recovery covers the table, the retry reads the
+/// target's watermark first, so it is safe. Where it does not, the
+/// `table_retries` arm must not run the table again: it would append the same
+/// rows twice (#2817).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the write to {table} was applied, but a later step of its copy failed; \
+     check {table} before you run it again"
+)]
+struct CopyWriteApplied {
+    table: String,
+}
+
+/// [`classify_table_error`] for a failed copy, with the table's watermark
+/// recovery in view. An error after an applied write (#2817) is not retried
+/// when `recovery_tables` holds no entry for the table: no recovery means a
+/// retry cannot tell the rows are already there.
+fn classify_copy_error(
+    err: &anyhow::Error,
+    task: Option<&TableTask>,
+    recovery_tables: &[WatermarkRecoveryTable],
+) -> CopyErrorClass {
+    let mut class = classify_table_error(err);
+    if err.is::<CopyWriteApplied>() {
+        let recovered = task.is_some_and(|task| {
+            recovery_tables
+                .iter()
+                .any(|table| table.target.full_name() == table_key(task))
+        });
+        class.may_still_run |= !recovered;
+    }
+    class
+}
+
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
     if err.is::<CopyWriteOutcomeUnknown>() {
         return CopyErrorClass {
@@ -7635,7 +7671,7 @@ pub(crate) async fn run_with_direct_gate(
                     failure_kind,
                     cooldown_seconds,
                     may_still_run,
-                } = classify_table_error(&e);
+                } = classify_copy_error(&e, tables_to_process.get(idx), &recovery_tables);
                 // The copy's own time and attempt, for its run record (#2470).
                 let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                     table: task.target_table_name.clone(),
@@ -21067,7 +21103,17 @@ async fn process_table(
         prior_watermark,
         now,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        // An appending copy's rows are already in the target (#2817).
+        if uses_watermark {
+            e.context(CopyWriteApplied {
+                table: target_table.full_name(),
+            })
+        } else {
+            e
+        }
+    })?;
 
     let mut notes = swap_notes;
     if let Some(cutoff) = &hold_back {
@@ -21951,7 +21997,11 @@ async fn process_completed_result(
                 failure_kind,
                 cooldown_seconds,
                 may_still_run,
-            } = classify_table_error(&e);
+            } = classify_copy_error(
+                &e,
+                tables_to_process.get(idx),
+                interrupt_flush.map_or(&[][..], |flush| flush.recovery_tables),
+            );
             // The copy's own time and attempt, for its run record (#2470).
             let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                 table: task.target_table_name.clone(),
@@ -56756,6 +56806,9 @@ timestamp_column = "ts"
         /// The copy's `INSERT` runs, then answers with a 429 from the
         /// connector's resend of a submit whose first attempt was unknown.
         ResentWrite,
+        /// The copy's `INSERT` succeeds. The target `MAX` read after it
+        /// answers with a 503 once (#2817).
+        OnPostWriteRead,
     }
 
     /// Runs every statement on DuckDB, and fails one call with a wrapped
@@ -56822,6 +56875,13 @@ timestamp_column = "ts"
             sql: &str,
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
             use std::sync::atomic::Ordering;
+            if matches!(self.mode, LostAnswer::OnPostWriteRead)
+                && sql.trim_start().starts_with("SELECT MAX(")
+                && sql.contains("tgt")
+                && !self.failed_once.swap(true, Ordering::SeqCst)
+            {
+                return Err(lost_503());
+            }
             if matches!(self.mode, LostAnswer::OnPreCopyRead)
                 && sql.trim_start().starts_with("SELECT MAX(")
                 && sql.contains("src")
@@ -56921,7 +56981,7 @@ timestamp_column = "ts"
         let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
             panic!("the injected 503 must fail the first copy");
         };
-        let class = classify_table_error(&error);
+        let class = classify_copy_error(&error, Some(&task), &[]);
         let mut entry = copy_table_error("events");
         entry.task_index = Some(0);
         entry.error = format!("{error:#}");
@@ -56983,6 +57043,74 @@ timestamp_column = "ts"
         assert!(entry.may_still_run);
         assert_eq!(entry.failure_kind, FailureKind::Unknown);
         assert!(entry.error.contains("429"), "{}", entry.error);
+    }
+
+    /// #2817: the copy's `INSERT` applied and the target `MAX` read after it
+    /// failed with a 503. With no watermark recovery, the retry could not see
+    /// the rows were there and appended them again. The table must keep its
+    /// first error, say the write applied and not run again.
+    ///
+    /// Fails before the fix: two `INSERT`s, and three rows in the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_after_an_applied_write_is_not_retried_without_recovery() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::OnPostWriteRead).await;
+        assert_eq!(inserts, 1, "the table must not be run twice");
+        assert_eq!(rows, "2", "the delta must be applied once");
+        assert!(entry.may_still_run);
+        assert!(
+            entry.error.contains("write to") && entry.error.contains("was applied"),
+            "{}",
+            entry.error
+        );
+    }
+
+    /// #2817: where recovery covers the table, the retry reads the target's
+    /// watermark first, so the same failure is still retried.
+    #[test]
+    fn a_failure_after_an_applied_write_is_retried_with_recovery() {
+        let target = TableRef {
+            catalog: String::new(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let recovery = [WatermarkRecoveryTable {
+            source: TableRef {
+                catalog: String::new(),
+                schema: "src".into(),
+                table: "events".into(),
+            },
+            target: target.clone(),
+            timestamp_column: "ts".into(),
+            prior_watermark: None,
+        }];
+        let task = TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let err = anyhow::Error::from(lost_503()).context(CopyWriteApplied {
+            table: target.full_name(),
+        });
+        let covered = classify_copy_error(&err, Some(&task), &recovery);
+        assert!(!covered.may_still_run);
+        assert_eq!(covered.failure_kind, FailureKind::Transient);
+        assert!(classify_copy_error(&err, Some(&task), &[]).may_still_run);
     }
 
     /// #2800, the known-safe side: the same 503 on a read before the write
