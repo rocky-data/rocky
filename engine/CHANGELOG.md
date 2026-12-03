@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `GET /api/v1/policy` and `rocky policy show --output json` report how much of a rule's autonomy budget is used (#2854). Each rule's `autonomy_budget` gains `used`: the verify-after failures the rule burned inside its `window`, counted by the same function the evaluator uses. The budget is exhausted when `used` reaches `failures`. `used` is absent when `window` does not parse. The text output is unchanged.
+- `GET /api/v1/policy` and `rocky policy show --output json` report how much of a rule's autonomy budget is used (#2854). Each rule's `autonomy_budget` gains `used`: the verify-after failures the rule burned inside its `window`, counted by the same function the evaluator uses. The budget is exhausted when `used` reaches `failures`. `used` is absent when `window` does not parse, and when `freeze_sources.ledger` is `local_mirror` (a remote `[state]` backend), because the local copy can be missing or stale. A `window` too wide for the calendar (for example `99999999d`) no longer crashes the date math in the budget count. The text output is unchanged.
 
 ### Fixed
 

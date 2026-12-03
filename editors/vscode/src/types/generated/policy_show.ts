@@ -165,7 +165,7 @@ export interface PolicyRuleEntry {
 export interface PolicyAutonomyBudgetOutput {
   failures: number;
   /**
-   * Verify-after failures this rule has burned inside `window`, counted by the evaluator's own counter. The budget is exhausted when `used` reaches `failures`. Absent when `window` does not parse (the evaluator never trips such a budget).
+   * Verify-after failures this rule has burned inside `window`, counted by the evaluator's own counter. The budget is exhausted when `used` reaches `failures`. Absent when `window` does not parse (the evaluator never trips such a budget), and absent when the ledger source is `local_mirror`: a mirror of a remote ledger can be missing or stale, so any count from it could be too low.
    */
   used?: number | null;
   window: string;

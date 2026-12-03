@@ -484,11 +484,17 @@ pub fn assemble_policy_show(
                 .map(|b| PolicyAutonomyBudgetOutput {
                     failures: b.failures,
                     window: b.window.clone(),
-                    // `None` when the window does not parse: the evaluator
-                    // never trips such a budget, so no count is honest.
-                    used: rocky_core::config::parse_window_duration(b.window.expose()).map(|w| {
-                        policy::budget_failures_in_window(&ledger_decisions, id, w, as_of)
-                    }),
+                    // `None` when no count is honest: the window does not
+                    // parse (the evaluator never trips such a budget), or the
+                    // ledger is a local mirror of a remote one, which can be
+                    // missing or stale and would give a count that is too low.
+                    used: if ledger_source == PolicyLedgerSource::LocalMirror {
+                        None
+                    } else {
+                        rocky_core::config::parse_window_duration(b.window.expose()).map(|w| {
+                            policy::budget_failures_in_window(&ledger_decisions, id, w, as_of)
+                        })
+                    },
                 }),
         })
         .collect();
@@ -2528,6 +2534,72 @@ autonomy_budget = { failures = 2, window = "soon" }
         let used = |i: usize| out.rules[i].autonomy_budget.as_ref().unwrap().used;
         assert_eq!(used(0), Some(1));
         assert_eq!(used(1), None, "an unparsable window has no honest count");
+
+        // A local mirror of a remote ledger can be missing or stale: no count.
+        let mirror = PolicyShowLedger {
+            source: PolicyLedgerSource::LocalMirror,
+            freezes: Vec::new(),
+            decisions: vec![row("p1", Some(0), 2), row("p1", None, 1)],
+            as_of: now,
+        };
+        let out = assemble_policy_show(Some(&policy), mirror, PolicyShowMarkers::NotConsulted);
+        assert_eq!(out.rules[0].autonomy_budget.as_ref().unwrap().used, None);
+    }
+
+    /// Stored decisions reach the count through the real read path: write
+    /// rows to a state store, then `compute_policy_show` reports `used`.
+    #[tokio::test]
+    async fn compute_policy_show_counts_stored_decisions_for_budget_use() {
+        use rocky_core::config::{PolicyCapability, PolicyEffect};
+        let body = format!(
+            "{NO_POLICY_BODY}\n{}",
+            r#"
+[policy]
+version = 1
+[[policy.rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { any = true }
+autonomy_budget = { failures = 3, window = "24h" }
+"#
+        );
+        let (dir, config) = config_with(&body);
+        let state_path = dir.path().join("state.redb");
+        let now = chrono::Utc::now();
+        {
+            let store = StateStore::open(&state_path).unwrap();
+            let row = |rule: Option<usize>| PolicyDecisionRecord {
+                approval: None,
+                seq: 0,
+                keys_recorded: false,
+                fail_closed: false,
+                models: Vec::new(),
+                timestamp: now - chrono::Duration::hours(1),
+                plan_id: "p1".to_string(),
+                principal: PolicyPrincipal::Agent,
+                capability: PolicyCapability::Apply,
+                model: if rule.is_none() { "custody" } else { "m" }.to_string(),
+                effect: if rule.is_none() {
+                    PolicyEffect::Deny
+                } else {
+                    PolicyEffect::Allow
+                },
+                rule_id: rule,
+                reason: "t".to_string(),
+                verify_after: if rule.is_none() {
+                    vec!["c".to_string()]
+                } else {
+                    Vec::new()
+                },
+                auto_apply: None,
+                principal_ref: None,
+            };
+            store.record_policy_decision(&row(Some(0))).unwrap();
+            store.record_policy_decision(&row(None)).unwrap();
+        }
+        let out = compute_policy_show(&config, &state_path).await.unwrap();
+        assert_eq!(out.rules[0].autonomy_budget.as_ref().unwrap().used, Some(1));
     }
 
     /// A durable marker is a freeze in force with `source` `"marker"` and its
