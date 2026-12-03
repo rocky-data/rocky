@@ -11577,11 +11577,12 @@ verify_after = ["row_count"]
             replication_verify_after: Mutex::new(BTreeSet::new()),
         };
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
-        // #2622: an allowed gate hands nothing back to publish.
-        let mut refused = Vec::new();
-        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut refused)
+        // #2833: an allowed gate hands its `allow` row back to publish.
+        let mut recorded = Vec::new();
+        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut recorded)
             .expect("an allowed replication target should proceed to its configured checks");
-        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].effect, PolicyEffect::Allow);
         assert_eq!(
             ctx.replication_verify_after()?,
             vec!["row_count".to_string()],
