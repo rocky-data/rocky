@@ -197,7 +197,7 @@ These calls are never reported:
 When `data/seed.sql` is there but cannot be read (it is not valid UTF-8, it
 is a directory, or Rocky has no permission), Rocky cannot tell which
 functions and macros it creates. The check then fails closed. A DuckDB call
-that `E057` or `E068` would refuse may be one of the seed's macros, so Rocky
+that `E057`, `E068` or `E069` would refuse may be one of the seed's macros, so Rocky
 refuses it with `E073`. The message names the seed file and the read failure:
 
 ```
@@ -256,6 +256,46 @@ These are not reported:
 A DuckDB macro created outside the project that reuses a built-in name is a
 known false refusal: Rocky checks the call against the built-in. Call the
 macro schema-qualified (`main.lower(...)`), which Rocky does not check.
+
+#### Source column types DuckDB refuses (`E069`, `W069`, `E070`, `W070`)
+
+When a model runs on DuckDB, Rocky reports two uses of a source column that
+DuckDB refuses before it reads any data:
+
+```sql
+-- E069: DuckDB has no `lower` that takes a number (`qty` is an integer)
+SELECT lower(qty) AS x FROM raw.orders
+
+-- E070: DuckDB has no common type for an integer and text
+SELECT coalesce(qty, status) AS x FROM raw.orders
+```
+
+Rocky does not guess the types a function takes. A test probes the bundled
+DuckDB and writes them to the same file as the argument counts above.
+
+Rocky checks a column only when it can trace it to a source table with a
+known schema: straight from the table, or through a CTE or derived table that
+passes the column on unchanged. It does not check:
+
+- A column of another model in the project.
+- A literal, a cast or any computed value.
+- A column name with no alias, when the query also reads something whose
+  columns Rocky does not know (such as `read_csv(...)`), or uses `USING`,
+  `NATURAL`, or a join other than an inner, left, right, full or cross join.
+- A name with three or more parts, such as `o.payload.qty`.
+- Anything in `HAVING`, `QUALIFY`, `GROUP BY` or `ORDER BY`.
+- Any expression that holds a lambda, `->` or `COLUMNS(...)`.
+- For `E070`, a list where any branch is not such a column or `NULL`.
+- The same calls `E057` leaves out, such as a macro the seed creates.
+
+It is an error when both of these are true. Otherwise it is the warning
+`W069` or `W070`:
+
+- The expression is in a place where `E068` is an error.
+- The source schema is a seed, was read live, or is a schema-cache entry
+  younger than `[cache.schemas] trusted_max_age_seconds`.
+
+To fail on the warnings, run `rocky compile --deny-warnings W069,W070`.
 
 #### Set operations with different column counts (`E071`, `W071`)
 
@@ -540,8 +580,10 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `E066` | A `WHERE` clause contains a window function, a call with `OVER`. Filter on it with `QUALIFY`, or in a subquery |
 | `E067` | A `GROUP BY` position names no output column (`GROUP BY 3` over two columns, or `GROUP BY 0`) |
 | `E068` / `W068` | A call to a DuckDB built-in passes a number of arguments it does not take, in a place tests show DuckDB checks. Only when the model runs on DuckDB. `W068` in a place DuckDB may skip, such as a CTE body, a named `WINDOW` or an argument of another call. See [Calls with an argument count DuckDB refuses](#calls-with-an-argument-count-duckdb-refuses-e068-w068) |
+| `E069` / `W069` | A source column has a type that a DuckDB function does not take. Only when the model runs on DuckDB. `W069` in a place DuckDB may skip, or when the source schema may be out of date. See [Source column types DuckDB refuses](#source-column-types-duckdb-refuses-e069-w069-e070-w070) |
+| `E070` / `W070` | The branches of a `CASE` or `COALESCE` are source columns with no common DuckDB type. `W070` as for `W069` |
 | `E071` / `W071` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different numbers of columns. `W071` in a place the warehouse may skip. See [Set operations](#set-operations-with-different-column-counts-e071-w071) |
-| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057` or `E068`. The seed may create that name, so the call is refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073) |
+| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057`, `E068` or `E069`. The seed may create that name, so the call is refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073) |
 | `E074` | `rocky compile` and the language server only: the model's SQL does not parse, or the model reads one whose SQL does not parse. The rest of the project still compiles. See [A model whose SQL does not parse](#a-model-whose-sql-does-not-parse-e074) |
 | `W001` | Unused model (no downstream consumers) |
 | `W002` | The output repeats a column name and the strategy rebuilds the relation (`full_refresh`, `view`, `materialized_view`, `dynamic_table`, `ephemeral`, `snapshot`, `content_addressed`): the warehouse may rename the repeat or refuse the table. Also emitted when a `SELECT *` reads an upstream with unknown schema |
