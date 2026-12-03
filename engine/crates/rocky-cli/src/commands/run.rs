@@ -57259,6 +57259,12 @@ timestamp_column = "ts"
             assert!(!covered.may_still_run, "{frame:?}");
             assert_eq!(covered.failure_kind, FailureKind::Transient);
         }
+        // A recovery entry for another table does not cover this one.
+        let mut other = events_recovery();
+        other[0].target.table = "orders".into();
+        let (elsewhere, _, _) = describe_copy_failure(&applied_error(), Some(&task), &other, None);
+        assert!(elsewhere.may_still_run);
+        assert_eq!(elsewhere.failure_kind, FailureKind::Unknown);
         let forbidden = anyhow::anyhow!("403 forbidden").context(CopyWriteApplied {
             table: "tgt.events".into(),
         });
