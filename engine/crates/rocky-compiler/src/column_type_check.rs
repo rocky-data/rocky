@@ -617,7 +617,7 @@ impl Check<'_, '_> {
              Rocky does not check"
         );
         let current = proven.current;
-        self.emit(at, E069, W069, bound, current, message, suggestion);
+        self.emit(at, E069, W069, bound, current, &message, &suggestion);
     }
 
     /// E070 / W070. Every branch must be a proven column or `NULL`: any other
@@ -648,10 +648,10 @@ impl Check<'_, '_> {
              them.",
             a.ty, b.ty
         );
-        let suggestion = "cast the branches to one type, or return another column".to_string();
+        let suggestion = "cast the branches to one type, or return another column";
         let current = columns.iter().all(|(_, p)| p.current);
         let bound = self.is_bound(at);
-        self.emit(at, E070, W070, bound, current, message, suggestion);
+        self.emit(at, E070, W070, bound, current, &message, suggestion);
     }
 
     fn is_bound(&self, expr: &Expr) -> bool {
@@ -682,8 +682,8 @@ impl Check<'_, '_> {
         warning: &str,
         bound: bool,
         current: bool,
-        message: String,
-        suggestion: String,
+        message: &str,
+        suggestion: &str,
     ) {
         let model = &self.model.config.name;
         let diagnostic = if bound && current {

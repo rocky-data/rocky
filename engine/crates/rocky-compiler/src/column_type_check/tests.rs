@@ -347,7 +347,7 @@ fn what_duckdb_binds_is_not_reported() {
     assert!(unparsed.len() <= 3, "{unparsed:#?}");
 }
 
-/// 5. A project model is not a source, by its name, its target table, or
+/// The fifth false refusal: a project model is not a source, by its name, its target table, or
 /// the schema-qualified form of either.
 #[test]
 fn a_project_model_is_not_judged() {
