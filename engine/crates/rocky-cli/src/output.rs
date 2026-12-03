@@ -8491,6 +8491,18 @@ pub struct SchedulePipelineStatus {
     /// `after`/`freshness` schedules, which have no projectable instant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
+    /// The cron slots in the next 24 hours after `now`, oldest first.
+    ///
+    /// A slot is a time the cron expression matches. Slots missed between two
+    /// ticks follow the pipeline's `catchup` setting: `latest` runs one of them
+    /// and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as
+    /// `next_fire_at`. A slot that is already due is not listed. Empty (and
+    /// left out) for `after`/`freshness` schedules, a disabled schedule, and a
+    /// cron with no fire anchor yet, and for a paused pipeline (it does not fire
+    /// until resumed). At most 1440 entries, so a cron with a seconds field can
+    /// list fewer than 24 hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_fires: Vec<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle: Option<ScheduleThrottleStatus>,
