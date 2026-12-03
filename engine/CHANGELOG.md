@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `GET /api/v1/schedule` (and the MCP tool `schedule_status`, which returns the same output) lists each cron pipeline's planned fires for the next 24 hours in a new `planned_fires` field (#2856). The engine computes them from the same anchor and catch-up rules as `next_fire_at`, so the Schedules screen does not compute them. A slot that is already due is not listed. The field is left out for `after` and `freshness` schedules, disabled schedules, and a cron with no fire anchor yet. The field is also left out for a paused pipeline. At most 1440 entries per pipeline, so a cron with a seconds field can list fewer than 24 hours. The field is new and optional, so existing readers keep working.
+- `GET /api/v1/schedule` (and the MCP tool `schedule_status`, which returns the same output) lists each cron pipeline's cron slots for the next 24 hours in a new `planned_fires` field (#2856). The engine computes them from the same anchor and catch-up rules as `next_fire_at`, so the Schedules screen does not compute them. A slot that is already due is not listed. Slots missed between two ticks follow the pipeline's `catchup` setting. The field is left out for `after` and `freshness` schedules, disabled schedules, and a cron with no fire anchor yet. The field is also left out for a paused pipeline. At most 1440 entries per pipeline, so a cron with a seconds field can list fewer than 24 hours. The field is new and optional, so existing readers keep working.
 
 ### Fixed
 

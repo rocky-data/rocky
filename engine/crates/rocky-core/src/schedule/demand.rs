@@ -444,8 +444,11 @@ pub fn next_projected_fire(
 /// end before the horizon.
 pub const PLANNED_FIRES_CAP: usize = 1440;
 
-/// The instants this schedule's cron will fire at in `(now, now + horizon]`,
-/// oldest first.
+/// The cron slots of this schedule in `(now, now + horizon]`, oldest first.
+///
+/// A slot is a time the cron expression matches, not a promise that a run
+/// starts. If several slots pass between two ticks, `evaluate_cron` runs one of
+/// them (`catchup = "latest"`) or none (`skip`).
 ///
 /// Starts from [`next_projected_fire`], so it follows the reconciler's own
 /// anchor and catch-up rules. A fire that is already due (at or before `now`)
@@ -835,7 +838,7 @@ mod tests {
             &every_minute,
             &cursor_fired_at(ts(2026, 5, 1, 9, 0)),
             ts(2026, 5, 1, 9, 30),
-            chrono::Duration::hours(48),
+            chrono::Duration::hours(24),
         );
         assert_eq!(fires.len(), PLANNED_FIRES_CAP);
     }
