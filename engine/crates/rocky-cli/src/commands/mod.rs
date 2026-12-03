@@ -263,8 +263,10 @@ pub use replay::{
     run_replay_execute_warehouse,
 };
 pub use restore::run_restore_plan;
-pub(crate) use retention_status::retention_declared_output;
 pub use retention_status::run_retention_status;
+pub(crate) use retention_status::{
+    retention_declared_output, retention_drift_read, retention_probe_targets,
+};
 pub use review::{
     ApprovalContext, compute_review, compute_review_queue, compute_review_status,
     compute_review_with_disclosure, compute_review_with_state_path, plan_is_reviewable, run_review,

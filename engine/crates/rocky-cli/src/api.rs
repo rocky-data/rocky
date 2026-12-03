@@ -131,9 +131,7 @@ use crate::output::{
 
 use crate::commands::package::PackageListOutput;
 use crate::output::ConfigStatus;
-use crate::output::{
-    CatalogOutput, GcReportOutput, HooksListOutput, LintOutput, RetentionStatusOutput,
-};
+use crate::output::{CatalogOutput, GcReportOutput, HooksListOutput, LintOutput};
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
 use rocky_server::auth::TokenScope;
@@ -3146,20 +3144,62 @@ async fn hooks_list(
 struct RetentionQuery {
     /// Report one model only (`rocky retention-status --model`).
     model: Option<String>,
+    /// Read each declared retention back from the warehouse
+    /// (`rocky retention-status --drift`). Needs [`CONSENT_HEADER`] on a remote
+    /// adapter. Absent or `false`: no warehouse is probed.
+    #[serde(default)]
+    drift: bool,
 }
 
-/// `GET /api/v1/retention` — canonical [`RetentionStatusOutput`].
+/// `GET /api/v1/retention` — canonical `RetentionStatusOutput`.
 ///
-/// What `rocky retention-status --output json` prints without `--drift`: each
-/// model's declared retention, from the server's compiled project, through
-/// the function the CLI calls. It probes no warehouse. An unknown `model` is
-/// `404 model_not_found`.
+/// Without `drift`, what `rocky retention-status --output json` prints without
+/// `--drift`: each model's declared retention, from the server's compiled
+/// project, through the function the CLI calls. It probes no warehouse. An
+/// unknown `model` is `404 model_not_found`.
+///
+/// With `drift=true`, what `--drift` prints: only the models that declare a
+/// retention policy, each read back from the warehouse. It runs only on that
+/// request, needs the consent header on a remote adapter, and is bounded by
+/// [`bounded_warehouse_read`] (`retention_timeout`).
 async fn retention(
     State(state): State<Arc<ServerState>>,
     ApiQuery(query): ApiQuery<RetentionQuery>,
-) -> Result<PrettyJson<RetentionStatusOutput>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if state.compile_result.read().await.is_none() {
         return Err(ApiError::engine_not_ready());
+    }
+    if query.drift {
+        let config = state
+            .config_path
+            .clone()
+            .ok_or_else(ApiError::engine_not_ready)?;
+        let targets = {
+            let lock = state.compile_result.read().await;
+            let result = lock.as_ref().ok_or_else(ApiError::engine_not_ready)?;
+            crate::commands::retention_probe_targets(&result.project.models, query.model.as_deref())
+        }
+        .map_err(
+            |e| match e.downcast_ref::<crate::commands::ModelNotFound>() {
+                Some(missing) => ApiError::model_not_found(&missing.0),
+                None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
+            },
+        )?;
+        let access = crate::commands::WarehouseAccess::ReadRoute {
+            allow_warehouse: warehouse_consent(&headers),
+            deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+        };
+        let shared = Arc::clone(&state);
+        let model = query.model.clone();
+        return bounded_warehouse_read(&state, "retention_timeout", move || async move {
+            #[cfg(test)]
+            crate::commands::hold_read_for_test(&config).await;
+            crate::commands::retention_drift_read(access, &config, targets, model.as_deref())
+                .await
+                .map_err(|e| map_warehouse_read_err(e, &shared, "retention_timeout"))
+        })
+        .await;
     }
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
@@ -3179,7 +3219,7 @@ async fn retention(
             None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
         },
     )?;
-    Ok(PrettyJson(output))
+    Ok(PrettyJson(output).into_response())
 }
 
 /// Query string of `GET /api/v1/gc/derivable`.
@@ -8322,7 +8362,6 @@ mod tests {
         let one: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(one["models"].as_array().unwrap().len(), 1);
         assert_eq!(one["models"][0]["configured_days"], 90);
-
         // /gc/derivable
         let resp = reqwest::get(format!("{base}/api/v1/gc/derivable"))
             .await
@@ -8855,6 +8894,60 @@ mod tests {
         for (s, e) in served_stale.iter().zip(&expected_stale) {
             assert!((s - e).abs() <= 5, "staleness drifted: {s} vs {e}");
         }
+    }
+
+    /// `GET /retention?drift=true`: only models that declare a policy, probed
+    /// on request, never cached. DuckDB has no probe, so `warehouse_days`
+    /// stays absent. A missing database file is `409`, not created.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn retention_drift_reads_on_request_and_never_creates_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root, config, _state_path) = pure_routes_fixture(dir.path());
+        // The fixture's relative `x.duckdb` resolves against the process
+        // working directory; pin it inside the temp project.
+        let database = root.join("x.duckdb");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace(
+                "path = \"x.duckdb\"",
+                &format!("path = \"{}\"", database.display()),
+            ),
+        )
+        .unwrap();
+        wait_compiled(&state).await;
+        let base = spawn_router(state).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409, "a missing database is not created");
+        assert!(!database.exists());
+
+        {
+            use rocky_core::traits::WarehouseAdapter;
+            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&database)
+                .unwrap()
+                .execute_statement("SELECT 1")
+                .await
+                .unwrap();
+        }
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let drift: serde_json::Value = resp.json().await.unwrap();
+        let rows = drift["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{drift}");
+        assert_eq!(rows[0]["model"], "raw_orders");
+        assert_eq!(rows[0]["configured_days"], 90);
+        assert!(rows[0].get("warehouse_days").is_none());
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true&model=no_such"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
     }
 
     /// A project whose pipeline names a REMOTE adapter, so the samples route's

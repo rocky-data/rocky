@@ -1717,14 +1717,21 @@ fn route_table() -> Vec<Route> {
             operation_id: "getRetention",
             tag: "project",
             summary: "Declared retention per model",
-            description: "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It never probes the warehouse.",
+            description: "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It probes no warehouse unless `drift=true`. With `drift=true` it is `rocky retention-status --drift --output json`: only the models that declare a policy, each read back from the warehouse. A remote adapter then requires the `X-Rocky-Allow-Warehouse: true` header, one warehouse read runs at a time, it is bounded by 30 seconds, and the response carries `Cache-Control: no-store`.",
             path_params: &[],
-            query_params: &[QueryParam {
-                name: "model",
-                description: "Report this model only.",
-                allowed: &[],
-            }],
-            header_params: &[],
+            query_params: &[
+                QueryParam {
+                    name: "model",
+                    description: "Report this model only.",
+                    allowed: &[],
+                },
+                QueryParam {
+                    name: "drift",
+                    description: "Read each declared retention back from the warehouse. Default: false.",
+                    allowed: &["true", "false"],
+                },
+            ],
+            header_params: &["X-Rocky-Allow-Warehouse"],
             request_body: None,
             responses: &[
                 Resp {
@@ -1735,6 +1742,16 @@ fn route_table() -> Vec<Route> {
                 Resp {
                     status: "404",
                     description: "`model` names no model of the project.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "403",
+                    description: "`drift=true`, an adapter the call can query is remote and the request carried no `X-Rocky-Allow-Warehouse: true` header.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "504",
+                    description: "`drift=true` and the read did not finish within 30 seconds. No partial result is returned.",
                     body: Body::Component("ErrorEnvelope"),
                 },
                 BAD_QUERY,

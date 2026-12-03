@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **serve:** `GET /api/v1/retention?drift=true` reads each declared retention back from the warehouse, like `rocky retention-status --drift` (#2861). It runs only on that request, lists only models that declare a policy, and needs `X-Rocky-Allow-Warehouse: true` on a remote adapter. One warehouse read runs at a time, it stops at 30 seconds (`504 retention_timeout`), and the response is `Cache-Control: no-store`. Without `drift` the route probes no warehouse, as before. The JSON shape is unchanged. Tested against DuckDB and a mock gate, not a live warehouse.
+
 ### Fixed
 
 - Databricks, Snowflake and BigQuery remember an earlier submit attempt whose outcome was unknown (#2816). Each connector returned only its last attempt's error. A `5xx` or a lost response followed by a `429`, `401`, failed connect or failed statement read as "did not apply", so `table_retries` ran the copy again, under a new idempotency key where the adapter has one. The error now keeps the last answer's text and adds `(an earlier attempt of this submit may have been accepted)`. For a copy's write, `failure_kind` is `unknown` and the table is not run again. Reads, existence checks, the circuit breaker and the connector's own retries judge the last answer as before. A `429` or `401` with no earlier unknown attempt behaves as before. Trino does not send a submit again. Tested against mocks, not a live warehouse.

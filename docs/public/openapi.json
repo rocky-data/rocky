@@ -32453,13 +32453,35 @@
     },
     "/api/v1/retention": {
       "get": {
-        "description": "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It never probes the warehouse.",
+        "description": "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It probes no warehouse unless `drift=true`. With `drift=true` it is `rocky retention-status --drift --output json`: only the models that declare a policy, each read back from the warehouse. A remote adapter then requires the `X-Rocky-Allow-Warehouse: true` header, one warehouse read runs at a time, it is bounded by 30 seconds, and the response carries `Cache-Control: no-store`.",
         "operationId": "getRetention",
         "parameters": [
           {
             "description": "Report this model only.",
             "in": "query",
             "name": "model",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read each declared retention back from the warehouse. Default: false.",
+            "in": "query",
+            "name": "drift",
+            "required": false,
+            "schema": {
+              "enum": [
+                "true",
+                "false"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "in": "header",
+            "name": "X-Rocky-Allow-Warehouse",
             "required": false,
             "schema": {
               "type": "string"
@@ -32487,6 +32509,16 @@
             },
             "description": "A query parameter is not one of its documented values, or the subject is longer than 512 bytes."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "`drift=true`, an adapter the call can query is remote and the request carried no `X-Rocky-Allow-Warehouse: true` header."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -32506,6 +32538,16 @@
               }
             },
             "description": "The engine has no compile result yet, or the state store is locked by a running job (retryable)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "`drift=true` and the read did not finish within 30 seconds. No partial result is returned."
           }
         },
         "summary": "Declared retention per model",
