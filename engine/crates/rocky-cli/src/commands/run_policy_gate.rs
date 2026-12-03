@@ -392,7 +392,7 @@ pub(crate) fn enforce_replication_targets(
     targets: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
-    refused_rows: &mut Vec<PolicyDecisionRecord>,
+    gate_rows: &mut Vec<PolicyDecisionRecord>,
 ) -> Result<()> {
     let Some(gate) = gate.filter(|g| g.applies(cfg)) else {
         return Ok(());
@@ -422,7 +422,7 @@ pub(crate) fn enforce_replication_targets(
         &mut recorded,
     );
     let outcome = enforce(verdict, &plan_id, branch);
-    refused_rows.append(&mut recorded);
+    gate_rows.append(&mut recorded);
     outcome
 }
 

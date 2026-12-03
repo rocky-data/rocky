@@ -2150,14 +2150,14 @@ pub async fn evaluate_apply_policy_durable(
 /// early (a refusal, or a later error after an allow) abandons its state
 /// session without an upload. The next download would then
 /// drop the rows. This publishes ONLY those rows through the ledger seam, so
-/// nothing else from the refused run's local file reaches the remote. The rows
+/// nothing else from the run's local file reaches the remote. The rows
 /// are written verbatim: the gate is not re-evaluated, because the run was
 /// already decided on these verdicts.
 ///
 /// No-op for the Local backend or an empty `rows`. `suppressed` is the run
 /// session's upload suppression; a suppressed session publishes nothing.
 ///
-/// Best effort: the caller's refusal is the error that surfaces, so every
+/// Best effort: the caller's error is the one that surfaces, so every
 /// failure here is logged at `error`. Call it only after the run dropped its
 /// state store and consumed its session: the seam replaces the local file.
 pub(crate) async fn publish_gate_rows(
@@ -2188,7 +2188,7 @@ pub(crate) async fn publish_gate_rows(
     let result = commit_remote_ledger_seam(
         cfg,
         state_path,
-        "the refused run's policy decision",
+        "the run's policy decision",
         move |fresh_store, _fresh_base| {
             let rows = seam_rows.clone();
             Box::pin(async move {
@@ -2219,7 +2219,7 @@ pub(crate) async fn publish_gate_rows(
             target: "rocky::policy",
             plan_id,
             error = %format!("{restore:#}"),
-            "could not write the refused run's policy decision rows back to the local state file"
+            "could not write the run's policy decision rows back to the local state file"
         );
     }
 }
@@ -4267,7 +4267,7 @@ impl GovernedRunContext<'_> {
         ledger: &StateStore,
         cfg: &rocky_core::config::RockyConfig,
         marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
-        refused_rows: &mut Vec<PolicyDecisionRecord>,
+        gate_rows: &mut Vec<PolicyDecisionRecord>,
     ) -> Result<()> {
         if target_names.is_empty() {
             return Ok(());
@@ -4302,7 +4302,7 @@ impl GovernedRunContext<'_> {
         // Every verdict hands its rows back (#2833): an allowed run that fails
         // early owes the ledger them as much as a refused one.
         let verdict = apply_policy_gate(self.root, self.plan_id, gate);
-        refused_rows.append(&mut recorded);
+        gate_rows.append(&mut recorded);
         verdict?;
 
         // Replication targets are discovered too late for the outer apply gate
