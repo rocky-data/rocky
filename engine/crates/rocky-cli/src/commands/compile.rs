@@ -1619,6 +1619,24 @@ pub fn compile_output_scoped(
         // refusal (#2618).
         compile::ParseFailures::RefuseProject,
     )?;
+    let mut output = output;
+    // A whole-project read skips a pipeline whose models folder is missing.
+    // `rocky run` fails on it, so say so as the server's own compile does
+    // (`W014`). A pipeline with `allow_empty_models = true` stays silent.
+    if scope == ModelScope::WholeProject {
+        let config_file_path = config_path.unwrap_or_else(|| Path::new("rocky.toml"));
+        if let Some(project) = rocky_config::load_optional_project_config(config_path)? {
+            let missing =
+                crate::models_loader::missing_transformation_roots(config_file_path, &project)?;
+            output
+                .diagnostics
+                .extend(crate::models_loader::missing_models_dir_diagnostics(
+                    &project,
+                    &missing,
+                    "this compile read none of its models",
+                ));
+        }
+    }
     Ok(output)
 }
 

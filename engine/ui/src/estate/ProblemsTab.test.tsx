@@ -58,8 +58,26 @@ describe("ProblemsTab", () => {
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveTextContent("E001");
-    expect(screen.getByText("rocky lint --fix", { selector: "code" })).toBeInTheDocument();
+    expect(screen.getByText("rocky lint --fix models/a.sql", { selector: "code" })).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("1 error and 2 warnings.");
+  });
+
+  it("names every fixable file, quoting one that needs it", async () => {
+    const lint = {
+      ...LINT,
+      findings: [
+        ...LINT.findings,
+        { ...LINT.findings[0], file: "reporting/b.sql" },
+        { ...LINT.findings[0], file: "reporting/b.sql", line: 9 },
+        { ...LINT.findings[0], file: "my models/c.sql" },
+        { ...LINT.findings[0], file: "reporting/d.sql", fixable: false },
+      ],
+    } as unknown as LintOutput;
+    render(<ProblemsTab loadCompile={async () => COMPILE} loadLint={async () => lint} />);
+    await screen.findByRole("region", { name: "Problems" });
+    expect(
+      screen.getByText("rocky lint --fix models/a.sql reporting/b.sql 'my models/c.sql'", { selector: "code" }),
+    ).toBeInTheDocument();
   });
 
   it("filters by source and severity", async () => {

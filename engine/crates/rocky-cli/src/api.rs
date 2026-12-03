@@ -1534,7 +1534,28 @@ async fn compile_status(
     .await?
     .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
 
+    // Project-relative file paths, as `GET /api/v1/lint` gives them. A config
+    // named by an absolute path makes the compiler's paths absolute.
+    let mut output = output;
+    if let Ok(root) = std::path::absolute(served_project_root(&state)) {
+        for diagnostic in &mut output.diagnostics {
+            if let Some(span) = diagnostic.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+    }
+
     Ok(PrettyJson(output))
+}
+
+/// `file` relative to `root`, with `./` taken off, when it lies under `root`.
+/// A relative `file` is read against the working directory.
+fn project_relative(file: &str, root: &std::path::Path) -> Option<String> {
+    let absolute = std::path::absolute(file).ok()?;
+    let relative = absolute.strip_prefix(root).ok()?;
+    Some(relative.to_string_lossy().into_owned())
 }
 
 /// `POST /api/v1/compile` — recompile in place.
@@ -11003,20 +11024,28 @@ mod tests {
         let api = resp.text().await.unwrap();
 
         let state_path = state_path_for(&state);
-        let reference = reference_bytes(
-            &compile_output(
-                None,
-                &state_path,
-                &simple_project_models(),
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-            )
-            .unwrap(),
-        );
+        let mut reference_output = compile_output(
+            None,
+            &state_path,
+            &simple_project_models(),
+            None,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        // The route gives project-relative file paths; the CLI does not.
+        let root = std::path::absolute(served_project_root(&state)).unwrap();
+        for d in &mut reference_output.diagnostics {
+            if let Some(span) = d.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+        let reference = reference_bytes(&reference_output);
 
         // `compile_timings` is wall-clock and inherently non-deterministic;
         // drop that top-level object from both texts, then require
@@ -11204,6 +11233,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rpt.status(), 404);
+    }
+
+    /// A pipeline whose models folder is missing: `GET /api/v1/compile` gives
+    /// the `W014` warning the server's own compile gives, so the Problems tab
+    /// does not show green for a project `rocky run` refuses (#2860).
+    #[tokio::test]
+    async fn the_compile_route_warns_about_a_missing_pipeline_folder() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w014: Vec<_> = out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "W014")
+            .collect();
+        assert_eq!(w014.len(), 1, "{out}");
+        assert!(
+            w014[0]["message"].as_str().unwrap().contains("reporting"),
+            "{out}"
+        );
+        assert_eq!(out["has_errors"], false, "{out}");
+    }
+
+    /// `allow_empty_models = true` says the empty pipeline is on purpose: no
+    /// warning, so the tab can be green.
+    #[tokio::test]
+    async fn the_compile_route_is_silent_for_an_allowed_empty_pipeline() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let toml = std::fs::read_to_string(&config_path).unwrap().replace(
+            "models = \"reporting/**\"\n",
+            "models = \"reporting/**\"\nallow_empty_models = true\n",
+        );
+        assert!(toml.contains("allow_empty_models"), "{toml}");
+        std::fs::write(&config_path, toml).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    /// With an explicit `--models`, `GET /api/v1/compile` reads only that
+    /// folder, and does not warn about another pipeline's missing folder.
+    #[tokio::test]
+    async fn the_compile_route_reads_only_an_explicit_models_dir() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = ServerState::with_auth_and_webhook(
+            dir.path().join("models"),
+            true, // `serve --models models`
+            None,
+            Some(config_path),
+            None,
+            Vec::new(),
+            Some(state_path),
+            None,
+            None,
+            None,
+            rocky_server::state::SettingsSnapshot::default(),
+        );
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn project_relative_strips_the_project_root() {
+        let root = std::path::Path::new("/p/proj");
+        assert_eq!(
+            project_relative("/p/proj/models/a.sql", root).as_deref(),
+            Some("models/a.sql")
+        );
+        assert_eq!(project_relative("/elsewhere/a.sql", root), None);
     }
 
     /// The union applies each pipeline's `models` glob, as the DAG does: a

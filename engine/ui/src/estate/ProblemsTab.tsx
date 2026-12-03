@@ -34,6 +34,12 @@ export interface Problem {
 const SEVERITY_RANK: Record<Severity, number> = { error: 0, warning: 1, info: 2 };
 const SEVERITY_TONE: Record<Severity, DataTone> = { error: "fail", warning: "warn", info: "none" };
 
+/** `rocky lint --fix` with the files to fix, each quoted when it needs it. */
+function fixCommand(files: string[]): string {
+  const quote = (f: string) => (/^[\w@%+=:,./-]+$/.test(f) ? f : `'${f.replace(/'/g, "'\\''")}'`);
+  return ["rocky lint --fix", ...files.map(quote)].join(" ");
+}
+
 function compileProblems(output: CompileOutput): Problem[] {
   return output.diagnostics.map((d) => ({
     source: "compile",
@@ -153,6 +159,9 @@ export function ProblemsTab({
   const shown = filterProblems(all, severity, source);
   const fixable = all.filter((p) => p.fixable).length;
   const skipped = lint.kind === "ready" ? lint.value.ast_rules_skipped : [];
+  // `rocky lint --fix` with no path reads only `models/`, so the command names
+  // each fixable file.
+  const fixFiles = lint.kind === "ready" ? [...new Set(lint.value.findings.filter((f) => f.fixable).map((f) => f.file))] : [];
   const sentence = verdict(compileList, lintList, skipped);
 
   return (
@@ -186,7 +195,7 @@ export function ProblemsTab({
           <p className="text-sm text-ink-2">
             {plural(fixable, "finding is", "findings are")} fixable. This page changes no file. In a terminal:
           </p>
-          <CommandBlock command="rocky lint --fix" />
+          <CommandBlock command={fixCommand(fixFiles)} />
         </div>
       )}
 
