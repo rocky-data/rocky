@@ -85,11 +85,14 @@ function count(problems: Problem[], severity: Severity): number {
 
 /**
  * The status sentence. A source that was not read is named, never counted as
- * zero: with one source unread the sentence says what was read and what was not.
+ * zero: with one source unread the sentence says what was read and what was
+ * not. Files the style rules skipped (their SQL did not parse) count as not
+ * read too, so they keep the sentence off the green tone.
  */
 export function verdict(
   compile: Problem[] | null,
   lint: Problem[] | null,
+  skipped: string[] = [],
 ): { tone: DataTone; words: string } {
   const read = [...(compile ?? []), ...(lint ?? [])];
   const unread = [compile === null ? "compile diagnostics" : null, lint === null ? "lint findings" : null].filter(
@@ -101,17 +104,21 @@ export function verdict(
   const errors = count(read, "error");
   const warnings = count(read, "warning");
   const infos = count(read, "info");
-  const tail = unread.length > 0 ? ` Not read: ${unread.join(" and ")}.` : "";
+  const tail =
+    (unread.length > 0 ? ` Not read: ${unread.join(" and ")}.` : "") +
+    (skipped.length > 0
+      ? ` The style rules did not run on ${plural(skipped.length, "file", "files")} that did not parse.`
+      : "");
   if (errors > 0) {
     const also = warnings > 0 ? ` and ${plural(warnings, "warning", "warnings")}` : "";
-    return { tone: "fail", words: `${plural(errors, "error", "errors")}${also} to fix.${tail}` };
+    return { tone: "fail", words: `${plural(errors, "error", "errors")}${also}.${tail}` };
   }
   if (warnings > 0) return { tone: "warn", words: `${plural(warnings, "warning", "warnings")}, no errors.${tail}` };
-  if (unread.length > 0) {
-    return { tone: "none", words: `No problems in what was read.${tail}` };
+  const notes = infos > 0 ? ` ${plural(infos, "note", "notes")}.` : "";
+  if (unread.length > 0 || skipped.length > 0) {
+    return { tone: "none", words: `No errors or warnings in what was read.${notes}${tail}` };
   }
-  if (infos > 0) return { tone: "ok", words: `No errors or warnings. ${plural(infos, "note", "notes")}.` };
-  return { tone: "ok", words: "No errors or warnings." };
+  return { tone: "ok", words: `No errors or warnings.${notes}` };
 }
 
 function asProblems<T>(resource: Resource<T>, convert: (value: T) => Problem[]): Problem[] | null {
@@ -145,21 +152,34 @@ export function ProblemsTab({
   const all = sortProblems([...(compileList ?? []), ...(lintList ?? [])]);
   const shown = filterProblems(all, severity, source);
   const fixable = all.filter((p) => p.fixable).length;
+  const skipped = lint.kind === "ready" ? lint.value.ast_rules_skipped : [];
+  const sentence = verdict(compileList, lintList, skipped);
 
   return (
     <div className="space-y-5">
       {loading ? (
         <p className="text-sm text-muted">Reading the compile diagnostics and the lint findings…</p>
       ) : (
-        <StatusSentence tone={verdict(compileList, lintList).tone}>
-          <strong className="font-semibold">{verdict(compileList, lintList).words}</strong>
+        <StatusSentence tone={sentence.tone}>
+          <strong className="font-semibold">{sentence.words}</strong>
         </StatusSentence>
       )}
 
       {compile.kind !== "loading" && compile.kind !== "ready" && (
-        <NotRead resource={compile} what="the compile diagnostics" />
+        <NotRead resource={compile} what="the compile result" />
       )}
-      {lint.kind !== "loading" && lint.kind !== "ready" && <NotRead resource={lint} what="the lint findings" />}
+      {lint.kind !== "loading" && lint.kind !== "ready" && <NotRead resource={lint} what="the lint result" />}
+
+      {skipped.length > 0 && (
+        <div role="note" className="max-w-xl space-y-1 text-sm text-ink-2">
+          <p>The style rules S001, S003 and S004 did not run on these files, because their SQL did not parse:</p>
+          <ul className="list-disc pl-5 font-mono text-xs break-all">
+            {skipped.map((file) => (
+              <li key={file}>{file}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {fixable > 0 && (
         <div className="max-w-xl space-y-1">
@@ -239,7 +259,7 @@ export function ProblemsTab({
         </div>
       )}
 
-      {!loading && all.length === 0 && compileList !== null && lintList !== null && (
+      {!loading && all.length === 0 && compileList !== null && lintList !== null && skipped.length === 0 && (
         <p className="text-sm text-muted">The compiler and the linter reported nothing.</p>
       )}
     </div>

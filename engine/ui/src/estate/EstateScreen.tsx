@@ -24,7 +24,7 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
-import { modelFromSearch, navigateTo, pathForLane, useSubpath } from "../router";
+import { modelFromSearch, navigateTo, pathForLane, useSegments } from "../router";
 import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab";
 import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
@@ -78,7 +78,7 @@ export const PROJECT_TABS = [
   { id: "problems", label: "Problems", path: pathForLane("estate", "problems") },
 ] as const;
 
-/** `/ui/estate/problems` is Problems; the bare lane, or anything else, is Overview. */
+/** `/ui/estate/problems` is Problems; the bare lane, or any other segment, is Overview. */
 export function projectTabFromSegment(segment: string | null): "overview" | "problems" {
   return segment === "problems" ? "problems" : "overview";
 }
@@ -93,7 +93,8 @@ function ProjectTabs({ tab }: { tab: "overview" | "problems" }) {
           aria-current={entry.id === tab ? "page" : undefined}
           onClick={(event) => {
             event.preventDefault();
-            navigateTo(entry.path);
+            // Already here: a push would add a history entry and drop `?model=`.
+            if (entry.id !== tab) navigateTo(entry.path);
           }}
           className={
             entry.id === tab
@@ -118,7 +119,10 @@ export function EstateScreen({
   loadLint,
   ...overview
 }: Parameters<typeof EstateOverview>[0] & { loadCompile?: CompileLoader; loadLint?: LintLoader }) {
-  const tab = projectTabFromSegment(useSubpath());
+  const segments = useSegments();
+  // Only the estate lane has these tabs: `/ui/nope/problems` is the estate by
+  // the lane rule, and it is Overview.
+  const tab = projectTabFromSegment(segments[0] === "estate" ? (segments[1] ?? null) : null);
   if (tab === "problems") {
     return (
       <div className="space-y-4">

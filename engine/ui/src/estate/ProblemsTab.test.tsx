@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { CompileOutput } from "@rocky-types/compile";
 import type { LintOutput } from "@rocky-types/lint";
 import { ApiError } from "../api";
+import { projectTabFromSegment } from "./EstateScreen";
 import { ProblemsTab, filterProblems, sortProblems, verdict, type Problem } from "./ProblemsTab";
 
 const COMPILE = {
@@ -58,7 +59,7 @@ describe("ProblemsTab", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveTextContent("E001");
     expect(screen.getByText("rocky lint --fix", { selector: "code" })).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("1 error and 2 warnings to fix.");
+    expect(screen.getByRole("status")).toHaveTextContent("1 error and 2 warnings.");
   });
 
   it("filters by source and severity", async () => {
@@ -75,6 +76,63 @@ describe("ProblemsTab", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("503");
     expect(screen.getByRole("status")).toHaveTextContent("Not read: compile diagnostics.");
     expect(screen.getByRole("status")).not.toHaveTextContent("No errors or warnings");
+  });
+});
+
+const CLEAN_COMPILE = { ...COMPILE, has_errors: false, diagnostics: [] } as unknown as CompileOutput;
+const CLEAN_LINT = { ...LINT, counts: { error: 0, warning: 0, info: 0 }, findings: [] } as unknown as LintOutput;
+
+describe("ProblemsTab, what it must not hide", () => {
+  it("is green only when both sources are read and clean", async () => {
+    render(<ProblemsTab loadCompile={async () => CLEAN_COMPILE} loadLint={async () => CLEAN_LINT} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("No errors or warnings.");
+    expect(screen.getByText("The compiler and the linter reported nothing.")).toBeInTheDocument();
+  });
+
+  it("is not green with one source unread and the other clean", async () => {
+    render(<ProblemsTab loadCompile={refused} loadLint={async () => CLEAN_LINT} />);
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("No errors or warnings in what was read.");
+    expect(status).toHaveTextContent("Not read: compile diagnostics.");
+    expect(status.className).not.toMatch(/ok/);
+    expect(screen.queryByText("The compiler and the linter reported nothing.")).not.toBeInTheDocument();
+  });
+
+  it("names the files the style rules skipped and is not green", async () => {
+    const skipped = { ...CLEAN_LINT, ast_rules_skipped: ["models/a.sql"] } as unknown as LintOutput;
+    render(<ProblemsTab loadCompile={async () => CLEAN_COMPILE} loadLint={async () => skipped} />);
+    const status = await screen.findByRole("status");
+    expect(status).not.toHaveTextContent(/^No errors or warnings\.$/);
+    expect(status).toHaveTextContent("did not run on 1 file");
+    expect(screen.getByRole("note")).toHaveTextContent("models/a.sql");
+    expect(screen.queryByText("The compiler and the linter reported nothing.")).not.toBeInTheDocument();
+  });
+
+  it("counts a note and a read-only source without saying nothing was found", () => {
+    const info: Problem = {
+      source: "compile", severity: "info", code: "I003", message: "m", location: null, model: null, advice: null, fixable: false,
+    };
+    const words = verdict([info], null).words;
+    expect(words).toContain("No errors or warnings in what was read.");
+    expect(words).toContain("1 note");
+    expect(words).toContain("Not read: lint findings.");
+    expect(verdict([info], null).tone).toBe("none");
+  });
+
+  it("shows a grey dash where the compiler gave no location", async () => {
+    render(<ProblemsTab loadCompile={async () => COMPILE} loadLint={async () => CLEAN_LINT} />);
+    const table = await screen.findByRole("region", { name: "Problems" });
+    const warning = within(table).getAllByRole("row").find((row) => row.textContent?.includes("W001"))!;
+    expect(warning).toHaveTextContent("-");
+    expect(warning).not.toHaveTextContent("models/");
+  });
+});
+
+describe("the Problems address", () => {
+  it("opens Problems only on its own segment", () => {
+    expect(projectTabFromSegment("problems")).toBe("problems");
+    expect(projectTabFromSegment(null)).toBe("overview");
+    expect(projectTabFromSegment("other")).toBe("overview");
   });
 });
 

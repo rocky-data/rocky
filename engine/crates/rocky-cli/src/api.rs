@@ -112,8 +112,9 @@ use crate::commands::{
     policy_show_remote_backend, policy_show_unconsulted_ledger, read_policy_show_ledger,
 };
 use crate::commands::{
-    ScheduleStatusError, column_lineage_output, compile_output, dag_output, history_runs_output,
-    lineage_output, metrics_output, model_history_output, schedule_status_output, schemas_hash,
+    ScheduleStatusError, column_lineage_output, compile_output_scoped, dag_output,
+    history_runs_output, lineage_output, metrics_output, model_history_output,
+    schedule_status_output, schemas_hash,
 };
 use crate::output::{
     AuditForOutput, AuditOutput, AuditScorecardOutput, BranchListOutput, BriefOutput,
@@ -1507,12 +1508,21 @@ async fn compile_status(
     let models_dir = state.models_dir.clone();
     let contracts_dir = state.contracts_dir.clone();
     let state_path = state_path_for(&state);
+    // No `--models`: every transformation pipeline's folder, as the server's
+    // own compile and `GET /api/v1/lint` read them. One folder would let a
+    // clean `models/` hide an error in another pipeline's folder.
+    let scope = if state.models_dir_is_explicit {
+        crate::commands::ModelScope::Dir
+    } else {
+        crate::commands::ModelScope::WholeProject
+    };
 
     let output = store_read(&state, move || {
-        compile_output(
+        compile_output_scoped(
             config_path.as_deref(),
             &state_path,
             &models_dir,
+            scope,
             contracts_dir.as_deref(),
             None,  // model_filter
             false, // do_expand_macros
@@ -6284,6 +6294,7 @@ async fn list_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::compile_output;
     use std::io::Write;
     use std::path::PathBuf;
     use tower::ServiceExt;
@@ -8557,6 +8568,46 @@ mod tests {
         let err: ErrorEnvelope = resp.json().await.unwrap();
         assert_eq!(err.code, "config_invalid");
         assert!(!err.message.contains(&cwd), "{}", err.message);
+    }
+
+    /// `GET /api/v1/compile` reads every transformation pipeline's folder
+    /// when no `--models` was named, like the server's own compile and
+    /// `GET /api/v1/lint`. One folder alone would let a clean `models/` hide
+    /// an error in the second pipeline's folder (#2860).
+    #[tokio::test]
+    async fn compile_route_covers_every_pipeline_folder() {
+        let rel = RelativeDir::new();
+        let (config, models, state_path) = pipelines_project(&rel.0, true);
+        let state = pinned_server(models, config, &state_path);
+        wait_compiled(&state).await;
+        let served = state
+            .compile_result
+            .read()
+            .await
+            .as_ref()
+            .map(|r| r.project.models.len())
+            .unwrap();
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let out: serde_json::Value = resp.json().await.unwrap();
+        let models = out["models"].as_u64().unwrap() as usize;
+        assert_eq!(models, served, "{out}");
+        // `other/` holds `extra`; `models/` alone would miss it.
+        let only_models_dir = std::fs::read_dir(state.models_dir.clone())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "sql")
+            })
+            .count();
+        assert!(models > only_models_dir, "{models} vs {only_models_dir}");
     }
 
     /// With no `rocky.toml` the routes answer as the CLI does: the catalog

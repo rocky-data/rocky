@@ -1559,11 +1559,41 @@ pub fn compile_output(
     with_seed: bool,
     cache_ttl_override: Option<u64>,
 ) -> Result<CompileOutput> {
-    let (output, _text_data) = compile_inner(
+    compile_output_scoped(
         config_path,
         state_path,
         models_dir,
         ModelScope::Dir,
+        contracts_dir,
+        model_filter,
+        do_expand_macros,
+        target_dialect,
+        with_seed,
+        cache_ttl_override,
+    )
+}
+
+/// [`compile_output`] with a [`ModelScope`]: `GET /api/v1/compile` passes
+/// [`ModelScope::WholeProject`] when no `--models` was named, so it reads the
+/// same models the server compiled and the lint route reads.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_output_scoped(
+    config_path: Option<&Path>,
+    state_path: &Path,
+    models_dir: &Path,
+    scope: ModelScope,
+    contracts_dir: Option<&Path>,
+    model_filter: Option<&str>,
+    do_expand_macros: bool,
+    target_dialect: Option<Dialect>,
+    with_seed: bool,
+    cache_ttl_override: Option<u64>,
+) -> Result<CompileOutput> {
+    let (output, _text_data) = compile_inner(
+        config_path,
+        state_path,
+        models_dir,
+        scope,
         contracts_dir,
         model_filter,
         do_expand_macros,
