@@ -24,7 +24,8 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
-import { modelFromSearch } from "../router";
+import { modelFromSearch, navigateTo, pathForLane, useSubpath } from "../router";
+import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab";
 import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
@@ -72,18 +73,78 @@ export const LEDGER_REFRESH_MS = 30_000;
  */
 export const COMPILE_RECHECK_MS = 5_000;
 
+export const PROJECT_TABS = [
+  { id: "overview", label: "Overview", path: pathForLane("estate") },
+  { id: "problems", label: "Problems", path: pathForLane("estate", "problems") },
+] as const;
+
+/** `/ui/estate/problems` is Problems; the bare lane, or anything else, is Overview. */
+export function projectTabFromSegment(segment: string | null): "overview" | "problems" {
+  return segment === "problems" ? "problems" : "overview";
+}
+
+function ProjectTabs({ tab }: { tab: "overview" | "problems" }) {
+  return (
+    <nav aria-label="Project screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
+      {PROJECT_TABS.map((entry) => (
+        <a
+          key={entry.id}
+          href={entry.path}
+          aria-current={entry.id === tab ? "page" : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            navigateTo(entry.path);
+          }}
+          className={
+            entry.id === tab
+              ? "-mb-px border-b-2 border-ink pb-2 font-medium text-ink"
+              : "pb-2 text-ink-2 hover:text-ink"
+          }
+        >
+          {entry.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+/**
+ * Project: the Overview (the DAG, the runs list, the schedule status) and
+ * Problems (compile diagnostics and lint findings). Each tab is mounted only
+ * while it is open, so Problems reads its routes on its tab, once.
+ */
+export function EstateScreen({
+  loadCompile,
+  loadLint,
+  ...overview
+}: Parameters<typeof EstateOverview>[0] & { loadCompile?: CompileLoader; loadLint?: LintLoader }) {
+  const tab = projectTabFromSegment(useSubpath());
+  if (tab === "problems") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="What the compiler and the linter found in its models." />
+        <ProjectTabs tab={tab} />
+        <ProblemsTab loadCompile={loadCompile} loadLint={loadLint} />
+      </div>
+    );
+  }
+  return <EstateOverview {...overview} tabs={<ProjectTabs tab={tab} />} />;
+}
+
 /**
  * The estate: the DAG, the runs list, the schedule status. Each panel owns
  * its producer's state, so one refused route shows its envelope while the
  * others render.
  */
-export function EstateScreen({
+function EstateOverview({
   loaders = defaultLoaders,
   jobs,
   refreshMs = LEDGER_REFRESH_MS,
   recheckMs = COMPILE_RECHECK_MS,
   now,
+  tabs,
 }: {
+  tabs?: ReactNode;
   loaders?: EstateLoaders;
   /** Where Run and Plan submit their jobs. Tests hand in a fake. */
   jobs?: JobClient;
@@ -189,6 +250,7 @@ export function EstateScreen({
           Refresh
         </button>
       </ScreenHeader>
+      {tabs}
 
       <Panel title="Overview" producer="GET /api/v1/project">
         <Loaded resource={project}>{(value) => <ProjectStrip project={value} now={now} />}</Loaded>
