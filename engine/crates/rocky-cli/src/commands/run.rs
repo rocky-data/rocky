@@ -143,6 +143,30 @@ fn classify_copy_error(
     classify_table_error(err)
 }
 
+/// Class, raw chain and user-facing message of a failed copy. The final drain,
+/// the inline drain and the `table_retries` arm all build a `TableError` from
+/// this one function, so the applied-write rule cannot be dropped from one of
+/// them. `frame_target` is `Some` where auth failures (401/403) are framed;
+/// the retry arm passes `None` and keeps the raw chain.
+fn describe_copy_failure(
+    err: &anyhow::Error,
+    task: Option<&TableTask>,
+    recovery_tables: &[WatermarkRecoveryTable],
+    frame_target: Option<&str>,
+) -> (CopyErrorClass, String, String) {
+    let class = classify_copy_error(err, task, recovery_tables);
+    let raw = format!("{err:#}");
+    let msg = match frame_target {
+        Some(target) => {
+            let framed = crate::output::frame_warehouse_anyhow_error(err, target)
+                .unwrap_or_else(|| raw.clone());
+            with_write_applied_note(err, framed)
+        }
+        None => raw.clone(),
+    };
+    (class, raw, msg)
+}
+
 /// Keep the [`CopyWriteApplied`] note in a framed error message. Auth framing
 /// (401/403) replaces the chain, and would hide that the write was applied.
 fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
@@ -187,8 +211,9 @@ fn settle_table_retries(
 }
 
 /// The task indices the `table_retries` arm runs again: every failed copy that
-/// has a task, except one whose statement may still run on the warehouse. A
-/// resubmit of that copy could apply it twice (#2768).
+/// has a task, except one whose statement may still run on the warehouse, or is
+/// known to have applied its write with no watermark recovery to see it. A
+/// resubmit of that copy could apply it twice (#2768, #2817).
 fn auto_retry_indices(table_errors: &[TableError]) -> Vec<usize> {
     table_errors
         .iter()
@@ -580,9 +605,10 @@ struct TableError {
     /// `circuit_breaker_recovery_timeout_secs`). Mirrors the
     /// source-side hint on `FailedSource.cooldown_seconds`.
     cooldown_seconds: Option<u64>,
-    /// The failed statement may still run on the warehouse, so the
-    /// `table_retries` arm skips this entry (see [`auto_retry_indices`]).
-    /// `false` for every entry no copy produced.
+    /// The failed statement may still run on the warehouse, or is known to have
+    /// applied its write (a [`CopyWriteApplied`] error with no watermark
+    /// recovery for the table, #2817). The `table_retries` arm skips this entry
+    /// (see [`auto_retry_indices`]). `false` for every entry no copy produced.
     may_still_run: bool,
 }
 
@@ -764,6 +790,12 @@ pub(crate) fn take_record_not_persisted(result: Result<()>) -> (Result<()>, Reco
     }
 }
 
+/// Added to the check-gate messages when a failed table's statement may still
+/// run or has applied (#2817): the gate advice says to re-run, and a re-run of
+/// that table can add the same rows twice.
+const GATED_STATEMENT_WARNING: &str = "; at least one failed table's statement may still be \
+     running, or has already applied its write: check that table before you run it again";
+
 #[derive(Debug)]
 pub struct PartialFailure {
     pub count: usize,
@@ -791,8 +823,15 @@ impl std::fmt::Display for PartialFailure {
                 "{} table(s) failed during parallel execution and this run also failed its \
                  check gate (run_id: {}); `--resume {}` re-copies only the failed table(s) and \
                  re-runs none of the checks that gated this run, so a resume cannot clear the \
-                 gate — fix the data and re-run the pipeline",
-                self.count, self.run_id, self.run_id
+                 gate — fix the data and re-run the pipeline{}",
+                self.count,
+                self.run_id,
+                self.run_id,
+                if self.statement_may_still_run {
+                    GATED_STATEMENT_WARNING
+                } else {
+                    ""
+                }
             );
         }
         if self.statement_may_still_run {
@@ -7684,17 +7723,29 @@ pub(crate) async fn run_with_direct_gate(
                 // variant is preserved on `TableError.failure_kind` and
                 // the optional engine-supplied cooldown hint
                 // (warehouse-side breaker trip) is captured.
-                let CopyErrorClass {
-                    failure_kind,
-                    cooldown_seconds,
-                    may_still_run,
-                } = classify_copy_error(&e, tables_to_process.get(idx), &recovery_tables);
+                let target = tables_to_process
+                    .get(idx)
+                    .map(|t| format!("{}.{}.{}", t.target_catalog, t.target_schema, t.target_table_name))
+                    .unwrap_or_default();
+                let (
+                    CopyErrorClass {
+                        failure_kind,
+                        cooldown_seconds,
+                        may_still_run,
+                    },
+                    raw,
+                    msg,
+                ) = describe_copy_failure(
+                    &e,
+                    tables_to_process.get(idx),
+                    &recovery_tables,
+                    Some(&target),
+                );
                 // The copy's own time and attempt, for its run record (#2470).
                 let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                     table: task.target_table_name.clone(),
                     attempts: vec![CopyFailure::attempt(&[], &e, copy_ms)],
                 });
-                let raw = format!("{e:#}");
                 if raw.contains("TABLE_OR_VIEW_NOT_FOUND") {
                     warn!(
                         table_index = idx,
@@ -7715,13 +7766,6 @@ pub(crate) async fn run_with_direct_gate(
                 // The raw status + body stays in the `warn!` below and in
                 // the structured `failure_kind`. Falls back to the raw
                 // chain for anything we don't recognise.
-                let target = tables_to_process
-                    .get(idx)
-                    .map(|t| format!("{}.{}.{}", t.target_catalog, t.target_schema, t.target_table_name))
-                    .unwrap_or_default();
-                let msg = crate::output::frame_warehouse_anyhow_error(&e, &target)
-                    .unwrap_or_else(|| raw.clone());
-                let msg = with_write_applied_note(&e, msg);
 
                 // Signal the adaptive throttle: rate limits reduce concurrency,
                 // other errors are treated as successes (they're permanent
@@ -8174,12 +8218,15 @@ pub(crate) async fn run_with_direct_gate(
                         info!(table = task.target_table_name.as_str(), "retry succeeded");
                     }
                     Err(e) => {
-                        let CopyErrorClass {
-                            failure_kind,
-                            cooldown_seconds,
-                            may_still_run,
-                        } = classify_copy_error(&e, Some(task), &recovery_tables);
-                        let msg = format!("{e:#}");
+                        let (
+                            CopyErrorClass {
+                                failure_kind,
+                                cooldown_seconds,
+                                may_still_run,
+                            },
+                            _,
+                            msg,
+                        ) = describe_copy_failure(&e, Some(task), &recovery_tables, None);
                         warn!(
                             table = task.target_table_name.as_str(),
                             error = msg,
@@ -9197,7 +9244,8 @@ pub(crate) async fn run_with_direct_gate(
             anyhow::bail!(
                 "{count} table(s) failed during parallel execution and this run also failed \
                  its check gate (run_id: {run_id}); a resume re-runs none of the checks that \
-                 gated this run — fix the data and re-run the pipeline"
+                 gated this run — fix the data and re-run the pipeline{}",
+                if may_still_run { GATED_STATEMENT_WARNING } else { "" }
             );
         }
         if may_still_run {
@@ -22012,21 +22060,29 @@ async fn process_completed_result(
             // Classify before stringification so the typed connector
             // variant is preserved on `TableError.failure_kind` (plus
             // the optional warehouse-breaker cooldown hint).
-            let CopyErrorClass {
-                failure_kind,
-                cooldown_seconds,
-                may_still_run,
-            } = classify_copy_error(
+            let table_key = tables_to_process
+                .get(idx)
+                .map(table_key)
+                .unwrap_or_default();
+            let (
+                CopyErrorClass {
+                    failure_kind,
+                    cooldown_seconds,
+                    may_still_run,
+                },
+                raw,
+                msg,
+            ) = describe_copy_failure(
                 &e,
                 tables_to_process.get(idx),
                 interrupt_flush.map_or(&[][..], |flush| flush.recovery_tables),
+                Some(&table_key),
             );
             // The copy's own time and attempt, for its run record (#2470).
             let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                 table: task.target_table_name.clone(),
                 attempts: vec![CopyFailure::attempt(&[], &e, copy_ms)],
             });
-            let raw = format!("{e:#}");
             if raw.contains("TABLE_OR_VIEW_NOT_FOUND") {
                 warn!(
                     table_index = idx,
@@ -22046,20 +22102,8 @@ async fn process_completed_result(
                 return DrainDecision::Continue;
             }
 
-            let table_key = tables_to_process
-                .get(idx)
-                .map(table_key)
-                .unwrap_or_default();
-
-            // Frame common warehouse auth failures (403/401) into an actionable
-            // message, exactly as the final drain does. Without this, a table
-            // that failed while the spawn loop was still spawning — which under
-            // the default `ConcurrencyMode::Adaptive` is most of them — reported
-            // the raw error chain where the same failure on the other path
-            // reported the framed one (#1724).
-            let msg = crate::output::frame_warehouse_anyhow_error(&e, &table_key)
-                .unwrap_or_else(|| raw.clone());
-            let msg = with_write_applied_note(&e, msg);
+            // `msg` is the framed message (401/403) plus the applied-write
+            // note, exactly as the final drain builds it (#1724).
 
             // Signal the adaptive throttle. Detected on the RAW chain, not on
             // `msg`: framing rewrites auth failures, and matching a rate limit
@@ -56930,6 +56974,17 @@ timestamp_column = "ts"
     /// the target's row count.
     #[cfg(feature = "duckdb")]
     async fn lost_answer_case(mode: LostAnswer) -> (TableError, u32, String) {
+        lost_answer_case_from(mode, false).await
+    }
+
+    /// [`lost_answer_case`], or, with `first_copy`, the same copy with no target
+    /// table and no stored watermark. The retry's own result is not checked
+    /// there: the case asserts only what the first failure is classified as.
+    #[cfg(feature = "duckdb")]
+    async fn lost_answer_case_from(
+        mode: LostAnswer,
+        first_copy: bool,
+    ) -> (TableError, u32, String) {
         use chrono::TimeZone;
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
@@ -56945,7 +57000,6 @@ timestamp_column = "ts"
                 (1, TIMESTAMP '2026-03-01 10:00:00'), \
                 (2, TIMESTAMP '2026-03-02 12:00:00'), \
                 (3, TIMESTAMP '2026-03-03 00:00:00')",
-            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
         ] {
             inner.execute_statement(sql).await.unwrap();
         }
@@ -56956,16 +57010,24 @@ timestamp_column = "ts"
             schema: "tgt".into(),
             table: "events".into(),
         };
-        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
-        state
-            .set_watermark(
-                &target.state_key(),
-                &WatermarkState {
-                    last_value: prior,
-                    updated_at: prior,
-                },
-            )
-            .unwrap();
+        if !first_copy {
+            inner
+                .execute_statement(
+                    "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+                )
+                .await
+                .unwrap();
+            let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+            state
+                .set_watermark(
+                    &target.state_key(),
+                    &WatermarkState {
+                        last_value: prior,
+                        updated_at: prior,
+                    },
+                )
+                .unwrap();
+        }
         let pipeline = parse_pipeline(
             r#"strategy = "incremental"
 timestamp_column = "ts"
@@ -57001,28 +57063,30 @@ timestamp_column = "ts"
         let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
             panic!("the injected 503 must fail the first copy");
         };
-        let class = classify_copy_error(&error, Some(&task), &[]);
+        let (class, _, message) = describe_copy_failure(&error, Some(&task), &[], None);
         let mut entry = copy_table_error("events");
         entry.task_index = Some(0);
-        entry.error = format!("{error:#}");
+        entry.error = message;
         entry.failure_kind = class.failure_kind;
         entry.cooldown_seconds = class.cooldown_seconds;
         entry.may_still_run = class.may_still_run;
 
         for idx in super::auto_retry_indices(std::slice::from_ref(&entry)) {
             assert_eq!(idx, 0);
-            retry_table_after_recovery(
+            let retried = retry_table_after_recovery(
                 &warehouse, &state, &pipeline, &task, None, false, false, false,
             )
-            .await
-            .unwrap();
+            .await;
+            if !first_copy {
+                retried.unwrap();
+            }
         }
         let inserts = warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst);
         let rows = inner
             .execute_query("SELECT COUNT(*) FROM tgt.events")
             .await
-            .unwrap();
-        let rows = rows.rows[0][0].as_str().unwrap_or_default().to_string();
+            .map(|rows| rows.rows[0][0].as_str().unwrap_or_default().to_string())
+            .unwrap_or_default();
         (entry, inserts, rows)
     }
 
@@ -57135,6 +57199,171 @@ timestamp_column = "ts"
         assert!(bare.may_still_run);
         assert_eq!(bare.failure_kind, FailureKind::Unknown);
         assert_eq!(bare.cooldown_seconds, None);
+    }
+
+    /// #2817: a first copy has no stored watermark, so nothing was appended
+    /// twice by a retry. The failure keeps its `transient` kind and is retried.
+    ///
+    /// Fails if the `prior_watermark.is_some()` condition becomes `true`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_after_a_first_copy_is_still_retried() {
+        let (entry, _, _) = lost_answer_case_from(LostAnswer::OnPostWriteRead, true).await;
+        assert!(!entry.may_still_run, "{}", entry.error);
+        assert_eq!(entry.failure_kind, FailureKind::Transient);
+        assert!(!entry.error.contains("was applied"), "{}", entry.error);
+    }
+
+    fn applied_error() -> anyhow::Error {
+        anyhow::Error::from(lost_503()).context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        })
+    }
+
+    fn events_recovery() -> Vec<WatermarkRecoveryTable> {
+        vec![WatermarkRecoveryTable {
+            source: TableRef {
+                catalog: String::new(),
+                schema: "src".into(),
+                table: "events".into(),
+            },
+            target: TableRef {
+                catalog: String::new(),
+                schema: "tgt".into(),
+                table: "events".into(),
+            },
+            timestamp_column: "ts".into(),
+            prior_watermark: None,
+        }]
+    }
+
+    /// #2817: the final drain, the inline drain and the `table_retries` arm all
+    /// build their error through `describe_copy_failure`. It keeps the rule at
+    /// each: unknown and not retried without recovery, retried with it, and the
+    /// applied note kept behind auth framing (401/403).
+    #[test]
+    fn every_copy_failure_site_applies_the_applied_write_rule() {
+        let task = planned_task("events");
+        let mut task = task;
+        task.target_catalog = String::new();
+        task.target_schema = "tgt".into();
+        task.target_table_name = "events".into();
+        for frame in [None, Some("tgt.events")] {
+            let (bare, _, msg) = describe_copy_failure(&applied_error(), Some(&task), &[], frame);
+            assert!(bare.may_still_run, "{frame:?}");
+            assert_eq!(bare.failure_kind, FailureKind::Unknown);
+            assert_eq!(bare.cooldown_seconds, None);
+            assert!(msg.contains("was applied"), "{msg}");
+            let (covered, _, _) =
+                describe_copy_failure(&applied_error(), Some(&task), &events_recovery(), frame);
+            assert!(!covered.may_still_run, "{frame:?}");
+            assert_eq!(covered.failure_kind, FailureKind::Transient);
+        }
+        let forbidden = anyhow::anyhow!("403 forbidden").context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        });
+        let (_, _, msg) = describe_copy_failure(&forbidden, Some(&task), &[], Some("tgt.events"));
+        assert!(msg.contains("was applied"), "{msg}");
+    }
+
+    /// #2817: a `CopyWriteApplied` error sent through `process_completed_result`
+    /// (the inline drain). Without a recovery entry it is `unknown` and not
+    /// retried; with one, it keeps the retried class.
+    #[tokio::test]
+    async fn the_inline_drain_does_not_retry_an_applied_write_without_recovery() {
+        for (with_recovery, may_still_run, kind) in [
+            (false, true, FailureKind::Unknown),
+            (true, false, FailureKind::Transient),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+            let mut task = planned_task("events");
+            task.target_catalog = String::new();
+            task.target_schema = "tgt".into();
+            task.target_table_name = "events".into();
+            let tasks = vec![task];
+            state
+                .init_run_progress(
+                    "run-1",
+                    &tasks.iter().map(table_key).collect::<Vec<_>>(),
+                    Some(&test_resume_scope("p1")),
+                )
+                .unwrap();
+            let semaphore = Semaphore::new(1);
+            let mut semaphore_capacity = 1;
+            let mut table_errors = Vec::new();
+            let mut total_completed = 0;
+            let hook_registry = HookRegistry::from_config(&Default::default());
+            let mut collected = CollectedRun::new();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let recovery = if with_recovery {
+                events_recovery()
+            } else {
+                Vec::new()
+            };
+            let flush = InterruptFlush {
+                cancel: &cancel,
+                recovery_tables: &recovery,
+                replacements: &[],
+            };
+
+            process_completed_result(
+                Ok((0, 0, Err(applied_error()))),
+                &tasks,
+                &None,
+                &semaphore,
+                &mut semaphore_capacity,
+                &mut collected.sinks(),
+                &TableHookContext {
+                    registry: &hook_registry,
+                    run_id: "run-1",
+                    pipeline_name: "p1",
+                },
+                &mut table_errors,
+                &state,
+                "run-1",
+                &mut total_completed,
+                &AbortPolicy {
+                    fail_fast: false,
+                    error_rate_abort_pct: 0,
+                },
+                Some(&flush),
+            )
+            .await;
+
+            assert_eq!(table_errors.len(), 1);
+            let entry = &table_errors[0];
+            assert_eq!(
+                entry.may_still_run, may_still_run,
+                "recovery={with_recovery}"
+            );
+            assert_eq!(entry.failure_kind, kind, "recovery={with_recovery}");
+            assert!(entry.error.contains("was applied"), "{}", entry.error);
+            assert_eq!(
+                super::auto_retry_indices(&table_errors).len(),
+                usize::from(with_recovery),
+                "only a recovery-covered table is retried"
+            );
+        }
+    }
+
+    /// #2817: a gated run whose failed table may have applied still tells the
+    /// operator to check the table, not only to re-run.
+    #[test]
+    fn the_check_gate_message_warns_about_an_applied_write() {
+        let failure = |statement_may_still_run| PartialFailure {
+            count: 1,
+            run_id: "r1".into(),
+            check_gate_failed: true,
+            statement_may_still_run,
+            custody: RecordCustody::Persisted,
+        };
+        assert!(
+            failure(true)
+                .to_string()
+                .contains("check that table before you run it again")
+        );
+        assert!(!failure(false).to_string().contains("check that table"));
     }
 
     /// #2817: auth framing replaces the chain, so the applied note is added back.
