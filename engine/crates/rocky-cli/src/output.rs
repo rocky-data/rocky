@@ -11747,6 +11747,12 @@ pub struct PolicyRuleScopeOutput {
 pub struct PolicyAutonomyBudgetOutput {
     pub failures: u64,
     pub window: EnvString,
+    /// Verify-after failures this rule has burned inside `window`, counted
+    /// by the evaluator's own counter. The budget is exhausted when `used`
+    /// reaches `failures`. Absent when `window` does not parse (the
+    /// evaluator never trips such a budget).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
 }
 
 /// One freeze in force.

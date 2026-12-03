@@ -14,6 +14,10 @@ class PolicyAutonomyBudgetOutput(BaseModel):
     """
 
     failures: conint(ge=0)
+    used: conint(ge=0) | None = None
+    """
+    Verify-after failures this rule has burned inside `window`, counted by the evaluator's own counter. The budget is exhausted when `used` reaches `failures`. Absent when `window` does not parse (the evaluator never trips such a budget).
+    """
     window: str
 
 
