@@ -24,6 +24,9 @@ CREATE TABLE other.hidden (order_id BIGINT, qty VARCHAR, secret VARCHAR);
 fn db() -> duckdb::Connection {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     conn.execute_batch("LOAD json").ok();
+    // So that DuckDB binds the `x -> ...` lambdas below.
+    conn.execute_batch("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'")
+        .unwrap();
     conn.execute_batch(SEED).unwrap();
     conn
 }
@@ -132,6 +135,21 @@ impl Setup {
     }
 }
 
+impl Setup {
+    /// The check alone, for SQL the rest of the compile refuses to read.
+    fn run_uncompiled(self) -> Vec<Diagnostic> {
+        check_column_types(
+            &self.models,
+            &schemas(&db()).into_iter().collect(),
+            &self.provenance,
+            &FunctionRegistry::default(),
+            &self.seeds,
+            &|_| self.target.clone(),
+            self.written_for,
+        )
+    }
+}
+
 fn codes(diagnostics: &[Diagnostic]) -> Vec<String> {
     diagnostics.iter().map(|d| d.code.to_string()).collect()
 }
@@ -226,6 +244,7 @@ fn what_duckdb_binds_is_not_reported() {
     std::fs::write(&csv, "qty\nabc\n").unwrap();
     let csv = csv.display().to_string();
     let read_csv = format!("read_csv('{csv}')");
+    let mut unparsed = Vec::new();
     for sql in [
         // 1. A relation with no schema merged by `*`, USING or NATURAL.
         format!("SELECT lower(qty) AS x FROM (SELECT r.qty FROM {read_csv} r, orders o) t"),
@@ -274,7 +293,7 @@ fn what_duckdb_binds_is_not_reported() {
         // Outputs that are not the source column.
         "SELECT lower(t.qty) AS x FROM (SELECT status AS qty, qty AS status FROM raw.orders) t"
             .into(),
-        "SELECT lower(t.a) AS x FROM raw.orders AS t(q, a, b, s)".into(),
+        "SELECT lower(t.qty) AS x FROM raw.orders AS t(a, b, c, d, qty)".into(),
         "SELECT lower(c.qty) AS x FROM (SELECT status, qty FROM raw.orders) c(qty, status)".into(),
         "WITH c(qty, status) AS (SELECT status, qty FROM raw.orders) SELECT lower(qty) AS x FROM c"
             .into(),
@@ -290,7 +309,7 @@ fn what_duckdb_binds_is_not_reported() {
             .into(),
         "SELECT (SELECT max(lower(qty)) FROM other.hidden) AS x FROM raw.orders".into(),
         // Literals, computed values and casts.
-        "SELECT lower('x') AS x, abs('5') AS y FROM raw.orders".into(),
+        "SELECT lower('x') AS x FROM raw.orders".into(),
         "SELECT lower(CAST(qty AS VARCHAR)) AS x FROM raw.orders".into(),
         "SELECT concat(qty, status) AS x FROM raw.orders".into(),
         "SELECT coalesce(qty, '1') AS x FROM raw.orders".into(),
@@ -302,16 +321,19 @@ fn what_duckdb_binds_is_not_reported() {
         "SELECT (status).left(qty) AS x FROM raw.orders".into(),
     ] {
         let refused = refusal(&conn, &sql);
-        // `->` lambdas need a setting on some DuckDB versions; a query DuckDB
-        // refuses for another reason still must not be reported for types.
-        if let Some(refused) = &refused {
-            assert!(
-                !for_types(refused),
-                "the accept list is wrong, DuckDB refuses {sql}: {refused}"
-            );
+        assert!(
+            refused.is_none(),
+            "the accept list is wrong, DuckDB refuses {sql}: {refused:?}"
+        );
+        // Rocky's parser does not take a few of these (`SELECT * RENAME`).
+        // The check skips such a model, so it proves nothing here.
+        if Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &sql).is_err() {
+            unparsed.push(sql.clone());
         }
-        assert!(check(&sql).is_empty(), "{sql}: {:?}", check(&sql));
+        let found = Setup::new(&sql).run_uncompiled();
+        assert!(found.is_empty(), "{sql}: {:?}", codes(&found));
     }
+    assert!(unparsed.len() <= 3, "{unparsed:#?}");
 }
 
 /// 5. A project model is not a source, by its name, its target table, or

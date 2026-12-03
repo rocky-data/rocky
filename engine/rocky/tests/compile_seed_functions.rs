@@ -109,7 +109,11 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// `(code, model)` of every E057 / W057 / E068 / E073: anywhere in the JSON, or,
+const JUDGED: &[&str] = &[
+    "E057", "W057", "E068", "W068", "E069", "W069", "E070", "W070", "E073",
+];
+
+/// `(code, model)` of every E057 / W057 / E068 / E069 / E070 / E073: anywhere in the JSON, or,
 /// for `emit-sql`, which prints SQL, in its `CODE: message (model)` lines.
 fn call_codes(output: &Output) -> Vec<(String, String)> {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -131,7 +135,7 @@ fn call_codes(output: &Output) -> Vec<(String, String)> {
             }
         }
     }
-    out.retain(|(code, _)| ["E057", "W057", "E068", "E073"].contains(&code.as_str()));
+    out.retain(|(code, _)| JUDGED.contains(&code.as_str()));
     out.sort();
     out.dedup();
     out
@@ -364,5 +368,52 @@ fn an_unreadable_seed_refuses_the_call_and_names_the_seed() {
         assert_ne!(output.status.code(), Some(0), "{args:?}: {text}");
         assert!(text.contains("seed.sql"), "{args:?}: {text}");
         assert!(text.contains("failed to read"), "{args:?}: {text}");
+    }
+}
+
+/// A seed table's column types are known, so a call or branch list DuckDB
+/// refuses for them is refused at compile time (#2686). The seed's own macro
+/// of a built-in's name is not judged.
+#[test]
+fn a_seed_column_of_a_refused_type_is_refused() {
+    let tables = "CREATE SCHEMA raw;\n\
+                  CREATE TABLE raw.orders AS SELECT 1::INTEGER AS qty, 'done' AS status;\n";
+    let models = &[
+        ("call", "SELECT lower(qty) AS x FROM raw.orders"),
+        (
+            "branches",
+            "SELECT coalesce(qty, status) AS x FROM raw.orders",
+        ),
+        ("fine", "SELECT lower(status) AS x FROM raw.orders"),
+    ];
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(tmp.path(), tables, models);
+    let config = tmp.path().join("rocky.toml");
+    let code = |code: &str, model: &str| (code.to_string(), model.to_string());
+    for args in [&["compile", "--with-seed"][..], &["ci"], &["test"]] {
+        let output = rocky(tmp.path(), &config, args);
+        assert_eq!(
+            call_codes(&output),
+            [code("E069", "call"), code("E070", "branches")],
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+    }
+    // `emit-sql` never runs the seed, so it knows no column type.
+    let output = rocky(tmp.path(), &config, &["emit-sql"]);
+    assert!(call_codes(&output).is_empty(), "{}", describe(&output));
+
+    let seed = format!("{tables}CREATE MACRO lower(x) AS x;\n");
+    write_project(tmp.path(), &seed, models);
+    for args in [&["compile", "--with-seed"][..], &["ci"], &["test"]] {
+        let output = rocky(tmp.path(), &config, args);
+        assert_eq!(
+            call_codes(&output),
+            [code("E070", "branches")],
+            "{args:?}: {}",
+            describe(&output)
+        );
     }
 }

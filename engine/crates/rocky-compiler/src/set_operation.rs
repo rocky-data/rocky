@@ -28,8 +28,8 @@
 use std::collections::HashSet;
 
 use sqlparser::ast::{
-    Expr, Function, InTarget, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr,
-    SetQuantifier, Statement, TableFactor, TableWithJoins, Visit, Visitor,
+    Expr, InTarget, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, SetQuantifier,
+    Statement, TableFactor, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::parser::Parser;
 

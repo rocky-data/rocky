@@ -569,7 +569,7 @@ impl Check<'_, '_> {
         if crate::function_check::is_special_form(&lower)
             || self.registry.declares(&lower)
             || self.seeds.names.contains(&seed_name_key(name))
-            || crate::operand_check::aggregate_kind(&lower.to_ascii_uppercase()).is_some()
+            || crate::operand_check::judges_aggregate(&lower.to_ascii_uppercase())
             || duckdb_signatures::refuses_count(&lower, count)
         {
             return;
