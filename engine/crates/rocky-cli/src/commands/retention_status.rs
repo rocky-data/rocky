@@ -235,9 +235,9 @@ pub(crate) fn retention_probe_targets(
 /// `GET /api/v1/retention?drift=true`.
 ///
 /// Consent is checked for every adapter a probe can reach BEFORE any adapter
-/// is built ([`WarehouseAccess::registry`]). A probe that fails leaves
-/// `warehouse_days` empty and prints nothing about the warehouse error. No new
-/// probe starts after the access deadline.
+/// is built ([`WarehouseAccess::registry`]), and only for adapters that have a
+/// retention probe. A probe that fails leaves `warehouse_days` empty and is
+/// logged with the model and adapter, never the warehouse text.
 pub(crate) async fn retention_drift_read(
     access: WarehouseAccess,
     config_path: &Path,
@@ -264,19 +264,84 @@ pub(crate) async fn retention_drift_read(
         })?;
     let adapter_of =
         |t: &RetentionProbeTarget| t.adapter.clone().unwrap_or_else(|| default_adapter.clone());
-    let touched: std::collections::BTreeSet<String> = targets.iter().map(adapter_of).collect();
-    let registry = access.registry(&cfg, &touched, "retention")?;
+    // Only an adapter with a retention probe is consented to, built or read.
+    // DuckDB and BigQuery have none: a model on them keeps an empty
+    // `warehouse_days`, and a missing DuckDB file or a BigQuery credential
+    // cannot fail the report for the Databricks models beside them.
+    let has_probe = |t: &RetentionProbeTarget| {
+        cfg.adapters
+            .get(&adapter_of(t))
+            .is_some_and(|a| RETENTION_PROBE_ADAPTERS.contains(&a.adapter_type.as_str()))
+    };
+    let touched: std::collections::BTreeSet<String> = targets
+        .iter()
+        .filter(|t| has_probe(t))
+        .map(adapter_of)
+        .collect();
+    let registry = if touched.is_empty() {
+        None
+    } else {
+        Some(access.registry(&cfg, &touched, "retention")?)
+    };
 
+    let rows = probe_rows(
+        access,
+        &targets,
+        &has_probe,
+        &adapter_of,
+        |adapter, table| {
+            let governance: Option<Box<dyn GovernanceAdapter>> =
+                registry.as_ref().map(|r| r.governance_adapter(&adapter));
+            async move {
+                match governance {
+                    Some(g) => g.read_retention_days(&table).await,
+                    None => Ok(None),
+                }
+            }
+        },
+    )
+    .await?;
+    Ok(RetentionStatusOutput::new(rows))
+}
+
+/// Adapter types whose governance adapter reads a table's retention back.
+const RETENTION_PROBE_ADAPTERS: [&str; 2] = ["databricks", "snowflake"];
+
+/// Probe each target in order. A target with no probe, or whose probe fails,
+/// keeps an empty `warehouse_days`. A failure is logged on the server with the
+/// model and adapter only, never the warehouse's text, so the operator can
+/// tell it from a real "no retention set". No new probe starts after the
+/// access deadline.
+async fn probe_rows<R, Fut>(
+    access: WarehouseAccess,
+    targets: &[RetentionProbeTarget],
+    has_probe: &dyn Fn(&RetentionProbeTarget) -> bool,
+    adapter_of: &dyn Fn(&RetentionProbeTarget) -> String,
+    read: R,
+) -> Result<Vec<ModelRetentionStatus>>
+where
+    R: Fn(String, TableRef) -> Fut,
+    Fut: std::future::Future<Output = rocky_core::traits::AdapterResult<Option<u32>>>,
+{
     let mut rows = Vec::with_capacity(targets.len());
-    for target in &targets {
+    for target in targets {
         access.check_deadline()?;
-        let governance: Box<dyn GovernanceAdapter> =
-            registry.governance_adapter(&adapter_of(target));
-        let warehouse_days = governance
-            .read_retention_days(&target.table)
-            .await
-            .ok()
-            .flatten();
+        let warehouse_days = if has_probe(target) {
+            let adapter = adapter_of(target);
+            match read(adapter.clone(), target.table.clone()).await {
+                Ok(days) => days,
+                Err(_) => {
+                    tracing::warn!(
+                        model = %target.model,
+                        adapter = %adapter,
+                        "retention probe failed; warehouse_days left empty"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let configured = Some(target.configured_days);
         rows.push(ModelRetentionStatus {
             model: target.model.clone(),
@@ -285,7 +350,7 @@ pub(crate) async fn retention_drift_read(
             in_sync: compute_in_sync(configured, warehouse_days),
         });
     }
-    Ok(RetentionStatusOutput::new(rows))
+    Ok(rows)
 }
 
 /// Compute the `in_sync` flag preserving the v1 semantics.
@@ -407,6 +472,109 @@ mod tests {
             matches!(
                 err.downcast_ref::<ReadRouteError>(),
                 Some(ReadRouteError::Consent(_))
+            ),
+            "{err:#}"
+        );
+    }
+
+    fn target(model: &str, adapter: Option<&str>) -> RetentionProbeTarget {
+        RetentionProbeTarget {
+            model: model.into(),
+            configured_days: 90,
+            adapter: adapter.map(Into::into),
+            table: TableRef {
+                catalog: "c".into(),
+                schema: "s".into(),
+                table: model.into(),
+            },
+        }
+    }
+
+    /// A probe that answers fills `warehouse_days` from the right table and
+    /// adapter. One that fails or answers nothing leaves it empty and out of
+    /// sync, without stopping the next model. A target with no probe is never
+    /// read.
+    #[tokio::test]
+    async fn probe_rows_reads_the_right_table_and_survives_a_failed_probe() {
+        let targets = vec![
+            target("same", None),
+            target("short", Some("other")),
+            target("broken", None),
+            target("unset", None),
+            target("local", Some("duck")),
+        ];
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: true,
+            deadline: None,
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let rows = probe_rows(
+            access,
+            &targets,
+            &|t| t.adapter.as_deref() != Some("duck"),
+            &|t| t.adapter.clone().unwrap_or_else(|| "default".into()),
+            |adapter, table| {
+                seen.lock().unwrap().push((adapter, table.table.clone()));
+                async move {
+                    match table.table.as_str() {
+                        "same" => Ok(Some(90)),
+                        "short" => Ok(Some(30)),
+                        "broken" => Err(rocky_core::traits::AdapterError::msg("denied")),
+                        _ => Ok(None),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.model.as_str(), r.warehouse_days, r.in_sync))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("same", Some(90), true),
+                ("short", Some(30), false),
+                ("broken", None, false),
+                ("unset", None, false),
+                ("local", None, false),
+            ]
+        );
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                ("default".to_string(), "same".to_string()),
+                ("other".to_string(), "short".to_string()),
+                ("default".to_string(), "broken".to_string()),
+                ("default".to_string(), "unset".to_string()),
+            ],
+            "the no-probe adapter was read"
+        );
+    }
+
+    /// No new probe starts after the access deadline.
+    #[tokio::test]
+    async fn probe_rows_stops_at_the_deadline() {
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: true,
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        };
+        let targets = vec![target("m", None)];
+        let err = probe_rows(
+            access,
+            &targets,
+            &|_| true,
+            &|_| "default".into(),
+            |_, _| async { Ok(Some(1)) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ReadRouteError>(),
+                Some(ReadRouteError::Deadline)
             ),
             "{err:#}"
         );

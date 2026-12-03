@@ -2252,7 +2252,7 @@ fn warehouse_consent(headers: &HeaderMap) -> bool {
 }
 
 /// Run a warehouse read under the bounds of `GET /api/v1/models/{name}/rows`:
-/// one at a time across all three routes, the sample deadline, never a partial
+/// one at a time across all four routes, the sample deadline, never a partial
 /// result, and `Cache-Control: no-store`.
 ///
 /// The whole read runs on the blocking pool and the permit rides with it, so
@@ -8362,6 +8362,7 @@ mod tests {
         let one: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(one["models"].as_array().unwrap().len(), 1);
         assert_eq!(one["models"][0]["configured_days"], 90);
+
         // /gc/derivable
         let resp = reqwest::get(format!("{base}/api/v1/gc/derivable"))
             .await
@@ -8896,12 +8897,12 @@ mod tests {
         }
     }
 
-    /// `GET /retention?drift=true`: only models that declare a policy, probed
-    /// on request, never cached. DuckDB has no probe, so `warehouse_days`
-    /// stays absent. A missing database file is `409`, not created.
+    /// `GET /retention?drift=true`: only models that declare a policy, never
+    /// cached. DuckDB has no probe, so its database is never opened (a missing
+    /// file is not created, not even refused) and `warehouse_days` stays absent.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn retention_drift_reads_on_request_and_never_creates_the_database() {
+    async fn retention_drift_lists_declared_models_and_never_opens_duckdb() {
         let dir = tempfile::tempdir().unwrap();
         let (state, root, config, _state_path) = pure_routes_fixture(dir.path());
         // The fixture's relative `x.duckdb` resolves against the process
@@ -8922,22 +8923,9 @@ mod tests {
         let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
             .await
             .unwrap();
-        assert_eq!(resp.status(), 409, "a missing database is not created");
-        assert!(!database.exists());
-
-        {
-            use rocky_core::traits::WarehouseAdapter;
-            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&database)
-                .unwrap()
-                .execute_statement("SELECT 1")
-                .await
-                .unwrap();
-        }
-        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
-            .await
-            .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert!(!database.exists(), "a no-probe adapter was opened");
         let drift: serde_json::Value = resp.json().await.unwrap();
         let rows = drift["models"].as_array().unwrap();
         assert_eq!(rows.len(), 1, "{drift}");
@@ -15335,7 +15323,7 @@ mod tests {
         std::fs::write(
             root.join("models/m.toml"),
             format!(
-                "{adapter}[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
+                "{adapter}retention = \"90d\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
                  [freshness]\nwarn_after = \"1d\"\ntime_column = \"a\"\n"
             ),
         )
@@ -15348,18 +15336,25 @@ mod tests {
     #[tokio::test]
     async fn warehouse_reads_gate_a_remote_adapter_before_building_it() {
         for (as_override, paths) in [
-            (false, &["/api/v1/estimate", "/api/v1/freshness"][..]),
-            (true, &["/api/v1/freshness"][..]),
+            (
+                false,
+                &[
+                    "/api/v1/estimate",
+                    "/api/v1/freshness",
+                    "/api/v1/retention?drift=true",
+                ][..],
+            ),
+            (
+                true,
+                &["/api/v1/freshness", "/api/v1/retention?drift=true"][..],
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (root, config) = unbuildable_remote_project(dir.path(), as_override);
             let state_path = dir.path().join("state.redb");
-            let base = spawn_router(pinned_server(
-                root.join("models"),
-                Some(config),
-                &state_path,
-            ))
-            .await;
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            wait_compiled(&state).await;
+            let base = spawn_router(state).await;
             let client = reqwest::Client::new();
             for path in paths {
                 let resp = client.get(format!("{base}{path}")).send().await.unwrap();
@@ -15396,9 +15391,11 @@ mod tests {
         state.set_sample_timeout(Duration::from_millis(100));
         let base = spawn_router(Arc::clone(&state)).await;
 
+        wait_compiled(&state).await;
         for (path, code) in [
             ("/api/v1/estimate", "estimate_timeout"),
             ("/api/v1/freshness", "freshness_timeout"),
+            ("/api/v1/retention?drift=true", "retention_timeout"),
         ] {
             let started = Instant::now();
             let (status, _, body) = get_text(format!("{base}{path}")).await;

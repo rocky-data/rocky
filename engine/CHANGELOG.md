@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **serve:** `GET /api/v1/retention?drift=true` reads each declared retention back from the warehouse, like `rocky retention-status --drift` (#2861). It runs only on that request, lists only models that declare a policy, and needs `X-Rocky-Allow-Warehouse: true` on a remote adapter. One warehouse read runs at a time, it stops at 30 seconds (`504 retention_timeout`), and the response is `Cache-Control: no-store`. Without `drift` the route probes no warehouse, as before. The JSON shape is unchanged. Tested against DuckDB and a mock gate, not a live warehouse.
+- **serve:** `GET /api/v1/retention?drift=true` reads each declared retention back from the warehouse, like `rocky retention-status --drift` (#2861), for Databricks and Snowflake only (the others have no probe, so their models list no `warehouse_days` and the adapter is never opened). It runs only on that request, lists only models that declare a policy, and needs `X-Rocky-Allow-Warehouse: true` on a remote adapter. One warehouse read runs at a time, it stops at 30 seconds (`504 retention_timeout`), and the response is `Cache-Control: no-store`. Without `drift` the route probes no warehouse, as before. The JSON shape is unchanged. A probe that fails leaves `warehouse_days` empty and is logged on the server with the model and adapter, never the warehouse text. Tested against DuckDB and a real Databricks config that cannot be reached, not a live warehouse.
 
 ### Fixed
 

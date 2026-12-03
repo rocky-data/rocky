@@ -133,7 +133,7 @@ A sample that cannot be masked is refused. Rocky can express a mask on Databrick
 
 Ad-hoc SQL is not exposed over HTTP. The CLI's `--sql-file` has no route.
 
-`GET /api/v1/estimate` runs `EXPLAIN` for the project's transformation models, or for `?model=` only. `GET /api/v1/freshness` runs one `MAX(..)` query per declared check. Both query the warehouse, so they carry the sample route's bounds:
+`GET /api/v1/estimate` runs `EXPLAIN` for the project's transformation models, or for `?model=` only. `GET /api/v1/freshness` runs one `MAX(..)` query per declared check. `GET /api/v1/retention?drift=true` reads each declared retention back, on Databricks and Snowflake only: a model on another adapter is listed with no `warehouse_days`, and its adapter is never opened. A probe that fails also leaves `warehouse_days` empty, with `in_sync` false. The server logs the model and adapter, not the warehouse text. All three query the warehouse, so they carry the sample route's bounds:
 
 - **Consent, per request.** If any adapter the call can query is remote, send `X-Rocky-Allow-Warehouse: true`. Without it the answer is `403 warehouse_gated`, before any adapter is built. A DuckDB adapter needs none. For freshness this covers each pipeline's target adapter and each model's `adapter` override.
 - **A timeout, and one at a time.** The call gets 30 seconds. After that the answer is `504`, never a partial report. The statement in flight runs to its end and no further one starts. It keeps the one warehouse-read lane until then, shared with the sample route. A second call gets `503 engine_busy` with a `Retry-After`.

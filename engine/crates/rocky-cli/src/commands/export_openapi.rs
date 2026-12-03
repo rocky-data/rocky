@@ -1717,7 +1717,7 @@ fn route_table() -> Vec<Route> {
             operation_id: "getRetention",
             tag: "project",
             summary: "Declared retention per model",
-            description: "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It probes no warehouse unless `drift=true`. With `drift=true` it is `rocky retention-status --drift --output json`: only the models that declare a policy, each read back from the warehouse. A remote adapter then requires the `X-Rocky-Allow-Warehouse: true` header, one warehouse read runs at a time, it is bounded by 30 seconds, and the response carries `Cache-Control: no-store`.",
+            description: "Each model's declared retention. The same bytes as `rocky retention-status --output json` without `--drift`. It probes no warehouse unless `drift=true`. With `drift=true` it is `rocky retention-status --drift --output json`: only the models that declare a policy, each read back from the warehouse. Only Databricks and Snowflake have a probe: a model on another adapter is listed with no `warehouse_days`, and its adapter is never opened. A remote adapter then requires the `X-Rocky-Allow-Warehouse: true` header, one warehouse read runs at a time, it is bounded by 30 seconds, and the response carries `Cache-Control: no-store`.",
             path_params: &[],
             query_params: &[
                 QueryParam {
@@ -1750,12 +1750,26 @@ fn route_table() -> Vec<Route> {
                     body: Body::Component("ErrorEnvelope"),
                 },
                 Resp {
+                    status: "500",
+                    description: "`rocky.toml` could not be read, or the project could not be read.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "502",
+                    description: "`drift=true` and an adapter could not be built.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
+                    status: "503",
+                    description: "The engine has no compile result yet, no config is loaded (`drift=true`), the state store is locked by a running job, or another warehouse read is in flight (`drift=true`). Retryable.",
+                    body: Body::Component("ErrorEnvelope"),
+                },
+                Resp {
                     status: "504",
                     description: "`drift=true` and the read did not finish within 30 seconds. No partial result is returned.",
                     body: Body::Component("ErrorEnvelope"),
                 },
                 BAD_QUERY,
-                ENGINE_BUSY_OR_NOT_READY,
             ],
             auth_exempt: false,
         },
@@ -2334,14 +2348,19 @@ fn operation_object(route: &Route) -> Value {
         }));
     }
     for name in route.header_params {
+        let description = if name.eq_ignore_ascii_case("X-Rocky-Allow-Warehouse") {
+            "Per-request consent to query a remote warehouse: the literal `true`. \
+             Without it a remote adapter is refused with `403 warehouse_gated`."
+        } else {
+            "Advisory principal recorded for audit only. Spoofable under \
+             shared-secret auth; never an authorization input."
+        };
         params.push(json!({
             "name": name,
             "in": "header",
             "required": false,
             "schema": { "type": "string" },
-            "description":
-                "Advisory principal recorded for audit only. Spoofable under \
-                 shared-secret auth; never an authorization input."
+            "description": description
         }));
     }
     if !params.is_empty() {
