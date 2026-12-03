@@ -159,8 +159,8 @@ pub(crate) use ci_diff::{GIT_OPTIONAL_LOCKS_ENV, GIT_OPTIONAL_LOCKS_VALUE};
 pub use compact::{run_compact, run_compact_apply, run_compact_catalog, run_measure_dedup};
 pub use compare::compare;
 pub use compile::{
-    ModelScope, apply_model_target_gates, compile_output, run_compile, run_compile_dbt_attach,
-    run_compile_with_options,
+    ModelScope, apply_model_target_gates, compile_output, compile_output_scoped, run_compile,
+    run_compile_dbt_attach, run_compile_with_options,
 };
 pub use completions::run_completions;
 pub use compliance::{
