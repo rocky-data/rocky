@@ -68,7 +68,8 @@ struct CopyErrorClass {
     failure_kind: FailureKind,
     cooldown_seconds: Option<u64>,
     /// The copy's statement may still run on the warehouse (a connector
-    /// `Timeout` or `Abandoned`). The `table_retries` arm must not resubmit
+    /// `Timeout` or `Abandoned`), or its write was applied with no watermark
+    /// recovery to see it (#2817). The `table_retries` arm must not resubmit
     /// it: the copy could run twice (#2768).
     may_still_run: bool,
 }
@@ -123,16 +124,32 @@ fn classify_copy_error(
     task: Option<&TableTask>,
     recovery_tables: &[WatermarkRecoveryTable],
 ) -> CopyErrorClass {
-    let mut class = classify_table_error(err);
     if err.is::<CopyWriteApplied>() {
         let recovered = task.is_some_and(|task| {
             recovery_tables
                 .iter()
                 .any(|table| table.target.full_name() == table_key(task))
         });
-        class.may_still_run |= !recovered;
+        if !recovered {
+            // Same class as an unknown write: a person or scheduler must not
+            // run the copy again, so the kind is not `transient`.
+            return CopyErrorClass {
+                failure_kind: FailureKind::Unknown,
+                cooldown_seconds: None,
+                may_still_run: true,
+            };
+        }
     }
-    class
+    classify_table_error(err)
+}
+
+/// Keep the [`CopyWriteApplied`] note in a framed error message. Auth framing
+/// (401/403) replaces the chain, and would hide that the write was applied.
+fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
+    match err.downcast_ref::<CopyWriteApplied>() {
+        Some(applied) if !msg.contains("was applied") => format!("{msg}; {applied}"),
+        _ => msg,
+    }
 }
 
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
@@ -7704,6 +7721,7 @@ pub(crate) async fn run_with_direct_gate(
                     .unwrap_or_default();
                 let msg = crate::output::frame_warehouse_anyhow_error(&e, &target)
                     .unwrap_or_else(|| raw.clone());
+                let msg = with_write_applied_note(&e, msg);
 
                 // Signal the adaptive throttle: rate limits reduce concurrency,
                 // other errors are treated as successes (they're permanent
@@ -8160,7 +8178,7 @@ pub(crate) async fn run_with_direct_gate(
                             failure_kind,
                             cooldown_seconds,
                             may_still_run,
-                        } = classify_table_error(&e);
+                        } = classify_copy_error(&e, Some(task), &recovery_tables);
                         let msg = format!("{e:#}");
                         warn!(
                             table = task.target_table_name.as_str(),
@@ -21105,8 +21123,9 @@ async fn process_table(
     )
     .await
     .map_err(|e| {
-        // An appending copy's rows are already in the target (#2817).
-        if uses_watermark {
+        // An appending copy's rows are already in the target (#2817). With no
+        // stored watermark the copy is a first copy, and a retry is safe.
+        if uses_watermark && prior_watermark.is_some() {
             e.context(CopyWriteApplied {
                 table: target_table.full_name(),
             })
@@ -22040,6 +22059,7 @@ async fn process_completed_result(
             // reported the framed one (#1724).
             let msg = crate::output::frame_warehouse_anyhow_error(&e, &table_key)
                 .unwrap_or_else(|| raw.clone());
+            let msg = with_write_applied_note(&e, msg);
 
             // Signal the adaptive throttle. Detected on the RAW chain, not on
             // `msg`: framing rewrites auth failures, and matching a rate limit
@@ -57058,6 +57078,7 @@ timestamp_column = "ts"
         assert_eq!(inserts, 1, "the table must not be run twice");
         assert_eq!(rows, "2", "the delta must be applied once");
         assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
         assert!(
             entry.error.contains("write to") && entry.error.contains("was applied"),
             "{}",
@@ -57110,7 +57131,22 @@ timestamp_column = "ts"
         let covered = classify_copy_error(&err, Some(&task), &recovery);
         assert!(!covered.may_still_run);
         assert_eq!(covered.failure_kind, FailureKind::Transient);
-        assert!(classify_copy_error(&err, Some(&task), &[]).may_still_run);
+        let bare = classify_copy_error(&err, Some(&task), &[]);
+        assert!(bare.may_still_run);
+        assert_eq!(bare.failure_kind, FailureKind::Unknown);
+        assert_eq!(bare.cooldown_seconds, None);
+    }
+
+    /// #2817: auth framing replaces the chain, so the applied note is added back.
+    #[test]
+    fn the_applied_note_survives_a_framed_message() {
+        let err = anyhow::anyhow!("403 forbidden").context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        });
+        let msg = with_write_applied_note(&err, "permission denied".into());
+        assert!(msg.contains("was applied"), "{msg}");
+        let plain = anyhow::anyhow!("403 forbidden");
+        assert_eq!(with_write_applied_note(&plain, "x".into()), "x");
     }
 
     /// #2800, the known-safe side: the same 503 on a read before the write
