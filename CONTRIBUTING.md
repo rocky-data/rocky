@@ -234,6 +234,8 @@ The table covers the common cases. Each workflow in `.github/workflows/` holds i
 - `sdk/python/**` also triggers `dagster-ci.yml`, because Dagster depends on the SDK.
 - The credential-containment policy checks run on every PR.
 
+`ci-security-policy.yml` runs on `pull_request_target`. GitHub blocks that event on public repositories unless an Actions policy allows it. The repository holds a policy that allows it for this workflow only. If the check ends in `startup_failure`, look at that policy first.
+
 Benchmarks run only on a PR labelled `perf` (`engine-bench.yml`). Coverage, the dependency audit, and a POC smoke run happen weekly (`engine-weekly.yml`).
 
 ### Maintainer: approve CI for a first-time fork contributor
