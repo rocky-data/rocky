@@ -161,6 +161,7 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
         match error
             .inner()
             .downcast_ref::<crate::connector::ConnectorError>()
+            .map(crate::connector::ConnectorError::last_attempt)
         {
             Some(crate::connector::ConnectorError::StatementFailed { message, .. }) => {
                 message.starts_with("002003: SQL compilation error:")

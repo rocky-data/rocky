@@ -9366,3 +9366,40 @@ async fn the_test_tool_adds_no_dialect_keys_for_a_duckdb_project() {
 
     client.cancel().await.unwrap();
 }
+
+/// `rocky mcp` advertises only tools and prompts. Since rmcp 3.12 a client
+/// that calls a method for a capability the server does not advertise gets
+/// JSON-RPC `-32601` (method not found); rmcp 3.10 answered an empty result.
+/// This pins the new answer for the three methods the bump changed.
+#[tokio::test]
+async fn unadvertised_methods_answer_method_not_found() {
+    let dir = TempDir::new().unwrap();
+    write_project(dir.path(), &dir.path().join("test.duckdb"));
+    let server = RockyMcpServer::new(dir.path().join("rocky.toml"));
+    let client = connect(server).await;
+
+    let list = client
+        .list_resources(None)
+        .await
+        .expect_err("resources/list");
+    let templates = client
+        .list_resource_templates(None)
+        .await
+        .expect_err("resources/templates/list");
+    let complete = client
+        .complete_prompt_simple("any_prompt", "arg", "")
+        .await
+        .expect_err("completion/complete");
+    for (method, err) in [
+        ("resources/list", list),
+        ("resources/templates/list", templates),
+        ("completion/complete", complete),
+    ] {
+        assert!(
+            err.to_string().contains("-32601"),
+            "{method} must answer -32601, got: {err}"
+        );
+    }
+
+    client.cancel().await.unwrap();
+}
