@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **ui:** Project has a Problems tab at `/ui/estate/problems` (#2860). It lists the compile diagnostics (`GET /api/v1/compile`) and the lint findings (`GET /api/v1/lint`) in one table, with filters by severity and source. A fixable finding points to `rocky lint --fix` with the file paths. The tab changes no file. A source that was not read is named and never counted as zero. The page is not green while a source is unread, or while the style rules skipped a file whose SQL did not parse (it names those files). Project's sidebar entry is now the current section and its own tab is the current page, as on the other screens with tabs.
+- **compile:** new checks `E069` and `E070` when a model runs on DuckDB (#2686). `E069` refuses a source column whose type a DuckDB function does not take, as in `lower(qty)` over an integer. `E070` refuses `CASE` or `COALESCE` branches that are source columns with no common type. A column is checked only when Rocky can trace it, unchanged, to a source table with a known schema. The warnings `W069` and `W070` cover a place DuckDB may skip, a source schema Rocky cannot confirm is current, and a `data/seed.sql` that may change the DuckDB session (`SET`, `PRAGMA`, `USE`, `EXPLAIN`, `IMPORT` or `ATTACH`). The message says when a type comes from the seed file.
 
 ### Fixed
 

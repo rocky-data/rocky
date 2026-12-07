@@ -939,7 +939,8 @@ fn apply_adapter_gates(result: &mut compile::CompileResult, targets: &ModelTarge
 
 /// Aggregate-argument and comparison-operand checks (E042/W042, E043/W043),
 /// calls to functions the target warehouse does not have (E057, W057), and
-/// DuckDB calls with an argument count DuckDB refuses (E068, W068).
+/// DuckDB calls with an argument count DuckDB refuses (E068, W068) or a
+/// source column of a type it refuses (E069, W069, E070, W070).
 /// These judge against the warehouse that will run the SQL, so they need a
 /// dialect the compiler core does not carry; see `operand_target_for` for
 /// the precedence. `project_root` is where the project's `data/seed.sql`
@@ -969,7 +970,10 @@ fn apply_operand_gates(
                     .names
                     .extend(rocky_compiler::function_check::seed_function_names_in_text(
                         &sql,
-                    ))
+                    ));
+                seeds.session_change = seeds
+                    .session_change
+                    .or_else(|| rocky_compiler::function_check::seed_session_change_in_text(&sql));
             }
             // The file is there but does not read: its names are unknown.
             // Fail closed (#2753): a DuckDB call the check would refuse may
@@ -1016,6 +1020,16 @@ fn apply_operand_gates(
             written_for,
         ),
     );
+    // DuckDB calls and branch lists it refuses for a source column's type.
+    operand_diags.extend(rocky_compiler::column_type_check::check_column_types(
+        &result.project.models,
+        &result.type_check.typed_models,
+        &result.source_provenance,
+        result.semantic_graph.functions(),
+        &seeds,
+        &target_for,
+        written_for,
+    ));
     if operand_diags.iter().any(|d| d.severity == Severity::Error) {
         result.has_errors = true;
     }
