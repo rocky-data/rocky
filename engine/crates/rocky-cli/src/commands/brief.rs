@@ -880,8 +880,29 @@ fn build_autonomy(
         },
     };
 
+    // On a remote `[state]` backend the local ledger is only a mirror, and a
+    // read-only brief must not download the authority (that download replaces
+    // the local file). The mirror can be stale or empty, so a failure count
+    // from it can miss an exhausted budget. Same rule `/policy` follows for
+    // `local_mirror` (#2899). The count is skipped, not shown as a lower
+    // bound: a concurrent upload can also erase rows from the authority.
+    let budgets_skipped = cfg.is_some_and(|c| {
+        crate::commands::policy_show_remote_backend(&c.state)
+            && c.policy
+                .as_ref()
+                .is_some_and(|p| p.rules.iter().any(|r| r.autonomy_budget.is_some()))
+    });
+
     match cfg {
         Some(cfg) => match &cfg.policy {
+            Some(_) if budgets_skipped => {
+                note = Some(
+                    "[state] is a remote backend and this brief read only the local ledger \
+                     mirror, which can be stale — autonomy budget failures not counted, and a \
+                     freeze recorded by another pod may be missing"
+                        .to_string(),
+                );
+            }
             Some(pol) => {
                 for (idx, rule) in pol.rules.iter().enumerate() {
                     let Some(budget) = &rule.autonomy_budget else {
@@ -917,6 +938,17 @@ fn build_autonomy(
         (Some(a), Some(b)) => Some(format!("{a}; {b}")),
         (a, b) => a.or(b),
     };
+
+    // Nothing found on a mirror is not an all-clear: `no_data` would claim the
+    // whole ledger was looked at.
+    if budgets_skipped && active_freezes.is_empty() {
+        return BriefAutonomySection {
+            availability: SectionAvailability::Unavailable,
+            note,
+            degraded_rules,
+            active_freezes,
+        };
+    }
 
     if degraded_rules.is_empty() && active_freezes.is_empty() {
         return BriefAutonomySection {
@@ -1618,8 +1650,12 @@ fn render_markdown(out: &BriefOutput) -> String {
     s.push_str("\n## Autonomy\n");
     match out.autonomy.availability {
         SectionAvailability::Available => {
+            // With a note set, an empty list may mean "not counted" (a remote
+            // ledger mirror, no rocky.toml), so it is not printed as an all-clear.
             if out.autonomy.degraded_rules.is_empty() {
-                s.push_str("No autonomy budgets exhausted.\n");
+                if out.autonomy.note.is_none() {
+                    s.push_str("No autonomy budgets exhausted.\n");
+                }
             } else {
                 s.push_str("Budget-exhausted rules (auto-degraded to require_review):\n");
                 for r in &out.autonomy.degraded_rules {
@@ -2972,5 +3008,155 @@ mod tests {
                 .iter()
                 .any(|f| f.plan_id == "freeze:ok" && !f.unreadable_marker)
         );
+    }
+
+    // --- #2899: the autonomy budget count on a remote `[state]` backend ---
+
+    /// A config whose rule 0 has a one-failure budget, on the given `[state]`
+    /// block. Valkey keeps its ledger remotely but has no object tier, so no
+    /// marker read leaves the machine.
+    fn budget_cfg(state: &str) -> RockyConfig {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("rocky.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[adapter]
+type = "duckdb"
+path = "x.duckdb"
+
+[pipeline.p]
+type = "transformation"
+models = "models/**"
+
+[pipeline.p.target.governance]
+auto_create_schemas = true
+
+{state}
+
+[policy]
+version = 1
+
+[[policy.rules]]
+principal = "agent"
+capability = "apply"
+scope = {{ any = true }}
+effect = "allow"
+autonomy_budget = {{ failures = 1, window = "7d" }}
+"#
+            ),
+        )
+        .unwrap();
+        rocky_core::config::parse_rocky_config(&path).unwrap()
+    }
+
+    const VALKEY_STATE: &str = "[state]\nbackend = \"valkey\"\nvalkey_url = \"redis://example\"\n";
+
+    fn budget_decision(
+        plan_id: &str,
+        effect: PolicyEffect,
+        rule_id: Option<usize>,
+        verify_after: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> PolicyDecisionRecord {
+        PolicyDecisionRecord {
+            approval: None,
+            seq: 0,
+            keys_recorded: false,
+            fail_closed: false,
+            models: Vec::new(),
+            timestamp: now - Duration::hours(1),
+            plan_id: plan_id.to_string(),
+            principal: PolicyPrincipal::Agent,
+            capability: PolicyCapability::Apply,
+            model: "m".to_string(),
+            effect,
+            rule_id,
+            reason: "r".to_string(),
+            verify_after,
+            auto_apply: None,
+            principal_ref: None,
+        }
+    }
+
+    /// Rule 0 allowed plan p1, then p1 failed its verify-after check: one
+    /// failure, which exhausts a one-failure budget.
+    fn one_burned_failure(now: DateTime<Utc>) -> Vec<PolicyDecisionRecord> {
+        vec![
+            budget_decision("p1", PolicyEffect::Allow, Some(0), Vec::new(), now),
+            budget_decision(
+                "p1",
+                PolicyEffect::Deny,
+                Some(0),
+                vec!["row_count".to_string()],
+                now,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_local_backend_counts_the_budget_from_the_ledger() {
+        let now = Utc::now();
+        let cfg = budget_cfg("");
+        let out = build_autonomy(Some(&cfg), &one_burned_failure(now), now);
+        assert_eq!(out.availability, SectionAvailability::Available);
+        assert_eq!(out.degraded_rules.len(), 1, "{out:?}");
+        assert_eq!(out.degraded_rules[0].failures, 1);
+        assert!(out.note.is_none(), "{out:?}");
+    }
+
+    /// #2899. On a remote backend the local ledger is a mirror that can be
+    /// stale, so the brief must not count failures from it, and finding
+    /// nothing must not read as an all-clear (`no_data`).
+    #[test]
+    fn a_remote_backend_does_not_count_the_budget_from_the_local_mirror() {
+        let now = Utc::now();
+        let cfg = budget_cfg(VALKEY_STATE);
+        for decisions in [one_burned_failure(now), Vec::new()] {
+            let out = build_autonomy(Some(&cfg), &decisions, now);
+            assert_eq!(
+                out.availability,
+                SectionAvailability::Unavailable,
+                "{out:?}"
+            );
+            assert!(out.degraded_rules.is_empty(), "{out:?}");
+            let note = out.note.as_deref().unwrap_or_default();
+            assert!(note.contains("local ledger mirror"), "{note}");
+            assert!(note.contains("not counted"), "{note}");
+        }
+    }
+
+    /// #2899. A freeze in the mirror still shows, so the section is
+    /// `available`, but the text must not print the budget all-clear line.
+    #[test]
+    fn a_remote_backend_with_a_freeze_shows_it_without_a_budget_all_clear() {
+        let now = Utc::now();
+        let cfg = budget_cfg(VALKEY_STATE);
+        let mut decisions = one_burned_failure(now);
+        let mut freeze = budget_decision(
+            &format!("freeze:agent:{}", now.to_rfc3339()),
+            PolicyEffect::Deny,
+            None,
+            Vec::new(),
+            now,
+        );
+        freeze.model = "any".to_string();
+        decisions.push(freeze);
+        let autonomy = build_autonomy(Some(&cfg), &decisions, now);
+        assert_eq!(
+            autonomy.availability,
+            SectionAvailability::Available,
+            "{autonomy:?}"
+        );
+        assert_eq!(autonomy.active_freezes.len(), 1, "{autonomy:?}");
+        assert!(autonomy.degraded_rules.is_empty());
+        assert!(autonomy.note.is_some());
+
+        let mut out = empty_brief(now, BriefSince::Hours24, None, "test");
+        out.autonomy = autonomy;
+        let md = render_markdown(&out);
+        assert!(!md.contains("No autonomy budgets exhausted."), "{md}");
+        assert!(md.contains("local ledger mirror"), "{md}");
     }
 }
