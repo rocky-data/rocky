@@ -1167,7 +1167,11 @@ pub fn build_runtime_dag_with_model_edges(
                 .and_then(|a| config.adapters.get(a))
                 .map(|a| a.adapter_type.as_str());
             models.iter().map(move |m| {
-                let input = PhysicalEdgeModel::from_model(m).with_effective_catalog(catalog);
+                // DuckDB also binds a two-part read `x.table` as
+                // `catalog.table` (#2824); `rocky run` derives the same.
+                let input = PhysicalEdgeModel::from_model(m)
+                    .with_effective_catalog(catalog)
+                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
                 let input = match adapter {
                     Some(adapter) => input.with_adapter(adapter),
                     None => input,
@@ -4109,6 +4113,37 @@ mod tests {
             phase_index(&runtime.dag, "transformation:orders_model")
                 < phase_index(&runtime.dag, "transformation:mart")
         );
+    }
+
+    /// #2824: DuckDB binds `db.bad` as `catalog.table`, so `run --dag` must
+    /// order a reader of it after the model that writes `db.silver.bad`. A
+    /// config whose adapter is not DuckDB reads `db.bad` as `schema.table`.
+    #[test]
+    fn a_two_part_read_is_ordered_as_catalog_table_on_duckdb_only() {
+        let models = || {
+            vec![
+                model_reading("bad", ("", "silver", "bad"), "SELECT 1 AS id"),
+                model_reading(
+                    "reader",
+                    ("db", "silver", "reader"),
+                    "SELECT id FROM db.bad",
+                ),
+            ]
+        };
+        let ordered = |config: &RockyConfig| {
+            let by_pipeline = owned_by_sole_transformation(config, models());
+            let runtime = build_runtime_dag(config, &by_pipeline, &[], None, &duckdb_stem_catalog)
+                .expect("runtime dag");
+            has_edge(&runtime.dag, "transformation:bad", "transformation:reader")
+        };
+        assert!(ordered(&duckdb_config(vec![(
+            "t",
+            transform_pipeline(vec![])
+        )])));
+        assert!(!ordered(&config_with_pipelines(vec![(
+            "t",
+            transform_pipeline(vec![])
+        )])));
     }
 
     /// The same project on an adapter that cannot say which catalog its
