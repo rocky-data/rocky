@@ -3317,7 +3317,9 @@ fn merge_local_only(older: &Path, newer: &Path) -> Result<PathBuf, StateSyncErro
 /// Insert every local-only row of `src` into `dst`, keeping the rows `dst`
 /// already has under other keys. A key both hold is resolved by
 /// [`crate::state::merge_local_only_value`], with `src` as the newer copy.
-/// Every table is created in `dst`, empty when `src` lacks it.
+/// When `src` holds a row of a group ([`crate::state::local_only_merge_group`]),
+/// the rows `dst` holds for that group are removed first, so the group comes
+/// whole from `src`. Every table is created in `dst`, empty when `src` lacks it.
 fn overlay_local_only_tables(src: &Path, dst: &Path) -> Result<(), StateSyncError> {
     use redb::ReadableTable;
 
@@ -3344,6 +3346,35 @@ fn overlay_local_only_tables(src: &Path, dst: &Path) -> Result<(), StateSyncErro
             Err(redb::TableError::TableDoesNotExist(_)) => continue,
             Err(e) => return Err(io("redb open_table (src) for local-only merge", &e)),
         };
+        let mut groups = std::collections::BTreeSet::new();
+        for entry in src_table
+            .iter()
+            .map_err(|e| io("redb iter for local-only merge", &e))?
+        {
+            let (k, _) = entry.map_err(|e| io("redb entry for local-only merge", &e))?;
+            if let Some(group) = crate::state::local_only_merge_group(name, k.value()) {
+                groups.insert(group.to_string());
+            }
+        }
+        if !groups.is_empty() {
+            let mut replaced = Vec::new();
+            for entry in dst_table
+                .iter()
+                .map_err(|e| io("redb iter (dst) for local-only merge", &e))?
+            {
+                let (k, _) = entry.map_err(|e| io("redb entry (dst) for local-only merge", &e))?;
+                if crate::state::local_only_merge_group(name, k.value())
+                    .is_some_and(|group| groups.contains(group))
+                {
+                    replaced.push(k.value().to_string());
+                }
+            }
+            for key in replaced {
+                dst_table
+                    .remove(key.as_str())
+                    .map_err(|e| io("redb remove (dst) for local-only merge", &e))?;
+            }
+        }
         let iter = src_table
             .iter()
             .map_err(|e| io("redb iter for local-only merge", &e))?;
@@ -9008,6 +9039,72 @@ mod tests {
 
         assert!(local_only_stash_path(&path).exists());
         assert!(!path.exists());
+    }
+
+    /// Write raw `fulfill_state` rows into the store at `path`.
+    fn put_fulfill_rows(path: &Path, rows: &[(String, &str)]) {
+        if !path.exists() {
+            drop(StateStore::open(path).unwrap());
+        }
+        let db = redb::Database::open(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let def: redb::TableDefinition<&str, &[u8]> =
+                redb::TableDefinition::new("fulfill_state");
+            let mut table = txn.open_table(def).unwrap();
+            for (key, value) in rows {
+                table.insert(key.as_str(), value.as_bytes()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    /// The `fulfill_state` rows of the store at `path`, as text.
+    fn fulfill_rows(path: &Path) -> Vec<(String, String)> {
+        local_only_rows(path)
+            .into_iter()
+            .filter(|((table, _), _)| table == "fulfill_state")
+            .map(|((_, key), value)| (key, String::from_utf8(value).unwrap()))
+            .collect()
+    }
+
+    /// A product's record and journal come whole from one copy (#2867). A
+    /// recreated file numbers its journal from 1 again: mixing it with the
+    /// pending copy would list old rows after new ones. A product only the
+    /// pending copy holds keeps its rows.
+    #[test]
+    fn merge_keeps_each_product_journal_from_one_copy() {
+        use crate::fulfill::{fulfill_journal_key as row, fulfill_state_key as record};
+        let dir = TempDir::new().unwrap();
+        let older = dir.path().join("older.redb");
+        let newer = dir.path().join("newer.redb");
+        let old_journal = ["old-0", "old-1", "old-2", "old-3"];
+        let mut old_rows = vec![
+            (record("p"), "old-3"),
+            (record("q"), "q-0"),
+            (row("q", 1), "q-0"),
+        ];
+        old_rows.extend(
+            (1..)
+                .zip(old_journal)
+                .map(|(seq, value)| (row("p", seq), value)),
+        );
+        put_fulfill_rows(&older, &old_rows);
+        put_fulfill_rows(&newer, &[(record("p"), "new-0"), (row("p", 1), "new-0")]);
+
+        let merged = merge_local_only(&older, &newer).unwrap();
+
+        let mut expected: Vec<(String, String)> = [
+            (record("p"), "new-0"),
+            (row("p", 1), "new-0"),
+            (record("q"), "q-0"),
+            (row("q", 1), "q-0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+        expected.sort();
+        assert_eq!(fulfill_rows(&merged), expected);
     }
 
     /// A stash redb cannot open fails the download, and the error names the

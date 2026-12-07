@@ -360,6 +360,18 @@ pub(crate) fn merge_local_only_value(
         };
     if keep_older { older } else { newer }.to_vec()
 }
+/// The group a local-only row belongs to when two copies are merged (see
+/// [`merge_local_only_value`]): the rows of one group come from one copy, never
+/// from both. Only [`FULFILL_STATE`] has groups, one per product. Its journal
+/// numbers restart at 1 in a recreated file, so mixing two copies' rows would
+/// show a history that never happened and pair a record with journal rows it
+/// did not write (#2867). `None` means the row merges on its own.
+pub(crate) fn local_only_merge_group<'k>(table: &str, key: &'k str) -> Option<&'k str> {
+    if table != FULFILL_STATE.name() {
+        return None;
+    }
+    crate::fulfill::product_of_state_key(key)
+}
 /// Create every table the store at `path` lacks and stamp the schema version,
 /// as a read-write open does, without taking a writer lock. For a scratch file
 /// that is about to be published: a read-only open refuses a store that lacks
