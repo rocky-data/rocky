@@ -100,6 +100,77 @@ fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
     }
 }
 
+/// What to do after a [`ReplaceError::RestoreFailed`] on an incremental
+/// copy's staged rebuild (#2889). `rocky-core`'s message names the states
+/// only: on a `full_refresh` table the right step is to drop the backup, so
+/// this advice is added only where the copy keeps a watermark.
+///
+/// [`ReplaceError::RestoreFailed`]: rocky_core::replace::ReplaceError::RestoreFailed
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{target} is an incremental copy. If both {target} and {backup} exist, the watermark of the \
+     new table in {target} was not recorded, so the next run would append rows it already \
+     holds: drop {target}, not {backup}, and the next run restores {backup} and rebuilds it"
+)]
+struct IncrementalRestoreFailedAdvice {
+    target: String,
+    backup: String,
+}
+
+/// Tag an error of a replication copy's staged swap the way
+/// [`tag_copy_write_error`] tags a plain copy's write (#2889). `incremental`
+/// is true when the copy keeps a watermark (any strategy but `full_refresh`).
+///
+/// - `RestoreFailed`: the final rename may have been applied with its answer
+///   lost. The rollback then fails because the target exists, and the target
+///   holds the new table with no watermark recorded. A retry would append
+///   from the old watermark into it, so the table is never retried.
+/// - `Create`: the plain `CREATE` of a missing target is the copy's write, so
+///   an unknown outcome is tagged as at a plain copy.
+/// - Every other variant leaves the old table under the target name, or under
+///   a backup name the retry's recovery restores first, so a retry is safe.
+///
+/// The match lists every variant, so a new one must be placed here.
+fn tag_swap_error(
+    err: rocky_core::replace::ReplaceError,
+    table: &TableRef,
+    incremental: bool,
+) -> anyhow::Error {
+    use rocky_core::replace::ReplaceError;
+    match err {
+        ReplaceError::RestoreFailed {
+            ref target,
+            ref backup,
+            ..
+        } => {
+            let advice = incremental.then(|| IncrementalRestoreFailedAdvice {
+                target: target.clone(),
+                backup: backup.clone(),
+            });
+            let err = anyhow::Error::from(err);
+            // The tag stays outermost: `classify_table_error` checks for it.
+            let err = match advice {
+                Some(advice) => err.context(advice),
+                None => err,
+            };
+            err.context(CopyWriteOutcomeUnknown {
+                table: table.full_name(),
+            })
+        }
+        err @ ReplaceError::Create { .. } => tag_copy_write_error(anyhow::Error::from(err), table),
+        err @ (ReplaceError::ReservedName { .. }
+        | ReplaceError::LeftoverStage { .. }
+        | ReplaceError::LeftoverBackup { .. }
+        | ReplaceError::Probe { .. }
+        | ReplaceError::Render { .. }
+        | ReplaceError::Build { .. }
+        | ReplaceError::StageTaken { .. }
+        | ReplaceError::MoveAside { .. }
+        | ReplaceError::SwapIn { .. }
+        | ReplaceError::Recover { .. }) => anyhow::Error::from(err),
+    }
+}
+
 /// Context on an error after an appending copy's write succeeded (for example
 /// the target `MAX` read that follows the `INSERT`). The rows are in the
 /// target. Where watermark recovery covers the table, the retry reads the
@@ -12172,6 +12243,7 @@ fn augment_physical_read_edges(
     compile_result: &mut rocky_compiler::compile::CompileResult,
     contain_failures: bool,
     default_catalog: Option<&str>,
+    catalog_table_reads: bool,
     not_run: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -12182,7 +12254,8 @@ fn augment_physical_read_edges(
         .iter()
         .map(|m| {
             let mut input = rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
-                .with_effective_catalog(default_catalog);
+                .with_effective_catalog(default_catalog)
+                .with_two_part_reads_catalog_table(catalog_table_reads);
             if not_run.contains(&m.config.name) {
                 // A query that reads no table: a producer, never a reader.
                 input.sql = "SELECT 1";
@@ -14783,6 +14856,7 @@ async fn execute_models_phase(
             &mut compile_result,
             resilience.contain_failures,
             default_catalog.as_deref(),
+            super::containment::TwoPartReading::of(warehouse).reads_catalog_table(),
             &compile_failed_models,
             &mut output.scheduling_warnings,
         )?;
@@ -21124,7 +21198,13 @@ async fn process_table(
                 statements = ?swap.statements(),
                 "staged replace"
             );
-            let outcome = swap.execute(warehouse).await.map_err(anyhow::Error::from)?;
+            let outcome = swap.execute(warehouse).await.map_err(|e| {
+                tag_swap_error(
+                    e,
+                    &target_table,
+                    !matches!(strategy, MaterializationStrategy::FullRefresh),
+                )
+            })?;
             swap_notes.extend(outcome.recovered);
             swap_notes.extend(outcome.warning);
             outcome.stats
@@ -42880,6 +42960,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -42967,6 +43048,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -43012,6 +43094,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -43108,6 +43191,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             Some("db"),
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -43118,6 +43202,52 @@ auto_create_schemas = true
             "the producer layers strictly before the read that names its catalog"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// #2824: on DuckDB a two-part read `db.orders` is `catalog.table`, so the
+    /// plain-run layering orders the reader after the producer; on any other
+    /// warehouse it is `schema.table` and derives nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_two_part_read_is_layered_as_catalog_table_only_when_the_warehouse_reads_it_so() {
+        let layers = |catalog_table_reads: bool| {
+            let tmp = tempfile::TempDir::new().expect("temp dir");
+            let models_dir = tmp.path().join("models");
+            std::fs::create_dir(&models_dir).expect("mkdir models");
+            write_model_in_catalog(
+                &models_dir,
+                "orders",
+                "SELECT 1 AS id",
+                "db",
+                "main",
+                "orders",
+            );
+            write_model_in_catalog(
+                &models_dir,
+                "mart",
+                "SELECT id FROM db.orders",
+                "db",
+                "main",
+                "mart",
+            );
+            let mut compiled = compile_models(&models_dir);
+            let mut warnings = Vec::new();
+            super::augment_physical_read_edges(
+                &mut compiled,
+                false,
+                None,
+                catalog_table_reads,
+                &BTreeSet::new(),
+                &mut warnings,
+            )
+            .expect("augmentation");
+            compiled.project.layers
+        };
+        assert_eq!(
+            layers(true),
+            vec![vec!["orders".to_string()], vec!["mart".to_string()]]
+        );
+        assert_eq!(layers(false).len(), 1);
     }
 
     /// The same project when the warehouse cannot say which catalog a
@@ -43145,6 +43275,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -43246,6 +43377,69 @@ auto_create_schemas = true
         }
     }
 
+    /// #2824 through the plain-run entry point: on DuckDB `db.z_bad` binds as
+    /// `catalog.table`, to the catalogless producer's `db.main.z_bad`. The run
+    /// must order the reader after it, or the reader (first by name) fails.
+    /// Failure containment is off, so only the plain layering orders the pair.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_plain_duckdb_run_orders_a_two_part_catalog_table_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).expect("mkdir models");
+        write_model_with_target(&models, "z_bad", "SELECT 1 AS id", "main", "z_bad");
+        write_model_with_target(
+            &models,
+            "a_mart",
+            "SELECT id FROM db.z_bad",
+            "main",
+            "a_mart",
+        );
+        let adapter =
+            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&dir.path().join("db.duckdb"))
+                .expect("open duckdb");
+        let mut output = RunOutput::new(String::new(), 0, 1);
+        super::execute_models(
+            &models,
+            None,
+            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            None,
+            &PartitionRunOptions::default(),
+            "run-catalog-table",
+            None,
+            None,
+            &mut output,
+            None,
+            None,
+            &rocky_core::config::SchemaCacheConfig::default(),
+            true, // auto_create_schemas
+            None, // shadow_config (test)
+            &DeferOptions::default(),
+            super::SkipGateConfig::off(),
+            false,
+            false,
+            &rocky_core::run_vars::RunVars::new(),
+            rocky_core::config::ResilienceConfig {
+                contain_failures: false,
+                ..Default::default()
+            },
+            false, // strict_scheduling
+            true,
+            None,
+            None, // freeze_fence (test)
+            false,
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the producer must build first: {e:#}"));
+        assert_eq!(output.tables_failed, 0, "{:?}", output.errors);
+        assert!(
+            output.scheduling_warnings.is_empty(),
+            "{:?}",
+            output.scheduling_warnings
+        );
+    }
+
     /// The review's P1 construction, through the plain-run entry point.
     /// `alpha` reads ANOTHER catalog's `beta_table`; `beta` reads alpha's
     /// table by a two-part name. The real edge is beta-after-alpha and a
@@ -43279,6 +43473,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             Some("prod"),
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -57088,6 +57283,272 @@ timestamp_column = "ts"
             .map(|rows| rows.rows[0][0].as_str().unwrap_or_default().to_string())
             .unwrap_or_default();
         (entry, inserts, rows)
+    }
+
+    /// Runs every statement on DuckDB under Trino's dialect, so a rebuild of
+    /// an existing table goes through the staged swap. Trino's qualified
+    /// `RENAME TO` target is cut to the bare name DuckDB takes. The final
+    /// rename (stage to target) runs, then answers with a 503: the rename was
+    /// applied and its answer lost (#2889). Counts the copy's `INSERT`s.
+    #[cfg(feature = "duckdb")]
+    struct LostRenameTrino<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        dialect: rocky_trino::dialect::TrinoDialect,
+        inserts: std::sync::atomic::AtomicU32,
+        failed_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for LostRenameTrino<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.execute_statement_with_stats(sql).await.map(|_| ())
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            use std::sync::atomic::Ordering;
+            let final_rename =
+                sql.starts_with("ALTER TABLE \"memory\".\"tgt\".\"events__rocky_stage\"");
+            let local = match sql.split_once(" RENAME TO ") {
+                Some((head, to)) => format!("{head} RENAME TO {}", to.rsplit('.').next().unwrap()),
+                None => sql.to_string(),
+            };
+            let stats = self.inner.execute_statement_with_stats(&local).await?;
+            if sql.trim_start().starts_with("INSERT INTO") {
+                self.inserts.fetch_add(1, Ordering::SeqCst);
+            }
+            if final_rename && !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(rocky_core::traits::AdapterError::new(
+                    rocky_trino::connector::TrinoError::HttpStatus {
+                        status: 503,
+                        message: "Service Unavailable".into(),
+                    },
+                ));
+            }
+            Ok(stats)
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #2889: the plain `CREATE` of a missing target is the copy's write.
+    /// When its answer is lost (a 503), Rocky cannot tell whether the table
+    /// was created and filled, so the table must not run again.
+    ///
+    /// Fails with the `Create` arm of `tag_swap_error` moved to the
+    /// untagged list: the 503 then reads as transient and is retried.
+    #[test]
+    fn a_staged_swap_create_with_an_unknown_outcome_is_not_run_again() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let err = rocky_core::replace::ReplaceError::Create {
+            target: "memory.tgt.events".into(),
+            source: rocky_core::traits::AdapterError::new(
+                rocky_trino::connector::TrinoError::HttpStatus {
+                    status: 503,
+                    message: "Service Unavailable".into(),
+                },
+            ),
+        };
+        let error = tag_swap_error(err, &target, true);
+        let (class, _, message) = describe_copy_failure(&error, None, &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        assert!(entry.may_still_run, "{}", entry.error);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+    }
+
+    /// #2889: a `full_refresh` copy keeps no watermark, so a `RestoreFailed`
+    /// on it must not carry the incremental advice to drop the live target.
+    /// It is still tagged, so the table is not run again.
+    #[test]
+    fn a_full_refresh_restore_failed_does_not_say_drop_the_target() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let restore_failed = || rocky_core::replace::ReplaceError::RestoreFailed {
+            target: "memory.tgt.events".into(),
+            backup: "memory.tgt.events__rocky_old".into(),
+            restore_sql: "ALTER TABLE memory.tgt.events__rocky_old RENAME TO events".into(),
+            swap_error: "503".into(),
+            restore_error: "table exists".into(),
+        };
+
+        let full = tag_swap_error(restore_failed(), &target, false);
+        let raw = format!("{full:#}");
+        assert!(full.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(!raw.contains("is an incremental copy"), "{raw}");
+        assert!(!raw.contains("drop memory.tgt.events"), "{raw}");
+
+        let incremental = tag_swap_error(restore_failed(), &target, true);
+        let raw = format!("{incremental:#}");
+        assert!(incremental.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(
+            raw.contains("drop memory.tgt.events, not memory.tgt.events__rocky_old"),
+            "{raw}"
+        );
+    }
+
+    /// #2889: a drift forces a staged rebuild of an incremental table with a
+    /// stored watermark. The final rename is applied, but its answer is lost,
+    /// so the rollback rename fails because the target exists
+    /// (`RestoreFailed`). The target now holds the rebuilt table, and its
+    /// watermark was not recorded. A retry would find the target, see no
+    /// drift, and `INSERT` from the old watermark: the same rows twice. The
+    /// table must keep its first error, be reported `unknown` and not run
+    /// again.
+    ///
+    /// Fails before the fix: the retry runs one `INSERT`, and the target holds
+    /// row 2 twice.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_staged_rebuild_whose_final_rename_answer_was_lost_is_not_run_again() {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            // Row 3 is held back (#2376), so the rebuild lands rows 1 and 2.
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            // `id` as text: a drift the target cannot absorb, so it is rebuilt.
+            "CREATE TABLE tgt.events AS \
+                SELECT CAST(id AS VARCHAR) AS id, ts FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: prior,
+                    updated_at: prior,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: "memory".into(),
+            source_schema: "src".into(),
+            target_catalog: "memory".into(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostRenameTrino {
+            inner: &inner,
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the lost rename answer must fail the first copy");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("Rocky does not know which of the two renames were applied"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("is an incremental copy")
+                && raw.contains(r#"drop "memory"."tgt"."events", not"#),
+            "{raw}"
+        );
+        let (class, _, message) = describe_copy_failure(&error, Some(&task), &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        for idx in super::auto_retry_indices(std::slice::from_ref(&entry)) {
+            assert_eq!(idx, 0);
+            retry_table_after_recovery(
+                &warehouse, &state, &pipeline, &task, None, false, false, false,
+            )
+            .await
+            .unwrap();
+        }
+        let ids = inner
+            .execute_query("SELECT id FROM tgt.events ORDER BY id")
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2"], "the rebuilt rows must land once");
+        assert_eq!(
+            warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the table must not be run again"
+        );
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert_eq!(entry.cooldown_seconds, None);
     }
 
     /// #2800: a copy whose write the warehouse applied, but whose answer was
