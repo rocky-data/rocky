@@ -850,6 +850,10 @@ fn build_autonomy(
     // block. Skipped when there is no durable object tier (Local /
     // Valkey-only). Driven on the dedicated state-sync runtime so this is
     // safe from both the sync CLI arm and the async MCP `estate_brief` tool.
+    // `markers_read` is true only when a durable marker tier exists and its
+    // listing succeeded: then every freeze is in the set (each freeze on such a
+    // backend writes its marker before the ledger upload).
+    let mut markers_read = false;
     let marker_note: Option<String> = match cfg {
         None => None, // the config note below already covers the absent case
         Some(cfg) => match rocky_core::state_sync::durable_tier_provider(&cfg.state) {
@@ -863,6 +867,7 @@ fn build_autonomy(
                 match listed {
                     Ok(markers) => {
                         merge_marker_freezes(&mut active_freezes, markers);
+                        markers_read = true;
                         None
                     }
                     // Never a silent all-clear: an unreadable marker tier is
@@ -886,20 +891,25 @@ fn build_autonomy(
     // from it can miss an exhausted budget. Same rule `/policy` follows for
     // `local_mirror` (#2899). The count is skipped, not shown as a lower
     // bound: a concurrent upload can also erase rows from the authority.
-    let budgets_skipped = cfg.is_some_and(|c| {
-        crate::commands::policy_show_remote_backend(&c.state)
-            && c.policy
+    let remote = cfg.is_some_and(|c| crate::commands::policy_show_remote_backend(&c.state));
+    let budgets_skipped = remote
+        && cfg.is_some_and(|c| {
+            c.policy
                 .as_ref()
                 .is_some_and(|p| p.rules.iter().any(|r| r.autonomy_budget.is_some()))
-    });
+        });
+    // The same staleness hits the freeze set when no durable marker tier was
+    // read (Valkey, or a marker tier that failed): the mirror is then the only
+    // freeze source, and a freeze another pod recorded may be missing. Gated
+    // on `[policy]`, since only then does a freeze take effect.
+    let freezes_mirror_only = remote && !markers_read && cfg.is_some_and(|c| c.policy.is_some());
 
     match cfg {
         Some(cfg) => match &cfg.policy {
             Some(_) if budgets_skipped => {
                 note = Some(
                     "[state] is a remote backend and this brief read only the local ledger \
-                     mirror, which can be stale — autonomy budget failures not counted, and a \
-                     freeze recorded by another pod may be missing"
+                     mirror, which can be stale — autonomy budget failures not counted"
                         .to_string(),
                 );
             }
@@ -934,14 +944,21 @@ fn build_autonomy(
 
     // Fold the marker-tier note in — it must survive both availability arms
     // below (an unreadable marker tier is never an unqualified all-clear).
-    let note = match (note, marker_note) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
-    };
+    // The marker note already says marker freezes are missing when the tier
+    // failed, so the mirror-only freeze note is added only with no tier at all.
+    let mirror_freeze_note = (freezes_mirror_only && marker_note.is_none()).then(|| {
+        "[state] has no durable freeze-marker tier, so freezes come only from the local \
+         ledger mirror, which can be stale — a freeze recorded by another pod may be missing"
+            .to_string()
+    });
+    let note = [note, mirror_freeze_note, marker_note]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a}; {b}"));
 
     // Nothing found on a mirror is not an all-clear: `no_data` would claim the
     // whole ledger was looked at.
-    if budgets_skipped && active_freezes.is_empty() {
+    if (budgets_skipped || freezes_mirror_only) && active_freezes.is_empty() {
         return BriefAutonomySection {
             availability: SectionAvailability::Unavailable,
             note,
@@ -3016,6 +3033,10 @@ mod tests {
     /// block. Valkey keeps its ledger remotely but has no object tier, so no
     /// marker read leaves the machine.
     fn budget_cfg(state: &str) -> RockyConfig {
+        policy_cfg(state, "autonomy_budget = { failures = 1, window = \"7d\" }")
+    }
+
+    fn policy_cfg(state: &str, rule_extra: &str) -> RockyConfig {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("rocky.toml");
         std::fs::write(
@@ -3043,7 +3064,7 @@ principal = "agent"
 capability = "apply"
 scope = {{ any = true }}
 effect = "allow"
-autonomy_budget = {{ failures = 1, window = "7d" }}
+{rule_extra}
 "#
             ),
         )
@@ -3158,5 +3179,28 @@ autonomy_budget = {{ failures = 1, window = "7d" }}
         let md = render_markdown(&out);
         assert!(!md.contains("No autonomy budgets exhausted."), "{md}");
         assert!(md.contains("local ledger mirror"), "{md}");
+    }
+
+    /// #2899 review F1. Valkey has no durable freeze-marker tier, so the
+    /// mirror is the only freeze source. With no budget rule, finding no
+    /// freeze in it must still not read as an all-clear (`no_data`).
+    #[test]
+    fn a_remote_backend_without_a_marker_tier_gives_no_freeze_all_clear() {
+        let now = Utc::now();
+        let cfg = policy_cfg(VALKEY_STATE, "");
+        let out = build_autonomy(Some(&cfg), &[], now);
+        assert_eq!(
+            out.availability,
+            SectionAvailability::Unavailable,
+            "{out:?}"
+        );
+        let note = out.note.as_deref().unwrap_or_default();
+        assert!(note.contains("freezes come only from the local"), "{note}");
+        assert!(!note.contains("not counted"), "{note}");
+
+        // A local backend with the same policy is a full read: `no_data`.
+        let local = policy_cfg("", "");
+        let out = build_autonomy(Some(&local), &[], now);
+        assert_eq!(out.availability, SectionAvailability::NoData, "{out:?}");
     }
 }
