@@ -102,13 +102,21 @@ pub const TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const AUTHENTICATION_FAILED: i32 = 516;
 
 /// ClickHouse error codes that prove the statement stopped before it wrote
-/// any block: syntax error (62), too many simultaneous queries (202),
-/// read-only session (164) and authentication failed (516).
+/// any block: too many simultaneous queries (202), read-only session (164)
+/// and authentication failed (516). They prove it only when the message has
+/// no `Received from ` marker: that marker means a remote shard or replica
+/// raised the error, so other shards may already have written blocks.
+///
+/// Syntax error (62) is left out: a distributed `INSERT ... SELECT` can raise
+/// it on a shard after other shards wrote.
 ///
 /// Codes 47, 60, 81 and 497 are left out on purpose. A materialized view that
 /// reads a dropped table, or a distributed source with one shard that lacks a
 /// table or a grant, can fail with them after other blocks were written.
-const REFUSED_BEFORE_WRITE_CODES: &[i32] = &[62, 164, 202, 516];
+const REFUSED_BEFORE_WRITE_CODES: &[i32] = &[164, 202, 516];
+
+/// Marker ClickHouse puts in the message of an error raised on another node.
+const REMOTE_NODE_MARKER: &str = "Received from ";
 
 impl ChError {
     /// Whether retrying the statement is safe and may succeed: the request
@@ -156,8 +164,10 @@ impl ChError {
             ChError::Transport(e) => !e.is_connect(),
             ChError::Timeout { .. } | ChError::Decode(_) => true,
             ChError::Server {
-                code: Some(code), ..
-            } => !REFUSED_BEFORE_WRITE_CODES.contains(code),
+                code: Some(code),
+                message,
+                ..
+            } => !REFUSED_BEFORE_WRITE_CODES.contains(code) || message.contains(REMOTE_NODE_MARKER),
             ChError::Server {
                 code: None, status, ..
             } => (500..=599).contains(status),
@@ -538,15 +548,39 @@ mod tests {
         for code in [159, 241, 319, 394, 210, 209, 999] {
             assert!(server(Some(code), 500).outcome_unknown(), "{code}");
         }
-        for code in [62, 164, 202, 516] {
+        for code in [164, 202, 516] {
             assert!(!server(Some(code), 500).outcome_unknown(), "{code}");
         }
+        // 62 SYNTAX_ERROR can come from a shard after others wrote.
+        assert!(server(Some(62), 500).outcome_unknown());
         // A 5xx with no code is a proxy in the middle, 503 included.
         assert!(server(None, 503).outcome_unknown());
         assert!(server(None, 502).outcome_unknown());
         assert!(!server(None, 400).outcome_unknown());
         assert!(ChError::Timeout { secs: 1 }.outcome_unknown());
         assert!(!ChError::Config(String::new()).outcome_unknown());
+    }
+
+    #[test]
+    fn a_refused_code_raised_on_a_remote_node_is_unknown() {
+        let remote = |code: i32| ChError::Server {
+            code: Some(code),
+            name: None,
+            status: 500,
+            message: "Code: 164. DB::Exception: Received from shard2:9000. \
+                DB::Exception: Cannot execute query in readonly mode"
+                .to_string(),
+        };
+        for code in [164, 202, 516] {
+            assert!(remote(code).outcome_unknown(), "{code}");
+        }
+        let local = ChError::Server {
+            code: Some(164),
+            name: None,
+            status: 500,
+            message: "Code: 164. DB::Exception: readonly".to_string(),
+        };
+        assert!(!local.outcome_unknown());
     }
 
     #[tokio::test]
