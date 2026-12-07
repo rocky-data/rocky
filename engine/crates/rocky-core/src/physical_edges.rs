@@ -78,6 +78,13 @@ pub struct PhysicalEdgeModel<'a> {
     /// (declared, else [`Self::effective_catalog`]) is `x` and whose table
     /// matches. Off by default: every other warehouse reads `x.table` as
     /// `schema.table` only.
+    ///
+    /// The match ignores the producer's schema on purpose. DuckDB binds
+    /// `x.table` to the catalog's default schema, which is `main` for the
+    /// DuckDB file and DuckLake, but Rocky cannot see it for an attached
+    /// Iceberg catalog. Matching any schema can add an extra guessed edge;
+    /// matching `main` only could miss a real one. An extra edge that closes
+    /// a cycle is skipped with a warning; reading `x.main.table` avoids it.
     pub two_part_reads_catalog_table: bool,
 }
 
@@ -665,8 +672,9 @@ pub fn derivation_warnings(derived: &DerivedPhysicalEdges) -> Vec<String> {
     }
     for (a, b) in &derived.ambiguous_bare_pairs {
         w.push(format!(
-            "models '{a}' and '{b}' each bare-read a name matching the other's table — both \
-             matches are search-path guesses and contradict, so neither ordering was derived; \
+            "models '{a}' and '{b}' each read a name that matches the other's table only by a \
+             guess (a bare read resolved through the search path, or on DuckDB a two-part read \
+             taken as catalog.table) — the guesses contradict, so neither ordering was derived; \
              declare depends_on to state the real direction"
         ));
     }
@@ -791,6 +799,22 @@ mod tests {
         assert_eq!(on(true), vec![("reader".to_string(), "bad".to_string())]);
         // Any other warehouse reads `c2.bad` as `schema.table` only.
         assert!(on(false).is_empty());
+    }
+
+    /// #2824: the `catalog.table` match ignores the producer's schema, since
+    /// an attached catalog's default schema is not always `main` (see
+    /// [`PhysicalEdgeModel::two_part_reads_catalog_table`]).
+    #[test]
+    fn a_catalog_table_read_matches_a_producer_in_any_schema() {
+        let models = [
+            m("bad", "c2", "silver", "bad", "SELECT 1 AS id"),
+            m("reader", "c2", "main", "reader", "SELECT id FROM c2.bad")
+                .with_two_part_reads_catalog_table(true),
+        ];
+        assert_eq!(
+            derive_physical_edges(&models, &[]).edges,
+            vec![("reader".to_string(), "bad".to_string())]
+        );
     }
 
     /// #2824: a catalogless target counts in its established catalog.

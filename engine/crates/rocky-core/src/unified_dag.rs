@@ -4116,13 +4116,13 @@ mod tests {
     }
 
     /// #2824: DuckDB binds `db.bad` as `catalog.table`, so `run --dag` must
-    /// order a reader of it after the model that writes `db.silver.bad`. A
+    /// order a reader of it after the model that writes `db.main.bad`. A
     /// config whose adapter is not DuckDB reads `db.bad` as `schema.table`.
     #[test]
     fn a_two_part_read_is_ordered_as_catalog_table_on_duckdb_only() {
         let models = || {
             vec![
-                model_reading("bad", ("", "silver", "bad"), "SELECT 1 AS id"),
+                model_reading("bad", ("", "main", "bad"), "SELECT 1 AS id"),
                 model_reading(
                     "reader",
                     ("db", "silver", "reader"),
