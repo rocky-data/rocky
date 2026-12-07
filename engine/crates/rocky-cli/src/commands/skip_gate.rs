@@ -692,11 +692,23 @@ fn change_marker_vetoes(prev: Option<&str>, cur: Option<&str>) -> bool {
 /// plain identifier. A shorter name resolves against the session's default
 /// catalog, and filling one in could probe a different table; a quoted name
 /// keeps its quote characters. Either way there is no marker, and the veto
-/// does not apply. A probe error is `None` too: with a marker in the
-/// baseline, that one-sided reading forces a build.
+/// does not apply. A probe error is `None` too, logged as a warning: with a
+/// marker in the baseline, that one-sided reading forces a build. A probe that
+/// fails on every run leaves `None` on both sides, so the old rules decide
+/// alone; the warning is the only sign of that.
 async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) -> Option<String> {
     let table = plain_three_part_ref(table_ref)?;
-    warehouse.source_change_marker(&table).await.ok().flatten()
+    match warehouse.source_change_marker(&table).await {
+        Ok(marker) => marker,
+        Err(e) => {
+            tracing::warn!(
+                table = %table_ref,
+                error = %e,
+                "source_change_marker failed; the skip gate checks this source without a change marker"
+            );
+            None
+        }
+    }
 }
 
 /// Split `catalog.schema.table` into a [`rocky_ir::TableRef`], or `None`
