@@ -554,10 +554,9 @@ pub fn redacted_error_chain(error: &(dyn std::error::Error + 'static)) -> Option
     while let Some(link) = current {
         // A wrapper such as `ModelError::EnvSubstitution` holds the config
         // error in a `Box`, and its source is then the `Box`.
-        let found = link.downcast_ref::<ConfigError>().or_else(|| {
-            link.downcast_ref::<Box<ConfigError>>()
-                .map(|boxed| boxed.as_ref())
-        });
+        let found = link
+            .downcast_ref::<ConfigError>()
+            .or_else(|| link.downcast_ref::<Box<ConfigError>>().map(AsRef::as_ref));
         if let Some(found) = found {
             config_error = Some(found);
             break;
