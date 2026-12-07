@@ -2199,8 +2199,8 @@ fn route_table() -> Vec<Route> {
                  list as exhaustive: `not_consulted` means no `[policy]` block, so nothing \
                  is enforced; `local_mirror` means a remote `[state]` backend whose \
                  authoritative ledger this read-only route does not download, so another \
-                 pod's freeze can be missing while an apply still denies. A missing \
-                 `rocky.toml` is the default posture. A source that exists but cannot be \
+                 pod's freeze can be missing while an apply still denies, and a rule's \
+                 `autonomy_budget.used` is left out. A missing `rocky.toml` is the default posture. A source that exists but cannot be \
                  read is a `500`, never an empty list. The same bytes as \
                  `rocky policy show --output json`.",
             path_params: &[],

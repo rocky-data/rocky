@@ -2464,8 +2464,9 @@ expect = \"allow\"
     }
 
     /// Budget use is the evaluator's own count: a failed verify-after plan in
-    /// which the rule won burns it once; a failure outside the window, a
-    /// passing custody row and an unparsable window do not or report no count.
+    /// which the rule won burns it once; a failure outside the window does not
+    /// burn it, an unparsable window reports no count, and each rule reads its
+    /// own index.
     #[test]
     fn assemble_policy_show_reports_autonomy_budget_use() {
         use rocky_core::config::{PolicyCapability, PolicyEffect};
@@ -2485,6 +2486,13 @@ capability = "apply"
 effect = "allow"
 scope = { models = ["x"] }
 autonomy_budget = { failures = 2, window = "soon" }
+
+[[rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { models = ["y"] }
+autonomy_budget = { failures = 5, window = "24h" }
 "#,
         )
         .unwrap();
@@ -2523,6 +2531,11 @@ autonomy_budget = { failures = 2, window = "soon" }
             // Plan p2 failed 48h ago: outside the 24h window.
             row("p2", Some(0), 49),
             row("p2", None, 48),
+            // Plans p3 and p4 failed inside the window; rule 2 won both.
+            row("p3", Some(2), 3),
+            row("p3", None, 2),
+            row("p4", Some(2), 3),
+            row("p4", None, 2),
         ];
         let ledger = PolicyShowLedger {
             source: PolicyLedgerSource::Read,
@@ -2534,6 +2547,7 @@ autonomy_budget = { failures = 2, window = "soon" }
         let used = |i: usize| out.rules[i].autonomy_budget.as_ref().unwrap().used;
         assert_eq!(used(0), Some(1));
         assert_eq!(used(1), None, "an unparsable window has no honest count");
+        assert_eq!(used(2), Some(2), "each rule counts its own index");
 
         // A local mirror of a remote ledger can be missing or stale: no count.
         let mirror = PolicyShowLedger {
