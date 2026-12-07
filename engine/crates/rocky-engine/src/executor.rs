@@ -360,8 +360,9 @@ fn attach_catalogs(models: &[Model], db: &DuckDbConnector) -> HashMap<String, St
 
 /// Every model in dependency order, with the models it depends on: the
 /// compile graph plus the edges a run derives for a read of another model's
-/// target by its qualified name (`rocky_core::physical_edges`). A
-/// catalogless target lives in `default_catalog` here.
+/// target by its qualified name (`rocky_core::physical_edges`), including a
+/// two-part `catalog.table` read of a target in schema `main`. A catalogless
+/// target lives in `default_catalog` here.
 fn execution_order(
     compile_result: &CompileResult,
     default_catalog: &str,
@@ -378,6 +379,9 @@ fn execution_order(
         .map(|m| {
             rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
                 .with_effective_catalog(Some(default_catalog))
+                // Local execution is always DuckDB, which reads `x.table` as
+                // `catalog.table` when no schema `x` holds it.
+                .with_two_part_reads_catalog_table(true)
         })
         .collect();
     let derived = rocky_core::physical_edges::derive_physical_edges(&inputs, &existing);
@@ -1139,5 +1143,20 @@ mod tests {
             failure(&result, "aa_reader").is_some_and(|w| w.contains("upstream 'zz_producer'")),
             "{result:?}"
         );
+    }
+
+    /// DuckDB reads a two-part `c2.bad` as `c2.main.bad`: the reader runs
+    /// after the model that writes `c2.main.bad`, though its name sorts first.
+    #[test]
+    fn a_two_part_catalog_table_read_runs_after_its_producer() {
+        let (result, db, _) = run(
+            &[
+                m("zz_producer", "SELECT 5 AS v", ("c2", "main", "bad")),
+                m("aa_reader", "SELECT v FROM c2.bad", ("c2", "s", "r")),
+            ],
+            "",
+        );
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(value(&db, "c2.s.r"), "5");
     }
 }

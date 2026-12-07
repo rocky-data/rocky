@@ -246,6 +246,11 @@ enum AggregateKind {
     ListAgg,
 }
 
+/// Whether E042 judges the argument of the aggregate `name` (upper case).
+pub(crate) fn judges_aggregate(name: &str) -> bool {
+    aggregate_kind(name).is_some()
+}
+
 fn aggregate_kind(name: &str) -> Option<AggregateKind> {
     match name {
         "SUM" | "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
