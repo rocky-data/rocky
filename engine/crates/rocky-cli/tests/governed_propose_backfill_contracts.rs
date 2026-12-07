@@ -89,6 +89,17 @@ column_match = false
     (config, models)
 }
 
+/// A contract that names a type the `BIGINT` source column does not have.
+/// The cache cannot check it (`I003`); the describe can, and must refuse it
+/// with `E011`.
+const WRONG_TYPE_CONTRACT: &str =
+    "[[columns]]\nname = \"customer_id\"\ntype = \"STRING\"\nnullable = false\n";
+
+/// Replace the contract that `project` wrote.
+fn write_contract(root: &Path, contract: &str) {
+    std::fs::write(root.join("contracts").join("fct.contract.toml"), contract).expect("contract");
+}
+
 async fn propose(
     root: &Path,
     config: &Path,
@@ -163,6 +174,40 @@ async fn propose_keeps_e012_on_a_nullable_source() {
     }
 }
 
+/// A described source whose type differs from the contract type is refused
+/// with `E011`, and no plan is saved. Before #2896 the cache left the type
+/// unchecked (`I003`) and only the `E012` refused.
+#[tokio::test]
+async fn propose_refuses_a_contract_type_the_described_source_lacks() {
+    for model in [None, Some("fct")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let (config, models) = project(&root, Some("NOT NULL")).await;
+        write_contract(&root, WRONG_TYPE_CONTRACT);
+        match propose(&root, &config, &models, model).await {
+            Err(ProposeError::Compile(message)) => {
+                assert!(
+                    message.contains("E011"),
+                    "{model:?}: refused with E011: {message}"
+                );
+                assert!(
+                    !message.contains("E012"),
+                    "{model:?}: the NOT NULL source clears the E012: {message}"
+                );
+            }
+            other => panic!("{model:?}: a wrong contract type must refuse with E011: {other:?}"),
+        }
+        assert!(
+            !root.join(".rocky").join("plans").exists()
+                || std::fs::read_dir(root.join(".rocky").join("plans"))
+                    .expect("plans dir")
+                    .next()
+                    .is_none(),
+            "{model:?}: no plan is saved"
+        );
+    }
+}
+
 /// A warehouse that cannot be opened read-only describes nothing: the propose
 /// keeps its cache-only `E012`, as before #2896, and never creates the
 /// warehouse file.
@@ -185,7 +230,8 @@ async fn propose_without_a_warehouse_keeps_e012_and_creates_nothing() {
 
 /// `rocky backfill` describes the source on the warehouse its apply runs on,
 /// saves the plan, and stores the described source. A nullable source keeps
-/// the refusal.
+/// the refusal. A contract type the described source lacks (`E011`) refuses
+/// too: without the describe the type stays unchecked and the plan is saved.
 ///
 /// One test, because `run_backfill` writes under the current directory and
 /// `cargo test` runs the tests of a file as threads of one process.
@@ -238,5 +284,25 @@ async fn backfill_describes_a_not_null_source() {
                 .next()
                 .is_none(),
         "no plan is saved"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let (config, models) = project(&root, Some("NOT NULL")).await;
+    write_contract(&root, WRONG_TYPE_CONTRACT);
+    let error = backfill(config, models, root.clone())
+        .await
+        .expect_err("a contract type the source lacks must refuse with E011");
+    assert!(
+        format!("{error:#}").contains("1 compile error"),
+        "refused on the one E011: {error:#}"
+    );
+    assert!(
+        !root.join(".rocky").join("plans").exists()
+            || std::fs::read_dir(root.join(".rocky").join("plans"))
+                .expect("plans dir")
+                .next()
+                .is_none(),
+        "no plan is saved on the E011"
     );
 }

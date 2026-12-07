@@ -124,10 +124,12 @@ pub(crate) async fn run_backfill_in(
     let config_path = &root.join(config_path);
     let models_dir_at_root = crate::commands::apply::plan_models_dir(root, Some(models_dir));
 
-    // Open the state store best-effort: it is required for --from-last-run and
-    // for the historical cost estimate, but a manual backfill can still compose
-    // (with an unavailable cost estimate) without one.
-    let store = StateStore::open_read_only(state_path).ok();
+    // The state store is opened only for the short reads that need it
+    // (--from-last-run seeds and the cost estimate), never across the compile
+    // or the warehouse describe below. A read-only handle still holds redb's
+    // exclusive file lock, so a handle kept open here would make the schema
+    // cache load fail and every other command see `Busy` while the describe
+    // waits on the warehouse (#2914).
 
     // 1. Compile first so lineage + strategy are available, and so the seed
     //    resolution can validate names against the real model graph.
@@ -138,13 +140,16 @@ pub(crate) async fn run_backfill_in(
 
     // 2. Resolve the affected seed models + the trigger label.
     let (seeds, trigger) = if from_last_run {
-        let store = store.as_ref().with_context(|| {
-            format!(
-                "no state store at {} — --from-last-run needs run history",
-                state_path.display()
-            )
-        })?;
-        (seeds_from_last_run(store, &compiled)?, "last_run_failure")
+        let store = StateStore::open_read_only(state_path)
+            .ok()
+            .with_context(|| {
+                format!(
+                    "no state store at {} — --from-last-run needs run history",
+                    state_path.display()
+                )
+            })?;
+        // The handle drops at the end of this block, before the describe.
+        (seeds_from_last_run(&store, &compiled)?, "last_run_failure")
     } else {
         if seed_models.is_empty() {
             bail!(
@@ -315,10 +320,12 @@ pub(crate) async fn run_backfill_in(
         )
     }));
 
-    // 6. Cost estimate from historical observations (offline).
+    // 6. Cost estimate from historical observations (offline). Best-effort:
+    // a manual backfill still composes (with an unavailable estimate) without
+    // a state store. The read handle drops here so the escalation write below
+    // can open its own handle on the same store.
+    let store = StateStore::open_read_only(state_path).ok();
     let cost_estimate = estimate_cost(&ordered, store.as_ref(), &backfill_cfg);
-    // The read handle drops here so the escalation write below can open its
-    // own handle on the same store.
     drop(store);
 
     // 7. Persist the plan (always review-gated).
