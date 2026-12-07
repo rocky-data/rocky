@@ -328,6 +328,59 @@ const AI_USAGE_DROPPED_KEY: &str = "ai_usage_dropped";
 fn is_ai_usage_reserved_key(key: &str) -> bool {
     key == AI_USAGE_SINCE_KEY || key == AI_USAGE_DROPPED_KEY
 }
+/// The value to keep when two copies of one local-only row are merged (a
+/// pending local-only stash and the current local file, see
+/// `state_sync::publish_merged`). `newer` wins, except for the two reserved
+/// [`AI_USAGE`] rows: recording began at the EARLIER of the two instants (a
+/// recreated file stamps "now"), and the dropped count is the larger one (a
+/// sum would count twice when a merge is replayed).
+pub(crate) fn merge_local_only_value(
+    table: &str,
+    key: &str,
+    older: &[u8],
+    newer: &[u8],
+) -> Vec<u8> {
+    fn parsed<T: std::str::FromStr>(raw: &[u8]) -> Option<T> {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    }
+    let keep_older = table == AI_USAGE.name()
+        && match key {
+            AI_USAGE_SINCE_KEY => {
+                let at = |raw| {
+                    parsed::<String>(raw)
+                        .and_then(|text| chrono::DateTime::parse_from_rfc3339(&text).ok())
+                };
+                match (at(older), at(newer)) {
+                    (Some(older), Some(newer)) => older < newer,
+                    (older, newer) => older.is_some() && newer.is_none(),
+                }
+            }
+            AI_USAGE_DROPPED_KEY => parsed::<u64>(older) > parsed::<u64>(newer),
+            _ => false,
+        };
+    if keep_older { older } else { newer }.to_vec()
+}
+/// The group a local-only row belongs to when two copies are merged (see
+/// [`merge_local_only_value`]): the rows of one group come from one copy, never
+/// from both. Only [`FULFILL_STATE`] has groups, one per product. Its journal
+/// numbers restart at 1 in a recreated file, so mixing two copies' rows would
+/// show a history that never happened and pair a record with journal rows it
+/// did not write (#2867). `None` means the row merges on its own.
+pub(crate) fn local_only_merge_group<'k>(table: &str, key: &'k str) -> Option<&'k str> {
+    if table != FULFILL_STATE.name() {
+        return None;
+    }
+    crate::fulfill::product_of_state_key(key)
+}
+/// Create every table the store at `path` lacks and stamp the schema version,
+/// as a read-write open does, without taking a writer lock. For a scratch file
+/// that is about to be published: a read-only open refuses a store that lacks
+/// a table.
+pub(crate) fn materialize_tables(path: &Path) -> Result<(), StateError> {
+    let db = open_redb_with_retry(path, None)?;
+    StateStore::init_db(&db, path, OpenMode::ReadWrite, SchemaMismatchPolicy::Fail)?;
+    Ok(())
+}
 /// The schema version that added [`AI_USAGE`].
 const AI_USAGE_SINCE_SCHEMA_VERSION: u32 = 35;
 /// The table a read-only open tolerates being absent, and only in a store
@@ -12410,6 +12463,19 @@ mod environment_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merging_local_only_values_keeps_the_larger_dropped_count() {
+        let merge = |older: &str, newer: &str| {
+            merge_local_only_value(
+                AI_USAGE.name(),
+                AI_USAGE_DROPPED_KEY,
+                older.as_bytes(),
+                newer.as_bytes(),
+            )
+        };
+        assert_eq!(merge("10", "9"), b"10");
+        assert_eq!(merge("9", "10"), b"10");
+    }
 
     /// A state directory that cannot be created is its own error: it names
     /// the directory and the OS error, not the lock file. A regular file
