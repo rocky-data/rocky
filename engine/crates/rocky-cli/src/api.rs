@@ -129,7 +129,7 @@ use crate::output::{
     TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
 };
 use rocky_core::config_error_text::{
-    REASON_NOT_SHOWN, redacted_error_chain, with_parse_errors_redacted,
+    REASON_NOT_SHOWN, redacted_error_chain, with_config_errors_redacted,
 };
 
 use crate::commands::package::PackageListOutput;
@@ -1936,7 +1936,7 @@ async fn cost_month(
     .map_err(|e| map_state_err(e, &state))?;
     // A warning can carry the reason a model file did not load.
     for warning in &mut output.warnings {
-        *warning = with_parse_errors_redacted(warning);
+        *warning = with_config_errors_redacted(warning);
     }
     Ok(PrettyJson(output))
 }
@@ -2595,7 +2595,7 @@ async fn freshness(
 /// bug. The refusal itself is unchanged and stays fail-closed: nothing is ever
 /// served unmasked.
 fn sample_failure_to_api_error(mut failure: crate::commands::PreviewFailure) -> ApiError {
-    failure.message = with_parse_errors_redacted(&failure.message);
+    failure.message = with_config_errors_redacted(&failure.message);
     let status = match failure.kind.as_str() {
         "model_not_found" => StatusCode::NOT_FOUND,
         "warehouse_gated" => StatusCode::FORBIDDEN,
@@ -3152,7 +3152,7 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
             message = message.replace(&root, ".");
         }
     }
-    with_parse_errors_redacted(&message)
+    with_config_errors_redacted(&message)
 }
 
 /// Map an error from a pure, config-reading route. A `rocky.toml` the engine
@@ -5668,8 +5668,9 @@ fn failed_job_message(
 /// values the file holds, so the job's `error` is this report instead.
 ///
 /// The config is loaded when the job fails, with the loader that relaxes only
-/// unset credential variables. An error that loader does not give names
-/// variables, not values. `None` when the config loads or there is none.
+/// unset credential variables. An error only the child's loader gives, such
+/// as an unset placeholder, stays in the child's stderr, which
+/// [`sanitize_job_text`] cleans. `None` when the config loads or there is none.
 async fn job_config_error(config_path: Option<std::path::PathBuf>) -> Option<String> {
     tokio::task::spawn_blocking(move || {
         rocky_core::config::load_optional_project_config(config_path.as_deref())
@@ -6016,7 +6017,7 @@ fn sanitize_job_text(text: &str) -> String {
         .filter(|line| !is_backtrace_line(line))
         .map(strip_panic_location)
         .collect();
-    let text = with_parse_errors_redacted(&lines.join("\n"));
+    let text = with_config_errors_redacted(&lines.join("\n"));
     let text = redact_absolute_paths(&crate::secret_filter::redact(text.trim()));
     let text = text.trim();
     if text.len() <= JOB_ERROR_MAX_BYTES {
@@ -19123,6 +19124,21 @@ adapter = "db"
                 format!("{duckdb}[pipeline.p]\ntype = \"{marker}\"\n"),
             ),
             (
+                "multi-line value with an expected part",
+                format!("{duckdb}[state]\nbackend = \"\"\"x, expected {marker}\nfoo\"\"\"\n"),
+            ),
+            (
+                "placeholder that is not a name",
+                format!("{duckdb}[state]\nbackend = \"${{{marker} x}}\"\n"),
+            ),
+            (
+                "placeholder with a comma in the hint",
+                format!(
+                    "{duckdb}[branch.approval]\n\
+                     required = \"${{KEYMARK_SET_2846:-qq}}${{PATH, {marker}:-zz}}\"\n"
+                ),
+            ),
+            (
                 "validation, single quote",
                 format!("{duckdb}{}", attach_with(&format!("ab'{marker} host=db"))),
             ),
@@ -19171,6 +19187,9 @@ adapter = "db"
             }
             if shape == "syntax" {
                 assert!(reason.contains("line 4, column"), "{reason}");
+            }
+            if shape.starts_with("multi-line") {
+                assert!(reason.contains("unknown variant"), "{reason}");
             }
             if shape.starts_with("validation") {
                 assert!(reason.contains("adapter 'default': attach"), "{reason}");
@@ -19258,6 +19277,14 @@ adapter = "db"
                 format!("name = \"m\"\ndepends_on = \"{marker}\"\n"),
             ),
             ("_defaults.toml", format!("name = \"{marker}\n")),
+            (
+                "m.toml",
+                format!("name = \"m\"\ndescription = \"${{{marker} x}}\"\n"),
+            ),
+            (
+                "m.toml",
+                format!("name = \"m\"\n\n[strategy]\ntype = \"\"\"x, expected {marker}\ny\"\"\"\n"),
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (root, config, state_path) = marker_project(dir.path());
@@ -19359,6 +19386,27 @@ adapter = "db"
                 "{error}"
             );
         }
+
+        // The server's loader forgives an unset placeholder and the child's
+        // does not, so the child's stderr is the job's error. A placeholder
+        // that is not a variable name is not shown there either.
+        std::fs::write(
+            &config,
+            format!("[adapter]\ntype = \"duckdb\"\npath = \"${{{LOAD_MARKER} x}}\"\n"),
+        )
+        .unwrap();
+        let raw = rocky_core::config::load_rocky_config(&config)
+            .expect_err("the strict loader refuses an unset placeholder")
+            .to_string();
+        assert!(raw.contains(LOAD_MARKER), "control: {raw}");
+        let stderr = format!("Error: failed to load config\n\nCaused by:\n    {raw}\n");
+        let config_error = job_config_error(Some(config.clone())).await;
+        let error = failed_job_message("run", &"exit status: 1", &stderr, config_error);
+        assert!(!error.contains(LOAD_MARKER), "{error}");
+        assert!(
+            error.contains("an environment variable referenced in config is not set"),
+            "{error}"
+        );
 
         std::fs::write(&config, "[adapter]\ntype = \"duckdb\"\n").unwrap();
         assert_eq!(job_config_error(Some(config)).await, None);

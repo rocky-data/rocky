@@ -15,7 +15,7 @@ use rocky_core::dag_status::DagStatusStore;
 
 use crate::auth::ServeToken;
 use crate::schema_cache_throttle::SchemaCacheThrottle;
-use rocky_core::config_error_text::with_parse_errors_redacted;
+use rocky_core::config_error_text::with_config_errors_redacted;
 
 /// How long `GET /api/v1/models/{name}/rows` waits for a sample before
 /// answering `504 sample_timeout`, unless [`ServerState::set_sample_timeout`]
@@ -675,7 +675,7 @@ impl ServerState {
                     result
                 }
                 Some(Err(e)) => {
-                    let reason = with_parse_errors_redacted(&format!("{e:#}"));
+                    let reason = with_config_errors_redacted(&format!("{e:#}"));
                     // The fallback fails outright when `models/` is absent or
                     // holds no model ("no models found"). Serving nothing with
                     // the loader error buried in diagnostics would be a `200`
@@ -789,7 +789,7 @@ impl ServerState {
                 // the SPA describing a project whose models cannot be read as
                 // clean.
                 warn!(error = %e, "compilation failed");
-                let reason = with_parse_errors_redacted(&e);
+                let reason = with_config_errors_redacted(&e);
                 self.publish_failure(reason.clone()).await;
                 RecompileOutcome {
                     config_error: config_unreadable,

@@ -6,8 +6,10 @@
 //! builds the same report from parts known not to be values: the line and
 //! column, key paths, table and field names, environment variable names and
 //! Rocky's own wording. It does not scan the rendered message for quotes. It
-//! rebuilds it from an allow-list, so a value cannot pass through, whatever
-//! characters it holds.
+//! rebuilds it from an allow-list, so the characters a value holds, quotes
+//! included, do not decide what is kept. A reason that runs over several
+//! lines keeps only its label, and a `${...}` placeholder is named only when
+//! it holds a variable name.
 //!
 //! The CLI keeps the full report. A surface that is served to other readers,
 //! such as an HTTP response, uses the redacted one.
@@ -105,12 +107,29 @@ fn expected_part(line: &str) -> Option<&str> {
         .map(|at| &line[at + ", expected ".len()..])
 }
 
-/// One line of a `toml` or `serde` reason, rebuilt from parts that hold no
-/// value. A reason Rocky does not recognise becomes [`REASON_NOT_SHOWN`].
+/// The first line of a `toml` or `serde` reason, rebuilt from parts that hold
+/// no value. A reason Rocky does not recognise becomes [`REASON_NOT_SHOWN`].
+///
+/// `more_lines` says the reason goes on past `line`. A multi-line string
+/// value in the reason is then cut at the end of `line`, so the text after
+/// the last `, expected ` on `line` can be part of that value. Only the label
+/// is then kept, without the expected part.
 ///
 /// A reason this function returns is returned unchanged when it is passed in
 /// again, so a message can be redacted twice.
-fn redacted_reason(line: &str) -> String {
+fn redacted_reason(line: &str, more_lines: bool) -> String {
+    let reason = redacted_reason_line(line);
+    if !more_lines {
+        return reason;
+    }
+    match reason.split_once(", expected ") {
+        Some((label, _)) => label.to_string(),
+        None => reason,
+    }
+}
+
+/// [`redacted_reason`] for a reason that is all on `line`.
+fn redacted_reason_line(line: &str) -> String {
     if line == REASON_NOT_SHOWN {
         return line.to_string();
     }
@@ -185,7 +204,7 @@ fn is_gutter(line: Option<&&str>) -> bool {
 /// Whether `name` is an environment variable name: a letter or `_`, then
 /// letters, digits and `_`. A `${...}` placeholder can hold any text, so a
 /// name that is not one is not shown.
-fn is_env_var_name(name: &str) -> bool {
+pub(crate) fn is_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -226,6 +245,11 @@ fn redacted_env_var_hint(hint: &str) -> String {
     out
 }
 
+/// Whether any of `lines` holds text other than white space.
+fn has_text(lines: &[&str]) -> bool {
+    lines.iter().any(|line| !line.trim().is_empty())
+}
+
 /// The line and column from a `TOML parse error at line L, column C` header.
 fn parse_error_position(line: &str) -> Option<(u64, u64)> {
     let rest = line.strip_prefix("TOML parse error at line ")?;
@@ -257,42 +281,88 @@ pub fn redacted_toml_error(rendered: &str) -> String {
         // Header, gutter, source line, caret, then the reason. A message this
         // function already rebuilt has the reason right after the header.
         let reason_at = if is_gutter(lines.get(1)) { 4 } else { 1 };
-        let reason = lines
-            .get(reason_at)
-            .map_or_else(|| REASON_NOT_SHOWN.to_string(), |r| redacted_reason(r));
+        let more_lines = has_text(lines.get(reason_at + 1..).unwrap_or_default());
+        let reason = lines.get(reason_at).map_or_else(
+            || REASON_NOT_SHOWN.to_string(),
+            |r| redacted_reason(r, more_lines),
+        );
         return format!("TOML parse error at line {line}, column {column}\n{reason}");
     }
-    let reason = lines
-        .first()
-        .map_or_else(|| REASON_NOT_SHOWN.to_string(), |r| redacted_reason(r));
-    let key_line = lines
+    // The last line that holds text, when it is a key path: `toml` writes
+    // `in `a.b`` after the reason.
+    let last_text = lines
         .iter()
+        .enumerate()
         .skip(1)
         .rev()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| line.strip_prefix("in `")?.strip_suffix('`'))
-        .filter(|path| is_key_text(path));
-    match key_line {
+        .find(|(_, line)| !line.trim().is_empty());
+    let key_line = last_text.and_then(|(at, line)| {
+        let path = line.strip_prefix("in `")?.strip_suffix('`')?;
+        is_key_text(path).then_some((at, path))
+    });
+    let reason_end = key_line.map_or(lines.len(), |(at, _)| at);
+    let more_lines = has_text(lines.get(1..reason_end).unwrap_or_default());
+    let reason = lines.first().map_or_else(
+        || REASON_NOT_SHOWN.to_string(),
+        |r| redacted_reason(r, more_lines),
+    );
+    match key_line.map(|(_, path)| path) {
         Some(path) => format!("{reason}\nin `{path}`"),
         None => reason,
     }
 }
 
-/// `message` with its first `toml` parse error rebuilt by
-/// [`redacted_toml_error`]. The text before the error stays as it is, so a
-/// message that names a model file keeps the name.
+/// What `ConfigError::MissingEnvVar` writes before the name.
+const MISSING_ENV_VAR_LEAD: &str = "environment variable '";
+
+/// What `ConfigError::MissingEnvVar` writes after the name.
+const MISSING_ENV_VAR_TAIL: &str = "' not set (referenced in config)";
+
+/// What [`ConfigError::redacted_message`] writes for a missing variable whose
+/// placeholder text is not a variable name. It holds no quote character.
+const MISSING_ENV_VAR_NOT_NAMED: &str = "an environment variable referenced in config is not set";
+
+/// `message` with its first config error rebuilt: a `toml` parse error by
+/// [`redacted_toml_error`], or a missing environment variable. The text
+/// before the error stays as it is, so a message that names a model file
+/// keeps the name.
 ///
 /// The text after the error goes. A reason can run over several lines (a
 /// multi-line string value inside it), and nothing marks where the reason
-/// ends and other text begins. Only the parse error is rebuilt: other text
-/// before it is kept, values and all. Use it where the message may hold a
-/// parse error of a file Rocky does not otherwise redact, such as a model's
-/// sidecar file.
-pub fn with_parse_errors_redacted(message: &str) -> String {
-    let Some(at) = message.find(TOML_PARSE_ERROR) else {
-        return message.to_string();
+/// ends and other text begins. A `${...}` placeholder can hold any text,
+/// even `' not set (referenced in config)`, so nothing marks where its name
+/// ends either. The name stays only when it is a variable name.
+///
+/// Only the first error is rebuilt: other text before it is kept, values and
+/// all. Use it where the message may hold an error of a file Rocky does not
+/// otherwise redact, such as a model's sidecar file, and where only the text
+/// of the error is left.
+pub fn with_config_errors_redacted(message: &str) -> String {
+    let parse_at = message.find(TOML_PARSE_ERROR);
+    let env_at = message.find(MISSING_ENV_VAR_LEAD);
+    match (parse_at, env_at) {
+        (Some(parse_at), Some(env_at)) if env_at < parse_at => {
+            with_missing_env_var_redacted(message, env_at)
+        }
+        (Some(at), _) => format!("{}{}", &message[..at], redacted_toml_error(&message[at..])),
+        (None, Some(at)) => with_missing_env_var_redacted(message, at),
+        (None, None) => message.to_string(),
+    }
+}
+
+/// `message` cut at the missing variable error that starts at `at`, with
+/// that error rebuilt.
+fn with_missing_env_var_redacted(message: &str, at: usize) -> String {
+    let rest = &message[at + MISSING_ENV_VAR_LEAD.len()..];
+    let name = rest
+        .split_once(MISSING_ENV_VAR_TAIL)
+        .map(|(name, _)| name)
+        .filter(|name| is_env_var_name(name));
+    let error = match name {
+        Some(name) => format!("{MISSING_ENV_VAR_LEAD}{name}{MISSING_ENV_VAR_TAIL}"),
+        None => MISSING_ENV_VAR_NOT_NAMED.to_string(),
     };
-    format!("{}{}", &message[..at], redacted_toml_error(&message[at..]))
+    format!("{}{error}", &message[..at])
 }
 
 impl ConfigError {
@@ -327,9 +397,7 @@ impl ConfigError {
                     .to_string()
             }
             Self::MissingEnvVar { name, .. } if is_env_var_name(name) => self.to_string(),
-            Self::MissingEnvVar { .. } => {
-                "an environment variable referenced in config is not set".to_string()
-            }
+            Self::MissingEnvVar { .. } => MISSING_ENV_VAR_NOT_NAMED.to_string(),
             Self::UnreadableFile { path, .. } => format!(
                 "config file at '{}' cannot be read: {REASON_NOT_SHOWN}",
                 path.display()
@@ -484,7 +552,13 @@ pub fn redacted_error_chain(error: &(dyn std::error::Error + 'static)) -> Option
     let mut config_error = None;
     let mut current = Some(error);
     while let Some(link) = current {
-        if let Some(found) = link.downcast_ref::<ConfigError>() {
+        // A wrapper such as `ModelError::EnvSubstitution` holds the config
+        // error in a `Box`, and its source is then the `Box`.
+        let found = link.downcast_ref::<ConfigError>().or_else(|| {
+            link.downcast_ref::<Box<ConfigError>>()
+                .map(|boxed| boxed.as_ref())
+        });
+        if let Some(found) = found {
             config_error = Some(found);
             break;
         }

@@ -430,7 +430,7 @@ fn a_parse_error_inside_a_message_is_rebuilt_and_what_follows_dropped() {
     let message = format!(
         "failed to parse frontmatter in './m.toml': {toml_error}then model 'orders' failed"
     );
-    let redacted = with_parse_errors_redacted(&message);
+    let redacted = with_config_errors_redacted(&message);
     assert!(!redacted.contains(VALUE), "{redacted}");
     assert!(redacted.contains("'./m.toml'"), "{redacted}");
     assert!(
@@ -439,7 +439,7 @@ fn a_parse_error_inside_a_message_is_rebuilt_and_what_follows_dropped() {
     );
     assert!(!redacted.contains("model 'orders' failed"), "{redacted}");
     let other = "model 'orders' is missing target.schema";
-    assert_eq!(with_parse_errors_redacted(other), other);
+    assert_eq!(with_config_errors_redacted(other), other);
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -497,8 +497,8 @@ fn redacting_twice_changes_nothing() {
     }
     assert_eq!(redacted_toml_error(REASON_NOT_SHOWN), REASON_NOT_SHOWN);
     let message = format!("model 'm': {syntax}then more");
-    let once = with_parse_errors_redacted(&message);
-    assert_eq!(with_parse_errors_redacted(&once), once);
+    let once = with_config_errors_redacted(&message);
+    assert_eq!(with_config_errors_redacted(&once), once);
     assert!(once.starts_with("model 'm': TOML parse error"), "{once}");
 }
 
@@ -512,7 +512,7 @@ fn a_multi_line_reason_keeps_only_its_first_line() {
     assert!(rendered.contains(VALUE), "control: {rendered}");
     for redacted in [
         redacted_toml_error(&rendered),
-        with_parse_errors_redacted(&format!("model 'm': {rendered}")),
+        with_config_errors_redacted(&format!("model 'm': {rendered}")),
     ] {
         assert!(!redacted.contains(VALUE), "{redacted}");
         assert!(redacted.contains("unknown variant"), "{redacted}");
@@ -560,4 +560,130 @@ fn a_placeholder_that_is_not_a_name_is_not_shown() {
     let redacted = error.redacted_message();
     assert!(!redacted.contains(VALUE), "{redacted}");
     assert!(redacted.contains("KEYMARK_SET"), "{redacted}");
+}
+
+/// A multi-line value whose first line holds `, expected ` does not pass as
+/// the expected part. Only the label of the reason stays (#2846 review).
+#[test]
+fn a_multi_line_reason_drops_an_expected_part_from_the_value() {
+    let error = toml::from_str::<Strategy>(&format!(
+        "[strategy]\ntype = \"\"\"x, expected {VALUE}\nfoo\"\"\"\n"
+    ))
+    .expect_err("an unknown variant does not deserialize");
+    let rendered = error.to_string();
+    assert!(rendered.contains(VALUE), "control: {rendered}");
+    let header = format!(
+        "TOML parse error at line 2, column 8\n  |\n2 | type = \"\"\"x\n  |        ^\n\
+         unknown variant `x, expected {VALUE}\nfoo`, expected `full`\n"
+    );
+    let redact_both: [fn(&str) -> String; 2] = [redacted_toml_error, with_config_errors_redacted];
+    for (redact, input) in [
+        (redact_both[0], rendered.clone()),
+        (redact_both[1], format!("model 'm': {rendered}")),
+        (redact_both[0], header),
+    ] {
+        let redacted = redact(&input);
+        assert!(!redacted.contains(VALUE), "{redacted}");
+        assert!(redacted.contains("unknown variant"), "{redacted}");
+        assert_eq!(redact(&redacted), redacted, "twice");
+    }
+    assert!(
+        redacted_toml_error(&rendered).ends_with("\nunknown variant"),
+        "{rendered}"
+    );
+
+    let error = load_error(&format!(
+        "[adapter]\ntype = \"duckdb\"\n\n[state]\nbackend = \"\"\"x, expected {VALUE}\nfoo\"\"\"\n"
+    ));
+    let redacted = error.redacted_message();
+    assert!(error.to_string().contains(VALUE), "control: {error}");
+    assert!(!redacted.contains(VALUE), "{redacted}");
+    assert!(redacted.contains("in `state.backend`"), "{redacted}");
+
+    // Control: a reason on one line keeps what the field expects.
+    let error = toml::from_str::<Strategy>(&format!("[strategy]\ntype = \"{VALUE}\"\n"))
+        .expect_err("an unknown variant does not deserialize");
+    let redacted = redacted_toml_error(&error.to_string());
+    assert!(
+        redacted.ends_with("\nunknown variant, expected `full`"),
+        "{redacted}"
+    );
+}
+
+/// A model file error holds the config error in a `Box`. The chain still
+/// finds it and redacts it (#2846 review).
+#[test]
+fn a_boxed_config_error_in_a_chain_is_redacted() {
+    let source = crate::config::substitute_env_vars(&format!("d = \"${{{VALUE} x}}\""))
+        .expect_err("the placeholder is not set");
+    let error = crate::models::ModelError::EnvSubstitution {
+        path: EnvString::from("./m.toml"),
+        source: Box::new(source),
+    };
+    assert!(error.to_string().contains(VALUE), "control: {error}");
+    let redacted = redacted_error_chain(&error).expect("the chain holds a config error");
+    assert!(!redacted.contains(VALUE), "{redacted}");
+    assert!(redacted.contains("'./m.toml'"), "{redacted}");
+    assert!(redacted.contains(MISSING_ENV_VAR_NOT_NAMED), "{redacted}");
+}
+
+/// The text of a missing variable error keeps a variable name and drops any
+/// other placeholder text, and what follows it (#2846 review).
+#[test]
+fn a_missing_variable_in_text_is_rebuilt() {
+    let unnamed = crate::config::substitute_env_vars(&format!("d = \"${{{VALUE} x}}\""))
+        .expect_err("the placeholder is not set");
+    let message = format!("failed to substitute env vars in './m.toml': {unnamed}");
+    let redacted = with_config_errors_redacted(&message);
+    assert_eq!(
+        redacted,
+        format!("failed to substitute env vars in './m.toml': {MISSING_ENV_VAR_NOT_NAMED}")
+    );
+    assert_eq!(with_config_errors_redacted(&redacted), redacted, "twice");
+
+    // A placeholder that holds the tail of the message is not a name either.
+    let tricky = crate::config::substitute_env_vars(&format!(
+        "d = \"${{KEYMARK_A' not set (referenced in config){VALUE}}}\""
+    ))
+    .expect_err("the placeholder is not set");
+    let redacted = with_config_errors_redacted(&format!("Error: {tricky}"));
+    assert!(tricky.to_string().contains(VALUE), "control: {tricky}");
+    assert!(!redacted.contains(VALUE), "{redacted}");
+
+    // Control: a variable name stays.
+    let named = crate::config::substitute_env_vars("d = \"${KEYMARK_UNSET_VAR_2846}\"")
+        .expect_err("the variable is not set");
+    let message = format!("Error: {named}");
+    assert_eq!(with_config_errors_redacted(&message), message);
+
+    // The earlier of a missing variable and a parse error is the one rebuilt.
+    let message = format!("{unnamed}\nTOML parse error at line 1, column 1");
+    assert_eq!(
+        with_config_errors_redacted(&message),
+        MISSING_ENV_VAR_NOT_NAMED
+    );
+}
+
+/// A placeholder that holds `, ` is not listed in the hint, so half of it
+/// cannot pass as a name (#2846 review).
+#[test]
+fn the_env_var_hint_lists_only_variable_names() {
+    let error = load_error(&format!(
+        "[adapter]\ntype = \"duckdb\"\npath = \"${{KEYMARK_DEFAULT_2846:-zq1}}${{PATH, {VALUE}:-zq2}}\"\n\n\
+         [branch.approval]\nrequired = \"x\"\n"
+    ));
+    assert!(
+        matches!(error, ConfigError::ParseTomlWithEnvContext { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("KEYMARK_DEFAULT_2846"),
+        "{error}"
+    );
+    assert!(
+        error.redacted_message().contains("KEYMARK_DEFAULT_2846"),
+        "{error}"
+    );
+    let redacted = error.redacted_message();
+    assert!(!redacted.contains(VALUE), "{redacted}");
 }
