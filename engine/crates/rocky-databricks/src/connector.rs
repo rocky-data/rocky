@@ -90,6 +90,17 @@ pub enum ConnectorError {
     /// underlying `arrow::error::ArrowError` message.
     #[error("Arrow IPC decode error: {0}")]
     Arrow(String),
+
+    /// The statement ended with `last`, but an earlier attempt of the same
+    /// submit got no definite answer, so the warehouse may have accepted it
+    /// (#2816). Only [`Self::outcome_unknown`] reads this; every other
+    /// judgement reads `last` ([`Self::last_attempt`]).
+    #[error("{last} (an earlier attempt of this submit may have been accepted)")]
+    ResentAfterUnknown {
+        /// Not `#[source]`: the message already starts with it, and a source
+        /// would print it twice in an `{:#}` chain.
+        last: Box<ConnectorError>,
+    },
 }
 
 impl ConnectorError {
@@ -99,7 +110,58 @@ impl ConnectorError {
     /// waiting). No layer may resubmit such a statement: it could run twice.
     #[must_use]
     pub fn may_still_run(&self) -> bool {
-        matches!(self, Self::Timeout { .. } | Self::Abandoned { .. })
+        matches!(
+            self.last_attempt(),
+            Self::Timeout { .. } | Self::Abandoned { .. }
+        )
+    }
+
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the warehouse applied the write (#2800). The connector's submit
+    /// loop asks it of each attempt too, and keeps a `true` across later
+    /// attempts (#2816).
+    ///
+    /// A transport error (`Http`) that failed to connect never reached the
+    /// warehouse. Any other one (a read timeout, a reset, a body that did not
+    /// decode) may follow a submit the warehouse accepted.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_connect(),
+            Self::ApiError { status, .. } => (500..=599).contains(status),
+            // Follows a transient error the warehouse may have accepted.
+            Self::RetryBudgetExhausted { .. } => true,
+            // The statement ran (or is in a state Rocky does not know), and
+            // its result could not be read.
+            Self::UnexpectedState { .. } | Self::NoArrowChunks { .. } | Self::Arrow(_) => true,
+            Self::Timeout { .. } | Self::Abandoned { .. } | Self::ResentAfterUnknown { .. } => true,
+            Self::Auth(_)
+            | Self::StatementFailed { .. }
+            | Self::Canceled { .. }
+            | Self::CircuitBreakerOpen { .. } => false,
+        }
+    }
+
+    /// The error of the submit's last attempt: `self`, without the
+    /// [`Self::ResentAfterUnknown`] marker.
+    #[must_use]
+    pub fn last_attempt(&self) -> &Self {
+        match self {
+            Self::ResentAfterUnknown { last } => last.last_attempt(),
+            other => other,
+        }
+    }
+
+    /// Mark the terminal error of a submit loop when an earlier attempt's
+    /// outcome was unknown and this error alone would not say so.
+    fn after_resends(self, earlier_unknown: bool) -> Self {
+        if earlier_unknown && !self.outcome_unknown() {
+            Self::ResentAfterUnknown {
+                last: Box::new(self),
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -634,6 +696,8 @@ impl DatabricksConnector {
             });
         }
 
+        // Set when an attempt that is sent again got no definite answer.
+        let mut earlier_unknown = false;
         for attempt in 0..=retry.max_retries {
             let wait = StatementWait {
                 timeout: self.config.timeout,
@@ -733,10 +797,12 @@ impl DatabricksConnector {
                             "transient error, retrying"
                         );
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        earlier_unknown |= err.outcome_unknown();
                         continue;
                     }
                     // Retry exhausted (or non-transient error) — terminal
                     // failure. Mark the active OTel span as Error.
+                    let err = err.after_resends(earlier_unknown);
                     set_current_span_error(err.to_string());
                     return Err(err);
                 }
@@ -1450,6 +1516,7 @@ pub(crate) fn is_transient(err: &ConnectorError) -> bool {
         | ConnectorError::RetryBudgetExhausted { .. }
         | ConnectorError::NoArrowChunks { .. }
         | ConnectorError::Arrow(_) => false,
+        ConnectorError::ResentAfterUnknown { last } => is_transient(last),
     }
 }
 
@@ -1485,6 +1552,7 @@ pub(crate) fn classify_error(err: &ConnectorError) -> ErrorClass {
         | ConnectorError::UnexpectedState { .. }
         | ConnectorError::NoArrowChunks { .. }
         | ConnectorError::Arrow(_) => ErrorClass::Permanent,
+        ConnectorError::ResentAfterUnknown { last } => classify_error(last),
     }
 }
 
@@ -1526,7 +1594,7 @@ pub(crate) fn classify_connector_failure(err: &AdapterError) -> FailureClass {
     // ErrorClass), which would otherwise surface as a run-retryable
     // `Transient(Other)`.
     if matches!(
-        connector_err,
+        connector_err.last_attempt(),
         ConnectorError::ApiError {
             status: 401 | 403,
             ..

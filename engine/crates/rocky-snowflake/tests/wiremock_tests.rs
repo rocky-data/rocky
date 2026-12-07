@@ -1691,15 +1691,18 @@ async fn test_batch_describe_single_query_groups_by_table() {
                     {"name": "CHARACTER_MAXIMUM_LENGTH", "type": "FIXED", "nullable": true},
                     {"name": "NUMERIC_PRECISION", "type": "FIXED", "nullable": true},
                     {"name": "NUMERIC_SCALE", "type": "FIXED", "nullable": true},
-                    {"name": "DATETIME_PRECISION", "type": "FIXED", "nullable": true}
+                    {"name": "DATETIME_PRECISION", "type": "FIXED", "nullable": true},
+                    {"name": "TABLE_TYPE", "type": "TEXT", "nullable": true},
+                    {"name": "IS_ICEBERG", "type": "TEXT", "nullable": true},
+                    {"name": "IS_DYNAMIC", "type": "TEXT", "nullable": true}
                 ]
             },
             // Snowflake returns INFORMATION_SCHEMA values as JSON strings.
             "data": [
-                ["orders", "id", "NUMBER", "NO", null, "38", "0", null],
-                ["orders", "customer", "TEXT", "YES", "16777216", null, null, null],
-                ["events", "event_id", "NUMBER", "YES", null, "10", "0", null],
-                ["events", "created_at", "TIMESTAMP_NTZ", "NO", null, "0", "9", null]
+                ["orders", "id", "NUMBER", "NO", null, "38", "0", null, "BASE TABLE", "NO", "NO"],
+                ["orders", "customer", "TEXT", "YES", "16777216", null, null, null, "BASE TABLE", "NO", "NO"],
+                ["events", "event_id", "NUMBER", "YES", null, "10", "0", null, "BASE TABLE", "NO", "NO"],
+                ["events", "created_at", "TIMESTAMP_NTZ", "NO", null, "0", "9", null, "BASE TABLE", "NO", "NO"]
             ]
         })))
         // Exactly one batched query — not one DESCRIBE per table.
@@ -2506,4 +2509,205 @@ async fn test_a_retry_after_a_known_statement_failure_uses_a_new_request_id() {
     assert!(keys[0].0.is_some() && keys[1].0.is_some());
     assert_ne!(keys[0].0, keys[1].0);
     assert_eq!(keys[1].1, None);
+}
+
+/// Mocks a submit that answers `first`, then `then` on every later send, runs
+/// one `INSERT` with one resend, and returns the terminal error.
+async fn error_after_two_submits(
+    first: ResponseTemplate,
+    then: ResponseTemplate,
+) -> ConnectorError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(first)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(then)
+        .expect(1)
+        .mount(&server)
+        .await;
+    test_connector_with_retries(&server, 1)
+        .execute_statement("INSERT INTO t SELECT 1")
+        .await
+        .unwrap_err()
+}
+
+/// #2816: the first submit may have been accepted (a 503), and the resend got
+/// a definite answer. The final error must still say the outcome is unknown,
+/// and every other judgement must stay that of the last answer.
+#[tokio::test]
+async fn a_definite_answer_after_an_unknown_submit_stays_unknown() {
+    use rocky_core::traits::{AdapterError, WarehouseAdapter};
+
+    let unknown = || ResponseTemplate::new(503).set_body_string("unavailable");
+    let rate_limited = || ResponseTemplate::new(429).set_body_string("rate limited");
+    let failed = || {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "statementHandle": "sf-late",
+            "code": "002140",
+            "message": "SQL compilation error: nope",
+            "statementStatusUrl": "",
+            "resultSetMetaData": null,
+            "data": null
+        }))
+    };
+    let server = MockServer::start().await;
+    let adapter = rocky_snowflake::adapter::SnowflakeWarehouseAdapter::new(test_connector(&server));
+
+    for (then, bare_then) in [(rate_limited(), rate_limited()), (failed(), failed())] {
+        let err = error_after_two_submits(unknown(), then).await;
+        // The control: the same last answer after a submit that did not run.
+        let bare = error_after_two_submits(rate_limited(), bare_then).await;
+
+        assert!(
+            matches!(err, ConnectorError::ResentAfterUnknown { .. }),
+            "{err}"
+        );
+        assert!(err.outcome_unknown(), "{err}");
+        assert!(!err.may_still_run(), "{err}");
+        assert!(
+            !matches!(bare, ConnectorError::ResentAfterUnknown { .. }),
+            "{bare}"
+        );
+        assert!(!bare.outcome_unknown(), "{bare}");
+        assert_eq!(
+            std::mem::discriminant(err.last_attempt()),
+            std::mem::discriminant(&bare)
+        );
+        assert!(err.to_string().starts_with(&bare.to_string()), "{err}");
+        assert_eq!(
+            adapter.classify_failure(&AdapterError::new(err)),
+            adapter.classify_failure(&AdapterError::new(bare)),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-table describe: which NOT NULL answers are trusted (#2635)
+// ---------------------------------------------------------------------------
+
+fn text_result(columns: &[&str], rows: &serde_json::Value) -> ResponseTemplate {
+    let row_type: Vec<_> = columns
+        .iter()
+        .map(|name| serde_json::json!({"name": name, "type": "TEXT", "nullable": true}))
+        .collect();
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "statementHandle": "sf-describe",
+        "code": "00000",
+        "message": "Statement executed successfully.",
+        "statementStatusUrl": "",
+        "resultSetMetaData": { "rowType": row_type },
+        "data": rows
+    }))
+}
+
+/// Run `describe_table` on a two-column table whose `id` reports `null?` as
+/// `id_null`, with `kind` answering the table-kind lookup `lookups` times.
+/// Returns the `nullable` flag of each column.
+async fn describe_with_kind(
+    catalog: &str,
+    id_null: &str,
+    kind: ResponseTemplate,
+    lookups: u64,
+) -> Vec<bool> {
+    use rocky_core::traits::WarehouseAdapter;
+    use rocky_snowflake::adapter::SnowflakeWarehouseAdapter;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("DESCRIBE TABLE"))
+        .respond_with(text_result(
+            &["name", "type", "kind", "null?"],
+            &serde_json::json!([
+                ["id", "NUMBER(38,0)", "COLUMN", id_null],
+                ["note", "VARCHAR(10)", "COLUMN", "Y"]
+            ]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let information_schema = if catalog.is_empty() {
+        "FROM INFORMATION_SCHEMA.TABLES".to_string()
+    } else {
+        format!("FROM \\\"{catalog}\\\".INFORMATION_SCHEMA.TABLES")
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains(information_schema))
+        .and(body_string_contains("UPPER(table_name) = UPPER('orders')"))
+        .respond_with(kind)
+        .expect(lookups)
+        .mount(&server)
+        .await;
+
+    SnowflakeWarehouseAdapter::new(test_connector(&server))
+        .describe_table(&rocky_ir::TableRef {
+            catalog: catalog.to_string(),
+            schema: "raw".to_string(),
+            table: "orders".to_string(),
+        })
+        .await
+        .expect("the describe succeeds whatever the kind lookup answers")
+        .into_iter()
+        .map(|c| c.nullable)
+        .collect()
+}
+
+fn kind_rows(rows: &serde_json::Value) -> ResponseTemplate {
+    text_result(&["table_type", "is_iceberg", "is_dynamic"], rows)
+}
+
+#[tokio::test]
+async fn describe_keeps_not_null_for_a_standard_table() {
+    for catalog in ["db", ""] {
+        let kind = kind_rows(&serde_json::json!([["BASE TABLE", "NO", "NO"]]));
+        assert_eq!(
+            describe_with_kind(catalog, "N", kind, 1).await,
+            [false, true],
+            "catalog {catalog:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_reports_nullable_unless_the_kind_enforces_not_null() {
+    for rows in [
+        serde_json::json!([["EXTERNAL TABLE", "NO", "NO"]]),
+        serde_json::json!([["VIEW", "NO", "NO"]]),
+        serde_json::json!([["BASE TABLE", "YES", "NO"]]),
+        serde_json::json!([["BASE TABLE", "NO", "YES"]]),
+        serde_json::json!([]),
+        // Two tables that differ only by case: which one is not known.
+        serde_json::json!([["BASE TABLE", "NO", "NO"], ["BASE TABLE", "NO", "NO"]]),
+    ] {
+        assert_eq!(
+            describe_with_kind("db", "N", kind_rows(&rows), 1).await,
+            [true, true],
+            "{rows}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_reports_nullable_when_the_kind_lookup_fails() {
+    let failure = ResponseTemplate::new(422).set_body_json(serde_json::json!({
+        "code": "002003",
+        "message": "SQL compilation error"
+    }));
+    assert_eq!(
+        describe_with_kind("db", "N", failure, 1).await,
+        [true, true]
+    );
+}
+
+#[tokio::test]
+async fn describe_with_no_not_null_column_runs_no_kind_lookup() {
+    let kind = kind_rows(&serde_json::json!([["BASE TABLE", "NO", "NO"]]));
+    assert_eq!(describe_with_kind("db", "Y", kind, 0).await, [true, true]);
 }

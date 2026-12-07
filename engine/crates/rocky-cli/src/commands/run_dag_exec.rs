@@ -868,7 +868,7 @@ fn plan_runtime_dag(
 /// is what a plain `rocky run` asks — so `rocky run` and `rocky run --dag`
 /// bind the same reads. A test pins the two together.
 #[cfg(feature = "duckdb")]
-fn default_catalog_of(adapter: &rocky_core::config::AdapterConfig) -> Option<String> {
+pub(crate) fn default_catalog_of(adapter: &rocky_core::config::AdapterConfig) -> Option<String> {
     (adapter.adapter_type == "duckdb").then(|| {
         rocky_duckdb::dialect::catalog_name_for_path(
             adapter.path.expose_opt().unwrap_or(":memory:"),
@@ -879,7 +879,7 @@ fn default_catalog_of(adapter: &rocky_core::config::AdapterConfig) -> Option<Str
 /// Without the `duckdb` feature there is no adapter whose catalog can be
 /// established from its config, so no catalogless target is ever bound.
 #[cfg(not(feature = "duckdb"))]
-fn default_catalog_of(_adapter: &rocky_core::config::AdapterConfig) -> Option<String> {
+pub(crate) fn default_catalog_of(_adapter: &rocky_core::config::AdapterConfig) -> Option<String> {
     None
 }
 

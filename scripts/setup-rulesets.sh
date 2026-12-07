@@ -19,21 +19,23 @@ REPO="rocky-data/rocky"
 
 # --- Required status checks ---
 #
-# After the monorepo consolidation, CI is split across path-filtered workflows
-# (engine-ci, dagster-ci, vscode-ci, …). A PR touching only editors/vscode/
-# never triggers engine-ci, so requiring `Test` / `Clippy` / `Format` as
-# always-required checks would block every cross-cutting merge.
+# The checks the live "Protect main" ruleset requires. Each one must report on
+# every PR, or the merge waits for it forever (#1563): a path-filtered
+# workflow needs an always-run job. "Check for agent attribution" is
+# attribution-gate.yml, which has no path filter.
 #
-# The clean fix is a "ci-gate" pattern: add an aggregator workflow that always
-# runs (no path filter) and waits for whichever path-filtered jobs were
-# triggered, then mark only the gate job as required. Until that's set up,
-# this script leaves the required-status-checks list empty so PRs aren't
-# blocked. Branch protection still enforces PR + non-fast-forward + deletion
-# protection.
-#
-# To enable required status checks later, populate STATUS_CHECKS with the
-# job names (or `workflow / job` references) you want to enforce.
-STATUS_CHECKS='[]'
+# Keep this list in step with the live ruleset:
+#   gh api repos/rocky-data/rocky/rulesets --jq '.[].name'
+STATUS_CHECKS='[
+  {"context": "Clippy"},
+  {"context": "Test"},
+  {"context": "Format"},
+  {"context": "Adapter boundary"},
+  {"context": "Check codegen is up to date"},
+  {"context": "Credential containment policy"},
+  {"context": "Credential-containment regression tests"},
+  {"context": "Check for agent attribution"}
+]'
 
 echo "=== Setting up rulesets for $REPO ==="
 
@@ -197,10 +199,6 @@ gh api "repos/$REPO/rulesets" --jq '.[].name'
 
 echo
 echo "All rulesets and security features configured successfully!"
-echo
-echo "NOTE: required_status_checks is currently empty. To enforce CI status,"
-echo "      add a ci-gate aggregator workflow and populate STATUS_CHECKS in"
-echo "      this script with the gate job's name."
 echo
 echo "NEXT: enable CodeQL default setup via the UI (Settings → Code security"
 echo "      → Code scanning → Set up → Default). Select JS/TS and Python."
