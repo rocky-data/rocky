@@ -184,6 +184,8 @@ pub use discover::discover;
 pub use docs::{DocsFormat, run_docs};
 pub use doctor::{DoctorCheckSet, doctor};
 pub(crate) use doctor::{DoctorOutput, doctor_output};
+#[cfg(test)]
+pub(crate) use doctor::{HealthCheck, HealthStatus};
 pub use emit_sql::{run_emit_sql, run_emit_sql_with_selection};
 pub(crate) use estimate::compute_estimate_as;
 pub use estimate::{EstimateReport, compute_estimate, run_estimate};
