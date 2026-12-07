@@ -14785,10 +14785,7 @@ async fn execute_models_phase(
             &mut compile_result,
             resilience.contain_failures,
             default_catalog.as_deref(),
-            matches!(
-                super::containment::TwoPartReading::of(warehouse),
-                super::containment::TwoPartReading::SchemaOrCatalogTable { .. }
-            ),
+            super::containment::TwoPartReading::of(warehouse).reads_catalog_table(),
             &compile_failed_models,
             &mut output.scheduling_warnings,
         )?;

@@ -4120,9 +4120,9 @@ mod tests {
     /// config whose adapter is not DuckDB reads `db.bad` as `schema.table`.
     #[test]
     fn a_two_part_read_is_ordered_as_catalog_table_on_duckdb_only() {
-        let models = || {
+        let models = |bad_catalog: &str| {
             vec![
-                model_reading("bad", ("", "main", "bad"), "SELECT 1 AS id"),
+                model_reading("bad", (bad_catalog, "main", "bad"), "SELECT 1 AS id"),
                 model_reading(
                     "reader",
                     ("db", "silver", "reader"),
@@ -4130,20 +4130,24 @@ mod tests {
                 ),
             ]
         };
-        let ordered = |config: &RockyConfig| {
-            let by_pipeline = owned_by_sole_transformation(config, models());
+        let ordered = |config: &RockyConfig, bad_catalog: &str| {
+            let by_pipeline = owned_by_sole_transformation(config, models(bad_catalog));
             let runtime = build_runtime_dag(config, &by_pipeline, &[], None, &duckdb_stem_catalog)
                 .expect("runtime dag");
             has_edge(&runtime.dag, "transformation:bad", "transformation:reader")
         };
-        assert!(ordered(&duckdb_config(vec![(
-            "t",
-            transform_pipeline(vec![])
-        )])));
-        assert!(!ordered(&config_with_pipelines(vec![(
-            "t",
-            transform_pipeline(vec![])
-        )])));
+        // On DuckDB: a catalogless producer in its established catalog, and
+        // one that declares the catalog.
+        let duckdb = duckdb_config(vec![("t", transform_pipeline(vec![]))]);
+        assert!(ordered(&duckdb, ""));
+        assert!(ordered(&duckdb, "db"));
+        // Not on DuckDB: the producer declares catalog `db`, so the
+        // `catalog.table` reading would match it. Only the flag keeps the
+        // edge out.
+        assert!(!ordered(
+            &config_with_pipelines(vec![("t", transform_pipeline(vec![]))]),
+            "db"
+        ));
     }
 
     /// The same project on an adapter that cannot say which catalog its
