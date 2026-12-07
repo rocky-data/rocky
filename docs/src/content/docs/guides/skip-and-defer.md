@@ -72,6 +72,7 @@ A `full_refresh` model **is** eligible. A deterministic full-refresh whose logic
 ### What the signals miss
 
 - `COUNT(*)` (`skip_rowcount_fallback`) misses any change that keeps the row count: a same-count `UPDATE`, a `DELETE` plus an `INSERT`, a truncate and reload, a view redefinition or a column type change.
+- On Databricks the gate also reads a change marker for each raw source, from `DESCRIBE DETAIL`. A Delta table's marker moves on every commit, so a same-count write there now forces a rebuild. The marker can only force a build: it never lets a model skip. It is read only for a source named in full as `catalog.schema.table`. A view has no marker, so the gap stays for views and for every other warehouse. Maintenance commits, such as `OPTIMIZE` or predictive optimization, also move the marker, so they rebuild the models that read that table. A model whose last build recorded no marker rebuilds once, on its first run with one.
 - The upstream build check compares build start times in the state store. Runs from hosts whose clocks disagree can defeat it. So can two runs at once, if the upstream build starts first and finishes after the model reads it.
 - The target check asks only whether the table exists. It does not detect rows changed in the target by hand.
 
