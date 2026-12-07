@@ -149,11 +149,16 @@ pub enum ReplaceError {
     },
 
     /// Renaming the stage to the target failed and so did the rollback. The
-    /// old data is safe under the backup name; the target name is empty.
+    /// old data is safe under the backup name. The target name is empty, or,
+    /// when the rename was applied and only its answer was lost (#2889), it
+    /// holds the new table: the rollback then fails because the target exists.
     #[error(
         "renaming the new table to {target} failed ({swap_error}), and restoring the old table \
-         failed too ({restore_error}). The old data is safe in {backup}; {target} does not exist. \
-         Restore it with: {restore_sql}"
+         failed too ({restore_error}). The old data is safe in {backup}. Rocky does not know if \
+         the rename was applied. If {target} does not exist, restore it with: {restore_sql}. If \
+         {target} exists, it holds the new table, but its watermark was not recorded, so an \
+         incremental run would append rows it already holds: drop {target}, and the next run \
+         restores {backup} and rebuilds it"
     )]
     RestoreFailed {
         target: String,
