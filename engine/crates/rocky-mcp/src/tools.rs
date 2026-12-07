@@ -2143,6 +2143,49 @@ pub struct ScopedModelArgs {
 const SAMPLE_MAX_ROWS: usize = 50;
 const SAMPLE_MAX_BYTES: usize = 16 * 1024;
 const CELL_MAX_CHARS: usize = 256;
+
+/// The most `planned_fires` timestamps `schedule_status` returns per pipeline.
+///
+/// The engine lists up to 1440 slots for the next 24 hours, about 33 KB for
+/// an every-minute cron. Many such pipelines can fill an agent's context, so
+/// the MCP answer keeps only the first 48. GET /api/v1/schedule keeps all.
+const MCP_PLANNED_FIRES_CAP: usize = 48;
+
+/// Cut each pipeline's `planned_fires` in a serialized schedule snapshot to
+/// `cap` entries. A cut list gets `planned_fires_truncated: true` and
+/// `planned_fires_total` (the uncut count), so the cut is never silent. A
+/// list at or under `cap` is left as it is, with neither field.
+///
+/// Errors when the snapshot has no `pipelines` array or a pipeline entry is
+/// not an object: the cap must not be skipped without notice.
+fn cap_planned_fires(value: &mut serde_json::Value, cap: usize) -> Result<(), String> {
+    let pipelines = value
+        .get_mut("pipelines")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("the snapshot has no `pipelines` array")?;
+    for pipeline in pipelines {
+        let pipeline = pipeline
+            .as_object_mut()
+            .ok_or("a `pipelines` entry is not an object")?;
+        let Some(fires) = pipeline.get_mut("planned_fires") else {
+            continue;
+        };
+        let fires = fires
+            .as_array_mut()
+            .ok_or("a `planned_fires` value is not an array")?;
+        let total = fires.len();
+        if total <= cap {
+            continue;
+        }
+        fires.truncate(cap);
+        pipeline.insert(
+            "planned_fires_truncated".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        pipeline.insert("planned_fires_total".to_string(), serde_json::json!(total));
+    }
+    Ok(())
+}
 /// Max distinct values `profile_column` lists in `top_values`; above this the
 /// column is treated as high-cardinality and the value list is omitted.
 const PROFILE_TOP_VALUES_MAX: usize = 25;
@@ -5855,9 +5898,11 @@ impl RockyMcpServer {
          last submission and outcome, consecutive failures, active claims, and tick-lock state. \
          Reports stored state only — it does NOT evaluate demand (side-effect free; \
          `rocky tick --dry-run` is the evaluation). `next_fire_at` in the past means an overdue \
-         pipeline, not a future promise. `planned_fires` lists a cron pipeline's cron slots in the \
-         next 24 hours (up to 1440 timestamps; left out when paused). Slots missed between \
-         ticks follow the pipeline's `catchup` setting. Also reports the webhook demands that are waiting in \
+         pipeline, not a future promise. `planned_fires` lists a cron pipeline's first cron \
+         slots in the next 24 hours (left out when paused). This tool keeps at most 48 per \
+         pipeline: a longer list is cut, and `planned_fires_truncated: true` and \
+         `planned_fires_total` (the uncut count) say so; GET /api/v1/schedule has the full \
+         list. Slots missed between ticks follow the pipeline's `catchup` setting. Also reports the webhook demands that are waiting in \
          the spool and not yet claimed by a tick, under `spool` (the same reader as GET \
          /api/v1/schedule/spool): `spool.counts.pending` above zero while ticks have stopped \
          means demand is piling up. An unreadable spool is an error, never an empty list. \
@@ -5946,6 +5991,12 @@ impl RockyMcpServer {
                 )
             })?
             .insert("spool".to_string(), spool);
+        cap_planned_fires(&mut value, MCP_PLANNED_FIRES_CAP).map_err(|e| {
+            ToolError::internal(
+                format!("could not cap the planned fires: {e}"),
+                "This is an internal serialization bug.",
+            )
+        })?;
         Ok(Json(value))
     }
 
@@ -8394,6 +8445,48 @@ fn rel_display(root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2901: a list over the cap is cut to the first `cap` entries and
+    /// flagged with the uncut count; a list at the cap, a short list and a
+    /// pipeline with no list stay as they are, with no flag.
+    #[test]
+    fn cap_planned_fires_cuts_only_long_lists_and_says_so() {
+        let fires = |n: usize| -> Vec<String> { (0..n).map(|i| format!("t{i}")).collect() };
+        let mut value = serde_json::json!({
+            "pipelines": [
+                { "pipeline": "long", "planned_fires": fires(1440) },
+                { "pipeline": "at_cap", "planned_fires": fires(3) },
+                { "pipeline": "short", "planned_fires": fires(1) },
+                { "pipeline": "none" },
+            ]
+        });
+        cap_planned_fires(&mut value, 3).unwrap();
+        let p = &value["pipelines"];
+        assert_eq!(p[0]["planned_fires"], serde_json::json!(["t0", "t1", "t2"]));
+        assert_eq!(p[0]["planned_fires_truncated"], serde_json::json!(true));
+        assert_eq!(p[0]["planned_fires_total"], serde_json::json!(1440));
+        assert_eq!(p[1]["planned_fires"], serde_json::json!(fires(3)));
+        assert_eq!(p[2]["planned_fires"], serde_json::json!(fires(1)));
+        for i in 1..=3 {
+            assert!(p[i].get("planned_fires_truncated").is_none(), "{}", p[i]);
+            assert!(p[i].get("planned_fires_total").is_none(), "{}", p[i]);
+        }
+        assert!(p[3].get("planned_fires").is_none());
+    }
+
+    /// #2901: a snapshot the cap cannot walk is an error, never an uncapped
+    /// answer.
+    #[test]
+    fn cap_planned_fires_refuses_an_unexpected_shape() {
+        for mut bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "pipelines": {} }),
+            serde_json::json!({ "pipelines": [1] }),
+            serde_json::json!({ "pipelines": [{ "planned_fires": "x" }] }),
+        ] {
+            assert!(cap_planned_fires(&mut bad, 3).is_err(), "{bad}");
+        }
+    }
 
     /// Every word that may follow the word "rocky" in the projected worker
     /// instructions WITHOUT being a CLI route.
