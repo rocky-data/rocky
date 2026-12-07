@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn planned_fires_stops_at_the_cap() {
         let mut every_minute = hourly(Catchup::Latest);
-        every_minute.cron = Some(("* * * * *".to_string(), chrono_tz::UTC));
+        every_minute.cron = Some(("* * * * * *".to_string(), chrono_tz::UTC));
         let fires = planned_fires(
             &every_minute,
             &cursor_fired_at(ts(2026, 5, 1, 9, 0)),
