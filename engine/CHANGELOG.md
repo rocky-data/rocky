@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **compile:** new checks `E069` and `E070` when a model runs on DuckDB (#2686). `E069` refuses a source column whose type a DuckDB function does not take, as in `lower(qty)` over an integer. `E070` refuses `CASE` or `COALESCE` branches that are source columns with no common type. A column is checked only when Rocky can trace it, unchanged, to a source table with a known schema. The warnings `W069` and `W070` cover a place DuckDB may skip, a source schema Rocky cannot confirm is current, and a `data/seed.sql` that may change the DuckDB session (`SET`, `PRAGMA`, `USE`, `EXPLAIN`, `IMPORT` or `ATTACH`). The message says when a type comes from the seed file.
+
 ### Fixed
 
 - A table retry no longer appends twice when its write succeeded and a later step failed, on an adapter or run with no watermark recovery (#2817). `table_retries` ran the copy again with the old watermark, so an incremental or microbatch `INSERT` could add the same rows twice. The case: the target `MAX` read after the `INSERT` gets a 503. The table keeps its first error, which now says the write was applied (also behind a 401 or 403), and its `failure_kind` is `unknown`. The `table_retries` second attempt follows the same rule. A first copy with no stored watermark is still retried. The run's error says to check the table before you run it again, also when the run failed its check gate. Rocky does not stop a scheduler `retry.max`, or the next run, from running the copy again: both start from the old watermark and can add the rows again, so check the table first. Recovery stays on for DuckDB, Databricks, Snowflake, BigQuery, PostgreSQL and SQL Server with a pinned namespace: there the retry still runs. Trino, ClickHouse, Spark, Redshift and runs with recovery off do not retry such a table inside the run.

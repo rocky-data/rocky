@@ -61,7 +61,7 @@
 //! of it takes is refused at bind time (`lower(name, 'x')`, #2690). The
 //! counts come from [`crate::duckdb_signatures`], generated from the bundled
 //! engine. The finding is the error `E068` only for a call DuckDB is shown
-//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_calls`]):
+//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_exprs`]):
 //! the select list, `WHERE`, `HAVING` or a join's `ON` of a bound query,
 //! reached only through forms a macro cannot shadow. Anywhere else, a CTE
 //! body, a named `WINDOW`, `ORDER BY`, an argument of another call, it is
@@ -296,7 +296,6 @@ const DUCKDB_WITHIN_GROUP_FORMS: &[&str] = &["percentile_cont", "percentile_disc
 
 /// Whether `lower_name` is a call-position form the parser or the warehouse
 /// rewrites ([`SPECIAL_FORMS`]) or one only DuckDB's grammar has.
-#[cfg(test)]
 pub(crate) fn is_special_form(lower_name: &str) -> bool {
     SPECIAL_FORMS.contains(&lower_name) || DUCKDB_ONLY_FORMS.contains(&lower_name)
 }
@@ -334,6 +333,11 @@ pub struct SeedFunctions {
     /// macros: it is refused with [`E073`] instead, which names the file and
     /// the read failure (#2753).
     pub unreadable: Vec<UnreadableSeed>,
+    /// The first statement in a seed's text that may change the DuckDB
+    /// session ([`seed_session_change_in_text`]). `rocky test` and `rocky ci`
+    /// run the models in the seed's session, so the type checks E069 and E070
+    /// only warn when there is one (#2686).
+    pub session_change: Option<&'static str>,
 }
 
 impl SeedFunctions {
@@ -341,7 +345,7 @@ impl SeedFunctions {
     pub fn from_names(names: HashSet<String>) -> Self {
         Self {
             names,
-            unreadable: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -399,6 +403,49 @@ pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
         .filter_map(|c| c.get(1))
         .filter_map(|m| last_name_part(m.as_str()))
         .collect()
+}
+
+/// The first word of a statement that can change the types or the tables a
+/// later query reads in the same DuckDB session:
+///
+/// - `SET`, `PRAGMA` and `USE` change a setting, such as
+///   `old_implicit_casting` or `search_path`.
+/// - `EXPLAIN ANALYZE SET ...` runs the `SET`.
+/// - `IMPORT DATABASE` runs the statements of another file.
+/// - `ATTACH` adds a catalog, whose name may shadow a schema's.
+const SESSION_STATEMENTS: &[&str] = &["SET", "PRAGMA", "USE", "EXPLAIN", "IMPORT", "ATTACH"];
+
+/// The first of [`SESSION_STATEMENTS`] that may start a statement in a seed
+/// file's text.
+///
+/// The text is read the three ways [`seed_function_names_in_text`] reads it,
+/// and every `;` may end a statement, one in a literal or comment too. So the
+/// scan errs toward finding one: a wrong find only turns an error into a
+/// warning, while a miss may refuse a model that runs.
+pub fn seed_session_change_in_text(seed_sql: &str) -> Option<&'static str> {
+    // A carriage return ends a DuckDB `--` comment; `without_comments` ends
+    // one only at a line feed.
+    let seed_sql = seed_sql.replace('\r', "\n");
+    let plain = without_comments(&seed_sql, Lexing::Plain);
+    let duckdb = without_comments(&seed_sql, Lexing::DuckDb);
+    [seed_sql.as_str(), plain.as_str(), duckdb.as_str()]
+        .into_iter()
+        .flat_map(|text| text.split(';'))
+        .find_map(|statement| {
+            // DuckDB skips more than `char::is_whitespace` (U+200B, U+FEFF). A
+            // comment is not skipped, so its first word is not read as a
+            // statement's.
+            let statement = statement
+                .trim_start_matches(|c| !is_name_char(c) && !matches!(c, '-' | '/' | '\'' | '"'));
+            let end = statement
+                .find(|c| !is_name_char(c))
+                .unwrap_or(statement.len());
+            let word = &statement[..end];
+            SESSION_STATEMENTS
+                .iter()
+                .copied()
+                .find(|lead| lead.eq_ignore_ascii_case(word))
+        })
 }
 
 /// Which literal forms [`without_comments`] reads, so that a comment marker
@@ -631,7 +678,7 @@ fn check_model(
     ) {
         HashSet::new()
     } else {
-        crate::set_operation::bound_calls(query)
+        crate::set_operation::bound_exprs(query)
     };
     let mut visitor = Calls {
         registry,
@@ -736,7 +783,7 @@ fn check_model(
 /// E073: a DuckDB call the check would refuse (E057, E068), in a project
 /// whose seed file could not be read, so the call may be one of its macros
 /// (#2753). The check fails closed and names the reason.
-fn unreadable_seed_diagnostic(
+pub(crate) fn unreadable_seed_diagnostic(
     model: &rocky_core::models::Model,
     name: &str,
     seed: &UnreadableSeed,
@@ -766,7 +813,7 @@ fn unreadable_seed_diagnostic(
 
 /// E068 / W068: DuckDB has no overload of `name` that takes `count`
 /// arguments. `bound` says whether DuckDB is shown to bind the call
-/// ([`crate::set_operation::bound_calls`]): an error then, else a warning.
+/// ([`crate::set_operation::bound_exprs`]): an error then, else a warning.
 #[allow(clippy::too_many_arguments)]
 fn count_diagnostic(
     model: &rocky_core::models::Model,
@@ -866,14 +913,14 @@ struct Call {
     /// and the call is not a link of a dot-call chain.
     count: Option<usize>,
     /// DuckDB binds the call whenever it binds the model's query
-    /// ([`crate::set_operation::bound_calls`]).
+    /// ([`crate::set_operation::bound_exprs`]).
     bound: bool,
 }
 
 struct Calls<'r> {
     registry: &'r FunctionRegistry,
-    /// The calls DuckDB is shown to bind.
-    bound: HashSet<*const ast::Function>,
+    /// The expressions DuckDB is shown to bind.
+    bound: HashSet<*const Expr>,
     /// Calls that are a link of a dot-call chain (`(x).lower()`).
     chained: HashSet<*const ast::Function>,
     found: Vec<Call>,
@@ -949,7 +996,7 @@ impl Visitor for Calls<'_> {
                 count: (!self.chained.contains(&this))
                     .then(|| plain_argument_count(function))
                     .flatten(),
-                bound: self.bound.contains(&this),
+                bound: self.bound.contains(&std::ptr::from_ref(expr)),
             });
         }
         std::ops::ControlFlow::Continue(())
@@ -1363,6 +1410,7 @@ mod tests {
                 path: "proj/data/seed.sql".to_string(),
                 error: "stream did not contain valid UTF-8".to_string(),
             }],
+            ..Default::default()
         };
         let judged = |sql: &str, dialect: OperandDialect| {
             let target = OperandTarget::from(Some(dialect));
@@ -1450,6 +1498,84 @@ mod tests {
             let missed: Vec<&String> = from_duckdb.difference(&scanned).collect();
             assert!(missed.is_empty(), "{seed}: missed {missed:?}");
         }
+    }
+
+    /// What [`SESSION_STATEMENTS`] covers, as DuckDB reports it.
+    fn duckdb_session(conn: &duckdb::Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT current_setting('old_implicit_casting')::VARCHAR \
+             UNION ALL SELECT current_setting('search_path')::VARCHAR \
+             UNION ALL SELECT current_schema() \
+             UNION ALL SELECT database_name FROM duckdb_databases()",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// Every seed here changes the session in the bundled DuckDB, so a miss
+    /// would be a false E069 or E070 (#2686).
+    #[test]
+    fn a_seed_that_changes_the_duckdb_session_is_found() {
+        let import = tempfile::tempdir().unwrap();
+        std::fs::write(
+            import.path().join("schema.sql"),
+            "SET old_implicit_casting = true;",
+        )
+        .unwrap();
+        std::fs::write(import.path().join("load.sql"), "").unwrap();
+        let import = format!("IMPORT DATABASE '{}';", import.path().display());
+        for (seed, word) in [
+            ("SET old_implicit_casting = true;", "SET"),
+            ("set session old_implicit_casting to true", "SET"),
+            ("Set Global old_implicit_casting = true", "SET"),
+            ("SET search_path = 'raw,main'", "SET"),
+            ("SET SCHEMA 'raw'", "SET"),
+            ("USE raw", "USE"),
+            ("PRAGMA old_implicit_casting = true", "PRAGMA"),
+            ("EXPLAIN ANALYZE SET old_implicit_casting = true", "EXPLAIN"),
+            (&import, "IMPORT"),
+            ("ATTACH ':memory:' AS other_db", "ATTACH"),
+            // After other statements, comments and literals.
+            ("BEGIN; SET old_implicit_casting = true; COMMIT", "SET"),
+            (";;\n\tSET old_implicit_casting = true", "SET"),
+            ("SELECT 1;-- note\nSET old_implicit_casting = true", "SET"),
+            ("SELECT 1;-- note\rSET old_implicit_casting = true", "SET"),
+            ("/* a /* b */ c */SET old_implicit_casting = true", "SET"),
+            ("SET/* c */old_implicit_casting = true", "SET"),
+            ("SELECT '/*';SET old_implicit_casting = true", "SET"),
+            ("SELECT $$it's$$; -- x\nUSE raw", "USE"),
+            ("SELECT E'it\\'s'; /* x */ USE raw", "USE"),
+            ("\u{feff}SET old_implicit_casting = true", "SET"),
+            ("\u{a0}SET old_implicit_casting = true", "SET"),
+            ("\u{200b}SET old_implicit_casting = true", "SET"),
+        ] {
+            let conn = duckdb::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE SCHEMA raw").unwrap();
+            let before = duckdb_session(&conn);
+            conn.execute_batch(seed).unwrap();
+            assert_ne!(before, duckdb_session(&conn), "{seed}");
+            assert_eq!(seed_session_change_in_text(seed), Some(word), "{seed}");
+        }
+        // An ordinary seed keeps the errors.
+        for seed in [
+            "",
+            "CREATE SCHEMA raw; CREATE TABLE raw.t AS SELECT 1 AS \"set\";",
+            "CREATE TABLE t (a INTEGER);\nUPDATE t\nSET a = 1;",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 2;",
+            "ALTER TABLE t ALTER a SET DEFAULT 1; CREATE TABLE settings (used INTEGER);",
+            "-- Set up the schemas\nCREATE SCHEMA raw;",
+            "CREATE SCHEMA raw; -- use raw\n/* set it */ SELECT 'use raw';",
+        ] {
+            assert_eq!(seed_session_change_in_text(seed), None, "{seed}");
+        }
+        // A `;` in a literal counts as the end of a statement.
+        assert_eq!(
+            seed_session_change_in_text("SELECT 'a; use b'"),
+            Some("USE")
+        );
     }
 
     /// A name in a comment or a literal is found too: that only turns the
