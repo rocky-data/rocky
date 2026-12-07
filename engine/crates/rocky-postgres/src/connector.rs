@@ -117,7 +117,8 @@ impl PgError {
     ///
     /// A dropped connection (`Transport`) and a client-side `Timeout` can
     /// follow a statement the server ran. So can a server error that reports
-    /// a lost connection (class `08`) or an unknown completion (`40003`). Any
+    /// a lost connection (class `08`), an unknown completion (`40003`) or a
+    /// server shutdown that ended the session (`57P01`, `57P02`, #2903). Any
     /// other error the server sent, a failed connect and a configuration
     /// error mean the write did not apply. A failed setup statement on a new
     /// connection also reads as `Transport`, so it is unknown too.
@@ -132,7 +133,15 @@ impl PgError {
             // `08` is a connection-exception class (PgBouncer sends `08P01`
             // when it drops the server link) and `40003` is "statement
             // completion unknown": the server may have committed.
-            PgError::Query { sqlstate, .. } => sqlstate.starts_with("08") || sqlstate == "40003",
+            // `57P01` admin_shutdown and `57P02` crash_shutdown end the
+            // session, and the server can send them after the commit record
+            // is flushed but before `CommandComplete` reaches the client.
+            // `57P03` cannot_connect_now refuses a new session, so it ran
+            // nothing.
+            PgError::Query { sqlstate, .. } => {
+                sqlstate.starts_with("08")
+                    || matches!(sqlstate.as_str(), "40003" | "57P01" | "57P02")
+            }
         }
     }
 
@@ -569,10 +578,10 @@ mod tests {
             detail: None,
             hint: None,
         };
-        for code in ["08007", "08006", "08P01", "40003"] {
+        for code in ["08007", "08006", "08P01", "40003", "57P01", "57P02"] {
             assert!(query(code).outcome_unknown(), "{code}");
         }
-        for code in ["23505", "42601", "42P01", "40001"] {
+        for code in ["23505", "42601", "42P01", "40001", "57P03"] {
             assert!(!query(code).outcome_unknown(), "{code}");
         }
         assert!(PgError::Timeout { secs: 1 }.outcome_unknown());
