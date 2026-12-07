@@ -222,9 +222,12 @@ pub struct CompileResult {
     /// functions and macros the seed that typed this compile created, read
     /// from the DuckDB that ran it (#2691). The compile leaves it empty; a
     /// caller that typed [`CompilerConfig::source_schemas`] from a seed it
-    /// ran fills it. On DuckDB, E057 and E068 skip these names, and the
+    /// ran fills it. On DuckDB, E057, E068 and E069 skip these names, and the
     /// names a scan of the seed's text finds.
     pub seed_function_names: std::collections::HashSet<String>,
+    /// [`CompilerConfig::source_provenance`], for the gates that run after
+    /// the compile (E069 and E070 read it).
+    pub source_provenance: crate::source_refs::SourceProvenance,
 }
 
 /// Compile error.
@@ -797,6 +800,7 @@ pub fn compile_project(
         contract_files,
         consumers,
         seed_function_names: std::collections::HashSet::new(),
+        source_provenance: config.source_provenance.clone(),
     })
 }
 
@@ -1185,6 +1189,7 @@ pub fn compile_incremental(
         contract_files,
         consumers,
         seed_function_names: std::collections::HashSet::new(),
+        source_provenance: config.source_provenance.clone(),
     })
 }
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **compile:** new checks `E069` and `E070` when a model runs on DuckDB (#2686). `E069` refuses a source column whose type a DuckDB function does not take, as in `lower(qty)` over an integer. `E070` refuses `CASE` or `COALESCE` branches that are source columns with no common type. A column is checked only when Rocky can trace it, unchanged, to a source table with a known schema. The warnings `W069` and `W070` cover a place DuckDB may skip, a source schema Rocky cannot confirm is current, and a `data/seed.sql` that may change the DuckDB session (`SET`, `PRAGMA`, `USE`, `EXPLAIN`, `IMPORT` or `ATTACH`). The message says when a type comes from the seed file.
+
 ### Fixed
 
 - **run:** on DuckDB, the physical-read ordering of `rocky run` and `rocky run --dag` now also matches a two-part read `x.table` as `catalog.table` (#2824), as failure containment already does. Before, a reader of `c2.bad` could be co-scheduled with, or run before, the model that writes `c2.main.bad`. Every schema of the catalog matches, as in containment. A target with no `catalog` counts as being in the adapter's default catalog. The match orders like a bare read: if two such guesses contradict each other, neither edge is derived. Other warehouses read `x.table` as `schema.table` only, as before.
