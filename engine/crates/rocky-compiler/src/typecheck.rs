@@ -2162,10 +2162,13 @@ fn check_time_interval_placeholders(
 
 /// The lowercased names a [`W024`] window comparison may use for
 /// `time_column`. The set starts with the column itself and grows, to a fixed
-/// point, by three links found anywhere in the model's SQL:
+/// point, by four links found anywhere in the model's SQL:
 ///
 /// - a rename `<term> AS <name in the set>` in a projection
 ///   (`SELECT event_ts AS ts`) adds the columns of the term;
+/// - a column list on a CTE or derived table (`WITH w(ts) AS (SELECT
+///   event_ts ...)`), with a listed name in the set, adds the columns of the
+///   term at the same position;
 /// - an equality of two plain columns (`ON e.ts = s.d`), one in the set,
 ///   adds the other;
 /// - `<term> IN (SELECT <term2> ...)`, with a column of `<term>` in the set,
@@ -2174,7 +2177,9 @@ fn check_time_interval_placeholders(
 /// A term is a column term ([`is_column_term`]), as in
 /// `CAST(event_ts AS DATE)`. Qualifiers are ignored. The links are taken
 /// wherever they appear (under `OR`, in an outer join), so the set can be too
-/// large: W024 then stays quiet, never fires wrongly.
+/// large: W024 then stays quiet. A link missing from this list (a column
+/// list after a wildcard, for one) makes the set too small, and W024 can
+/// then fire on a correct model.
 fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<String> {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
@@ -2204,11 +2209,66 @@ fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<Str
                 _ => {}
             }
         }
+
+        /// A column list on a CTE or derived table (`w(order_date)`) renames
+        /// each output column of its body, by position.
+        fn add_alias_columns(&mut self, alias: &ast::TableAlias, body: &SetExpr) {
+            if alias.columns.is_empty() {
+                return;
+            }
+            match body {
+                SetExpr::Select(select) => {
+                    // A wildcard hides the positions; no link is added.
+                    if select.projection.iter().any(|item| {
+                        !matches!(
+                            item,
+                            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                        )
+                    }) {
+                        return;
+                    }
+                    for (column, item) in alias.columns.iter().zip(&select.projection) {
+                        let (SelectItem::UnnamedExpr(expr)
+                        | SelectItem::ExprWithAlias { expr, .. }) = item
+                        else {
+                            continue;
+                        };
+                        if is_column_term(expr) {
+                            let mut names = Vec::new();
+                            column_term_names(expr, &mut names);
+                            self.0.push((vec![column.name.value.to_lowercase()], names));
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.add_alias_columns(alias, left);
+                    self.add_alias_columns(alias, right);
+                }
+                SetExpr::Query(query) => self.add_alias_columns(alias, &query.body),
+                _ => {}
+            }
+        }
     }
     impl Visitor for Renames {
         type Break = ();
         fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
             self.add_set_expr(&query.body);
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    self.add_alias_columns(&cte.alias, &cte.query.body);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &ast::TableFactor) -> ControlFlow<()> {
+            if let ast::TableFactor::Derived {
+                subquery,
+                alias: Some(alias),
+                ..
+            } = factor
+            {
+                self.add_alias_columns(alias, &subquery.body);
+            }
             ControlFlow::Continue(())
         }
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -2824,11 +2884,12 @@ fn is_column_term(expr: &Expr) -> bool {
 
 /// The lowercased last name part of each column in a column term (see
 /// [`is_column_term`]): `DATE(e.ts)` gives `ts`. A bare date-part keyword
-/// argument (`DATEADD(day, 1, ts)`) parses as a column; it is left out, so a
-/// `time_column` named `day` is not matched by it.
+/// as the first of several function arguments (`DATEADD(day, 1, ts)`) parses
+/// as a column; it is left out, so a `time_column` named `day` is not matched
+/// by it. A bare column named `day` anywhere else is a column.
 fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
     match expr {
-        Expr::Identifier(ident) if !is_date_part(expr) => out.push(ident.value.to_lowercase()),
+        Expr::Identifier(ident) => out.push(ident.value.to_lowercase()),
         Expr::CompoundIdentifier(idents) => {
             if let Some(last) = idents.last() {
                 out.push(last.value.to_lowercase());
@@ -2840,7 +2901,9 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
             column_term_names(right, out);
         }
         Expr::Function(function) => {
-            for arg in plain_function_args(function).unwrap_or_default() {
+            let args = plain_function_args(function).unwrap_or_default();
+            let skip = usize::from(args.len() > 1 && is_date_part(args[0]));
+            for arg in &args[skip..] {
                 column_term_names(arg, out);
             }
         }
@@ -12909,6 +12972,63 @@ mod tests {
                    WHERE DATEADD(day, 0, other) >= @start_date \
                    AND DATEADD(day, 0, other) < @end_date";
         assert!(w024_fires("day", sql), "W024 must fire for: {sql}");
+        // A CTE column list that renames another column to the time_column
+        // does not count when the window is on a third column.
+        let sql = "WITH w(order_date) AS (SELECT ts FROM upstream \
+                   WHERE created_at >= @start_date AND created_at < @end_date) \
+                   SELECT order_date FROM w";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+    }
+
+    /// A time_column whose name is a date-part word (`day`, `hour`, `month`)
+    /// is a column wherever it is not the unit argument of a function.
+    #[test]
+    fn test_w024_date_part_named_time_column_passes() {
+        for (time_column, sql) in [
+            (
+                "day",
+                "SELECT day, amount FROM upstream \
+                 WHERE day >= @start_date AND day < @end_date",
+            ),
+            (
+                "hour",
+                "SELECT hour, amount FROM upstream \
+                 WHERE hour >= @start_date AND hour < @end_date",
+            ),
+            (
+                "month",
+                "SELECT month FROM upstream WHERE month BETWEEN @start_date AND @end_date",
+            ),
+            // The column is the value argument, after the unit.
+            (
+                "day",
+                "SELECT day FROM upstream \
+                 WHERE DATEADD(day, 0, day) >= @start_date \
+                 AND DATEADD(day, 0, day) < @end_date",
+            ),
+            // A one-argument call of the column.
+            (
+                "day",
+                "SELECT day FROM upstream \
+                 WHERE DATE(day) >= @start_date AND DATE(day) < @end_date",
+            ),
+            // The equality and IN links with a bare `day` column.
+            (
+                "day",
+                "SELECT e.day FROM spine s JOIN events e ON e.day = s.d \
+                 WHERE s.d >= @start_date AND s.d < @end_date",
+            ),
+            (
+                "day",
+                "SELECT day FROM upstream WHERE day IN (SELECT d FROM spine \
+                 WHERE d >= @start_date AND d < @end_date)",
+            ),
+        ] {
+            assert!(
+                !w024_fires(time_column, sql),
+                "W024 must not fire for time_column {time_column}: {sql}"
+            );
+        }
     }
 
     /// A window on the time_column, or on a column the SQL renames or equates
@@ -12948,6 +13068,12 @@ mod tests {
             // The same through a bounded CTE.
             "WITH w AS (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date) \
              SELECT order_date FROM upstream WHERE order_date IN (SELECT d FROM w)",
+            // A CTE or derived-table column list renames by position.
+            "WITH w(order_date) AS (SELECT ts FROM upstream \
+             WHERE ts >= @start_date AND ts < @end_date) \
+             SELECT order_date FROM w",
+            "SELECT order_date FROM (SELECT k, CAST(ts AS DATE) FROM upstream \
+             WHERE ts >= @start_date AND ts < @end_date) AS x(k, order_date)",
             // A date spine filtered by a WHERE.
             "SELECT d AS order_date FROM GENERATE_SERIES(@start_date, @end_date, INTERVAL 1 DAY) AS s(d) \
              WHERE d >= @start_date AND d < @end_date",

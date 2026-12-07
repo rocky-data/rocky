@@ -102,6 +102,7 @@ The compiler warns `W024` when a model passes `E024` but its window filter does 
 | Link | Example, with `time_column = "order_date"` |
 |---|---|
 | A rename in a `SELECT` | `SELECT CAST(order_at AS DATE) AS order_date ... WHERE order_at >= @start_date AND order_at < @end_date` |
+| A column list on a CTE or derived table | `WITH w(order_date) AS (SELECT order_at FROM raw.orders WHERE order_at >= @start_date AND order_at < @end_date)` |
 | An equality of two columns | `... JOIN spine s ON e.order_date = s.d WHERE s.d >= @start_date AND s.d < @end_date` |
 | An `IN` subquery | `WHERE order_date IN (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date)` |
 
@@ -113,6 +114,8 @@ WHERE created_at >= @start_date AND created_at < @end_date
 ```
 
 To clear it, filter on `order_date` or on the column it is projected from. Or set `time_column` to the column the filter uses.
+
+A column named like a date part (`day`, `hour`, `month`) is a column. Only the unit argument of a function, as `day` in `DATEADD(day, 1, ts)`, is not.
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
 
