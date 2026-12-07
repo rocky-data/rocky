@@ -12770,7 +12770,8 @@ autonomy_budget = { failures = 3, window = "7d" }
             true,
             &rocky_core::config::PrincipalRef::unnamed(),
             true,
-        )?;
+        )
+        .await?;
         let plan_ids: Vec<String> = std::fs::read_dir(root.join(".rocky").join("plans"))?
             .filter_map(Result::ok)
             .filter_map(|e| {
