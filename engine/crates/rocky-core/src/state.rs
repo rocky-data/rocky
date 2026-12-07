@@ -12956,6 +12956,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         };
 
         store.set_watermark("cat.sch.tbl", &watermark).unwrap();
@@ -12973,14 +12974,17 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let wm2 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let wm3 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let entries = [
             ("cat.sch.a", &wm1),
@@ -13010,6 +13014,7 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t1,
             updated_at: t1,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm1).unwrap();
 
@@ -13018,6 +13023,7 @@ mod tests {
         let wm2 = WatermarkState {
             last_value: t2,
             updated_at: t2,
+            append_unconfirmed: false,
         };
         let entries = [("cat.sch.tbl", &wm2)];
         store.batch_set_watermarks(&entries).unwrap();
@@ -13033,6 +13039,7 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t1,
             updated_at: t1,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm1).unwrap();
 
@@ -13040,6 +13047,7 @@ mod tests {
         let wm2 = WatermarkState {
             last_value: t2,
             updated_at: t2,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm2).unwrap();
 
@@ -13054,6 +13062,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &watermark).unwrap();
 
@@ -13080,6 +13089,7 @@ mod tests {
             let wm = WatermarkState {
                 last_value: now,
                 updated_at: now,
+                append_unconfirmed: false,
             };
             store.set_watermark(key, &wm).unwrap();
         }
@@ -13112,6 +13122,7 @@ mod tests {
                 &WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -13121,6 +13132,7 @@ mod tests {
                 &WatermarkState {
                     last_value: t2,
                     updated_at: t2,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -16357,6 +16369,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: Utc::now(),
             updated_at: Utc::now(),
+            append_unconfirmed: false,
         };
         let epoch = store.write_epoch();
         let err = store
@@ -19632,6 +19645,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: old,
             updated_at: Utc::now(),
+            append_unconfirmed: false,
         };
         store
             .batch_set_watermarks_and_confirm_runs(&[("wh.raw.orders", &watermark)], &["pending"])
@@ -21245,6 +21259,7 @@ mod tests {
         WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         }
     }
 
@@ -22029,6 +22044,7 @@ mod tests {
         WatermarkState {
             last_value: ts,
             updated_at: ts,
+            append_unconfirmed: false,
         }
     }
 
