@@ -467,7 +467,7 @@ Tune how many tables this pipeline processes at once, and when it gives up. The 
 | `concurrency` | string \| integer | `"adaptive"` | Max tables processed in parallel. `"adaptive"` (default) uses an AIMD throttle starting at 32 and adjusting to rate-limit signals — best for remote warehouses. A fixed integer (e.g. `8`) pins concurrency; `1` is serial. |
 | `fail_fast` | bool | `false` | Abort all remaining tables on first error. |
 | `error_rate_abort_pct` | integer | `50` | Abort if error rate exceeds this percentage (0–100). Set to 0 to disable. |
-| `table_retries` | integer | `1` | Times to retry failed tables after the initial parallel phase. Set to 0 to disable. A table whose write may have applied (a statement that passed its client deadline, a lost connection, or Rocky stopped waiting on it) is not retried. This covers a copy on Databricks, Snowflake, BigQuery, Trino, PostgreSQL, Redshift, ClickHouse, Spark and SQL Server. A process adapter has no typed error, and a staged replace or a drift `ALTER` statement is still retried. |
+| `table_retries` | integer | `1` | Times to retry failed tables after the initial parallel phase. Set to 0 to disable. A table whose write may have applied (a statement that passed its client deadline, a lost connection, or Rocky stopped waiting on it) is not retried. This covers a copy on Databricks, Snowflake, BigQuery, Trino, PostgreSQL, Redshift, ClickHouse, Spark and SQL Server. Nor is a copy whose write was applied when Rocky has no watermark recovery to detect the rows: a second attempt could add them twice. A process adapter has no typed error, and a staged replace or a drift `ALTER` statement is still retried. |
 
 ---
 
