@@ -103,7 +103,9 @@ Trino has no atomic table replace that works on every connector. So Rocky builds
 
 If a run stops in that window, the old data stays in `t__rocky_old`. The next run renames it back first. If the rename in step 3 and the restore both fail, Rocky cannot tell which rename the warehouse applied: an answer can be lost after the rename ran. The error says what each mix of `t` and `t__rocky_old` means, and prints the `ALTER TABLE` statement that restores the table. Rocky does not run that table again in the same run.
 
-Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the run. Check the table, then drop it.
+A later run of an incremental table checks for this state too. If `t__rocky_old` sits beside `t` and `t` holds rows newer than the stored watermark, the final rename was applied but its watermark was not recorded. Rocky refuses that table rather than append rows `t` already holds. Drop `t`, not `t__rocky_old`: the next run restores `t__rocky_old` and rebuilds it. If `t` holds no row newer than the watermark, the backup is the leftover of a failed step 4, and the copy goes on with a warning.
+
+Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the next rebuild of `t`. Check the table, then drop it.
 
 - The first run has nothing to swap. It runs one `CREATE TABLE … AS`.
 - Later runs need a connector that can rename tables.

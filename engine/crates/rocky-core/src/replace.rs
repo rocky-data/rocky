@@ -557,6 +557,45 @@ pub async fn recover_interrupted_swap(
     swap.restore_backup(warehouse).await.map(Some)
 }
 
+/// The quoted name of `target`'s staged-swap backup when it exists beside a
+/// live target.
+///
+/// Two swaps leave this state. A swap whose last step, the drop of the
+/// backup, failed: the target holds the new table and the run went on. Or a
+/// swap whose final rename was applied with its answer lost (#2889, #2919):
+/// the target holds the new table, but the run failed, so nothing it would
+/// record after the swap was recorded. A caller that appends from recorded
+/// state must tell the two apart before it appends.
+///
+/// Returns `None` on a dialect that replaces atomically, when the target is
+/// missing, and when there is no backup. It never changes a table.
+///
+/// # Errors
+///
+/// A retryable probe failure: absence cannot be assumed.
+pub async fn backup_beside_target(
+    warehouse: &dyn WarehouseAdapter,
+    target: &TableRef,
+) -> Result<Option<String>, ReplaceError> {
+    let dialect = warehouse.dialect();
+    match dialect.table_replace(&target.catalog) {
+        TableReplace::Atomic | TableReplace::InPlaceOverwrite => return Ok(None),
+        TableReplace::StagedSwap => {}
+    }
+    let Ok(names) = SwapNames::for_target(target) else {
+        return Ok(None);
+    };
+    if !exists(warehouse, &names.backup).await? || !exists(warehouse, &names.target).await? {
+        return Ok(None);
+    }
+    format_ref(dialect, &names.backup)
+        .map(Some)
+        .map_err(|source| ReplaceError::Render {
+            target: names.target.full_name(),
+            source,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
