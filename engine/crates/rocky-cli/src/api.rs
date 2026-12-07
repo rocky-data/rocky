@@ -3440,8 +3440,9 @@ async fn doctor_local(
 }
 
 /// Make a doctor report safe to serve: the config error the checks quote is
-/// replaced by its redacted report, and the config path and the project root
-/// it sits in become relative to the project root.
+/// replaced by its redacted report, every other quoted value is hidden, and
+/// the config path and the project root it sits in become relative to the
+/// project root.
 ///
 /// The checks print the error of [`rocky_core::config::load_rocky_config`];
 /// this loads the config the same way to find that text. It reads the file,
@@ -3472,10 +3473,21 @@ fn scrub_doctor_output(
     let config_error = rocky_core::config::load_rocky_config(config_path)
         .err()
         .map(|error| (error.to_string(), error.redacted_message()));
+    // Text outside the config error can quote a value too: another check's
+    // reason, or the config error itself when a check prints it in a form
+    // other than its `Display`. That text gets the general scrub: a config
+    // error in it is rebuilt, then every quoted span that does not name a key
+    // is hidden. The redacted report is left as it is, so the scrub cannot
+    // take its key names away.
+    let hide_values = |text: &str| with_quoted_spans_hidden(&with_config_errors_redacted(text));
     let scrub = |text: &str| -> String {
         let text = match &config_error {
-            Some((raw, redacted)) => text.replace(raw.as_str(), redacted),
-            None => text.to_string(),
+            Some((raw, redacted)) if !raw.is_empty() && text.contains(raw.as_str()) => text
+                .split(raw.as_str())
+                .map(hide_values)
+                .collect::<Vec<_>>()
+                .join(redacted),
+            Some(_) | None => hide_values(text),
         };
         let text = text.replace(&state.to_string_lossy().into_owned(), &state_shown);
         let text = text.replace(&state_path.to_string_lossy().into_owned(), &state_shown);
@@ -18990,6 +19002,53 @@ adapter = "db"
             "{body}"
         );
         drop(holder);
+    }
+
+    /// Doctor text outside the config error still loses its quoted values,
+    /// and the redacted config error keeps the key path its own backticks
+    /// quote (#2846 review 4).
+    #[test]
+    fn doctor_scrub_hides_quoted_values_outside_the_config_error() {
+        use crate::commands::{DoctorOutput, HealthCheck, HealthStatus};
+        const MARK: &str = "DOCVALMARK2846";
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, config, state_path) = promote_gate_project(dir.path(), "");
+        std::fs::write(
+            &config,
+            format!("[adapter]\ntype = \"duckdb\"\n\n[branch.approval]\nrequired = \"{MARK}\"\n"),
+        )
+        .unwrap();
+        let error =
+            rocky_core::config::load_rocky_config(&config).expect_err("a string is not a bool");
+        assert!(error.to_string().contains(MARK), "control: {error}");
+        let check = |name: &str, message: String| HealthCheck {
+            name: name.into(),
+            status: HealthStatus::Critical,
+            message,
+            duration_ms: 0,
+            details: vec![("value".into(), format!("set to '{MARK}'"))],
+        };
+        let output = DoctorOutput {
+            command: "doctor".into(),
+            overall: "critical".into(),
+            checks: vec![
+                check("config", format!("Config invalid: {error} (was '{MARK}')")),
+                check("adapters", format!("adapter refused \"{MARK}\"")),
+            ],
+            suggestions: vec![format!("check `{MARK}`")],
+        };
+        let output = scrub_doctor_output(output, &config, &state_path);
+        let body = serde_json::to_string(&output).unwrap();
+        assert!(!body.contains(MARK), "{body}");
+        let message = &output.checks[0].message;
+        assert!(
+            message.starts_with(&format!("Config invalid: {}", error.redacted_message())),
+            "{message}"
+        );
+        assert!(
+            message.contains("in `branch.approval.required`"),
+            "{message}"
+        );
     }
 
     /// Three error shapes that echo a config value (a wrong type, an unknown

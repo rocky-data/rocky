@@ -687,3 +687,90 @@ fn the_env_var_hint_lists_only_variable_names() {
     let redacted = error.redacted_message();
     assert!(!redacted.contains(VALUE), "{redacted}");
 }
+
+/// A `${...}` placeholder whose text is not a variable name, set in the
+/// environment and the only placeholder in a file with a syntax error, leaves
+/// its value in neither report. The hint names no variable then, and the
+/// error used to fall back to plain `ParseToml`, whose source line holds the
+/// resolved value (#2846 review 4).
+#[test]
+fn a_resolved_placeholder_that_is_not_a_name_never_shows_its_value() {
+    // Not `VALUE`: the value goes into the process-wide secret registry, and
+    // other tests need `VALUE` to render as itself.
+    const SET_VALUE: &str = "DASHVALMARK2846";
+    for name in ["KEYMARK-DASH-2846", "KEYMARK.DOT.2846"] {
+        // SAFETY: test-only. The name is used by this test alone, so no other
+        // thread reads or writes it.
+        unsafe { std::env::set_var(name, SET_VALUE) };
+        let error = load_error(&format!(
+            "[adapter]\ntype = \"duckdb\"\npath = \"${{{name}}}\n"
+        ));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
+        assert!(
+            matches!(error, ConfigError::ParseTomlWithEnvContext { .. }),
+            "{name}: {error:?}"
+        );
+        let shown = error.to_string();
+        assert!(!shown.contains(SET_VALUE), "{name}: {shown}");
+        assert!(shown.contains(&format!("${{{name}}}")), "{name}: {shown}");
+        let redacted = error.redacted_message();
+        assert!(!redacted.contains(SET_VALUE), "{name}: {redacted}");
+        assert!(
+            redacted.contains("TOML parse error at line 3, column"),
+            "{name}: {redacted}"
+        );
+        assert!(!redacted.contains(name), "{name}: {redacted}");
+    }
+}
+
+/// A second pass keeps the env var hint and what the field expects, so
+/// redacting a redacted message changes nothing (#2846 review 4).
+#[test]
+fn a_second_pass_keeps_the_env_var_hint() {
+    let error = load_error("[adapter]\ntype = \"duckdb\"\npath = \"${KEYMARK_SUB_2846:-zq9}\n");
+    assert!(
+        matches!(error, ConfigError::ParseTomlWithEnvContext { .. }),
+        "{error:?}"
+    );
+    let redacted = error.redacted_message();
+    assert!(redacted.contains("KEYMARK_SUB_2846"), "{redacted}");
+    assert!(
+        redacted.contains("TOML parse error at line 3"),
+        "{redacted}"
+    );
+    assert_eq!(with_config_errors_redacted(&redacted), redacted, "twice");
+    // The first pass over the full report gives the same text.
+    assert_eq!(
+        with_config_errors_redacted(&format!("model 'm': {error}")),
+        format!("model 'm': {redacted}")
+    );
+
+    let hint = format!("\n{}KEYMARK_A_2846, KEYMARK_B_2846", ENV_VAR_HINT_LEADS[0]);
+    for message in [
+        format!("TOML parse error at line 2, column 8\nunknown variant, expected `full`{hint}"),
+        format!("invalid type, expected a boolean\nin `a.b`{hint}"),
+    ] {
+        assert_eq!(redacted_toml_error(&message), message);
+    }
+    let message = format!(
+        "failed to parse TOML: TOML parse error at line 2, column 8\ninvalid basic string{hint}"
+    );
+    assert_eq!(with_config_errors_redacted(&message), message);
+}
+
+/// A value from the file that reads as a hint line is not shown: not after a
+/// reason Rocky does not know, and not inside a quoted value.
+#[test]
+fn a_value_that_reads_as_a_hint_line_is_not_shown() {
+    let spoof = format!("\n{}{VALUE}", ENV_VAR_HINT_LEADS[0]);
+    let redacted = redacted_toml_error(&format!("custom text{spoof}"));
+    assert_eq!(redacted, REASON_NOT_SHOWN);
+    let rendered = format!(
+        "TOML parse error at line 2, column 8\n  |\n2 | x\n  |   ^\n\
+         invalid type: string \"a, expected {VALUE}{spoof}\", expected a boolean\n"
+    );
+    let redacted = redacted_toml_error(&rendered);
+    assert!(!redacted.contains(VALUE), "{redacted}");
+    assert!(redacted.ends_with("\ninvalid type"), "{redacted}");
+}

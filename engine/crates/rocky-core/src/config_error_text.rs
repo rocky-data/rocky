@@ -275,7 +275,66 @@ fn parse_error_position(line: &str) -> Option<(u64, u64)> {
 /// The header is rebuilt from its numbers, the source line and the caret go,
 /// the reason goes through an allow-list, and the key line stays only when it
 /// is a key path.
+///
+/// The env var hint of a `ParseTomlWithEnvContext` error can follow the
+/// reason. It is kept, through [`redacted_env_var_hint`], when its lines are
+/// the last lines of `rendered` and each is exactly a hint line: a lead of
+/// [`ENV_VAR_HINT_LEADS`], then variable names joined by `, `. Without this, a
+/// second pass over a redacted message would read the hint as more reason
+/// text, cut the expected part and drop the hint.
 pub fn redacted_toml_error(rendered: &str) -> String {
+    let (body, hint) = split_env_var_hint(rendered);
+    let error = redacted_toml_error_body(body);
+    if hint.is_empty() || error.contains(REASON_NOT_SHOWN) {
+        // A reason Rocky does not know can end in anything, a value that
+        // reads as a hint line included, so its hint is not trusted.
+        return error;
+    }
+    format!("{error}{}", redacted_env_var_hint(hint))
+}
+
+/// Whether `line` is exactly one line `format_env_var_hint` writes: a lead,
+/// then one or more variable names joined by `, `.
+fn is_env_var_hint_line(line: &str) -> bool {
+    ENV_VAR_HINT_LEADS.iter().any(|lead| {
+        line.strip_prefix(lead)
+            .is_some_and(|names| names.split(", ").all(is_env_var_name))
+    })
+}
+
+/// `rendered` split before its trailing env var hint lines. Blank lines
+/// among them go. The hint is empty when the last line that holds text is
+/// not a hint line.
+fn split_env_var_hint(rendered: &str) -> (&str, &str) {
+    let mut body_end = rendered.len();
+    let mut hint_start = None;
+    loop {
+        let body = &rendered[..body_end];
+        let (line_start, line) = match body.rfind('\n') {
+            Some(at) => (at, &body[at + 1..]),
+            None => (0, body),
+        };
+        if line.trim().is_empty() && line_start > 0 {
+            body_end = line_start;
+            continue;
+        }
+        if !is_env_var_hint_line(line) {
+            break;
+        }
+        hint_start = Some(line_start);
+        body_end = line_start;
+        if line_start == 0 {
+            break;
+        }
+    }
+    match hint_start {
+        Some(at) => (&rendered[..at], &rendered[at..]),
+        None => (rendered, ""),
+    }
+}
+
+/// [`redacted_toml_error`] of a rendering with no env var hint.
+fn redacted_toml_error_body(rendered: &str) -> String {
     let lines: Vec<&str> = rendered.lines().collect();
     if let Some((line, column)) = lines.first().and_then(|first| parse_error_position(first)) {
         // Header, gutter, source line, caret, then the reason. A message this
