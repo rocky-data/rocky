@@ -9107,6 +9107,81 @@ mod tests {
         assert_eq!(fulfill_rows(&merged), expected);
     }
 
+    /// Append one fulfillment transition for `product`, as the loop does.
+    fn fulfill_transition(path: &Path, product: &str, event: &str) {
+        use crate::fulfill::{FulfillCas, FulfillJournalRow, FulfillState, FulfillStateRecord};
+        let store = StateStore::open(path).unwrap();
+        let prior = store.fulfill_state_get(product).unwrap();
+        let next = prior.clone().unwrap_or_else(|| {
+            FulfillStateRecord::new(FulfillState::Init, format!("product:{product}"), None, None)
+        });
+        let row = FulfillJournalRow {
+            seq: 0,
+            at: None,
+            event: event.to_string(),
+            from_state: None,
+            to_state: "init".to_string(),
+            spec_digest: None,
+            plan_id: None,
+            idempotency_key: None,
+        };
+        let outcome = store
+            .fulfill_state_cas(product, prior.as_ref(), &next, &row)
+            .unwrap();
+        assert_eq!(outcome, FulfillCas::Won);
+    }
+
+    /// The journal of `product` in the store at `path`: (seq, event), and the
+    /// newest seq the record names.
+    fn fulfill_journal(path: &Path, product: &str) -> (Vec<(u64, String)>, u64) {
+        let store = StateStore::open(path).unwrap();
+        let rows = store
+            .fulfill_journal_rows(product)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.seq, row.event))
+            .collect();
+        let newest = store
+            .fulfill_state_get(product)
+            .unwrap()
+            .unwrap()
+            .journal_seq;
+        (rows, newest)
+    }
+
+    /// The reviewer's case (#2867): four transitions are stashed by a failed
+    /// restore, a recreated file records one more, then a download merges the
+    /// stash. The journal is the current file's, before and after one more
+    /// transition, never a mix of both histories.
+    #[tokio::test]
+    async fn restore_merge_never_mixes_two_fulfillment_journals() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".rocky-state.redb");
+        for event in ["old-0", "old-1", "old-2", "old-3"] {
+            fulfill_transition(&path, "p", event);
+        }
+        stash_local_only_tables(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        fulfill_transition(&path, "p", "new-0");
+        let staged = dir.path().join("staged.redb");
+        drop(StateStore::open(&staged).unwrap());
+
+        publish_merged(&staged, &path, DownloadOutcome::Restored, false)
+            .await
+            .unwrap();
+
+        assert!(!local_only_stash_path(&path).exists());
+        assert_eq!(
+            fulfill_journal(&path, "p"),
+            (vec![(1, "new-0".to_string())], 1)
+        );
+        fulfill_transition(&path, "p", "next-0");
+        assert_eq!(
+            fulfill_journal(&path, "p"),
+            (vec![(1, "new-0".to_string()), (2, "next-0".to_string())], 2)
+        );
+    }
+
     /// A stash redb cannot open fails the download, and the error names the
     /// file and what to do, with and without a current local file.
     #[tokio::test]
