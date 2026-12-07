@@ -57301,7 +57301,7 @@ timestamp_column = "ts"
             ),
             (
                 "clickhouse server error",
-                AdapterError::new(ch_server(Some(62), 400)),
+                AdapterError::new(ch_server(Some(164), 400)),
             ),
             (
                 "spark server answer",
