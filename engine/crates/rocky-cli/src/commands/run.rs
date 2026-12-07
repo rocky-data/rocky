@@ -100,8 +100,26 @@ fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
     }
 }
 
+/// What to do after a [`ReplaceError::RestoreFailed`] on an incremental
+/// copy's staged rebuild (#2889). `rocky-core`'s message names the states
+/// only: on a `full_refresh` table the right step is to drop the backup, so
+/// this advice is added only where the copy keeps a watermark.
+///
+/// [`ReplaceError::RestoreFailed`]: rocky_core::replace::ReplaceError::RestoreFailed
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{target} is an incremental copy. If both {target} and {backup} exist, the watermark of the \
+     new table in {target} was not recorded, so the next run would append rows it already \
+     holds: drop {target}, not {backup}, and the next run restores {backup} and rebuilds it"
+)]
+struct IncrementalRestoreFailedAdvice {
+    target: String,
+    backup: String,
+}
+
 /// Tag an error of a replication copy's staged swap the way
-/// [`tag_copy_write_error`] tags a plain copy's write (#2889).
+/// [`tag_copy_write_error`] tags a plain copy's write (#2889). `incremental`
+/// is true when the copy keeps a watermark (any strategy but `full_refresh`).
 ///
 /// - `RestoreFailed`: the final rename may have been applied with its answer
 ///   lost. The rollback then fails because the target exists, and the target
@@ -111,16 +129,45 @@ fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
 ///   an unknown outcome is tagged as at a plain copy.
 /// - Every other variant leaves the old table under the target name, or under
 ///   a backup name the retry's recovery restores first, so a retry is safe.
-fn tag_swap_error(err: rocky_core::replace::ReplaceError, table: &TableRef) -> anyhow::Error {
+///
+/// The match lists every variant, so a new one must be placed here.
+fn tag_swap_error(
+    err: rocky_core::replace::ReplaceError,
+    table: &TableRef,
+    incremental: bool,
+) -> anyhow::Error {
     use rocky_core::replace::ReplaceError;
     match err {
-        err @ ReplaceError::RestoreFailed { .. } => {
-            anyhow::Error::from(err).context(CopyWriteOutcomeUnknown {
+        ReplaceError::RestoreFailed {
+            ref target,
+            ref backup,
+            ..
+        } => {
+            let advice = incremental.then(|| IncrementalRestoreFailedAdvice {
+                target: target.clone(),
+                backup: backup.clone(),
+            });
+            let err = anyhow::Error::from(err);
+            // The tag stays outermost: `classify_table_error` checks for it.
+            let err = match advice {
+                Some(advice) => err.context(advice),
+                None => err,
+            };
+            err.context(CopyWriteOutcomeUnknown {
                 table: table.full_name(),
             })
         }
         err @ ReplaceError::Create { .. } => tag_copy_write_error(anyhow::Error::from(err), table),
-        err => anyhow::Error::from(err),
+        err @ (ReplaceError::ReservedName { .. }
+        | ReplaceError::LeftoverStage { .. }
+        | ReplaceError::LeftoverBackup { .. }
+        | ReplaceError::Probe { .. }
+        | ReplaceError::Render { .. }
+        | ReplaceError::Build { .. }
+        | ReplaceError::StageTaken { .. }
+        | ReplaceError::MoveAside { .. }
+        | ReplaceError::SwapIn { .. }
+        | ReplaceError::Recover { .. }) => anyhow::Error::from(err),
     }
 }
 
@@ -21151,10 +21198,13 @@ async fn process_table(
                 statements = ?swap.statements(),
                 "staged replace"
             );
-            let outcome = swap
-                .execute(warehouse)
-                .await
-                .map_err(|e| tag_swap_error(e, &target_table))?;
+            let outcome = swap.execute(warehouse).await.map_err(|e| {
+                tag_swap_error(
+                    e,
+                    &target_table,
+                    !matches!(strategy, MaterializationStrategy::FullRefresh),
+                )
+            })?;
             swap_notes.extend(outcome.recovered);
             swap_notes.extend(outcome.warning);
             outcome.stats
@@ -57300,6 +57350,75 @@ timestamp_column = "ts"
         }
     }
 
+    /// #2889: the plain `CREATE` of a missing target is the copy's write.
+    /// When its answer is lost (a 503), Rocky cannot tell whether the table
+    /// was created and filled, so the table must not run again.
+    ///
+    /// Fails with the `Create` arm of `tag_swap_error` moved to the
+    /// untagged list: the 503 then reads as transient and is retried.
+    #[test]
+    fn a_staged_swap_create_with_an_unknown_outcome_is_not_run_again() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let err = rocky_core::replace::ReplaceError::Create {
+            target: "memory.tgt.events".into(),
+            source: rocky_core::traits::AdapterError::new(
+                rocky_trino::connector::TrinoError::HttpStatus {
+                    status: 503,
+                    message: "Service Unavailable".into(),
+                },
+            ),
+        };
+        let error = tag_swap_error(err, &target, true);
+        let (class, _, message) = describe_copy_failure(&error, None, &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        assert!(entry.may_still_run, "{}", entry.error);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+    }
+
+    /// #2889: a `full_refresh` copy keeps no watermark, so a `RestoreFailed`
+    /// on it must not carry the incremental advice to drop the live target.
+    /// It is still tagged, so the table is not run again.
+    #[test]
+    fn a_full_refresh_restore_failed_does_not_say_drop_the_target() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let restore_failed = || rocky_core::replace::ReplaceError::RestoreFailed {
+            target: "memory.tgt.events".into(),
+            backup: "memory.tgt.events__rocky_old".into(),
+            restore_sql: "ALTER TABLE memory.tgt.events__rocky_old RENAME TO events".into(),
+            swap_error: "503".into(),
+            restore_error: "table exists".into(),
+        };
+
+        let full = tag_swap_error(restore_failed(), &target, false);
+        let raw = format!("{full:#}");
+        assert!(full.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(!raw.contains("is an incremental copy"), "{raw}");
+        assert!(!raw.contains("drop memory.tgt.events"), "{raw}");
+
+        let incremental = tag_swap_error(restore_failed(), &target, true);
+        let raw = format!("{incremental:#}");
+        assert!(incremental.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(
+            raw.contains("drop memory.tgt.events, not memory.tgt.events__rocky_old"),
+            "{raw}"
+        );
+    }
+
     /// #2889: a drift forces a staged rebuild of an incremental table with a
     /// stored watermark. The final rename is applied, but its answer is lost,
     /// so the rollback rename fails because the target exists
@@ -57389,10 +57508,14 @@ timestamp_column = "ts"
         };
         let raw = format!("{error:#}");
         assert!(
-            raw.contains("Rocky does not know if the rename was applied"),
+            raw.contains("Rocky does not know which of the two renames were applied"),
             "{raw}"
         );
-        assert!(!raw.contains("does not exist. Restore"), "{raw}");
+        assert!(
+            raw.contains("is an incremental copy")
+                && raw.contains(r#"drop "memory"."tgt"."events", not"#),
+            "{raw}"
+        );
         let (class, _, message) = describe_copy_failure(&error, Some(&task), &[], None);
         let mut entry = copy_table_error("events");
         entry.task_index = Some(0);

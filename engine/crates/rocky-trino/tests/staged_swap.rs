@@ -333,7 +333,7 @@ async fn a_lost_final_rename_answer_leaves_the_new_table_under_the_target() {
     let msg = e.to_string();
     assert!(!msg.contains("does not exist."), "{msg}");
     assert!(
-        msg.contains("Rocky does not know if the rename was applied"),
+        msg.contains("Rocky does not know which of the two renames were applied"),
         "{msg}"
     );
     let recovered = recover_interrupted_swap(&wh, &tref("orders"))
