@@ -101,7 +101,7 @@ Trino has no atomic table replace that works on every connector. So Rocky builds
 
 **Between step 2 and step 3, no table has the name `t`.** A query in that window fails.
 
-If a run stops in that window, the old data stays in `t__rocky_old`. The next run renames it back first. If the rename in step 3 and the restore both fail, the error prints the `ALTER TABLE` statement that restores the table.
+If a run stops in that window, the old data stays in `t__rocky_old`. The next run renames it back first. If the rename in step 3 and the restore both fail, Rocky cannot tell which rename the warehouse applied: an answer can be lost after the rename ran. The error says what each mix of `t` and `t__rocky_old` means, and prints the `ALTER TABLE` statement that restores the table. Rocky does not run that table again in the same run.
 
 Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the run. Check the table, then drop it.
 

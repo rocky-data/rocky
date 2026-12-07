@@ -434,6 +434,7 @@ mod tests {
             contract_files: std::collections::BTreeMap::new(),
             consumers: vec![],
             seed_function_names: Default::default(),
+            source_provenance: Default::default(),
         }
     }
 }

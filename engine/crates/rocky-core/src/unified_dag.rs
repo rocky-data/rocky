@@ -1167,7 +1167,11 @@ pub fn build_runtime_dag_with_model_edges(
                 .and_then(|a| config.adapters.get(a))
                 .map(|a| a.adapter_type.as_str());
             models.iter().map(move |m| {
-                let input = PhysicalEdgeModel::from_model(m).with_effective_catalog(catalog);
+                // DuckDB also binds a two-part read `x.table` as
+                // `catalog.table` (#2824); `rocky run` derives the same.
+                let input = PhysicalEdgeModel::from_model(m)
+                    .with_effective_catalog(catalog)
+                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
                 let input = match adapter {
                     Some(adapter) => input.with_adapter(adapter),
                     None => input,
@@ -4109,6 +4113,41 @@ mod tests {
             phase_index(&runtime.dag, "transformation:orders_model")
                 < phase_index(&runtime.dag, "transformation:mart")
         );
+    }
+
+    /// #2824: DuckDB binds `db.bad` as `catalog.table`, so `run --dag` must
+    /// order a reader of it after the model that writes `db.main.bad`. A
+    /// config whose adapter is not DuckDB reads `db.bad` as `schema.table`.
+    #[test]
+    fn a_two_part_read_is_ordered_as_catalog_table_on_duckdb_only() {
+        let models = |bad_catalog: &str| {
+            vec![
+                model_reading("bad", (bad_catalog, "main", "bad"), "SELECT 1 AS id"),
+                model_reading(
+                    "reader",
+                    ("db", "silver", "reader"),
+                    "SELECT id FROM db.bad",
+                ),
+            ]
+        };
+        let ordered = |config: &RockyConfig, bad_catalog: &str| {
+            let by_pipeline = owned_by_sole_transformation(config, models(bad_catalog));
+            let runtime = build_runtime_dag(config, &by_pipeline, &[], None, &duckdb_stem_catalog)
+                .expect("runtime dag");
+            has_edge(&runtime.dag, "transformation:bad", "transformation:reader")
+        };
+        // On DuckDB: a catalogless producer in its established catalog, and
+        // one that declares the catalog.
+        let duckdb = duckdb_config(vec![("t", transform_pipeline(vec![]))]);
+        assert!(ordered(&duckdb, ""));
+        assert!(ordered(&duckdb, "db"));
+        // Not on DuckDB: the producer declares catalog `db`, so the
+        // `catalog.table` reading would match it. Only the flag keeps the
+        // edge out.
+        assert!(!ordered(
+            &config_with_pipelines(vec![("t", transform_pipeline(vec![]))]),
+            "db"
+        ));
     }
 
     /// The same project on an adapter that cannot say which catalog its
