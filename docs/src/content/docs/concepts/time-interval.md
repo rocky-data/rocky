@@ -93,6 +93,31 @@ The filter must reach every row the model emits:
 | Join | An inner or semi join is bounded when either side is. `LEFT` is bounded by its left side, `RIGHT` by its right side. `FULL OUTER` needs both. |
 | Date spine | `GENERATE_SERIES(@start_date, @end_date, INTERVAL 1 DAY)` does not count on its own. Its end is inclusive in most warehouses, so it emits a row of the next partition. Add `WHERE d >= @start_date AND d < @end_date` on the spine column. |
 
+### Filter on the time column (`W024`)
+
+A run deletes the target rows whose `time_column` is in the window. Then it inserts the model's rows. When the window filter is on another column, the model can emit a row whose `time_column` is outside the window. No run deletes that row, so each re-run of the partition inserts it again.
+
+The compiler warns `W024` when a model passes `E024` but its window filter does not bound `time_column`. A filter counts when it is on `time_column`, or on a column that the SQL links to it:
+
+| Link | Example, with `time_column = "order_date"` |
+|---|---|
+| A rename in a `SELECT` | `SELECT CAST(order_at AS DATE) AS order_date ... WHERE order_at >= @start_date AND order_at < @end_date` |
+| An equality of two columns | `... JOIN spine s ON e.order_date = s.d WHERE s.d >= @start_date AND s.d < @end_date` |
+| An `IN` subquery | `WHERE order_date IN (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date)` |
+
+```sql
+-- W024: time_column is order_date, but the window is on created_at
+SELECT order_date, amount
+FROM raw.orders
+WHERE created_at >= @start_date AND created_at < @end_date
+```
+
+To clear it, filter on `order_date` or on the column it is projected from. Or set `time_column` to the column the filter uses.
+
+`W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
+
+`W024` does not catch a rename that moves the value off the window. Two examples: a truncation coarser than the grain (`DATE_TRUNC('month', order_at) AS order_date` at `granularity = "day"`) and a shift (`order_at - INTERVAL 1 DAY AS order_date`). The filter is on the renamed column, so `W024` stays quiet, but the emitted `order_date` can be outside the window.
+
 ## Partition key format
 
 Canonical ISO format, derived from `granularity`. These keys appear in

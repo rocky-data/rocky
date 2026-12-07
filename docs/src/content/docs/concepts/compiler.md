@@ -611,6 +611,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W051` | A user-defined function call could not be fully verified (an unknown argument type, or an implicit argument conversion) |
 | `W053` | A `[clickhouse]` `order_by` or `partition_by` column is not in the model's output |
 | `W056` | An `incremental` model sets no `lookback`, so a late row whose timestamp equals the target's `MAX` watermark is never loaded. `unique_key` alone does not fix this |
+| `W024` | A `time_interval` model's window filter, which passes `E024`, is not on its `time_column`. A re-run inserts a row whose `time_column` is outside the window again. See [Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024) |
 | `W072` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` give a column types with no common type. CTEs and subqueries are checked too. Numeric sets are not reported. See [Set-operation branch types](#set-operation-branch-types-with-no-common-type-w072) |
 | `W075` | A `unique_key` column of a `merge` model, or of an `incremental` model with a `unique_key`, can be NULL. See [NULL values in `unique_key`](/reference/model-format/#null-values-in-unique_key-w075) |
 | `W058` | `rocky validate` only: a freshness block uses a deprecated spelling (`threshold_seconds`, `max_lag_seconds`, `expected_lag_seconds`, `max_lag`, `severity`). It still works; the message names the `warn_after` / `error_after` replacement |

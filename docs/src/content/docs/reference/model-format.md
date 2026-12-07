@@ -536,7 +536,7 @@ partition_by = ["activity_date"]
 
 ### Microbatch
 
-An alias for `time_interval` that defaults to `hour` granularity (the name matches dbt's). The SQL must use both `@start_date` and `@end_date` to bound each partition, as in [Time Interval](#time-interval). A missing placeholder is compile error `E024`. A placeholder counts as missing when it appears only in a comment, a string or the `SELECT` list, when it does not bound a column in an `AND`-joined comparison (`ts >= @start_date OR 1 = 1`, `NOT (ts >= @start_date)`), or when the filter misses emitted rows (an unfiltered `UNION ALL` branch, a filter in a CTE the output never reads, a filter in a scalar subquery in the `SELECT` list). See [Time interval](/concepts/time-interval/#sql-placeholders). Each run replaces its selected partitions instead of appending.
+An alias for `time_interval` that defaults to `hour` granularity (the name matches dbt's). The SQL must use both `@start_date` and `@end_date` to bound each partition, as in [Time Interval](#time-interval). A missing placeholder is compile error `E024`. A placeholder counts as missing when it appears only in a comment, a string or the `SELECT` list, when it does not bound a column in an `AND`-joined comparison (`ts >= @start_date OR 1 = 1`, `NOT (ts >= @start_date)`), or when the filter misses emitted rows (an unfiltered `UNION ALL` branch, a filter in a CTE the output never reads, a filter in a scalar subquery in the `SELECT` list). See [Time interval](/concepts/time-interval/#sql-placeholders). A window filter on a column other than the time column is warning `W024` ([Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024)). Each run replaces its selected partitions instead of appending.
 
 ```toml
 [strategy]

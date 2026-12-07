@@ -51,6 +51,13 @@ pub const E023: &str = "E023";
 /// `@start_date` or `@end_date` does not filter the rows a `time_interval`
 /// model emits (absent, or only in a comment, string or the SELECT list).
 pub const E024: &str = "E024";
+/// A `time_interval` model's window filter, which passes [`E024`], does not
+/// bound `time_column` or a column the SQL renames to it (#2770). The run
+/// deletes only the target rows whose `time_column` is in the window, so a
+/// row outside it is inserted again on each re-run. A warning, because Rocky
+/// cannot see through every rename. Escalate with
+/// `rocky compile --deny-warnings W024`. `rocky run` logs it.
+pub const W024: &str = "W024";
 /// `granularity = "hour"` requires a TIMESTAMP column, not DATE.
 pub const E025: &str = "E025";
 /// `first_partition` is not a valid canonical key for the granularity.
@@ -822,9 +829,9 @@ pub const W075: &str = "W075";
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
-    W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W030, W031, W041, W042, W043, W044,
-    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072, W075,
-    P002,
+    W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W024, W030, W031, W041, W042, W043,
+    W044, W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072,
+    W075, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so
