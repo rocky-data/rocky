@@ -436,6 +436,8 @@ Rocky reports the name only when it binds to known sources and nothing else. Eve
 - A quoted name (BigQuery, and Databricks by default, read `"shipped"` as a string).
 - A name that starts with `_` (metadata columns such as BigQuery `_FILE_NAME`).
 
+A table that the cache holds under two catalogs, such as `prod.raw.orders` and `dev.raw.orders`, gets no column check from the cache. `FROM raw.orders` may read either catalog, so neither entry proves a column absent. This holds even after one entry expires, until you remove it with `rocky state clear-schema-cache`. The table still counts as present for the missing-table check.
+
 `rocky run` compiles against the schema cache first. An `E041` model is excluded like any model with an error, before Rocky touches the warehouse. A `W041` is logged and the model runs.
 
 ### Missing tables in external sources (`E045` / `W045`)

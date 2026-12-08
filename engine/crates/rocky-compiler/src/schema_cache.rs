@@ -17,7 +17,9 @@
 //! `<schema>.<table>` under different catalogs (a legitimate
 //! multi-pipeline setup), the last one wins — this matches the behaviour
 //! a compiler operating without catalog awareness would see from a live
-//! `batch_describe_schema` call today.
+//! `batch_describe_schema` call today. Such a key gets no
+//! [`SourceSchemaOrigin`], even when one of the entries has expired, so the
+//! cache never proves one of its columns absent (#2954).
 
 use std::collections::{HashMap, HashSet};
 
@@ -340,6 +342,40 @@ mod tests {
                 !provenance.origins.contains_key("s.orders"),
                 "expired {expired}: an ambiguous entry must not prove a column absent"
             );
+        }
+    }
+
+    /// End to end through the table check: an expired entry under another
+    /// catalog must not turn a fresh, cached table into a "missing" one
+    /// (`W045`, or `E045` under strict sources).
+    #[test]
+    fn an_expired_other_catalog_entry_never_makes_a_fresh_table_missing() {
+        use crate::source_refs::check_source_table_refs;
+        use crate::source_refs::tests::model;
+
+        for (expired, fresh) in [("cat_a", "cat_b"), ("cat_b", "cat_a")] {
+            let (store, _dir) = temp_state();
+            let now = Utc::now();
+            seed(&store, expired, "raw", "orders", now - Duration::days(400));
+            seed(&store, fresh, "raw", "orders", now);
+            seed(&store, fresh, "raw", "customers", now);
+
+            let (map, provenance) = load_source_schemas_with_provenance_from_cache(
+                &store,
+                now,
+                Duration::hours(24),
+                Some(Duration::hours(1)),
+            )
+            .unwrap();
+            let models = [model("m", "SELECT id FROM raw.orders")];
+            for strict in [false, true] {
+                let provenance = provenance.clone().with_strict(strict);
+                let diagnostics = check_source_table_refs(&models, &map, &provenance);
+                assert!(
+                    diagnostics.is_empty(),
+                    "expired {expired}, strict {strict}: {diagnostics:?}"
+                );
+            }
         }
     }
 
