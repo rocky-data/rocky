@@ -3280,8 +3280,13 @@ fn format_env_var_hint(substitutions: &[EnvVarSubstitution], unresolved: &[Strin
     }
     // De-dup by name, keeping first occurrence.
     let mut seen = std::collections::HashSet::new();
+    // Only names that are environment variable names: a `${...}` placeholder
+    // can hold any text, and the names are joined with `, `, so a name that
+    // holds `, ` would read as two (`redacted_env_var_hint` splits on it).
+    let is_name = |name: &str| crate::config_error_text::is_env_var_name(name);
     let parts: Vec<String> = substitutions
         .iter()
+        .filter(|sub| is_name(&sub.name))
         .filter(|sub| seen.insert(&sub.name))
         .map(|sub| sub.name.clone())
         .collect();
@@ -3296,14 +3301,17 @@ fn format_env_var_hint(substitutions: &[EnvVarSubstitution], unresolved: &[Strin
         let mut seen_unresolved = std::collections::HashSet::new();
         let names: Vec<&str> = unresolved
             .iter()
+            .filter(|name| is_name(name))
             .filter(|name| seen_unresolved.insert(*name))
             .map(String::as_str)
             .collect();
-        hint.push_str(&format!(
-            "\n  hint: these env vars are not set, so their ${{...}} placeholders were left \
+        if !names.is_empty() {
+            hint.push_str(&format!(
+                "\n  hint: these env vars are not set, so their ${{...}} placeholders were left \
              in the config text: {}",
-            names.join(", ")
-        ));
+                names.join(", ")
+            ));
+        }
     }
     hint
 }
@@ -9269,13 +9277,19 @@ fn parse_rocky_config_str_with(
     let expanded_missing = expanded.missing;
     let (substituted, substitutions) = (expanded.text, expanded.substitutions);
     let env_var_hint = format_env_var_hint(&substitutions, &missing_names);
+    let had_placeholders = !substitutions.is_empty() || !missing_names.is_empty();
     let to_parse_err = |source: toml::de::Error| -> ConfigError {
-        if env_var_hint.is_empty() {
+        if !had_placeholders {
             // No substitutions AND no unresolved vars: the rendered line is
             // what the operator wrote, and there is nothing to say about it.
-            // Keyed on the hint, not on substitutions: an UNRESOLVED var
-            // produces a hint with no substitution, and an existing test
-            // caught this dropping that hint on the floor.
+            // Keyed on the placeholders, not on substitutions alone: an
+            // UNRESOLVED var produces a hint with no substitution, and an
+            // existing test caught this dropping that hint on the floor.
+            //
+            // Not keyed on the hint either. The hint names only placeholders
+            // that hold a variable name, so a `${MY-VAR}` that resolved leaves
+            // it empty. Plain `ParseToml` would then quote the source line
+            // with the resolved value in it.
             ConfigError::ParseToml(source)
         } else {
             // Render ONCE, here, where the substitutions are still in scope,
