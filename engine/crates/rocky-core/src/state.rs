@@ -358,7 +358,62 @@ pub(crate) fn merge_local_only_value(
             AI_USAGE_DROPPED_KEY => parsed::<u64>(older) > parsed::<u64>(newer),
             _ => false,
         };
+    if table == SCHEDULE_STATE.name()
+        && let Some(merged) = merge_schedule_state_value(key, older, newer)
+    {
+        return merged;
+    }
     if keep_older { older } else { newer }.to_vec()
+}
+
+/// Merge two copies of one [`SCHEDULE_STATE`] row (#2931). The current file
+/// can hold a default row the scheduler created while the real row waited in
+/// the pending stash, so `newer` winning outright would drop a pause:
+///
+/// - `paused` is held when either copy holds it (fail safe: a resume made in
+///   the window must be repeated).
+/// - `last_fire_logical_ts` and `last_evaluated_at` take the later instant.
+///   Both are monotonic.
+/// - The attempt fields come whole from the copy with the later
+///   `last_attempt_at` (a tie goes to `newer`), so the backoff math never
+///   mixes two histories.
+///
+/// `None` when either copy does not parse: the caller then keeps `newer`.
+fn merge_schedule_state_value(key: &str, older: &[u8], newer: &[u8]) -> Option<Vec<u8>> {
+    use crate::schedule::record::ScheduleStateRecord;
+    fn instant(raw: Option<&str>) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(raw?).ok()
+    }
+    fn later(a: &Option<String>, b: &Option<String>) -> Option<String> {
+        match (instant(a.as_deref()), instant(b.as_deref())) {
+            (Some(x), Some(y)) if x > y => a.clone(),
+            (Some(_), None) => a.clone(),
+            _ => b.clone(),
+        }
+    }
+    let older: ScheduleStateRecord = serde_json::from_slice(older).ok()?;
+    let newer: ScheduleStateRecord = serde_json::from_slice(newer).ok()?;
+    let attempts_from_older =
+        instant(older.last_attempt_at.as_deref()) > instant(newer.last_attempt_at.as_deref());
+    let attempts = if attempts_from_older { &older } else { &newer };
+    if older.paused && !newer.paused {
+        tracing::warn!(
+            pipeline = key,
+            "kept pipeline `{key}` paused from the pending local-only copy of the state \
+             file; run `rocky state schedule resume` again if it should run"
+        );
+    }
+    let merged = ScheduleStateRecord {
+        last_evaluated_at: later(&older.last_evaluated_at, &newer.last_evaluated_at),
+        last_fire_logical_ts: later(&older.last_fire_logical_ts, &newer.last_fire_logical_ts),
+        last_attempt_at: attempts.last_attempt_at.clone(),
+        last_submitted_run_id: attempts.last_submitted_run_id.clone(),
+        consecutive_failures: attempts.consecutive_failures,
+        last_attempt_outcome: attempts.last_attempt_outcome.clone(),
+        paused: older.paused || newer.paused,
+        freeze_hold_id: attempts.freeze_hold_id.clone(),
+    };
+    serde_json::to_vec(&merged).ok()
 }
 /// The group a local-only row belongs to when two copies are merged (see
 /// [`merge_local_only_value`]): the rows of one group come from one copy, never
@@ -12475,6 +12530,94 @@ mod tests {
         };
         assert_eq!(merge("10", "9"), b"10");
         assert_eq!(merge("9", "10"), b"10");
+    }
+
+    fn merge_schedule(
+        older: &crate::schedule::record::ScheduleStateRecord,
+        newer: &crate::schedule::record::ScheduleStateRecord,
+    ) -> crate::schedule::record::ScheduleStateRecord {
+        let merged = merge_local_only_value(
+            SCHEDULE_STATE.name(),
+            "p",
+            &serde_json::to_vec(older).unwrap(),
+            &serde_json::to_vec(newer).unwrap(),
+        );
+        serde_json::from_slice(&merged).unwrap()
+    }
+
+    /// A pause in either copy holds; the anchors take the later instant
+    /// (#2931).
+    #[test]
+    fn merging_schedule_rows_keeps_the_pause_and_the_later_anchors() {
+        use crate::schedule::record::ScheduleStateRecord;
+        let stashed = ScheduleStateRecord {
+            paused: true,
+            last_fire_logical_ts: Some("2026-12-01T06:00:00+00:00".into()),
+            last_evaluated_at: Some("2026-12-01T07:00:00+00:00".into()),
+            ..Default::default()
+        };
+        let fresh = ScheduleStateRecord {
+            last_evaluated_at: Some("2026-12-01T08:00:00+00:00".into()),
+            ..Default::default()
+        };
+        let merged = merge_schedule(&stashed, &fresh);
+        assert!(merged.paused);
+        assert_eq!(merged.last_fire_logical_ts, stashed.last_fire_logical_ts);
+        assert_eq!(merged.last_evaluated_at, fresh.last_evaluated_at);
+        // The pause also holds when only the newer copy has it.
+        assert!(merge_schedule(&fresh, &stashed).paused);
+        assert!(!merge_schedule(&fresh, &fresh).paused);
+    }
+
+    /// The attempt fields come whole from the copy with the later attempt, and
+    /// a tie goes to the newer copy (#2931).
+    #[test]
+    fn merging_schedule_rows_takes_the_attempt_group_from_one_copy() {
+        use crate::schedule::record::ScheduleStateRecord;
+        let failing = ScheduleStateRecord {
+            last_attempt_at: Some("2026-12-01T06:00:00+00:00".into()),
+            last_attempt_outcome: Some("failure".into()),
+            consecutive_failures: 3,
+            last_submitted_run_id: Some("run-a".into()),
+            freeze_hold_id: Some("freeze-a".into()),
+            ..Default::default()
+        };
+        let default_row = ScheduleStateRecord::default();
+        let merged = merge_schedule(&failing, &default_row);
+        assert_eq!(merged.consecutive_failures, 3);
+        assert_eq!(merged.last_attempt_outcome.as_deref(), Some("failure"));
+        assert_eq!(merged.last_attempt_at, failing.last_attempt_at);
+        assert_eq!(merged.last_submitted_run_id.as_deref(), Some("run-a"));
+        assert_eq!(merged.freeze_hold_id.as_deref(), Some("freeze-a"));
+
+        let succeeded = ScheduleStateRecord {
+            last_attempt_outcome: Some("success".into()),
+            consecutive_failures: 0,
+            last_submitted_run_id: Some("run-b".into()),
+            ..failing.clone()
+        };
+        let tie = merge_schedule(&failing, &succeeded);
+        assert_eq!(tie.consecutive_failures, 0);
+        assert_eq!(tie.last_submitted_run_id.as_deref(), Some("run-b"));
+        assert_eq!(tie.freeze_hold_id.as_deref(), Some("freeze-a"));
+    }
+
+    /// A copy that does not parse leaves the old rule: the newer copy wins.
+    #[test]
+    fn merging_an_unparsable_schedule_row_keeps_the_newer_copy() {
+        let paused = serde_json::to_vec(&crate::schedule::record::ScheduleStateRecord {
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            merge_local_only_value(SCHEDULE_STATE.name(), "p", &paused, b"not json"),
+            b"not json"
+        );
+        assert_eq!(
+            merge_local_only_value(SCHEDULE_STATE.name(), "p", b"not json", &paused),
+            paused
+        );
     }
 
     /// A state directory that cannot be created is its own error: it names
