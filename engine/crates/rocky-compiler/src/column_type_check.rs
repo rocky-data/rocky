@@ -600,11 +600,7 @@ impl Check<'_, '_> {
             return;
         };
         let bound = self.is_bound(at);
-        if bound
-            && proven.origin.current
-            && self.seeds.session_change.is_none()
-            && let Some(seed) = self.seeds.unreadable.first()
-        {
+        if let Some(seed) = self.unreadable_seed(bound, proven.origin.current) {
             // The call may be a macro of the seed that could not be read.
             let file = self.model.file_path.display().to_string();
             let (line, col) = self.position(at);
@@ -675,7 +671,33 @@ impl Check<'_, '_> {
             + seed_hint(a.origin.seed || b.origin.seed);
         let current = columns.iter().all(|(_, p)| p.origin.current);
         let bound = self.is_bound(at);
+        if let Some(seed) = self.unreadable_seed(bound, current) {
+            // The seed that could not be read may change the DuckDB session.
+            let file = self.model.file_path.display().to_string();
+            let (line, col) = self.position(at);
+            self.out
+                .push(crate::function_check::unreadable_seed_branches_diagnostic(
+                    self.model, construct, seed, &file, line, col,
+                ));
+            return;
+        }
         self.emit(at, E070, W070, bound, current, &message, &suggestion);
+    }
+
+    /// The seed that could not be read, when E069 or E070 would be an error
+    /// at this place. Rocky cannot tell what that seed creates or whether it
+    /// changes the DuckDB session, so the check fails closed with E073
+    /// (#2753, #2906). A warning stays a warning.
+    fn unreadable_seed(
+        &self,
+        bound: bool,
+        current: bool,
+    ) -> Option<&crate::function_check::UnreadableSeed> {
+        if bound && current && self.seeds.session_change.is_none() {
+            self.seeds.unreadable.first()
+        } else {
+            None
+        }
     }
 
     fn is_bound(&self, expr: &Expr) -> bool {
