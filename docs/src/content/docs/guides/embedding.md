@@ -100,7 +100,7 @@ Read routes return the same payloads as the matching CLI command, byte for byte.
 
 To approve a plan, use `POST /api/v1/jobs/approve` or `rocky review <plan-id> --approve`.
 
-`GET /api/v1/policy` returns the rules in file order with the fields that decide an outcome (scope, effect, `verify_after`, not `conditions`, which the engine parses and never evaluates), and the freezes in force that the read could see. It never writes. On a remote `[state]` backend it does not download the authoritative ledger, because that would replace the local file. It then reports `freeze_sources.ledger` as `local_mirror`, so a caller can tell a complete answer from a possibly stale one.
+`GET /api/v1/policy` returns the rules in file order with the fields that decide an outcome (scope, effect, `verify_after`, not `conditions`, which the engine parses and never evaluates), and the freezes in force that the read could see. It never writes. On a remote `[state]` backend it does not download the authoritative ledger, because that would replace the local file. It then reports `freeze_sources.ledger` as `local_mirror`, so a caller can tell a complete answer from a possibly stale one. Each rule's `autonomy_budget.used` counts the verify-after failures the rule burned inside its `window`. It is left out when the ledger is `local_mirror`, because a stale or missing local copy would show a count that is too low.
 
 Six routes have no CLI command to match: `GET /api/v1/health`, `/project`, `/models`, `/models/{name}`, `/dag/layers` and `/dag/status`. They return typed payloads with published schemas. `GET /api/v1/meta` lists the `estate` capability for the five estate routes and `project` for the project route.
 
