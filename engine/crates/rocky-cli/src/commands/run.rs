@@ -59981,14 +59981,19 @@ timestamp_column = "ts"
 
     /// Run an allowed direct replication run on pod A with `state_extra`
     /// added to its `[state]` block, after `arm` sets up the faults. Returns
-    /// the run's error and the policy rows pod B downloads (#2885).
+    /// the run's error, the policy rows pod B downloads, and whether pod B
+    /// sees the run's progress checkpoint (#2885).
     #[cfg(feature = "duckdb")]
     fn allowed_replication_run_rows_on_pod_b(
         run_id: &str,
         state_extra: &str,
         cancel: bool,
         arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
-    ) -> (anyhow::Error, Vec<rocky_core::state::PolicyDecisionRecord>) {
+    ) -> (
+        anyhow::Error,
+        Vec<rocky_core::state::PolicyDecisionRecord>,
+        bool,
+    ) {
         let _serial = rocky_core::state_sync::remote_testing::serial_guard();
         let rt = remote_state_test_runtime();
         let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
@@ -60056,11 +60061,10 @@ timestamp_column = "ts"
         let _authority = rt
             .block_on(harness.download(&harness.pod_b))
             .expect("pod B downloads the shared state");
-        let rows = harness
-            .open_store(&harness.pod_b)
-            .list_policy_decisions()
-            .unwrap();
-        (error, rows)
+        let store = harness.open_store(&harness.pod_b);
+        let rows = store.list_policy_decisions().unwrap();
+        let has_progress = store.get_run_progress(run_id).unwrap().is_some();
+        (error, rows, has_progress)
     }
 
     /// #2885: an allowed run whose terminal upload loses its compare-and-swap
@@ -60074,7 +60078,7 @@ timestamp_column = "ts"
             "v{}/state.redb",
             rocky_core::state::current_schema_version()
         );
-        let (error, rows) = allowed_replication_run_rows_on_pod_b(
+        let (error, rows, _) = allowed_replication_run_rows_on_pod_b(
             "conflicted-direct",
             "concurrency_control = \"cas\"",
             false,
@@ -60099,14 +60103,20 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[test]
     fn an_interrupted_allowed_replication_run_whose_checkpoint_fails_publishes_its_allow_row() {
-        let (error, rows) =
+        // The fifth put of this run is the interrupt checkpoint's upload.
+        let (error, rows, has_progress) =
             allowed_replication_run_rows_on_pod_b("interrupted-direct", "", true, |harness| {
                 harness.faults.arm(
                     rocky_core::fault_store::FaultOp::Put,
-                    rocky_core::fault_store::FaultMode::FailNext(1),
+                    rocky_core::fault_store::FaultMode::FailNth(5),
                 );
             });
         assert!(error.is::<super::Interrupted>(), "{error:#}");
+        assert!(
+            !has_progress,
+            "precondition: the failed put must be the interrupt checkpoint, so its \
+             progress row never reaches pod B"
+        );
         assert!(
             rows.iter().any(|r| r.plan_id == "run:interrupted-direct"
                 && r.model == "t00"
