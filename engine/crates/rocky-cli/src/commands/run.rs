@@ -102,8 +102,10 @@ fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
 
 /// What to do after a [`ReplaceError::RestoreFailed`] on an incremental
 /// copy's staged rebuild (#2889). `rocky-core`'s message names the states
-/// only: on a `full_refresh` table the right step is to drop the backup, so
-/// this advice is added only where the copy keeps a watermark.
+/// only: on a copy with no stored watermark (`full_refresh`, `merge`, or an
+/// incremental copy whose watermark is missing) the right step is to drop the
+/// backup, so this advice is added only where a stored watermark exists
+/// (#2930).
 ///
 /// [`ReplaceError::RestoreFailed`]: rocky_core::replace::ReplaceError::RestoreFailed
 #[derive(Debug, thiserror::Error)]
@@ -118,8 +120,9 @@ struct IncrementalRestoreFailedAdvice {
 }
 
 /// Tag an error of a replication copy's staged swap the way
-/// [`tag_copy_write_error`] tags a plain copy's write (#2889). `incremental`
-/// is true when the copy keeps a watermark (any strategy but `full_refresh`).
+/// [`tag_copy_write_error`] tags a plain copy's write (#2889).
+/// `has_stored_watermark` is true when the strategy uses a watermark and the
+/// state store holds one for the table (#2930).
 ///
 /// - `RestoreFailed`: the final rename may have been applied with its answer
 ///   lost. The rollback then fails because the target exists, and the target
@@ -134,7 +137,7 @@ struct IncrementalRestoreFailedAdvice {
 fn tag_swap_error(
     err: rocky_core::replace::ReplaceError,
     table: &TableRef,
-    incremental: bool,
+    has_stored_watermark: bool,
 ) -> anyhow::Error {
     use rocky_core::replace::ReplaceError;
     match err {
@@ -143,7 +146,7 @@ fn tag_swap_error(
             ref backup,
             ..
         } => {
-            let advice = incremental.then(|| IncrementalRestoreFailedAdvice {
+            let advice = has_stored_watermark.then(|| IncrementalRestoreFailedAdvice {
                 target: target.clone(),
                 backup: backup.clone(),
             });
@@ -21202,7 +21205,7 @@ async fn process_table(
                 tag_swap_error(
                     e,
                     &target_table,
-                    !matches!(strategy, MaterializationStrategy::FullRefresh),
+                    uses_watermark && prior_watermark.is_some(),
                 )
             })?;
             swap_notes.extend(outcome.recovered);
@@ -57386,8 +57389,9 @@ timestamp_column = "ts"
         assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
     }
 
-    /// #2889: a `full_refresh` copy keeps no watermark, so a `RestoreFailed`
-    /// on it must not carry the incremental advice to drop the live target.
+    /// #2889, #2930: a copy with no stored watermark (`full_refresh`, `merge`,
+    /// or an incremental copy whose watermark is missing) must not carry the
+    /// advice to drop the live target on a `RestoreFailed`.
     /// It is still tagged, so the table is not run again.
     #[test]
     fn a_full_refresh_restore_failed_does_not_say_drop_the_target() {
@@ -57549,6 +57553,85 @@ timestamp_column = "ts"
         assert!(entry.may_still_run);
         assert_eq!(entry.failure_kind, FailureKind::Unknown);
         assert_eq!(entry.cooldown_seconds, None);
+    }
+
+    /// #2930: an incremental copy with no stored watermark (a lost or new
+    /// state store) is rebuilt by a staged swap. If the final rename's answer
+    /// is lost, the error must not say "drop the target, not the backup":
+    /// with no watermark, the next run rebuilds the table anyway, so the
+    /// backup is the copy to drop. The error is still tagged, so the table is
+    /// not run again.
+    ///
+    /// Fails before the fix: the advice is added for every strategy but
+    /// `full_refresh`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_restore_failed_with_no_stored_watermark_does_not_say_drop_the_target() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00')",
+            // Same types as the source: no drift. The rebuild comes from the
+            // missing watermark alone.
+            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: "memory".into(),
+            source_schema: "src".into(),
+            target_catalog: "memory".into(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostRenameTrino {
+            inner: &inner,
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the lost rename answer must fail the copy");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("Rocky does not know which of the two renames were applied"),
+            "{raw}"
+        );
+        assert!(error.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(!raw.contains("is an incremental copy"), "{raw}");
+        assert!(
+            !raw.contains(r#"drop "memory"."tgt"."events", not"#),
+            "{raw}"
+        );
     }
 
     /// #2800: a copy whose write the warehouse applied, but whose answer was
