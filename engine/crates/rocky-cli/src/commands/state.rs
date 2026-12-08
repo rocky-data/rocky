@@ -124,6 +124,7 @@ pub async fn state_reconcile_watermark(
                         item.watermark.map(|last_value| WatermarkState {
                             last_value,
                             updated_at: chrono::Utc::now(),
+                            append_unconfirmed: false,
                         }),
                     )
                 })
@@ -658,6 +659,7 @@ table = "other"
                 &WatermarkState {
                     last_value: stale,
                     updated_at: stale,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -799,6 +801,7 @@ table = "special"
                     &WatermarkState {
                         last_value: stale,
                         updated_at: stale,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();

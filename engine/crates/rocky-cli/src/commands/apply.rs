@@ -15570,6 +15570,7 @@ autonomy_budget = { failures = 1, window = "7d" }
                 &rocky_ir::WatermarkState {
                     last_value: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -15782,6 +15783,7 @@ autonomy_budget = { failures = 1, window = "7d" }
                     &rocky_ir::WatermarkState {
                         last_value: Utc::now(),
                         updated_at: Utc::now(),
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
