@@ -1888,6 +1888,18 @@ impl LedgerSeamSession {
         match download_state(&self.cfg, &self.state_path, self.replicate_schema_cache).await {
             Ok(_) => {
                 if let Some(quarantine) = &quarantine
+                    && !stashed
+                {
+                    warn!(
+                        quarantine = %quarantine.display(),
+                        context,
+                        "restored the remote winner without the local-only tables (for \
+                         example a schedule pause); they remain in the kept quarantined \
+                         copy {}",
+                        quarantine.display()
+                    );
+                }
+                if let Some(quarantine) = &quarantine
                     && stashed
                     && let Err(remove_error) = std::fs::remove_file(quarantine)
                 {
@@ -6307,6 +6319,7 @@ mod tests {
                 &rocky_ir::WatermarkState {
                     last_value: now,
                     updated_at: now,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -6698,6 +6711,7 @@ mod tests {
                 &rocky_ir::WatermarkState {
                     last_value: now,
                     updated_at: now,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -6745,6 +6759,7 @@ mod tests {
                     &rocky_ir::WatermarkState {
                         last_value: now,
                         updated_at: now,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -6964,6 +6979,7 @@ mod tests {
                     &rocky_ir::WatermarkState {
                         last_value: now,
                         updated_at: now,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -9041,6 +9057,48 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// A paused row that waited in the pending stash keeps its pause and its
+    /// fire anchor when the scheduler created a default row for the same
+    /// pipeline in the window (#2931).
+    ///
+    /// Mutation: drop the `SCHEDULE_STATE` branch of
+    /// `merge_local_only_value` and the merged row is the default one.
+    #[test]
+    fn a_stashed_pause_survives_a_default_row_made_in_the_window() {
+        use crate::schedule::record::ScheduleStateRecord;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".rocky-state.redb");
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-12-01T06:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        {
+            let store = StateStore::open(&path).unwrap();
+            store.set_schedule_paused("p", true).unwrap();
+            store.advance_schedule_fire_anchor("p", anchor).unwrap();
+        }
+        stash_local_only_tables(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        {
+            let store = StateStore::open(&path).unwrap();
+            store
+                .touch_schedule_evaluated("p", anchor + chrono::Duration::hours(1))
+                .unwrap();
+            assert!(!store.get_schedule_state("p").unwrap().unwrap().paused);
+        }
+
+        let merged = merge_local_only(&local_only_stash_path(&path), &path).unwrap();
+
+        let db = redb::Database::open(&merged).unwrap();
+        let read = db.begin_read().unwrap();
+        let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("schedule_state");
+        let table = read.open_table(def).unwrap();
+        let row: ScheduleStateRecord =
+            serde_json::from_slice(table.get("p").unwrap().unwrap().value()).unwrap();
+        assert!(row.paused, "the stashed pause must survive the merge");
+        assert_eq!(row.fire_anchor(), Some(anchor));
+        assert!(row.last_evaluated_at.is_some());
+    }
+
     /// Write raw `fulfill_state` rows into the store at `path`.
     fn put_fulfill_rows(path: &Path, rows: &[(String, &str)]) {
         if !path.exists() {
@@ -9954,6 +10012,7 @@ mod tests {
         rocky_ir::WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         }
     }
 
