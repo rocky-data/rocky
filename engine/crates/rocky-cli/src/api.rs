@@ -134,9 +134,7 @@ use rocky_core::config_error_text::{
 
 use crate::commands::package::PackageListOutput;
 use crate::output::ConfigStatus;
-use crate::output::{
-    CatalogOutput, GcReportOutput, HooksListOutput, LintOutput, RetentionStatusOutput,
-};
+use crate::output::{CatalogOutput, GcReportOutput, HooksListOutput, LintOutput};
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
 use rocky_server::auth::TokenScope;
@@ -2278,7 +2276,7 @@ fn warehouse_consent(headers: &HeaderMap) -> bool {
 }
 
 /// Run a warehouse read under the bounds of `GET /api/v1/models/{name}/rows`:
-/// one at a time across all three routes, the sample deadline, never a partial
+/// one at a time across all four routes, the sample deadline, never a partial
 /// result, and `Cache-Control: no-store`.
 ///
 /// The whole read runs on the blocking pool and the permit rides with it, so
@@ -3272,20 +3270,62 @@ async fn hooks_list(
 struct RetentionQuery {
     /// Report one model only (`rocky retention-status --model`).
     model: Option<String>,
+    /// Read each declared retention back from the warehouse
+    /// (`rocky retention-status --drift`). Needs [`CONSENT_HEADER`] on a remote
+    /// adapter. Absent or `false`: no warehouse is probed.
+    #[serde(default)]
+    drift: bool,
 }
 
-/// `GET /api/v1/retention` — canonical [`RetentionStatusOutput`].
+/// `GET /api/v1/retention` — canonical `RetentionStatusOutput`.
 ///
-/// What `rocky retention-status --output json` prints without `--drift`: each
-/// model's declared retention, from the server's compiled project, through
-/// the function the CLI calls. It probes no warehouse. An unknown `model` is
-/// `404 model_not_found`.
+/// Without `drift`, what `rocky retention-status --output json` prints without
+/// `--drift`: each model's declared retention, from the server's compiled
+/// project, through the function the CLI calls. It probes no warehouse. An
+/// unknown `model` is `404 model_not_found`.
+///
+/// With `drift=true`, what `--drift` prints: only the models that declare a
+/// retention policy, each read back from the warehouse. It runs only on that
+/// request, needs the consent header on a remote adapter, and is bounded by
+/// [`bounded_warehouse_read`] (`retention_timeout`).
 async fn retention(
     State(state): State<Arc<ServerState>>,
     ApiQuery(query): ApiQuery<RetentionQuery>,
-) -> Result<PrettyJson<RetentionStatusOutput>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if state.compile_result.read().await.is_none() {
         return Err(ApiError::engine_not_ready());
+    }
+    if query.drift {
+        let config = state
+            .config_path
+            .clone()
+            .ok_or_else(ApiError::engine_not_ready)?;
+        let targets = {
+            let lock = state.compile_result.read().await;
+            let result = lock.as_ref().ok_or_else(ApiError::engine_not_ready)?;
+            crate::commands::retention_probe_targets(&result.project.models, query.model.as_deref())
+        }
+        .map_err(
+            |e| match e.downcast_ref::<crate::commands::ModelNotFound>() {
+                Some(missing) => ApiError::model_not_found(&missing.0),
+                None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
+            },
+        )?;
+        let access = crate::commands::WarehouseAccess::ReadRoute {
+            allow_warehouse: warehouse_consent(&headers),
+            deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+        };
+        let shared = Arc::clone(&state);
+        let model = query.model.clone();
+        return bounded_warehouse_read(&state, "retention_timeout", move || async move {
+            #[cfg(test)]
+            crate::commands::hold_read_for_test(&config).await;
+            crate::commands::retention_drift_read(access, &config, targets, model.as_deref())
+                .await
+                .map_err(|e| map_warehouse_read_err(e, &shared, "retention_timeout"))
+        })
+        .await;
     }
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
@@ -3305,7 +3345,7 @@ async fn retention(
             None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
         },
     )?;
-    Ok(PrettyJson(output))
+    Ok(PrettyJson(output).into_response())
 }
 
 /// Query string of `GET /api/v1/gc/derivable`.
@@ -9044,6 +9084,47 @@ mod tests {
         for (s, e) in served_stale.iter().zip(&expected_stale) {
             assert!((s - e).abs() <= 5, "staleness drifted: {s} vs {e}");
         }
+    }
+
+    /// `GET /retention?drift=true`: only models that declare a policy, never
+    /// cached. DuckDB has no probe, so its database is never opened (a missing
+    /// file is not created, not even refused) and `warehouse_days` stays absent.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn retention_drift_lists_declared_models_and_never_opens_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root, config, _state_path) = pure_routes_fixture(dir.path());
+        // The fixture's relative `x.duckdb` resolves against the process
+        // working directory; pin it inside the temp project.
+        let database = root.join("x.duckdb");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace(
+                "path = \"x.duckdb\"",
+                &format!("path = \"{}\"", database.display()),
+            ),
+        )
+        .unwrap();
+        wait_compiled(&state).await;
+        let base = spawn_router(state).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert!(!database.exists(), "a no-probe adapter was opened");
+        let drift: serde_json::Value = resp.json().await.unwrap();
+        let rows = drift["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{drift}");
+        assert_eq!(rows[0]["model"], "raw_orders");
+        assert_eq!(rows[0]["configured_days"], 90);
+        assert!(rows[0].get("warehouse_days").is_none());
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true&model=no_such"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
     }
 
     /// A project whose pipeline names a REMOTE adapter, so the samples route's
@@ -15431,7 +15512,7 @@ mod tests {
         std::fs::write(
             root.join("models/m.toml"),
             format!(
-                "{adapter}[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
+                "{adapter}retention = \"90d\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
                  [freshness]\nwarn_after = \"1d\"\ntime_column = \"a\"\n"
             ),
         )
@@ -15444,18 +15525,25 @@ mod tests {
     #[tokio::test]
     async fn warehouse_reads_gate_a_remote_adapter_before_building_it() {
         for (as_override, paths) in [
-            (false, &["/api/v1/estimate", "/api/v1/freshness"][..]),
-            (true, &["/api/v1/freshness"][..]),
+            (
+                false,
+                &[
+                    "/api/v1/estimate",
+                    "/api/v1/freshness",
+                    "/api/v1/retention?drift=true",
+                ][..],
+            ),
+            (
+                true,
+                &["/api/v1/freshness", "/api/v1/retention?drift=true"][..],
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (root, config) = unbuildable_remote_project(dir.path(), as_override);
             let state_path = dir.path().join("state.redb");
-            let base = spawn_router(pinned_server(
-                root.join("models"),
-                Some(config),
-                &state_path,
-            ))
-            .await;
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            wait_compiled(&state).await;
+            let base = spawn_router(state).await;
             let client = reqwest::Client::new();
             for path in paths {
                 let resp = client.get(format!("{base}{path}")).send().await.unwrap();
@@ -15492,9 +15580,11 @@ mod tests {
         state.set_sample_timeout(Duration::from_millis(100));
         let base = spawn_router(Arc::clone(&state)).await;
 
+        wait_compiled(&state).await;
         for (path, code) in [
             ("/api/v1/estimate", "estimate_timeout"),
             ("/api/v1/freshness", "freshness_timeout"),
+            ("/api/v1/retention?drift=true", "retention_timeout"),
         ] {
             let started = Instant::now();
             let (status, _, body) = get_text(format!("{base}{path}")).await;
