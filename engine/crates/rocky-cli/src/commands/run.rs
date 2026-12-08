@@ -15724,20 +15724,24 @@ async fn execute_models_phase(
             Option<crate::output::ModelSkipState>,
         )> = Vec::with_capacity(matched.len());
         if gate.config().is_active() {
-            for &(idx, name, model) in &matched {
+            // Pass 1, in order: set aside the models the gate must not
+            // decide, and build the typed IR of every other one. `None` means
+            // "build without a gate decision".
+            let mut typed_irs: Vec<Option<rocky_ir::ModelIr>> = Vec::with_capacity(matched.len());
+            for &(_, name, model) in &matched {
                 // A source volume refused this output: it must reach its
                 // refusal at dispatch, not be skipped as unchanged, or an
                 // `error` breach would pass silently (T-6 slice 2). The gate
                 // records no verdict for it.
                 if source_refusals.get(name).is_some() {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // An open volume breach holds this output (#2581): build it,
                 // so the volume check fails it, rather than skip it as
                 // unchanged and let its descendants build.
                 if super::run_volume::held_by_marker(&product_volumes, &breach_ledger, name) {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // Build the fully-typed IR (merge the typechecker's columns,
@@ -15750,10 +15754,40 @@ async fn execute_models_phase(
                     exec_ctx.surrogate_keys,
                     dialect,
                 )?;
-                match gate
-                    .evaluate(model, &typed_ir, warehouse, state_store)
-                    .await
-                {
+                typed_irs.push(Some(typed_ir));
+            }
+
+            // Pass 2: evaluate the gate for the whole layer, with bounded
+            // concurrency where the adapter runs statements concurrently
+            // (#2876). The decisions come back in input order.
+            let gated: Vec<(&rocky_core::models::Model, &rocky_ir::ModelIr)> = matched
+                .iter()
+                .zip(&typed_irs)
+                .filter_map(|(&(_, _, model), ir)| ir.as_ref().map(|ir| (model, ir)))
+                .collect();
+            let probe_concurrency = if adapter_supports_concurrency {
+                super::skip_gate::PROBE_CONCURRENCY
+            } else {
+                1
+            };
+            let mut decisions = gate
+                .evaluate_layer(&gated, warehouse, state_store, probe_concurrency)
+                .await
+                .into_iter();
+
+            // Pass 3, in order: record each verdict and decision.
+            for (&(idx, name, model), ir) in matched.iter().zip(&typed_irs) {
+                if ir.is_none() {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                }
+                // `evaluate_layer` returns one decision per gated model. If
+                // that ever broke, build: a missing decision never skips.
+                let Some(decision) = decisions.next() else {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                };
+                match decision {
                     super::skip_gate::GateDecision::Skip { reason } => {
                         gate.record(name, super::skip_gate::Verdict::Skipped);
                         output.tables_skipped += 1;
@@ -46335,12 +46369,35 @@ auto_create_schemas = true
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
         let adapter = DuckDbWarehouseAdapter::open(db_path).expect("open duckdb");
+        run_with_gate_on(
+            &adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_selected`] against a given adapter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_on(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
         let opts = PartitionRunOptions::default();
         let mut output = RunOutput::new(String::new(), 0, 1);
         super::execute_models(
             models_dir,
             None,
-            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            adapter,
             Some(state_store),
             &opts,
             run_id,
@@ -46578,6 +46635,165 @@ auto_create_schemas = true
             out_off.model_decisions.is_empty(),
             "a gate-off run must surface no per-model decisions"
         );
+    }
+
+    /// A DuckDB adapter that claims concurrent execution and makes each
+    /// target describe slow, so the skip gate's target probes can be seen
+    /// overlapping (#2876). It counts the describes in flight at once, and it
+    /// fails the first describe of one named table, to show a failed probe
+    /// still builds.
+    #[cfg(feature = "duckdb")]
+    struct SlowTargetProbes<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        fail_once: std::sync::Mutex<Option<String>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        describes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for SlowTargetProbes<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+        fn supports_concurrent_execution(&self) -> bool {
+            true
+        }
+        fn classify_failure(
+            &self,
+            err: &rocky_core::traits::AdapterError,
+        ) -> rocky_core::failure_class::FailureClass {
+            self.inner.classify_failure(err)
+        }
+        fn is_missing_object_error(&self, err: &rocky_core::traits::AdapterError) -> bool {
+            self.inner.is_missing_object_error(err)
+        }
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            self.inner.execute_statement_with_stats(sql).await
+        }
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            use std::sync::atomic::Ordering;
+            if table.table.starts_with('m') {
+                self.describes.fetch_add(1, Ordering::SeqCst);
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let mut fail = self.fail_once.lock().unwrap();
+                if fail.as_deref() == Some(table.table.as_str()) {
+                    *fail = None;
+                    return Err(rocky_core::traits::AdapterError::msg(
+                        "injected target describe failure",
+                    ));
+                }
+            }
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #2876: on an adapter that runs statements concurrently, the gate probes
+    /// the targets of one layer at once (bounded by `PROBE_CONCURRENCY`), and
+    /// every decision is the one a serial run would make. A target probe that
+    /// fails still builds its model; the others skip.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_layer_concurrently_and_a_failed_probe_builds() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+
+        seed_src(&db, 3).await;
+        let names: Vec<String> = (1..=6).map(|i| format!("m{i}")).collect();
+        for name in &names {
+            write_model_with_skip(&models_dir, name, "SELECT id FROM main.src", "");
+        }
+
+        // Baseline build, serial (plain DuckDB).
+        let out1 = run_with_gate(
+            &models_dir,
+            &db,
+            &state,
+            active_gate(true, 0),
+            "run-1",
+            rocky_core::state::RunStatus::Success,
+        )
+        .await;
+        for name in &names {
+            assert!(built(&out1, name), "first run builds {name}");
+        }
+
+        // Second run through the slow, concurrent wrapper. Nothing changed,
+        // so every model would skip, except that `m3`'s target probe fails.
+        let inner = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db).expect("open duckdb");
+        let adapter = SlowTargetProbes {
+            inner: &inner,
+            fail_once: std::sync::Mutex::new(Some("m3".to_string())),
+            in_flight: Default::default(),
+            max_in_flight: Default::default(),
+            describes: Default::default(),
+        };
+        let out2 = run_with_gate_on(
+            &adapter,
+            &models_dir,
+            &state,
+            active_gate(true, 0),
+            "run-2",
+            rocky_core::state::RunStatus::Success,
+            None,
+        )
+        .await;
+
+        assert!(built(&out2, "m3"), "a failed target probe must build");
+        assert_eq!(
+            decision_for(&out2, "m3"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            ))
+        );
+        for name in names.iter().filter(|n| *n != "m3") {
+            assert!(!built(&out2, name), "{name} is unchanged and must skip");
+            assert_eq!(
+                decision_for(&out2, name).map(|(d, _)| d),
+                Some(crate::output::ModelDecision::Skip)
+            );
+        }
+        assert_eq!(out2.tables_skipped, 5);
+
+        // The decisions keep the serial order.
+        let order = |o: &RunOutput| -> Vec<String> {
+            o.model_decisions.iter().map(|d| d.model.clone()).collect()
+        };
+        assert_eq!(order(&out2), order(&out1));
+
+        // The probes overlapped, within the bound. Each gated model probed
+        // its target once (the rebuilt `m3` describes it again to build).
+        let max = adapter.max_in_flight.load(Ordering::SeqCst);
+        assert!(max > 1, "target probes must overlap, saw {max} at once");
+        assert!(
+            max <= super::super::skip_gate::PROBE_CONCURRENCY,
+            "at most PROBE_CONCURRENCY probes at once, saw {max}"
+        );
+        assert!(adapter.describes.load(Ordering::SeqCst) >= names.len());
     }
 
     /// Logic changed (a different WHERE predicate) ⇒ BUILD even when upstream
