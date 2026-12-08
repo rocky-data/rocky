@@ -112,6 +112,39 @@ impl PgError {
         }
     }
 
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// A dropped connection (`Transport`) and a client-side `Timeout` can
+    /// follow a statement the server ran. So can a server error that reports
+    /// a lost connection (class `08`), an unknown completion (`40003`) or a
+    /// server shutdown that ended the session (`57P01`, `57P02`, #2903). Any
+    /// other error the server sent, a failed connect and a configuration
+    /// error mean the write did not apply. A failed setup statement on a new
+    /// connection also reads as `Transport`, so it is unknown too.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            PgError::Transport(_) | PgError::Timeout { .. } => true,
+            PgError::Config(_)
+            | PgError::Tls(_)
+            | PgError::Connect { .. }
+            | PgError::NotFound { .. } => false,
+            // `08` is a connection-exception class (PgBouncer sends `08P01`
+            // when it drops the server link) and `40003` is "statement
+            // completion unknown": the server may have committed.
+            // `57P01` admin_shutdown and `57P02` crash_shutdown end the
+            // session, and the server can send them after the commit record
+            // is flushed but before `CommandComplete` reaches the client.
+            // `57P03` cannot_connect_now refuses a new session, so it ran
+            // nothing.
+            PgError::Query { sqlstate, .. } => {
+                sqlstate.starts_with("08")
+                    || matches!(sqlstate.as_str(), "40003" | "57P01" | "57P02")
+            }
+        }
+    }
+
     /// Whether the error says the referenced relation or schema is absent.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {
@@ -536,6 +569,23 @@ fn timestamptz_to_rfc3339(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_lost_sqlstate_leaves_the_outcome_unknown() {
+        let query = |sqlstate: &str| PgError::Query {
+            sqlstate: sqlstate.into(),
+            message: String::new(),
+            detail: None,
+            hint: None,
+        };
+        for code in ["08007", "08006", "08P01", "40003", "57P01", "57P02"] {
+            assert!(query(code).outcome_unknown(), "{code}");
+        }
+        for code in ["23505", "42601", "42P01", "40001", "57P03"] {
+            assert!(!query(code).outcome_unknown(), "{code}");
+        }
+        assert!(PgError::Timeout { secs: 1 }.outcome_unknown());
+    }
 
     #[test]
     fn error_debug_prints_a_resolved_value_as_its_name() {

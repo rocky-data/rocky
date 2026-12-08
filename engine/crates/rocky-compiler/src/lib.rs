@@ -20,6 +20,7 @@ pub mod blast_radius;
 pub mod cache;
 pub mod clause_placement;
 pub mod clickhouse_options;
+pub mod column_type_check;
 pub mod compile;
 pub mod consumers;
 pub mod contracts;
