@@ -45,7 +45,7 @@ const project: ProjectOutput = {
 };
 
 const emptySchedule: ScheduleStatusOutput = {
-  counts: { config_errors: 0, enabled: 0, in_flight: 0, overdue: 0, scheduled: 0, throttled: 0 },
+  counts: { config_errors: 0, enabled: 0, in_flight: 0, paused: 0, overdue: 0, scheduled: 0, throttled: 0 },
   now: "2026-09-05T08:00:00Z",
   pipelines: [],
   tick_lock: { state: "never" },
@@ -187,6 +187,7 @@ describe("EstateScreen", () => {
         {
           pipeline: "core",
           enabled: true,
+          paused: false,
           cron: "0 * * * *",
           next_fire_at: null,
           last_attempt_outcome: null,
@@ -197,6 +198,7 @@ describe("EstateScreen", () => {
         {
           pipeline: "broken",
           enabled: false,
+          paused: false,
           config_error: "cron does not parse",
           consecutive_failures: 3,
           awaiting_first_anchor: false,
