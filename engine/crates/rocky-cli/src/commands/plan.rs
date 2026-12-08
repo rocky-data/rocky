@@ -582,6 +582,7 @@ pub async fn plan(
             run_options,
             base_ref,
             state_path,
+            &adapter_registry,
             warehouse_adapter.as_ref(),
         )
         .await
@@ -1741,12 +1742,6 @@ fn plan_preview_output_for_pipeline(
     Ok(output)
 }
 
-/// Added to an `E012` that refuses a `--dag` plan, which describes no sources
-/// (#2896).
-const DAG_E012_HINT: &str = " (a `--dag` plan does not describe external sources; \
-     `rocky run --dag` describes them and accepts this contract if the source \
-     enforces NOT NULL)";
-
 /// The compile errors that stop a run plan from being persisted.
 ///
 /// A consumer record problem (`E060`) is about a dashboard's `depends_on`, not
@@ -1769,6 +1764,145 @@ fn run_plan_refusals(
             reason: format!("[{}] {}", diagnostic.code, diagnostic.message),
         })
         .collect()
+}
+
+/// Settle a `--dag` plan's contract verdicts as `rocky run --dag` settles them
+/// (#2933), and return the sources it described.
+///
+/// `rocky run --dag` runs each transformation pipeline as its own sub-run.
+/// That sub-run describes the sources behind its `I003` and `E012` diagnostics
+/// on its own target warehouse. This does the same per pipeline: it compiles
+/// the pipeline's directory and glob, describes those sources on the
+/// pipeline's warehouse, and settles only that pipeline's models in `result`
+/// with them. Each warehouse is the one the plan already opened in `adapters`.
+///
+/// Fails safe: a verdict stays as the cache-only compile left it when
+/// - a pipeline does not compile, or its target adapter is not a warehouse;
+/// - a model is in more than one pipeline (two sub-runs could disagree);
+/// - a model is in no pipeline (the DAG does not run it).
+///
+/// The returned map is stored in the plan. A source that two pipelines
+/// describe with different columns is left out of it.
+async fn settle_dag_plan_contracts(
+    result: &mut rocky_compiler::compile::CompileResult,
+    config: &rocky_compiler::compile::CompilerConfig,
+    project_config: Option<&rocky_core::config::RockyConfig>,
+    config_path: &Path,
+    adapters: &registry::AdapterRegistry,
+) -> std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>> {
+    use rocky_compiler::compile;
+
+    let mut described = std::collections::HashMap::new();
+    let Some(cfg) = project_config else {
+        return described;
+    };
+    let units = match super::approval_scope::dag_units(cfg, config_path) {
+        Ok(units) => units,
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "cannot resolve the --dag pipelines; contracts on their sources stay as the \
+                 schema cache leaves them"
+            );
+            return described;
+        }
+    };
+    // Each present pipeline's compile, with its target adapter.
+    let mut compiled = Vec::new();
+    for unit in units.iter().filter(|unit| unit.models_dir.is_dir()) {
+        let Some(adapter) = unit
+            .pipeline
+            .as_deref()
+            .and_then(|name| cfg.pipelines.get(name))
+            .map(rocky_core::config::PipelineConfig::target_adapter)
+        else {
+            continue;
+        };
+        let warehouse = match adapters.warehouse_adapter(adapter) {
+            Ok(warehouse) => warehouse,
+            Err(e) => {
+                tracing::warn!(
+                    adapter,
+                    error = %format!("{e:#}"),
+                    "no warehouse to describe this --dag pipeline's sources on; contracts on \
+                     them stay as the schema cache leaves them"
+                );
+                continue;
+            }
+        };
+        let mut unit_config = config.clone();
+        unit_config.models_dir = unit.models_dir.clone();
+        let unit_result = match unit.models_glob.as_deref() {
+            Some(glob) => compile::compile_matching(&unit_config, glob),
+            None => compile::compile(&unit_config),
+        };
+        // A pipeline with no models, or one that does not compile, has
+        // nothing to describe; the plan's own compile reports its errors.
+        if let Ok(unit_result) = unit_result {
+            compiled.push((warehouse, unit_config, unit_result));
+        }
+    }
+    let mut runs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, _, unit_result) in &compiled {
+        for model in &unit_result.project.models {
+            *runs.entry(model.config.name.clone()).or_default() += 1;
+        }
+    }
+    let mut conflicting = BTreeSet::new();
+    for (warehouse, unit_config, unit_result) in &compiled {
+        let unit_described = super::run::describe_sources_for_unchecked_contract_types(
+            unit_result,
+            &unit_config.source_schemas,
+            &unit_config.external_dependencies,
+            warehouse.as_ref(),
+        )
+        .await;
+        if unit_described.is_empty() {
+            continue;
+        }
+        // Only this pipeline's models, and only those no other pipeline runs.
+        let settles: BTreeSet<&str> = unit_result
+            .project
+            .models
+            .iter()
+            .map(|model| model.config.name.as_str())
+            .filter(|name| runs.get(*name) == Some(&1))
+            .collect();
+        let mut typed_config = config.clone();
+        typed_config.source_schemas.extend(unit_described.clone());
+        if let Ok(mut typed) = compile::compile(&typed_config) {
+            typed
+                .contract_diagnostics
+                .retain(|d| settles.contains(d.model.as_str()));
+            typed
+                .type_check
+                .typed_models
+                .retain(|name, _| settles.contains(name.as_str()));
+            super::run::drop_nullability_errors_the_describe_resolves(result, &typed);
+            super::run::adopt_contract_type_errors(result, typed);
+        }
+        for (source, columns) in unit_described {
+            if conflicting.contains(&source) {
+                continue;
+            }
+            match described.get(&source) {
+                Some(existing) if *existing != columns => {
+                    tracing::warn!(
+                        source,
+                        "two --dag pipelines describe this source differently; it is not \
+                         stored in the plan"
+                    );
+                    described.remove(&source);
+                    conflicting.insert(source);
+                }
+                Some(_) => {}
+                None => {
+                    described.insert(source, columns);
+                }
+            }
+        }
+    }
+    described
 }
 
 /// Compile the models directory, build a `RunPlan` payload, persist it to
@@ -1799,6 +1933,7 @@ async fn build_and_persist_run_plan(
     run_options: &PlanRunOptions,
     base_ref: &str,
     state_path: &Path,
+    adapters: &registry::AdapterRegistry,
     warehouse: &dyn rocky_core::traits::WarehouseAdapter,
 ) -> Result<Option<RunPlanBuild>> {
     use rocky_compiler::compile::{self, CompilerConfig};
@@ -1836,11 +1971,9 @@ async fn build_and_persist_run_plan(
     // Only an `E011` that replaces an `I003` crosses over, as in `rocky run`:
     // the described types cannot raise any other error.
     //
-    // A `--dag` plan is not described: its units run on their own pipelines'
-    // warehouses, not on `warehouse`, so a describe here could read the wrong
-    // table. So a `--dag` plan refuses an `E012` that `rocky run --dag` can
-    // clear by describing the source (#2896); the refusal says so
-    // (`DAG_E012_HINT`). An agent's apply refuses a `--dag` plan anyway.
+    // A `--dag` plan describes each transformation pipeline's sources on that
+    // pipeline's own target warehouse, as `rocky run --dag` does (#2933). See
+    // [`settle_dag_plan_contracts`].
     //
     // An `E012` (`nullable = false` on a nullable column) the compile over the
     // described sources does not reproduce is dropped, as in `rocky run`. The
@@ -1848,17 +1981,25 @@ async fn build_and_persist_run_plan(
     // them to reach the same verdict without describing live. They never seed
     // the reviewed snapshot or the execution fingerprint.
     let described = if run_options.dag {
-        std::collections::HashMap::new()
+        settle_dag_plan_contracts(
+            &mut result,
+            &config,
+            project_config.as_ref(),
+            config_path,
+            adapters,
+        )
+        .await
     } else {
-        super::run::describe_sources_for_unchecked_contract_types(
+        let described = super::run::describe_sources_for_unchecked_contract_types(
             &result,
             &config.source_schemas,
             &config.external_dependencies,
             warehouse,
         )
-        .await
+        .await;
+        super::run::settle_contracts_with_described_sources(&mut result, &config, &described);
+        described
     };
-    super::run::settle_contracts_with_described_sources(&mut result, &config, &described);
 
     if result.project.models.is_empty() {
         // No models compiled — this is a replication-only project even
@@ -1885,17 +2026,7 @@ async fn build_and_persist_run_plan(
             }
         }
     }
-    let mut refused = run_plan_refusals(&result.diagnostics, run_options.model.as_deref(), &needed);
-    if run_options.dag {
-        for skipped in &mut refused {
-            if skipped
-                .reason
-                .starts_with(&format!("[{}]", rocky_compiler::diagnostic::E012))
-            {
-                skipped.reason.push_str(DAG_E012_HINT);
-            }
-        }
-    }
+    let refused = run_plan_refusals(&result.diagnostics, run_options.model.as_deref(), &needed);
     if !refused.is_empty() {
         return Ok(Some(RunPlanBuild::Refused(refused)));
     }
