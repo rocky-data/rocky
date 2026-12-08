@@ -221,6 +221,23 @@ describe("scopeParts", () => {
     ]);
     expect(scopeParts(SCOPE_ANY)).toEqual(["every model"]);
   });
+
+  it("shows each engine condition once, however many globs, tags or classifications it holds", () => {
+    expect(
+      scopeParts({
+        any: false,
+        models: ["orders_*", "fct_*"],
+        tags: { team: "core", pii: "" },
+        classifications: ["pii", "phi"],
+        exclude_classifications: ["secret", "restricted"],
+      }),
+    ).toEqual([
+      "model=orders_* or fct_*",
+      "tag=team=core and tag=pii",
+      "classification=pii or phi",
+      "not classification=secret or restricted",
+    ]);
+  });
 });
 
 describe("budgetUsedUp", () => {

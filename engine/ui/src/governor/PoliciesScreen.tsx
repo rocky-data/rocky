@@ -39,17 +39,23 @@ function plural(n: number, one: string, many: string): string {
 }
 
 /**
- * A rule's scope, one condition per entry. `any` and a scope that narrows
- * nothing both cover every model. `max_downstreams` is listed last: it is
- * applied after the rule matches, not as a match condition.
+ * A rule's scope, one entry per condition the engine counts
+ * (`rocky-core/src/policy.rs`, `scope_constraints`). All model globs are one
+ * condition (any one matches), all tags are one (every one must match), and
+ * so are the classifications and the excluded classifications. `any` and a
+ * scope that narrows nothing both cover every model. `max_downstreams` is
+ * listed last: it is applied after the rule matches, not as a match condition.
  */
 export function scopeParts(scope: PolicyRuleScopeOutput): string[] {
   const parts: string[] = [];
   if (scope.layer != null && scope.layer !== "") parts.push(`layer=${scope.layer}`);
-  for (const model of scope.models) parts.push(`model=${model}`);
-  for (const [key, value] of Object.entries(scope.tags)) parts.push(value === "" ? `tag=${key}` : `tag=${key}=${value}`);
-  for (const classification of scope.classifications) parts.push(`classification=${classification}`);
-  for (const classification of scope.exclude_classifications) parts.push(`not classification=${classification}`);
+  if (scope.models.length > 0) parts.push(`model=${scope.models.join(" or ")}`);
+  const tags = Object.entries(scope.tags).map(([key, value]) => (value === "" ? `tag=${key}` : `tag=${key}=${value}`));
+  if (tags.length > 0) parts.push(tags.join(" and "));
+  if (scope.classifications.length > 0) parts.push(`classification=${scope.classifications.join(" or ")}`);
+  if (scope.exclude_classifications.length > 0) {
+    parts.push(`not classification=${scope.exclude_classifications.join(" or ")}`);
+  }
   if (scope.contracted === true) parts.push("contracted");
   if (scope.contracted === false) parts.push("not contracted");
   if (parts.length === 0) parts.push("every model");
@@ -206,9 +212,10 @@ function RulesSection({ output }: { output: PolicyRulesOutput }) {
     <section aria-label="Rules" className="space-y-2">
       <h3 className="text-base font-semibold text-ink">Rules</h3>
       <p className="text-sm text-muted">
-        In file order. A matching deny always wins. Otherwise the rule with the most matching conditions wins; on a
-        tie, the stricter outcome, then the earlier rule. A used-up autonomy budget turns an allow into needs review
-        until the failures age out of the window.
+        In file order. A matching deny always wins. Otherwise a rule wins over another when it matches every
+        condition the other matches, plus more. When neither rule covers the other, the stricter outcome wins, then
+        the earlier rule. A refined action, such as <code>schema_change.breaking</code>, counts as one more condition.
+        A used-up autonomy budget turns an allow into needs review until the failures age out of the window.
       </p>
       {output.rules.length === 0 && (
         <p className="text-sm text-ink-2">No rules yet. Every change by an agent gets the default below.</p>
