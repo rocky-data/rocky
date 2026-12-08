@@ -1,6 +1,8 @@
 //! Databricks warehouse adapter implementing [`WarehouseAdapter`] and [`BatchCheckAdapter`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -15,7 +17,7 @@ use rocky_core::traits::{
     WarehouseAdapter,
 };
 use rocky_ir::{ColumnInfo, TableRef};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::batch::{self, BatchTableRef};
 use crate::connector::DatabricksConnector;
@@ -26,16 +28,25 @@ use crate::unity_catalog_client::UnityCatalogClient;
 /// [`WarehouseAdapter`] trait.
 ///
 /// An optional [`UnityCatalogClient`] can be wired in via
-/// [`DatabricksWarehouseAdapter::with_catalog_client`] to route read-side
-/// catalog operations (today: [`WarehouseAdapter::describe_table`] and
-/// [`WarehouseAdapter::list_tables`]) through Unity's REST surface instead
-/// of `DESCRIBE TABLE` / `information_schema` SQL. The registry wires one in
-/// for every Databricks adapter. REST only adds information: any REST error,
-/// an empty catalog, or an empty answer falls back to the SQL path.
+/// [`DatabricksWarehouseAdapter::with_catalog_client`]. The registry wires
+/// one in for every Databricks adapter. It adds one thing to
+/// [`WarehouseAdapter::describe_table`]: the NOT NULL flag of a managed
+/// Delta table's columns, which `DESCRIBE TABLE` does not report. Column
+/// names, types and order always come from `DESCRIBE TABLE`, so two tables
+/// described in the same run never use different type spellings (#2912).
 pub struct DatabricksWarehouseAdapter {
     connector: DatabricksConnector,
     dialect: DatabricksSqlDialect,
     catalog_client: Option<UnityCatalogClient>,
+    /// How long one Unity REST nullability read may take before the
+    /// describe keeps the SQL answer.
+    catalog_read_timeout: Duration,
+    /// Set after a REST timeout or transport error: later describes in this
+    /// run skip REST, so a slow Unity endpoint costs one timeout, not one
+    /// per table.
+    catalog_reads_disabled: AtomicBool,
+    /// Set after the first REST failure has been logged at `warn`.
+    catalog_failure_warned: AtomicBool,
     /// Set once the warehouse's session zone has been read as UTC.
     watermark_zone_utc: tokio::sync::OnceCell<()>,
 }
@@ -46,21 +57,32 @@ impl DatabricksWarehouseAdapter {
             connector,
             dialect: DatabricksSqlDialect,
             catalog_client: None,
+            catalog_read_timeout: DEFAULT_CATALOG_READ_TIMEOUT,
+            catalog_reads_disabled: AtomicBool::new(false),
+            catalog_failure_warned: AtomicBool::new(false),
             watermark_zone_utc: tokio::sync::OnceCell::new(),
         }
     }
 
-    /// Attach a [`UnityCatalogClient`] for REST-backed catalog reads.
+    /// Attach a [`UnityCatalogClient`] for REST-backed nullability reads.
     ///
-    /// When set, [`WarehouseAdapter::describe_table`] and
-    /// [`WarehouseAdapter::list_tables`] try the Unity REST path first and
-    /// fall back to the SQL path on every REST error, on an empty catalog
-    /// name and on an empty answer. The SQL path owns the error
-    /// classification callers rely on: a REST auth or permission error must
-    /// not reach an existence probe, which would read it as "table absent".
+    /// When set, [`WarehouseAdapter::describe_table`] first describes the
+    /// table with `DESCRIBE TABLE`, then reads the table from Unity REST and
+    /// marks a column NOT NULL where Unity reports it NOT NULL (managed Delta
+    /// tables only, see `schema_from_table_info`). Any REST failure keeps the
+    /// SQL answer unchanged. A SQL failure is returned as before, and REST is
+    /// not called. [`WarehouseAdapter::list_tables`] does not use REST.
     #[must_use]
     pub fn with_catalog_client(mut self, client: UnityCatalogClient) -> Self {
         self.catalog_client = Some(client);
+        self
+    }
+
+    /// Set how long one Unity REST nullability read may take (default
+    /// 15 seconds). After a timeout, REST is skipped for the rest of the run.
+    #[must_use]
+    pub fn with_catalog_read_timeout(mut self, timeout: Duration) -> Self {
+        self.catalog_read_timeout = timeout;
         self
     }
 
@@ -90,23 +112,28 @@ fn ir_to_catalog_ref(table: &TableRef) -> CatalogTableRef {
     }
 }
 
-/// Project a [`CatalogTableSchema`] onto the engine's `Vec<ColumnInfo>` shape.
-///
-/// The trait carries `name + type_str + nullable` per column; the warehouse-
-/// side `ColumnInfo` carries `name + data_type + nullable`. The projection is
-/// one-to-one — no caller of [`WarehouseAdapter::describe_table`] reads any
-/// REST-richer field (storage location, owner, etc.) so this lossless
-/// mapping is sufficient.
-fn catalog_schema_to_column_info(schema: CatalogTableSchema) -> Vec<ColumnInfo> {
-    schema
-        .columns
-        .into_iter()
-        .map(|c| ColumnInfo {
-            name: c.name,
-            data_type: c.type_str,
-            nullable: c.nullable,
-        })
-        .collect()
+/// Default bound on one Unity REST nullability read. The read is optional,
+/// so a slow endpoint must not hold a describe for the client's 120 seconds.
+const DEFAULT_CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Mark a `DESCRIBE TABLE` column NOT NULL where Unity REST reports it NOT
+/// NULL. Names, types and order stay as SQL reported them. Names match
+/// ignoring ASCII case, as Databricks column names do. A column Unity does
+/// not list, or reports nullable, keeps the SQL answer (nullable).
+fn overlay_rest_nullability(
+    mut sql_cols: Vec<ColumnInfo>,
+    rest: &CatalogTableSchema,
+) -> Vec<ColumnInfo> {
+    for col in &mut sql_cols {
+        if rest
+            .columns
+            .iter()
+            .any(|r| !r.nullable && r.name.eq_ignore_ascii_case(&col.name))
+        {
+            col.nullable = false;
+        }
+    }
+    sql_cols
 }
 
 fn promotion_queries(
@@ -427,97 +454,82 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
     }
 
     async fn describe_table(&self, table: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
-        // Try the Unity REST path first when a catalog client is wired:
-        // `GET /api/2.1/unity-catalog/tables/{full_name}` keeps the declared
-        // nullability, which `DESCRIBE TABLE` does not. The REST path keeps
-        // NOT NULL only for a managed Delta table (`schema_from_table_info`);
-        // every other kind, and the whole SQL path, reports nullable.
-        //
-        // REST only adds information. Every REST error falls back to SQL,
-        // because the SQL path owns the error classification callers rely
-        // on: a REST auth error would come back unclassified, and an
-        // existence probe reads that as "table absent" (#2912). An empty
-        // catalog (a two-part source) and an empty column list also fall
-        // back: a caller treats `Ok(empty)` as "no such table".
-        if let Some(client) = &self.catalog_client
-            && !table.catalog.is_empty()
-        {
-            let catalog_ref = ir_to_catalog_ref(table);
-            match client.describe_table(&catalog_ref).await {
-                Ok(schema) if !schema.columns.is_empty() => {
-                    debug!(
-                        catalog = %table.catalog,
-                        schema = %table.schema,
-                        table = %table.table,
-                        "describe_table served from Unity REST"
-                    );
-                    return Ok(catalog_schema_to_column_info(schema));
-                }
-                Ok(_) => {
-                    debug!(
-                        catalog = %table.catalog,
-                        schema = %table.schema,
-                        table = %table.table,
-                        "describe_table REST path returned no columns; falling back to SQL"
-                    );
-                }
-                Err(e) => {
-                    debug!(
-                        catalog = %table.catalog,
-                        schema = %table.schema,
-                        table = %table.table,
-                        error = %e,
-                        "describe_table REST path failed; falling back to SQL"
-                    );
-                }
-            }
-        }
-
+        // Names, types and order always come from `DESCRIBE TABLE`. Drift
+        // compares type text exactly, so a source and a target described
+        // through different paths would show a type change that is not
+        // there, and drop and rebuild the target (#2912). A SQL failure is
+        // returned as before, with the SQL path's error classification.
         let catalog_mgr = crate::catalog::CatalogManager::new(&self.connector);
-        catalog_mgr
+        let sql_cols = catalog_mgr
             .describe_table(table)
             .await
-            .map_err(AdapterError::new)
+            .map_err(AdapterError::new)?;
+
+        // Unity REST adds only the NOT NULL flag, which `DESCRIBE TABLE`
+        // does not report. It keeps NOT NULL only for a managed Delta table
+        // (`schema_from_table_info`). Any REST failure keeps the SQL answer:
+        // every column nullable, as before this client was wired in.
+        let Some(client) = &self.catalog_client else {
+            return Ok(sql_cols);
+        };
+        if table.catalog.is_empty()
+            || sql_cols.is_empty()
+            || self.catalog_reads_disabled.load(Ordering::Relaxed)
+        {
+            return Ok(sql_cols);
+        }
+        let catalog_ref = ir_to_catalog_ref(table);
+        let failure = match tokio::time::timeout(
+            self.catalog_read_timeout,
+            client.describe_table(&catalog_ref),
+        )
+        .await
+        {
+            Ok(Ok(rest)) => {
+                debug!(
+                    catalog = %table.catalog,
+                    schema = %table.schema,
+                    table = %table.table,
+                    "describe_table nullability read from Unity REST"
+                );
+                return Ok(overlay_rest_nullability(sql_cols, &rest));
+            }
+            Ok(Err(e)) => {
+                if matches!(e, CatalogError::Transport(_)) {
+                    self.catalog_reads_disabled.store(true, Ordering::Relaxed);
+                }
+                e.to_string()
+            }
+            Err(_) => {
+                self.catalog_reads_disabled.store(true, Ordering::Relaxed);
+                format!("no answer within {} s", self.catalog_read_timeout.as_secs())
+            }
+        };
+        if !self.catalog_failure_warned.swap(true, Ordering::Relaxed) {
+            warn!(
+                catalog = %table.catalog,
+                schema = %table.schema,
+                table = %table.table,
+                error = %failure,
+                "Unity REST nullability read failed; columns read nullable, \
+                 so a `nullable = false` contract can fail (E012). Later \
+                 failures in this run are logged at debug"
+            );
+        } else {
+            debug!(
+                catalog = %table.catalog,
+                schema = %table.schema,
+                table = %table.table,
+                error = %failure,
+                "Unity REST nullability read failed; keeping the SQL answer"
+            );
+        }
+        Ok(sql_cols)
     }
 
     async fn list_tables(&self, catalog: &str, schema: &str) -> AdapterResult<Vec<String>> {
-        // Same shape as `describe_table`: try the Unity REST path first
-        // (`GET /api/2.1/unity-catalog/tables?catalog_name=X&schema_name=Y`)
-        // and fall back to SQL on an empty catalog, an empty listing or any
-        // REST error. The trait contract is "table names returned
-        // lowercase" so both paths post-process identically: REST returns
-        // Unity's as-stored identifiers and we lowercase before returning.
-        if let Some(client) = &self.catalog_client
-            && !catalog.is_empty()
-        {
-            let namespace = [catalog.to_string(), schema.to_string()];
-            match client.list_tables(&namespace).await {
-                Ok(tables) if !tables.is_empty() => {
-                    debug!(
-                        catalog,
-                        schema,
-                        count = tables.len(),
-                        "list_tables served from Unity REST"
-                    );
-                    return Ok(tables.into_iter().map(|t| t.name.to_lowercase()).collect());
-                }
-                Ok(_) => {
-                    debug!(
-                        catalog,
-                        schema, "list_tables REST path returned no tables; falling back to SQL"
-                    );
-                }
-                Err(e) => {
-                    debug!(
-                        catalog,
-                        schema,
-                        error = %e,
-                        "list_tables REST path failed; falling back to SQL"
-                    );
-                }
-            }
-        }
-
+        // SQL only. Unity REST adds nothing to a table listing, and its
+        // listing returns every table's full info, columns included.
         let catalog_mgr = crate::catalog::CatalogManager::new(&self.connector);
         catalog_mgr
             .list_tables(catalog, schema)
@@ -1035,12 +1047,34 @@ mod tests {
     }
 
     #[test]
-    fn catalog_schema_to_column_info_preserves_fields() {
-        let schema = CatalogSchema {
+    fn rest_nullability_overlay_keeps_sql_names_and_types() {
+        let sql = vec![
+            ColumnInfo {
+                name: "ID".into(),
+                data_type: "bigint".into(),
+                nullable: true,
+            },
+            ColumnInfo {
+                name: "info".into(),
+                data_type: "struct<a:int>".into(),
+                nullable: true,
+            },
+            ColumnInfo {
+                name: "amount".into(),
+                data_type: "decimal(10,2)".into(),
+                nullable: true,
+            },
+        ];
+        let rest = CatalogSchema {
             columns: vec![
                 CatalogColumnSchema {
                     name: "id".into(),
-                    type_str: "bigint".into(),
+                    type_str: "BIGINT".into(),
+                    nullable: false,
+                },
+                CatalogColumnSchema {
+                    name: "info".into(),
+                    type_str: "struct<a: int>".into(),
                     nullable: false,
                 },
                 CatalogColumnSchema {
@@ -1048,16 +1082,21 @@ mod tests {
                     type_str: "decimal(10,2)".into(),
                     nullable: true,
                 },
+                CatalogColumnSchema {
+                    name: "rest_only".into(),
+                    type_str: "int".into(),
+                    nullable: false,
+                },
             ],
         };
-        let cols = catalog_schema_to_column_info(schema);
-        assert_eq!(cols.len(), 2);
-        assert_eq!(cols[0].name, "id");
+        let cols = overlay_rest_nullability(sql, &rest);
+        assert_eq!(cols.len(), 3, "REST never adds a column");
+        assert_eq!(cols[0].name, "ID");
         assert_eq!(cols[0].data_type, "bigint");
-        assert!(!cols[0].nullable);
-        assert_eq!(cols[1].name, "amount");
-        assert_eq!(cols[1].data_type, "decimal(10,2)");
-        assert!(cols[1].nullable);
+        assert!(!cols[0].nullable, "names match ignoring case");
+        assert_eq!(cols[1].data_type, "struct<a:int>", "type text stays SQL's");
+        assert!(!cols[1].nullable);
+        assert!(cols[2].nullable);
     }
 
     #[test]

@@ -303,16 +303,14 @@ fn unity_client_from_env() -> Option<UnityCatalogClient> {
     Some(UnityCatalogClient::new(host, auth))
 }
 
-/// `describe_table` returns identical column-name + data-type sequences
-/// regardless of whether the adapter routes through Unity REST or
-/// `DESCRIBE TABLE` SQL. The registry wires the REST path in for every
-/// Databricks adapter (#2912), so a source and a target can be described
-/// through different paths: the type text must match exactly, or drift
-/// detection reports a change that is not there.
+/// With a Unity client wired (the registry wires one for every Databricks
+/// adapter, #2912), `describe_table` still takes names and types from
+/// `DESCRIBE TABLE`, so they match the SQL-only adapter exactly: a source
+/// and a target never use different type spellings.
 ///
-/// It also pins the reason the REST path is wired in: a `NOT NULL` column
-/// on a managed Delta table reads `nullable == false` through REST, and a
-/// view's columns read nullable.
+/// It also pins the reason the REST read is wired in: a `NOT NULL` column
+/// on a managed Delta table reads `nullable == false`, and a view's columns
+/// read nullable.
 ///
 /// Creates an ephemeral `hc_phase1a_` schema scoped to the test, then
 /// describes through both adapter instances. Cleans up unconditionally.

@@ -617,6 +617,8 @@ impl AdapterRegistry {
                     // One in-flight list for both connectors, so a forced
                     // exit can cancel a statement sent through either.
                     let in_flight = rocky_core::statement_cancel::InFlightStatements::new();
+                    // The Unity client shares this connector's `Auth` (and its
+                    // token cache); the warehouse connector builds its own.
                     let catalog_auth = auth.clone();
                     let mut connector = DatabricksConnector::new(connector_config, auth)
                         .with_in_flight(in_flight.clone());
@@ -1547,9 +1549,10 @@ fn toml_table_key(key: &str) -> String {
 
 /// Build the Databricks warehouse adapter with a Unity REST catalog client.
 ///
-/// The client keeps a managed Delta column's NOT NULL, which
+/// The client adds a managed Delta column's NOT NULL, which
 /// `DESCRIBE TABLE` drops, so a contract's `nullable = false` can pass.
-/// Every REST failure falls back to the SQL path (#2912).
+/// Names and types still come from SQL; a REST failure keeps the SQL
+/// answer (#2912).
 fn databricks_warehouse_adapter(
     warehouse_conn: DatabricksConnector,
     host: &str,
