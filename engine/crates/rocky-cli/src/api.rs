@@ -36,6 +36,7 @@
 //! POST /api/v1/jobs/product_approve             → approve a product spec (= rocky product approve) → 202 {job_id}
 //! POST /api/v1/jobs/compact                     → plan a compaction (= rocky compact) → 202 {job_id}
 //! POST /api/v1/jobs/diff                        → structural model diff (= rocky ci-diff) → 202 {job_id}
+//! POST /api/v1/jobs/lineage_diff                → model diff + downstream impact (= rocky lineage-diff) → 202 {job_id}
 //! GET  /api/v1/jobs                             → jobs in flight + the newest finished, newest first
 //! GET  /api/v1/jobs/:id                          → job status (+ embedded result when done)
 //! POST /api/v1/jobs/:id/cancel                   → stop a job this process started → 202 {job_id, signal, terminates_delivered}
@@ -218,6 +219,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/jobs/product_approve", post(submit_product_approve))
         .route("/api/v1/jobs/compact", post(submit_compact))
         .route("/api/v1/jobs/diff", post(submit_diff))
+        .route("/api/v1/jobs/lineage_diff", post(submit_lineage_diff))
         .route("/api/v1/branches", get(list_branches))
         .route("/api/v1/jobs", get(list_jobs))
         .route("/api/v1/jobs/{id}", get(get_job))
@@ -684,7 +686,7 @@ impl ApiError {
         err
     }
 
-    /// `409` — a `diff` job is already running. Same code and `running_job_id`
+    /// `409` — a `diff` or `lineage_diff` job is already running. Same code and `running_job_id`
     /// as [`Self::mutation_in_progress`], so an embedder handles one refusal.
     fn diff_in_progress(running_job_id: &str) -> Self {
         let mut err = Self::new(
@@ -1074,6 +1076,7 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "POST /api/v1/jobs/product_approve",
         "POST /api/v1/jobs/compact",
         "POST /api/v1/jobs/diff",
+        "POST /api/v1/jobs/lineage_diff",
         "GET /api/v1/branches",
         "GET /api/v1/jobs",
         "GET /api/v1/jobs/{id}",
@@ -4663,6 +4666,25 @@ async fn submit_diff(
     submit_job(JobKind::Diff, state, &headers, &body).await
 }
 
+/// `POST /api/v1/jobs/lineage_diff` — the model diff with its downstream
+/// impact: `rocky lineage-diff` (read-only; no mutation permit). It takes the
+/// same body as `diff` except `semantic`: `{"base": "<git ref>"}`, optional,
+/// default `main`. Any other field is `400 bad_request`. It compares the
+/// merge base of `base` and `HEAD` with the `HEAD` commit; uncommitted edits
+/// are not compared. The result is the command's `LineageDiffOutput`: each
+/// changed column's downstream consumers on `HEAD`, `consumer_impact` for a
+/// removed column, and both refs (`base_ref`, `head_ref`, `base_commit`). It
+/// shares the diff's single-flight slot: while a `diff` or a `lineage_diff`
+/// runs, a second submission of either is refused `409 mutation_in_progress`
+/// with the running job's id. Seed, git and trace rules are those of `diff`.
+async fn submit_lineage_diff(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    submit_job(JobKind::LineageDiff, state, &headers, &body).await
+}
+
 /// `GET /api/v1/branches` — canonical [`BranchListOutput`].
 ///
 /// The same bytes as `rocky branch list --output json` against the state
@@ -4711,9 +4733,9 @@ async fn submit_job(
     // Layer 1: the app-level single-mutating-job guard. `plan` never takes it.
     // A second `run`/`apply` while one is held returns the holder's id as a
     // `409 mutation_in_progress` rather than colliding on the redb flock.
-    // `diff` is read-only but single-flight: it takes its own slot, never the
-    // mutation permit, so it cannot block a run.
-    let permit = if kind == JobKind::Diff {
+    // `diff` and `lineage_diff` are read-only but single-flight: they share
+    // their own slot, never the mutation permit, so they cannot block a run.
+    let permit = if kind.is_diff() {
         match state.diff_permit.try_acquire(&job_id) {
             Ok(guard) => Some(guard),
             Err(running_job_id) => return Err(ApiError::diff_in_progress(&running_job_id)),
@@ -4827,7 +4849,8 @@ fn validate_job_plan_id(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         | JobKind::Promote
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
         JobKind::Apply | JobKind::Approve => match request.plan_id.as_deref() {
             Some(plan_id) if is_plan_id(plan_id) => Ok(()),
             Some(_) | None => Err(ApiError::invalid_plan_id(kind)),
@@ -4937,12 +4960,13 @@ fn validate_base_field(request: &JobRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Refuse a `diff` body the CLI would not take, before the permit is taken or
-/// an argv is built. `base` is passed to `git` as a revision, so it is held to
-/// the same rule as the `preview` and `promote` base. Other kinds ignore the
-/// diff fields.
+/// Refuse a `diff` or `lineage_diff` body the CLI would not take, before the
+/// permit is taken or an argv is built. `base` is passed to `git` as a
+/// revision, so it is held to the same rule as the `preview` and `promote`
+/// base. `semantic` is a `diff` field only: `rocky lineage-diff` has no
+/// `--semantic`. Other kinds ignore the diff fields.
 fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiError> {
-    if kind != JobKind::Diff {
+    if !kind.is_diff() {
         return Ok(());
     }
     // Destructured without `..`, so a field added to `JobRequest` cannot pass
@@ -4960,8 +4984,14 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         table,
         catalog,
         base: _,
-        semantic: _,
+        semantic,
     } = request;
+    let takes = if kind == JobKind::Diff {
+        "a diff job does not take `{field}`: it takes only `base` and `semantic`"
+    } else {
+        "a lineage_diff job does not take `{field}`: it takes only `base`"
+    };
+    let semantic_refused = kind == JobKind::LineageDiff && semantic.is_some();
     for (field, given) in [
         ("filter", filter.is_some()),
         ("pipeline", pipeline.is_some()),
@@ -4974,11 +5004,10 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         ("name", name.is_some()),
         ("table", table.is_some()),
         ("catalog", catalog.is_some()),
+        ("semantic", semantic_refused),
     ] {
         if given {
-            return Err(ApiError::bad_request(format!(
-                "a diff job does not take `{field}`: it takes only `base` and `semantic`"
-            )));
+            return Err(ApiError::bad_request(takes.replace("{field}", field)));
         }
     }
     validate_base_field(request)
@@ -5311,7 +5340,8 @@ async fn gate_job_against_project(
         | JobKind::Preview
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
     }
 }
 
@@ -5578,6 +5608,21 @@ fn job_subprocess_args(
             }
             if request.semantic == Some(true) {
                 args.push("--semantic".into());
+            }
+            args.push("--seed-from-head".into());
+            if let Some(base) = &request.base {
+                args.push("--".into());
+                args.push(base.into());
+            }
+        }
+        JobKind::LineageDiff => {
+            // `rocky lineage-diff [<base>]`, under the `diff` rules: the seed
+            // comes from `HEAD`, and the ref is its own entry after `--`.
+            // `validate_diff_fields` refused `semantic`, which this command
+            // does not take.
+            if let Some(models) = &dirs.models {
+                args.push("--models".into());
+                args.push(models.into());
             }
             args.push("--seed-from-head".into());
             if let Some(base) = &request.base {
@@ -6338,7 +6383,7 @@ fn job_subprocess_command(
     // from a partial clone's remote, which would write into the repository.
     // `ROCKY_TRACE_DISABLE` stops the child writing `.rocky/traces`. None of
     // these is ever set on this server process.
-    if kind == JobKind::Diff {
+    if kind.is_diff() {
         cmd.env(
             crate::commands::GIT_OPTIONAL_LOCKS_ENV,
             crate::commands::GIT_OPTIONAL_LOCKS_VALUE,
@@ -17288,7 +17333,8 @@ adapter = "db"
             JobKind::Promote => Some(JobKind::ProductApprove),
             JobKind::ProductApprove => Some(JobKind::Compact),
             JobKind::Compact => Some(JobKind::Diff),
-            JobKind::Diff => None,
+            JobKind::Diff => Some(JobKind::LineageDiff),
+            JobKind::LineageDiff => None,
         });
         for kind in kinds {
             let command = job_subprocess_command(
@@ -18779,6 +18825,173 @@ adapter = "db"
     #[tokio::test]
     async fn diff_route_is_behind_the_write_gate() {
         assert_routes_behind_the_write_gate(&["diff"]).await;
+    }
+
+    /// `lineage_diff` is read-only and runs `rocky lineage-diff`. Its persisted
+    /// name round-trips through `parse` and serde.
+    #[test]
+    fn lineage_diff_kind_is_read_only_and_named_lineage_diff() {
+        assert!(!JobKind::LineageDiff.mutates());
+        assert!(JobKind::LineageDiff.is_diff());
+        assert!(JobKind::Diff.is_diff());
+        assert!(!JobKind::Ci.is_diff());
+        assert_eq!(JobKind::LineageDiff.verb(), "lineage_diff");
+        assert_eq!(JobKind::LineageDiff.subcommand(), "lineage-diff");
+        assert_eq!(JobKind::parse("lineage_diff"), Some(JobKind::LineageDiff));
+        assert_eq!(
+            serde_json::to_value(JobKind::LineageDiff).unwrap(),
+            serde_json::json!("lineage_diff")
+        );
+        assert_eq!(
+            serde_json::from_value::<JobKind>(serde_json::json!("lineage_diff")).unwrap(),
+            JobKind::LineageDiff
+        );
+    }
+
+    #[tokio::test]
+    async fn lineage_diff_route_is_behind_the_write_gate() {
+        assert_routes_behind_the_write_gate(&["lineage_diff"]).await;
+    }
+
+    /// `diff` and `lineage_diff` share one single-flight slot: each is refused
+    /// while the other holds it, with the holder's id, and neither takes the
+    /// mutation permit.
+    #[tokio::test]
+    async fn diff_and_lineage_diff_share_one_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let held = state
+            .diff_permit
+            .try_acquire("job_incumbent")
+            .expect("the diff slot is free");
+        let base = spawn_router(state.clone()).await;
+        for route in ["diff", "lineage_diff"] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/{route}"))
+                .json(&serde_json::json!({ "base": "main" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 409, "{route}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "mutation_in_progress", "{route}");
+            assert_eq!(
+                envelope.running_job_id.as_deref(),
+                Some("job_incumbent"),
+                "{route}"
+            );
+        }
+        assert_eq!(state.mutation_permit.running_job(), None);
+        drop(held);
+    }
+
+    /// The lineage diff takes only `base`. `semantic` is a `diff` field:
+    /// `rocky lineage-diff` has no `--semantic`, so it is refused, not
+    /// dropped. Any other field and a base git would read as an option are
+    /// refused too, all before the slot is taken.
+    #[tokio::test]
+    async fn lineage_diff_route_refuses_semantic_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let base = spawn_router(state.clone()).await;
+        for (body, named) in [
+            (serde_json::json!({ "semantic": true }), "semantic"),
+            (serde_json::json!({ "semantic": false }), "semantic"),
+            (serde_json::json!({ "model": "orders" }), "model"),
+            (serde_json::json!({ "working_tree": true }), "working_tree"),
+            (serde_json::json!({ "base": "-x" }), "base"),
+        ] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/lineage_diff"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "bad_request", "{body}");
+            assert!(
+                envelope.message.contains(named),
+                "{body}: {}",
+                envelope.message
+            );
+        }
+        assert_eq!(state.diff_permit.running_job(), None);
+    }
+
+    /// The argv a lineage-diff job runs: `lineage-diff`, the server's
+    /// `--models`, `--seed-from-head` always, and the ref after `--`.
+    #[test]
+    fn lineage_diff_job_argv_carries_the_ref_models_and_seed_from_head() {
+        let dirs = JobProjectDirs {
+            models: Some("/p/models".into()),
+            contracts: None,
+        };
+        let argv = |request: &JobRequest| -> Vec<String> {
+            job_subprocess_args(
+                JobKind::LineageDiff,
+                Some(std::path::Path::new("/p/rocky.toml")),
+                &dirs,
+                std::path::Path::new("/p/state.redb"),
+                request,
+            )
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        let head = [
+            "--output",
+            "json",
+            "--config",
+            "/p/rocky.toml",
+            "--state-path",
+            "/p/state.redb",
+            "lineage-diff",
+        ];
+        let with_base: JobRequest =
+            serde_json::from_value(serde_json::json!({ "base": "origin/main" })).unwrap();
+        assert_eq!(
+            argv(&with_base),
+            [
+                &head[..],
+                &[
+                    "--models",
+                    "/p/models",
+                    "--seed-from-head",
+                    "--",
+                    "origin/main"
+                ]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            argv(&JobRequest::default()),
+            [&head[..], &["--models", "/p/models", "--seed-from-head"]].concat()
+        );
+    }
+
+    /// The lineage-diff child gets the diff's read-only environment.
+    #[test]
+    fn lineage_diff_job_child_carries_the_diff_environment() {
+        let cmd = job_subprocess_command(
+            std::path::PathBuf::from("/bin/rocky"),
+            JobKind::LineageDiff,
+            Some(std::path::Path::new("/p/rocky.toml")),
+            &JobProjectDirs::default(),
+            std::path::Path::new("/p/state.redb"),
+            &JobRequest::default(),
+        );
+        let env = |name: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(env("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(env("ROCKY_TRACE_DISABLE").as_deref(), Some("1"));
     }
 
     /// A second diff submitted while one runs is refused with the same
