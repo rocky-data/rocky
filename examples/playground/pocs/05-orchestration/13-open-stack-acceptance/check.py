@@ -184,9 +184,14 @@ def check_cost(path, run1_id):
     usd = (parts.get("compute") or {}).get("usd")
     expect(isinstance(usd, (int, float)) and isinstance(compute, int) and abs(usd - compute * 1e-6) < 1e-12,
            "compute money is %r, expected compute_ms x $0.000001 = %r" % (usd, (compute or 0) * 1e-6))
-    for figure in ("egress", "ai_tokens"):
-        expect((parts.get(figure) or {}).get("status") == "not_measured",
-               "%s money status is %r, expected not_measured" % (figure, (parts.get(figure) or {}).get("status")))
+    egress = parts.get("egress") or {}
+    expect(egress.get("status") == "not_measured",
+           "egress money status is %r, expected not_measured" % egress.get("status"))
+    # The state store starts recording AI calls when this run creates it, so
+    # the month began before recording: AI tokens are partial, with no $.
+    ai = parts.get("ai_tokens") or {}
+    expect(ai.get("status") == "partial" and ai.get("usd") is None,
+           "ai_tokens money part is %r, expected partial with no usd" % ai)
     lines.append("charged: compute_ms=%s, money $%.6f (%s), compute priced at the [cost] rate"
                  % (compute, row.get("money") or 0, row.get("money_status")))
 

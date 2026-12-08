@@ -247,9 +247,14 @@ pub(crate) async fn run_backfill_in(
                 diagnostic.model, diagnostic.code, diagnostic.message
             );
         }
+        let named: Vec<String> = errors
+            .iter()
+            .map(|d| format!("{} ({})", d.code, d.model))
+            .collect();
         bail!(
-            "backfill refused: {} compile error(s) in its model scope",
-            errors.len()
+            "backfill refused: {} compile error(s) in its model scope: {}",
+            errors.len(),
+            named.join(", ")
         );
     }
 
