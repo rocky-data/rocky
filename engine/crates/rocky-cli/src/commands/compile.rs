@@ -3030,7 +3030,8 @@ schema_template = "s"
     /// judged by E057 or E068, from a scan of the seed's text alone (#2691).
     /// The seed here would fail to run (its CSV does not exist), and holds
     /// `$$` and `E'...'` strings before a `CREATE` with comments between the
-    /// words. A built-in the seed does not shadow is still refused.
+    /// words. A built-in the seed does not shadow is still refused, and so is
+    /// a name the seed creates only in a comment or a string (#2784).
     #[test]
     fn the_serve_and_lsp_gates_skip_a_seed_macro_without_running_the_seed() {
         let dir = TempDir::new().unwrap();
@@ -3048,6 +3049,8 @@ schema_template = "s"
             "SELECT $$it's$$ AS a, E'it\\'s' AS b;\n\
              CREATE /* shadows a built-in */ MACRO strip_accents(a, b) AS a || b;\n\
              CREATE -- a project macro\n MACRO my_fn(x) AS x;\n\
+             -- CREATE MACRO commented_fn(x) AS x\n\
+             SELECT 'create function quoted_fn' AS note;\n\
              CREATE TABLE orders AS SELECT * FROM read_csv('no/such/orders.csv');\n",
         )
         .unwrap();
@@ -3060,6 +3063,8 @@ schema_template = "s"
             ),
             ("uses_fn", "SELECT my_fn(status) AS x FROM orders"),
             ("control", "SELECT upper(status, status) AS x FROM orders"),
+            ("commented", "SELECT commented_fn(status) AS x FROM orders"),
+            ("quoted", "SELECT quoted_fn(status) AS x FROM orders"),
         ] {
             fs::write(models.join(format!("{name}.sql")), sql).unwrap();
             fs::write(
@@ -3092,7 +3097,11 @@ schema_template = "s"
             calls.sort();
             assert_eq!(
                 calls,
-                [("E068".to_string(), "control".to_string())],
+                [
+                    ("E057".to_string(), "commented".to_string()),
+                    ("E057".to_string(), "quoted".to_string()),
+                    ("E068".to_string(), "control".to_string()),
+                ],
                 "{form:?}"
             );
             assert!(result.has_errors, "{form:?}");
