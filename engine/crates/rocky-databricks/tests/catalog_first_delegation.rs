@@ -415,6 +415,66 @@ async fn describe_table_rest_transport_error_skips_rest_after() {
     }
 }
 
+/// A `401` (a token Unity refuses) is not table-specific: it also stops
+/// REST for the rest of the run, so each later describe makes no failing
+/// call.
+#[tokio::test]
+async fn describe_table_rest_401_skips_rest_after() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        SQL_PATH,
+        sql_describe(&[("id", "bigint")]),
+        2,
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        REST_PATH,
+        ResponseTemplate::new(401).set_body_string("unauthorized"),
+        1,
+    )
+    .await;
+    let adapter = adapter(&server);
+    for _ in 0..2 {
+        adapter
+            .describe_table(&sample_ir_ref())
+            .await
+            .expect("SQL answer");
+    }
+}
+
+/// A `429` (rate limit) maps to a transport error and stops REST too.
+#[tokio::test]
+async fn describe_table_rest_429_skips_rest_after() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        SQL_PATH,
+        sql_describe(&[("id", "bigint")]),
+        2,
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        REST_PATH,
+        ResponseTemplate::new(429).set_body_string("slow down"),
+        1,
+    )
+    .await;
+    let adapter = adapter(&server);
+    for _ in 0..2 {
+        adapter
+            .describe_table(&sample_ir_ref())
+            .await
+            .expect("SQL answer");
+    }
+}
+
 /// A permission error on one table does not stop REST for the next: a
 /// source in a catalog Unity cannot serve must not cost the others.
 #[tokio::test]

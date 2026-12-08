@@ -41,9 +41,12 @@ pub struct DatabricksWarehouseAdapter {
     /// How long one Unity REST nullability read may take before the
     /// describe keeps the SQL answer.
     catalog_read_timeout: Duration,
-    /// Set after a REST timeout or transport error: later describes in this
-    /// run skip REST, so a slow Unity endpoint costs one timeout, not one
-    /// per table.
+    /// Set after a REST timeout, transport error (`429`, `5xx`, connect) or
+    /// `401`: later describes on this adapter skip REST, so a slow or
+    /// refusing Unity endpoint costs one call, not one per table. The flag
+    /// lives as long as the adapter, which today is one command run (each
+    /// command builds its own `AdapterRegistry`); a long-lived registry
+    /// would keep REST off until it is rebuilt.
     catalog_reads_disabled: AtomicBool,
     /// Set after the first REST failure has been logged at `warn`.
     catalog_failure_warned: AtomicBool,
@@ -495,7 +498,10 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
                 return Ok(overlay_rest_nullability(sql_cols, &rest));
             }
             Ok(Err(e)) => {
-                if matches!(e, CatalogError::Transport(_)) {
+                // Not table-specific: a rate limit (`429`), a `5xx`, a
+                // connect failure or a rejected token (`401`). A `403` or
+                // `404` concerns one table and keeps REST on.
+                if matches!(e, CatalogError::Transport(_) | CatalogError::AuthFailed(_)) {
                     self.catalog_reads_disabled.store(true, Ordering::Relaxed);
                 }
                 e.to_string()
