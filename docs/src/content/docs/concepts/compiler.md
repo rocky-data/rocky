@@ -604,6 +604,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W012` | An `[imports.<name>]` snapshot could not be loaded; `E030`/`E033` checks skipped |
 | `W013` | `rocky.toml` is present but could not be read, so every project-level check is silent (`rocky lsp` and `rocky serve` only; one-shot commands refuse instead) |
 | `W014` | `rocky serve` could not load the transformation pipelines' models (a shared model name, a malformed sidecar, a dangling models directory). `/api/v1/models` shows only `models/`, `/api/v1/dag` answers the load error, and with no model in `models/` the server reports `engine_not_ready`. Also raised for a pipeline whose models directory is missing, unless it sets `allow_empty_models = true`. Clears at the next recompile or restart |
+| `W024` | A `time_interval` model's window filter, which passes `E024`, is not on its `time_column`. A re-run inserts a row whose `time_column` is outside the window again. See [Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024) |
 | `W030` | Imported producer added a column, surfaced only to consumers reading it via `SELECT *` |
 | `W031` | Imported producer widened the type of a column this project reads (cross-team contract) |
 | `W046` | An `incremental` model sets `lookback` without `unique_key`, so the re-read window is appended again each run |
