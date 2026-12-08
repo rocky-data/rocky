@@ -392,6 +392,14 @@ pub struct WatermarkState {
     pub last_value: DateTime<Utc>,
     /// When this watermark was recorded.
     pub updated_at: DateTime<Utc>,
+    /// A copy appended rows after `last_value` was recorded, and its new
+    /// watermark was not stored (the target `MAX` read failed, or the write's
+    /// outcome is unknown). Appending again from `last_value` could add the
+    /// same rows twice, so the next append refuses the table (#2902). Any new
+    /// watermark write clears it: `rocky state reconcile-watermark`, a
+    /// recovery re-read of the target, or a `full_refresh` copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_unconfirmed: bool,
 }
 
 /// Column metadata from DESCRIBE TABLE.
@@ -1296,6 +1304,7 @@ mod tests {
         let wm = WatermarkState {
             last_value: Utc::now(),
             updated_at: Utc::now(),
+            append_unconfirmed: false,
         };
         let json = serde_json::to_string(&wm).unwrap();
         let deserialized: WatermarkState = serde_json::from_str(&json).unwrap();

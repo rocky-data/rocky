@@ -6319,6 +6319,7 @@ mod tests {
                 &rocky_ir::WatermarkState {
                     last_value: now,
                     updated_at: now,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -6710,6 +6711,7 @@ mod tests {
                 &rocky_ir::WatermarkState {
                     last_value: now,
                     updated_at: now,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -6757,6 +6759,7 @@ mod tests {
                     &rocky_ir::WatermarkState {
                         last_value: now,
                         updated_at: now,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -6976,6 +6979,7 @@ mod tests {
                     &rocky_ir::WatermarkState {
                         last_value: now,
                         updated_at: now,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -10008,6 +10012,7 @@ mod tests {
         rocky_ir::WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         }
     }
 
