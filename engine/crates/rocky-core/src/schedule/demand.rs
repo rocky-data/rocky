@@ -85,6 +85,33 @@ pub enum ScheduleConfigError {
     FreshnessNoBudget,
 }
 
+impl ScheduleConfigError {
+    /// A rendered [`ScheduleConfigError`] with no value from the config file
+    /// in it: the kind of error stays, the cron expression, timezone or
+    /// catchup the file sets goes. Text that is not one of this enum's
+    /// messages becomes
+    /// [`REASON_NOT_SHOWN`](crate::config_error_text::REASON_NOT_SHOWN).
+    pub fn redacted_text(rendered: &str) -> String {
+        let freshness = Self::FreshnessNoBudget.to_string();
+        if rendered == freshness {
+            return freshness;
+        }
+        for (prefix, text) in [
+            ("invalid cron expression `", "invalid cron expression"),
+            ("unknown timezone `", "unknown timezone"),
+            (
+                "invalid catchup `",
+                "invalid catchup (expected `skip` or `latest`)",
+            ),
+        ] {
+            if rendered.starts_with(prefix) {
+                return text.to_string();
+            }
+        }
+        crate::config_error_text::REASON_NOT_SHOWN.to_string()
+    }
+}
+
 /// Resolve the freshness budget for a pipeline: the minimum of its member
 /// models' budgets, falling back to the project budget. A block's budget is
 /// the smaller of its `warn_after` / `error_after` levels
@@ -1583,5 +1610,27 @@ mod tests {
             "the fault is recorded: {:?}",
             e.skips
         );
+    }
+
+    /// Each schedule error keeps its kind and drops the value the file sets.
+    #[test]
+    fn schedule_config_errors_drop_the_value() {
+        let value = "VALMARK7731 `x' \"y";
+        for error in [
+            ScheduleConfigError::BadCron(value.to_string()),
+            ScheduleConfigError::BadTimezone(value.to_string()),
+            ScheduleConfigError::BadCatchup(value.to_string()),
+        ] {
+            let text = ScheduleConfigError::redacted_text(&error.to_string());
+            assert!(!text.contains("VALMARK7731"), "{text}");
+            assert!(text.len() > 10, "{text}");
+        }
+        let text = ScheduleConfigError::BadCron(value.to_string()).to_string();
+        assert_eq!(
+            ScheduleConfigError::redacted_text(&text),
+            "invalid cron expression"
+        );
+        let freshness = ScheduleConfigError::FreshnessNoBudget.to_string();
+        assert_eq!(ScheduleConfigError::redacted_text(&freshness), freshness);
     }
 }

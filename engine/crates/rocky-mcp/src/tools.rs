@@ -2153,7 +2153,7 @@ const MCP_PLANNED_FIRES_CAP: usize = 48;
 
 /// Cut each pipeline's `planned_fires` in a serialized schedule snapshot to
 /// `cap` entries. A cut list gets `planned_fires_truncated: true` and
-/// `planned_fires_total` (the uncut count), so the cut is never silent. A
+/// `planned_fires_total` (the count before this cut), so the cut is never silent. A
 /// list at or under `cap` is left as it is, with neither field.
 ///
 /// Errors when the snapshot has no `pipelines` array or a pipeline entry is
@@ -5901,8 +5901,9 @@ impl RockyMcpServer {
          pipeline, not a future promise. `planned_fires` lists a cron pipeline's first cron \
          slots in the next 24 hours (left out when paused). This tool keeps at most 48 per \
          pipeline: a longer list is cut, and `planned_fires_truncated: true` and \
-         `planned_fires_total` (the uncut count) say so; GET /api/v1/schedule has the full \
-         list. Slots missed between ticks follow the pipeline's `catchup` setting. Also reports the webhook demands that are waiting in \
+         `planned_fires_total` (the count before this cut; the engine lists at most 1440 slots) \
+         say so; GET /api/v1/schedule has the engine's list. Slots missed between ticks follow \
+         the pipeline's `catchup` setting. Also reports the webhook demands that are waiting in \
          the spool and not yet claimed by a tick, under `spool` (the same reader as GET \
          /api/v1/schedule/spool): `spool.counts.pending` above zero while ticks have stopped \
          means demand is piling up. An unreadable spool is an error, never an empty list. \
