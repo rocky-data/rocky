@@ -2179,7 +2179,7 @@ pub(crate) async fn publish_gate_rows(
             plan_id,
             rows = count,
             reason,
-            "policy decision rows of a run that exited early were not published to the remote state: this \
+            "policy decision rows of a run that exited without uploading them were not published to the remote state: this \
              run's state upload is suppressed. The next state download drops them"
         );
         return;
@@ -2205,7 +2205,7 @@ pub(crate) async fn publish_gate_rows(
         plan_id,
         rows = count,
         error = %format!("{e:#}"),
-        "policy decision rows of a run that exited early were not published to the remote state. The next \
+        "policy decision rows of a run that exited without uploading them were not published to the remote state. The next \
          state download drops them"
     );
     // A failed seam leaves the remote copy in the local file, without these
