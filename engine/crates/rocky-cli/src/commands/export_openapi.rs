@@ -2106,7 +2106,7 @@ fn route_table() -> Vec<Route> {
             tag: "schedule",
             summary: "Scheduler status",
             description: "A read-only scheduler snapshot: what is scheduled, each pipeline's \
-                 cursors, throttle and in-flight claims, the projected next fire, and the \
+                 cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the \
                  tick-lock state. Reports stored state rather than evaluating demand, so it \
                  is side-effect free. A `next_fire_at` in the past means overdue, and a \
                  `tick_lock.state` of `free` is the normal state between ticks.",

@@ -24687,6 +24687,14 @@
             "description": "The pipeline name.",
             "type": "string"
           },
+          "planned_fires": {
+            "description": "The cron slots in the next 24 hours after `now`, oldest first.\n\nA slot is a time the cron expression matches. Slots missed between two ticks follow the pipeline's `catchup` setting: `latest` runs one of them and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet, and for a paused pipeline (it does not fire until resumed). At most 1440 entries, so a cron with a seconds field can list fewer than 24 hours.",
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "throttle": {
             "anyOf": [
               {
@@ -32919,7 +32927,7 @@
     },
     "/api/v1/schedule": {
       "get": {
-        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
+        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
         "operationId": "getScheduleStatus",
         "responses": {
           "200": {
