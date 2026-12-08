@@ -300,8 +300,10 @@ It is an error when all of these are true. Otherwise it is the warning
 `W069` or `W070`:
 
 - The expression is in a place where `E068` is an error.
-- The source schema is a seed, was read live, or is a schema-cache entry
-  younger than `[cache.schemas] trusted_max_age_seconds`.
+- The source schema is a seed or was read live. A schema-cache entry always
+  gives the warning, even when it is younger than `[cache.schemas]
+  trusted_max_age_seconds`. The cache does not record which catalog or
+  warehouse an entry came from, so it may describe another table.
 - No statement in `data/seed.sql` starts with `SET`, `PRAGMA`, `USE`,
   `EXPLAIN`, `IMPORT` or `ATTACH`. `rocky test` and `rocky ci` run the models
   in the seed's DuckDB session, and these can change the types or the tables

@@ -406,7 +406,9 @@ fn only_a_bound_call_over_a_current_schema_is_an_error() {
     for (origin, suffix) in [
         (SourceSchemaOrigin::Seed, "E"),
         (SourceSchemaOrigin::Live, "E"),
-        (cached(true), "E"),
+        // A cache entry is not tied to one catalog or warehouse, so even a
+        // trusted one only warns (#2954).
+        (cached(true), "W"),
         (cached(false), "W"),
     ] {
         for (sql, code) in [

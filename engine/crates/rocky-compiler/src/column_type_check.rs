@@ -34,10 +34,14 @@
 //! # Severity
 //!
 //! An error when DuckDB is shown to bind the expression
-//! ([`crate::set_operation::bound_exprs`]) and the source schema is a seed, a
-//! live read or a schema-cache entry within `[cache.schemas]
-//! trusted_max_age_seconds`. Otherwise a warning. Not bound includes every
-//! CTE body, every ephemeral model, and an argument of another call.
+//! ([`crate::set_operation::bound_exprs`]) and the source schema is a seed or
+//! a live read. Otherwise a warning. Not bound includes every CTE body, every
+//! ephemeral model, and an argument of another call.
+//!
+//! A schema-cache entry always gives a warning, even inside `[cache.schemas]
+//! trusted_max_age_seconds`. The cache drops the catalog from its key and does
+//! not record the warehouse that wrote the entry. So an entry may describe a
+//! table in another catalog or warehouse than the one the model reads (#2954).
 //!
 //! It is also a warning when the seed's text has a statement that may change
 //! the DuckDB session ([`SeedFunctions::session_change`]). `SET
@@ -155,7 +159,9 @@ impl<'a> Sources<'a> {
             let (current, seed) = match origin {
                 SourceSchemaOrigin::Seed => (true, true),
                 SourceSchemaOrigin::Live => (true, false),
-                SourceSchemaOrigin::Cache { trusted, .. } => (*trusted, false),
+                // Never current: the entry is not tied to one catalog or
+                // warehouse (#2954).
+                SourceSchemaOrigin::Cache { .. } => (false, false),
             };
             let origin = Origin { current, seed };
             let lower = key.to_lowercase();
