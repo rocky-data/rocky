@@ -1741,6 +1741,12 @@ fn plan_preview_output_for_pipeline(
     Ok(output)
 }
 
+/// Added to an `E012` that refuses a `--dag` plan, which describes no sources
+/// (#2896).
+const DAG_E012_HINT: &str = " (a `--dag` plan does not describe external sources; \
+     `rocky run --dag` describes them and accepts this contract if the source \
+     enforces NOT NULL)";
+
 /// The compile errors that stop a run plan from being persisted.
 ///
 /// A consumer record problem (`E060`) is about a dashboard's `depends_on`, not
@@ -1832,8 +1838,9 @@ async fn build_and_persist_run_plan(
     //
     // A `--dag` plan is not described: its units run on their own pipelines'
     // warehouses, not on `warehouse`, so a describe here could read the wrong
-    // table. An agent's apply refuses a `--dag` plan, and a person's apply
-    // describes at run time.
+    // table. So a `--dag` plan refuses an `E012` that `rocky run --dag` can
+    // clear by describing the source (#2896); the refusal says so
+    // (`DAG_E012_HINT`). An agent's apply refuses a `--dag` plan anyway.
     //
     // An `E012` (`nullable = false` on a nullable column) the compile over the
     // described sources does not reproduce is dropped, as in `rocky run`. The
@@ -1851,14 +1858,7 @@ async fn build_and_persist_run_plan(
         )
         .await
     };
-    if !described.is_empty() {
-        let mut typed_config = config.clone();
-        typed_config.source_schemas.extend(described.clone());
-        if let Ok(typed) = compile::compile(&typed_config) {
-            super::run::drop_nullability_errors_the_describe_resolves(&mut result, &typed);
-            super::run::adopt_contract_type_errors(&mut result, typed);
-        }
-    }
+    super::run::settle_contracts_with_described_sources(&mut result, &config, &described);
 
     if result.project.models.is_empty() {
         // No models compiled — this is a replication-only project even
@@ -1885,7 +1885,17 @@ async fn build_and_persist_run_plan(
             }
         }
     }
-    let refused = run_plan_refusals(&result.diagnostics, run_options.model.as_deref(), &needed);
+    let mut refused = run_plan_refusals(&result.diagnostics, run_options.model.as_deref(), &needed);
+    if run_options.dag {
+        for skipped in &mut refused {
+            if skipped
+                .reason
+                .starts_with(&format!("[{}]", rocky_compiler::diagnostic::E012))
+            {
+                skipped.reason.push_str(DAG_E012_HINT);
+            }
+        }
+    }
     if !refused.is_empty() {
         return Ok(Some(RunPlanBuild::Refused(refused)));
     }
