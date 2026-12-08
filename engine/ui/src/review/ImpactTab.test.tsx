@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CiDiffOutput } from "@rocky-types/ci_diff";
 import type { JobStatus } from "@rocky-types/job_status";
@@ -20,8 +20,6 @@ const DIFF: CiDiffOutput = {
       model_name: "orders",
       status: "modified",
       resolved_target: "main.silver.orders",
-      row_count_before: 1200,
-      row_count_after: 1250,
       column_changes: [
         { column_name: "total", change_type: "type_changed", old_type: "BIGINT", new_type: "INTEGER" },
         { column_name: "legacy_flag", change_type: "removed", old_type: "BOOLEAN" },
@@ -31,7 +29,6 @@ const DIFF: CiDiffOutput = {
       model_name: "customers",
       status: "added",
       resolved_target: "main.silver.customers",
-      row_count_after: 40,
       column_changes: [{ column_name: "id", change_type: "added", new_type: "BIGINT" }],
     },
     { model_name: "orders", status: "modified", resolved_target: "main.gold.orders" },
@@ -50,6 +47,7 @@ const DIFF: CiDiffOutput = {
       },
     },
     { severity: "warning", change: { kind: "column_dropped", model: "orders", column: "legacy_flag", data_type: "BOOLEAN" } },
+    { severity: "info", change: { kind: "sql_body_changed", model: "customers" } },
   ],
   incomplete_lineage: [{ model: "orders", gaps: ["natural_join"] }],
 };
@@ -124,7 +122,7 @@ describe("ImpactTab", () => {
     expect(toAct.textContent).toContain("natural join");
 
     expect(card("breaking").textContent).toContain("1");
-    expect(card("breaking").textContent).toContain("2 findings in all");
+    expect(card("breaking").textContent).toContain("1 warning, 1 for information");
     expect(card("models changed").textContent).toContain("3");
     expect(card("columns changed").textContent).toContain("3");
     expect(card("lineage gaps").textContent).toContain("1");
@@ -134,23 +132,67 @@ describe("ImpactTab", () => {
     expect(within(table).getByText("main.silver.orders")).toBeTruthy();
     expect(within(table).getByText("main.gold.orders")).toBeTruthy();
     expect(within(table).getByText("legacy_flag")).toBeTruthy();
-    // Row counts sit on the model row, once, not on each column row.
-    expect(within(table).getAllByText(/^rows/)).toHaveLength(3);
-    expect(table.textContent).toContain("1,200 → 1,250");
-    // An added model has no rows before: a dash with the reason.
-    expect(within(table).getByRole("img", { name: /The model is new: no rows before/ })).toBeTruthy();
+    // `ci-diff` never counts rows, so the table has no row-count cell.
+    expect(table.textContent).not.toMatch(/\brows\b/);
     expect(within(table).getByRole("img", { name: /The column is new/ })).toBeTruthy();
+    // Both sides compiled (findings came back): an empty list is no change.
+    expect(table.textContent).toContain("no column change");
+    expect(table.textContent).not.toContain("or a side did not compile");
 
     const compared = screen.getByRole("region", { name: "What was compared" });
     expect(compared.textContent).toContain("merge base 0123456789ab");
   });
 
   it("never counts an unread section as zero", async () => {
-    await runDiff(client({ ...DIFF, breaking_findings: undefined, incomplete_lineage: null }));
+    // What `ci-diff` sends when the last commit does not compile: no findings,
+    // no lineage list, and every column list empty (so absent).
+    const uncompiled: CiDiffOutput = {
+      ...DIFF,
+      breaking_findings: undefined,
+      incomplete_lineage: null,
+      models: DIFF.models.map((model) => ({ ...model, column_changes: undefined })),
+    };
+    await runDiff(client(uncompiled));
     expect(within(card("breaking")).getByRole("img", { name: /does not say whether none exist/ })).toBeTruthy();
     expect(within(card("lineage gaps")).getByRole("img", { name: /did not compile/ })).toBeTruthy();
-    expect(card("breaking").textContent).not.toMatch(/\b0\b/);
+    expect(within(card("columns changed")).getByRole("img", { name: /no column was compared/ })).toBeTruthy();
+    for (const label of ["breaking", "columns changed", "lineage gaps"]) {
+      expect(card(label).textContent, label).not.toMatch(/\b0\b/);
+    }
+    const table = screen.getByRole("table");
+    expect(table.textContent).not.toContain("no column change");
+    expect(within(table).getAllByText(/columns not compared/)).toHaveLength(3);
+    expect(screen.getByRole("status").textContent).toContain("whether any change breaks is not known");
     expect(screen.queryByRole("region", { name: "To act on" })).toBeNull();
+  });
+
+  it("says column counts may be incomplete when no finding came back", async () => {
+    await runDiff(
+      client({
+        ...DIFF,
+        breaking_findings: undefined,
+        incomplete_lineage: [],
+        models: [{ model_name: "orders", status: "modified", resolved_target: "main.silver.orders" }],
+      }),
+    );
+    expect(card("columns changed").textContent).toContain("may be incomplete");
+    expect(screen.getByRole("table").textContent).toContain("no column change found (or a side did not compile)");
+  });
+
+  it("lists only breaking and warning findings to act on; info is only counted", async () => {
+    await runDiff(client());
+    const toAct = screen.getByRole("region", { name: "To act on" });
+    expect(within(toAct).getAllByRole("listitem").length).toBeGreaterThan(0);
+    expect(toAct.textContent).not.toContain("sql body changed");
+    expect(toAct.textContent).not.toMatch(/\binfo\b/);
+    cleanup();
+    const onlyInfo = client({ ...DIFF, incomplete_lineage: [], breaking_findings: [DIFF.breaking_findings![2]] });
+    await runDiff(onlyInfo);
+    expect(screen.queryByRole("region", { name: "To act on" })).toBeNull();
+  });
+
+  it("shows the flags the job passes in the terminal command", () => {
+    expect(diffCommand("main")).toBe("rocky ci-diff main --semantic --seed-from-head --output json");
   });
 
   it("counts an empty lineage list as zero gaps", async () => {

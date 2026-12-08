@@ -22,11 +22,12 @@ export const DEFAULT_BASE = "main";
 export const DIFF_JOB_LABEL = "Compare with base";
 
 /**
- * The terminal command that gives the same report. `--semantic` is always
- * passed, so the breaking-change classifier runs as it does from the page.
+ * The terminal command that gives the same report: the flags the diff job
+ * passes. `--semantic` runs the breaking-change classifier, and
+ * `--seed-from-head` reads `data/seed.sql` from the commit, not from disk.
  */
 export function diffCommand(base: string): string {
-  return `rocky ci-diff ${base === "" ? DEFAULT_BASE : base} --semantic --output json`;
+  return `rocky ci-diff ${base === "" ? DEFAULT_BASE : base} --semantic --seed-from-head --output json`;
 }
 
 /** The `ci-diff` result a succeeded diff job carries, or `null` when it carries none. */
@@ -43,8 +44,50 @@ function modelKey(model: DiffResult, index: number): string {
   return model.resolved_target ?? `${model.model_name}#${index}`;
 }
 
+/**
+ * Whether the column lists can be read as complete. `ci-diff` leaves them
+ * empty when a side does not compile, so an empty list is not always "no
+ * column changed".
+ *
+ * - `unknown`: `incomplete_lineage` is null. The last commit (or, for a
+ *   removed model, the base) did not compile, so no column was compared.
+ * - `partial`: no breaking finding came back. Either none exist, or a side
+ *   did not compile; the report does not say which.
+ * - `read`: findings came back, so both sides compiled.
+ */
+export type ColumnRead =
+  | { kind: "unknown"; reason: string }
+  | { kind: "partial"; reason: string }
+  | { kind: "read" };
+
+export const COLUMNS_UNKNOWN_REASON =
+  "Not known: a side did not compile, so no column was compared.";
+export const COLUMNS_PARTIAL_REASON =
+  "May be incomplete: if a side did not compile, its columns were not compared. The report does not say whether one did.";
+
+export function columnRead(diff: CiDiffOutput): ColumnRead {
+  if (diff.incomplete_lineage === null || diff.incomplete_lineage === undefined) {
+    return { kind: "unknown", reason: COLUMNS_UNKNOWN_REASON };
+  }
+  if ((diff.breaking_findings ?? []).length === 0) {
+    return { kind: "partial", reason: COLUMNS_PARTIAL_REASON };
+  }
+  return { kind: "read" };
+}
+
+/** Findings a reader must act on: breaking and warning. `info` is only counted. */
+function actionable(diff: CiDiffOutput) {
+  return (diff.breaking_findings ?? []).filter((finding) => finding.severity !== "info");
+}
+
 function changedModels(diff: CiDiffOutput): DiffResult[] {
   return diff.models.filter((model) => model.status !== "unchanged");
+}
+
+function findingsSub(findings: NonNullable<CiDiffOutput["breaking_findings"]>): string {
+  const warnings = findings.filter((finding) => finding.severity === "warning").length;
+  const info = findings.filter((finding) => finding.severity === "info").length;
+  return `${warnings} ${warnings === 1 ? "warning" : "warnings"}, ${info} for information`;
 }
 
 function columnCount(diff: CiDiffOutput): number {
@@ -135,13 +178,15 @@ function StatusSentence({ result, ran }: { result: CiDiffOutput | null; ran: boo
     text = ran ? "The diff ran, but its report could not be read." : "Not compared yet. Compare with a base branch to see what this project's last commit changes.";
   } else {
     const changed = changedModels(result).length;
-    const breaking = (result.breaking_findings ?? []).filter((finding) => finding.severity === "breaking").length;
-    const what =
-      changed === 0
-        ? "changes no model"
-        : `changes ${changed} ${changed === 1 ? "model" : "models"}${
-            breaking > 0 ? `, with ${breaking} breaking ${breaking === 1 ? "change" : "changes"}` : ""
-          }`;
+    const findings = result.breaking_findings ?? [];
+    const breaking = findings.filter((finding) => finding.severity === "breaking").length;
+    const breakingWords =
+      findings.length === 0
+        ? "; whether any change breaks is not known"
+        : breaking > 0
+          ? `, with ${breaking} breaking ${breaking === 1 ? "change" : "changes"}`
+          : ", with no breaking change";
+    const what = changed === 0 ? "changes no model" : `changes ${changed} ${changed === 1 ? "model" : "models"}${breakingWords}`;
     text = `Compared with ${result.base_ref}, ${headWords(result)} ${what}.`;
   }
   return (
@@ -153,25 +198,25 @@ function StatusSentence({ result, ran }: { result: CiDiffOutput | null; ran: boo
 
 function DiffReport({ diff }: { diff: CiDiffOutput }) {
   const findings = diff.breaking_findings ?? [];
+  const toAct = actionable(diff);
   const gaps = diff.incomplete_lineage;
   const changed = changedModels(diff);
+  const columns = columnRead(diff);
   return (
     <>
-      {(findings.length > 0 || (gaps !== null && gaps !== undefined && gaps.length > 0)) && (
+      {(toAct.length > 0 || (gaps !== null && gaps !== undefined && gaps.length > 0)) && (
         <section aria-label="To act on" className="space-y-3 rounded-lg border border-line bg-surface p-5">
           <h3 className="text-base font-semibold text-ink">To act on</h3>
-          {findings.length > 0 && (
+          {toAct.length > 0 && (
             <ul aria-label="Breaking-change findings" className="divide-y divide-divider">
-              {findings.map((finding, index) => (
+              {toAct.map((finding, index) => (
                 // Findings carry no id; the list is replaced whole on each run.
                 <li key={index} className="flex items-baseline gap-3 py-2 text-sm first:pt-0 last:pb-0">
                   <span
                     className={`shrink-0 rounded-md px-1.5 py-0.5 text-xs font-semibold first-letter:uppercase ${
                       finding.severity === "breaking"
                         ? "bg-fail-soft text-fail-ink"
-                        : finding.severity === "warning"
-                          ? "bg-warn-soft text-warn-ink"
-                          : "bg-surface-2 text-ink-2"
+                        : "bg-warn-soft text-warn-ink"
                     }`}
                   >
                     {finding.severity}
@@ -212,20 +257,24 @@ function DiffReport({ diff }: { diff: CiDiffOutput }) {
               <Missing reason="No finding was reported. The diff does not say whether none exist or a side did not compile." />
             )
           }
-          sub={findings.length > 0 ? `${findings.length} findings in all` : "not known"}
+          sub={findings.length > 0 ? findingsSub(findings) : "not known"}
         />
         <StatusCard
           label="models changed"
           value={changed.length}
           sub={`${diff.summary.added} added, ${diff.summary.modified} modified, ${diff.summary.removed} removed`}
         />
-        <StatusCard label="columns changed" value={columnCount(diff)} />
+        <StatusCard
+          label="columns changed"
+          value={columns.kind === "unknown" ? <Missing reason={columns.reason} /> : columnCount(diff)}
+          sub={columns.kind === "unknown" ? "not known" : columns.kind === "partial" ? "may be incomplete" : undefined}
+        />
         <StatusCard
           label="lineage gaps"
           tone={gaps !== null && gaps !== undefined && gaps.length > 0 ? "warn" : "muted"}
           value={
             gaps === null || gaps === undefined ? (
-              <Missing reason="Not known: models changed but the last commit did not compile." />
+              <Missing reason="Not known: the last commit did not compile (or, for a removed model, the base did not)." />
             ) : (
               gaps.length
             )
@@ -234,7 +283,7 @@ function DiffReport({ diff }: { diff: CiDiffOutput }) {
         />
       </section>
 
-      <ColumnTable models={changed} />
+      <ColumnTable models={changed} read={columns} />
 
       <section aria-label="What was compared" className="space-y-2 rounded-lg border border-line bg-surface p-5">
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm">
@@ -256,12 +305,11 @@ function DiffReport({ diff }: { diff: CiDiffOutput }) {
   );
 }
 
-function rowCount(value: number | null | undefined, reason: string) {
-  return value === null || value === undefined ? <Missing reason={reason} /> : value.toLocaleString("en-US");
-}
-
-/** Changed columns, grouped by model. Row counts belong to the model, so they sit on its row. */
-function ColumnTable({ models }: { models: DiffResult[] }) {
+/**
+ * Changed columns, grouped by model. Row counts are not shown: `ci-diff`
+ * reads no data, so it never fills them.
+ */
+function ColumnTable({ models, read }: { models: DiffResult[]; read: ColumnRead }) {
   if (models.length === 0) {
     return <p className="text-sm text-muted">No model changed, so no column changed.</p>;
   }
@@ -284,18 +332,23 @@ function ColumnTable({ models }: { models: DiffResult[] }) {
                 <td className={`${TABLE.td} font-mono font-medium text-ink`} colSpan={2}>
                   {model.resolved_target ?? model.model_name}
                 </td>
-                <td className={`${TABLE.td} text-ink-2`}>model {model.status}</td>
-                <td className={`${TABLE.td} text-ink-2`}>
-                  rows {rowCount(model.row_count_before, model.status === "added" ? "The model is new: no rows before." : "Not counted on the base side.")}
-                  {" → "}
-                  {rowCount(model.row_count_after, model.status === "removed" ? "The model is removed: no rows after." : "Not counted on the compared side.")}
+                <td className={`${TABLE.td} text-ink-2`} colSpan={2}>
+                  model {model.status}
                 </td>
               </tr>
               {columns.length === 0 ? (
                 <tr className={TABLE.row}>
                   <td className={TABLE.td} />
                   <td className={`${TABLE.td} text-muted`} colSpan={3}>
-                    no column changes
+                    {read.kind === "unknown" ? (
+                      <>
+                        <Missing reason={read.reason} /> columns not compared
+                      </>
+                    ) : read.kind === "partial" ? (
+                      "no column change found (or a side did not compile)"
+                    ) : (
+                      "no column change"
+                    )}
                   </td>
                 </tr>
               ) : (
