@@ -353,9 +353,13 @@ fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
 }
 
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
-    // A refused append (#2902) wrote nothing, but a retry would refuse again,
-    // and a person must check the target first: same class as an unknown write.
-    if err.is::<CopyWriteOutcomeUnknown>() || err.is::<AppendUnconfirmed>() {
+    // A refused append (#2902) or unrecorded swap (#2919) wrote nothing, but a
+    // retry would refuse again, and a person must check the target first: same
+    // class as an unknown write.
+    if err.is::<CopyWriteOutcomeUnknown>()
+        || err.is::<AppendUnconfirmed>()
+        || err.is::<UnrecordedSwap>()
+    {
         return CopyErrorClass {
             failure_kind: FailureKind::Unknown,
             cooldown_seconds: None,
@@ -57714,6 +57718,31 @@ timestamp_column = "ts"
 
         assert!(entry.may_still_run, "{}", entry.error);
         assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+    }
+
+    /// #2919: a refused unrecorded swap is not run again in-run. The retry
+    /// would refuse again, and a person must check both tables first.
+    #[test]
+    fn an_unrecorded_swap_refusal_is_not_auto_retried() {
+        use chrono::TimeZone;
+        let at = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        let error = anyhow::Error::new(UnrecordedSwap {
+            target: "memory.tgt.events".into(),
+            backup: "memory.tgt.events__rocky_old".into(),
+            target_max: at + chrono::Duration::hours(1),
+            watermark: at,
+        })
+        .context("table memory.tgt.events");
+        let class = classify_table_error(&error);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = format!("{error:#}");
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        assert!(entry.may_still_run, "{}", entry.error);
         assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
     }
 
