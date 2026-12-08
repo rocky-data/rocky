@@ -2106,7 +2106,7 @@ fn route_table() -> Vec<Route> {
             tag: "schedule",
             summary: "Scheduler status",
             description: "A read-only scheduler snapshot: what is scheduled, each pipeline's \
-                 cursors, throttle and in-flight claims, the projected next fire, and the \
+                 cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the \
                  tick-lock state. Reports stored state rather than evaluating demand, so it \
                  is side-effect free. A `next_fire_at` in the past means overdue, and a \
                  `tick_lock.state` of `free` is the normal state between ticks.",
@@ -2230,8 +2230,8 @@ fn route_table() -> Vec<Route> {
                  list as exhaustive: `not_consulted` means no `[policy]` block, so nothing \
                  is enforced; `local_mirror` means a remote `[state]` backend whose \
                  authoritative ledger this read-only route does not download, so another \
-                 pod's freeze can be missing while an apply still denies. A missing \
-                 `rocky.toml` is the default posture. A source that exists but cannot be \
+                 pod's freeze can be missing while an apply still denies, and a rule's \
+                 `autonomy_budget.used` is left out. A missing `rocky.toml` is the default posture. A source that exists but cannot be \
                  read is a `500`, never an empty list. The same bytes as \
                  `rocky policy show --output json`.",
             path_params: &[],

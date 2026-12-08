@@ -16717,6 +16717,15 @@
             "minimum": 0.0,
             "type": "integer"
           },
+          "used": {
+            "description": "Verify-after failures this rule has burned inside `window`, counted by the evaluator's own counter. The budget is exhausted when `used` reaches `failures`. Absent when `window` does not parse (the evaluator never trips such a budget), and absent when the ledger source is `local_mirror`: a mirror of a remote ledger can be missing or stale, so any count from it could be too low.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "window": {
             "type": "string"
           }
@@ -24678,6 +24687,14 @@
             "description": "The pipeline name.",
             "type": "string"
           },
+          "planned_fires": {
+            "description": "The cron slots in the next 24 hours after `now`, oldest first.\n\nA slot is a time the cron expression matches. Slots missed between two ticks follow the pipeline's `catchup` setting: `latest` runs one of them and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet, and for a paused pipeline (it does not fire until resumed). At most 1440 entries, so a cron with a seconds field can list fewer than 24 hours.",
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "throttle": {
             "anyOf": [
               {
@@ -32069,7 +32086,7 @@
     },
     "/api/v1/policy": {
       "get": {
-        "description": "The `[policy]` rules in file order with their positional ids (the `matched_rule` that `policy check` reports), the default agent effect, and the freezes in force that this read could see, from the decision ledger and the durable freeze markers. Read `freeze_sources` before treating the list as exhaustive: `not_consulted` means no `[policy]` block, so nothing is enforced; `local_mirror` means a remote `[state]` backend whose authoritative ledger this read-only route does not download, so another pod's freeze can be missing while an apply still denies. A missing `rocky.toml` is the default posture. A source that exists but cannot be read is a `500`, never an empty list. The same bytes as `rocky policy show --output json`.",
+        "description": "The `[policy]` rules in file order with their positional ids (the `matched_rule` that `policy check` reports), the default agent effect, and the freezes in force that this read could see, from the decision ledger and the durable freeze markers. Read `freeze_sources` before treating the list as exhaustive: `not_consulted` means no `[policy]` block, so nothing is enforced; `local_mirror` means a remote `[state]` backend whose authoritative ledger this read-only route does not download, so another pod's freeze can be missing while an apply still denies, and a rule's `autonomy_budget.used` is left out. A missing `rocky.toml` is the default posture. A source that exists but cannot be read is a `500`, never an empty list. The same bytes as `rocky policy show --output json`.",
         "operationId": "getPolicy",
         "responses": {
           "200": {
@@ -32910,7 +32927,7 @@
     },
     "/api/v1/schedule": {
       "get": {
-        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
+        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
         "operationId": "getScheduleStatus",
         "responses": {
           "200": {
