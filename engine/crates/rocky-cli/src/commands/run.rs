@@ -14694,8 +14694,11 @@ async fn execute_models_phase(
     // warehouse is touched, so a failure that follows is explained. W075 (a
     // `unique_key` that can be NULL) is logged too when the schema cache gives
     // this compile the key's type: the run's MERGE inserts NULL-key rows again.
+    // W024 (a time_interval window filter not on time_column) is logged too:
+    // the run's partition delete misses rows the model emits outside it.
     for d in compile_result.diagnostics.iter().filter(|d| {
-        d.code.as_ref() == rocky_compiler::diagnostic::W041
+        d.code.as_ref() == rocky_compiler::diagnostic::W024
+            || d.code.as_ref() == rocky_compiler::diagnostic::W041
             || d.code.as_ref() == rocky_compiler::diagnostic::W045
             || d.code.as_ref() == rocky_compiler::diagnostic::W075
     }) {
