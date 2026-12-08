@@ -476,22 +476,26 @@ jobs:
       # A fresh .venv first: run-all-duckdb.sh above may have made one from
       # the unhashed requirements.txt. REQUIRE_DLT=1 makes a failed install a
       # failure, not a skip. Then `rocky connector test` replays its spec.
+      # uv supplies Python 3.12 for the two hash-pinned venvs below. Placed
+      # after the POC smoke tests so run-all-duckdb.sh runs as before.
+      - name: Install uv (Python 3.12 for the hash-pinned locks)
+        if: ${{ !cancelled() }}
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: dlt connector shim (real dlt, hash-pinned)
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}/examples/playground/pocs/07-adapters/10-dlt-connector-shim
         timeout-minutes: 10
         env:
           REQUIRE_DLT: "1"
-        # requirements.lock is compiled for Python 3.12 on Linux x86_64.
-        # Known risk: when ubuntu-latest moves to an image with another Python,
-        # the version check below fails every week until the lock is
-        # recompiled for that Python. That is the intended failure. There is no
-        # setup-python step: a new action pin needs the allow-list first.
+        # requirements.lock is compiled for Python 3.12 on Linux x86_64. The
+        # runner image's own Python moves (3.14 since November 2026), so uv
+        # (from the step above) makes the venv with Python 3.12, and the check
+        # below fails if the venv has any other Python.
         run: |
           set -euo pipefail
-          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), "requirements.lock is for Python 3.12, not " + sys.version'
           rm -rf .venv
-          python3 -m venv .venv
+          uv venv --quiet --seed --python 3.12 .venv
+          .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 12), "requirements.lock is for Python 3.12, not " + sys.version'
           .venv/bin/python -m pip install --quiet --require-hashes --no-deps -r requirements.lock
           # Fail here if the hashed install is not enough, so run.sh never
           # falls back to installing the unhashed requirements.txt.
@@ -503,13 +507,9 @@ jobs:
       # manifest run through airbyte-cdk against a local stub. PR CI cannot
       # run it: it needs airbyte-cdk from PyPI. Every package comes from
       # cdk/requirements.lock, the whole dependency tree pinned by hash.
-      # The lock is compiled for Python 3.12 on Linux x86_64, so the step
-      # checks for 3.12 first. REQUIRE_AIRBYTE_CDK=1 makes a missing install
-      # a failure, not a skip.
-      # Known risk: when ubuntu-latest moves to an image with another Python,
-      # this assert fails every week until cdk/requirements.lock is
-      # recompiled for that Python. That is the intended failure. There is no
-      # setup-python step: a new action pin needs the allow-list first.
+      # The lock is compiled for Python 3.12 on Linux x86_64, so uv makes
+      # the venv with Python 3.12 and the step checks the venv's version.
+      # REQUIRE_AIRBYTE_CDK=1 makes a missing install a failure, not a skip.
       - name: Airbyte connector shim, manifest mode (real airbyte-cdk, hash-pinned)
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}/examples/playground/pocs/07-adapters/11-airbyte-connector-shim
@@ -518,9 +518,9 @@ jobs:
           REQUIRE_AIRBYTE_CDK: "1"
         run: |
           set -euo pipefail
-          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), "cdk/requirements.lock is for Python 3.12, not " + sys.version'
           rm -rf cdk/.venv
-          python3 -m venv cdk/.venv
+          uv venv --quiet --seed --python 3.12 cdk/.venv
+          cdk/.venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 12), "cdk/requirements.lock is for Python 3.12, not " + sys.version'
           cdk/.venv/bin/python -m pip install --quiet --require-hashes --no-deps -r cdk/requirements.lock
           cdk/.venv/bin/python -m pip check
           bash run-cdk.sh
