@@ -60,7 +60,7 @@ pub enum ScheduleStatusError {
     /// answering `200` with an empty pipeline list would claim "nothing is
     /// scheduled" when the truth is "we cannot tell".
     #[error("{0}")]
-    ConfigInvalid(String),
+    ConfigInvalid(rocky_core::config::ConfigError),
 
     /// The state store could not be opened or read. Distinct from
     /// `ConfigInvalid` because a locked store is retryable.
@@ -83,8 +83,7 @@ pub fn schedule_status_output(
     rocky_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<ScheduleStatusOutput, ScheduleStatusError> {
-    let config = load_rocky_config(config_path)
-        .map_err(|e| ScheduleStatusError::ConfigInvalid(e.to_string()))?;
+    let config = load_rocky_config(config_path).map_err(ScheduleStatusError::ConfigInvalid)?;
 
     let tick_lock = probe_lock(rocky_dir);
 
