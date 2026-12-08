@@ -26,6 +26,7 @@ import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
 import { modelFromSearch, navigateTo, pathForLane, useSegments } from "../router";
 import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab";
+import { MaintenanceTab, type GcLoader, type RetentionLoader } from "./MaintenanceTab";
 import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
@@ -76,14 +77,21 @@ export const COMPILE_RECHECK_MS = 5_000;
 export const PROJECT_TABS = [
   { id: "overview", label: "Overview", path: pathForLane("estate") },
   { id: "problems", label: "Problems", path: pathForLane("estate", "problems") },
+  { id: "maintenance", label: "Maintenance", path: pathForLane("estate", "maintenance") },
 ] as const;
 
-/** `/ui/estate/problems` is Problems; the bare lane, or any other segment, is Overview. */
-export function projectTabFromSegment(segment: string | null): "overview" | "problems" {
-  return segment === "problems" ? "problems" : "overview";
+export type ProjectTab = (typeof PROJECT_TABS)[number]["id"];
+
+/**
+ * `/ui/estate/problems` is Problems, `/ui/estate/maintenance` is Maintenance;
+ * the bare lane, or any other segment, is Overview.
+ */
+export function projectTabFromSegment(segment: string | null): ProjectTab {
+  if (segment === "problems" || segment === "maintenance") return segment;
+  return "overview";
 }
 
-function ProjectTabs({ tab }: { tab: "overview" | "problems" }) {
+function ProjectTabs({ tab }: { tab: ProjectTab }) {
   return (
     <nav aria-label="Project screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
       {PROJECT_TABS.map((entry) => (
@@ -110,15 +118,25 @@ function ProjectTabs({ tab }: { tab: "overview" | "problems" }) {
 }
 
 /**
- * Project: the Overview (the DAG, the runs list, the schedule status) and
- * Problems (compile diagnostics and lint findings). Each tab is mounted only
- * while it is open, so Problems reads its routes on its tab, once.
+ * Project: the Overview (the DAG, the runs list, the schedule status),
+ * Problems (compile diagnostics and lint findings) and Maintenance (retention
+ * and reclaimable ledger artifacts). Each tab is mounted only while it is
+ * open, so Problems and Maintenance read their routes on their tab, once.
  */
 export function EstateScreen({
   loadCompile,
   loadLint,
+  loadRetention,
+  loadRetentionDrift,
+  loadGc,
   ...overview
-}: Parameters<typeof EstateOverview>[0] & { loadCompile?: CompileLoader; loadLint?: LintLoader }) {
+}: Parameters<typeof EstateOverview>[0] & {
+  loadCompile?: CompileLoader;
+  loadLint?: LintLoader;
+  loadRetention?: RetentionLoader;
+  loadRetentionDrift?: RetentionLoader;
+  loadGc?: GcLoader;
+}) {
   const segments = useSegments();
   // Only the estate lane has these tabs: `/ui/nope/problems` is the estate by
   // the lane rule, and it is Overview.
@@ -129,6 +147,20 @@ export function EstateScreen({
         <ScreenHeader title="Project" detail="What the compiler and the linter found in its models." />
         <ProjectTabs tab={tab} />
         <ProblemsTab loadCompile={loadCompile} loadLint={loadLint} />
+      </div>
+    );
+  }
+  if (tab === "maintenance") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="Retention, and the ledger artifacts that could be reclaimed." />
+        <ProjectTabs tab={tab} />
+        <MaintenanceTab
+          loadRetention={loadRetention}
+          loadRetentionDrift={loadRetentionDrift}
+          loadGc={loadGc}
+          now={overview.now}
+        />
       </div>
     );
   }

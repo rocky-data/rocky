@@ -560,6 +560,7 @@ describe("App", () => {
   it.each([
     ["/ui/estate", "Overview"],
     ["/ui/estate/problems", "Problems"],
+    ["/ui/estate/maintenance", "Maintenance"],
     ["/ui/nope/problems", "Overview"],
   ])("marks exactly one current page on the real Project screen at %s", (path, page) => {
     // The real Project screen, not a stub: its own tab bar and the sidebar
@@ -572,6 +573,9 @@ describe("App", () => {
         refreshMs={0}
         loadCompile={down}
         loadLint={down}
+        loadRetention={down}
+        loadRetentionDrift={down}
+        loadGc={down}
       />
     );
     render(<App fetchMeta={readyMeta} {...slots} estate={estate} />);
