@@ -29,9 +29,9 @@ use crate::unity_catalog_client::UnityCatalogClient;
 /// [`DatabricksWarehouseAdapter::with_catalog_client`] to route read-side
 /// catalog operations (today: [`WarehouseAdapter::describe_table`] and
 /// [`WarehouseAdapter::list_tables`]) through Unity's REST surface instead
-/// of `DESCRIBE TABLE` / `information_schema` SQL. The SQL path remains the
-/// default and the fallback whenever the REST attempt returns
-/// [`CatalogError::UnsupportedOperation`] or [`CatalogError::Transport`].
+/// of `DESCRIBE TABLE` / `information_schema` SQL. The registry wires one in
+/// for every Databricks adapter. REST only adds information: any REST error,
+/// an empty catalog, or an empty answer falls back to the SQL path.
 pub struct DatabricksWarehouseAdapter {
     connector: DatabricksConnector,
     dialect: DatabricksSqlDialect,
@@ -54,12 +54,10 @@ impl DatabricksWarehouseAdapter {
     ///
     /// When set, [`WarehouseAdapter::describe_table`] and
     /// [`WarehouseAdapter::list_tables`] try the Unity REST path first and
-    /// fall back to the existing SQL path on
-    /// [`CatalogError::UnsupportedOperation`] or
-    /// [`CatalogError::Transport`]. Any other catalog error (auth,
-    /// permission, table-not-found, malformed response) is surfaced as
-    /// [`AdapterError`] without falling through, so credential or shape
-    /// problems on the REST side aren't silently masked.
+    /// fall back to the SQL path on every REST error, on an empty catalog
+    /// name and on an empty answer. The SQL path owns the error
+    /// classification callers rely on: a REST auth or permission error must
+    /// not reach an existence probe, which would read it as "table absent".
     #[must_use]
     pub fn with_catalog_client(mut self, client: UnityCatalogClient) -> Self {
         self.catalog_client = Some(client);
@@ -109,28 +107,6 @@ fn catalog_schema_to_column_info(schema: CatalogTableSchema) -> Vec<ColumnInfo> 
             nullable: c.nullable,
         })
         .collect()
-}
-
-/// Whether a [`CatalogError`] should fall through to the SQL path.
-///
-/// Only [`CatalogError::UnsupportedOperation`] and
-/// [`CatalogError::Transport`] are recoverable here:
-///
-/// - `UnsupportedOperation` is the catalog telling us it doesn't serve this
-///   surface over REST (today: any catalog that wires a stub client).
-/// - `Transport` is a network / 5xx blip that the SQL path may navigate
-///   around (the SQL connector has its own retry layer).
-///
-/// All other variants — `AuthFailed`, `PermissionDenied`, `TableNotFound`,
-/// `NamespaceNotFound`, `InvalidResponse`, `CommitConflict` — are
-/// deterministic catalog answers we'd rather surface than mask by silently
-/// routing to SQL (e.g. a Unity-side auth misconfig should not look like a
-/// successful SQL describe).
-fn catalog_error_is_fallback(err: &CatalogError) -> bool {
-    matches!(
-        err,
-        CatalogError::UnsupportedOperation(_) | CatalogError::Transport(_)
-    )
 }
 
 fn promotion_queries(
@@ -451,21 +427,24 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
     }
 
     async fn describe_table(&self, table: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
-        // Try the Unity REST path first when a catalog client is wired —
-        // `GET /api/2.1/unity-catalog/tables/{full_name}` returns the column
-        // list directly without paying the latency of a `DESCRIBE TABLE`
-        // round-trip against the SQL warehouse. Fall back to the SQL path
-        // on `UnsupportedOperation` or `Transport` errors; everything else
-        // (auth, permission, table-not-found, invalid shape) surfaces as
-        // `AdapterError` to avoid masking real REST-side problems.
+        // Try the Unity REST path first when a catalog client is wired:
+        // `GET /api/2.1/unity-catalog/tables/{full_name}` keeps the declared
+        // nullability, which `DESCRIBE TABLE` does not. The REST path keeps
+        // NOT NULL only for a managed Delta table (`schema_from_table_info`);
+        // every other kind, and the whole SQL path, reports nullable.
         //
-        // Nullability: the REST path keeps NOT NULL only for a managed
-        // Delta table (`schema_from_table_info`); every other kind, and the
-        // whole SQL path, reports nullable.
-        if let Some(client) = &self.catalog_client {
+        // REST only adds information. Every REST error falls back to SQL,
+        // because the SQL path owns the error classification callers rely
+        // on: a REST auth error would come back unclassified, and an
+        // existence probe reads that as "table absent" (#2912). An empty
+        // catalog (a two-part source) and an empty column list also fall
+        // back: a caller treats `Ok(empty)` as "no such table".
+        if let Some(client) = &self.catalog_client
+            && !table.catalog.is_empty()
+        {
             let catalog_ref = ir_to_catalog_ref(table);
             match client.describe_table(&catalog_ref).await {
-                Ok(schema) => {
+                Ok(schema) if !schema.columns.is_empty() => {
                     debug!(
                         catalog = %table.catalog,
                         schema = %table.schema,
@@ -474,16 +453,23 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
                     );
                     return Ok(catalog_schema_to_column_info(schema));
                 }
-                Err(e) if catalog_error_is_fallback(&e) => {
+                Ok(_) => {
+                    debug!(
+                        catalog = %table.catalog,
+                        schema = %table.schema,
+                        table = %table.table,
+                        "describe_table REST path returned no columns; falling back to SQL"
+                    );
+                }
+                Err(e) => {
                     debug!(
                         catalog = %table.catalog,
                         schema = %table.schema,
                         table = %table.table,
                         error = %e,
-                        "describe_table REST path declined; falling back to SQL"
+                        "describe_table REST path failed; falling back to SQL"
                     );
                 }
-                Err(e) => return Err(AdapterError::new(e)),
             }
         }
 
@@ -496,15 +482,17 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
 
     async fn list_tables(&self, catalog: &str, schema: &str) -> AdapterResult<Vec<String>> {
         // Same shape as `describe_table`: try the Unity REST path first
-        // (`GET /api/2.1/unity-catalog/tables?catalog_name=X&schema_name=Y`),
-        // fall back on `UnsupportedOperation` or `Transport` only. The
-        // trait contract is "table names returned lowercase" so both paths
-        // post-process identically — REST returns Unity's as-stored
-        // identifiers and we lowercase before returning.
-        if let Some(client) = &self.catalog_client {
+        // (`GET /api/2.1/unity-catalog/tables?catalog_name=X&schema_name=Y`)
+        // and fall back to SQL on an empty catalog, an empty listing or any
+        // REST error. The trait contract is "table names returned
+        // lowercase" so both paths post-process identically: REST returns
+        // Unity's as-stored identifiers and we lowercase before returning.
+        if let Some(client) = &self.catalog_client
+            && !catalog.is_empty()
+        {
             let namespace = [catalog.to_string(), schema.to_string()];
             match client.list_tables(&namespace).await {
-                Ok(tables) => {
+                Ok(tables) if !tables.is_empty() => {
                     debug!(
                         catalog,
                         schema,
@@ -513,15 +501,20 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
                     );
                     return Ok(tables.into_iter().map(|t| t.name.to_lowercase()).collect());
                 }
-                Err(e) if catalog_error_is_fallback(&e) => {
+                Ok(_) => {
+                    debug!(
+                        catalog,
+                        schema, "list_tables REST path returned no tables; falling back to SQL"
+                    );
+                }
+                Err(e) => {
                     debug!(
                         catalog,
                         schema,
                         error = %e,
-                        "list_tables REST path declined; falling back to SQL"
+                        "list_tables REST path failed; falling back to SQL"
                     );
                 }
-                Err(e) => return Err(AdapterError::new(e)),
             }
         }
 
@@ -1065,37 +1058,6 @@ mod tests {
         assert_eq!(cols[1].name, "amount");
         assert_eq!(cols[1].data_type, "decimal(10,2)");
         assert!(cols[1].nullable);
-    }
-
-    #[test]
-    fn catalog_error_is_fallback_only_for_unsupported_and_transport() {
-        // Recoverable: caller should fall through to SQL.
-        assert!(catalog_error_is_fallback(
-            &CatalogError::UnsupportedOperation("nope")
-        ));
-        assert!(catalog_error_is_fallback(&CatalogError::Transport(
-            Box::new(std::io::Error::other("network blip"))
-        )));
-
-        // Non-recoverable: caller must surface as AdapterError.
-        assert!(!catalog_error_is_fallback(&CatalogError::AuthFailed(
-            "bad token".into()
-        )));
-        assert!(!catalog_error_is_fallback(&CatalogError::PermissionDenied(
-            "denied".into()
-        )));
-        assert!(!catalog_error_is_fallback(&CatalogError::TableNotFound(
-            "missing".into()
-        )));
-        assert!(!catalog_error_is_fallback(
-            &CatalogError::NamespaceNotFound("missing".into())
-        ));
-        assert!(!catalog_error_is_fallback(&CatalogError::InvalidResponse(
-            "bad json".into()
-        )));
-        assert!(!catalog_error_is_fallback(&CatalogError::CommitConflict(
-            "cas".into()
-        )));
     }
 
     #[test]

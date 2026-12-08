@@ -6,7 +6,9 @@
 //! through `DESCRIBE TABLE` / `information_schema` SQL via
 //! `DatabricksConnector`. With a wired client they try Unity's REST
 //! surface first (`GET /api/2.1/unity-catalog/tables[/{full_name}]`) and
-//! fall back to SQL on `UnsupportedOperation` / `Transport` errors only.
+//! fall back to SQL on every REST error, on an empty catalog name and on an
+//! empty answer (#2912). REST only adds information; the SQL path owns the
+//! error classification callers rely on.
 //!
 //! These tests pin the projection shape (REST `TableSchema` →
 //! `Vec<ColumnInfo>`, REST `Vec<TableRef>` → `Vec<String>` lowercased) and
@@ -229,50 +231,6 @@ async fn describe_table_unconfirmed_kind_reports_nullable() {
     assert!(rest_id_nullable(serde_json::Value::Null, serde_json::Value::Null).await);
 }
 
-/// REST path returns 401 → `CatalogError::AuthFailed` → propagated as
-/// `AdapterError`. Must NOT silently fall through to SQL — a bad token
-/// on the catalog client is a real configuration problem.
-#[tokio::test]
-async fn describe_table_rest_401_surfaces_as_error_no_sql_fallback() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("GET"))
-        .and(path(
-            "/api/2.1/unity-catalog/tables/hcv2_cat.hcv2_sch.hcv2_orders",
-        ))
-        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    // Mock the SQL path so that if (incorrectly) reached, we'd see a 0-row
-    // success — making it easy to detect a regression where the adapter
-    // silently fell through to SQL on auth failure.
-    Mock::given(method("POST"))
-        .and(path("/api/2.0/sql/statements"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "statement_id": "should-not-be-hit",
-            "status": {"state": "SUCCEEDED"},
-            "manifest": {"schema": {"columns": []}, "total_row_count": 0},
-            "result": {"data_array": []}
-        })))
-        .expect(0)
-        .mount(&server)
-        .await;
-
-    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
-        .with_catalog_client(unity_client(&server));
-    let err = adapter
-        .describe_table(&sample_ir_ref())
-        .await
-        .expect_err("401 must surface, not fall through");
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("auth") || msg.contains("401") || msg.contains("unauthorized"),
-        "expected auth-flavored error, got: {err}"
-    );
-}
-
 /// REST returns a 5xx → `CatalogError::Transport` → adapter falls
 /// through to the SQL path which succeeds. This is the "REST blip"
 /// graceful-degradation contract.
@@ -390,48 +348,6 @@ async fn list_tables_rest_and_sql_paths_lowercase_consistently() {
     assert_eq!(rest, vec!["customers".to_string(), "orders".to_string()]);
 }
 
-/// REST 404 on `list_tables` → `CatalogError::NamespaceNotFound` →
-/// surfaces as `AdapterError`. Must NOT fall through to SQL; a missing
-/// schema is a deterministic answer.
-#[tokio::test]
-async fn list_tables_rest_404_surfaces_as_error_no_sql_fallback() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("GET"))
-        .and(path("/api/2.1/unity-catalog/tables"))
-        .and(query_param("catalog_name", "missing_cat"))
-        .and(query_param("schema_name", "missing_sch"))
-        .respond_with(ResponseTemplate::new(404).set_body_string("no such schema"))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    // SQL path should NOT be hit — namespace-not-found is non-recoverable.
-    Mock::given(method("POST"))
-        .and(path("/api/2.0/sql/statements"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "statement_id": "should-not-be-hit",
-            "status": {"state": "SUCCEEDED"},
-            "manifest": {"schema": {"columns": []}, "total_row_count": 0},
-            "result": {"data_array": []}
-        })))
-        .expect(0)
-        .mount(&server)
-        .await;
-
-    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
-        .with_catalog_client(unity_client(&server));
-    let err = adapter
-        .list_tables("missing_cat", "missing_sch")
-        .await
-        .expect_err("404 must surface");
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("not found") || msg.contains("404") || msg.contains("namespace"),
-        "expected namespace-not-found error, got: {err}"
-    );
-}
-
 /// REST 5xx on `list_tables` → fallback to SQL succeeds.
 #[tokio::test]
 async fn list_tables_rest_5xx_falls_back_to_sql() {
@@ -472,4 +388,215 @@ async fn list_tables_rest_5xx_falls_back_to_sql() {
         .await
         .expect("SQL fallback succeeds after REST 5xx");
     assert_eq!(tables, vec!["orders".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// Fallback policy: REST only adds information (#2912)
+// ---------------------------------------------------------------------------
+
+fn sql_describe_one_column() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "statement_id": "stmt-1",
+        "status": {"state": "SUCCEEDED"},
+        "manifest": {
+            "schema": {
+                "columns": [
+                    {"name": "col_name", "type_name": "STRING", "position": 0},
+                    {"name": "data_type", "type_name": "STRING", "position": 1},
+                    {"name": "comment", "type_name": "STRING", "position": 2}
+                ]
+            },
+            "total_row_count": 1
+        },
+        "result": {"data_array": [["id", "bigint", null]]}
+    }))
+}
+
+fn sql_list_one_table() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "statement_id": "stmt-1",
+        "status": {"state": "SUCCEEDED"},
+        "manifest": {
+            "schema": {
+                "columns": [{"name": "table_name", "type_name": "STRING", "position": 0}]
+            },
+            "total_row_count": 1
+        },
+        "result": {"data_array": [["orders"]]}
+    }))
+}
+
+/// A REST error status on an existing table still describes it through
+/// SQL. A REST auth or permission error must never reach the caller: it
+/// would come back unclassified, and an existence probe reads that as
+/// "table absent" and bootstraps the target.
+async fn describe_falls_back_on_rest(rest: ResponseTemplate) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/2.1/unity-catalog/tables/hcv2_cat.hcv2_sch.hcv2_orders",
+        ))
+        .respond_with(rest)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(sql_describe_one_column())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
+        .with_catalog_client(unity_client(&server));
+    let cols = adapter
+        .describe_table(&sample_ir_ref())
+        .await
+        .expect("SQL path answers after the REST failure");
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].name, "id");
+    assert_eq!(cols[0].data_type, "bigint");
+    assert!(cols[0].nullable, "the SQL path reports nullable");
+}
+
+#[tokio::test]
+async fn describe_table_rest_401_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(401).set_body_string("unauthorized")).await;
+}
+
+#[tokio::test]
+async fn describe_table_rest_403_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(403).set_body_string("forbidden")).await;
+}
+
+#[tokio::test]
+async fn describe_table_rest_400_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(400).set_body_string("bad request")).await;
+}
+
+#[tokio::test]
+async fn describe_table_rest_404_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(404).set_body_string("not found")).await;
+}
+
+#[tokio::test]
+async fn describe_table_rest_malformed_body_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(200).set_body_string("not json")).await;
+}
+
+/// REST answers with no columns: a caller reads `Ok(empty)` as "no such
+/// table", so the adapter asks SQL instead.
+#[tokio::test]
+async fn describe_table_rest_empty_columns_falls_back_to_sql() {
+    describe_falls_back_on_rest(ResponseTemplate::new(200).set_body_json(json!({
+        "name": "hcv2_orders",
+        "columns": []
+    })))
+    .await;
+}
+
+/// A two-part source has an empty catalog. The adapter must not send it to
+/// REST: the SQL path keeps its answer, which refuses the empty identifier
+/// before any statement is sent, as it did before REST was wired in.
+#[tokio::test]
+async fn describe_table_empty_catalog_skips_rest() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "hcv2_orders",
+            "columns": [{"name": "rest_only", "type_text": "bigint", "nullable": false}]
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(sql_describe_one_column())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
+        .with_catalog_client(unity_client(&server));
+    let table = TableRef {
+        catalog: String::new(),
+        schema: "hcv2_sch".into(),
+        table: "hcv2_orders".into(),
+    };
+    let err = adapter
+        .describe_table(&table)
+        .await
+        .expect_err("the SQL path refuses an empty catalog");
+    assert!(
+        err.to_string().contains("cannot be empty"),
+        "expected the SQL identifier refusal, got: {err}"
+    );
+}
+
+async fn list_falls_back_on_rest(rest: ResponseTemplate) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.1/unity-catalog/tables"))
+        .and(query_param("catalog_name", "hcv2_cat"))
+        .and(query_param("schema_name", "hcv2_sch"))
+        .respond_with(rest)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(sql_list_one_table())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
+        .with_catalog_client(unity_client(&server));
+    let tables = adapter
+        .list_tables("hcv2_cat", "hcv2_sch")
+        .await
+        .expect("SQL path answers after the REST failure");
+    assert_eq!(tables, vec!["orders".to_string()]);
+}
+
+#[tokio::test]
+async fn list_tables_rest_403_falls_back_to_sql() {
+    list_falls_back_on_rest(ResponseTemplate::new(403).set_body_string("forbidden")).await;
+}
+
+#[tokio::test]
+async fn list_tables_rest_404_falls_back_to_sql() {
+    list_falls_back_on_rest(ResponseTemplate::new(404).set_body_string("no such schema")).await;
+}
+
+#[tokio::test]
+async fn list_tables_rest_empty_listing_falls_back_to_sql() {
+    list_falls_back_on_rest(ResponseTemplate::new(200).set_body_json(json!({"tables": []}))).await;
+}
+
+#[tokio::test]
+async fn list_tables_empty_catalog_skips_rest() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tables": []})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(sql_list_one_table())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let adapter = DatabricksWarehouseAdapter::new(sql_connector(&server))
+        .with_catalog_client(unity_client(&server));
+    let err = adapter
+        .list_tables("", "hcv2_sch")
+        .await
+        .expect_err("the SQL path refuses an empty catalog");
+    assert!(
+        err.to_string().contains("cannot be empty"),
+        "expected the SQL identifier refusal, got: {err}"
+    );
 }

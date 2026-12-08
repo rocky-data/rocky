@@ -305,9 +305,17 @@ fn unity_client_from_env() -> Option<UnityCatalogClient> {
 
 /// `describe_table` returns identical column-name + data-type sequences
 /// regardless of whether the adapter routes through Unity REST or
-/// `DESCRIBE TABLE` SQL. Creates an ephemeral `hc_phase1a_` schema
-/// scoped to the test, populates a tiny table, then describes it via
-/// both adapter instances and asserts parity. Cleans up unconditionally.
+/// `DESCRIBE TABLE` SQL. The registry wires the REST path in for every
+/// Databricks adapter (#2912), so a source and a target can be described
+/// through different paths: the type text must match exactly, or drift
+/// detection reports a change that is not there.
+///
+/// It also pins the reason the REST path is wired in: a `NOT NULL` column
+/// on a managed Delta table reads `nullable == false` through REST, and a
+/// view's columns read nullable.
+///
+/// Creates an ephemeral `hc_phase1a_` schema scoped to the test, then
+/// describes through both adapter instances. Cleans up unconditionally.
 #[tokio::test]
 #[ignore]
 async fn live_describe_table_rest_and_sql_paths_agree() {
@@ -336,10 +344,23 @@ async fn live_describe_table_rest_and_sql_paths_agree() {
     sql_adapter
         .execute_statement(&format!(
             "CREATE OR REPLACE TABLE {catalog}.{schema}.{table} \
-             (id BIGINT, amount DECIMAL(10,2), name STRING)"
+             (id BIGINT NOT NULL, amount DECIMAL(10,2), name STRING, \
+              ts TIMESTAMP, tags ARRAY<STRING>, info STRUCT<a: INT, b: STRING>)"
         ))
         .await
         .expect("create probe table");
+    sql_adapter
+        .execute_statement(&format!(
+            "CREATE OR REPLACE VIEW {catalog}.{schema}.hc_probe_view AS \
+             SELECT id FROM {catalog}.{schema}.{table}"
+        ))
+        .await
+        .expect("create probe view");
+    let view_ref = TableRef {
+        catalog: catalog.clone(),
+        schema: schema.clone(),
+        table: "hc_probe_view".to_string(),
+    };
 
     let table_ref = TableRef {
         catalog: catalog.clone(),
@@ -358,6 +379,7 @@ async fn live_describe_table_rest_and_sql_paths_agree() {
     let rest_connector = connector_from_env().expect("Databricks env vars not set");
     let rest_adapter = DatabricksWarehouseAdapter::new(rest_connector).with_catalog_client(unity);
     let rest_result = rest_adapter.describe_table(&table_ref).await;
+    let rest_view_result = rest_adapter.describe_table(&view_ref).await;
 
     // Cleanup unconditionally before any assertion fires.
     let _ = sql_adapter
@@ -367,28 +389,49 @@ async fn live_describe_table_rest_and_sql_paths_agree() {
     let sql_cols = sql_result.expect("SQL describe_table");
     let rest_cols = rest_result.expect("REST describe_table");
 
-    // Compare on (name, data_type). `DESCRIBE TABLE` doesn't reliably
-    // surface nullability so the SQL path defaults to `true` — Unity
-    // reports the declared nullability faithfully. We intentionally
-    // don't assert on `nullable` because the two paths diverge by
-    // design (and no caller of `describe_table` reads it for drift
-    // detection on Databricks).
+    let rest_view_cols = rest_view_result.expect("REST describe_table on a view");
+
+    // Nullability: REST keeps the managed Delta NOT NULL; SQL reports
+    // every column nullable; a view reads nullable through REST.
+    let nullable_of = |cols: &[rocky_ir::ColumnInfo], name: &str| {
+        cols.iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| panic!("no `{name}` column in {cols:?}"))
+            .nullable
+    };
+    assert!(
+        !nullable_of(&rest_cols, "id"),
+        "REST must keep NOT NULL on a managed Delta column"
+    );
+    assert!(nullable_of(&rest_cols, "amount"));
+    assert!(
+        nullable_of(&sql_cols, "id"),
+        "the SQL path reports nullable"
+    );
+    assert!(
+        nullable_of(&rest_view_cols, "id"),
+        "a view's columns read nullable through REST"
+    );
+
+    // Compare (name, data_type) exactly: no lowercasing. A spelling
+    // difference between the paths would show up as false drift.
     let sql_names: Vec<(String, String)> = sql_cols
         .into_iter()
-        .map(|c| (c.name.to_lowercase(), c.data_type.to_lowercase()))
+        .map(|c| (c.name, c.data_type))
         .collect();
     let rest_names: Vec<(String, String)> = rest_cols
         .into_iter()
-        .map(|c| (c.name.to_lowercase(), c.data_type.to_lowercase()))
+        .map(|c| (c.name, c.data_type))
         .collect();
 
     assert_eq!(
         sql_names, rest_names,
         "REST and SQL describe_table paths must agree on (name, data_type)"
     );
-    assert!(
-        sql_names.iter().any(|(n, _)| n == "id" || n.contains("id")),
-        "probe table should surface an `id` column; got {sql_names:?}"
+    assert_eq!(
+        sql_names.len(),
+        6,
+        "probe table has six columns: {sql_names:?}"
     );
 }
 

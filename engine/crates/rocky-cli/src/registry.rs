@@ -617,6 +617,7 @@ impl AdapterRegistry {
                     // One in-flight list for both connectors, so a forced
                     // exit can cancel a statement sent through either.
                     let in_flight = rocky_core::statement_cancel::InFlightStatements::new();
+                    let catalog_auth = auth.clone();
                     let mut connector = DatabricksConnector::new(connector_config, auth)
                         .with_in_flight(in_flight.clone());
                     if let Some(ref budget) = shared_retry_budget {
@@ -648,7 +649,11 @@ impl AdapterRegistry {
                         warehouse_conn = warehouse_conn.with_retry_budget(budget.clone());
                     }
                     let warehouse_conn = warehouse_conn.with_in_flight(in_flight);
-                    let adapter = Arc::new(DatabricksWarehouseAdapter::new(warehouse_conn));
+                    let adapter = Arc::new(databricks_warehouse_adapter(
+                        warehouse_conn,
+                        host,
+                        catalog_auth,
+                    ));
 
                     connectors.insert(name.clone(), connector);
                     warehouse.insert(name.clone(), adapter as Arc<dyn WarehouseAdapter>);
@@ -1540,9 +1545,47 @@ fn toml_table_key(key: &str) -> String {
     }
 }
 
+/// Build the Databricks warehouse adapter with a Unity REST catalog client.
+///
+/// The client keeps a managed Delta column's NOT NULL, which
+/// `DESCRIBE TABLE` drops, so a contract's `nullable = false` can pass.
+/// Every REST failure falls back to the SQL path (#2912).
+fn databricks_warehouse_adapter(
+    warehouse_conn: DatabricksConnector,
+    host: &str,
+    auth: Auth,
+) -> DatabricksWarehouseAdapter {
+    DatabricksWarehouseAdapter::new(warehouse_conn)
+        .with_catalog_client(UnityCatalogClient::new(host.to_string(), auth))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The registry's Databricks adapter carries the Unity REST client.
+    /// Fails if the builder drops `with_catalog_client` (#2912).
+    #[test]
+    fn the_databricks_warehouse_adapter_carries_a_unity_catalog_client() {
+        let auth = Auth::from_config(AuthConfig {
+            host: "example.invalid".into(),
+            token: Some("dapi-test".into()),
+            client_id: None,
+            client_secret: None,
+        })
+        .unwrap();
+        let conn = DatabricksConnector::new(
+            ConnectorConfig {
+                host: "example.invalid".into(),
+                warehouse_id: "abc123".into(),
+                timeout: Duration::from_secs(1),
+                retry: Default::default(),
+            },
+            auth.clone(),
+        );
+        let adapter = databricks_warehouse_adapter(conn, "example.invalid", auth);
+        assert!(adapter.catalog_client().is_some());
+    }
 
     fn spark_adapter(extra: &str) -> RockyConfig {
         toml::from_str(&format!(
