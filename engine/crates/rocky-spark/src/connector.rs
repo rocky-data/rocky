@@ -56,6 +56,19 @@ impl std::fmt::Debug for SparkError {
     }
 }
 
+/// Message fragments that mean a catalog commit may have landed (#2932).
+///
+/// Iceberg throws `CommitStateUnknownException` when the catalog commit times
+/// out, and keeps the data files. Its message carries the fixed text "Cannot
+/// determine whether the commit was successful". Spark can wrap it in an
+/// error class (`[WRITING_JOB_ABORTED] ...`), so the class alone does not
+/// make the failure definite.
+const COMMIT_UNKNOWN_MARKERS: &[&str] = &[
+    "CommitStateUnknown",
+    "Commit status unknown",
+    "Cannot determine whether the commit was successful",
+];
+
 /// Spark error classes that mean "the object does not exist".
 const MISSING_OBJECT_CLASSES: &[&str] = &[
     "[TABLE_OR_VIEW_NOT_FOUND]",
@@ -72,7 +85,8 @@ impl SparkError {
     /// starts with a Spark error class (`[PARSE_SYNTAX_ERROR] ...`) is the
     /// server's own answer about the statement, unless its gRPC code is
     /// `Unavailable`, `Cancelled`, `DeadlineExceeded` or `Aborted`, or it is a
-    /// post-commit failure. Any other `Status` may follow a statement the
+    /// post-commit failure, or it wraps an Iceberg commit whose state is
+    /// unknown (#2932). Any other `Status` may follow a statement the
     /// server ran. A `Timeout` and an unreadable Arrow batch come after the
     /// submit.
     #[must_use]
@@ -83,9 +97,11 @@ impl SparkError {
                 use tonic::Code::{Aborted, Cancelled, DeadlineExceeded, Unavailable};
                 // A transport-level code can follow a statement the server
                 // ran. So can Delta's `[DELTA_POST_COMMIT_HOOK_FAILED]`: the
-                // commit succeeded and a later step failed.
+                // commit succeeded and a later step failed. So can an Iceberg
+                // commit whose state is unknown, even inside an error class.
                 matches!(code, Unavailable | Cancelled | DeadlineExceeded | Aborted)
                     || message.contains("POST_COMMIT")
+                    || COMMIT_UNKNOWN_MARKERS.iter().any(|m| message.contains(m))
                     || !message.trim_start().starts_with('[')
             }
             Self::Timeout { .. } | Self::Arrow(_) => true,
@@ -568,6 +584,35 @@ mod tests {
             .outcome_unknown()
         );
         assert!(status(tonic::Code::Internal, "stream reset").outcome_unknown());
+    }
+
+    #[test]
+    fn an_iceberg_commit_state_unknown_inside_an_error_class_is_unknown() {
+        let status = |message: &str| SparkError::Status {
+            code: tonic::Code::Internal,
+            message: message.into(),
+        };
+        assert!(
+            status(
+                "[WRITING_JOB_ABORTED] Writing job aborted. \
+                 org.apache.iceberg.exceptions.CommitStateUnknownException: timeout"
+            )
+            .outcome_unknown()
+        );
+        assert!(status("[WRITING_JOB_ABORTED] Commit status unknown").outcome_unknown());
+        assert!(
+            status(
+                "[INTERNAL_ERROR] Read timed out\nCannot determine whether the commit \
+                 was successful or not"
+            )
+            .outcome_unknown()
+        );
+        // A Delta conflict and a plain abort stay definite.
+        assert!(
+            !status("[DELTA_CONCURRENT_APPEND] Files were added by a concurrent update")
+                .outcome_unknown()
+        );
+        assert!(!status("[WRITING_JOB_ABORTED] Writing job aborted.").outcome_unknown());
     }
 
     #[tokio::test]
