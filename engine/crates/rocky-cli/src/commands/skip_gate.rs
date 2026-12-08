@@ -59,7 +59,8 @@ use crate::output::ModelSkipState;
 /// runs statements concurrently (see
 /// [`WarehouseAdapter::supports_concurrent_execution`]). Each evaluation sends
 /// only small reads (a describe, a `MAX`, a `COUNT`), so a fixed bound keeps
-/// the round trips overlapped without flooding the warehouse (#2876).
+/// the round trips overlapped without flooding the warehouse (#2876). The
+/// run also caps it at `--parallel`, so `--parallel 1` stays serial.
 pub(crate) const PROBE_CONCURRENCY: usize = 8;
 
 /// This-run outcome for a model, threaded through [`super::run::execute_models`]

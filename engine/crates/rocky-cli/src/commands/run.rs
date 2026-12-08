@@ -15449,7 +15449,8 @@ async fn execute_models_phase(
         product_volumes: Some(&product_volumes),
     };
 
-    // Intra-layer concurrency is strictly opt-in via `--parallel N`.
+    // Intra-layer concurrency is strictly opt-in via `--parallel N`. This
+    // covers the model builds and the `--skip-unchanged` gate probes alike.
     // Kahn's layering guarantees no dependencies within a layer, so every
     // model in a layer can run concurrently; the per-layer barrier (await
     // the whole layer before the next) preserves cross-layer dependency
@@ -15783,8 +15784,11 @@ async fn execute_models_phase(
                 .zip(&typed_irs)
                 .filter_map(|(&(_, _, model), ir)| ir.as_ref().map(|ir| (model, ir)))
                 .collect();
+            // `--parallel` bounds the probes as it bounds the builds: with
+            // `--parallel 1`, or in a `--dag` sub-run (pinned to 1, #1288),
+            // the probes run one at a time.
             let probe_concurrency = if adapter_supports_concurrency {
-                super::skip_gate::PROBE_CONCURRENCY
+                super::skip_gate::PROBE_CONCURRENCY.min(requested_parallel)
             } else {
                 1
             };
@@ -46492,7 +46496,36 @@ auto_create_schemas = true
         persist_status: rocky_core::state::RunStatus,
         model_name_filter: Option<&str>,
     ) -> RunOutput {
-        let opts = PartitionRunOptions::default();
+        run_with_gate_on_parallel(
+            adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+            0,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_on`] with a given `--parallel` value.
+    #[cfg(feature = "duckdb")]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_gate_on_parallel(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+        parallel: u32,
+    ) -> RunOutput {
+        let opts = PartitionRunOptions {
+            parallel,
+            ..PartitionRunOptions::default()
+        };
         let mut output = RunOutput::new(String::new(), 0, 1);
         super::execute_models(
             models_dir,
@@ -46808,12 +46841,12 @@ auto_create_schemas = true
     }
 
     /// #2876: on an adapter that runs statements concurrently, the gate probes
-    /// the targets of one layer at once (bounded by `PROBE_CONCURRENCY`), and
-    /// every decision is the one a serial run would make. A target probe that
-    /// fails still builds its model; the others skip.
+    /// the targets of one layer at once, at most `min(--parallel,
+    /// PROBE_CONCURRENCY)` at a time, and every decision is the one a serial
+    /// run would make. A target probe that fails still builds its model; the
+    /// others skip. Returns the most target probes seen in flight at once.
     #[cfg(feature = "duckdb")]
-    #[tokio::test]
-    async fn gate_probes_a_layer_concurrently_and_a_failed_probe_builds() {
+    async fn gate_probes_with_parallel(models: usize, parallel: u32) -> usize {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::TempDir::new().unwrap();
         let models_dir = tmp.path().join("models");
@@ -46822,7 +46855,7 @@ auto_create_schemas = true
         let state = StateStore::open(&tmp.path().join("state")).unwrap();
 
         seed_src(&db, 3).await;
-        let names: Vec<String> = (1..=6).map(|i| format!("m{i}")).collect();
+        let names: Vec<String> = (1..=models).map(|i| format!("m{i}")).collect();
         for name in &names {
             write_model_with_skip(&models_dir, name, "SELECT id FROM main.src", "");
         }
@@ -46851,7 +46884,7 @@ auto_create_schemas = true
             max_in_flight: Default::default(),
             describes: Default::default(),
         };
-        let out2 = run_with_gate_on(
+        let out2 = run_with_gate_on_parallel(
             &adapter,
             &models_dir,
             &state,
@@ -46859,6 +46892,7 @@ auto_create_schemas = true
             "run-2",
             rocky_core::state::RunStatus::Success,
             None,
+            parallel,
         )
         .await;
 
@@ -46877,7 +46911,7 @@ auto_create_schemas = true
                 Some(crate::output::ModelDecision::Skip)
             );
         }
-        assert_eq!(out2.tables_skipped, 5);
+        assert_eq!(out2.tables_skipped, models - 1);
 
         // The decisions keep the serial order.
         let order = |o: &RunOutput| -> Vec<String> {
@@ -46885,15 +46919,36 @@ auto_create_schemas = true
         };
         assert_eq!(order(&out2), order(&out1));
 
-        // The probes overlapped, within the bound. Each gated model probed
-        // its target once (the rebuilt `m3` describes it again to build).
-        let max = adapter.max_in_flight.load(Ordering::SeqCst);
-        assert!(max > 1, "target probes must overlap, saw {max} at once");
-        assert!(
-            max <= super::super::skip_gate::PROBE_CONCURRENCY,
-            "at most PROBE_CONCURRENCY probes at once, saw {max}"
-        );
+        // Each gated model probed its target once (the rebuilt `m3`
+        // describes it again to build).
         assert!(adapter.describes.load(Ordering::SeqCst) >= names.len());
+        adapter.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// #2876: with more models than the bound, the probes fill it exactly.
+    /// `--parallel 3` caps them at 3; `--parallel 16` at `PROBE_CONCURRENCY`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_layer_concurrently_and_a_failed_probe_builds() {
+        let cap = super::super::skip_gate::PROBE_CONCURRENCY;
+        let max = gate_probes_with_parallel(12, 3).await;
+        assert_eq!(max, 3, "--parallel 3: 3 probes at once, saw {max}");
+        let max = gate_probes_with_parallel(cap + 4, 16).await;
+        assert_eq!(
+            max, cap,
+            "--parallel 16: PROBE_CONCURRENCY probes at once, saw {max}"
+        );
+    }
+
+    /// #2876: `--parallel 1` (and the default, and a `--dag` sub-run, both 1)
+    /// keeps the gate probes one at a time, even on a concurrent adapter.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_run_one_at_a_time_under_parallel_1() {
+        let max = gate_probes_with_parallel(6, 1).await;
+        assert_eq!(max, 1, "--parallel 1: one probe at a time, saw {max}");
+        let max = gate_probes_with_parallel(6, 0).await;
+        assert_eq!(max, 1, "default parallel: one probe at a time, saw {max}");
     }
 
     /// Logic changed (a different WHERE predicate) ⇒ BUILD even when upstream
