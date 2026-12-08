@@ -219,6 +219,42 @@ async fn a_dag_plan_describes_each_pipelines_sources_on_its_own_warehouse() {
         "silver is not refused: {refusal}"
     );
 
+    // A silver model that reads gold's model (#2948 review). `gold_fct` reads
+    // `ext.customers` on `other`, where it is nullable. `rocky run --dag`
+    // compiles silver's glob only, so `gold_fct` is an unknown upstream there
+    // and `silver_b` keeps its `E012`. The plan must not type `gold_fct` from
+    // silver's describe on `wh`, where the column is NOT NULL.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    std::env::set_current_dir(&root).expect("cwd");
+    let config = project(&root, "NOT NULL", "", &["silver_fct", "silver_b"]).await;
+    let models = root.join("models");
+    std::fs::write(
+        models.join("silver_b.sql"),
+        "SELECT customer_id FROM gold_fct\n",
+    )
+    .expect("model sql");
+    std::fs::write(
+        models.join("silver_b.toml"),
+        "name = \"silver_b\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+         [target]\ncatalog = \"wh\"\nschema = \"main\"\ntable = \"silver_b\"\n",
+    )
+    .expect("model toml");
+    let refusal = match dag_plan(&root, &config).await {
+        Ok(plan) => {
+            panic!("silver_b reads gold's nullable column and must keep its E012; saved {plan}")
+        }
+        Err(e) => e,
+    };
+    assert!(
+        refusal.contains("silver_b: [E012]"),
+        "silver_b is refused with E012: {refusal}"
+    );
+    assert!(
+        !refusal.contains("silver_fct"),
+        "silver_fct is still settled by wh's describe: {refusal}"
+    );
+
     // Control: a nullable source on both warehouses keeps silver's `E012`.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical root");

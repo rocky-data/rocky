@@ -1771,13 +1771,17 @@ fn run_plan_refusals(
 ///
 /// `rocky run --dag` runs each transformation pipeline as its own sub-run.
 /// That sub-run describes the sources behind its `I003` and `E012` diagnostics
-/// on its own target warehouse. This does the same per pipeline: it compiles
-/// the pipeline's directory and glob, describes those sources on the
-/// pipeline's warehouse, and settles only that pipeline's models in `result`
-/// with them. Each warehouse is the one the plan already opened in `adapters`.
+/// on its own target warehouse, then compiles its own directory and glob a
+/// second time over them. This does the same per pipeline, and settles only
+/// that pipeline's models in `result` with the second compile. A model of
+/// another pipeline is not in that compile, so its type never comes from this
+/// pipeline's warehouse. Each warehouse is the one the plan already opened in
+/// `adapters`.
 ///
 /// Fails safe: a verdict stays as the cache-only compile left it when
-/// - a pipeline does not compile, or its target adapter is not a warehouse;
+/// - any pipeline does not compile, or its target adapter is not a warehouse
+///   (then no model is settled: its models are unknown, so a model it shares
+///   with another pipeline cannot be found);
 /// - a model is in more than one pipeline (two sub-runs could disagree);
 /// - a model is in no pipeline (the DAG does not run it).
 ///
@@ -1807,49 +1811,60 @@ async fn settle_dag_plan_contracts(
             return described;
         }
     };
-    // Each present pipeline's compile, with its target adapter.
+    // Each present pipeline's compile, with its target warehouse and glob.
+    let unit_compile = |config: &compile::CompilerConfig, glob: Option<&str>| match glob {
+        Some(glob) => compile::compile_matching(config, glob),
+        None => compile::compile(config),
+    };
     let mut compiled = Vec::new();
     for unit in units.iter().filter(|unit| unit.models_dir.is_dir()) {
-        let Some(adapter) = unit
+        let adapter = unit
             .pipeline
             .as_deref()
             .and_then(|name| cfg.pipelines.get(name))
             .map(rocky_core::config::PipelineConfig::target_adapter)
-        else {
-            continue;
-        };
+            .unwrap_or_default();
         let warehouse = match adapters.warehouse_adapter(adapter) {
             Ok(warehouse) => warehouse,
             Err(e) => {
                 tracing::warn!(
                     adapter,
                     error = %format!("{e:#}"),
-                    "no warehouse to describe this --dag pipeline's sources on; contracts on \
-                     them stay as the schema cache leaves them"
+                    "no warehouse to describe a --dag pipeline's sources on; no contract is \
+                     settled by a describe"
                 );
-                continue;
+                return described;
             }
         };
         let mut unit_config = config.clone();
         unit_config.models_dir = unit.models_dir.clone();
-        let unit_result = match unit.models_glob.as_deref() {
-            Some(glob) => compile::compile_matching(&unit_config, glob),
-            None => compile::compile(&unit_config),
-        };
-        // A pipeline with no models, or one that does not compile, has
-        // nothing to describe; the plan's own compile reports its errors.
-        if let Ok(unit_result) = unit_result {
-            compiled.push((warehouse, unit_config, unit_result));
+        // `external_dependencies` stays empty. The DAG sub-run passes its seed
+        // and load-pipeline names there, but those are bare names, and only a
+        // dotted name is ever described.
+        let glob = unit.models_glob.as_deref();
+        match unit_compile(&unit_config, glob) {
+            Ok(unit_result) => compiled.push((warehouse, unit_config, glob, unit_result)),
+            // A glob that matches no model: the DAG runs nothing for it.
+            Err(compile::CompileError::Project(
+                rocky_compiler::project::ProjectError::NoModels { .. },
+            )) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "a --dag pipeline does not compile; no contract is settled by a describe"
+                );
+                return described;
+            }
         }
     }
     let mut runs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (_, _, unit_result) in &compiled {
+    for (_, _, _, unit_result) in &compiled {
         for model in &unit_result.project.models {
             *runs.entry(model.config.name.clone()).or_default() += 1;
         }
     }
     let mut conflicting = BTreeSet::new();
-    for (warehouse, unit_config, unit_result) in &compiled {
+    for (warehouse, unit_config, glob, unit_result) in &compiled {
         let unit_described = super::run::describe_sources_for_unchecked_contract_types(
             unit_result,
             &unit_config.source_schemas,
@@ -1868,9 +1883,9 @@ async fn settle_dag_plan_contracts(
             .map(|model| model.config.name.as_str())
             .filter(|name| runs.get(*name) == Some(&1))
             .collect();
-        let mut typed_config = config.clone();
+        let mut typed_config = unit_config.clone();
         typed_config.source_schemas.extend(unit_described.clone());
-        if let Ok(mut typed) = compile::compile(&typed_config) {
+        if let Ok(mut typed) = unit_compile(&typed_config, *glob) {
             typed
                 .contract_diagnostics
                 .retain(|d| settles.contains(d.model.as_str()));
