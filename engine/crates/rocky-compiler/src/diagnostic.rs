@@ -327,8 +327,11 @@ pub const W070: &str = "W070";
 /// whose `data/seed.sql` is there but could not be read (not valid UTF-8, a
 /// directory, no permission). The seed may create the name as a function or
 /// macro (#2691), so Rocky cannot tell whether the call is the project's own.
-/// The check fails closed: it refuses the call and names the seed file and
-/// the read failure (#2753). Emitted from [`crate::function_check`] by
+/// It may also change the DuckDB session, so `CASE` or `COALESCE` branches
+/// [`E070`] would refuse get this error too (#2906). The check fails closed:
+/// it refuses the call or the branches and names the seed file and the read
+/// failure (#2753). Emitted from [`crate::function_check`] and
+/// [`crate::column_type_check`] by
 /// `rocky compile`, `rocky emit-sql`, `rocky serve` and `rocky lsp`. The
 /// commands that run the seed (`rocky compile --with-seed`, `rocky ci`,
 /// `rocky test`) refuse the whole run instead, naming the seed file.
