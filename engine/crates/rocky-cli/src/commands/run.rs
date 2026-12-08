@@ -13899,6 +13899,70 @@ pub(crate) async fn describe_sources_for_unchecked_contract_types(
     described
 }
 
+/// [`describe_sources_for_unchecked_contract_types`] on the adapter named
+/// `adapter`, for a plan that has no warehouse open (#2896).
+///
+/// The adapter is opened only when the compile has an `I003` or `E012`, so a
+/// plan with nothing to describe never connects. It is opened read-only: a
+/// DuckDB file is never created or locked for writing. A failure to open it
+/// describes nothing, so the plan keeps the cache-only verdict it had before.
+pub(crate) async fn describe_sources_on_adapter(
+    compile_result: &rocky_compiler::compile::CompileResult,
+    compiler_config: &rocky_compiler::compile::CompilerConfig,
+    cfg: &rocky_core::config::RockyConfig,
+    adapter: &str,
+) -> std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>> {
+    let unchecked = compile_result.diagnostics.iter().any(|d| {
+        d.code.as_ref() == rocky_compiler::diagnostic::I003
+            || d.code.as_ref() == rocky_compiler::diagnostic::E012
+    });
+    if !unchecked {
+        return std::collections::HashMap::new();
+    }
+    let names = BTreeSet::from([adapter.to_string()]);
+    let warehouse = match crate::registry::AdapterRegistry::from_config_read_only(cfg, &names)
+        .and_then(|registry| registry.warehouse_adapter(adapter))
+    {
+        Ok(warehouse) => warehouse,
+        Err(e) => {
+            warn!(
+                adapter,
+                error = %format!("{e:#}"),
+                "cannot open the warehouse to describe sources; contract types on them stay \
+                 unchecked"
+            );
+            return std::collections::HashMap::new();
+        }
+    };
+    describe_sources_for_unchecked_contract_types(
+        compile_result,
+        &compiler_config.source_schemas,
+        &compiler_config.external_dependencies,
+        warehouse.as_ref(),
+    )
+    .await
+}
+
+/// Settle `result`'s contract verdicts with the `described` sources, as
+/// `rocky run` does: a second compile over them, whose `E011` replaces an
+/// `I003` and which drops each `E012` it does not reproduce. Nothing else
+/// crosses over, so the describe cannot raise any other error.
+pub(crate) fn settle_contracts_with_described_sources(
+    result: &mut rocky_compiler::compile::CompileResult,
+    compiler_config: &rocky_compiler::compile::CompilerConfig,
+    described: &std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+) {
+    if described.is_empty() {
+        return;
+    }
+    let mut typed_config = compiler_config.clone();
+    typed_config.source_schemas.extend(described.clone());
+    if let Ok(typed) = rocky_compiler::compile::compile(&typed_config) {
+        drop_nullability_errors_the_describe_resolves(result, &typed);
+        adopt_contract_type_errors(result, typed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_models(
     models_dir: &Path,
