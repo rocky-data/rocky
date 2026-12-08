@@ -76,7 +76,7 @@ The results below come from the Rocky code and one manual run, not from a mainta
 | `incremental` (append) | `INSERT INTO … SELECT` with the watermark filter. |
 | `delete_insert` | A `DELETE` of the incoming keys, then an `INSERT`. Not atomic. The connector must support `DELETE`. |
 | `merge`, `incremental` with `unique_key` | **Not supported.** The run fails with `MERGE not supported by the Trino adapter v0`. |
-| `time_interval`, `microbatch` | **Does not work.** See [Time intervals](#time-intervals-do-not-work). |
+| `time_interval`, `microbatch` | Works. The partition overwrite is not atomic. See [Time intervals](#time-interval-overwrites-are-not-atomic). |
 | Snapshot models | **Does not work.** The first run of a `timestamp`-strategy model with default columns fails. The generated SQL calls `md5` on a string, and Trino accepts only binary input there. |
 | `materialized_view` | **Not supported.** The run fails. |
 | `dynamic_table` | **Not supported.** It is a Snowflake strategy. The run fails. |
@@ -114,18 +114,18 @@ Rocky never drops a working table that the current run did not create. A leftove
 
 Rocky sends the `DELETE` and the `INSERT` as two separate statements. If the `INSERT` fails, the deleted rows stay deleted. Fix the cause and run the model again.
 
-### Time intervals do not work
+### Time-interval overwrites are not atomic
 
-Rocky writes the window bounds as plain strings:
+Rocky writes each window bound as a typed `TIMESTAMP` literal:
 
 ```sql
 DELETE FROM "lake"."marts"."daily"
-WHERE order_ts >= '2026-01-01 00:00:00' AND order_ts < '2026-01-02 00:00:00'
+WHERE order_ts >= TIMESTAMP '2026-01-01 00:00:00' AND order_ts < TIMESTAMP '2026-01-02 00:00:00'
 ```
 
-Trino does not compare a `DATE` or `TIMESTAMP` column with a string, so the statement fails. A `CAST` in your model SQL does not help, because Rocky writes this `DELETE` itself. `microbatch` is the same strategy under another name.
+`@start_date` and `@end_date` in your model SQL get the same literal. It compares with a `DATE`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE` column. The session time zone is UTC, so the window is in UTC. `microbatch` is the same strategy under another name.
 
-The design is a `DELETE` followed by an `INSERT`, which would not be atomic.
+Rocky runs the `DELETE`, then the `INSERT`, as two statements. If the `INSERT` fails, the partition stays empty. Rocky marks every partition of the failed batch as failed, so `rocky run --missing` runs them again. The target connector must support `DELETE` (Iceberg does; `memory` does not).
 
 ## Timeouts and retries
 
