@@ -308,6 +308,11 @@ pub fn run_policy_test(config_path: &Path, json: bool) -> Result<()> {
 pub struct PolicyShowLedger {
     pub source: PolicyLedgerSource,
     pub freezes: Vec<ActiveFreeze>,
+    /// Every recorded decision, so [`assemble_policy_show`] can count each
+    /// rule's autonomy-budget use with the evaluator's own counter.
+    pub decisions: Vec<PolicyDecisionRecord>,
+    /// The instant the budget windows are measured against.
+    pub as_of: chrono::DateTime<chrono::Utc>,
 }
 
 /// Read the freezes from the decision ledger, fail-closed.
@@ -344,6 +349,8 @@ pub fn read_policy_show_ledger(
                     return Ok(PolicyShowLedger {
                         source: absent_label,
                         freezes: Vec::new(),
+                        decisions: Vec::new(),
+                        as_of: chrono::Utc::now(),
                     });
                 }
                 PathPresence::Present { detail } => bail!(
@@ -369,6 +376,8 @@ pub fn read_policy_show_ledger(
     Ok(PolicyShowLedger {
         source: read_label,
         freezes: policy::active_freezes(&decisions),
+        decisions,
+        as_of: chrono::Utc::now(),
     })
 }
 
@@ -437,6 +446,8 @@ pub fn assemble_policy_show(
     let PolicyShowLedger {
         source: ledger_source,
         freezes: ledger_freezes,
+        decisions: ledger_decisions,
+        as_of,
     } = ledger;
     let configured = policy.is_some();
     let default_posture;
@@ -473,6 +484,17 @@ pub fn assemble_policy_show(
                 .map(|b| PolicyAutonomyBudgetOutput {
                     failures: b.failures,
                     window: b.window.clone(),
+                    // `None` when no count is honest: the window does not
+                    // parse (the evaluator never trips such a budget), or the
+                    // ledger is a local mirror of a remote one, which can be
+                    // missing or stale and would give a count that is too low.
+                    used: if ledger_source == PolicyLedgerSource::LocalMirror {
+                        None
+                    } else {
+                        rocky_core::config::parse_window_duration(b.window.expose()).map(|w| {
+                            policy::budget_failures_in_window(&ledger_decisions, id, w, as_of)
+                        })
+                    },
                 }),
         })
         .collect();
@@ -564,6 +586,8 @@ pub fn policy_show_unconsulted_ledger() -> PolicyShowLedger {
     PolicyShowLedger {
         source: PolicyLedgerSource::NotConsulted,
         freezes: Vec::new(),
+        decisions: Vec::new(),
+        as_of: chrono::Utc::now(),
     }
 }
 
@@ -2439,6 +2463,159 @@ expect = \"allow\"
         );
     }
 
+    /// Budget use is the evaluator's own count: a failed verify-after plan in
+    /// which the rule won burns it once; a failure outside the window does not
+    /// burn it, an unparsable window reports no count, and each rule reads its
+    /// own index.
+    #[test]
+    fn assemble_policy_show_reports_autonomy_budget_use() {
+        use rocky_core::config::{PolicyCapability, PolicyEffect};
+        let policy: PolicyConfig = toml::from_str(
+            r#"
+version = 1
+[[rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { any = true }
+autonomy_budget = { failures = 3, window = "24h" }
+
+[[rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { models = ["x"] }
+autonomy_budget = { failures = 2, window = "soon" }
+
+[[rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { models = ["y"] }
+autonomy_budget = { failures = 5, window = "24h" }
+"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now();
+        let row = |plan: &str, rule: Option<usize>, ago_h: i64| PolicyDecisionRecord {
+            approval: None,
+            seq: 0,
+            keys_recorded: false,
+            fail_closed: false,
+            models: Vec::new(),
+            timestamp: now - chrono::Duration::hours(ago_h),
+            plan_id: plan.to_string(),
+            principal: PolicyPrincipal::Agent,
+            capability: PolicyCapability::Apply,
+            model: "m".to_string(),
+            effect: if rule.is_none() {
+                PolicyEffect::Deny
+            } else {
+                PolicyEffect::Allow
+            },
+            rule_id: rule,
+            reason: "t".to_string(),
+            verify_after: if rule.is_none() {
+                vec!["c".to_string()]
+            } else {
+                Vec::new()
+            },
+            auto_apply: None,
+            principal_ref: None,
+        };
+        let decisions = vec![
+            // Plan p1 failed inside the window; rule 0 won it: burns once.
+            row("p1", Some(0), 2),
+            row("p1", Some(0), 2),
+            row("p1", None, 1),
+            // Plan p2 failed 48h ago: outside the 24h window.
+            row("p2", Some(0), 49),
+            row("p2", None, 48),
+            // Plans p3 and p4 failed inside the window; rule 2 won both.
+            row("p3", Some(2), 3),
+            row("p3", None, 2),
+            row("p4", Some(2), 3),
+            row("p4", None, 2),
+        ];
+        let ledger = PolicyShowLedger {
+            source: PolicyLedgerSource::Read,
+            freezes: Vec::new(),
+            decisions,
+            as_of: now,
+        };
+        let out = assemble_policy_show(Some(&policy), ledger, PolicyShowMarkers::NotConsulted);
+        let used = |i: usize| out.rules[i].autonomy_budget.as_ref().unwrap().used;
+        assert_eq!(used(0), Some(1));
+        assert_eq!(used(1), None, "an unparsable window has no honest count");
+        assert_eq!(used(2), Some(2), "each rule counts its own index");
+
+        // A local mirror of a remote ledger can be missing or stale: no count.
+        let mirror = PolicyShowLedger {
+            source: PolicyLedgerSource::LocalMirror,
+            freezes: Vec::new(),
+            decisions: vec![row("p1", Some(0), 2), row("p1", None, 1)],
+            as_of: now,
+        };
+        let out = assemble_policy_show(Some(&policy), mirror, PolicyShowMarkers::NotConsulted);
+        assert_eq!(out.rules[0].autonomy_budget.as_ref().unwrap().used, None);
+    }
+
+    /// Stored decisions reach the count through the real read path: write
+    /// rows to a state store, then `compute_policy_show` reports `used`.
+    #[tokio::test]
+    async fn compute_policy_show_counts_stored_decisions_for_budget_use() {
+        use rocky_core::config::{PolicyCapability, PolicyEffect};
+        let body = format!(
+            "{NO_POLICY_BODY}\n{}",
+            r#"
+[policy]
+version = 1
+[[policy.rules]]
+principal = "agent"
+capability = "apply"
+effect = "allow"
+scope = { any = true }
+autonomy_budget = { failures = 3, window = "24h" }
+"#
+        );
+        let (dir, config) = config_with(&body);
+        let state_path = dir.path().join("state.redb");
+        let now = chrono::Utc::now();
+        {
+            let store = StateStore::open(&state_path).unwrap();
+            let row = |rule: Option<usize>| PolicyDecisionRecord {
+                approval: None,
+                seq: 0,
+                keys_recorded: false,
+                fail_closed: false,
+                models: Vec::new(),
+                timestamp: now - chrono::Duration::hours(1),
+                plan_id: "p1".to_string(),
+                principal: PolicyPrincipal::Agent,
+                capability: PolicyCapability::Apply,
+                model: if rule.is_none() { "custody" } else { "m" }.to_string(),
+                effect: if rule.is_none() {
+                    PolicyEffect::Deny
+                } else {
+                    PolicyEffect::Allow
+                },
+                rule_id: rule,
+                reason: "t".to_string(),
+                verify_after: if rule.is_none() {
+                    vec!["c".to_string()]
+                } else {
+                    Vec::new()
+                },
+                auto_apply: None,
+                principal_ref: None,
+            };
+            store.record_policy_decision(&row(Some(0))).unwrap();
+            store.record_policy_decision(&row(None)).unwrap();
+        }
+        let out = compute_policy_show(&config, &state_path).await.unwrap();
+        assert_eq!(out.rules[0].autonomy_budget.as_ref().unwrap().used, Some(1));
+    }
+
     /// A durable marker is a freeze in force with `source` `"marker"` and its
     /// id; the ledger's entries come first and `freeze_sources.markers` says
     /// the markers were read.
@@ -2452,6 +2629,8 @@ expect = \"allow\"
         let policy = PolicyConfig::default_posture();
         let frozen_at = chrono::Utc::now();
         let ledger = PolicyShowLedger {
+            decisions: Vec::new(),
+            as_of: chrono::Utc::now(),
             source: PolicyLedgerSource::Read,
             freezes: vec![ActiveFreeze {
                 principal: PolicyPrincipal::Agent,
@@ -2882,6 +3061,7 @@ expect = \"allow\"
                 autonomy_budget: Some(PolicyAutonomyBudgetOutput {
                     failures: 3,
                     window: "24h".into(),
+                    used: Some(1),
                 }),
             }],
             freezes: vec![PolicyFreezeInForce {
