@@ -57952,6 +57952,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: recorded,
                     updated_at: recorded,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
