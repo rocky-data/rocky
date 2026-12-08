@@ -206,6 +206,18 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ![The Trace tab for the model revenue_daily: a table of twelve policy decisions, agent proposals and breaking-change evaluations and the human approvals that applied them](/ui-governor-custody.png)
 
+## Policies
+
+Policies (`/ui/governor/policies`) shows who may change what. It reads `GET /api/v1/policy` once, when you open it, the same report as `rocky policy show`. It does not poll. The rules are read-only here: to change one, edit the `[policy]` block of `rocky.toml` in a reviewed commit.
+
+The page opens with one sentence: how many rules, what an agent gets when no rule matches, how many change freezes are in force, and how many rules have used up their autonomy budget. The change freezes in force come next, then the rules.
+
+The **Rules** table lists the rules in file order. Each row shows the actor, the action, the scope, the outcome, the `verify_after` checks and the autonomy budget. The order does not decide alone. A matching deny always wins. Otherwise a rule wins over another when it matches every condition the other matches, plus more. When neither rule covers the other, the stricter outcome wins, then the earlier rule. A refined action, such as `schema_change.breaking`, counts as one more condition. An autonomy budget shows how many verify-after failures the rule had in its window, out of how many it allows. A rule that used up its budget has an amber row: its allow needs review until the failures leave the window. When the engine did not count the failures, the count is a grey dash with the reason, never 0. The last row is the default for an agent when no rule matches. A human is never gated when no rule matches.
+
+With no `[policy]` block, the page says there are no rules yet and shows the defaults. The engine then reads no change freeze, so the page says the freezes were not read, not that there are none.
+
+Each change freeze in force shows its actor, scope, reason, when it started and where it was recorded (the decision ledger or a durable marker). On a remote `[state]` backend the list can miss a change freeze that another server recorded, and the page says so. In operator mode, **Lift change freeze** runs the same `unfreeze` job as the Inbox (see [Change freeze](#change-freeze)). The page then reads the policy again. A read-only page shows the `rocky policy unfreeze` command instead.
+
 ## Settings
 
 Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails affects that part only. A refused read shows the status and the error code, and often a command to run.
@@ -217,16 +229,13 @@ Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the
 
 ## Areas without a screen
 
-Four of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Three of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
 | Projects | One project for now: the one this server runs. |
 | Scheduler | No page of its own yet. The schedule status is on Project. |
-| Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
-
-The API route named above answers today. The [Embedding guide](/guides/embedding/) covers it.
 
 ## Operator mode
 
@@ -346,7 +355,7 @@ A plan file cut part-way is refused at apply. Cancel reaches only jobs this serv
 - **It cannot apply or run an archive plan.** Archive deletes rows and then vacuums with no retention window, so it cannot be undone. The change screen shows no Apply button for an archive change, and the server answers `409 archive_apply_terminal_only` to `POST /api/v1/jobs/apply` for one. `rocky archive` stays in a terminal. Apply the plan there with `rocky apply <plan-id>`.
 - **It cannot sign a branch approval.** Sign it in a terminal with `rocky branch approve <branch>`.
 - **It cannot know the spec digest for you.** A change bound to a data product applies only with a digest you type, and the digest must come from the approval.
-- **It cannot edit policy rules.** The Oversight screens report decisions, and `/api/v1/policy` reads the rules back. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
+- **It cannot edit policy rules.** The Oversight screens report decisions, and the Policies screen reads the rules back from `/api/v1/policy`. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
 
 ## How the server protects the page
 

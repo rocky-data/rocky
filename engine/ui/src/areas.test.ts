@@ -33,6 +33,7 @@ describe("AREAS", () => {
       review: "/ui/review",
       products: "/ui/governor/products",
       governance: "/ui/governor/scorecard",
+      policies: "/ui/governor/policies",
       settings: "/ui/settings",
     });
   });
@@ -83,6 +84,7 @@ describe("areaFromPath", () => {
     ["/ui/governor/custody", "governance"],
     ["/ui/governor/audit", "governance"],
     ["/ui/governor/products", "products"],
+    ["/ui/governor/policies", "policies"],
   ])("puts %s under %s", (path, area) => {
     expect(areaFromPath(path)).toBe(area);
   });
