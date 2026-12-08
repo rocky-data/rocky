@@ -538,3 +538,155 @@ async fn session_time_zone_is_utc_live() {
         .expect("current_timezone");
     assert_eq!(result.rows[0][0].as_str(), Some("UTC"));
 }
+
+/// The snapshot surrogate key (`scd_id`) runs on Trino and gives the same
+/// lower-case hex as `md5` on the other warehouses (#2929): Trino's `md5`
+/// takes `varbinary`, so the default `md5(<varchar>)` is refused.
+#[tokio::test]
+#[ignore = "requires a live Trino coordinator at TRINO_HOST:TRINO_PORT (default localhost:8080); run with `--ignored`"]
+async fn surrogate_key_matches_md5_hex_live() {
+    let adapter = build_adapter();
+    let key = adapter
+        .dialect()
+        .surrogate_key_expr(&["'a'", "'b'", "NULL"]);
+    let result = adapter
+        .execute_query(&format!("SELECT {key}"))
+        .await
+        .unwrap_or_else(|e| panic!("Trino rejected `{key}`: {e}"));
+    // MD5 of `a-b-_dbt_utils_surrogate_key_null_`.
+    assert_eq!(
+        result.rows[0][0].as_str(),
+        Some("f48d5a037862ebdbefea3982529aa45c")
+    );
+}
+
+/// `rocky snapshot` (the `rocky_core::snapshots` SCD2 statements) bootstraps,
+/// closes a changed row, opens its new version, adds a new key, closes a
+/// deleted key, and changes nothing on a repeat run, on Trino + Iceberg
+/// (#2929). The `memory` connector cannot run it: it refuses `MERGE` and
+/// `UPDATE` ("This connector does not support modifying table rows").
+#[tokio::test]
+#[ignore = "requires the Trino+Iceberg conformance stack (tests/iceberg/docker-compose.yml); run with --ignored"]
+async fn snapshot_scd2_runs_on_iceberg() {
+    use rocky_core::snapshots::{
+        SnapshotConfig, SnapshotStrategy, generate_initial_load_sql, generate_snapshot_sql,
+    };
+    use rocky_ir::{SourceRef, TargetRef};
+
+    let adapter = build_adapter();
+    let has_iceberg = adapter
+        .execute_query("SHOW CATALOGS")
+        .await
+        .map(|r| {
+            r.rows
+                .iter()
+                .any(|row| row.first().and_then(|v| v.as_str()) == Some("iceberg"))
+        })
+        .unwrap_or(false);
+    if !has_iceberg {
+        eprintln!("SKIP snapshot_scd2_runs_on_iceberg: no `iceberg` catalog");
+        return;
+    }
+    let dialect = adapter.dialect();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let schema = format!("rocky_snap_{nanos}");
+    adapter
+        .execute_statement(&format!("CREATE SCHEMA IF NOT EXISTS iceberg.{schema}"))
+        .await
+        .expect("create iceberg schema");
+    let src = dialect.format_table_ref("iceberg", &schema, "src").unwrap();
+    let hist = dialect
+        .format_table_ref("iceberg", &schema, "hist")
+        .unwrap();
+    adapter
+        .execute_statement(&format!(
+            "CREATE TABLE {src} (id INTEGER, name VARCHAR, updated_at TIMESTAMP(6))"
+        ))
+        .await
+        .expect("create source");
+    adapter
+        .execute_statement(&format!(
+            "INSERT INTO {src} VALUES (1, 'a', TIMESTAMP '2024-01-01 00:00:00'), \
+             (2, 'b', TIMESTAMP '2024-01-01 00:00:00')"
+        ))
+        .await
+        .expect("seed source");
+
+    let cfg = SnapshotConfig {
+        source: SourceRef {
+            catalog: "iceberg".into(),
+            schema: schema.clone(),
+            table: "src".into(),
+        },
+        target: TargetRef {
+            catalog: "iceberg".into(),
+            schema: schema.clone(),
+            table: "hist".into(),
+        },
+        unique_key: vec!["id".into()],
+        strategy: SnapshotStrategy::Timestamp {
+            updated_at: "updated_at".into(),
+        },
+        invalidate_hard_deletes: true,
+    };
+    let cols: Vec<String> = ["id", "name", "updated_at"].map(String::from).to_vec();
+    let run = || async {
+        adapter
+            .execute_statement(&generate_initial_load_sql(&cfg, dialect).unwrap())
+            .await
+            .expect("initial load");
+        for stmt in generate_snapshot_sql(&cfg, dialect, &cols).unwrap() {
+            adapter
+                .execute_statement(&stmt)
+                .await
+                .unwrap_or_else(|e| panic!("Trino rejected `{stmt}`: {e}"));
+        }
+    };
+    let history = || async {
+        let r = adapter
+            .execute_query(&format!(
+                "SELECT CAST(id AS VARCHAR) || ':' || name || ':' || CAST(is_current AS VARCHAR) \
+                 FROM {hist} ORDER BY id, valid_from"
+            ))
+            .await
+            .expect("read history");
+        r.rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    run().await;
+    assert_eq!(history().await, ["1:a:true", "2:b:true"]);
+
+    for stmt in [
+        format!(
+            "UPDATE {src} SET name = 'a2', updated_at = TIMESTAMP '2024-02-01 00:00:00' WHERE id = 1"
+        ),
+        format!("DELETE FROM {src} WHERE id = 2"),
+        format!("INSERT INTO {src} VALUES (3, 'c', TIMESTAMP '2024-02-01 00:00:00')"),
+    ] {
+        adapter
+            .execute_statement(&stmt)
+            .await
+            .expect("change source");
+    }
+    run().await;
+    let expected = ["1:a:false", "1:a2:true", "2:b:false", "3:c:true"];
+    assert_eq!(history().await, expected);
+    run().await;
+    assert_eq!(history().await, expected, "a repeat run changes nothing");
+
+    let _ = adapter
+        .execute_statement(&format!("DROP TABLE IF EXISTS {hist}"))
+        .await;
+    let _ = adapter
+        .execute_statement(&format!("DROP TABLE IF EXISTS {src}"))
+        .await;
+    let _ = adapter
+        .execute_statement(&format!("DROP SCHEMA IF EXISTS iceberg.{schema}"))
+        .await;
+}

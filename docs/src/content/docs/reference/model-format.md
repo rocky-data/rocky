@@ -242,7 +242,7 @@ name = "customer_sk"
 columns = ["tenant_id", "customer_id"]
 ```
 
-At `rocky run` (and on the emit-SQL path), Rocky appends `CAST(md5(...) AS <string_type>) AS <name>` to the projection, in the dialect's form (`STRING` on Databricks and BigQuery, `VARCHAR` on Snowflake, DuckDB and Trino; BigQuery uses `to_hex(...)` / `concat(...)`). The hash matches `dbt_utils.generate_surrogate_key` over the same columns on the same warehouse, so keys join across Rocky and dbt models. NULL inputs coalesce to a fixed sentinel first. The block refuses an unknown key (`colums = [...]` fails the load), an empty `columns` list, and a name or column that is not a valid identifier. Declare several blocks for several key columns.
+At `rocky run` (and on the emit-SQL path), Rocky appends `CAST(md5(...) AS <string_type>) AS <name>` to the projection, in the dialect's form (`STRING` on Databricks and BigQuery, `VARCHAR` on Snowflake, DuckDB and Trino; BigQuery uses `to_hex(...)` / `concat(...)`; Trino hashes the UTF-8 bytes with `lower(to_hex(md5(to_utf8(...))))`, because its `md5` takes binary input). The hash matches `dbt_utils.generate_surrogate_key` over the same columns on the same warehouse, so keys join across Rocky and dbt models. NULL inputs coalesce to a fixed sentinel first. The block refuses an unknown key (`colums = [...]` fails the load), an empty `columns` list, and a name or column that is not a valid identifier. Declare several blocks for several key columns.
 
 ### `[[tests]]`
 

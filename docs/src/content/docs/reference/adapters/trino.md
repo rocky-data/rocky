@@ -77,7 +77,7 @@ The results below come from the Rocky code and one manual run, not from a mainta
 | `delete_insert` | A `DELETE` of the incoming keys, then an `INSERT`. Not atomic. The connector must support `DELETE`. |
 | `merge`, `incremental` with `unique_key` | **Not supported.** The run fails with `MERGE not supported by the Trino adapter v0`. |
 | `time_interval`, `microbatch` | **Does not work.** See [Time intervals](#time-intervals-do-not-work). |
-| Snapshot models | **Does not work.** The first run of a `timestamp`-strategy model with default columns fails. The generated SQL calls `md5` on a string, and Trino accepts only binary input there. |
+| Snapshot models | Works on a connector that supports `MERGE` and `UPDATE`, such as Iceberg. On the `memory` connector the first run works, and the second run fails with `This connector does not support modifying table rows`. |
 | `materialized_view` | **Not supported.** The run fails. |
 | `dynamic_table` | **Not supported.** It is a Snowflake strategy. The run fails. |
 | `content_addressed` | Not tested on Trino. Rocky does not refuse it. It writes files to object storage itself. |
@@ -85,7 +85,7 @@ The results below come from the Rocky code and one manual run, not from a mainta
 
 `rocky compile` does not report the `merge` or `materialized_view` failures. `rocky emit-sql` does: it lists those models as not emitted.
 
-A snapshot pipeline (`[pipeline.NAME] type = "snapshot"`) is a different path from a snapshot model. The [Snapshot reference](/reference/model-format/#snapshot) compares the two. The pipeline uses `MERGE`, so the connector must support `MERGE`. A changed row was checked on the Iceberg connector. Hard deletes were not checked.
+A snapshot pipeline (`[pipeline.NAME] type = "snapshot"`) is a different path from a snapshot model. The [Snapshot reference](/reference/model-format/#snapshot) compares the two. The pipeline also uses `MERGE` and `UPDATE`, so the connector must support both. Both `rocky snapshot` and `rocky run` on a snapshot pipeline were run on Trino 484 with Iceberg: a new key, a changed row, a deleted key (`invalidate_hard_deletes = true`) and a repeat run that changes nothing.
 
 ### How a full refresh replaces a table
 
@@ -151,7 +151,7 @@ For which column type changes Rocky applies in place, see [Schema drift](/concep
 
 ## Testing
 
-The live tests are narrow. They cover a `SELECT`, a create, insert, read and drop cycle, a failed staged replace, string literals, the UTC session and one Iceberg type widening. They do not run the strategies above through `rocky run`. CI does not run them.
+The live tests are narrow. They cover a `SELECT`, a create, insert, read and drop cycle, a failed staged replace, string literals, the UTC session, one Iceberg type widening, the snapshot surrogate key and a snapshot pipeline's SQL on Iceberg. They do not run the strategies above through `rocky run`. CI does not run them.
 
 ```bash
 cargo test -p rocky-trino --features trino-conformance -- --ignored

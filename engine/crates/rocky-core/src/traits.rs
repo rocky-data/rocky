@@ -2033,8 +2033,10 @@ pub trait SqlDialect: Send + Sync {
     ///
     /// The default form — `md5(cast(coalesce(cast(c as <str>), '<sentinel>') ||
     /// '-' || … as <str>))` — matches dbt's default adapter (Databricks,
-    /// Snowflake, DuckDB, Trino all concatenate with `||`). BigQuery overrides
+    /// Snowflake, DuckDB concatenate with `||`). BigQuery overrides
     /// this to wrap the hash in `to_hex(...)` and concatenate with `concat(...)`.
+    /// Trino overrides it because its `md5` takes `varbinary`:
+    /// `lower(to_hex(md5(to_utf8(...))))`.
     /// Byte-exact parity with a specific dbt project's output is validated by
     /// the SQL parity harness, which is the source of truth for case/spacing.
     ///
