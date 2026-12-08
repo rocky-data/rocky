@@ -8393,6 +8393,20 @@ impl StateStore {
         Ok(())
     }
 
+    /// Test-only: write a byte blob under a `schedule_state` key that is not
+    /// valid cursor JSON, so [`Self::get_schedule_state`] fails for that
+    /// pipeline.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_corrupt_schedule_state_row(&self, pipeline: &str) -> Result<(), StateError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(SCHEDULE_STATE)?;
+            table.insert(pipeline, b"{not valid cursor json".as_slice())?;
+        }
+        self.commit_write(txn)?;
+        Ok(())
+    }
+
     /// Test-only: write a byte blob under an `input_provenance` key that is
     /// not valid `ProvenanceRecord` JSON, so [`Self::get_provenance`] fails
     /// for that model.

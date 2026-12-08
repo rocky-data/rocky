@@ -8463,6 +8463,11 @@ pub struct SchedulePipelineStatus {
     pub pipeline: String,
     /// False when the schedule declares `enabled = false`.
     pub enabled: bool,
+    /// True when the pipeline is paused at runtime by `rocky state schedule
+    /// pause`. A paused pipeline does not fire until `rocky state schedule
+    /// resume`, whatever its triggers say. False when no state store exists
+    /// yet: no pause was ever recorded.
+    pub paused: bool,
     /// The cron expression, when one is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cron: Option<String>,
@@ -8500,6 +8505,10 @@ pub struct SchedulePipelineStatus {
     /// the stored cursor, not on the clock, so a stalled timer reports the slot
     /// it missed rather than a healthy-looking future one. Null for
     /// `after`/`freshness` schedules, which have no projectable instant.
+    ///
+    /// A paused pipeline (`paused`) does not fire at this instant. The value is
+    /// the occurrence that becomes due when it is resumed, subject to
+    /// `catchup`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
@@ -8656,7 +8665,9 @@ pub enum CronCheck {
     /// will meet the deadline. `warning` says so.
     Disabled,
     /// `next_fire_at` is earlier than `now`: a cron slot was missed and has
-    /// not run. The same strict test as `counts.overdue`. Reported whether
+    /// not run. The same strict test as `counts.overdue`, but a paused
+    /// pipeline is reported here too: it will not start in time either.
+    /// Reported whether
     /// or not the latest start is known. `warning` says so. When `at` is
     /// known and `now` is later than it, `cron_too_late` is `true` too.
     Overdue,
@@ -8965,7 +8976,10 @@ pub struct ScheduleStatusCounts {
     pub throttled: usize,
     /// How many have a `submitted` claim — a run believed to be in flight.
     pub in_flight: usize,
-    /// How many have a `next_fire_at` in the past (overdue).
+    /// How many are paused at runtime (`paused`).
+    pub paused: usize,
+    /// How many have a `next_fire_at` in the past (overdue). A paused
+    /// pipeline is not counted: it is held, not late.
     pub overdue: usize,
     /// How many declare a schedule that cannot be resolved.
     pub config_errors: usize,
