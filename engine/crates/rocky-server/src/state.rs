@@ -15,6 +15,7 @@ use rocky_core::dag_status::DagStatusStore;
 
 use crate::auth::ServeToken;
 use crate::schema_cache_throttle::SchemaCacheThrottle;
+use rocky_core::config_error_text::with_config_errors_redacted;
 
 /// How long `GET /api/v1/models/{name}/rows` waits for a sample before
 /// answering `504 sample_timeout`, unless [`ServerState::set_sample_timeout`]
@@ -557,7 +558,10 @@ impl ServerState {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "rocky.toml".to_string());
                 warn!(error = %e, config = %path, "rocky.toml could not be read");
-                Some(format!("{path} could not be read: {e}"))
+                // The reason is served over HTTP; the log line above keeps
+                // the full report.
+                let detail = e.redacted_message();
+                Some(format!("{path} could not be read: {detail}"))
             }
         };
         let project_config = project_config.ok().flatten();
@@ -671,7 +675,7 @@ impl ServerState {
                     result
                 }
                 Some(Err(e)) => {
-                    let reason = format!("{e:#}");
+                    let reason = with_config_errors_redacted(&format!("{e:#}"));
                     // The fallback fails outright when `models/` is absent or
                     // holds no model ("no models found"). Serving nothing with
                     // the loader error buried in diagnostics would be a `200`
@@ -785,7 +789,7 @@ impl ServerState {
                 // the SPA describing a project whose models cannot be read as
                 // clean.
                 warn!(error = %e, "compilation failed");
-                let reason = e;
+                let reason = with_config_errors_redacted(&e);
                 self.publish_failure(reason.clone()).await;
                 RecompileOutcome {
                     config_error: config_unreadable,
