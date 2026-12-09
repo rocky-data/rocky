@@ -213,7 +213,7 @@ export interface BriefDecisionEntry {
 /**
  * Autonomy section — rules whose autonomy budget is currently exhausted (degraded to `require_review`) and policy freezes in force.
  *
- * This is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, `no_data` when nothing is degraded or frozen.
+ * This is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, or when `[state]` is a remote backend, nothing is frozen, and either a `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no durable freeze-marker tier read (Valkey, or an unreadable tier). The local ledger is only a mirror there: budget failures are not counted, freezes may be missing, and the note says which. `no_data` when nothing is degraded or frozen.
  */
 export interface BriefAutonomySection {
   /**

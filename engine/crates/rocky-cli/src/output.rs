@@ -4262,6 +4262,10 @@ pub struct AiSyncProposal {
     /// each. Empty when there is no baseline or nothing changed.
     #[serde(default)]
     pub upstream_changes: Vec<String>,
+    /// Whether `--apply` wrote this proposal to the model file and
+    /// advanced its upstream baseline. Always `false` without `--apply`.
+    #[serde(default)]
+    pub applied: bool,
 }
 
 /// JSON output for `rocky ai-explain`.
@@ -8502,6 +8506,18 @@ pub struct SchedulePipelineStatus {
     /// `after`/`freshness` schedules, which have no projectable instant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
+    /// The cron slots in the next 24 hours after `now`, oldest first.
+    ///
+    /// A slot is a time the cron expression matches. Slots missed between two
+    /// ticks follow the pipeline's `catchup` setting: `latest` runs one of them
+    /// and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as
+    /// `next_fire_at`. A slot that is already due is not listed. Empty (and
+    /// left out) for `after`/`freshness` schedules, a disabled schedule, and a
+    /// cron with no fire anchor yet, and for a paused pipeline (it does not fire
+    /// until resumed). At most 1440 entries, so a cron with a seconds field can
+    /// list fewer than 24 hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_fires: Vec<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle: Option<ScheduleThrottleStatus>,
@@ -9664,6 +9680,7 @@ mod cost_finalize_tests {
                 upstream_key: "wh.raw.events".to_string(),
                 max_ts: None,
                 row_count: Some(42),
+                change_marker: None,
                 consumed_column_hashes: None,
             }],
         });
@@ -10225,6 +10242,7 @@ mod run_record_tests {
             upstream_key: "cat.sch.u".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![rocky_core::state::ColumnHash {
                 column: "id".to_string(),
                 hash: "h_id".to_string(),
@@ -12461,7 +12479,12 @@ pub struct BriefSchedulerFailureEntry {
 /// This is a *current-state* projection over the whole decision ledger — each
 /// budget uses its own configured window, independent of the digest's
 /// `--since`. It fails closed: `unavailable` when the ledger or config can't be
-/// read, `no_data` when nothing is degraded or frozen.
+/// read, or when `[state]` is a remote backend, nothing is frozen, and either a
+/// `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no
+/// durable freeze-marker tier read (Valkey, or an unreadable tier). The local
+/// ledger is only a mirror there: budget failures are not counted, freezes may
+/// be missing, and the note says which. `no_data` when nothing is degraded or
+/// frozen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BriefAutonomySection {
     pub availability: SectionAvailability,

@@ -309,8 +309,9 @@ pub const W068: &str = "W068";
 /// [`crate::column_type_check`] when the model runs on DuckDB. It is judged
 /// only for a column that provably is a source column, and is an error only
 /// where DuckDB is shown to bind the call (the list [`E068`] uses) and the
-/// source schema is a seed, a live read or a trusted cache entry; otherwise
-/// it is [`W069`].
+/// source schema is a seed or a live read; otherwise it is [`W069`]. A
+/// schema-cache entry always gives [`W069`]: the cache does not record the
+/// catalog or the warehouse an entry came from (#2954).
 pub const E069: &str = "E069";
 /// The warning form of [`E069`]: a call in a place DuckDB may skip, a source
 /// schema Rocky cannot confirm is current, or a seed file that may change the

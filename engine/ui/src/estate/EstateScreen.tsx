@@ -24,7 +24,9 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
-import { modelFromSearch } from "../router";
+import { modelFromSearch, navigateTo, pathForLane, useSegments } from "../router";
+import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab";
+import { MaintenanceTab, type GcLoader, type RetentionLoader } from "./MaintenanceTab";
 import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
 import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
@@ -72,18 +74,113 @@ export const LEDGER_REFRESH_MS = 30_000;
  */
 export const COMPILE_RECHECK_MS = 5_000;
 
+export const PROJECT_TABS = [
+  { id: "overview", label: "Overview", path: pathForLane("estate") },
+  { id: "problems", label: "Problems", path: pathForLane("estate", "problems") },
+  { id: "maintenance", label: "Maintenance", path: pathForLane("estate", "maintenance") },
+] as const;
+
+export type ProjectTab = (typeof PROJECT_TABS)[number]["id"];
+
+/**
+ * `/ui/estate/problems` is Problems, `/ui/estate/maintenance` is Maintenance;
+ * the bare lane, or any other segment, is Overview.
+ */
+export function projectTabFromSegment(segment: string | null): ProjectTab {
+  if (segment === "problems" || segment === "maintenance") return segment;
+  return "overview";
+}
+
+function ProjectTabs({ tab }: { tab: ProjectTab }) {
+  return (
+    <nav aria-label="Project screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
+      {PROJECT_TABS.map((entry) => (
+        <a
+          key={entry.id}
+          href={entry.path}
+          aria-current={entry.id === tab ? "page" : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            // Already here: a push would add a history entry and drop `?model=`.
+            if (entry.id !== tab) navigateTo(entry.path);
+          }}
+          className={
+            entry.id === tab
+              ? "-mb-px border-b-2 border-ink pb-2 font-medium text-ink"
+              : "pb-2 text-ink-2 hover:text-ink"
+          }
+        >
+          {entry.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+/**
+ * Project: the Overview (the DAG, the runs list, the schedule status),
+ * Problems (compile diagnostics and lint findings) and Maintenance (retention
+ * and derivable ledger artifacts). Each tab is mounted only while it is
+ * open, so Problems and Maintenance read their routes on their tab, once.
+ */
+export function EstateScreen({
+  loadCompile,
+  loadLint,
+  loadRetention,
+  loadRetentionDrift,
+  loadGc,
+  ...overview
+}: Parameters<typeof EstateOverview>[0] & {
+  loadCompile?: CompileLoader;
+  loadLint?: LintLoader;
+  loadRetention?: RetentionLoader;
+  loadRetentionDrift?: RetentionLoader;
+  loadGc?: GcLoader;
+}) {
+  const segments = useSegments();
+  // Only the estate lane has these tabs: `/ui/nope/problems` is the estate by
+  // the lane rule, and it is Overview.
+  const tab = projectTabFromSegment(segments[0] === "estate" ? (segments[1] ?? null) : null);
+  if (tab === "problems") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="What the compiler and the linter found in its models." />
+        <ProjectTabs tab={tab} />
+        <ProblemsTab loadCompile={loadCompile} loadLint={loadLint} />
+      </div>
+    );
+  }
+  if (tab === "maintenance") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="Retention, and the derivable ledger artifacts." />
+        <ProjectTabs tab={tab} />
+        <MaintenanceTab
+          loadRetention={loadRetention}
+          loadRetentionDrift={loadRetentionDrift}
+          loadGc={loadGc}
+          now={overview.now}
+        />
+      </div>
+    );
+  }
+  return <EstateOverview {...overview} tabs={<ProjectTabs tab={tab} />} />;
+}
+
 /**
  * The estate: the DAG, the runs list, the schedule status. Each panel owns
  * its producer's state, so one refused route shows its envelope while the
  * others render.
  */
-export function EstateScreen({
+function EstateOverview({
   loaders = defaultLoaders,
   jobs,
   refreshMs = LEDGER_REFRESH_MS,
   recheckMs = COMPILE_RECHECK_MS,
   now,
+  tabs,
 }: {
+  tabs?: ReactNode;
   loaders?: EstateLoaders;
   /** Where Run and Plan submit their jobs. Tests hand in a fake. */
   jobs?: JobClient;
@@ -189,6 +286,7 @@ export function EstateScreen({
           Refresh
         </button>
       </ScreenHeader>
+      {tabs}
 
       <Panel title="Overview" producer="GET /api/v1/project">
         <Loaded resource={project}>{(value) => <ProjectStrip project={value} now={now} />}</Loaded>
