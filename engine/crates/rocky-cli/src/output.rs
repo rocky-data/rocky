@@ -9676,6 +9676,7 @@ mod cost_finalize_tests {
                 upstream_key: "wh.raw.events".to_string(),
                 max_ts: None,
                 row_count: Some(42),
+                change_marker: None,
                 consumed_column_hashes: None,
             }],
         });
@@ -10237,6 +10238,7 @@ mod run_record_tests {
             upstream_key: "cat.sch.u".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![rocky_core::state::ColumnHash {
                 column: "id".to_string(),
                 hash: "h_id".to_string(),
