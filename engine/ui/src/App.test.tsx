@@ -13,6 +13,7 @@ import {
   type Waiting,
 } from "./App";
 import { AREAS, NOT_YET_HEADING, areaFromPath } from "./areas";
+import { EstateScreen, defaultLoaders } from "./estate/EstateScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { OPERATOR_MODE_LABEL, READ_ONLY_REASON } from "./operator";
 import type { JobListClient } from "./jobs/store";
@@ -229,16 +230,16 @@ describe("App", () => {
     }
   });
 
-  it("renders the thirteen areas: nine links, four disabled with their reasons", () => {
+  it("renders the thirteen areas: ten links, three disabled with their reasons", () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
     const nav = liveAreasNav();
-    // Nine that open a screen, then the four that do not, folded under one
+    // Ten that open a screen, then the three that do not, folded under one
     // disclosure. Queried as its own element, not as page text, so the test
     // fails if the summary goes and only a reason still names it.
     const later = within(nav).getByText(NOT_YET_HEADING, { selector: "span" }).closest("summary");
     expect(later).not.toBeNull();
-    // Folded by default: the nine real areas own the rail.
+    // Folded by default: the ten real areas own the rail.
     expect(later?.closest("details")).not.toHaveAttribute("open");
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Inbox",
@@ -249,10 +250,11 @@ describe("App", () => {
       "Quality",
       "Data products",
       "Oversight",
+      "Policies",
       "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(4);
+    expect(disabled).toHaveLength(3);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
     expect(within(nav).getByText("No page of its own yet. The schedule status is on Project.")).toBeInTheDocument();
@@ -279,7 +281,7 @@ describe("App", () => {
       expect(found.map(({ heading, links }) => [heading, links])).toEqual([
         ["Work", ["Inbox", "Changes"]],
         ["Data", ["Project", "Catalog", "Runs", "Quality", "Data products"]],
-        ["Govern", ["Oversight"]],
+        ["Govern", ["Oversight", "Policies"]],
         ["System", ["Settings"]],
       ]);
       // Each list is named by its own heading.
@@ -301,6 +303,7 @@ describe("App", () => {
         "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
+        "/ui/governor/policies",
         "/ui/settings",
       ]);
       for (const href of hrefs) {
@@ -522,7 +525,7 @@ describe("App", () => {
     ["/ui/governor/audit/revenue%20daily", "Oversight", "true", "governor slot"],
     ["/ui/governor/products/revenue%20daily", "Data products", "page", "governor slot"],
     ["/ui/review/plan-1", "Changes", "page", "review slot"],
-    ["/ui/nope", "Project", "page", "estate slot"],
+    ["/ui/nope", "Project", "true", "estate slot"],
   ])("deep-links %s under %s", (path, area, mark, slot) => {
     window.history.pushState(null, "", path);
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -536,7 +539,6 @@ describe("App", () => {
     ["/ui/governor/custody/freeze%3Aglobal", "Trace"],
     ["/ui/governor/audit", "Audit log"],
     ["/ui/governor/products", "Data products"],
-    ["/ui/estate", "Project"],
   ])("marks exactly one current page on the whole page at %s", (path, page) => {
     // The real governor tab bar, not a slot: the defect this pins was a tab
     // and a sidebar entry both claiming the page, which a slot cannot show.
@@ -555,6 +557,29 @@ describe("App", () => {
     expect([...pages].map((node) => node.textContent)).toEqual([page]);
   });
 
+  it.each([
+    ["/ui/estate", "Overview"],
+    ["/ui/estate/problems", "Problems"],
+    ["/ui/nope/problems", "Overview"],
+  ])("marks exactly one current page on the real Project screen at %s", (path, page) => {
+    // The real Project screen, not a stub: its own tab bar and the sidebar
+    // entry must not both claim the page.
+    window.history.pushState(null, "", path);
+    const down = () => Promise.reject(new Error("offline"));
+    const estate = (
+      <EstateScreen
+        loaders={{ ...defaultLoaders, project: down, dag: down, models: down, runs: down, schedule: down, spool: down }}
+        refreshMs={0}
+        loadCompile={down}
+        loadLint={down}
+      />
+    );
+    render(<App fetchMeta={readyMeta} {...slots} estate={estate} />);
+    const pages = document.querySelectorAll('[aria-current="page"]');
+    expect([...pages].map((node) => node.textContent)).toEqual([page]);
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
+  });
+
   it("follows Back and Forward", async () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -565,7 +590,8 @@ describe("App", () => {
       window.history.back();
     });
     await waitFor(() => expect(screen.getByText("estate slot")).toBeInTheDocument());
-    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "page");
+    // Project has tabs, so its sidebar entry is the current section.
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
   });
 
   describe("the drawer below the breakpoint", () => {
@@ -591,7 +617,7 @@ describe("App", () => {
     });
 
     it("leaves one set of areas in the reading order while it is open", async () => {
-      window.history.pushState(null, "", "/ui/estate");
+      window.history.pushState(null, "", "/ui/review");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const button = openButton();
       fireEvent.click(button);
@@ -605,7 +631,7 @@ describe("App", () => {
       const announced = [...document.querySelectorAll('[aria-current="page"]')].filter(
         (node) => node.closest('[aria-hidden="true"]') === null,
       );
-      expect(announced.map((node) => node.textContent)).toEqual(["Project"]);
+      expect(announced.map((node) => node.textContent)).toEqual(["Changes"]);
       // And the engine line is drawn twice but read once, from one request.
       expect(screen.getAllByText("engine slot")).toHaveLength(2);
     });
