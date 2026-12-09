@@ -40,7 +40,7 @@ use rocky_core::models::StrategyConfig;
 use rocky_core::state::StateStore;
 use rocky_ir::dag::{DagNode, execution_layers};
 
-use crate::commands::audit::{blast_radius_of, compile_project};
+use crate::commands::audit::{blast_radius_of, project_compiler_config};
 use crate::commands::containment::{ProducerIndex, ReadResolution, TwoPartReading, reaches};
 use crate::commands::review::record_plan_review_escalation;
 use crate::commands::run::backfill_target_adapter;
@@ -87,6 +87,7 @@ pub async fn run_backfill(
         actor,
         output_json,
     )
+    .await
 }
 
 /// Inner implementation — takes an explicit project `root` so tests can pass a
@@ -94,7 +95,7 @@ pub async fn run_backfill(
 /// config and the models directory are all read under `root`, as apply reads
 /// them (#2340).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_backfill_in(
+pub(crate) async fn run_backfill_in(
     root: &Path,
     config_path: &Path,
     state_path: &Path,
@@ -123,25 +124,32 @@ pub(crate) fn run_backfill_in(
     let config_path = &root.join(config_path);
     let models_dir_at_root = crate::commands::apply::plan_models_dir(root, Some(models_dir));
 
-    // Open the state store best-effort: it is required for --from-last-run and
-    // for the historical cost estimate, but a manual backfill can still compose
-    // (with an unavailable cost estimate) without one.
-    let store = StateStore::open_read_only(state_path).ok();
+    // The state store is opened only for the short reads that need it
+    // (--from-last-run seeds and the cost estimate), never across the compile
+    // or the warehouse describe below. A read-only handle still holds redb's
+    // exclusive file lock, so a handle kept open here would make the schema
+    // cache load fail and every other command see `Busy` while the describe
+    // waits on the warehouse (#2914).
 
     // 1. Compile first so lineage + strategy are available, and so the seed
     //    resolution can validate names against the real model graph.
-    let compiled = compile_project(config_path, state_path, &models_dir_at_root)
+    let compiler_config = project_compiler_config(config_path, state_path, &models_dir_at_root)
+        .context("failed to compile the project for backfill composition")?;
+    let mut compiled = rocky_compiler::compile::compile(&compiler_config)
         .context("failed to compile the project for backfill composition")?;
 
     // 2. Resolve the affected seed models + the trigger label.
     let (seeds, trigger) = if from_last_run {
-        let store = store.as_ref().with_context(|| {
-            format!(
-                "no state store at {} — --from-last-run needs run history",
-                state_path.display()
-            )
-        })?;
-        (seeds_from_last_run(store, &compiled)?, "last_run_failure")
+        let store = StateStore::open_read_only(state_path)
+            .ok()
+            .with_context(|| {
+                format!(
+                    "no state store at {} — --from-last-run needs run history",
+                    state_path.display()
+                )
+            })?;
+        // The handle drops at the end of this block, before the describe.
+        (seeds_from_last_run(&store, &compiled)?, "last_run_failure")
     } else {
         if seed_models.is_empty() {
             bail!(
@@ -201,6 +209,24 @@ pub(crate) fn run_backfill_in(
         )
     })?;
 
+    // Check the contract types the cache cannot settle as `rocky plan` and
+    // `rocky run` check them (#2896): describe the sources on the warehouse
+    // the apply runs on, before the compile errors below refuse. The apply
+    // replays this map and never describes live. The warehouse is opened
+    // only when a contract needs it.
+    let described = crate::commands::run::describe_sources_on_adapter(
+        &compiled,
+        &compiler_config,
+        &backfill_cfg,
+        &backfill_target_adapter(&backfill_cfg),
+    )
+    .await;
+    crate::commands::run::settle_contracts_with_described_sources(
+        &mut compiled,
+        &compiler_config,
+        &described,
+    );
+
     // How the apply's warehouse binds a two-part read (#2824).
     let reading = two_part_reading(&backfill_cfg);
 
@@ -221,9 +247,14 @@ pub(crate) fn run_backfill_in(
                 diagnostic.model, diagnostic.code, diagnostic.message
             );
         }
+        let named: Vec<String> = errors
+            .iter()
+            .map(|d| format!("{} ({})", d.code, d.model))
+            .collect();
         bail!(
-            "backfill refused: {} compile error(s) in its model scope",
-            errors.len()
+            "backfill refused: {} compile error(s) in its model scope: {}",
+            errors.len(),
+            named.join(", ")
         );
     }
 
@@ -294,10 +325,12 @@ pub(crate) fn run_backfill_in(
         )
     }));
 
-    // 6. Cost estimate from historical observations (offline).
+    // 6. Cost estimate from historical observations (offline). Best-effort:
+    // a manual backfill still composes (with an unavailable estimate) without
+    // a state store. The read handle drops here so the escalation write below
+    // can open its own handle on the same store.
+    let store = StateStore::open_read_only(state_path).ok();
     let cost_estimate = estimate_cost(&ordered, store.as_ref(), &backfill_cfg);
-    // The read handle drops here so the escalation write below can open its
-    // own handle on the same store.
     drop(store);
 
     // 7. Persist the plan (always review-gated).
@@ -371,9 +404,8 @@ pub(crate) fn run_backfill_in(
         config_identity,
         fingerprint_version: crate::plan_store::CURRENT_FINGERPRINT_VERSION,
         reviewed_source_schemas,
-        // A backfill plan describes no source yet (#2635), so its apply keeps
-        // the cache-only contract verdict.
-        described_source_schemas: std::collections::BTreeMap::new(),
+        // Name-sorted for a stable `plan_id`; empty is left out of the JSON.
+        described_source_schemas: described.into_iter().collect(),
     };
     let plan_id = write_plan_governed(
         root,
@@ -885,6 +917,14 @@ fn print_table(out: &BackfillOutput) {
 
 #[cfg(test)]
 mod tests {
+    /// Drive the async plan composer from a sync test.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(future)
+    }
     use super::*;
 
     /// The smallest `rocky.toml` the strict loader accepts. `rocky backfill`
@@ -1239,7 +1279,7 @@ mod tests {
         let config_path = root.join("rocky.toml");
         std::fs::write(&config_path, MINIMAL_CONFIG).unwrap();
 
-        run_backfill_in(
+        block_on(run_backfill_in(
             root,
             &config_path,
             &state_path,
@@ -1251,7 +1291,7 @@ mod tests {
             true,
             &rocky_core::config::PrincipalRef::unnamed(),
             true,
-        )
+        ))
         .unwrap();
 
         // The plan file landed under <root>/.rocky/plans.
@@ -1411,7 +1451,7 @@ mod tests {
 
     fn compose(root: &Path, config_path: &Path) -> Result<()> {
         let (models_dir, state_path) = seed_backfill_project(root);
-        run_backfill_in(
+        block_on(run_backfill_in(
             root,
             config_path,
             &state_path,
@@ -1423,7 +1463,7 @@ mod tests {
             true,
             &rocky_core::config::PrincipalRef::unnamed(),
             true,
-        )
+        ))
     }
 
     /// FAIL-BEFORE: with NO `rocky.toml` the routing identity cannot be

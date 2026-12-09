@@ -538,3 +538,157 @@ async fn session_time_zone_is_utc_live() {
         .expect("current_timezone");
     assert_eq!(result.rows[0][0].as_str(), Some("UTC"));
 }
+
+/// Live receipt for #2928: a `time_interval` / `microbatch` partition
+/// overwrite runs on Trino. The window bounds are the dialect's
+/// `timestamp_literal`, used both in the `DELETE` filter Rocky writes and
+/// in the model's `@start_date` / `@end_date`. Trino refuses a timestamp or
+/// date compared with a bare string, so the old `'…'` literal failed here.
+///
+/// Covers a `TIMESTAMP`, a `DATE` and a `TIMESTAMP WITH TIME ZONE` time
+/// column. Each is overwritten twice for the same window: the second run
+/// must replace the window's rows, not add to them.
+///
+/// Requires the writable-Iceberg stack in `tests/iceberg/` (the `memory`
+/// connector has no `DELETE`). Skips without an `iceberg` catalog.
+#[tokio::test]
+#[ignore = "requires the Trino+Iceberg conformance stack (tests/iceberg/docker-compose.yml); run with --ignored"]
+async fn time_interval_partition_overwrite_runs_on_iceberg() {
+    use chrono::TimeZone;
+    use rocky_core::sql_gen::time_interval_partition_filter;
+    use rocky_ir::ir::PartitionWindow;
+
+    let adapter = build_adapter();
+    let has_iceberg = adapter
+        .execute_query("SHOW CATALOGS")
+        .await
+        .map(|r| {
+            r.rows
+                .iter()
+                .any(|row| row.first().and_then(|v| v.as_str()) == Some("iceberg"))
+        })
+        .unwrap_or(false);
+    if !has_iceberg {
+        eprintln!("SKIP time_interval_partition_overwrite_runs_on_iceberg: no `iceberg` catalog");
+        return;
+    }
+
+    let dialect = adapter.dialect();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let schema = format!("rocky_ti_{nanos}");
+    adapter
+        .execute_statement(&format!("CREATE SCHEMA IF NOT EXISTS iceberg.{schema}"))
+        .await
+        .expect("create iceberg schema");
+
+    let window = PartitionWindow {
+        key: "2026-04-07".to_string(),
+        start: chrono::Utc.with_ymd_and_hms(2026, 4, 7, 0, 0, 0).unwrap(),
+        end: chrono::Utc.with_ymd_and_hms(2026, 4, 8, 0, 0, 0).unwrap(),
+    };
+    let start = dialect.timestamp_literal(&window.start);
+    let end = dialect.timestamp_literal(&window.end);
+
+    // (column type, values: one row before, two inside, one after the window)
+    let cases = [
+        (
+            "TIMESTAMP(6)",
+            [
+                "TIMESTAMP '2026-04-06 23:59:59'",
+                "TIMESTAMP '2026-04-07 00:00:00'",
+                "TIMESTAMP '2026-04-07 23:59:59'",
+                "TIMESTAMP '2026-04-08 00:00:00'",
+            ],
+        ),
+        (
+            "DATE",
+            [
+                "DATE '2026-04-06'",
+                "DATE '2026-04-07'",
+                "DATE '2026-04-07'",
+                "DATE '2026-04-08'",
+            ],
+        ),
+        (
+            "TIMESTAMP(6) WITH TIME ZONE",
+            [
+                "TIMESTAMP '2026-04-06 23:59:59 UTC'",
+                "TIMESTAMP '2026-04-07 00:00:00 UTC'",
+                "TIMESTAMP '2026-04-07 23:59:59 UTC'",
+                "TIMESTAMP '2026-04-08 00:00:00 UTC'",
+            ],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (i, (ty, values)) in cases.iter().enumerate() {
+        let src = dialect
+            .format_table_ref("iceberg", &schema, &format!("src_{i}"))
+            .expect("src ref");
+        let target = dialect
+            .format_table_ref("iceberg", &schema, &format!("target_{i}"))
+            .expect("target ref");
+        let rows = values
+            .iter()
+            .enumerate()
+            .map(|(id, v)| format!("({id}, {v})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for stmt in [
+            format!("CREATE TABLE {src} (id INTEGER, ts {ty})"),
+            format!("INSERT INTO {src} VALUES {rows}"),
+            format!("CREATE TABLE {target} (id INTEGER, ts {ty})"),
+        ] {
+            adapter.execute_statement(&stmt).await.expect(&stmt);
+        }
+
+        // The model body as rendered for this window.
+        let body = format!("SELECT id, ts FROM {src} WHERE ts >= {start} AND ts < {end}");
+        let filter = time_interval_partition_filter("ts", &window, dialect).expect("filter");
+        let stmts = dialect
+            .insert_overwrite_partition(&target, &filter, &body)
+            .expect("overwrite statements");
+
+        let mut err = None;
+        'runs: for _ in 0..2 {
+            for s in &stmts {
+                if let Err(e) = adapter.execute_statement(s).await {
+                    err = Some(format!("{ty}: {s}: {e:?}"));
+                    break 'runs;
+                }
+            }
+        }
+        let ids = adapter
+            .execute_query(&format!("SELECT id FROM {target} ORDER BY id"))
+            .await
+            .map(|r| {
+                r.rows
+                    .iter()
+                    .map(|row| row[0].to_string())
+                    .collect::<Vec<_>>()
+            });
+
+        for t in [&src, &target] {
+            let _ = adapter
+                .execute_statement(&format!("DROP TABLE IF EXISTS {t}"))
+                .await;
+        }
+
+        match (err, ids) {
+            (Some(e), _) => failures.push(e),
+            (None, Err(e)) => failures.push(format!("{ty}: read back: {e:?}")),
+            (None, Ok(ids)) if ids != ["1", "2"] => {
+                failures.push(format!("{ty}: expected ids [1, 2] once each, got {ids:?}"));
+            }
+            (None, Ok(_)) => {}
+        }
+    }
+    let _ = adapter
+        .execute_statement(&format!("DROP SCHEMA IF EXISTS iceberg.{schema}"))
+        .await;
+
+    assert!(failures.is_empty(), "time_interval on Trino: {failures:#?}");
+}

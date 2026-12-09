@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use rocky_core::traits::GovernanceAdapter;
 use rocky_ir::TableRef;
 
+use super::warehouse_read::{ReadRouteError, WarehouseAccess};
 use crate::output::{ModelRetentionStatus, RetentionStatusOutput, print_json};
 use crate::registry::AdapterRegistry;
 
@@ -189,6 +190,169 @@ pub(crate) fn retention_declared_output(
     Ok(RetentionStatusOutput::new(rows))
 }
 
+/// One model's drift-probe input, copied out of the compiled project so the
+/// route holds no lock while it waits on the warehouse.
+pub(crate) struct RetentionProbeTarget {
+    pub(crate) model: String,
+    pub(crate) configured_days: u32,
+    /// The model's own `[adapter]` override, if any.
+    pub(crate) adapter: Option<String>,
+    pub(crate) table: TableRef,
+}
+
+/// The models that declare a retention policy, as probe targets. Applies the
+/// same `model_filter` refusal as the declaration-only report.
+///
+/// # Errors
+///
+/// A [`super::ModelNotFound`] when `model_filter` names no model.
+pub(crate) fn retention_probe_targets(
+    models: &[rocky_core::models::Model],
+    model_filter: Option<&str>,
+) -> Result<Vec<RetentionProbeTarget>> {
+    check_model_filter(models, model_filter)?;
+    Ok(models
+        .iter()
+        .filter(|m| model_filter.is_none_or(|name| m.config.name == name))
+        .filter_map(|m| {
+            let days = m.config.retention?.duration_days;
+            let t = &m.config.target;
+            Some(RetentionProbeTarget {
+                model: m.config.name.clone(),
+                configured_days: days,
+                adapter: m.config.adapter.clone(),
+                table: TableRef {
+                    catalog: t.catalog.clone(),
+                    schema: t.schema.clone(),
+                    table: t.table.clone(),
+                },
+            })
+        })
+        .collect())
+}
+
+/// The drift report (`rocky retention-status --drift`) for
+/// `GET /api/v1/retention?drift=true`.
+///
+/// Consent is checked for every adapter a probe can reach BEFORE any adapter
+/// is built ([`WarehouseAccess::registry`]), and only for adapters that have a
+/// retention probe. A probe that fails leaves `warehouse_days` empty and is
+/// logged with the model and adapter, never the warehouse text.
+pub(crate) async fn retention_drift_read(
+    access: WarehouseAccess,
+    config_path: &Path,
+    targets: Vec<RetentionProbeTarget>,
+    model_filter: Option<&str>,
+) -> Result<RetentionStatusOutput> {
+    if targets.is_empty() {
+        return Ok(RetentionStatusOutput::empty(match model_filter {
+            Some(name) => format!("model '{name}' declares no retention policy"),
+            None => "no models declare a retention policy".to_string(),
+        }));
+    }
+    let cfg = rocky_core::config::load_rocky_config(config_path)
+        .context("failed to load rocky.toml for the drift probe")?;
+    let default_adapter = cfg
+        .pipelines
+        .values()
+        .next()
+        .map(|pc| pc.target_adapter().to_string())
+        .ok_or_else(|| {
+            anyhow::Error::new(ReadRouteError::Pipeline(
+                "rocky.toml has no pipelines to probe against".to_string(),
+            ))
+        })?;
+    let adapter_of =
+        |t: &RetentionProbeTarget| t.adapter.clone().unwrap_or_else(|| default_adapter.clone());
+    // Only an adapter with a retention probe is consented to, built or read.
+    // DuckDB and BigQuery have none: a model on them keeps an empty
+    // `warehouse_days`, and a missing DuckDB file or a BigQuery credential
+    // cannot fail the report for the Databricks models beside them.
+    let has_probe = |t: &RetentionProbeTarget| {
+        cfg.adapters
+            .get(&adapter_of(t))
+            .is_some_and(|a| RETENTION_PROBE_ADAPTERS.contains(&a.adapter_type.as_str()))
+    };
+    let touched: std::collections::BTreeSet<String> = targets
+        .iter()
+        .filter(|t| has_probe(t))
+        .map(adapter_of)
+        .collect();
+    let registry = if touched.is_empty() {
+        None
+    } else {
+        Some(access.registry(&cfg, &touched, "retention")?)
+    };
+
+    let rows = probe_rows(
+        access,
+        &targets,
+        &has_probe,
+        &adapter_of,
+        |adapter, table| {
+            let governance: Option<Box<dyn GovernanceAdapter>> =
+                registry.as_ref().map(|r| r.governance_adapter(&adapter));
+            async move {
+                match governance {
+                    Some(g) => g.read_retention_days(&table).await,
+                    None => Ok(None),
+                }
+            }
+        },
+    )
+    .await?;
+    Ok(RetentionStatusOutput::new(rows))
+}
+
+/// Adapter types whose governance adapter reads a table's retention back.
+const RETENTION_PROBE_ADAPTERS: [&str; 2] = ["databricks", "snowflake"];
+
+/// Probe each target in order. A target with no probe, or whose probe fails,
+/// keeps an empty `warehouse_days`. A failure is logged on the server with the
+/// model and adapter only, never the warehouse's text, so the operator can
+/// tell it from a real "no retention set". No new probe starts after the
+/// access deadline.
+async fn probe_rows<R, Fut>(
+    access: WarehouseAccess,
+    targets: &[RetentionProbeTarget],
+    has_probe: &dyn Fn(&RetentionProbeTarget) -> bool,
+    adapter_of: &dyn Fn(&RetentionProbeTarget) -> String,
+    read: R,
+) -> Result<Vec<ModelRetentionStatus>>
+where
+    R: Fn(String, TableRef) -> Fut,
+    Fut: std::future::Future<Output = rocky_core::traits::AdapterResult<Option<u32>>>,
+{
+    let mut rows = Vec::with_capacity(targets.len());
+    for target in targets {
+        access.check_deadline()?;
+        let warehouse_days = if has_probe(target) {
+            let adapter = adapter_of(target);
+            match read(adapter.clone(), target.table.clone()).await {
+                Ok(days) => days,
+                Err(_) => {
+                    tracing::warn!(
+                        model = %target.model,
+                        adapter = %adapter,
+                        "retention probe failed; warehouse_days left empty"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let configured = Some(target.configured_days);
+        rows.push(ModelRetentionStatus {
+            model: target.model.clone(),
+            configured_days: configured,
+            warehouse_days,
+            in_sync: compute_in_sync(configured, warehouse_days),
+        });
+    }
+    Ok(rows)
+}
+
 /// Compute the `in_sync` flag preserving the v1 semantics.
 ///
 /// Matches the previous `configured == warehouse_days` comparison: two
@@ -272,6 +436,163 @@ async fn probe_model_retention(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A remote adapter without consent is refused before any adapter is
+    /// built, so this needs no credentials and reaches no warehouse.
+    #[tokio::test]
+    async fn drift_read_refuses_a_remote_adapter_without_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        fs::write(
+            &config,
+            "[adapter]\ntype = \"databricks\"\nhost = \"example.invalid\"\n\
+             http_path = \"/sql/1.0/warehouses/x\"\ntoken = \"unused\"\n\n\
+             [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+             [pipeline.main.target.governance]\nauto_create_schemas = true\n",
+        )
+        .unwrap();
+        let targets = vec![RetentionProbeTarget {
+            model: "m".into(),
+            configured_days: 90,
+            adapter: None,
+            table: TableRef {
+                catalog: "c".into(),
+                schema: "s".into(),
+                table: "t".into(),
+            },
+        }];
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: false,
+            deadline: None,
+        };
+        let err = retention_drift_read(access, &config, targets, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ReadRouteError>(),
+                Some(ReadRouteError::Consent(_))
+            ),
+            "{err:#}"
+        );
+    }
+
+    fn target(model: &str, adapter: Option<&str>) -> RetentionProbeTarget {
+        RetentionProbeTarget {
+            model: model.into(),
+            configured_days: 90,
+            adapter: adapter.map(Into::into),
+            table: TableRef {
+                catalog: "c".into(),
+                schema: "s".into(),
+                table: model.into(),
+            },
+        }
+    }
+
+    /// A probe that answers fills `warehouse_days` from the right table and
+    /// adapter. One that fails or answers nothing leaves it empty and out of
+    /// sync, without stopping the next model. A target with no probe is never
+    /// read.
+    #[tokio::test]
+    async fn probe_rows_reads_the_right_table_and_survives_a_failed_probe() {
+        let targets = vec![
+            target("same", None),
+            target("short", Some("other")),
+            target("broken", None),
+            target("unset", None),
+            target("local", Some("duck")),
+        ];
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: true,
+            deadline: None,
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let rows = probe_rows(
+            access,
+            &targets,
+            &|t| t.adapter.as_deref() != Some("duck"),
+            &|t| t.adapter.clone().unwrap_or_else(|| "default".into()),
+            |adapter, table| {
+                seen.lock().unwrap().push((adapter, table.table.clone()));
+                async move {
+                    match table.table.as_str() {
+                        "same" => Ok(Some(90)),
+                        "short" => Ok(Some(30)),
+                        "broken" => Err(rocky_core::traits::AdapterError::msg("denied")),
+                        _ => Ok(None),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.model.as_str(), r.warehouse_days, r.in_sync))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("same", Some(90), true),
+                ("short", Some(30), false),
+                ("broken", None, false),
+                ("unset", None, false),
+                ("local", None, false),
+            ]
+        );
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                ("default".to_string(), "same".to_string()),
+                ("other".to_string(), "short".to_string()),
+                ("default".to_string(), "broken".to_string()),
+                ("default".to_string(), "unset".to_string()),
+            ],
+            "the no-probe adapter was read"
+        );
+    }
+
+    /// No new probe starts after the access deadline.
+    #[tokio::test]
+    async fn probe_rows_stops_at_the_deadline() {
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: true,
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        };
+        let targets = vec![target("m", None)];
+        let err = probe_rows(
+            access,
+            &targets,
+            &|_| true,
+            &|_| "default".into(),
+            |_, _| async { Ok(Some(1)) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ReadRouteError>(),
+                Some(ReadRouteError::Deadline)
+            ),
+            "{err:#}"
+        );
+    }
+
+    /// No target: an explained empty report, with no config read at all.
+    #[tokio::test]
+    async fn drift_read_with_no_declared_policy_is_an_explained_empty_report() {
+        let access = WarehouseAccess::ReadRoute {
+            allow_warehouse: false,
+            deadline: None,
+        };
+        let out = retention_drift_read(access, Path::new("/nonexistent"), vec![], None)
+            .await
+            .unwrap();
+        assert!(out.models.is_empty());
+        assert!(out.message.is_some());
+    }
 
     #[test]
     fn in_sync_both_none_is_true() {

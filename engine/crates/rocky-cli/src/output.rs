@@ -1277,8 +1277,7 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
 }
 
 /// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
-/// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
-/// otherwise.
+/// link is a connector error of one of the typed adapters, `None` otherwise.
 fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
     if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
         return Some(e.outcome_unknown());
@@ -1287,6 +1286,18 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
         return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_postgres::connector::PgError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_clickhouse::connector::ChError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_spark::connector::SparkError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_sqlserver::connector::SqlServerError>() {
         return Some(e.outcome_unknown());
     }
     // A transport error that failed to connect never reached Trino. The
@@ -1316,7 +1327,7 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
 /// result Rocky could not read, and every error [`statement_may_still_run`]
 /// accepts. `false` for an answer that the write did not apply (the warehouse
 /// rejected or failed the statement, a 4xx, a failed connect, an open breaker,
-/// an auth failure), and when the chain holds no connector error of those four
+/// an auth failure), and when the chain holds no connector error of the typed
 /// adapters.
 ///
 /// Walks the chain the way [`statement_may_still_run`] does.
@@ -8491,6 +8502,18 @@ pub struct SchedulePipelineStatus {
     /// `after`/`freshness` schedules, which have no projectable instant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
+    /// The cron slots in the next 24 hours after `now`, oldest first.
+    ///
+    /// A slot is a time the cron expression matches. Slots missed between two
+    /// ticks follow the pipeline's `catchup` setting: `latest` runs one of them
+    /// and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as
+    /// `next_fire_at`. A slot that is already due is not listed. Empty (and
+    /// left out) for `after`/`freshness` schedules, a disabled schedule, and a
+    /// cron with no fire anchor yet, and for a paused pipeline (it does not fire
+    /// until resumed). At most 1440 entries, so a cron with a seconds field can
+    /// list fewer than 24 hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_fires: Vec<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle: Option<ScheduleThrottleStatus>,
@@ -11749,6 +11772,14 @@ pub struct PolicyRuleScopeOutput {
 pub struct PolicyAutonomyBudgetOutput {
     pub failures: u64,
     pub window: EnvString,
+    /// Verify-after failures this rule has burned inside `window`, counted
+    /// by the evaluator's own counter. The budget is exhausted when `used`
+    /// reaches `failures`. Absent when `window` does not parse (the
+    /// evaluator never trips such a budget), and absent when the ledger
+    /// source is `local_mirror`: a mirror of a remote ledger can be missing
+    /// or stale, so any count from it could be too low.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
 }
 
 /// One freeze in force.
