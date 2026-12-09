@@ -230,16 +230,16 @@ describe("App", () => {
     }
   });
 
-  it("renders the thirteen areas: nine links, four disabled with their reasons", () => {
+  it("renders the thirteen areas: ten links, three disabled with their reasons", () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
     const nav = liveAreasNav();
-    // Nine that open a screen, then the four that do not, folded under one
+    // Ten that open a screen, then the three that do not, folded under one
     // disclosure. Queried as its own element, not as page text, so the test
     // fails if the summary goes and only a reason still names it.
     const later = within(nav).getByText(NOT_YET_HEADING, { selector: "span" }).closest("summary");
     expect(later).not.toBeNull();
-    // Folded by default: the nine real areas own the rail.
+    // Folded by default: the ten real areas own the rail.
     expect(later?.closest("details")).not.toHaveAttribute("open");
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Inbox",
@@ -250,10 +250,11 @@ describe("App", () => {
       "Quality",
       "Data products",
       "Oversight",
+      "Policies",
       "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(4);
+    expect(disabled).toHaveLength(3);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
     expect(within(nav).getByText("No page of its own yet. The schedule status is on Project.")).toBeInTheDocument();
@@ -280,7 +281,7 @@ describe("App", () => {
       expect(found.map(({ heading, links }) => [heading, links])).toEqual([
         ["Work", ["Inbox", "Changes"]],
         ["Data", ["Project", "Catalog", "Runs", "Quality", "Data products"]],
-        ["Govern", ["Oversight"]],
+        ["Govern", ["Oversight", "Policies"]],
         ["System", ["Settings"]],
       ]);
       // Each list is named by its own heading.
@@ -302,6 +303,7 @@ describe("App", () => {
         "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
+        "/ui/governor/policies",
         "/ui/settings",
       ]);
       for (const href of hrefs) {

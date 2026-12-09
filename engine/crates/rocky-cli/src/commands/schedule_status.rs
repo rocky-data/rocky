@@ -39,7 +39,8 @@ use rocky_core::config::{RockyConfig, load_rocky_config};
 use rocky_core::delivery::{ChainNode, DirectDeadline, latest_starts};
 use rocky_core::schedule::{
     Catchup, ClaimState, LOCK_TAKEOVER_AFTER, ResolvedSchedule, ScheduleStateRecord, Throttle,
-    next_projected_fire, parse_claim_key, probe_tick_lock, resolve_schedules_detailed,
+    next_projected_fire, parse_claim_key, planned_fires, probe_tick_lock,
+    resolve_schedules_detailed,
 };
 use rocky_core::state::StateStore;
 
@@ -60,7 +61,7 @@ pub enum ScheduleStatusError {
     /// answering `200` with an empty pipeline list would claim "nothing is
     /// scheduled" when the truth is "we cannot tell".
     #[error("{0}")]
-    ConfigInvalid(String),
+    ConfigInvalid(rocky_core::config::ConfigError),
 
     /// The state store could not be opened or read. Distinct from
     /// `ConfigInvalid` because a locked store is retryable.
@@ -83,8 +84,7 @@ pub fn schedule_status_output(
     rocky_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<ScheduleStatusOutput, ScheduleStatusError> {
-    let config = load_rocky_config(config_path)
-        .map_err(|e| ScheduleStatusError::ConfigInvalid(e.to_string()))?;
+    let config = load_rocky_config(config_path).map_err(ScheduleStatusError::ConfigInvalid)?;
 
     let tick_lock = probe_lock(rocky_dir);
 
@@ -539,6 +539,7 @@ fn build_pipelines(
                       catchup: String,
                       awaiting_first_anchor: bool,
                       next_fire_at: Option<DateTime<Utc>>,
+                      planned: Vec<DateTime<Utc>>,
                       throttle: Option<ScheduleThrottleStatus>| {
             SchedulePipelineStatus {
                 pipeline: name.clone(),
@@ -554,6 +555,7 @@ fn build_pipelines(
                 consecutive_failures: cursor.consecutive_failures,
                 awaiting_first_anchor,
                 next_fire_at,
+                planned_fires: planned.clone(),
                 throttle,
                 claims: claims_here.clone(),
                 config_error,
@@ -584,6 +586,7 @@ fn build_pipelines(
                     catchup_str(schedule.catchup).to_string(),
                     has_cron && cursor.fire_anchor().is_none(),
                     next_projected_fire(&schedule, &cursor, now),
+                    planned_fires(&schedule, &cursor, now, chrono::Duration::hours(24)),
                     throttle,
                 )
             }
@@ -601,6 +604,7 @@ fn build_pipelines(
                 "unknown".to_string(),
                 false,
                 None,
+                Vec::new(),
                 None,
             ),
         });
@@ -1258,6 +1262,13 @@ mod delivery_state_tests {
 
         let raw = &status["raw"];
         assert_eq!(raw["next_fire_at"], "2026-05-06T03:00:00Z", "{raw}");
+        // Read at day 5 noon with a daily 03:00 cron: one fire in 24 hours.
+        assert_eq!(
+            raw["planned_fires"],
+            serde_json::json!(["2026-05-06T03:00:00Z"]),
+            "{raw}"
+        );
+        assert!(status["revenue"].get("planned_fires").is_none());
         let latest = &raw["latest_start"];
         assert_eq!(latest["state"], "known", "{latest}");
         assert_eq!(latest["at"], "2026-05-06T03:10:00Z");

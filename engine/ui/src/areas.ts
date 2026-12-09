@@ -102,8 +102,8 @@ export const AREAS: readonly Area[] = [
     id: "policies",
     label: "Policies",
     icon: ShieldCheckIcon,
-    kind: "disabled",
-    reason: "No page yet. The engine serves the rules at /api/v1/policy.",
+    kind: "link",
+    href: `${UI_BASE}/governor/policies`,
   },
   {
     id: "products",
@@ -147,7 +147,7 @@ export const AREA_GROUPS: readonly {
 }[] = [
   { id: "work", label: "Work", areas: ["needs-you", "review"] },
   { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "quality", "products"] },
-  { id: "govern", label: "Govern", areas: ["governance"] },
+  { id: "govern", label: "Govern", areas: ["governance", "policies"] },
   { id: "system", label: "System", areas: ["settings"] },
 ];
 

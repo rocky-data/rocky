@@ -181,7 +181,8 @@ Pass, for the product `events_by_type`:
 
 - `charged` has a `compute_ms` amount above `0`.
 - `money_status` is `priced`. The `compute` entry in `money_parts` is `compute_ms` × $0.000001: `[cost] compute_cost_per_machine_hour` is `3.6`.
-- `egress` and `ai_tokens` in `money_parts` are `not_measured`.
+- `egress` in `money_parts` is `not_measured`.
+- `ai_tokens` in `money_parts` is `partial`, with no `usd`. The state store starts recording AI calls when the journey creates it, so the month began before recording.
 - `budget.verdict` is `breached`. `breach_events` has one event, and its `run_id` is the one from step 4.
 - For each unit in `measured_total`, the products' `charged` plus `unallocated` equals the total.
 

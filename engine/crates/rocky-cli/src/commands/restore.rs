@@ -3586,6 +3586,7 @@ mod tests {
                                     &rocky_ir::WatermarkState {
                                         last_value: Utc::now(),
                                         updated_at: Utc::now(),
+                                        append_unconfirmed: false,
                                     },
                                 )
                                 .unwrap();

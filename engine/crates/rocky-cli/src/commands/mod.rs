@@ -184,6 +184,8 @@ pub use discover::discover;
 pub use docs::{DocsFormat, run_docs};
 pub use doctor::{DoctorCheckSet, doctor};
 pub(crate) use doctor::{DoctorOutput, doctor_output};
+#[cfg(test)]
+pub(crate) use doctor::{HealthCheck, HealthStatus};
 pub use emit_sql::{run_emit_sql, run_emit_sql_with_selection};
 pub(crate) use estimate::compute_estimate_as;
 pub use estimate::{EstimateReport, compute_estimate, run_estimate};
@@ -263,8 +265,10 @@ pub use replay::{
     run_replay_execute_warehouse,
 };
 pub use restore::run_restore_plan;
-pub(crate) use retention_status::retention_declared_output;
 pub use retention_status::run_retention_status;
+pub(crate) use retention_status::{
+    retention_declared_output, retention_drift_read, retention_probe_targets,
+};
 pub use review::{
     ApprovalContext, compute_review, compute_review_queue, compute_review_status,
     compute_review_with_disclosure, compute_review_with_state_path, plan_is_reviewable, run_review,

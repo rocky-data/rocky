@@ -14,6 +14,7 @@ export const GOVERNOR_TABS = [
   { id: "compliance", label: "Compliance", producer: "GET /api/v1/compliance", area: "governance" },
   { id: "custody", label: "Trace", producer: "GET /api/v1/custody/{subject}", area: "governance" },
   { id: "audit", label: "Audit log", producer: "GET /api/v1/audit", area: "governance" },
+  { id: "policies", label: "Policies", producer: "GET /api/v1/policy", area: "policies" },
   {
     id: "products",
     label: "Data products",
@@ -37,6 +38,7 @@ export function governorTabFromSegment(segment: string | undefined): GovernorTab
     case "custody":
     case "audit":
     case "products":
+    case "policies":
       return segment;
     default:
       return "brief";
