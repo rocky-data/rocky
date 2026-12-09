@@ -328,6 +328,114 @@ const AI_USAGE_DROPPED_KEY: &str = "ai_usage_dropped";
 fn is_ai_usage_reserved_key(key: &str) -> bool {
     key == AI_USAGE_SINCE_KEY || key == AI_USAGE_DROPPED_KEY
 }
+/// The value to keep when two copies of one local-only row are merged (a
+/// pending local-only stash and the current local file, see
+/// `state_sync::publish_merged`). `newer` wins, except for the two reserved
+/// [`AI_USAGE`] rows: recording began at the EARLIER of the two instants (a
+/// recreated file stamps "now"), and the dropped count is the larger one (a
+/// sum would count twice when a merge is replayed).
+pub(crate) fn merge_local_only_value(
+    table: &str,
+    key: &str,
+    older: &[u8],
+    newer: &[u8],
+) -> Vec<u8> {
+    fn parsed<T: std::str::FromStr>(raw: &[u8]) -> Option<T> {
+        std::str::from_utf8(raw).ok()?.parse().ok()
+    }
+    let keep_older = table == AI_USAGE.name()
+        && match key {
+            AI_USAGE_SINCE_KEY => {
+                let at = |raw| {
+                    parsed::<String>(raw)
+                        .and_then(|text| chrono::DateTime::parse_from_rfc3339(&text).ok())
+                };
+                match (at(older), at(newer)) {
+                    (Some(older), Some(newer)) => older < newer,
+                    (older, newer) => older.is_some() && newer.is_none(),
+                }
+            }
+            AI_USAGE_DROPPED_KEY => parsed::<u64>(older) > parsed::<u64>(newer),
+            _ => false,
+        };
+    if table == SCHEDULE_STATE.name()
+        && let Some(merged) = merge_schedule_state_value(key, older, newer)
+    {
+        return merged;
+    }
+    if keep_older { older } else { newer }.to_vec()
+}
+
+/// Merge two copies of one [`SCHEDULE_STATE`] row (#2931). The current file
+/// can hold a default row the scheduler created while the real row waited in
+/// the pending stash, so `newer` winning outright would drop a pause:
+///
+/// - `paused` is held when either copy holds it (fail safe: a resume made in
+///   the window must be repeated).
+/// - `last_fire_logical_ts` and `last_evaluated_at` take the later instant.
+///   Both are monotonic.
+/// - The attempt fields come whole from the copy with the later
+///   `last_attempt_at` (a tie goes to `newer`), so the backoff math never
+///   mixes two histories.
+///
+/// `None` when either copy does not parse: the caller then keeps `newer`.
+fn merge_schedule_state_value(key: &str, older: &[u8], newer: &[u8]) -> Option<Vec<u8>> {
+    use crate::schedule::record::ScheduleStateRecord;
+    fn instant(raw: Option<&str>) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(raw?).ok()
+    }
+    fn later(a: &Option<String>, b: &Option<String>) -> Option<String> {
+        match (instant(a.as_deref()), instant(b.as_deref())) {
+            (Some(x), Some(y)) if x > y => a.clone(),
+            (Some(_), None) => a.clone(),
+            _ => b.clone(),
+        }
+    }
+    let older: ScheduleStateRecord = serde_json::from_slice(older).ok()?;
+    let newer: ScheduleStateRecord = serde_json::from_slice(newer).ok()?;
+    let attempts_from_older =
+        instant(older.last_attempt_at.as_deref()) > instant(newer.last_attempt_at.as_deref());
+    let attempts = if attempts_from_older { &older } else { &newer };
+    if older.paused && !newer.paused {
+        tracing::warn!(
+            pipeline = key,
+            "kept pipeline `{key}` paused from the pending local-only copy of the state \
+             file; run `rocky state schedule resume` again if it should run"
+        );
+    }
+    let merged = ScheduleStateRecord {
+        last_evaluated_at: later(&older.last_evaluated_at, &newer.last_evaluated_at),
+        last_fire_logical_ts: later(&older.last_fire_logical_ts, &newer.last_fire_logical_ts),
+        last_attempt_at: attempts.last_attempt_at.clone(),
+        last_submitted_run_id: attempts.last_submitted_run_id.clone(),
+        consecutive_failures: attempts.consecutive_failures,
+        last_attempt_outcome: attempts.last_attempt_outcome.clone(),
+        paused: older.paused || newer.paused,
+        freeze_hold_id: attempts.freeze_hold_id.clone(),
+    };
+    serde_json::to_vec(&merged).ok()
+}
+/// The group a local-only row belongs to when two copies are merged (see
+/// [`merge_local_only_value`]): the rows of one group come from one copy, never
+/// from both. Only [`FULFILL_STATE`] has groups, one per product. Its journal
+/// numbers restart at 1 in a recreated file, so mixing two copies' rows would
+/// show a history that never happened and pair a record with journal rows it
+/// did not write (#2867). `None` means the row merges on its own.
+pub(crate) fn local_only_merge_group<'k>(table: &str, key: &'k str) -> Option<&'k str> {
+    if table != FULFILL_STATE.name() {
+        return None;
+    }
+    crate::fulfill::product_of_state_key(key)
+}
+/// Create every table the store at `path` lacks and stamp the schema version,
+/// as a read-write open does, without taking a writer lock. For a scratch file
+/// that is about to be published: a read-only open refuses a store that lacks
+/// a table.
+pub(crate) fn materialize_tables(path: &Path) -> Result<(), StateError> {
+    let db = open_redb_with_retry(path, None)?;
+    StateStore::init_db(&db, path, OpenMode::ReadWrite, SchemaMismatchPolicy::Fail)?;
+    Ok(())
+}
 /// The schema version that added [`AI_USAGE`].
 const AI_USAGE_SINCE_SCHEMA_VERSION: u32 = 35;
 /// The table a read-only open tolerates being absent, and only in a store
@@ -1188,6 +1296,17 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   `None`, which means "not recorded". Guarded by
 ///   `test_pre_delivery_timing_model_execution_forward_deserializes_to_none`
 ///   and `test_pre_queued_ms_run_record_forward_deserializes_to_none`.
+///
+/// - **[`UpstreamSig::change_marker`]** (#2895, at v36). The upstream's
+///   per-table change marker, read by the `--skip-unchanged` gate as a veto
+///   only: it can turn a skip into a build, never a build into a skip. A
+///   binary that ignores it decides on `MAX(ts)` and `COUNT(*)` exactly as
+///   before, so it loses only the extra rebuild, never safety. It is omitted
+///   when `None`, so a row without it is byte-identical to an older row. A
+///   row from an older binary reads back `None`. The gate then rebuilds once
+///   if the adapter now has a marker, because there is no baseline to
+///   compare. Guarded by
+///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
 const CURRENT_SCHEMA_VERSION: u32 = 36;
 
 /// Errors from the embedded redb state store.
@@ -3068,6 +3187,16 @@ pub struct UpstreamSig {
     /// the rowcount fallback is enabled. `None` otherwise.
     #[serde(default)]
     pub row_count: Option<u64>,
+    /// The adapter's opaque per-table change marker
+    /// ([`crate::traits::WarehouseAdapter::source_change_marker`]) for the
+    /// upstream, compared only for equality. The skip gate uses it as a veto:
+    /// a marker that moved, or one present on only one side, means changed.
+    /// An equal marker alone never proves the upstream unchanged. `None` when
+    /// the adapter has no marker, the probe failed, or the upstream name is
+    /// not a plain `catalog.schema.table`. Omitted when `None`, so a record
+    /// without it is byte-identical to an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_marker: Option<String>,
 
     // --- Consumer-side column baseline (schema v13) ----------------------
     /// The per-column content hashes this downstream **consumed** from this
@@ -12410,6 +12539,107 @@ mod environment_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merging_local_only_values_keeps_the_larger_dropped_count() {
+        let merge = |older: &str, newer: &str| {
+            merge_local_only_value(
+                AI_USAGE.name(),
+                AI_USAGE_DROPPED_KEY,
+                older.as_bytes(),
+                newer.as_bytes(),
+            )
+        };
+        assert_eq!(merge("10", "9"), b"10");
+        assert_eq!(merge("9", "10"), b"10");
+    }
+
+    fn merge_schedule(
+        older: &crate::schedule::record::ScheduleStateRecord,
+        newer: &crate::schedule::record::ScheduleStateRecord,
+    ) -> crate::schedule::record::ScheduleStateRecord {
+        let merged = merge_local_only_value(
+            SCHEDULE_STATE.name(),
+            "p",
+            &serde_json::to_vec(older).unwrap(),
+            &serde_json::to_vec(newer).unwrap(),
+        );
+        serde_json::from_slice(&merged).unwrap()
+    }
+
+    /// A pause in either copy holds; the anchors take the later instant
+    /// (#2931).
+    #[test]
+    fn merging_schedule_rows_keeps_the_pause_and_the_later_anchors() {
+        use crate::schedule::record::ScheduleStateRecord;
+        let stashed = ScheduleStateRecord {
+            paused: true,
+            last_fire_logical_ts: Some("2026-12-01T06:00:00+00:00".into()),
+            last_evaluated_at: Some("2026-12-01T07:00:00+00:00".into()),
+            ..Default::default()
+        };
+        let fresh = ScheduleStateRecord {
+            last_evaluated_at: Some("2026-12-01T08:00:00+00:00".into()),
+            ..Default::default()
+        };
+        let merged = merge_schedule(&stashed, &fresh);
+        assert!(merged.paused);
+        assert_eq!(merged.last_fire_logical_ts, stashed.last_fire_logical_ts);
+        assert_eq!(merged.last_evaluated_at, fresh.last_evaluated_at);
+        // The pause also holds when only the newer copy has it.
+        assert!(merge_schedule(&fresh, &stashed).paused);
+        assert!(!merge_schedule(&fresh, &fresh).paused);
+    }
+
+    /// The attempt fields come whole from the copy with the later attempt, and
+    /// a tie goes to the newer copy (#2931).
+    #[test]
+    fn merging_schedule_rows_takes_the_attempt_group_from_one_copy() {
+        use crate::schedule::record::ScheduleStateRecord;
+        let failing = ScheduleStateRecord {
+            last_attempt_at: Some("2026-12-01T06:00:00+00:00".into()),
+            last_attempt_outcome: Some("failure".into()),
+            consecutive_failures: 3,
+            last_submitted_run_id: Some("run-a".into()),
+            freeze_hold_id: Some("freeze-a".into()),
+            ..Default::default()
+        };
+        let default_row = ScheduleStateRecord::default();
+        let merged = merge_schedule(&failing, &default_row);
+        assert_eq!(merged.consecutive_failures, 3);
+        assert_eq!(merged.last_attempt_outcome.as_deref(), Some("failure"));
+        assert_eq!(merged.last_attempt_at, failing.last_attempt_at);
+        assert_eq!(merged.last_submitted_run_id.as_deref(), Some("run-a"));
+        assert_eq!(merged.freeze_hold_id.as_deref(), Some("freeze-a"));
+
+        let succeeded = ScheduleStateRecord {
+            last_attempt_outcome: Some("success".into()),
+            consecutive_failures: 0,
+            last_submitted_run_id: Some("run-b".into()),
+            ..failing.clone()
+        };
+        let tie = merge_schedule(&failing, &succeeded);
+        assert_eq!(tie.consecutive_failures, 0);
+        assert_eq!(tie.last_submitted_run_id.as_deref(), Some("run-b"));
+        assert_eq!(tie.freeze_hold_id.as_deref(), Some("freeze-a"));
+    }
+
+    /// A copy that does not parse leaves the old rule: the newer copy wins.
+    #[test]
+    fn merging_an_unparsable_schedule_row_keeps_the_newer_copy() {
+        let paused = serde_json::to_vec(&crate::schedule::record::ScheduleStateRecord {
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            merge_local_only_value(SCHEDULE_STATE.name(), "p", &paused, b"not json"),
+            b"not json"
+        );
+        assert_eq!(
+            merge_local_only_value(SCHEDULE_STATE.name(), "p", b"not json", &paused),
+            paused
+        );
+    }
 
     /// A state directory that cannot be created is its own error: it names
     /// the directory and the OS error, not the lock file. A regular file
@@ -12890,6 +13120,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         };
 
         store.set_watermark("cat.sch.tbl", &watermark).unwrap();
@@ -12907,14 +13138,17 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let wm2 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let wm3 = WatermarkState {
             last_value: t,
             updated_at: t,
+            append_unconfirmed: false,
         };
         let entries = [
             ("cat.sch.a", &wm1),
@@ -12944,6 +13178,7 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t1,
             updated_at: t1,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm1).unwrap();
 
@@ -12952,6 +13187,7 @@ mod tests {
         let wm2 = WatermarkState {
             last_value: t2,
             updated_at: t2,
+            append_unconfirmed: false,
         };
         let entries = [("cat.sch.tbl", &wm2)];
         store.batch_set_watermarks(&entries).unwrap();
@@ -12967,6 +13203,7 @@ mod tests {
         let wm1 = WatermarkState {
             last_value: t1,
             updated_at: t1,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm1).unwrap();
 
@@ -12974,6 +13211,7 @@ mod tests {
         let wm2 = WatermarkState {
             last_value: t2,
             updated_at: t2,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &wm2).unwrap();
 
@@ -12988,6 +13226,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         };
         store.set_watermark("cat.sch.tbl", &watermark).unwrap();
 
@@ -13014,6 +13253,7 @@ mod tests {
             let wm = WatermarkState {
                 last_value: now,
                 updated_at: now,
+                append_unconfirmed: false,
             };
             store.set_watermark(key, &wm).unwrap();
         }
@@ -13046,6 +13286,7 @@ mod tests {
                 &WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -13055,6 +13296,7 @@ mod tests {
                 &WatermarkState {
                     last_value: t2,
                     updated_at: t2,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -15770,6 +16012,7 @@ mod tests {
             upstream_key: "cat.sch.orders".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![ColumnHash {
                 column: "id".to_string(),
                 hash: "col-hash".to_string(),
@@ -15778,6 +16021,26 @@ mod tests {
         let json = serde_json::to_string(&v13).unwrap();
         let back: UpstreamSig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, v13);
+    }
+
+    /// An `UpstreamSig` written before `change_marker` existed reads back
+    /// `None`, and a `None` marker is not written, so such a row stays
+    /// byte-identical. A present marker round-trips.
+    #[test]
+    fn test_pre_change_marker_upstream_sig_forward_deserializes_to_none() {
+        let old_blob = br#"{"upstream_key":"cat.sch.orders","max_ts":null,"row_count":42}"#;
+        let sig: UpstreamSig = serde_json::from_slice(old_blob).unwrap();
+        assert_eq!(sig.change_marker, None);
+        let json = serde_json::to_string(&sig).unwrap();
+        assert!(!json.contains("change_marker"), "{json}");
+
+        let with_marker = UpstreamSig {
+            change_marker: Some("2026-12-07T10:00:00Z|3|4096".to_string()),
+            ..sig
+        };
+        let json = serde_json::to_string(&with_marker).unwrap();
+        let back: UpstreamSig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, with_marker);
     }
 
     /// A v11 `ModelExecution` blob (carrying the triple) must back-read on a
@@ -16291,6 +16554,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: Utc::now(),
             updated_at: Utc::now(),
+            append_unconfirmed: false,
         };
         let epoch = store.write_epoch();
         let err = store
@@ -19566,6 +19830,7 @@ mod tests {
         let watermark = WatermarkState {
             last_value: old,
             updated_at: Utc::now(),
+            append_unconfirmed: false,
         };
         store
             .batch_set_watermarks_and_confirm_runs(&[("wh.raw.orders", &watermark)], &["pending"])
@@ -21179,6 +21444,7 @@ mod tests {
         WatermarkState {
             last_value: now,
             updated_at: now,
+            append_unconfirmed: false,
         }
     }
 
@@ -21963,6 +22229,7 @@ mod tests {
         WatermarkState {
             last_value: ts,
             updated_at: ts,
+            append_unconfirmed: false,
         }
     }
 

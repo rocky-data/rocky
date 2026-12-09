@@ -227,6 +227,17 @@ impl SqlDialect for TrinoDialect {
         Some(format!("TABLESAMPLE BERNOULLI ({percent})"))
     }
 
+    /// `TIMESTAMP 'YYYY-MM-DD HH:MM:SS'` for a `time_interval` (and
+    /// `microbatch`) window bound. Trino does not coerce a `varchar` to a
+    /// timestamp: the default bare `'…'` literal compared with a timestamp
+    /// column fails with `Cannot apply operator: timestamp(6) <= varchar(19)`
+    /// (#2928). A `DATE` column and a `TIMESTAMP WITH TIME ZONE` column both
+    /// compare with this literal; the session time zone is pinned to UTC, so
+    /// the window reads in UTC either way.
+    fn timestamp_literal(&self, ts: &chrono::DateTime<chrono::Utc>) -> String {
+        format!("TIMESTAMP '{}'", ts.format("%Y-%m-%d %H:%M:%S"))
+    }
+
     fn insert_overwrite_partition(
         &self,
         target: &str,
@@ -720,6 +731,32 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].starts_with("DELETE FROM"));
         assert!(stmts[1].starts_with("INSERT INTO"));
+    }
+
+    /// #2928: a `time_interval` / `microbatch` window bound must be a typed
+    /// `TIMESTAMP` literal. Trino refuses `timestamp >= varchar`, so the
+    /// trait default `'…'` broke every partition run on Trino.
+    #[test]
+    fn time_interval_window_bounds_are_typed_timestamp_literals() {
+        use chrono::TimeZone;
+        use rocky_core::sql_gen::time_interval_partition_filter;
+        use rocky_ir::ir::PartitionWindow;
+
+        let d = TrinoDialect::new();
+        let window = PartitionWindow {
+            key: "2026-04-07".to_string(),
+            start: chrono::Utc.with_ymd_and_hms(2026, 4, 7, 0, 0, 0).unwrap(),
+            end: chrono::Utc.with_ymd_and_hms(2026, 4, 8, 0, 0, 0).unwrap(),
+        };
+        assert_eq!(
+            d.timestamp_literal(&window.start),
+            "TIMESTAMP '2026-04-07 00:00:00'"
+        );
+        assert_eq!(
+            time_interval_partition_filter("event_at", &window, &d).unwrap(),
+            "event_at >= TIMESTAMP '2026-04-07 00:00:00' \
+             AND event_at < TIMESTAMP '2026-04-08 00:00:00'"
+        );
     }
 
     #[test]

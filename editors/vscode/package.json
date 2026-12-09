@@ -991,7 +991,7 @@
     "vscode:prepublish": "npm run compile && npm run bundle"
   },
   "dependencies": {
-    "vscode-languageclient": "^11.0.1"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@dagrejs/dagre": "^3.1.4",
@@ -1008,8 +1008,8 @@
     "@vscode/vsce": "^4.1.1",
     "@xyflow/react": "^13.0.3",
     "esbuild": "^0.28.2",
-    "eslint": "^10.15.0",
-    "glob": "^14.0.6",
+    "eslint": "^10.16.0",
+    "glob": "^15.0.0",
     "jsdom": "^31.0.1",
     "json-schema-to-typescript": "^16.0.0",
     "mocha": "^12.0.3",
