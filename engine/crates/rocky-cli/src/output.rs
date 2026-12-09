@@ -4262,6 +4262,10 @@ pub struct AiSyncProposal {
     /// each. Empty when there is no baseline or nothing changed.
     #[serde(default)]
     pub upstream_changes: Vec<String>,
+    /// Whether `--apply` wrote this proposal to the model file and
+    /// advanced its upstream baseline. Always `false` without `--apply`.
+    #[serde(default)]
+    pub applied: bool,
 }
 
 /// JSON output for `rocky ai-explain`.
