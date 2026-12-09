@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **mcp:** The tool `schedule_status` returns at most 48 `planned_fires` per pipeline (#2901). An every-minute cron plans about 1440 fires in 24 hours, about 33 KB, so a few such pipelines could fill an agent's context. A cut list carries `planned_fires_truncated: true` and `planned_fires_total`, the count before this cut. `GET /api/v1/schedule` still returns the engine's list, which stops at 1440 entries.
+- **run:** `rocky run --skip-unchanged` now runs the gate checks of one layer at once, on adapters that run statements in parallel (#2876). `--parallel` bounds them as it bounds the builds, with at most 8 at a time: `--parallel 1` and a `rocky run --dag` node still check one model at a time. Before, each would-be skip waited for its own target `DESCRIBE`, and for its source `MAX`/`COUNT` reads, one model after another. The decisions do not change: a probe that fails still builds its model, and the run output lists the decisions in the same order. DuckDB still runs them one at a time.
 - **mcp:** `rmcp` moves from 3.10.0 to 3.12.0. `rocky mcp` advertises only tools and prompts. A client that calls `resources/list`, `resources/templates/list` or `completion/complete` now gets error `-32601` (method not found) instead of an empty result.
 
 ## [1.97.0] — 2026-12-01
