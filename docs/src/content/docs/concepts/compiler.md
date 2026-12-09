@@ -300,8 +300,10 @@ It is an error when all of these are true. Otherwise it is the warning
 `W069` or `W070`:
 
 - The expression is in a place where `E068` is an error.
-- The source schema is a seed, was read live, or is a schema-cache entry
-  younger than `[cache.schemas] trusted_max_age_seconds`.
+- The source schema is a seed or was read live. A schema-cache entry always
+  gives the warning, even when it is younger than `[cache.schemas]
+  trusted_max_age_seconds`. The cache does not record which catalog or
+  warehouse an entry came from, so it may describe another table.
 - No statement in `data/seed.sql` starts with `SET`, `PRAGMA`, `USE`,
   `EXPLAIN`, `IMPORT` or `ATTACH`. `rocky test` and `rocky ci` run the models
   in the seed's DuckDB session, and these can change the types or the tables
@@ -433,6 +435,8 @@ Rocky reports the name only when it binds to known sources and nothing else. Eve
 - A 3-part reference, a lambda parameter, or a keyword-like argument such as `day` in `DATEADD(day, 1, ts)`.
 - A quoted name (BigQuery, and Databricks by default, read `"shipped"` as a string).
 - A name that starts with `_` (metadata columns such as BigQuery `_FILE_NAME`).
+
+A table that the cache holds under two catalogs, such as `prod.raw.orders` and `dev.raw.orders`, gets no column check from the cache. `FROM raw.orders` may read either catalog, so neither entry proves a column absent. This holds even after one entry expires, until you remove it with `rocky state clear-schema-cache`. The table still counts as present for the missing-table check.
 
 `rocky run` compiles against the schema cache first. An `E041` model is excluded like any model with an error, before Rocky touches the warehouse. A `W041` is logged and the model runs.
 
