@@ -15,6 +15,10 @@ export interface AiSyncOutput {
   [k: string]: unknown;
 }
 export interface AiSyncProposal {
+  /**
+   * Whether `--apply` wrote this proposal to the model file and advanced its upstream baseline. Always `false` without `--apply`.
+   */
+  applied?: boolean;
   diff: string;
   intent: string;
   model: string;

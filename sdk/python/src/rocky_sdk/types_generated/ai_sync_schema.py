@@ -7,6 +7,10 @@ from pydantic import BaseModel
 
 
 class AiSyncProposal(BaseModel):
+    applied: bool | None = False
+    """
+    Whether `--apply` wrote this proposal to the model file and advanced its upstream baseline. Always `false` without `--apply`.
+    """
     diff: str
     intent: str
     model: str
