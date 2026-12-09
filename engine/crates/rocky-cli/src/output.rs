@@ -4262,6 +4262,10 @@ pub struct AiSyncProposal {
     /// each. Empty when there is no baseline or nothing changed.
     #[serde(default)]
     pub upstream_changes: Vec<String>,
+    /// Whether `--apply` wrote this proposal to the model file and
+    /// advanced its upstream baseline. Always `false` without `--apply`.
+    #[serde(default)]
+    pub applied: bool,
 }
 
 /// JSON output for `rocky ai-explain`.
@@ -12475,7 +12479,12 @@ pub struct BriefSchedulerFailureEntry {
 /// This is a *current-state* projection over the whole decision ledger — each
 /// budget uses its own configured window, independent of the digest's
 /// `--since`. It fails closed: `unavailable` when the ledger or config can't be
-/// read, `no_data` when nothing is degraded or frozen.
+/// read, or when `[state]` is a remote backend, nothing is frozen, and either a
+/// `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no
+/// durable freeze-marker tier read (Valkey, or an unreadable tier). The local
+/// ledger is only a mirror there: budget failures are not counted, freezes may
+/// be missing, and the note says which. `no_data` when nothing is degraded or
+/// frozen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BriefAutonomySection {
     pub availability: SectionAvailability,
