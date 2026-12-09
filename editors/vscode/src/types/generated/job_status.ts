@@ -21,7 +21,8 @@ export type JobKind =
   | "promote"
   | "product_approve"
   | "compact"
-  | "diff";
+  | "diff"
+  | "lineage_diff";
 /**
  * Lifecycle state of a job.
  */
