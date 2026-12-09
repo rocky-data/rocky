@@ -158,11 +158,10 @@ export function verdict(
     if (tone === "ok") tone = "none";
   } else if (gc.derivable_count > 0) {
     parts.push(
-      `${plural(gc.derivable_count, "ledger artifact", "ledger artifacts")} (${formatBytes(gc.derivable_bytes)}) could be reclaimed.`,
+      `${plural(gc.derivable_count, "ledger artifact is", "ledger artifacts are")} derivable (${formatBytes(gc.derivable_bytes)}).`,
     );
-    tone = "warn";
   } else {
-    parts.push("No ledger artifact can be reclaimed.");
+    parts.push("No ledger artifact is derivable.");
   }
   return { tone, words: parts.join(" ") };
 }
@@ -175,7 +174,7 @@ const BUTTON =
   "inline-flex h-9 items-center rounded-ctl border border-line bg-surface px-3 text-sm font-medium text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60";
 
 /**
- * Maintenance: retention and reclaimable ledger artifacts. The declared
+ * Maintenance: retention and derivable ledger artifacts. The declared
  * retention (`GET /retention`) and the ledger report (`GET /gc/derivable`)
  * are local reads, read once when the tab opens. The warehouse retention
  * read runs only on a press, with the consent header on that one request.
@@ -224,6 +223,7 @@ export function MaintenanceTab({
   const report = ready(gc);
   const sentence = verdict(declaredModels, drift, rows, report);
   const outOfSync = rows.filter((row) => row.comparison === "out_of_sync");
+  const undeclared = declaredModels?.filter((m) => days(m.configured_days) === null).length ?? 0;
 
   return (
     <div className="space-y-6">
@@ -235,29 +235,14 @@ export function MaintenanceTab({
         </StatusSentence>
       )}
 
-      {(outOfSync.length > 0 || (report !== null && report.derivable_count > 0)) && (
+      {outOfSync.length > 0 && (
         <Section label="To act on">
           <ul className="list-disc space-y-2 pl-5 text-sm text-ink-2">
-            {outOfSync.length > 0 && (
-              <li>
-                The warehouse retention of {outOfSync.map((row) => row.model).join(", ")} differs from the declared
-                value. To check it again from a terminal:
-                <CommandBlock command="rocky retention-status --drift" />
-              </li>
-            )}
-            {report !== null && report.derivable_count > 0 && (
-              <li className="space-y-1">
-                <p>
-                  {plural(report.derivable_count, "ledger artifact passes", "ledger artifacts pass")} all six checks.
-                  This page deletes nothing. To write a reclamation plan for review, in a terminal:
-                </p>
-                <CommandBlock command={GC_PLAN_COMMAND} />
-                <p className="text-xs text-muted">
-                  Then <span className="font-mono">rocky review &lt;plan-id&gt; --approve</span> and{" "}
-                  <span className="font-mono">rocky apply &lt;plan-id&gt;</span>.
-                </p>
-              </li>
-            )}
+            <li>
+              The warehouse retention of {outOfSync.map((row) => row.model).join(", ")} differs from the declared
+              value. To check it again from a terminal:
+              <CommandBlock command="rocky retention-status --drift" />
+            </li>
           </ul>
         </Section>
       )}
@@ -294,21 +279,16 @@ export function MaintenanceTab({
         {declaredModels !== null && rows.length === 0 && drift.kind !== "reading" && !(drift.kind === "ready" && drift.value.message) && (
           <p className="text-sm text-muted">No model declares a retention.</p>
         )}
-        {declaredModels !== null && (
+        {undeclared > 0 && (
           <p className="text-xs text-muted">
-            {plural(
-              declaredModels.filter((m) => days(m.configured_days) === null).length,
-              "model declares",
-              "models declare",
-            )}{" "}
-            no retention.
+            {plural(undeclared, "model declares", "models declare")} no retention.
           </p>
         )}
       </Section>
 
       <Section
-        label="Safe to delete"
-        detail="Artifacts in Rocky's artifact ledger that could be rebuilt from their recorded recipe. These are ledger artifacts, not warehouse tables."
+        label="Derivable artifacts"
+        detail="Artifacts in Rocky's artifact ledger with a recorded recipe bound to their bytes. These are ledger artifacts, not warehouse tables. Derivable does not mean safe to delete, and it does not promise that a restore succeeds."
       >
         {gc.kind === "loading" && <p className="text-sm text-muted">Reading the artifact ledger…</p>}
         {gc.kind !== "loading" && gc.kind !== "ready" && <NotRead resource={gc} what="the artifact ledger" />}
@@ -354,7 +334,11 @@ function warehouseCell(row: RetentionRow, drift: Drift): ReactNode {
         reason={
           drift.kind === "idle" || drift.kind === "reading"
             ? "not read from the warehouse yet"
-            : "the warehouse read did not finish"
+            : drift.kind === "refused"
+              ? "the engine refused the warehouse read"
+              : drift.kind === "unreachable"
+                ? "the engine could not be reached"
+                : "the warehouse read did not finish"
         }
       />
     );
@@ -423,13 +407,12 @@ function GcReport({ report, now }: { report: GcReportOutput; now?: number }) {
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Stat label="Artifacts considered" value={report.artifact_count} />
         <Stat
-          label="Could be reclaimed"
+          label="Derivable"
           value={report.derivable_count}
-          tone={report.derivable_count > 0 ? "warn" : "none"}
         />
         <Stat label="Managed size" value={formatBytes(report.managed_bytes)} />
         <Stat
-          label="Reclaimable size"
+          label="Derivable size"
           value={formatBytes(report.derivable_bytes)}
           sub={
             typeof report.derivable_pct === "number" ? (
@@ -469,8 +452,8 @@ function GcReport({ report, now }: { report: GcReportOutput; now?: number }) {
                     <td className={`${DATA_TABLE.td} tabular-nums`}>{candidate.refcount}</td>
                     <td className={`${DATA_TABLE.td} whitespace-normal`}>
                       {candidate.derivable ? (
-                        <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${TONE_PILL.warn}`}>
-                          could be reclaimed
+                        <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${TONE_PILL.none}`}>
+                          derivable
                         </span>
                       ) : (
                         <span title={candidate.checks.filter((c) => !c.passed).map((c) => c.detail).join("\n")}>
@@ -486,6 +469,20 @@ function GcReport({ report, now }: { report: GcReportOutput; now?: number }) {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+      {report.derivable_count > 0 && (
+        <div className="space-y-1 text-sm text-ink-2">
+          <p>
+            This page deletes nothing. <span className="font-mono">rocky apply</span> checks each artifact again,
+            may evict fewer than the plan lists, and evicts from the ledger only: it frees no bytes. To write a plan
+            for review, in a terminal:
+          </p>
+          <CommandBlock command={GC_PLAN_COMMAND} />
+          <p className="text-xs text-muted">
+            Then <span className="font-mono">rocky review &lt;plan-id&gt; --approve</span> and{" "}
+            <span className="font-mono">rocky apply &lt;plan-id&gt;</span>.
+          </p>
         </div>
       )}
       <div className="space-y-1 text-xs text-muted">

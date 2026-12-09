@@ -120,7 +120,7 @@ function ProjectTabs({ tab }: { tab: ProjectTab }) {
 /**
  * Project: the Overview (the DAG, the runs list, the schedule status),
  * Problems (compile diagnostics and lint findings) and Maintenance (retention
- * and reclaimable ledger artifacts). Each tab is mounted only while it is
+ * and derivable ledger artifacts). Each tab is mounted only while it is
  * open, so Problems and Maintenance read their routes on their tab, once.
  */
 export function EstateScreen({
@@ -153,7 +153,7 @@ export function EstateScreen({
   if (tab === "maintenance") {
     return (
       <div className="space-y-4">
-        <ScreenHeader title="Project" detail="Retention, and the ledger artifacts that could be reclaimed." />
+        <ScreenHeader title="Project" detail="Retention, and the derivable ledger artifacts." />
         <ProjectTabs tab={tab} />
         <MaintenanceTab
           loadRetention={loadRetention}

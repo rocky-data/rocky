@@ -128,7 +128,10 @@ describe("MaintenanceTab, retention", () => {
     expect(await screen.findByText(/refused the warehouse read/)).toBeInTheDocument();
     const rows = within(screen.getByRole("region", { name: "Retention by model" })).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(3);
-    for (const row of rows) expect(row).toHaveAttribute("data-comparison", "not_read");
+    for (const row of rows) {
+      expect(row).toHaveAttribute("data-comparison", "not_read");
+      expect(within(row).getByRole("img")).toHaveAttribute("title", "the engine refused the warehouse read");
+    }
     expect(screen.getByRole("status")).not.toHaveTextContent(/in sync|matches/);
   });
 
@@ -150,20 +153,22 @@ describe("MaintenanceTab, retention", () => {
   });
 });
 
-describe("MaintenanceTab, safe to delete", () => {
+describe("MaintenanceTab, derivable artifacts", () => {
   it("lists ledger artifacts and shows the CLI step, with no write button", async () => {
     renderTab();
     const table = await screen.findByRole("region", { name: "Ledger artifacts" });
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toHaveTextContent("could be reclaimed");
+    expect(rows[0]).toHaveTextContent("derivable");
     expect(rows[1]).toHaveTextContent("kept");
     expect(rows[1]).toHaveTextContent("unreferenced");
     expect(screen.getByText(GC_PLAN_COMMAND)).toBeInTheDocument();
     expect(screen.getByText(/ledger artifacts, not warehouse tables/)).toBeInTheDocument();
     const buttons = screen.getAllByRole("button").map((b) => b.textContent);
     expect(buttons.filter((name) => /delete|reclaim|apply/i.test(name ?? ""))).toEqual([]);
-    expect(screen.getByRole("status")).toHaveTextContent("1 ledger artifact (2.0 KiB) could be reclaimed.");
+    expect(screen.getByRole("status")).toHaveTextContent("1 ledger artifact is derivable (2.0 KiB).");
+    expect(screen.getByText(/does not mean safe to delete/)).toBeInTheDocument();
+    expect(screen.queryByText(/could be reclaimed|reclaimable/i)).not.toBeInTheDocument();
   });
 
   it("names an unread ledger and shows no plan command", async () => {
