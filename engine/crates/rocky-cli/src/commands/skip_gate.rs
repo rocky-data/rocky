@@ -55,6 +55,14 @@ use rocky_ir::ModelIr;
 
 use crate::output::ModelSkipState;
 
+/// How many gate evaluations of one layer may run at once when the adapter
+/// runs statements concurrently (see
+/// [`WarehouseAdapter::supports_concurrent_execution`]). Each evaluation sends
+/// only small reads (a describe, a `MAX`, a `COUNT`), so a fixed bound keeps
+/// the round trips overlapped without flooding the warehouse (#2876). The
+/// run also caps it at `--parallel`, so `--parallel 1` stays serial.
+pub(crate) const PROBE_CONCURRENCY: usize = 8;
+
 /// This-run outcome for a model, threaded through [`super::run::execute_models`]
 /// so a downstream model can see whether any upstream Rocky model was *built*
 /// (data may have changed) versus *skipped* (data is unchanged by definition).
@@ -350,6 +358,47 @@ impl<'a> SkipGate<'a> {
         GateDecision::Skip {
             reason: GateReason::Skipped,
         }
+    }
+
+    /// Evaluate the gate for every model of one layer, at most `concurrency`
+    /// at a time, and return the decisions in input order.
+    ///
+    /// The gate's warehouse probes (the raw-source `MAX`/`COUNT` reads and the
+    /// clause (H) target describe) are round trips. Run one model after the
+    /// other, they add up across a large project with few changes (#2876).
+    /// Models in one layer never depend on each other, and [`Self::evaluate`]
+    /// reads only verdicts of earlier layers, so evaluating them at once
+    /// changes no decision. Each decision still comes from [`Self::evaluate`]
+    /// alone: a probe that fails still means build.
+    ///
+    /// A `concurrency` of `0` is treated as `1`.
+    pub(crate) async fn evaluate_layer(
+        &self,
+        models: &[(&rocky_core::models::Model, &ModelIr)],
+        warehouse: &dyn WarehouseAdapter,
+        state_store: Option<&StateStore>,
+        concurrency: usize,
+    ) -> Vec<GateDecision> {
+        use futures::StreamExt;
+        // `FuturesOrdered` yields in push order, so the run output lists the
+        // decisions in the same order as a serial run. A plain loop, not a
+        // stream combinator with a closure: a closure over these borrows
+        // makes the caller's future fail its `Send` bound.
+        let limit = concurrency.max(1);
+        let mut pending = futures::stream::FuturesOrdered::new();
+        let mut decisions = Vec::with_capacity(models.len());
+        for &(model, ir) in models {
+            if pending.len() >= limit
+                && let Some(decision) = pending.next().await
+            {
+                decisions.push(decision);
+            }
+            pending.push_back(self.evaluate(model, ir, warehouse, state_store));
+        }
+        while let Some(decision) = pending.next().await {
+            decisions.push(decision);
+        }
+        decisions
     }
 
     /// Whether any upstream model's latest build started after this model's
