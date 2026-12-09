@@ -13,6 +13,7 @@ pub mod circuit_breaker;
 pub mod column_map;
 pub mod compare;
 pub mod config;
+pub mod config_error_text;
 pub mod connector;
 pub mod consumers;
 pub mod contracts;

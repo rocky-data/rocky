@@ -40,6 +40,7 @@ fn wm_now() -> WatermarkState {
     WatermarkState {
         last_value: now,
         updated_at: now,
+        append_unconfirmed: false,
     }
 }
 

@@ -946,6 +946,30 @@ pub(crate) fn compile_project(
     compile_project_with_schemas(source_schemas, models_dir)
 }
 
+/// The compiler config [`compile_project`] compiles with, for a caller that
+/// compiles a second time over more sources.
+pub(crate) fn project_compiler_config(
+    config_path: &Path,
+    state_path: &Path,
+    models_dir: &Path,
+) -> Result<CompilerConfig> {
+    let source_schemas =
+        crate::source_schemas::load_project_source_schemas(config_path, state_path, None)?;
+    Ok(compiler_config_with_schemas(source_schemas, models_dir))
+}
+
+fn compiler_config_with_schemas(
+    source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    models_dir: &Path,
+) -> CompilerConfig {
+    CompilerConfig {
+        models_dir: models_dir.to_path_buf(),
+        contracts_dir: None,
+        source_schemas,
+        ..Default::default()
+    }
+}
+
 /// The compile half of [`compile_project`], with the source-schema seed already
 /// resolved by the caller.
 ///
@@ -958,12 +982,7 @@ pub(crate) fn compile_project_with_schemas(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_dir: &Path,
 ) -> Result<compile::CompileResult> {
-    let config = CompilerConfig {
-        models_dir: models_dir.to_path_buf(),
-        contracts_dir: None,
-        source_schemas,
-        ..Default::default()
-    };
+    let config = compiler_config_with_schemas(source_schemas, models_dir);
     compile::compile(&config).context("failed to compile models for blast-radius analysis")
 }
 

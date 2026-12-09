@@ -883,3 +883,72 @@ fn no_generated_query_duckdb_binds_is_refused() {
     );
     assert!(errors > 1000, "errors {errors}");
 }
+
+/// A seed that could not be read turns an E070, like an E069, into E073: the
+/// seed may change the DuckDB session (#2906). A warning stays a warning.
+#[test]
+fn an_unreadable_seed_turns_e069_and_e070_into_e073() {
+    let unreadable = |setup: &mut Setup| {
+        setup
+            .seeds
+            .unreadable
+            .push(crate::function_check::UnreadableSeed {
+                path: "data/seed.sql".into(),
+                error: "not valid UTF-8".into(),
+            });
+    };
+    let untrusted = SourceSchemaOrigin::Cache {
+        cached_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        trusted: false,
+    };
+    for (sql, code, construct) in [
+        ("SELECT lower(qty) AS x FROM raw.orders", "069", "`lower`"),
+        (
+            "SELECT coalesce(qty, status) AS x FROM raw.orders",
+            "070",
+            "`COALESCE` branches",
+        ),
+        (
+            "SELECT CASE WHEN qty > 1 THEN qty ELSE status END AS x FROM raw.orders",
+            "070",
+            "`CASE` branches",
+        ),
+    ] {
+        // A readable seed: the error stands.
+        assert_eq!(check(sql), [format!("E{code}")], "{sql}");
+
+        // Bound, current, no session change: E073, naming the seed.
+        let mut setup = Setup::new(sql);
+        unreadable(&mut setup);
+        let found = setup.run();
+        assert_eq!(codes(&found), ["E073"], "{sql}");
+        assert!(found[0].message.contains(construct), "{}", found[0].message);
+        assert!(
+            found[0]
+                .message
+                .contains("`data/seed.sql` could not be read (not valid UTF-8)"),
+            "{}",
+            found[0].message
+        );
+
+        // Not current: the warning stays.
+        let mut setup = Setup::new(sql);
+        let keys: Vec<String> = setup.provenance.origins.keys().cloned().collect();
+        setup.provenance = SourceProvenance::uniform(keys.iter(), &untrusted);
+        unreadable(&mut setup);
+        assert_eq!(codes(&setup.run()), [format!("W{code}")], "{sql}");
+
+        // A session change the seed's text shows: the warning stays.
+        let mut setup = Setup::new(sql);
+        setup.seeds.session_change = Some("SET");
+        unreadable(&mut setup);
+        assert_eq!(codes(&setup.run()), [format!("W{code}")], "{sql}");
+
+        // Not bound (a CTE body): the warning stays.
+        let select = sql.strip_suffix(" FROM raw.orders").expect("shape");
+        let cte = format!("WITH c AS ({select} FROM raw.orders) SELECT * FROM c");
+        let mut setup = Setup::new(&cte);
+        unreadable(&mut setup);
+        assert_eq!(codes(&setup.run()), [format!("W{code}")], "{cte}");
+    }
+}

@@ -913,8 +913,8 @@ pub trait WarehouseAdapter: Send + Sync {
     /// it — so it returns `false`.
     ///
     /// The transformation runner consults this to cap intra-layer model
-    /// concurrency: adapters returning `false` always run serially regardless
-    /// of the `--parallel` flag.
+    /// concurrency and the `--skip-unchanged` gate probes: adapters returning
+    /// `false` always run serially regardless of the `--parallel` flag.
     fn supports_concurrent_execution(&self) -> bool {
         true
     }
