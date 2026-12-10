@@ -7,9 +7,9 @@
 #     reads from `tpch.tiny.nation`.
 #   - the `memory` connector, registered as the writable `memory` catalog
 #     — the POC materializes its model into `memory.rocky_demo`.
-#   - no password-authenticator, so any `Authorization: Basic <...>`
-#     header is accepted. The POC sends dummy `trino:trino` credentials
-#     to exercise the full auth path through rocky-trino's connector.
+#   - no authentication over plain HTTP. It refuses HTTP Basic with a
+#     password, but accepts any non-empty bearer token, so the POC sends
+#     a dummy one.
 #
 # Health-check polls `/v1/info` until it returns `{"starting":false}`,
 # which is the signal the coordinator is ready to accept queries. The
@@ -22,7 +22,15 @@ services:
     ports:
       - "8080:8080"
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      # The image has no `grep`, so match with a shell `case`.
+      # `$$` is a literal `$` in a compose file.
+      test:
+        - CMD-SHELL
+        - |
+          case "$$(curl -fsS http://localhost:8080/v1/info)" in
+            *'"starting":false'*) exit 0 ;;
+            *) exit 1 ;;
+          esac
       interval: 5s
       timeout: 5s
       retries: 30
