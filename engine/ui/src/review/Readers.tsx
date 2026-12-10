@@ -71,6 +71,18 @@ function NoReader({ unknown }: { unknown: boolean }) {
   );
 }
 
+const NOT_TRACED = "Not known: lineage traced no read of this column in this model.";
+
+/** The kinds that stay within named output columns. Every other kind picks rows, so it reaches all of them. */
+const COLUMN_SCOPED = new Set(["value", "window_partition", "window_order"]);
+
+/** Which of the reader's output columns the read reaches, in words. */
+function reach(columns: string[], via: string[]): string {
+  if (columns.length === 0) return "every column";
+  const named = columns.join(", ");
+  return via.every((kind) => COLUMN_SCOPED.has(kind)) ? named : `${named}; rows of every column`;
+}
+
 function Impact({ impact }: { impact: LineageConsumerImpact }) {
   const status = statusOf(impact.status);
   const columns = impact.columns ?? [];
@@ -81,7 +93,13 @@ function Impact({ impact }: { impact: LineageConsumerImpact }) {
         <span className={`rounded-md px-1.5 py-0.5 text-xs font-semibold ${status.className}`}>{status.label}</span>
         <span className="font-mono text-ink">{impact.model}</span>
         <span className="text-xs text-muted">
-          {columns.length === 0 ? "every column" : columns.join(", ")}
+          {columns.length === 0 && via.length === 0 ? (
+            <>
+              <Missing reason={NOT_TRACED} /> columns not known
+            </>
+          ) : (
+            reach(columns, via)
+          )}
           {via.length > 0 && ` · via ${via.map((kind) => kind.replace(/_/g, " ")).join(", ")}`}
         </span>
       </div>
@@ -128,8 +146,8 @@ export function Readers({ report }: { report: LineageDiffOutput }) {
           <span className="text-muted"> (merge base {report.base_commit.slice(0, 12)})</span>
         )}
         , head <span className="font-mono">{report.mode === "working_tree" ? "files on disk" : report.head_ref}</span>.
-        Removed columns show what happened to each model that read them. A reader that lineage could not trace is not
-        listed.
+        The trace read the head when it ran, which can be later than the diff above. Removed columns show what
+        happened to each model that read them. A reader that lineage could not trace is not listed.
       </p>
       {gaps.length > 0 && (
         <p className="text-sm text-warn-ink">

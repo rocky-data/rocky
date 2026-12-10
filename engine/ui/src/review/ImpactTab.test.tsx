@@ -254,6 +254,8 @@ const LINEAGE: LineageDiffOutput = {
           consumer_impact: [
             { model: "still_reads", status: "newly_broken", reason: "HEAD still reads it", via: ["join_key"] },
             { model: "cannot_tell", status: "unknown", reason: "ambiguous mention" },
+            { model: "mixed", status: "unknown", reason: "mixed read", columns: ["amount"], via: ["filter", "value"] },
+            { model: "windowed", status: "unknown", reason: "window read", columns: ["rank"], via: ["window_order"] },
             { model: "gone", status: "deleted", reason: "consumer model was removed on HEAD" },
             { model: "fixed", status: "repaired", reason: "HEAD no longer reads it" },
           ],
@@ -270,12 +272,12 @@ const LINEAGE: LineageDiffOutput = {
 };
 
 /** A client whose answers follow the job kind it was last asked to run. */
-function twoJobs(lineage: unknown = LINEAGE, submittedAt = "2026-12-08T10:01:00Z") {
+function twoJobs(lineage: unknown = LINEAGE, submittedAt = "2026-12-08T10:01:00Z", diff: CiDiffOutput = DIFF) {
   const jobs = {
     submit: vi.fn(async (kind: string) => ({ job_id: kind })),
     status: vi.fn(async (id: string) =>
       id === "diff"
-        ? { ...succeeded(DIFF), job_id: id }
+        ? { ...succeeded(diff), job_id: id }
         : { ...succeeded(lineage), job_id: id, kind: "lineage_diff" as const, submitted_at: submittedAt },
     ),
     cancel: vi.fn(),
@@ -306,14 +308,31 @@ describe("ImpactTab readers", () => {
       ["repaired", "text-ok-ink"],
       ["unknown", "text-ink-2"],
     ]) {
-      expect(within(section).getByText(label).className, label).toContain(token);
+      for (const badge of within(section).getAllByText(label)) expect(badge.className, label).toContain(token);
     }
     expect(section.textContent).toContain("revenue.sum_total");
     expect(section.textContent).toContain("every column · via join key");
+    expect(section.textContent).toContain("amount; rows of every column · via filter, value");
+    expect(section.textContent).toContain("rank · via window order");
+    // An ambiguous mention carries no columns and no via: that is not "every column".
+    const untraced = within(section).getByText("cannot_tell").closest("li")!;
+    expect(untraced.textContent).toContain("columns not known");
+    expect(untraced.textContent).not.toContain("every column");
+    expect(within(untraced).getByRole("img", { name: /traced no read/ })).toBeTruthy();
+    expect(section.textContent).toContain("can be later than the diff");
     expect(section.textContent).toContain("no reader found");
     const broken = screen.getByRole("list", { name: "Newly broken readers" });
     expect(broken.textContent).toContain("still_reads still reads the removed column orders.legacy_flag");
     expect(broken.textContent).not.toContain("cannot_tell");
+  });
+
+  it("opens To act on for a newly broken reader alone", async () => {
+    await runTrace(twoJobs(LINEAGE, undefined, { ...DIFF, breaking_findings: [], incomplete_lineage: [] }));
+    const broken = await screen.findByRole("list", { name: "Newly broken readers" }, { timeout: 4000 });
+    const toAct = screen.getByRole("region", { name: "To act on" });
+    expect(toAct.contains(broken)).toBe(true);
+    expect(within(toAct).queryByRole("list", { name: "Breaking-change findings" })).toBeNull();
+    expect(within(toAct).queryByRole("list", { name: "Lineage gaps" })).toBeNull();
   });
 
   it("does not say there is no reader when lineage is not known", async () => {

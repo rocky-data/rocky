@@ -281,8 +281,9 @@ function DiffReport({ diff, readers }: { diff: CiDiffOutput; readers: LineageDif
           )}
           {broken.length > 0 && (
             <ul aria-label="Newly broken readers" className="space-y-1">
-              {broken.map((entry) => (
-                <li key={`${entry.column}>${entry.reader}`} className="flex items-baseline gap-3 text-sm">
+              {broken.map((entry, index) => (
+                // Two result rows can share a name, so the position is part of the key.
+                <li key={`${index}:${entry.column}>${entry.reader}`} className="flex items-baseline gap-3 text-sm">
                   <span className="shrink-0 rounded-md bg-fail-soft px-1.5 py-0.5 text-xs font-semibold text-fail-ink">
                     Newly broken
                   </span>
