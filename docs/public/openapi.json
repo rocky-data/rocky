@@ -11821,6 +11821,13 @@
               "diff"
             ],
             "type": "string"
+          },
+          {
+            "description": "`rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.",
+            "enum": [
+              "lineage_diff"
+            ],
+            "type": "string"
           }
         ]
       },
@@ -30834,7 +30841,7 @@
                 }
               }
             },
-            "description": "Another diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
           }
         },
         "summary": "Submit a model diff job",
@@ -30910,6 +30917,78 @@
           }
         },
         "summary": "Submit a freeze job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/lineage_diff": {
+      "post": {
+        "description": "Submit a `lineage_diff` job: `rocky lineage-diff`, the same model diff as `diff` with each changed column's downstream consumers on `HEAD` and, for a removed column, `consumer_impact` (what happened to each model that read it). The result is the `lineage-diff` output, which names both refs (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It runs under the rules of `diff`: read-only, `data/seed.sql` read from `HEAD`, the same git environment, no mutation permit. It shares the diff's single-flight slot: while a `diff` or a `lineage_diff` runs, a second submission of either answers `409 mutation_in_progress` with the running job's id. Body field, optional: `base` (a git ref, default `main`, validated before the job starts). Any other field, `semantic` included, is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
+        "operationId": "submitLineageDiffJob",
+        "parameters": [
+          {
+            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "in": "header",
+            "name": "X-Rocky-Principal",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobRequest"
+              }
+            }
+          },
+          "description": "Optional job parameters. An empty body runs the verb with its defaults.",
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "job_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "job_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Job accepted. Poll `GET /api/v1/jobs/{id}` for status."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request body or a header could not be parsed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+          }
+        },
+        "summary": "Submit a lineage diff job",
         "tags": [
           "jobs"
         ]

@@ -15379,6 +15379,17 @@ pub enum JobKind {
     /// never blocks a run. At most one runs at a time; a second submission is
     /// refused `409 mutation_in_progress`.
     Diff,
+    /// `rocky lineage-diff` — the same comparison as `diff` (a git ref against
+    /// the `HEAD` commit; uncommitted edits are not compared), with each
+    /// changed column's downstream consumers and, for a removed column,
+    /// `consumer_impact`. The result is a `LineageDiffOutput`, which names both
+    /// refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under
+    /// the same rules as `diff`: read-only, the seed read from `HEAD`, the same
+    /// git environment, and no mutation permit. It shares the diff's
+    /// single-flight slot, so while a `diff` or a `lineage_diff` runs, a second
+    /// one of either kind is refused `409 mutation_in_progress`.
+    #[serde(rename = "lineage_diff")]
+    LineageDiff,
 }
 
 impl JobKind {
@@ -15400,6 +15411,7 @@ impl JobKind {
             JobKind::ProductApprove => "product_approve",
             JobKind::Compact => "compact",
             JobKind::Diff => "diff",
+            JobKind::LineageDiff => "lineage_diff",
         }
     }
 
@@ -15424,6 +15436,7 @@ impl JobKind {
             JobKind::ProductApprove => "product",
             JobKind::Compact => "compact",
             JobKind::Diff => "ci-diff",
+            JobKind::LineageDiff => "lineage-diff",
         }
     }
 
@@ -15447,8 +15460,16 @@ impl JobKind {
             | JobKind::Ci
             | JobKind::Promote
             | JobKind::Compact
-            | JobKind::Diff => false,
+            | JobKind::Diff
+            | JobKind::LineageDiff => false,
         }
+    }
+
+    /// Whether this kind is one of the read-only diff jobs (`diff`,
+    /// `lineage_diff`): they share one single-flight slot and the same
+    /// read-only git environment.
+    pub fn is_diff(self) -> bool {
+        matches!(self, JobKind::Diff | JobKind::LineageDiff)
     }
 
     /// Parse the persisted string form; unknown values map to `None`.
@@ -15467,6 +15488,7 @@ impl JobKind {
             "product_approve" => Some(JobKind::ProductApprove),
             "compact" => Some(JobKind::Compact),
             "diff" => Some(JobKind::Diff),
+            "lineage_diff" => Some(JobKind::LineageDiff),
             _ => None,
         }
     }
