@@ -133,6 +133,94 @@ struct IncrementalRestoreFailedAdvice {
     backup: String,
 }
 
+/// A staged-swap backup sits beside an incremental copy's target, and the
+/// target holds rows newer than the stored watermark (#2919). A previous run
+/// rebuilt the target and lost the answer of the final rename, so it failed
+/// before it recorded the new watermark. Appending from the stored watermark
+/// would copy rows the target already holds.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{target} holds rows up to {target_max}, newer than its stored watermark {watermark}, and \
+     {backup} still holds the table a staged rebuild moved aside. A previous run rebuilt \
+     {target}, but did not record its watermark, so this run would append rows {target} \
+     already holds. Rocky refuses to copy it. Drop {target}, not {backup}: the next run \
+     restores {backup} and rebuilds it. That fix assumes {backup} is the table the rebuild \
+     moved aside. If it is older (a swap that could not drop it, then a copy that failed part \
+     way), check both tables before you drop either"
+)]
+struct UnrecordedSwap {
+    target: String,
+    backup: String,
+    target_max: chrono::DateTime<Utc>,
+    watermark: chrono::DateTime<Utc>,
+}
+
+/// Refuse an incremental copy that would append from a watermark a lost final
+/// rename left behind (#2919). A backup beside the target is the sign of a
+/// staged swap that did not finish cleanly, and the target `MAX` tells the
+/// two causes apart:
+///
+/// - Above the stored watermark: the final rename was applied with its
+///   answer lost. The run failed, so the rebuilt table's watermark was never
+///   recorded. Refused with [`UnrecordedSwap`].
+/// - At or below it: the swap succeeded and only the drop of the backup
+///   failed. That run recorded the target `MAX` as the watermark, so the
+///   append is safe. A warning names the backup to drop.
+///
+/// A no-op on a dialect that replaces atomically, and when no backup exists.
+async fn refuse_unrecorded_swap(
+    warehouse: &dyn WarehouseAdapter,
+    task: &TableTask,
+    pipeline: &ReplicationPipelineConfig,
+    target_table: &TableRef,
+    prior: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let Some(backup) = rocky_core::replace::backup_beside_target(warehouse, target_table)
+        .await
+        .map_err(anyhow::Error::from)?
+    else {
+        return Ok(());
+    };
+    let timestamp_column = task
+        .effective_override
+        .timestamp_column
+        .as_deref()
+        .unwrap_or(pipeline.timestamp_column.as_str());
+    let target_max = query_target_max_timestamp(
+        warehouse,
+        warehouse.dialect(),
+        target_table,
+        timestamp_column,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "{backup} exists beside {}; reading its MAX({timestamp_column}) to check \
+                     its watermark failed",
+            target_table.full_name()
+        )
+    })?;
+    match target_max {
+        Some(target_max) if target_max > prior => Err(UnrecordedSwap {
+            target: target_table.full_name(),
+            backup,
+            target_max,
+            watermark: prior,
+        }
+        .into()),
+        _ => {
+            warn!(
+                target = %target_table.full_name(),
+                backup = %backup,
+                "a staged replace left its old table beside the target; the target's \
+                 watermark is recorded, so the copy goes on. Drop the old table: the next \
+                 rebuild refuses until it is gone"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Tag an error of a replication copy's staged swap the way
 /// [`tag_copy_write_error`] tags a plain copy's write (#2889).
 /// `has_stored_watermark` is true when the strategy uses a watermark and the
@@ -265,9 +353,13 @@ fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
 }
 
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
-    // A refused append (#2902) wrote nothing, but a retry would refuse again,
-    // and a person must check the target first: same class as an unknown write.
-    if err.is::<CopyWriteOutcomeUnknown>() || err.is::<AppendUnconfirmed>() {
+    // A refused append (#2902) or unrecorded swap (#2919) wrote nothing, but a
+    // retry would refuse again, and a person must check the target first: same
+    // class as an unknown write.
+    if err.is::<CopyWriteOutcomeUnknown>()
+        || err.is::<AppendUnconfirmed>()
+        || err.is::<UnrecordedSwap>()
+    {
         return CopyErrorClass {
             failure_kind: FailureKind::Unknown,
             cooldown_seconds: None,
@@ -20851,6 +20943,9 @@ async fn process_table(
     let swap_recovery = rocky_core::replace::recover_interrupted_swap(warehouse, &target_table)
         .await
         .map_err(anyhow::Error::from)?;
+    if let Some(prior) = prior_watermark {
+        refuse_unrecorded_swap(warehouse, task, pipeline, &target_table, prior).await?;
+    }
 
     // Drift detection — use pre-fetched columns when available (batch
     // information_schema query), falling back to individual DESCRIBE TABLE
@@ -57923,6 +58018,31 @@ timestamp_column = "ts"
         assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
     }
 
+    /// #2919: a refused unrecorded swap is not run again in-run. The retry
+    /// would refuse again, and a person must check both tables first.
+    #[test]
+    fn an_unrecorded_swap_refusal_is_not_auto_retried() {
+        use chrono::TimeZone;
+        let at = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        let error = anyhow::Error::new(UnrecordedSwap {
+            target: "memory.tgt.events".into(),
+            backup: "memory.tgt.events__rocky_old".into(),
+            target_max: at + chrono::Duration::hours(1),
+            watermark: at,
+        })
+        .context("table memory.tgt.events");
+        let class = classify_table_error(&error);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = format!("{error:#}");
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        assert!(entry.may_still_run, "{}", entry.error);
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+    }
+
     /// #2889, #2930: a copy with no stored watermark (`full_refresh`, `merge`,
     /// or an incremental copy whose watermark is missing) must not carry the
     /// advice to drop the live target on a `RestoreFailed`.
@@ -58088,6 +58208,128 @@ timestamp_column = "ts"
         assert!(entry.may_still_run);
         assert_eq!(entry.failure_kind, FailureKind::Unknown);
         assert_eq!(entry.cooldown_seconds, None);
+
+        // #2919: the next scheduled run finds the rebuilt target, the backup
+        // and the old watermark. It must refuse, not append from it.
+        // Fails before the fix: one `INSERT`, and row 2 twice.
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the next run must refuse to append from the old watermark");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("newer than its stored watermark")
+                && raw.contains(r#""memory"."tgt"."events__rocky_old""#),
+            "{raw}"
+        );
+        assert_eq!(
+            warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the next run must not append"
+        );
+        let ids = inner
+            .execute_query("SELECT id FROM tgt.events ORDER BY id")
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2"], "the next run must leave the target alone");
+    }
+
+    /// #2919: a staged swap that succeeded but could not drop its backup
+    /// recorded the target `MAX` as the watermark. The backup beside the
+    /// target must not block the next incremental copy.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_backup_left_by_a_failed_drop_does_not_block_the_next_copy() {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            // Row 3 is held back (#2376), so the copy appends row 2 only.
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+            "CREATE TABLE tgt.events__rocky_old AS SELECT * FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        // The swap's run recorded the target MAX.
+        let recorded = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: recorded,
+                    updated_at: recorded,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: "memory".into(),
+            source_schema: "src".into(),
+            target_catalog: "memory".into(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostRenameTrino {
+            inner: &inner,
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(true),
+        };
+
+        process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .expect("a recorded watermark makes the append safe");
+        assert_eq!(
+            warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let ids = inner
+            .execute_query("SELECT CAST(id AS VARCHAR) FROM tgt.events ORDER BY id")
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2"]);
     }
 
     /// #2930: an incremental copy with no stored watermark (a lost or new
