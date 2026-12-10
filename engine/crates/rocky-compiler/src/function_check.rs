@@ -61,7 +61,9 @@
 //!   built-in overload of its name. The caller reads the file's catalog only
 //!   when a call would otherwise be refused, and adds its names to the seed
 //!   names. A file that is there but cannot be opened fails the check closed
-//!   (`E073`), as an unreadable seed does.
+//!   (`E073`), as an unreadable seed does. `rocky ci` and `rocky test` do not
+//!   read the file: they run the models in a new in-memory DuckDB, where the
+//!   file's macro does not exist.
 //!
 //! # Argument counts (`E068` / `W068`)
 //!
@@ -1133,8 +1135,9 @@ fn count_diagnostic(
     diagnostic
         .with_suggestion(format!(
             "pass the number of arguments `{name}` takes. A macro named `{name}` in the \
-             project's `data/seed.sql` or in a DuckDB adapter's database file is not checked. \
-             If `{name}` is a macro created elsewhere, call it schema-qualified \
+             project's `data/seed.sql` is not checked. Nor is one in a DuckDB adapter's \
+             database file, except by `rocky ci` and `rocky test`, which run the models in \
+             memory. If `{name}` is a macro created elsewhere, call it schema-qualified \
              (`main.{name}(...)`), which Rocky does not check"
         ))
         .with_span(SourceSpan {
