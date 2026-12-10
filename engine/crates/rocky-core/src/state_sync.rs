@@ -2353,6 +2353,13 @@ impl RemoteStateSession {
         }
     }
 
+    /// Make the terminal upload durable, whatever `on_upload_failure` says.
+    /// For a run that wrote safety state the ledger must not lose, such as a
+    /// failed `verify_after` custody row (#2943). Suppression still applies.
+    pub fn require_durable_upload(&mut self) {
+        self.durability = FinalizeDurability::Durable;
+    }
+
     /// Record an upload suppression: [`finalize`][Self::finalize] will skip
     /// the terminal upload (and return `Ok`). First recorded reason wins.
     ///

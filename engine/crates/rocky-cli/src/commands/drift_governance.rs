@@ -486,6 +486,32 @@ fn decision_plan_id(run_id: &str) -> String {
     format!("autoapply:{run_id}")
 }
 
+/// The decision rows run `run_id` filed for its auto-applied drift: the plain
+/// apply rows and the `verify_after` outcome rows. A budget burn needs both
+/// (`budget_failures_in_window`), so they travel together (#2943).
+///
+/// Empty, with a warning, when the ledger cannot be listed.
+pub(crate) fn drift_custody_rows(
+    store: Option<&StateStore>,
+    run_id: &str,
+) -> Vec<PolicyDecisionRecord> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let plan_id = decision_plan_id(run_id);
+    match store.list_policy_decisions() {
+        Ok(rows) => rows.into_iter().filter(|d| d.plan_id == plan_id).collect(),
+        Err(error) => {
+            warn!(
+                target: "rocky::policy",
+                error = %error,
+                "could not read the run's auto-apply custody rows to publish them"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Run the post-apply `verify_after` gate over every table this run
 /// auto-migrated.
 ///
