@@ -1029,16 +1029,27 @@ type = "some-future-warehouse"
         );
     }
 
-    /// `rocky plan --cost-estimate adapter` estimates in a process that may
-    /// already hold the database open read-write.
+    /// While this process holds the database read-write, the estimate does
+    /// not open a second, read-only instance of it: closing that instance
+    /// would free the write lock (#2979). The model is skipped with a reason
+    /// that says to retry, and the estimate works once the holder closes.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn estimate_works_beside_a_read_write_connection_in_the_process() {
+    async fn estimate_skips_beside_a_read_write_connection_in_the_process() {
         let project = OneModel::new("SELECT 1 AS a", "type = \"full_refresh\"").await;
         let held = project.adapter();
         let report = project.estimate().await;
-        assert_eq!(report.output.estimates.len(), 1, "{report:?}");
+        assert!(report.output.estimates.is_empty(), "{report:?}");
+        assert_eq!(report.output.skipped.len(), 1, "{report:?}");
+        let reason = &report.output.skipped[0].reason;
+        assert!(
+            reason.contains("in use by another call in this process; retry once it finishes"),
+            "{reason}"
+        );
         drop(held);
+
+        let report = project.estimate().await;
+        assert_eq!(report.output.estimates.len(), 1, "{report:?}");
     }
 
     /// A read route past its deadline returns no partial estimate, and a CLI

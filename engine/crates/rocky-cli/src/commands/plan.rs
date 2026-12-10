@@ -573,7 +573,7 @@ pub async fn plan(
     let mut compile_refused = false;
     let mut refusal_details = Vec::new();
     if blueprint_models_dir.exists() {
-        match build_and_persist_run_plan(
+        let built = build_and_persist_run_plan(
             config_path,
             &blueprint_models_dir,
             filter,
@@ -585,8 +585,13 @@ pub async fn plan(
             &adapter_registry,
             warehouse_adapter.as_ref(),
         )
-        .await
-        {
+        .await;
+        // The adapter cost estimate below opens the warehouse read-only. This
+        // process may hold a DuckDB file in one mode only, so the read-write
+        // adapters close first (#2979).
+        drop(warehouse_adapter);
+        drop(adapter_registry);
+        match built {
             Ok(Some(RunPlanBuild::Persisted(PersistedRunPlan {
                 run_plan,
                 plan_id,
