@@ -160,6 +160,48 @@ pub fn resolve_dependencies_with_externals(
     models: &[Model],
     externals: &std::collections::BTreeSet<String>,
 ) -> Result<ResolveOutput, ResolveError> {
+    let (output, parse_failures) = resolve_inner(models, externals, UnparseableModels::Refuse);
+    if !parse_failures.is_empty() {
+        return Err(ResolveError::LineageExtractionMany {
+            failures: parse_failures,
+        });
+    }
+    Ok(output)
+}
+
+/// [`resolve_dependencies_with_externals`], but a model whose SQL does not
+/// parse stays in the graph instead of failing the resolve (#2618).
+///
+/// Such a model keeps its declared `depends_on` edges and derives none from
+/// its SQL. Its lineage entry is [`lineage::LineageResult::unparseable`]: no columns, and a
+/// star Rocky cannot expand, so a model that reads it sees an unknown schema
+/// rather than a wrong one. The second value lists each such model with the
+/// parse error, sorted by name. The caller must refuse those models: their
+/// SQL is unknown to every later check.
+///
+/// `rocky run` uses this so a reader of the model, by any spelling, is held
+/// back by the target the model writes rather than rebuilt from stale data.
+pub fn resolve_dependencies_keeping_unparseable(
+    models: &[Model],
+    externals: &std::collections::BTreeSet<String>,
+) -> (ResolveOutput, Vec<(String, String)>) {
+    resolve_inner(models, externals, UnparseableModels::Keep)
+}
+
+/// What [`resolve_inner`] does with a model whose SQL does not parse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnparseableModels {
+    /// Record it and skip the remaining work: the caller fails the resolve.
+    Refuse,
+    /// Record it and keep it in the graph with [`lineage::LineageResult::unparseable`].
+    Keep,
+}
+
+fn resolve_inner(
+    models: &[Model],
+    externals: &std::collections::BTreeSet<String>,
+    unparseable: UnparseableModels,
+) -> (ResolveOutput, Vec<(String, String)>) {
     let model_names: HashSet<String> = models.iter().map(|m| m.config.name.clone()).collect();
     let index = BareReadIndex::new(models);
     let mut per_model = Vec::with_capacity(models.len());
@@ -181,10 +223,27 @@ pub fn resolve_dependencies_with_externals(
             Ok(result) => result,
             Err(reason) => {
                 parse_failures.push((model.config.name.clone(), reason));
+                if unparseable == UnparseableModels::Keep {
+                    // Declared edges only: Rocky cannot read what the SQL
+                    // reads. An entry satisfied outside the project is not a
+                    // model edge, as below.
+                    lineage_cache.insert(
+                        model.config.name.clone(),
+                        lineage::LineageResult::unparseable(),
+                    );
+                    let declared: Vec<String> = model
+                        .config
+                        .depends_on
+                        .iter()
+                        .filter(|d| model_names.contains(*d) || !externals.contains(*d))
+                        .cloned()
+                        .collect();
+                    per_model.push((model.config.name.clone(), declared, Vec::new()));
+                }
                 continue;
             }
         };
-        if !parse_failures.is_empty() {
+        if !parse_failures.is_empty() && unparseable == UnparseableModels::Refuse {
             // Already failing: keep parsing to complete the report, but skip
             // the dependency/diagnostic work whose output is about to be
             // discarded.
@@ -251,13 +310,11 @@ pub fn resolve_dependencies_with_externals(
         per_model.push((model.config.name.clone(), declared, auto_deps));
     }
 
-    if !parse_failures.is_empty() {
-        // Deterministic order: the same project must produce the same message
-        // twice, and a set that changes order between runs is unreadable in CI.
-        parse_failures.sort();
-        return Err(ResolveError::LineageExtractionMany {
-            failures: parse_failures,
-        });
+    // Deterministic order: the same project must produce the same message
+    // twice, and a set that changes order between runs is unreadable in CI.
+    parse_failures.sort();
+    if !parse_failures.is_empty() && unparseable == UnparseableModels::Refuse {
+        return ((Vec::new(), HashMap::new(), Vec::new()), parse_failures);
     }
 
     let (dag_nodes, dropped) = settle_dependencies(&per_model);
@@ -265,7 +322,7 @@ pub fn resolve_dependencies_with_externals(
         diagnostics.push(dropped_binding_diagnostic(&consumer, &producer));
     }
 
-    Ok((dag_nodes, lineage_cache, diagnostics))
+    ((dag_nodes, lineage_cache, diagnostics), parse_failures)
 }
 
 /// The model edges the compiler derives from SQL, as `(consumer, producer)`

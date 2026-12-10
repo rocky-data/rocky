@@ -478,6 +478,12 @@ fn compile_inner(
         (None, compile::ParseFailures::RefuseModel) => {
             compile::compile_refusing_unparseable_models(&config)
         }
+        (Some(models), compile::ParseFailures::KeepAsProducer) => {
+            compile::compile_preloaded_models_keeping_unparseable_producers(models, &config)
+        }
+        (None, compile::ParseFailures::KeepAsProducer) => {
+            compile::compile_keeping_unparseable_producers(&config)
+        }
     };
     let mut result = match compiled {
         Ok(result) => result,

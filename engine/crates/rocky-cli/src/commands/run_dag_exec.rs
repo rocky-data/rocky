@@ -4069,6 +4069,71 @@ mod tests {
         }
     }
 
+    /// #2618 under `--dag`: `bad`'s SQL does not parse. Its node fails, the
+    /// node of `reads_bad` (which reads `db.main.bad`) is skipped, and
+    /// `unrelated` still builds, because each node's sub-run refuses only the
+    /// unparseable model. Before #2618 every node's compile failed.
+    #[tokio::test]
+    async fn run_dag_fails_only_the_unparseable_model_and_its_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_fixture_project(
+            root,
+            &transformation_block("t"),
+            &[
+                (
+                    "bad",
+                    "db",
+                    "main",
+                    "bad",
+                    "SELECT * EXCLUDE (id FROM nowhere",
+                ),
+                (
+                    "reads_bad",
+                    "db",
+                    "main",
+                    "reads_bad",
+                    "SELECT id FROM db.main.bad",
+                ),
+                ("unrelated", "db", "main", "unrelated", "SELECT 1 AS id"),
+            ],
+        );
+        let config_path = root.join("rocky.toml");
+        let err = run_with_dag(
+            &config_path,
+            dag_snapshot(&config_path),
+            &root.join(".rocky-state.redb"),
+            false,
+            &PartitionRunOptions::default(),
+            &crate::commands::run::SkipRunOptions::default(),
+            None,
+            None,
+            &rocky_core::config::PrincipalRef::unnamed(),
+        )
+        .await
+        .expect_err("the unparseable model's node fails the DAG run");
+        assert!(format!("{err:#}").contains("failed node"), "{err:#}");
+
+        let adapter = DuckDbWarehouseAdapter::open(&root.join("db.duckdb")).unwrap();
+        let conn = adapter.shared_connector();
+        let guard = conn.lock().unwrap();
+        let rows = guard
+            .execute_sql("SELECT COUNT(*) FROM db.main.unrelated")
+            .expect("`unrelated` built");
+        assert_eq!(cell_i64(&rows.rows[0][0]), 1, "`unrelated` built");
+        let rows = guard
+            .execute_sql(
+                "SELECT COUNT(*) FROM information_schema.tables \
+                 WHERE table_name IN ('bad', 'reads_bad')",
+            )
+            .unwrap();
+        assert_eq!(
+            cell_i64(&rows.rows[0][0]),
+            0,
+            "neither `bad` nor its reader built"
+        );
+    }
+
     /// #1629's repro through the production planner. `customers` writes
     /// `customers_v2` and reads `db.silver.rollup` — `rollup`'s exact target;
     /// `rollup` bare-reads `customers`, a model NAME it does not reach. The
