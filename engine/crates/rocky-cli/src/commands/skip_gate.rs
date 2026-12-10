@@ -10,7 +10,9 @@
 //! - **B3 — upstream data unchanged:** every upstream is provably stable —
 //!   an upstream Rocky model that was *skipped* (not built) this run, or a
 //!   raw source whose `MAX(ts)` (and, behind an opt-in, `COUNT(*)`) matches
-//!   the signature recorded on the prior build.
+//!   the signature recorded on the prior build. Where the adapter has a
+//!   per-table change marker, a moved or one-sided marker vetoes the skip
+//!   (#2895); an equal marker proves nothing on its own.
 //!   An `incremental` model without a `lookback` that reads a raw source is
 //!   never proven unchanged.
 //!
@@ -54,6 +56,14 @@ use rocky_core::traits::WarehouseAdapter;
 use rocky_ir::ModelIr;
 
 use crate::output::ModelSkipState;
+
+/// How many gate evaluations of one layer may run at once when the adapter
+/// runs statements concurrently (see
+/// [`WarehouseAdapter::supports_concurrent_execution`]). Each evaluation sends
+/// only small reads (a describe, a `MAX`, a `COUNT`), so a fixed bound keeps
+/// the round trips overlapped without flooding the warehouse (#2876). The
+/// run also caps it at `--parallel`, so `--parallel 1` stays serial.
+pub(crate) const PROBE_CONCURRENCY: usize = 8;
 
 /// This-run outcome for a model, threaded through [`super::run::execute_models`]
 /// so a downstream model can see whether any upstream Rocky model was *built*
@@ -255,9 +265,9 @@ impl<'a> SkipGate<'a> {
     /// the freshly-computed signatures to persist on success).
     ///
     /// Always computes the current `skip_hash` + upstream signatures so the
-    /// `Build` path can persist them; the work is cheap (one hash, one
-    /// `SELECT MAX`/`COUNT` per raw source) and only runs when the gate is
-    /// active.
+    /// `Build` path can persist them. The work is one hash, plus per raw
+    /// source a `SELECT MAX`/`COUNT` and one change-marker metadata query
+    /// (no per-run cache). It only runs when the gate is active.
     pub(crate) async fn evaluate(
         &self,
         model: &rocky_core::models::Model,
@@ -350,6 +360,47 @@ impl<'a> SkipGate<'a> {
         GateDecision::Skip {
             reason: GateReason::Skipped,
         }
+    }
+
+    /// Evaluate the gate for every model of one layer, at most `concurrency`
+    /// at a time, and return the decisions in input order.
+    ///
+    /// The gate's warehouse probes (the raw-source `MAX`/`COUNT` reads and the
+    /// clause (H) target describe) are round trips. Run one model after the
+    /// other, they add up across a large project with few changes (#2876).
+    /// Models in one layer never depend on each other, and [`Self::evaluate`]
+    /// reads only verdicts of earlier layers, so evaluating them at once
+    /// changes no decision. Each decision still comes from [`Self::evaluate`]
+    /// alone: a probe that fails still means build.
+    ///
+    /// A `concurrency` of `0` is treated as `1`.
+    pub(crate) async fn evaluate_layer(
+        &self,
+        models: &[(&rocky_core::models::Model, &ModelIr)],
+        warehouse: &dyn WarehouseAdapter,
+        state_store: Option<&StateStore>,
+        concurrency: usize,
+    ) -> Vec<GateDecision> {
+        use futures::StreamExt;
+        // `FuturesOrdered` yields in push order, so the run output lists the
+        // decisions in the same order as a serial run. A plain loop, not a
+        // stream combinator with a closure: a closure over these borrows
+        // makes the caller's future fail its `Send` bound.
+        let limit = concurrency.max(1);
+        let mut pending = futures::stream::FuturesOrdered::new();
+        let mut decisions = Vec::with_capacity(models.len());
+        for &(model, ir) in models {
+            if pending.len() >= limit
+                && let Some(decision) = pending.next().await
+            {
+                decisions.push(decision);
+            }
+            pending.push_back(self.evaluate(model, ir, warehouse, state_store));
+        }
+        while let Some(decision) = pending.next().await {
+            decisions.push(decision);
+        }
+        decisions
     }
 
     /// Whether any upstream model's latest build started after this model's
@@ -517,12 +568,18 @@ impl<'a> SkipGate<'a> {
     /// When `max_ts_sufficient` is `false` (see [`max_ts_is_sufficient`]),
     /// both readings must be present and within tolerance, and then the
     /// rowcount fallback decides. A missing reading means changed.
+    ///
+    /// The change marker is checked before both, as a veto only (#2895): see
+    /// [`change_marker_vetoes`].
     fn sig_unchanged(
         &self,
         prev: &UpstreamSig,
         cur: &UpstreamSig,
         max_ts_sufficient: bool,
     ) -> bool {
+        if change_marker_vetoes(prev.change_marker.as_deref(), cur.change_marker.as_deref()) {
+            return false;
+        }
         // Watermark first (the stronger signal).
         if let (Some(prev_ts), Some(cur_ts)) = (prev.max_ts, cur.max_ts) {
             if !watermark_within_tolerance(prev_ts, cur_ts, self.cfg.lag_tolerance_seconds) {
@@ -642,11 +699,13 @@ impl<'a> SkipGate<'a> {
             } else {
                 None
             };
+            let change_marker = query_change_marker(warehouse, name.as_str()).await;
 
             sigs.push(UpstreamSig {
                 upstream_key: lname,
                 max_ts,
                 row_count,
+                change_marker,
                 // The plain-strategy skip gate captures freshness only; the
                 // consumer-side per-column baseline is content-addressed-path
                 // only (recorded by the content-addressed runner).
@@ -655,6 +714,91 @@ impl<'a> SkipGate<'a> {
         }
         Some(sigs)
     }
+}
+
+/// Whether the upstream's change marker proves it changed (#2895).
+///
+/// `MAX(ts)` and `COUNT(*)` miss a write that keeps both, such as a
+/// same-count `UPDATE`. The adapter's change marker advances on every write,
+/// so a marker that moved is a change. A marker on only one side is a change
+/// too: a failed probe now, or a baseline recorded before the marker (or on
+/// an adapter without one), proves nothing. Only when neither side has a
+/// marker do the other signals decide alone.
+///
+/// The veto only ever tightens. An equal marker does not prove the upstream
+/// unchanged: the other signals must still hold.
+fn change_marker_vetoes(prev: Option<&str>, cur: Option<&str>) -> bool {
+    match (prev, cur) {
+        (None, None) => false,
+        (Some(prev), Some(cur)) => prev != cur,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+/// The adapter's change marker for a raw-source read, or `None`.
+///
+/// Probed only for an exact `catalog.schema.table` name whose every part is a
+/// plain identifier, except that on BigQuery the catalog may be a
+/// backtick-quoted GCP project ID (see [`plain_three_part_ref`]). A shorter name resolves against
+/// the session's default catalog, and filling one in could probe a different
+/// table; any other quoted name keeps its quote characters. Either way there
+/// is no marker, and the veto does not apply. A probe error is `None` too, logged as a warning: with a
+/// marker in the baseline, that one-sided reading forces a build. A probe that
+/// fails on every run leaves `None` on both sides, so the old rules decide
+/// alone; the warning is the only sign of that.
+async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) -> Option<String> {
+    // The backtick-quoted project form is a BigQuery rule. On another
+    // warehouse (Databricks also quotes with backticks) it would give a
+    // marker by the GCP project-ID pattern, which means nothing there.
+    let allow_backtick_project = warehouse.dialect().name() == "bigquery";
+    let table = plain_three_part_ref(table_ref, allow_backtick_project)?;
+    match warehouse.skip_gate_change_marker(&table).await {
+        Ok(marker) => marker,
+        Err(e) => {
+            tracing::warn!(
+                table = %table_ref,
+                error = %e,
+                "skip_gate_change_marker failed; the skip gate checks this source without a change marker"
+            );
+            None
+        }
+    }
+}
+
+/// Split `catalog.schema.table` into a [`rocky_ir::TableRef`], or `None`
+/// unless there are exactly three parts and each is a valid identifier.
+///
+/// With `allow_backtick_project` (BigQuery only), one quoted form is
+/// accepted: a catalog in backticks whose content is a GCP project ID, such
+/// as `` `my-project`.raw.orders ``. A BigQuery project with a hyphen must be
+/// quoted to parse, so without this a typical BigQuery source never gets a
+/// marker. The backticks are removed. Inside backticks the name is taken as
+/// written, and a project ID has only lowercase letters, digits and hyphens,
+/// so the probe names the same table.
+fn plain_three_part_ref(
+    table_ref: &str,
+    allow_backtick_project: bool,
+) -> Option<rocky_ir::TableRef> {
+    let parts: Vec<&str> = table_ref.split('.').collect();
+    let [catalog, schema, table] = parts.as_slice() else {
+        return None;
+    };
+    let catalog = match catalog
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .filter(|_| allow_backtick_project)
+    {
+        Some(project) => rocky_sql::validation::validate_gcp_project_id(project).ok()?,
+        None => rocky_sql::validation::validate_identifier(catalog).ok()?,
+    };
+    for part in [schema, table] {
+        rocky_sql::validation::validate_identifier(part).ok()?;
+    }
+    Some(rocky_ir::TableRef {
+        catalog: (*catalog).to_string(),
+        schema: (*schema).to_string(),
+        table: (*table).to_string(),
+    })
 }
 
 /// Whether the model's target table can be described. A missing table, an
@@ -1152,5 +1296,332 @@ mod tests {
             GateReason::UpstreamChanged.message(),
             "upstream data may have changed since last build"
         );
+    }
+
+    /// A warehouse that answers `COUNT(*)` with a fixed count and the change
+    /// marker with whatever the test set last. `None` is "this adapter has
+    /// no marker"; `Err` is a failed probe. Every marker probe is recorded.
+    struct MarkerWarehouse {
+        dialect: crate::testing::RecordingDialect,
+        row_count: u64,
+        marker: std::sync::Mutex<Result<Option<String>, ()>>,
+        probed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MarkerWarehouse {
+        fn new(row_count: u64, marker: Option<&str>) -> Self {
+            Self {
+                dialect: crate::testing::RecordingDialect,
+                row_count,
+                marker: std::sync::Mutex::new(Ok(marker.map(str::to_string))),
+                probed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_marker(&self, marker: Result<Option<&str>, ()>) {
+            *self.marker.lock().unwrap() = marker.map(|m| m.map(str::to_string));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for MarkerWarehouse {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, _sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            assert!(sql.starts_with("SELECT COUNT(*) FROM "), "{sql}");
+            Ok(rocky_core::traits::QueryResult {
+                columns: vec!["n".to_string()],
+                rows: vec![vec![serde_json::json!(self.row_count)]],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            _table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ir::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn source_change_marker(
+            &self,
+            _table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            panic!("the skip gate must read skip_gate_change_marker, not the prune marker");
+        }
+
+        async fn skip_gate_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            self.probed.lock().unwrap().push(table.full_name());
+            self.marker
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(|()| rocky_core::traits::AdapterError::msg("injected marker failure"))
+        }
+    }
+
+    /// The gate's view of one model over one raw source, with the rowcount
+    /// fallback on (a `full_refresh` model has no timestamp to probe).
+    fn rowcount_gate_and_model(
+        sql: &str,
+    ) -> (rocky_compiler::project::Project, rocky_core::models::Model) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), sql).unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"c\"\n\
+             schema = \"s\"\n",
+        )
+        .unwrap();
+        let models = rocky_core::models::load_models_from_dir(tmp.path(), None).unwrap();
+        let project = rocky_compiler::project::Project::from_models(models).unwrap();
+        let model = project.model("m").unwrap().clone();
+        (project, model)
+    }
+
+    fn rowcount_cfg() -> super::super::run::SkipGateConfig {
+        super::super::run::SkipGateConfig {
+            feature_enabled: true,
+            force_rebuild: false,
+            rowcount_fallback: true,
+            lag_tolerance_seconds: 0,
+            shadow_or_branch: false,
+            full_refresh: false,
+            tests_on_run: Default::default(),
+            test_batching: Default::default(),
+        }
+    }
+
+    fn prior_with(sigs: &[UpstreamSig]) -> ModelExecution {
+        serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-12-01T00:00:00Z",
+            "finished_at": "2026-12-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": sigs,
+        }))
+        .unwrap()
+    }
+
+    /// #2895: a same-count `UPDATE` keeps `COUNT(*)`, so before the marker
+    /// the gate skipped it. The adapter's change marker moves on the write,
+    /// and the gate now builds. Control: the same reading with the marker
+    /// unchanged still skips, so the test is not passing on a broken probe.
+    #[tokio::test]
+    async fn a_same_count_write_with_a_moved_marker_is_a_change() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM c.raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+
+        let baseline = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline[0].row_count, Some(10));
+        assert_eq!(baseline[0].change_marker.as_deref(), Some("v1"));
+        assert_eq!(*wh.probed.lock().unwrap(), vec!["c.raw.orders".to_string()]);
+        let prior = prior_with(&baseline);
+
+        // Untouched: same count, same marker ⇒ unchanged.
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &now));
+
+        // A same-count UPDATE: the count holds, the marker moves ⇒ changed.
+        wh.set_marker(Ok(Some("v2")));
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(now[0].row_count, Some(10));
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+
+        // A failed probe against a marker baseline ⇒ changed.
+        wh.set_marker(Err(()));
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(now[0].change_marker, None);
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+    }
+
+    /// A baseline without a marker (recorded before #2895) against a current
+    /// reading with one proves nothing: the gate builds once. An adapter with
+    /// no marker on either side keeps the old `COUNT(*)` decision, so the
+    /// veto never turns a build into a skip and never changes those adapters.
+    #[tokio::test]
+    async fn a_one_sided_marker_builds_and_no_marker_keeps_the_old_rule() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM c.raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+
+        let no_marker = MarkerWarehouse::new(10, None);
+        let old_baseline = gate
+            .compute_upstream_sigs(&model, &no_marker)
+            .await
+            .unwrap();
+        assert_eq!(old_baseline[0].change_marker, None);
+        let prior = prior_with(&old_baseline);
+
+        let now = gate
+            .compute_upstream_sigs(&model, &no_marker)
+            .await
+            .unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &now));
+
+        let with_marker = MarkerWarehouse::new(10, Some("v1"));
+        let now = gate
+            .compute_upstream_sigs(&model, &with_marker)
+            .await
+            .unwrap();
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+
+        // An equal marker never overrides a moved count.
+        let prior = prior_with(&now);
+        let grown = MarkerWarehouse::new(11, Some("v1"));
+        let now = gate.compute_upstream_sigs(&model, &grown).await.unwrap();
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+    }
+
+    /// The marker is probed only for an exact `catalog.schema.table` whose
+    /// parts are plain identifiers. A two-part name resolves against the
+    /// session's default catalog, so it is never probed and keeps no marker.
+    #[tokio::test]
+    async fn a_two_part_name_is_never_probed_for_a_marker() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+        let sigs = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(sigs[0].change_marker, None);
+        assert!(wh.probed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_three_part_ref_accepts_only_three_plain_identifiers() {
+        for allow in [false, true] {
+            let t = plain_three_part_ref("c.raw.orders", allow).unwrap();
+            assert_eq!(
+                (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+                ("c", "raw", "orders")
+            );
+        }
+        for bad in [
+            "orders",
+            "raw.orders",
+            "a.b.c.d",
+            "`c`.`raw`.`orders`",
+            "\"C\".raw.orders",
+            "c..orders",
+            "c.raw.or-ders",
+            "my-project.raw.orders",
+            "`my-project.raw.orders`",
+            "`my-project`.`raw`.orders",
+            "`My-Project`.raw.orders",
+            "`my-project`.raw.or-ders",
+            "`a`.raw.orders",
+            "`c.raw.orders",
+        ] {
+            assert!(plain_three_part_ref(bad, true).is_none(), "{bad}");
+            assert!(plain_three_part_ref(bad, false).is_none(), "{bad}");
+        }
+    }
+
+    /// A BigQuery project with a hyphen must be backtick-quoted to parse.
+    /// The gate still probes it, without the backticks (#2895).
+    #[test]
+    fn plain_three_part_ref_accepts_a_quoted_gcp_project() {
+        let t = plain_three_part_ref("`my-project-1`.raw.orders", true).unwrap();
+        assert_eq!(
+            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+            ("my-project-1", "raw", "orders")
+        );
+        // The name the lineage walk produces for that spelling, so the test
+        // above covers what the gate actually sees.
+        let lineage =
+            rocky_sql::lineage::extract_lineage("SELECT id FROM `my-project-1`.raw.orders")
+                .unwrap();
+        let names: Vec<&str> = lineage
+            .source_tables
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["`my-project-1`.raw.orders"]);
+        // Off BigQuery the quoted form is refused.
+        assert!(plain_three_part_ref("`my-project-1`.raw.orders", false).is_none());
+    }
+
+    /// The trait default hands the gate the prune marker, so an adapter that
+    /// has only `source_change_marker` (Databricks) keeps its veto.
+    #[tokio::test]
+    async fn skip_gate_change_marker_defaults_to_the_prune_marker() {
+        let wh = PruneOnly(crate::testing::RecordingDialect);
+        let marker = query_change_marker(&wh, "c.raw.orders").await;
+        assert_eq!(marker.as_deref(), Some("m:c.raw.orders"));
+    }
+
+    /// The backtick-quoted project form gets a marker on BigQuery only. On
+    /// Databricks, which also quotes with backticks, a hyphenated catalog
+    /// keeps no marker, as before #2895.
+    #[tokio::test]
+    async fn backtick_project_gets_a_marker_only_on_bigquery() {
+        let quoted = "`prod-analytics`.raw.orders";
+        let databricks = PruneOnly(rocky_databricks::dialect::DatabricksSqlDialect);
+        assert_eq!(query_change_marker(&databricks, quoted).await, None);
+        // A plain name still gets one on Databricks.
+        assert_eq!(
+            query_change_marker(&databricks, "c.raw.orders")
+                .await
+                .as_deref(),
+            Some("m:c.raw.orders")
+        );
+        let bigquery = PruneOnly(rocky_bigquery::dialect::BigQueryDialect);
+        assert_eq!(
+            query_change_marker(&bigquery, quoted).await.as_deref(),
+            Some("m:prod-analytics.raw.orders")
+        );
+    }
+
+    /// An adapter with only `source_change_marker`, under any dialect.
+    struct PruneOnly<D>(D);
+    #[async_trait::async_trait]
+    impl<D: rocky_core::traits::SqlDialect + 'static> WarehouseAdapter for PruneOnly<D> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.0
+        }
+        async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+            Ok(())
+        }
+        async fn execute_query(
+            &self,
+            _: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            unreachable!()
+        }
+        async fn describe_table(
+            &self,
+            _: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ir::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn source_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            Ok(Some(format!("m:{}", table.full_name())))
+        }
+    }
+
+    #[test]
+    fn change_marker_vetoes_a_moved_or_one_sided_marker() {
+        assert!(!change_marker_vetoes(None, None));
+        assert!(!change_marker_vetoes(Some("a"), Some("a")));
+        assert!(change_marker_vetoes(Some("a"), Some("b")));
+        assert!(change_marker_vetoes(Some("a"), None));
+        assert!(change_marker_vetoes(None, Some("a")));
     }
 }

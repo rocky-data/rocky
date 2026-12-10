@@ -309,8 +309,9 @@ pub const W068: &str = "W068";
 /// [`crate::column_type_check`] when the model runs on DuckDB. It is judged
 /// only for a column that provably is a source column, and is an error only
 /// where DuckDB is shown to bind the call (the list [`E068`] uses) and the
-/// source schema is a seed, a live read or a trusted cache entry; otherwise
-/// it is [`W069`].
+/// source schema is a seed or a live read; otherwise it is [`W069`]. A
+/// schema-cache entry always gives [`W069`]: the cache does not record the
+/// catalog or the warehouse an entry came from (#2954).
 pub const E069: &str = "E069";
 /// The warning form of [`E069`]: a call in a place DuckDB may skip, a source
 /// schema Rocky cannot confirm is current, or a seed file that may change the
@@ -327,8 +328,11 @@ pub const W070: &str = "W070";
 /// whose `data/seed.sql` is there but could not be read (not valid UTF-8, a
 /// directory, no permission). The seed may create the name as a function or
 /// macro (#2691), so Rocky cannot tell whether the call is the project's own.
-/// The check fails closed: it refuses the call and names the seed file and
-/// the read failure (#2753). Emitted from [`crate::function_check`] by
+/// It may also change the DuckDB session, so `CASE` or `COALESCE` branches
+/// [`E070`] would refuse get this error too (#2906). The check fails closed:
+/// it refuses the call or the branches and names the seed file and the read
+/// failure (#2753). Emitted from [`crate::function_check`] and
+/// [`crate::column_type_check`] by
 /// `rocky compile`, `rocky emit-sql`, `rocky serve` and `rocky lsp`. The
 /// commands that run the seed (`rocky compile --with-seed`, `rocky ci`,
 /// `rocky test`) refuse the whole run instead, naming the seed file.

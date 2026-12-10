@@ -94,6 +94,10 @@ Below the strip, the Lineage panel draws every model and the edges between them.
 
 An open model also has a **Rebuild check**. It picks the newest run in the runs list that executed the model, reads `GET /api/v1/runs/<run>/replay-check?model=<name>` once, and says whether the recording of that run alone can rebuild the table: a verdict sentence, a Why table (program recorded, program readable by this engine, inputs recorded, same result every time) and an Inputs table. Nothing runs. Rocky writes provenance only when `[reuse] enabled = true`; without it the verdict is "Not recorded" and the other rows are grey dashes, not findings. **Runs of this exact program** reads `GET /api/v1/recipes/<hash>/history` for the recipe hash the runs list holds for that model and run, or shows a grey dash with the reason. The panel shows `rocky replay <run> --check` and `rocky history --recipe <hash>` as copyable code.
 
+Project has three tabs: Overview, the screen above, Problems (`/ui/estate/problems`) and Maintenance (`/ui/estate/maintenance`). Problems lists every compile diagnostic (`GET /api/v1/compile`) and lint finding (`GET /api/v1/lint`) in one table, errors first, with filters for severity and source. A fixable finding shows the command `rocky lint --fix` with the fixable files; the page changes no file. Both routes are read once when the tab opens. If a route is not read, or the style rules skipped a file whose SQL did not parse, the page says so and does not show a green "No errors or warnings."
+
+Maintenance has two sections. Retention lists each model that declares a retention (`GET /api/v1/retention`). Its warehouse value is read only when you press **Read from the warehouse**, which sends `GET /api/v1/retention?drift=true` with the `X-Rocky-Allow-Warehouse: true` consent header. Only Databricks and Snowflake have a retention probe. A row is amber only when the warehouse value is a number that differs from the declared one. An empty warehouse value is a grey dash, marked "not compared". Derivable artifacts reads `GET /api/v1/gc/derivable`: the artifacts in Rocky's artifact ledger with a recorded recipe bound to their bytes. These are ledger artifacts, not warehouse tables. Derivable does not mean safe to delete, and it does not promise that `rocky restore` succeeds. The page deletes nothing: it shows `rocky gc --derivable`, which writes a plan for review. `rocky apply` checks each artifact again and evicts from the ledger only, so it frees no bytes. Both local reads run once when the tab opens.
+
 ## Catalog
 
 Catalog reads `GET /api/v1/catalog` once when it opens. That is the snapshot `rocky catalog --output json` prints, built from the project the server compiled. It reads no warehouse. A sentence at the top gives the asset and column-link counts, when the catalog was built, and how many assets use `SELECT *` (their column lineage is inferred, not parsed). Four cards follow: assets (models and sources), columns (and how many have a type), column links (and how many are high confidence), and assets that use `SELECT *`.
@@ -206,6 +210,18 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ![The Trace tab for the model revenue_daily: a table of twelve policy decisions, agent proposals and breaking-change evaluations and the human approvals that applied them](/ui-governor-custody.png)
 
+## Policies
+
+Policies (`/ui/governor/policies`) shows who may change what. It reads `GET /api/v1/policy` once, when you open it, the same report as `rocky policy show`. It does not poll. The rules are read-only here: to change one, edit the `[policy]` block of `rocky.toml` in a reviewed commit.
+
+The page opens with one sentence: how many rules, what an agent gets when no rule matches, how many change freezes are in force, and how many rules have used up their autonomy budget. The change freezes in force come next, then the rules.
+
+The **Rules** table lists the rules in file order. Each row shows the actor, the action, the scope, the outcome, the `verify_after` checks and the autonomy budget. The order does not decide alone. A matching deny always wins. Otherwise a rule wins over another when it matches every condition the other matches, plus more. When neither rule covers the other, the stricter outcome wins, then the earlier rule. A refined action, such as `schema_change.breaking`, counts as one more condition. An autonomy budget shows how many verify-after failures the rule had in its window, out of how many it allows. A rule that used up its budget has an amber row: its allow needs review until the failures leave the window. When the engine did not count the failures, the count is a grey dash with the reason, never 0. The last row is the default for an agent when no rule matches. A human is never gated when no rule matches.
+
+With no `[policy]` block, the page says there are no rules yet and shows the defaults. The engine then reads no change freeze, so the page says the freezes were not read, not that there are none.
+
+Each change freeze in force shows its actor, scope, reason, when it started and where it was recorded (the decision ledger or a durable marker). On a remote `[state]` backend the list can miss a change freeze that another server recorded, and the page says so. In operator mode, **Lift change freeze** runs the same `unfreeze` job as the Inbox (see [Change freeze](#change-freeze)). The page then reads the policy again. A read-only page shows the `rocky policy unfreeze` command instead.
+
 ## Settings
 
 Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails affects that part only. A refused read shows the status and the error code, and often a command to run.
@@ -217,16 +233,13 @@ Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the
 
 ## Areas without a screen
 
-Four of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Three of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
 | Projects | One project for now: the one this server runs. |
 | Scheduler | No page of its own yet. The schedule status is on Project. |
-| Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
-
-The API route named above answers today. The [Embedding guide](/guides/embedding/) covers it.
 
 ## Operator mode
 
@@ -346,7 +359,7 @@ A plan file cut part-way is refused at apply. Cancel reaches only jobs this serv
 - **It cannot apply or run an archive plan.** Archive deletes rows and then vacuums with no retention window, so it cannot be undone. The change screen shows no Apply button for an archive change, and the server answers `409 archive_apply_terminal_only` to `POST /api/v1/jobs/apply` for one. `rocky archive` stays in a terminal. Apply the plan there with `rocky apply <plan-id>`.
 - **It cannot sign a branch approval.** Sign it in a terminal with `rocky branch approve <branch>`.
 - **It cannot know the spec digest for you.** A change bound to a data product applies only with a digest you type, and the digest must come from the approval.
-- **It cannot edit policy rules.** The Oversight screens report decisions, and `/api/v1/policy` reads the rules back. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
+- **It cannot edit policy rules.** The Oversight screens report decisions, and the Policies screen reads the rules back from `/api/v1/policy`. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
 
 ## How the server protects the page
 
