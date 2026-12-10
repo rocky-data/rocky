@@ -122,6 +122,12 @@ impl TwoPartReading {
     pub(crate) fn of(warehouse: &dyn WarehouseAdapter) -> Self {
         Self::for_dialect(warehouse.dialect().name(), warehouse.default_catalog())
     }
+
+    /// Whether a two-part read `x.table` may also name `catalog.table`. Only
+    /// DuckDB reads it so; every other warehouse reads `schema.table`.
+    pub(crate) fn reads_catalog_table(&self) -> bool {
+        matches!(self, Self::SchemaOrCatalogTable { .. })
+    }
 }
 
 /// Index of every model's produced target, for resolving a physical `FROM` /
@@ -830,6 +836,19 @@ pub(crate) fn unblock_hint(blocked_by: &[String], fail_closed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plain-run gate (#2824): only DuckDB reads a two-part `x.table` as
+    /// `catalog.table` too.
+    #[test]
+    fn only_duckdb_reads_a_two_part_read_as_catalog_table() {
+        assert!(TwoPartReading::for_dialect("duckdb", None).reads_catalog_table());
+        for dialect in ["databricks", "snowflake", "bigquery", "postgres", "trino"] {
+            assert!(
+                !TwoPartReading::for_dialect(dialect, Some("db".to_string())).reads_catalog_table(),
+                "{dialect} reads `x.table` as `schema.table` only"
+            );
+        }
+    }
 
     /// Build a ledger from `(name, ref_deps, sql_reads, reads_complete)` tuples
     /// plus producer `(name, catalog, schema, table)` tuples, driving the same

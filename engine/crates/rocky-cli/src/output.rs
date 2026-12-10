@@ -943,6 +943,7 @@ impl From<&rocky_databricks::connector::ConnectorError> for FailureKind {
             // as `QueryRejected` (the closest "warehouse handed back
             // something we can't use" bucket).
             E::NoArrowChunks { .. } | E::Arrow(_) => FailureKind::QueryRejected,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -976,6 +977,7 @@ impl From<&rocky_snowflake::connector::ConnectorError> for FailureKind {
             E::CircuitBreakerOpen { .. } => FailureKind::QuotaExceeded,
             E::RetryBudgetExhausted { .. } => FailureKind::QuotaExceeded,
             E::IncompleteResult { .. } => FailureKind::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1070,6 +1072,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
             }
             E::RetryBudgetExhausted { .. } => Self::QuotaExceeded,
             E::StorageRead(_) => Self::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1084,7 +1087,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
 /// of the Fivetran `FailedSourceOutput.cooldown_seconds` path.
 fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -> Option<u64> {
     use rocky_databricks::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1094,7 +1097,7 @@ fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -
 
 fn cooldown_from_snowflake(err: &rocky_snowflake::connector::ConnectorError) -> Option<u64> {
     use rocky_snowflake::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1274,64 +1277,31 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
 }
 
 /// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
-/// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
-/// otherwise.
-///
-/// A transport error (`Http`) that failed to connect never reached the
-/// warehouse. Any other one (a read timeout, a reset, a body that did not
-/// decode) may follow a submit the warehouse accepted.
+/// link is a connector error of one of the typed adapters, `None` otherwise.
 fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
     if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
-        use rocky_databricks::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            // Follows a transient error the warehouse may have accepted.
-            E::RetryBudgetExhausted { .. } => true,
-            // The statement ran (or is in a state Rocky does not know), and
-            // its result could not be read.
-            E::UnexpectedState { .. } | E::NoArrowChunks { .. } | E::Arrow(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_)
-            | E::StatementFailed { .. }
-            | E::Canceled { .. }
-            | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_snowflake::connector::ConnectorError>() {
-        use rocky_snowflake::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            E::RetryBudgetExhausted { .. } => true,
-            // Built only after the statement ended with a success code, so a
-            // write it made is applied; only the result read fell short.
-            E::IncompleteResult { .. } => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_) | E::StatementFailed { .. } | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
-        use rocky_bigquery::connector::BigQueryError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => !matches!(
-                status
-                    .split_whitespace()
-                    .next()
-                    .and_then(|code| code.parse::<u16>().ok()),
-                Some(0..=499)
-            ),
-            E::RetryBudgetExhausted { .. } => true,
-            E::StorageRead(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } | E::NoJobReference | E::ResultLost { .. } => {
-                true
-            }
-            E::Auth(_) | E::TableNotFound { .. } | E::JobError { .. } | E::LoadJobError { .. } => {
-                false
-            }
-        });
+        return Some(e.outcome_unknown());
     }
+    if let Some(e) = cause.downcast_ref::<rocky_postgres::connector::PgError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_clickhouse::connector::ChError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_spark::connector::SparkError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_sqlserver::connector::SqlServerError>() {
+        return Some(e.outcome_unknown());
+    }
+    // A transport error that failed to connect never reached Trino. The
+    // client does not send a Trino submit again.
     if let Some(e) = cause.downcast_ref::<rocky_trino::connector::TrinoError>() {
         use rocky_trino::connector::TrinoError as E;
         return Some(match e {
@@ -1357,7 +1327,7 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
 /// result Rocky could not read, and every error [`statement_may_still_run`]
 /// accepts. `false` for an answer that the write did not apply (the warehouse
 /// rejected or failed the statement, a 4xx, a failed connect, an open breaker,
-/// an auth failure), and when the chain holds no connector error of those four
+/// an auth failure), and when the chain holds no connector error of the typed
 /// adapters.
 ///
 /// Walks the chain the way [`statement_may_still_run`] does.
@@ -1402,10 +1372,10 @@ pub fn classify_adapter_error_with_cooldown(
 fn api_status_from_cause(cause: &(dyn std::error::Error + 'static)) -> Option<u16> {
     use rocky_databricks::connector::ConnectorError as Dbx;
     use rocky_snowflake::connector::ConnectorError as Sf;
-    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>() {
+    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>().map(Dbx::last_attempt) {
         return Some(*status);
     }
-    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>() {
+    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>().map(Sf::last_attempt) {
         return Some(*status);
     }
     None
@@ -4292,6 +4262,10 @@ pub struct AiSyncProposal {
     /// each. Empty when there is no baseline or nothing changed.
     #[serde(default)]
     pub upstream_changes: Vec<String>,
+    /// Whether `--apply` wrote this proposal to the model file and
+    /// advanced its upstream baseline. Always `false` without `--apply`.
+    #[serde(default)]
+    pub applied: bool,
 }
 
 /// JSON output for `rocky ai-explain`.
@@ -8532,6 +8506,18 @@ pub struct SchedulePipelineStatus {
     /// `after`/`freshness` schedules, which have no projectable instant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
+    /// The cron slots in the next 24 hours after `now`, oldest first.
+    ///
+    /// A slot is a time the cron expression matches. Slots missed between two
+    /// ticks follow the pipeline's `catchup` setting: `latest` runs one of them
+    /// and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as
+    /// `next_fire_at`. A slot that is already due is not listed. Empty (and
+    /// left out) for `after`/`freshness` schedules, a disabled schedule, and a
+    /// cron with no fire anchor yet, and for a paused pipeline (it does not fire
+    /// until resumed). At most 1440 entries, so a cron with a seconds field can
+    /// list fewer than 24 hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_fires: Vec<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle: Option<ScheduleThrottleStatus>,
@@ -9694,6 +9680,7 @@ mod cost_finalize_tests {
                 upstream_key: "wh.raw.events".to_string(),
                 max_ts: None,
                 row_count: Some(42),
+                change_marker: None,
                 consumed_column_hashes: None,
             }],
         });
@@ -10255,6 +10242,7 @@ mod run_record_tests {
             upstream_key: "cat.sch.u".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![rocky_core::state::ColumnHash {
                 column: "id".to_string(),
                 hash: "h_id".to_string(),
@@ -11788,6 +11776,14 @@ pub struct PolicyRuleScopeOutput {
 pub struct PolicyAutonomyBudgetOutput {
     pub failures: u64,
     pub window: EnvString,
+    /// Verify-after failures this rule has burned inside `window`, counted
+    /// by the evaluator's own counter. The budget is exhausted when `used`
+    /// reaches `failures`. Absent when `window` does not parse (the
+    /// evaluator never trips such a budget), and absent when the ledger
+    /// source is `local_mirror`: a mirror of a remote ledger can be missing
+    /// or stale, so any count from it could be too low.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
 }
 
 /// One freeze in force.
@@ -12483,7 +12479,12 @@ pub struct BriefSchedulerFailureEntry {
 /// This is a *current-state* projection over the whole decision ledger — each
 /// budget uses its own configured window, independent of the digest's
 /// `--since`. It fails closed: `unavailable` when the ledger or config can't be
-/// read, `no_data` when nothing is degraded or frozen.
+/// read, or when `[state]` is a remote backend, nothing is frozen, and either a
+/// `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no
+/// durable freeze-marker tier read (Valkey, or an unreadable tier). The local
+/// ledger is only a mirror there: budget failures are not counted, freezes may
+/// be missing, and the note says which. `no_data` when nothing is degraded or
+/// frozen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BriefAutonomySection {
     pub availability: SectionAvailability,
@@ -15378,6 +15379,17 @@ pub enum JobKind {
     /// never blocks a run. At most one runs at a time; a second submission is
     /// refused `409 mutation_in_progress`.
     Diff,
+    /// `rocky lineage-diff` — the same comparison as `diff` (a git ref against
+    /// the `HEAD` commit; uncommitted edits are not compared), with each
+    /// changed column's downstream consumers and, for a removed column,
+    /// `consumer_impact`. The result is a `LineageDiffOutput`, which names both
+    /// refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under
+    /// the same rules as `diff`: read-only, the seed read from `HEAD`, the same
+    /// git environment, and no mutation permit. It shares the diff's
+    /// single-flight slot, so while a `diff` or a `lineage_diff` runs, a second
+    /// one of either kind is refused `409 mutation_in_progress`.
+    #[serde(rename = "lineage_diff")]
+    LineageDiff,
 }
 
 impl JobKind {
@@ -15399,6 +15411,7 @@ impl JobKind {
             JobKind::ProductApprove => "product_approve",
             JobKind::Compact => "compact",
             JobKind::Diff => "diff",
+            JobKind::LineageDiff => "lineage_diff",
         }
     }
 
@@ -15423,6 +15436,7 @@ impl JobKind {
             JobKind::ProductApprove => "product",
             JobKind::Compact => "compact",
             JobKind::Diff => "ci-diff",
+            JobKind::LineageDiff => "lineage-diff",
         }
     }
 
@@ -15446,8 +15460,16 @@ impl JobKind {
             | JobKind::Ci
             | JobKind::Promote
             | JobKind::Compact
-            | JobKind::Diff => false,
+            | JobKind::Diff
+            | JobKind::LineageDiff => false,
         }
+    }
+
+    /// Whether this kind is one of the read-only diff jobs (`diff`,
+    /// `lineage_diff`): they share one single-flight slot and the same
+    /// read-only git environment.
+    pub fn is_diff(self) -> bool {
+        matches!(self, JobKind::Diff | JobKind::LineageDiff)
     }
 
     /// Parse the persisted string form; unknown values map to `None`.
@@ -15466,6 +15488,7 @@ impl JobKind {
             "product_approve" => Some(JobKind::ProductApprove),
             "compact" => Some(JobKind::Compact),
             "diff" => Some(JobKind::Diff),
+            "lineage_diff" => Some(JobKind::LineageDiff),
             _ => None,
         }
     }

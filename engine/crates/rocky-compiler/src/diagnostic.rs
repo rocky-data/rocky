@@ -51,6 +51,13 @@ pub const E023: &str = "E023";
 /// `@start_date` or `@end_date` does not filter the rows a `time_interval`
 /// model emits (absent, or only in a comment, string or the SELECT list).
 pub const E024: &str = "E024";
+/// A `time_interval` model's window filter, which passes [`E024`], does not
+/// bound `time_column` or a column the SQL renames to it (#2770). The run
+/// deletes only the target rows whose `time_column` is in the window, so a
+/// row outside it is inserted again on each re-run. A warning, because Rocky
+/// cannot see through every rename. Escalate with
+/// `rocky compile --deny-warnings W024`. `rocky run` logs it.
+pub const W024: &str = "W024";
 /// `granularity = "hour"` requires a TIMESTAMP column, not DATE.
 pub const E025: &str = "E025";
 /// `first_partition` is not a valid canonical key for the granularity.
@@ -296,12 +303,36 @@ pub const E068: &str = "E068";
 /// argument its body does not use), or any place not on the bound list of
 /// [`crate::set_operation`]. It never fails a compile on its own.
 pub const W068: &str = "W068";
-/// A call on DuckDB that [`E057`] or [`E068`] would refuse, in a project
+/// A column argument of a type no DuckDB overload of the function takes at
+/// that position, as in `lower(qty)` over an integer column (#2686). DuckDB
+/// refuses the statement at bind time. Emitted by `rocky compile` from
+/// [`crate::column_type_check`] when the model runs on DuckDB. It is judged
+/// only for a column that provably is a source column, and is an error only
+/// where DuckDB is shown to bind the call (the list [`E068`] uses) and the
+/// source schema is a seed or a live read; otherwise it is [`W069`]. A
+/// schema-cache entry always gives [`W069`]: the cache does not record the
+/// catalog or the warehouse an entry came from (#2954).
+pub const E069: &str = "E069";
+/// The warning form of [`E069`]: a call in a place DuckDB may skip, a source
+/// schema Rocky cannot confirm is current, or a seed file that may change the
+/// DuckDB session (`SET`, `PRAGMA`, `USE`, ...). It never fails a compile
+/// on its own.
+pub const W069: &str = "W069";
+/// `CASE` or `COALESCE` branches that are columns of types DuckDB has no
+/// common type for, as in `coalesce(qty, status)` over an integer and a text
+/// column (#2686). Judged and graded as [`E069`]; the warning is [`W070`].
+pub const E070: &str = "E070";
+/// The warning form of [`E070`], under the rules of [`W069`].
+pub const W070: &str = "W070";
+/// A call on DuckDB that [`E057`], [`E068`] or [`E069`] would refuse, in a project
 /// whose `data/seed.sql` is there but could not be read (not valid UTF-8, a
 /// directory, no permission). The seed may create the name as a function or
 /// macro (#2691), so Rocky cannot tell whether the call is the project's own.
-/// The check fails closed: it refuses the call and names the seed file and
-/// the read failure (#2753). Emitted from [`crate::function_check`] by
+/// It may also change the DuckDB session, so `CASE` or `COALESCE` branches
+/// [`E070`] would refuse get this error too (#2906). The check fails closed:
+/// it refuses the call or the branches and names the seed file and the read
+/// failure (#2753). Emitted from [`crate::function_check`] and
+/// [`crate::column_type_check`] by
 /// `rocky compile`, `rocky emit-sql`, `rocky serve` and `rocky lsp`. The
 /// commands that run the seed (`rocky compile --with-seed`, `rocky ci`,
 /// `rocky test`) refuse the whole run instead, naming the seed file.
@@ -802,8 +833,9 @@ pub const W075: &str = "W075";
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
-    W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W030, W031, W041, W042, W043, W044,
-    W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W071, W072, W075, P002,
+    W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W024, W030, W031, W041, W042, W043,
+    W044, W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072,
+    W075, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so

@@ -2511,6 +2511,82 @@ async fn test_a_retry_after_a_known_statement_failure_uses_a_new_request_id() {
     assert_eq!(keys[1].1, None);
 }
 
+/// Mocks a submit that answers `first`, then `then` on every later send, runs
+/// one `INSERT` with one resend, and returns the terminal error.
+async fn error_after_two_submits(
+    first: ResponseTemplate,
+    then: ResponseTemplate,
+) -> ConnectorError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(first)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(then)
+        .expect(1)
+        .mount(&server)
+        .await;
+    test_connector_with_retries(&server, 1)
+        .execute_statement("INSERT INTO t SELECT 1")
+        .await
+        .unwrap_err()
+}
+
+/// #2816: the first submit may have been accepted (a 503), and the resend got
+/// a definite answer. The final error must still say the outcome is unknown,
+/// and every other judgement must stay that of the last answer.
+#[tokio::test]
+async fn a_definite_answer_after_an_unknown_submit_stays_unknown() {
+    use rocky_core::traits::{AdapterError, WarehouseAdapter};
+
+    let unknown = || ResponseTemplate::new(503).set_body_string("unavailable");
+    let rate_limited = || ResponseTemplate::new(429).set_body_string("rate limited");
+    let failed = || {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "statementHandle": "sf-late",
+            "code": "002140",
+            "message": "SQL compilation error: nope",
+            "statementStatusUrl": "",
+            "resultSetMetaData": null,
+            "data": null
+        }))
+    };
+    let server = MockServer::start().await;
+    let adapter = rocky_snowflake::adapter::SnowflakeWarehouseAdapter::new(test_connector(&server));
+
+    for (then, bare_then) in [(rate_limited(), rate_limited()), (failed(), failed())] {
+        let err = error_after_two_submits(unknown(), then).await;
+        // The control: the same last answer after a submit that did not run.
+        let bare = error_after_two_submits(rate_limited(), bare_then).await;
+
+        assert!(
+            matches!(err, ConnectorError::ResentAfterUnknown { .. }),
+            "{err}"
+        );
+        assert!(err.outcome_unknown(), "{err}");
+        assert!(!err.may_still_run(), "{err}");
+        assert!(
+            !matches!(bare, ConnectorError::ResentAfterUnknown { .. }),
+            "{bare}"
+        );
+        assert!(!bare.outcome_unknown(), "{bare}");
+        assert_eq!(
+            std::mem::discriminant(err.last_attempt()),
+            std::mem::discriminant(&bare)
+        );
+        assert!(err.to_string().starts_with(&bare.to_string()), "{err}");
+        assert_eq!(
+            adapter.classify_failure(&AdapterError::new(err)),
+            adapter.classify_failure(&AdapterError::new(bare)),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-table describe: which NOT NULL answers are trusted (#2635)
 // ---------------------------------------------------------------------------

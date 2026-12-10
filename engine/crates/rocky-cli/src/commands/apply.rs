@@ -1349,7 +1349,7 @@ async fn execute_run_plan(
     // For Phase 2, `run` emits its output directly and we emit the
     // ApplyOutput envelope *after* on a best-effort basis. A future phase
     // can capture run's output to embed it in `ApplyOutput.result`.
-    crate::commands::run::run(
+    Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: `run` executes the SAME snapshot the apply gate
         // verified — no internal re-load a timed swap could redirect (#1120).
@@ -1388,7 +1388,7 @@ async fn execute_run_plan(
         false,
         None, // #1460: not a replication plan
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply run plan '{plan_id}' failed"))
 
@@ -2143,23 +2143,24 @@ pub async fn evaluate_apply_policy_durable(
     }
 }
 
-/// Publish the decision rows of a refused in-run replication gate to the
-/// remote `[state]` ledger (#2622).
+/// Publish the decision rows of an in-run replication gate to the remote
+/// `[state]` ledger (#2622, #2833).
 ///
-/// The in-run gate records into the ledger `run` holds, and a refused run
-/// abandons its state session without an upload. The next download would then
+/// The in-run gate records into the ledger `run` holds, and a run that exits
+/// early (a refusal, or a later error after an allow) abandons its state
+/// session without an upload. The next download would then
 /// drop the rows. This publishes ONLY those rows through the ledger seam, so
-/// nothing else from the refused run's local file reaches the remote. The rows
+/// nothing else from the run's local file reaches the remote. The rows
 /// are written verbatim: the gate is not re-evaluated, because the run was
-/// already refused on these verdicts.
+/// already decided on these verdicts.
 ///
 /// No-op for the Local backend or an empty `rows`. `suppressed` is the run
 /// session's upload suppression; a suppressed session publishes nothing.
 ///
-/// Best effort: the caller's refusal is the error that surfaces, so every
+/// Best effort: the caller's error is the one that surfaces, so every
 /// failure here is logged at `error`. Call it only after the run dropped its
 /// state store and consumed its session: the seam replaces the local file.
-pub(crate) async fn publish_refused_gate_rows(
+pub(crate) async fn publish_gate_rows(
     cfg: &rocky_core::config::RockyConfig,
     state_path: &Path,
     rows: Vec<PolicyDecisionRecord>,
@@ -2178,7 +2179,7 @@ pub(crate) async fn publish_refused_gate_rows(
             plan_id,
             rows = count,
             reason,
-            "policy decision rows of a refused run were not published to the remote state: this \
+            "policy decision rows of a run that exited without uploading them were not published to the remote state: this \
              run's state upload is suppressed. The next state download drops them"
         );
         return;
@@ -2187,7 +2188,7 @@ pub(crate) async fn publish_refused_gate_rows(
     let result = commit_remote_ledger_seam(
         cfg,
         state_path,
-        "the refused run's policy decision",
+        "the run's policy decision",
         move |fresh_store, _fresh_base| {
             let rows = seam_rows.clone();
             Box::pin(async move {
@@ -2204,7 +2205,7 @@ pub(crate) async fn publish_refused_gate_rows(
         plan_id,
         rows = count,
         error = %format!("{e:#}"),
-        "policy decision rows of a refused run were not published to the remote state. The next \
+        "policy decision rows of a run that exited without uploading them were not published to the remote state. The next \
          state download drops them"
     );
     // A failed seam leaves the remote copy in the local file, without these
@@ -2218,7 +2219,7 @@ pub(crate) async fn publish_refused_gate_rows(
             target: "rocky::policy",
             plan_id,
             error = %format!("{restore:#}"),
-            "could not write the refused run's policy decision rows back to the local state file"
+            "could not write the run's policy decision rows back to the local state file"
         );
     }
 }
@@ -4266,7 +4267,7 @@ impl GovernedRunContext<'_> {
         ledger: &StateStore,
         cfg: &rocky_core::config::RockyConfig,
         marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
-        refused_rows: &mut Vec<PolicyDecisionRecord>,
+        gate_rows: &mut Vec<PolicyDecisionRecord>,
     ) -> Result<()> {
         if target_names.is_empty() {
             return Ok(());
@@ -4298,8 +4299,11 @@ impl GovernedRunContext<'_> {
             GateSubjects::ReplicationTargets,
             &mut recorded,
         );
-        apply_policy_gate(self.root, self.plan_id, gate)
-            .inspect_err(|_| refused_rows.append(&mut recorded))?;
+        // Every verdict hands its rows back (#2833): an allowed run that fails
+        // early owes the ledger them as much as a refused one.
+        let verdict = apply_policy_gate(self.root, self.plan_id, gate);
+        gate_rows.append(&mut recorded);
+        verdict?;
 
         // Replication targets are discovered too late for the outer apply gate
         // to resolve their winning rules. Capture their verify-after names here,
@@ -6171,7 +6175,7 @@ async fn run_apply_replication_plan(
 
     let replication_shadow_config = replication_shadow_config(&replication_plan, state_path)?;
 
-    let termination = crate::commands::run::run(
+    let termination = Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: the SAME snapshot the drift check read (#1120).
         std::sync::Arc::clone(&loaded),
@@ -6214,7 +6218,7 @@ async fn run_apply_replication_plan(
         false,
         Some((plan_id, replication_plan.source_state_snapshot.as_slice())), // #1460
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply replication plan '{plan_id}' failed"));
     let termination = match termination {
@@ -11573,11 +11577,12 @@ verify_after = ["row_count"]
             replication_verify_after: Mutex::new(BTreeSet::new()),
         };
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
-        // #2622: an allowed gate hands nothing back to publish.
-        let mut refused = Vec::new();
-        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut refused)
+        // #2833: an allowed gate hands its `allow` row back to publish.
+        let mut recorded = Vec::new();
+        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut recorded)
             .expect("an allowed replication target should proceed to its configured checks");
-        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].effect, PolicyEffect::Allow);
         assert_eq!(
             ctx.replication_verify_after()?,
             vec!["row_count".to_string()],
@@ -12770,7 +12775,8 @@ autonomy_budget = { failures = 3, window = "7d" }
             true,
             &rocky_core::config::PrincipalRef::unnamed(),
             true,
-        )?;
+        )
+        .await?;
         let plan_ids: Vec<String> = std::fs::read_dir(root.join(".rocky").join("plans"))?
             .filter_map(Result::ok)
             .filter_map(|e| {
@@ -15564,6 +15570,7 @@ autonomy_budget = { failures = 1, window = "7d" }
                 &rocky_ir::WatermarkState {
                     last_value: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -15776,6 +15783,7 @@ autonomy_budget = { failures = 1, window = "7d" }
                     &rocky_ir::WatermarkState {
                         last_value: Utc::now(),
                         updated_at: Utc::now(),
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -15788,7 +15796,7 @@ autonomy_budget = { failures = 1, window = "7d" }
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
-        super::publish_refused_gate_rows(cfg, state_path, vec![refused], suppressed).await;
+        super::publish_gate_rows(cfg, state_path, vec![refused], suppressed).await;
         drop(guard);
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     }

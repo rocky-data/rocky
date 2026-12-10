@@ -156,6 +156,7 @@ async fn test_incremental_pipeline_two_runs() {
             .unwrap()
             .with_timezone(&Utc),
         updated_at: Utc::now(),
+        append_unconfirmed: false,
     };
     store.set_watermark("target.events", &wm).unwrap();
 
@@ -604,6 +605,7 @@ fn test_watermark_lifecycle() {
             &WatermarkState {
                 last_value: now,
                 updated_at: now,
+                append_unconfirmed: false,
             },
         )
         .unwrap();

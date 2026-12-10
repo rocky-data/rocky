@@ -399,13 +399,26 @@ pub fn fulfill_state_key(product_name: &str) -> String {
 /// eight". A bare `#` in a name does not make it a journal row.
 pub fn product_name_from_state_key(key: &str) -> Option<&str> {
     let name = key.strip_prefix("product:")?;
-    if name.is_empty() {
+    if name.is_empty() || journal_row_product(name).is_some() {
         return None;
     }
-    let is_journal_row = name
-        .rsplit_once('#')
-        .is_some_and(|(_, seq)| seq.len() >= 8 && seq.bytes().all(|b| b.is_ascii_digit()));
-    if is_journal_row { None } else { Some(name) }
+    Some(name)
+}
+
+/// The product name any `fulfill_state` key names: a record key or a
+/// journal-row key. `None` outside the `product:` namespace.
+pub fn product_of_state_key(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("product:")?;
+    let name = journal_row_product(name).unwrap_or(name);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The product part of `<name>#<seq>` when `seq` has the journal-row shape
+/// (eight or more ASCII digits, see [`product_name_from_state_key`]).
+fn journal_row_product(name: &str) -> Option<&str> {
+    name.rsplit_once('#')
+        .filter(|(_, seq)| seq.len() >= 8 && seq.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(product, _)| product)
 }
 
 /// The key of one journal row: `product:<name>#<seq:08>`.
@@ -438,6 +451,28 @@ pub enum FulfillCas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record key and its journal-row keys name the same product, so a
+    /// merge can keep a product's rows together.
+    #[test]
+    fn product_of_state_key_names_the_product_of_both_key_forms() {
+        for seq in [1u64, 99_999_999, u64::MAX] {
+            assert_eq!(
+                product_of_state_key(&fulfill_journal_key("revenue_daily", seq)),
+                Some("revenue_daily"),
+                "seq {seq}"
+            );
+        }
+        assert_eq!(
+            product_of_state_key(&fulfill_state_key("revenue_daily")),
+            Some("revenue_daily")
+        );
+        assert_eq!(product_of_state_key("product:a#123"), Some("a#123"));
+        assert_eq!(product_of_state_key("product:a#b#00000001"), Some("a#b"));
+        assert_eq!(product_of_state_key("product:"), None);
+        assert_eq!(product_of_state_key("product:#00000001"), None);
+        assert_eq!(product_of_state_key("run:abc"), None);
+    }
 
     /// The name scan must invert exactly the two key writers: a record key
     /// yields its name, a journal key yields nothing, and a `#` inside a

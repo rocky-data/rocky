@@ -148,6 +148,50 @@ fn promotion_kind(result: &QueryResult) -> AdapterResult<Option<ObjectKind>> {
     }
 }
 
+/// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2895).
+///
+/// The skip gate passes the parts of an unquoted `db.schema.table` read, and
+/// Snowflake resolves unquoted names in upper case. So the database stays
+/// unquoted and the schema and table match their upper-case form exactly:
+/// the probe names the table the model reads. Only a `BASE TABLE` matches,
+/// because a view's `LAST_ALTERED` moves on its DDL, not on its data.
+fn skip_gate_marker_sql(dialect: &dyn SqlDialect, table: &TableRef) -> AdapterResult<String> {
+    for part in [&table.catalog, &table.schema, &table.table] {
+        validation::validate_identifier(part).map_err(AdapterError::new)?;
+    }
+    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema.to_uppercase());
+    let name = rocky_core::sql_gen::string_literal(dialect, &table.table.to_uppercase());
+    Ok(format!(
+        "SELECT last_altered, row_count, bytes FROM {}.INFORMATION_SCHEMA.TABLES \
+         WHERE table_schema = {schema} AND table_name = {name} \
+         AND table_type = 'BASE TABLE'",
+        table.catalog
+    ))
+}
+
+/// `LAST_ALTERED|ROW_COUNT|BYTES` from exactly one row, or `None`.
+///
+/// No row means no base table by that name. A missing `LAST_ALTERED` gives
+/// no marker, so the gate decides on its other signals.
+fn skip_gate_marker_from(result: &QueryResult) -> Option<String> {
+    let [row] = result.rows.as_slice() else {
+        return None;
+    };
+    let cell = |i: usize| -> Option<String> {
+        match row.get(i)? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    };
+    let last_altered = cell(0)?;
+    Some(format!(
+        "{last_altered}|{}|{}",
+        cell(1).unwrap_or_default(),
+        cell(2).unwrap_or_default()
+    ))
+}
+
 #[async_trait]
 impl WarehouseAdapter for SnowflakeWarehouseAdapter {
     fn dialect(&self) -> &dyn SqlDialect {
@@ -161,6 +205,7 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
         match error
             .inner()
             .downcast_ref::<crate::connector::ConnectorError>()
+            .map(crate::connector::ConnectorError::last_attempt)
         {
             Some(crate::connector::ConnectorError::StatementFailed { message, .. }) => {
                 message.starts_with("002003: SQL compilation error:")
@@ -312,6 +357,16 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
             }
         }
         Ok(columns)
+    }
+
+    /// `LAST_ALTERED`, `ROW_COUNT` and `BYTES` of a base table, from
+    /// `INFORMATION_SCHEMA.TABLES` (#2895). `LAST_ALTERED` moves on DML and
+    /// DDL, and on background work such as reclustering; each of those only
+    /// costs an extra build. This is a veto-only marker: replication
+    /// `prune_unchanged` does not use it.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        let sql = skip_gate_marker_sql(&self.dialect, table)?;
+        Ok(skip_gate_marker_from(&self.execute_query(&sql).await?))
     }
 
     async fn ping(&self) -> AdapterResult<()> {
@@ -1138,6 +1193,84 @@ fn case_significance_from_parameter_cell(
     } else {
         CaseSignificance::Significant
     })
+}
+
+#[cfg(test)]
+mod skip_gate_marker_tests {
+    use super::*;
+
+    fn table(c: &str, s: &str, t: &str) -> TableRef {
+        TableRef {
+            catalog: c.into(),
+            schema: s.into(),
+            table: t.into(),
+        }
+    }
+
+    #[test]
+    fn sql_names_the_upper_case_base_table_an_unquoted_read_resolves_to() {
+        let sql =
+            skip_gate_marker_sql(&SnowflakeSqlDialect, &table("acme", "raw", "orders")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_altered, row_count, bytes FROM acme.INFORMATION_SCHEMA.TABLES \
+             WHERE table_schema = 'RAW' AND table_name = 'ORDERS' \
+             AND table_type = 'BASE TABLE'"
+        );
+    }
+
+    #[test]
+    fn sql_refuses_a_part_that_is_not_a_plain_identifier() {
+        for t in [
+            table("", "raw", "orders"),
+            table("acme", "raw'", "orders"),
+            table("acme", "raw", "or ders"),
+            table("ac\"me", "raw", "orders"),
+        ] {
+            assert!(
+                skip_gate_marker_sql(&SnowflakeSqlDialect, &t).is_err(),
+                "{t:?}"
+            );
+        }
+    }
+
+    fn result(rows: Vec<Vec<serde_json::Value>>) -> QueryResult {
+        QueryResult {
+            columns: vec!["last_altered".into(), "row_count".into(), "bytes".into()],
+            rows,
+        }
+    }
+
+    #[test]
+    fn marker_joins_the_three_cells_of_one_row() {
+        use serde_json::json;
+        let r = result(vec![vec![
+            json!("1733700000.123456789"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_eq!(
+            skip_gate_marker_from(&r).as_deref(),
+            Some("1733700000.123456789|10|2048")
+        );
+        // A same-count write moves LAST_ALTERED, so the marker moves.
+        let moved = result(vec![vec![
+            json!("1733700009.5"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_ne!(skip_gate_marker_from(&r), skip_gate_marker_from(&moved));
+    }
+
+    #[test]
+    fn no_row_two_rows_or_no_last_altered_is_no_marker() {
+        use serde_json::json;
+        assert_eq!(skip_gate_marker_from(&result(vec![])), None);
+        let row = vec![json!("1"), json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![row.clone(), row])), None);
+        let null = vec![serde_json::Value::Null, json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![null])), None);
+    }
 }
 
 #[cfg(test)]
