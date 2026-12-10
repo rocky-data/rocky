@@ -61041,10 +61041,10 @@ timestamp_column = "ts"
     /// Run once without faults to find the terminal upload (the run's last
     /// put), then run again with that put failing.
     #[cfg(feature = "duckdb")]
-    fn allowed_run_with_failed_terminal_upload(run_id: &str, fail_table: bool) -> AllowedRun {
-        let clean = allowed_replication_run_on_pod_b(run_id, "", false, fail_table, |_| {});
+    fn allowed_run_with_failed_terminal_upload(run_id: &str, over_budget: bool) -> AllowedRun {
+        let clean = allowed_replication_run_on_pod_b(run_id, "", false, over_budget, |_| {});
         assert_allow_row(&clean.rows, run_id);
-        allowed_replication_run_on_pod_b(run_id, "", false, fail_table, |harness| {
+        allowed_replication_run_on_pod_b(run_id, "", false, over_budget, |harness| {
             harness.faults.arm(
                 rocky_core::fault_store::FaultOp::Put,
                 rocky_core::fault_store::FaultMode::FailNth(clean.puts),
@@ -61066,17 +61066,14 @@ timestamp_column = "ts"
         );
     }
 
-    /// #2942: the same for a run that goes on to fail on a table.
+    /// #2942: the same for a run that goes on to fail, here on its budget.
     #[cfg(feature = "duckdb")]
     #[test]
-    fn a_failed_table_run_whose_upload_is_swallowed_publishes_its_allow_row() {
-        let run = allowed_run_with_failed_terminal_upload("swallowed-partial", true);
-        let error = run.result.expect_err("the table error must fail the run");
-        assert!(
-            format!("{error:#}").contains("table(s) failed"),
-            "{error:#}"
-        );
-        assert_allow_row(&run.rows, "swallowed-partial");
+    fn an_over_budget_run_whose_upload_is_swallowed_publishes_its_allow_row() {
+        let run = allowed_run_with_failed_terminal_upload("swallowed-budget", true);
+        let error = run.result.expect_err("the budget breach must fail the run");
+        assert!(format!("{error:#}").contains("budget"), "{error:#}");
+        assert_allow_row(&run.rows, "swallowed-budget");
     }
 
     /// #2942: a suppressed upload is not a swallowed one. The run succeeds and
@@ -61100,13 +61097,14 @@ timestamp_column = "ts"
 
     /// Run an allowed direct replication run on pod A with `state_extra`
     /// added to its `[state]` block, after `arm` sets up the faults. With
-    /// `fail_table`, the one table fails after the gate allowed the run.
+    /// `over_budget`, a `[budget]` breach fails the run after its terminal
+    /// upload.
     #[cfg(feature = "duckdb")]
     fn allowed_replication_run_on_pod_b(
         run_id: &str,
         state_extra: &str,
         cancel: bool,
-        fail_table: bool,
+        over_budget: bool,
         arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
     ) -> AllowedRun {
         let _serial = rocky_core::state_sync::remote_testing::serial_guard();
@@ -61115,12 +61113,8 @@ timestamp_column = "ts"
         let dir = tempfile::tempdir().unwrap();
         let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
         let mut raw = std::fs::read_to_string(&config).unwrap();
-        if fail_table {
-            // The source has no `ts` column.
-            raw = raw.replace(
-                "strategy = \"full_refresh\"",
-                "strategy = \"incremental\"\ntimestamp_column = \"ts\"",
-            );
+        if over_budget {
+            raw.push_str("\n[budget]\nmax_duration_ms = 0\non_breach = \"error\"\n");
         }
         let raw = raw.replace(
             "backend = \"local\"",
