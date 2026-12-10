@@ -1,6 +1,14 @@
 # ADR-LOCAL-EQUIVALENCE — When may a DuckDB unit-test verdict stand for another warehouse
 
-**Status:** Proposed. This is a design gate: no implementation starts until it is accepted.
+**Status:** Accepted (advisor-ruled 2026-12-10, confirmed by the maintainer). Only Phase 0 is ordered; each later phase needs its own order.
+
+**Phase 0 as built.** §3 and §6 assume the verdict field (Phase 2), the flag and the schema cache as a type source (Phase 3). Until those exist:
+
+- Types come only from the fixture's `types`.
+- A declared type with no table entry fails the test. So does a declared type on a model whose target cannot be read (another warehouse, several targets, none). Running untyped would drop what the author asked for.
+- Type tables exist for Databricks, Snowflake and BigQuery only (`rocky-core/src/fixture_types.rs`).
+
+When Phase 2 adds the verdict, the two failures may become `unverified`.
 
 **Issue:** #2758. Follows #2755 (shipped as #2764).
 
