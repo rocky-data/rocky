@@ -2224,6 +2224,44 @@ pub(crate) async fn publish_gate_rows(
     }
 }
 
+/// [`publish_gate_rows`] for a run that carries on: one whose terminal upload
+/// failed and was swallowed by `on_upload_failure = "skip"` (#2942).
+///
+/// The seam replaces the file it works on with the remote copy. Here it works
+/// on a scratch file, so the run's local state stays as the run left it.
+pub(crate) async fn publish_gate_rows_from_scratch(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if rows.is_empty() || remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    // The remote key comes from the file name and from whether the parent is
+    // the namespace directory, so the scratch path keeps both.
+    let scratch = tempfile::tempdir().and_then(|dir| {
+        let namespace_dir = rocky_core::state::STATE_NAMESPACE_DIR;
+        let mut parent = dir.path().to_path_buf();
+        if state_path.parent().and_then(Path::file_name) == Some(namespace_dir.as_ref()) {
+            parent.push(namespace_dir);
+            std::fs::create_dir(&parent)?;
+        }
+        let name = state_path.file_name().unwrap_or("state.redb".as_ref());
+        let path = parent.join(name);
+        Ok((dir, path))
+    });
+    match scratch {
+        Ok((_dir, path)) => publish_gate_rows(cfg, &path, rows, None).await,
+        Err(e) => tracing::error!(
+            target: "rocky::policy",
+            rows = rows.len(),
+            error = %e,
+            "policy decision rows were not published to the remote state: no scratch \
+             directory. The next state download drops them"
+        ),
+    }
+}
+
 /// Write the carried draft rows back into the local state file after a
 /// failed seam (#2282).
 ///
