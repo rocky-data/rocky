@@ -42,7 +42,7 @@ These three ADRs were authored under adversarial review (Codex, 10 findings disp
 
 | ADR | Status | Closes |
 |---|---|---|
-| [`ADR-LOCAL-EQUIVALENCE.md`](ADR-LOCAL-EQUIVALENCE.md) | Proposed | The design half of #2758. Defines when a DuckDB unit-test verdict may stand for another warehouse: a fail-closed gate, typed fixtures and a differential suite. |
+| [`ADR-LOCAL-EQUIVALENCE.md`](ADR-LOCAL-EQUIVALENCE.md) | Accepted (advisor-ruled 2026-12-10, maintainer confirmed; Phase 0 ordered) | The design half of #2758. Defines when a DuckDB unit-test verdict may stand for another warehouse: a fail-closed gate, typed fixtures and a differential suite. |
 
 ## A-09 / open storage — Table replace (design gate)
 

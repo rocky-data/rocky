@@ -24,7 +24,7 @@
 //! ]
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,11 @@ pub struct TestFixture {
     pub model_ref: String,
     /// Inline rows as TOML tables.
     pub rows: Vec<JsonValue>,
+    /// Column types the upstream has on the model's target warehouse, in
+    /// that warehouse's type names, as `column = "TYPE"`. Optional. See
+    /// [`crate::fixture_types`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, String>,
 }
 
 /// Expected output definition.
@@ -244,6 +249,7 @@ mod tests {
     fn test_fixture_to_sql_basic() {
         let fixture = TestFixture {
             model_ref: "orders".to_string(),
+            types: BTreeMap::new(),
             rows: vec![
                 serde_json::json!({ "id": 1, "amount": 150.0 }),
                 serde_json::json!({ "id": 2, "amount": 50.0 }),
@@ -260,6 +266,7 @@ mod tests {
     fn test_fixture_empty_rows() {
         let fixture = TestFixture {
             model_ref: "empty".into(),
+            types: BTreeMap::new(),
             rows: vec![],
         };
         assert!(fixture_to_sql(&fixture, &standard()).is_none());
@@ -296,6 +303,7 @@ mod tests {
     fn test_string_escaping() {
         let fixture = TestFixture {
             model_ref: "names".into(),
+            types: BTreeMap::new(),
             rows: vec![serde_json::json!({ "name": "O'Brien" })],
         };
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
@@ -309,6 +317,7 @@ mod tests {
         // must project it as SQL NULL so both SELECTs share one column set.
         let fixture = TestFixture {
             model_ref: "users".into(),
+            types: BTreeMap::new(),
             rows: vec![
                 serde_json::json!({ "id": 1 }),
                 serde_json::json!({ "id": 2, "email": "a@b.com" }),
@@ -338,6 +347,7 @@ mod tests {
         // catch-all arm), matching an omitted key.
         let fixture = TestFixture {
             model_ref: "users".into(),
+            types: BTreeMap::new(),
             rows: vec![serde_json::json!({ "id": 1, "email": serde_json::Value::Null })],
         };
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
@@ -349,6 +359,7 @@ mod tests {
     fn test_fixture_to_sql_all_empty_rows_is_none() {
         let fixture = TestFixture {
             model_ref: "empty".into(),
+            types: BTreeMap::new(),
             rows: vec![serde_json::json!({})],
         };
         assert!(fixture_to_sql(&fixture, &standard()).is_none());

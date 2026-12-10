@@ -11,7 +11,6 @@ import type { HistoryOutput } from "@rocky-types/history";
 import type { ModelDetailOutput } from "@rocky-types/model_detail";
 import type { ModelListOutput } from "@rocky-types/model_list";
 import type { ScheduleSpoolOutput } from "@rocky-types/schedule_spool";
-import type { ScheduleStatusOutput } from "@rocky-types/schedule_status";
 import historyFixture from "@rocky-fixtures/history.json";
 import { ApiError } from "../api";
 import { installFlowCanvas, nodeElement } from "../test/flowCanvas";
@@ -50,14 +49,6 @@ function loaders(models: () => Promise<ModelListOutput>, load: EstateLoaders["de
     dag: async () => dag,
     models,
     runs: async () => historyFixture as unknown as HistoryOutput,
-    schedule: async () =>
-      ({
-        counts: { config_errors: 0, enabled: 0, in_flight: 0, paused: 0, overdue: 0, scheduled: 0, throttled: 0 },
-        now: "2026-09-05T08:00:00Z",
-        pipelines: [],
-        tick_lock: { state: "never" },
-        timezone: "UTC",
-      }) as ScheduleStatusOutput,
     spool: async () =>
       ({
         command: "state-schedule-spool",

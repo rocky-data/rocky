@@ -6,14 +6,12 @@ import type { ModelDetailOutput } from "@rocky-types/model_detail";
 import type { ModelListOutput } from "@rocky-types/model_list";
 import type { ProjectOutput } from "@rocky-types/project";
 import type { ScheduleSpoolOutput } from "@rocky-types/schedule_spool";
-import type { ScheduleStatusOutput } from "@rocky-types/schedule_status";
 import dagFixture from "@rocky-fixtures/dag.json";
 import historyFixture from "@rocky-fixtures/history.json";
 import mixedDag from "../test/fixtures/dag-mixed-kinds.json";
 import staleDag from "../test/fixtures/dag-stale-compile.json";
 import staleModels from "../test/fixtures/model-list-stale-compile.json";
 import { ApiError } from "../api";
-import { NOT_RECORDED } from "../format";
 import { EstateScreen, type EstateLoaders } from "./EstateScreen";
 import { NOT_COMPILED } from "./ModelNode";
 
@@ -42,14 +40,6 @@ const project: ProjectOutput = {
     models_executed: 2,
     trigger: "Manual",
   },
-};
-
-const emptySchedule: ScheduleStatusOutput = {
-  counts: { config_errors: 0, enabled: 0, in_flight: 0, paused: 0, overdue: 0, scheduled: 0, throttled: 0 },
-  now: "2026-09-05T08:00:00Z",
-  pipelines: [],
-  tick_lock: { state: "never" },
-  timezone: "UTC",
 };
 
 const emptySpool: ScheduleSpoolOutput = {
@@ -82,7 +72,6 @@ function loaders(overrides: Partial<EstateLoaders> = {}): EstateLoaders {
     dag: async () => capturedDag,
     models: async () => partModels,
     runs: async () => capturedHistory,
-    schedule: async () => emptySchedule,
     spool: async () => emptySpool,
     detail: async (name) => detail(name),
     replayCheck: async () => {
@@ -110,7 +99,7 @@ describe("EstateScreen", () => {
     expect(within(runs).getAllByText("Succeeded").length).toBeGreaterThan(0);
     expect(within(runs).getAllByTitle(newest.run_id).length).toBeGreaterThan(0);
     expect(screen.getByText(`${capturedHistory.count} run(s) in the newest 50`)).toBeInTheDocument();
-    expect(screen.getByText("No schedules configured")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Scheduler" })).toHaveAttribute("href", "/ui/scheduler");
   });
 
   it("keeps each panel's producer route in a tooltip, not on the page", async () => {
@@ -124,7 +113,7 @@ describe("EstateScreen", () => {
       ["Overview", "GET /api/v1/project"],
       ["Lineage", "GET /api/v1/dag + GET /api/v1/models"],
       ["Runs", "GET /api/v1/runs"],
-      ["Schedule", "GET /api/v1/schedule + GET /api/v1/schedule/spool"],
+      ["Schedule", "GET /api/v1/schedule/spool"],
     ]) {
       const h = screen.getByRole("heading", { name: heading });
       expect(h).toHaveAttribute("title", route);
@@ -179,46 +168,6 @@ describe("EstateScreen", () => {
     expect(container.querySelector("img")).toBeNull();
   });
 
-  it("renders unrecorded schedule fields as the status and a config error in red text", async () => {
-    const schedule: ScheduleStatusOutput = {
-      ...emptySchedule,
-      counts: { ...emptySchedule.counts, scheduled: 2, enabled: 1, config_errors: 1, paused: 1 },
-      pipelines: [
-        {
-          pipeline: "core",
-          enabled: true,
-          paused: true,
-          cron: "0 * * * *",
-          next_fire_at: null,
-          last_attempt_outcome: null,
-          consecutive_failures: 0,
-          awaiting_first_anchor: true,
-          catchup: "skip",
-        },
-        {
-          pipeline: "broken",
-          enabled: false,
-          paused: false,
-          config_error: "cron does not parse",
-          consecutive_failures: 3,
-          awaiting_first_anchor: false,
-          catchup: "skip",
-        },
-      ],
-      tick_lock: { state: "free", heartbeat_age_seconds: 4 },
-    };
-    render(<EstateScreen loaders={loaders({ schedule: async () => schedule })} refreshMs={0} now={NOW} />);
-    const table = await screen.findByRole("table", { name: "Schedules" });
-    const core = within(table).getByText("core").closest("tr") as HTMLElement;
-    expect(within(core).getAllByText(NOT_RECORDED)).toHaveLength(2);
-    expect(within(core).getByText("0 * * * *")).toBeInTheDocument();
-    expect(within(core).getByText("paused")).toBeInTheDocument();
-    const broken = within(table).getByText("broken").closest("tr") as HTMLElement;
-    expect(within(broken).queryByText("paused")).toBeNull();
-    expect(within(table).getByText(/config error: cron does not parse/)).toBeInTheDocument();
-    expect(screen.getByText("free")).toBeInTheDocument();
-  });
-
   // #1900: the claims snapshot cannot see a demand still in the spool, so the
   // panel reads the spool too and shows what is waiting.
   it("shows the webhook triggers queued in the spool", async () => {
@@ -239,7 +188,7 @@ describe("EstateScreen", () => {
   });
 
   // A spool the server cannot read is that error on the panel, never 0
-  // waiting — the #1710/#1752/#1731 bug class. The claims still render.
+  // waiting — the #1710/#1752/#1731 bug class.
   it("shows a refused spool read as the refusal, never as zero waiting", async () => {
     const refused = new ApiError(500, {
       code: "spool_unreadable",
@@ -260,7 +209,7 @@ describe("EstateScreen", () => {
     expect(await screen.findByText("spool_unreadable")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Queued webhook triggers" })).toBeNull();
     expect(screen.queryByText("queued triggers")).toBeNull();
-    expect(await screen.findByText("No schedules configured")).toBeInTheDocument();
+    expect(await screen.findByRole("table", { name: "Runs" })).toBeInTheDocument();
   });
 
   it("shows a refused producer's envelope in its own panel while the others render", async () => {
