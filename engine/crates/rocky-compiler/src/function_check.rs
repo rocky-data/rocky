@@ -56,7 +56,8 @@
 //!   caller passes the names ([`check_unknown_functions_with`]), from the
 //!   DuckDB that ran the seed and from [`seed_function_names_in_text`].
 //! - On DuckDB, a name a DuckDB adapter's persistent database file
-//!   (`[adapter.<name>] path`) holds as a function or macro (#2751). `rocky
+//!   (`[adapter.<name>] path`) holds as a function or macro in its default
+//!   schema, `main` (#2751): a call with no schema reaches only that one. `rocky
 //!   run` runs the models in that file, and a macro there replaces every
 //!   built-in overload of its name. The caller reads the file's catalog only
 //!   when a call would otherwise be refused, and adds its names to the seed
@@ -1135,8 +1136,8 @@ fn count_diagnostic(
     diagnostic
         .with_suggestion(format!(
             "pass the number of arguments `{name}` takes. A macro named `{name}` in the \
-             project's `data/seed.sql` is not checked. Nor is one in a DuckDB adapter's \
-             database file, except by `rocky ci` and `rocky test`, which run the models in \
+             project's `data/seed.sql` is not checked. Nor is one in the `main` schema \
+             of a DuckDB adapter's database file, except by `rocky ci` and `rocky test`, which run the models in \
              memory. If `{name}` is a macro created elsewhere, call it schema-qualified \
              (`main.{name}(...)`), which Rocky does not check"
         ))

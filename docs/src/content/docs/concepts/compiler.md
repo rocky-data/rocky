@@ -191,22 +191,29 @@ These calls are never reported:
   check the call: the seed runs only in DuckDB. A macro the seed brings in
   with `IMPORT DATABASE` or `ATTACH` is not in its text, so only the commands
   that run the seed (`rocky compile`, `rocky ci`, `rocky test`) skip it.
-- On DuckDB, a function or macro in the database file of a DuckDB adapter
-  (`[adapter.<name>] path`), except in `rocky ci` and `rocky test`. See
+- On DuckDB, a function or macro in the `main` schema of the database file
+  of a DuckDB adapter (`[adapter.<name>] path`), except in `rocky ci` and
+  `rocky test`. See
   [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file).
 
 #### A macro in the DuckDB database file
 
 `rocky run` runs the models in the database file that a DuckDB adapter's
 `path` names. A macro in that file can have the name of a built-in, such as
-`lower`. DuckDB then uses the macro for every call to that name. So
-`rocky compile`, `rocky emit-sql`, `rocky serve` and `rocky lsp` do not judge
-a call to a function or macro in that file by `E057`, `E068` or `E069`:
+`lower`. When the macro is in the file's `main` schema, DuckDB uses it for
+every call to that name with no schema. So `rocky compile`, `rocky emit-sql`,
+`rocky serve` and `rocky lsp` do not judge a call to a function or macro in
+the `main` schema of that file by `E057`, `E068` or `E069`:
 
 ```sql
 -- warehouse.duckdb holds: CREATE MACRO lower(a, b) AS a || b;
 SELECT lower(first_name, last_name) AS n FROM customers  -- not E068
 ```
+
+A macro in another schema of the file is not skipped. `rocky run` sets no
+`search_path`, so a call with no schema does not reach it, and DuckDB
+refuses the call. A call to `clean(x)` still gets `E057` when the file holds
+only `utils.clean`. Call it `utils.clean(x)`, which Rocky does not check.
 
 Rocky reads the names from the file's catalog. It opens the file read-only,
 and only when a DuckDB call would otherwise be refused. A relative `path` is

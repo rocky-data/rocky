@@ -1196,7 +1196,17 @@ fn duckdb_database_functions(
 }
 
 /// The names, as [`rocky_compiler::function_check::seed_name_key`], of the
-/// functions and macros in the DuckDB database at `file`.
+/// functions and macros in the DuckDB database at `file` that a call with no
+/// schema reaches.
+///
+/// `rocky run` opens the file as its default database and sets no
+/// `search_path`, so a bare call reaches only the file's default schema
+/// (`main`), then the built-ins. A macro in another schema, such as
+/// `utils.clean(x)`, is not reached by `clean(x)`: DuckDB refuses that call.
+/// So only the default schema of the default database is read, and such a
+/// call still gets `E057` or `E068`. The seed path
+/// ([`rocky_engine::test_runner::seed_function_names_from_db`]) is not
+/// filtered this way.
 ///
 /// The file is opened read-only and sealed (no network, no extension
 /// install), read with one query and closed at once: while it is open, a
@@ -1238,14 +1248,39 @@ fn database_function_names(
     let extensions = rocky_duckdb::ExtensionOptions::from_adapter(adapter);
     let conn = rocky_duckdb::DuckDbConnector::open_sealed_read_only_with(file, &extensions)
         .map_err(|e| e.to_string())?;
-    let names =
-        rocky_engine::test_runner::seed_function_names_from_db(&conn).map_err(|e| e.to_string());
+    let names = default_schema_function_names(&conn).map_err(|e| e.to_string());
     drop(conn);
     let names = names?;
     if cacheable && let Ok(mut cache) = CACHE.lock() {
         cache.insert(file.to_path_buf(), (stamp, names.clone()));
     }
     Ok(names)
+}
+
+/// The functions and macros in the default schema of the default database of
+/// `conn`, the only ones a call with no schema reaches (#2751).
+///
+/// Every function in the query is called as `system.main.<name>`, so a macro
+/// in the file cannot shadow it. The names are folded in Rust, as the seed
+/// names are.
+#[cfg(feature = "duckdb")]
+fn default_schema_function_names(
+    conn: &rocky_duckdb::DuckDbConnector,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let result = conn
+        .execute_sql(
+            "SELECT function_name FROM system.main.duckdb_functions() \
+             WHERE NOT internal \
+             AND database_name = system.main.current_database() \
+             AND schema_name = system.main.current_schema()",
+        )
+        .map_err(|e| anyhow::anyhow!("duckdb_functions() query failed: {e}"))?;
+    Ok(result
+        .rows
+        .iter()
+        .filter_map(|row| row.first()?.as_str())
+        .map(rocky_compiler::function_check::seed_name_key)
+        .collect())
 }
 
 /// A build without DuckDB cannot read the file, so it fails the check closed.
@@ -3554,6 +3589,38 @@ schema_template = "s"
         write_database(root, "CREATE MACRO my_macro_2751(x) AS x;");
         for found in database_gate_codes(root) {
             assert_eq!(found, [pair("E057", "unknown"), pair("E068", "control")]);
+        }
+    }
+
+    /// `rocky run` sets no `search_path`, so a call with no schema reaches
+    /// only the default schema (`main`) of the database file. A macro in
+    /// another schema does not make the bare call valid: DuckDB refuses it
+    /// (#2751). So `s.my_macro_2751` keeps `E057` for `my_macro_2751(..)`,
+    /// and `s.upper(a, b)` keeps `E068` for `upper(a, b)`. The `main` macro
+    /// `lower(a, b)` in the same file is skipped, which shows the file was
+    /// read.
+    #[test]
+    #[cfg(feature = "duckdb")]
+    fn a_macro_outside_the_default_schema_of_the_duckdb_database_is_judged() {
+        let dir = project_with_database(&[
+            ("shadow", "SELECT lower(status, status) AS x FROM orders"),
+            ("own", "SELECT my_macro_2751(status) AS x FROM orders"),
+            (
+                "other_schema",
+                "SELECT upper(status, status) AS x FROM orders",
+            ),
+        ]);
+        let root = dir.path();
+        write_database(root, "CREATE SCHEMA s;");
+        write_database(root, "CREATE MACRO s.my_macro_2751(x) AS x;");
+        write_database(root, "CREATE MACRO s.upper(a, b) AS a || b;");
+        write_database(root, "CREATE MACRO lower(a, b) AS a || b;");
+        for found in database_gate_codes(root) {
+            assert_eq!(
+                found,
+                [pair("E057", "own"), pair("E068", "other_schema")],
+                "a macro outside `main` must not skip the check for a bare call"
+            );
         }
     }
 
