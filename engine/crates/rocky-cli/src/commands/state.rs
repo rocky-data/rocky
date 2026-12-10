@@ -85,11 +85,7 @@ pub async fn state_reconcile_watermark(
                 "target '{key}' is not a catalog.schema.table name"
             );
             anyhow::ensure!(
-                !components[0].is_empty()
-                    || config
-                        .adapters
-                        .get(&pipeline.target.adapter)
-                        .is_some_and(|adapter| adapter.adapter_type == "duckdb"),
+                !components[0].is_empty() || has_catalogless_targets(&adapter.adapter_type),
                 "target '{key}' has no pinned catalog; repair requires a physical catalog"
             );
             let target = TableRef {
@@ -181,6 +177,16 @@ pub async fn state_reconcile_watermark(
 /// Resolve against the same discovered connector and rendered target names
 /// used by replication. A historical target without a current source can be
 /// repaired only when its table-level override is unambiguous.
+/// Adapters whose targets may name no catalog: DuckDB, ClickHouse (which
+/// refuses one), PostgreSQL and Redshift. There the schema and table, with the
+/// endpoint the plan recorded, name one physical table (#2939).
+fn has_catalogless_targets(adapter_type: &str) -> bool {
+    matches!(
+        adapter_type,
+        "duckdb" | "clickhouse" | "postgres" | "redshift"
+    )
+}
+
 async fn repair_timestamp_columns(
     pipeline: &ReplicationPipelineConfig,
     registry: &AdapterRegistry,
@@ -291,6 +297,7 @@ pub fn state_show(state_path: &Path, output_json: bool) -> Result<()> {
                 table,
                 last_value: wm.last_value,
                 updated_at: wm.updated_at,
+                append_unconfirmed: wm.append_unconfirmed,
             })
             .collect(),
         // Forward-incompatible store: still report the version fields (the
@@ -324,7 +331,12 @@ pub fn state_show(state_path: &Path, output_json: bool) -> Result<()> {
                 .unwrap_or_else(|| "none".to_string()),
         );
         for e in &entries {
-            println!("{} | {} | {}", e.table, e.last_value, e.updated_at);
+            let mark = if e.append_unconfirmed {
+                " | append_unconfirmed"
+            } else {
+                ""
+            };
+            println!("{} | {} | {}{mark}", e.table, e.last_value, e.updated_at);
         }
         if entries.is_empty() {
             println!("No watermarks stored.");
@@ -947,6 +959,16 @@ table = "special"
             StateStore::peek_schema_version(&path).unwrap(),
             Some(rocky_core::state::current_schema_version())
         );
+    }
+
+    #[test]
+    fn only_catalogless_adapters_accept_an_empty_catalog() {
+        for adapter in ["duckdb", "clickhouse", "postgres", "redshift"] {
+            assert!(has_catalogless_targets(adapter), "{adapter}");
+        }
+        for adapter in ["databricks", "snowflake", "bigquery", "trino"] {
+            assert!(!has_catalogless_targets(adapter), "{adapter}");
+        }
     }
 
     #[test]

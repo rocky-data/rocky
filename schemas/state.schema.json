@@ -3,6 +3,10 @@
   "definitions": {
     "WatermarkEntry": {
       "properties": {
+        "append_unconfirmed": {
+          "description": "An earlier copy applied, or may have applied, rows past `last_value` without storing a new watermark. The next incremental run refuses the table. Omitted when false.",
+          "type": "boolean"
+        },
         "last_value": {
           "format": "date-time",
           "type": "string"

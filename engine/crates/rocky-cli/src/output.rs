@@ -5039,6 +5039,11 @@ pub struct WatermarkEntry {
     pub table: String,
     pub last_value: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// An earlier copy applied, or may have applied, rows past `last_value`
+    /// without storing a new watermark. The next incremental run refuses the
+    /// table. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_unconfirmed: bool,
 }
 
 /// Result of repairing incremental cursors from physical target tables.
