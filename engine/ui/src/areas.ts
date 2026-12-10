@@ -87,8 +87,8 @@ export const AREAS: readonly Area[] = [
     id: "scheduler",
     label: "Scheduler",
     icon: CalendarDaysIcon,
-    kind: "disabled",
-    reason: "No page of its own yet. The schedule status is on Project.",
+    kind: "link",
+    href: `${UI_BASE}/scheduler`,
   },
   { id: "quality", label: "Quality", icon: BeakerIcon, kind: "link", href: `${UI_BASE}/quality` },
   {
@@ -146,7 +146,7 @@ export const AREA_GROUPS: readonly {
   readonly areas: readonly AreaId[];
 }[] = [
   { id: "work", label: "Work", areas: ["needs-you", "review"] },
-  { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "quality", "products"] },
+  { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "scheduler", "quality", "products"] },
   { id: "govern", label: "Govern", areas: ["governance", "policies"] },
   { id: "system", label: "System", areas: ["settings"] },
 ];
@@ -186,6 +186,8 @@ export function areaFromPath(pathname: string): AreaId {
       return "quality";
     case "settings":
       return "settings";
+    case "scheduler":
+      return "scheduler";
     case "governor":
       return governorAreaOf(governorTabFromSegment(segmentsFromPath(pathname)[1]));
   }

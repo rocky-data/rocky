@@ -5898,7 +5898,8 @@ impl RockyMcpServer {
          last submission and outcome, consecutive failures, active claims, and tick-lock state. \
          Reports stored state only — it does NOT evaluate demand (side-effect free; \
          `rocky tick --dry-run` is the evaluation). `next_fire_at` in the past means an overdue \
-         pipeline, not a future promise. `planned_fires` lists a cron pipeline's first cron \
+         pipeline, not a future promise. `paused: true` is a runtime hold: the pipeline does \
+         not fire until resumed, and `counts.overdue` leaves it out. `planned_fires` lists a cron pipeline's first cron \
          slots in the next 24 hours (left out when paused). This tool keeps at most 48 per \
          pipeline: a longer list is cut, and `planned_fires_truncated: true` and \
          `planned_fires_total` (the count before this cut; the engine lists at most 1440 slots) \

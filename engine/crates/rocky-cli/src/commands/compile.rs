@@ -590,6 +590,9 @@ fn compile_inner(
         model_targets.as_ref(),
         target_dialect,
         Some(project_root),
+        DatabaseMacros::Read {
+            config_dir: config_file_path.parent(),
+        },
     );
 
     // Compute DAG-propagated cost estimates for all models.
@@ -847,7 +850,8 @@ fn cycle_output(diagnostics: &[Diagnostic]) -> (CompileOutput, CompileTextData) 
 /// check one SQL form: `rocky serve` and `rocky lsp`. `rocky ci` and
 /// `rocky test` run the same checks in two halves, around ephemeral
 /// inlining: [`apply_authored_model_target_gates`] and
-/// [`apply_inlined_model_target_gates`].
+/// [`apply_inlined_model_target_gates`]. Unlike this funnel, they do not
+/// read a DuckDB adapter's database file ([`DatabaseMacros`]).
 ///
 /// This is the ONE funnel for those surfaces. `rocky compile` runs the same
 /// three steps ([`apply_adapter_gates`], [`apply_operand_gates`],
@@ -873,6 +877,9 @@ pub fn apply_model_target_gates(
         Some(&targets),
         None,
         config_path.parent(),
+        DatabaseMacros::Read {
+            config_dir: config_path.parent(),
+        },
     );
     apply_inlined_sql_gates(result, &targets);
     result.has_errors |= result.diagnostics.iter().any(Diagnostic::is_error);
@@ -882,6 +889,11 @@ pub fn apply_model_target_gates(
 /// authored SQL: E044/W044, E051, E049, E053, E042/E043 and E057. Run them
 /// before ephemeral upstreams are inlined, so an ephemeral's body is not
 /// judged once more inside each consumer.
+///
+/// Only `rocky ci` and `rocky test` call this, and they run the models in a
+/// new in-memory DuckDB. A macro in a DuckDB adapter's database file does
+/// not exist there, so the file is not read and a call to such a macro is
+/// still refused at compile time ([`DatabaseMacros::Ignore`]).
 pub fn apply_authored_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,
@@ -895,6 +907,7 @@ pub fn apply_authored_model_target_gates(
         Some(&targets),
         None,
         config_path.parent(),
+        DatabaseMacros::Ignore,
     );
     result.has_errors |= result.diagnostics.iter().any(Diagnostic::is_error);
 }
@@ -944,13 +957,16 @@ fn apply_adapter_gates(result: &mut compile::CompileResult, targets: &ModelTarge
 /// These judge against the warehouse that will run the SQL, so they need a
 /// dialect the compiler core does not carry; see `operand_target_for` for
 /// the precedence. `project_root` is where the project's `data/seed.sql`
-/// is looked for ([`reachable_seed_files`]).
+/// is looked for ([`reachable_seed_files`]). `database_macros` says
+/// whether the names in each DuckDB adapter's database file are skipped
+/// too.
 fn apply_operand_gates(
     result: &mut compile::CompileResult,
     project_config: Option<&rocky_config::RockyConfig>,
     targets: Option<&ModelTargets<'_>>,
     target_dialect: Option<Dialect>,
     project_root: Option<&Path>,
+    database_macros: DatabaseMacros<'_>,
 ) {
     // The functions and macros the project's seed creates are the project's
     // own: on DuckDB a call to one is not judged against the built-ins (E057,
@@ -991,6 +1007,7 @@ fn apply_operand_gates(
                     .push(rocky_compiler::function_check::UnreadableSeed {
                         path: seed.display().to_string(),
                         error: e.to_string(),
+                        kind: rocky_compiler::function_check::UnreadableKind::SeedFile,
                     });
             }
         }
@@ -1011,25 +1028,50 @@ fn apply_operand_gates(
     let written_for = project_config
         .and_then(|c| c.portability.target_dialect)
         .map(rocky_compiler::operand_check::OperandDialect::from);
-    operand_diags.extend(
-        rocky_compiler::function_check::check_unknown_functions_with(
+    // The checks that skip the seed's names: unknown functions and argument
+    // counts, then the DuckDB calls and branch lists it refuses for a source
+    // column's type.
+    let name_checks = |seeds: &rocky_compiler::function_check::SeedFunctions| {
+        let mut diags = rocky_compiler::function_check::check_unknown_functions_with(
             &result.project.models,
             result.semantic_graph.functions(),
-            &seeds,
+            seeds,
             &target_for,
             written_for,
-        ),
-    );
-    // DuckDB calls and branch lists it refuses for a source column's type.
-    operand_diags.extend(rocky_compiler::column_type_check::check_column_types(
-        &result.project.models,
-        &result.type_check.typed_models,
-        &result.source_provenance,
-        result.semantic_graph.functions(),
-        &seeds,
-        &target_for,
-        written_for,
-    ));
+        );
+        diags.extend(rocky_compiler::column_type_check::check_column_types(
+            &result.project.models,
+            &result.type_check.typed_models,
+            &result.source_provenance,
+            result.semantic_graph.functions(),
+            seeds,
+            &target_for,
+            written_for,
+        ));
+        diags
+    };
+    let mut name_diags = name_checks(&seeds);
+    // A macro in a DuckDB adapter's database file replaces the built-in of
+    // its name when `rocky run` runs the models there (#2751), so its name
+    // is skipped as a seed's is. The file is read only when a DuckDB call
+    // would be refused: while Rocky holds it open, even read-only, a
+    // `rocky run` cannot open it to write.
+    let refuses_a_duckdb_call = name_diags.iter().any(|d| {
+        d.severity == Severity::Error
+            && [diagnostic::E057, diagnostic::E068, diagnostic::E069].contains(&&*d.code)
+    });
+    if refuses_a_duckdb_call
+        && let Some(config) = project_config
+        && let DatabaseMacros::Read { config_dir } = database_macros
+    {
+        let databases = duckdb_database_functions(config, config_dir);
+        if !databases.names.is_empty() || !databases.unreadable.is_empty() {
+            seeds.names.extend(databases.names);
+            seeds.unreadable.extend(databases.unreadable);
+            name_diags = name_checks(&seeds);
+        }
+    }
+    operand_diags.extend(name_diags);
     if operand_diags.iter().any(|d| d.severity == Severity::Error) {
         result.has_errors = true;
     }
@@ -1069,6 +1111,185 @@ fn reachable_seed_files(
     }
     seeds.retain(|seed| may_be_present(seed));
     seeds
+}
+
+/// Whether the operand gates read the function and macro names in each
+/// DuckDB adapter's database file (#2751).
+#[derive(Clone, Copy, Debug)]
+enum DatabaseMacros<'a> {
+    /// The command judges the models for `rocky run`, which runs them in
+    /// the file: read it. `config_dir` is the directory of `rocky.toml`,
+    /// which a relative `path` is also tried against
+    /// ([`duckdb_database_functions`]).
+    Read { config_dir: Option<&'a Path> },
+    /// The command runs the models itself in a new in-memory DuckDB
+    /// (`rocky ci`, `rocky test`), where a macro in the file does not
+    /// exist: do not read the file, so such a call is still refused.
+    Ignore,
+}
+
+/// The functions and macros in the persistent database file of each DuckDB
+/// adapter in `config` (`[adapter.<name>] path`), for the checks that skip a
+/// seed's names (#2751). A `rocky run` runs the models in that file, so a
+/// macro there replaces the built-in of its name.
+///
+/// The `path` is tried as `rocky run` opens it, against the working
+/// directory, and against `config_dir`, since `rocky lsp` and `rocky serve`
+/// may start elsewhere. A name found in a file that is not the project's
+/// only loses a check. A file the OS reports as absent holds no macros. A
+/// file that is there but cannot be opened (another process holds it to
+/// write, it is not a DuckDB database) comes back in `unreadable`, so the
+/// check fails closed with `E073`.
+fn duckdb_database_functions(
+    config: &rocky_config::RockyConfig,
+    config_dir: Option<&Path>,
+) -> rocky_compiler::function_check::SeedFunctions {
+    let mut out = rocky_compiler::function_check::SeedFunctions::default();
+    let mut seen = std::collections::HashSet::new();
+    for adapter in config.adapters.values() {
+        if adapter.adapter_type != "duckdb" {
+            continue;
+        }
+        let Some(path) = adapter.path.as_ref() else {
+            continue;
+        };
+        let raw = path.expose();
+        if raw.is_empty() || raw == ":memory:" {
+            continue;
+        }
+        let mut candidates = vec![std::path::PathBuf::from(raw)];
+        if let Some(dir) = config_dir
+            && Path::new(raw).is_relative()
+        {
+            candidates.push(dir.join(raw));
+        }
+        for file in candidates {
+            if !may_be_present(&file) {
+                continue;
+            }
+            let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            match database_function_names(&file, adapter) {
+                Ok(names) => out.names.extend(names),
+                // The path is a `${VAR}`-capable value: show it, and DuckDB's
+                // message, with each resolved value as its placeholder.
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path,
+                        error = %render_placeholders(&error),
+                        "could not open a DuckDB adapter's database file; DuckDB calls the \
+                         function check would refuse are refused with E073"
+                    );
+                    out.unreadable
+                        .push(rocky_compiler::function_check::UnreadableSeed {
+                            path: path.to_string(),
+                            error: render_placeholders(&error),
+                            kind: rocky_compiler::function_check::UnreadableKind::Database,
+                        });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The names, as [`rocky_compiler::function_check::seed_name_key`], of the
+/// functions and macros in the DuckDB database at `file` that a call with no
+/// schema reaches.
+///
+/// `rocky run` opens the file as its default database and sets no
+/// `search_path`, so a bare call reaches only the file's default schema
+/// (`main`), then the built-ins. A macro in another schema, such as
+/// `utils.clean(x)`, is not reached by `clean(x)`: DuckDB refuses that call.
+/// So only the default schema of the default database is read, and such a
+/// call still gets `E057` or `E068`. The seed path
+/// ([`rocky_engine::test_runner::seed_function_names_from_db`]) is not
+/// filtered this way.
+///
+/// The file is opened read-only and sealed (no network, no extension
+/// install), read with one query and closed at once: while it is open, a
+/// `rocky run` cannot open it to write. The names are kept in memory for
+/// as long as the file and its write-ahead log keep their size and
+/// modification time, so `rocky lsp` and `rocky serve` do not open it again
+/// on each edit.
+#[cfg(feature = "duckdb")]
+fn database_function_names(
+    file: &Path,
+    adapter: &rocky_config::AdapterConfig,
+) -> std::result::Result<std::collections::HashSet<String>, String> {
+    use std::sync::{LazyLock, Mutex};
+
+    type Stamp = (
+        Option<(std::time::SystemTime, u64)>,
+        Option<(std::time::SystemTime, u64)>,
+    );
+    type Cache = HashMap<std::path::PathBuf, (Stamp, std::collections::HashSet<String>)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let stamp_of = |path: &Path| {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    let mut wal = file.as_os_str().to_os_string();
+    wal.push(".wal");
+    let stamp: Stamp = (stamp_of(file), stamp_of(Path::new(&wal)));
+    // A file whose time cannot be read is never taken from the cache.
+    let cacheable = stamp.0.is_some();
+    if cacheable
+        && let Ok(cache) = CACHE.lock()
+        && let Some((cached, names)) = cache.get(file)
+        && *cached == stamp
+    {
+        return Ok(names.clone());
+    }
+
+    let extensions = rocky_duckdb::ExtensionOptions::from_adapter(adapter);
+    let conn = rocky_duckdb::DuckDbConnector::open_sealed_read_only_with(file, &extensions)
+        .map_err(|e| e.to_string())?;
+    let names = default_schema_function_names(&conn).map_err(|e| e.to_string());
+    drop(conn);
+    let names = names?;
+    if cacheable && let Ok(mut cache) = CACHE.lock() {
+        cache.insert(file.to_path_buf(), (stamp, names.clone()));
+    }
+    Ok(names)
+}
+
+/// The functions and macros in the default schema of the default database of
+/// `conn`, the only ones a call with no schema reaches (#2751).
+///
+/// Every function in the query is called as `system.main.<name>`, so a macro
+/// in the file cannot shadow it. The names are folded in Rust, as the seed
+/// names are.
+#[cfg(feature = "duckdb")]
+fn default_schema_function_names(
+    conn: &rocky_duckdb::DuckDbConnector,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let result = conn
+        .execute_sql(
+            "SELECT function_name FROM system.main.duckdb_functions() \
+             WHERE NOT internal \
+             AND database_name = system.main.current_database() \
+             AND schema_name = system.main.current_schema()",
+        )
+        .map_err(|e| anyhow::anyhow!("duckdb_functions() query failed: {e}"))?;
+    Ok(result
+        .rows
+        .iter()
+        .filter_map(|row| row.first()?.as_str())
+        .map(rocky_compiler::function_check::seed_name_key)
+        .collect())
+}
+
+/// A build without DuckDB cannot read the file, so it fails the check closed.
+#[cfg(not(feature = "duckdb"))]
+fn database_function_names(
+    _file: &Path,
+    _adapter: &rocky_config::AdapterConfig,
+) -> std::result::Result<std::collections::HashSet<String>, String> {
+    Err("this build of Rocky has no DuckDB support".to_string())
 }
 
 /// Whether something is at `path`, or may be: only a path the OS reports as
@@ -3246,6 +3467,285 @@ schema_template = "s"
             }
             assert!(result.has_errors, "{form:?}");
         }
+    }
+
+    /// A project whose DuckDB adapter's database file holds `macros`, for the
+    /// #2751 tests. The adapter `path` is relative, so only the config
+    /// directory finds it: the tests run in the crate directory.
+    #[cfg(feature = "duckdb")]
+    fn project_with_database(models: &[(&str, &str)]) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("rocky.toml"),
+            "[adapter]\ntype = \"duckdb\"\npath = \"warehouse_2751.duckdb\"\n\n\
+             [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+             [pipeline.main.target.governance]\nauto_create_schemas = true\n",
+        )
+        .unwrap();
+        let models_dir = root.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(root.join("contracts")).unwrap();
+        for (name, sql) in models {
+            fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
+            fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                     [target]\ncatalog = \"warehouse\"\nschema = \"main\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    /// Run `sql` in the DuckDB database of [`project_with_database`].
+    #[cfg(feature = "duckdb")]
+    fn write_database(root: &Path, sql: &str) {
+        let conn =
+            rocky_duckdb::DuckDbConnector::open(&root.join("warehouse_2751.duckdb")).unwrap();
+        conn.execute_statement(sql).unwrap();
+    }
+
+    /// The function-check codes of a compile of `root`, through the gate
+    /// `rocky serve` and `rocky lsp` install and through `rocky compile`.
+    #[cfg(feature = "duckdb")]
+    fn database_gate_codes(root: &Path) -> Vec<Vec<(String, String)>> {
+        let codes = |diagnostics: &[Diagnostic]| {
+            let mut found: Vec<(String, String)> = diagnostics
+                .iter()
+                .filter(|d| ["E057", "W057", "E068", "W068", "E073"].contains(&&*d.code))
+                .map(|d| (d.code.to_string(), d.model.clone()))
+                .collect();
+            found.sort();
+            found
+        };
+        let config_path = root.join("rocky.toml");
+        let config = rocky_config::load_optional_project_config(Some(&config_path))
+            .unwrap()
+            .expect("config");
+        let mut all = Vec::new();
+        for form in [ModelSqlForm::Authored, ModelSqlForm::Inlined] {
+            let mut result = compile::compile(&CompilerConfig {
+                models_dir: root.join("models"),
+                ..Default::default()
+            })
+            .unwrap();
+            apply_model_target_gates(&mut result, &config, &config_path, form);
+            all.push(codes(&result.diagnostics));
+        }
+        let output = compile_scoped(
+            root,
+            &root.join("models"),
+            ModelScope::WholeProject,
+            SeedUse::IfPresent,
+        );
+        all.push(codes(&output.diagnostics));
+        all
+    }
+
+    #[cfg(feature = "duckdb")]
+    fn pair(code: &str, model: &str) -> (String, String) {
+        (code.to_string(), model.to_string())
+    }
+
+    /// A macro in the DuckDB adapter's database file replaces the built-in
+    /// of its name when `rocky run` runs the models there, so the call is
+    /// not judged by E068, and a macro of a new name not by E057 (#2751). A
+    /// built-in the file does not shadow is still refused. With no file,
+    /// the refusals stand.
+    #[test]
+    #[cfg(feature = "duckdb")]
+    fn a_macro_in_the_duckdb_database_is_not_judged() {
+        let dir = project_with_database(&[
+            ("shadow", "SELECT lower(status, status) AS x FROM orders"),
+            ("own", "SELECT my_macro_2751(status) AS x FROM orders"),
+            ("control", "SELECT upper(status, status) AS x FROM orders"),
+            ("unknown", "SELECT no_such_fn_2751(status) AS x FROM orders"),
+        ]);
+        let root = dir.path();
+        let refused = [
+            pair("E057", "own"),
+            pair("E057", "unknown"),
+            pair("E068", "control"),
+            pair("E068", "shadow"),
+        ];
+        for found in database_gate_codes(root) {
+            assert_eq!(found, refused, "no database file yet");
+        }
+        write_database(root, "CREATE MACRO lower(a, b) AS a || b;");
+        for found in database_gate_codes(root) {
+            assert_eq!(
+                found,
+                [
+                    pair("E057", "own"),
+                    pair("E057", "unknown"),
+                    pair("E068", "control"),
+                ]
+            );
+        }
+        // A macro added later is seen: the names are not kept past a change.
+        write_database(root, "CREATE MACRO my_macro_2751(x) AS x;");
+        for found in database_gate_codes(root) {
+            assert_eq!(found, [pair("E057", "unknown"), pair("E068", "control")]);
+        }
+    }
+
+    /// `rocky run` sets no `search_path`, so a call with no schema reaches
+    /// only the default schema (`main`) of the database file. A macro in
+    /// another schema does not make the bare call valid: DuckDB refuses it
+    /// (#2751). So `s.my_macro_2751` keeps `E057` for `my_macro_2751(..)`,
+    /// and `s.upper(a, b)` keeps `E068` for `upper(a, b)`. The `main` macro
+    /// `lower(a, b)` in the same file is skipped, which shows the file was
+    /// read.
+    #[test]
+    #[cfg(feature = "duckdb")]
+    fn a_macro_outside_the_default_schema_of_the_duckdb_database_is_judged() {
+        let dir = project_with_database(&[
+            ("shadow", "SELECT lower(status, status) AS x FROM orders"),
+            ("own", "SELECT my_macro_2751(status) AS x FROM orders"),
+            (
+                "other_schema",
+                "SELECT upper(status, status) AS x FROM orders",
+            ),
+        ]);
+        let root = dir.path();
+        write_database(root, "CREATE SCHEMA s;");
+        write_database(root, "CREATE MACRO s.my_macro_2751(x) AS x;");
+        write_database(root, "CREATE MACRO s.upper(a, b) AS a || b;");
+        write_database(root, "CREATE MACRO lower(a, b) AS a || b;");
+        for found in database_gate_codes(root) {
+            assert_eq!(
+                found,
+                [pair("E057", "own"), pair("E068", "other_schema")],
+                "a macro outside `main` must not skip the check for a bare call"
+            );
+        }
+    }
+
+    /// A database file that is there but cannot be opened fails the check
+    /// closed (#2751): each call the check would refuse may be a macro in
+    /// it, so it is refused with E073, which names the file. The file is
+    /// read only when a call would be refused, so a project with none gets
+    /// no E073.
+    #[test]
+    #[cfg(feature = "duckdb")]
+    fn an_unopenable_duckdb_database_refuses_the_calls_it_could_hold() {
+        let dir = project_with_database(&[
+            ("bad_count", "SELECT upper(status, status) AS x FROM orders"),
+            ("plain", "SELECT upper(status) AS x FROM orders"),
+        ]);
+        let root = dir.path();
+        fs::write(root.join("warehouse_2751.duckdb"), "not a DuckDB database").unwrap();
+        let config_path = root.join("rocky.toml");
+        let config = rocky_config::load_optional_project_config(Some(&config_path))
+            .unwrap()
+            .expect("config");
+        let mut result = compile::compile(&CompilerConfig {
+            models_dir: root.join("models"),
+            ..Default::default()
+        })
+        .unwrap();
+        apply_model_target_gates(&mut result, &config, &config_path, ModelSqlForm::Authored);
+        let e073: Vec<&Diagnostic> = result
+            .diagnostics
+            .iter()
+            .filter(|d| &*d.code == "E073")
+            .collect();
+        assert_eq!(e073.len(), 1, "{:#?}", result.diagnostics);
+        assert_eq!(e073[0].model, "bad_count");
+        assert!(
+            e073[0]
+                .message
+                .contains("the DuckDB database `warehouse_2751.duckdb` could not be opened"),
+            "{}",
+            e073[0].message
+        );
+        assert!(
+            !result.diagnostics.iter().any(|d| &*d.code == "E068"),
+            "{:#?}",
+            result.diagnostics
+        );
+
+        // No call would be refused: the file is never opened.
+        fs::remove_file(root.join("models/bad_count.sql")).unwrap();
+        fs::remove_file(root.join("models/bad_count.toml")).unwrap();
+        let mut result = compile::compile(&CompilerConfig {
+            models_dir: root.join("models"),
+            ..Default::default()
+        })
+        .unwrap();
+        apply_model_target_gates(&mut result, &config, &config_path, ModelSqlForm::Authored);
+        assert!(
+            !result.diagnostics.iter().any(|d| &*d.code == "E073"),
+            "{:#?}",
+            result.diagnostics
+        );
+    }
+
+    /// `rocky ci` and `rocky test` run the models in a new in-memory
+    /// DuckDB, where a macro in the adapter's database file does not exist.
+    /// So their gates do not read the file, and a call that only the file's
+    /// macro would make valid is still refused at compile time (#2751).
+    /// Checked through `with_project_gates`, the one funnel both commands
+    /// take: a file with the macro keeps `E068`, and a file that cannot be
+    /// opened gives no `E073` (either would change if the file were read).
+    #[test]
+    #[cfg(feature = "duckdb")]
+    fn rocky_ci_and_test_do_not_read_the_duckdb_database() {
+        let ci_test_codes = |root: &Path| {
+            let config_path = root.join("rocky.toml");
+            let config = rocky_config::load_optional_project_config(Some(&config_path))
+                .unwrap()
+                .expect("config");
+            crate::commands::ci::with_project_gates(
+                Some(&config),
+                &config_path,
+                |gates, _inlined| {
+                    let mut result = compile::compile(&CompilerConfig {
+                        models_dir: root.join("models"),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    gates.expect("a project config installs the gates")(&mut result);
+                    let mut found: Vec<(String, String)> = result
+                        .diagnostics
+                        .iter()
+                        .filter(|d| ["E057", "W057", "E068", "W068", "E073"].contains(&&*d.code))
+                        .map(|d| (d.code.to_string(), d.model.clone()))
+                        .collect();
+                    found.sort();
+                    found
+                },
+            )
+        };
+        let models = [("shadow", "SELECT lower(status, status) AS x FROM orders")];
+
+        let with_macro = project_with_database(&models);
+        write_database(with_macro.path(), "CREATE MACRO lower(a, b) AS a || b;");
+        assert_eq!(
+            ci_test_codes(with_macro.path()),
+            [pair("E068", "shadow")],
+            "rocky ci / rocky test must not skip a macro that only the database file holds"
+        );
+        // The same project through the `rocky serve` / `rocky lsp` funnel
+        // does read the file, so the assertion above is not vacuous.
+        for found in database_gate_codes(with_macro.path()) {
+            assert_eq!(found, Vec::<(String, String)>::new());
+        }
+
+        let unopenable = project_with_database(&models);
+        fs::write(
+            unopenable.path().join("warehouse_2751.duckdb"),
+            "not a DuckDB database",
+        )
+        .unwrap();
+        assert_eq!(
+            ci_test_codes(unopenable.path()),
+            [pair("E068", "shadow")],
+            "rocky ci / rocky test must not open the database file"
+        );
     }
 
     // ---- --with-seed source-schema loading ----

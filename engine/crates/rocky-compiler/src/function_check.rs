@@ -24,7 +24,8 @@
 //!
 //! Only DuckDB reports `E057`: its list was checked against a running engine
 //! and includes the functions its extensions load on first use, and a macro
-//! created outside Rocky is called schema-qualified. A list built from
+//! created anywhere but the seed or a DuckDB adapter's database file is
+//! called schema-qualified. A list built from
 //! documentation can lag a warehouse release. A live-checked list is still
 //! not closed where the warehouse lets a user add plain-named functions:
 //! PostgreSQL extensions (PostGIS, pgcrypto), Trino connectors, and Spark
@@ -54,6 +55,16 @@
 //!   macro (#2691): the seed runs in DuckDB, so the name exists there. The
 //!   caller passes the names ([`check_unknown_functions_with`]), from the
 //!   DuckDB that ran the seed and from [`seed_function_names_in_text`].
+//! - On DuckDB, a name a DuckDB adapter's persistent database file
+//!   (`[adapter.<name>] path`) holds as a function or macro in its default
+//!   schema, `main` (#2751): a call with no schema reaches only that one. `rocky
+//!   run` runs the models in that file, and a macro there replaces every
+//!   built-in overload of its name. The caller reads the file's catalog only
+//!   when a call would otherwise be refused, and adds its names to the seed
+//!   names. A file that is there but cannot be opened fails the check closed
+//!   (`E073`), as an unreadable seed does. `rocky ci` and `rocky test` do not
+//!   read the file: they run the models in a new in-memory DuckDB, where the
+//!   file's macro does not exist.
 //!
 //! # Argument counts (`E068` / `W068`)
 //!
@@ -348,15 +359,47 @@ impl SeedFunctions {
             ..Self::default()
         }
     }
+
+    /// The first file that could not be read and may create a function or
+    /// macro: a DuckDB call the check would refuse is refused with `E073`
+    /// for it instead.
+    pub fn unreadable_names(&self) -> Option<&UnreadableSeed> {
+        self.unreadable.first()
+    }
+
+    /// The first seed file that could not be read. It may change the DuckDB
+    /// session, so `CASE` or `COALESCE` branches `E070` would refuse are
+    /// refused with `E073` for it instead. A database file does not change
+    /// the session, so it is never this.
+    pub fn unreadable_session(&self) -> Option<&UnreadableSeed> {
+        self.unreadable
+            .iter()
+            .find(|u| u.kind == UnreadableKind::SeedFile)
+    }
 }
 
-/// A seed file that is there but could not be read.
+/// A seed file that is there but could not be read, or a DuckDB adapter's
+/// database file that is there but could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableSeed {
-    /// The path of the seed file, as shown to the user.
+    /// The path of the file, as shown to the user.
     pub path: String,
     /// Why the read failed.
     pub error: String,
+    /// Which kind of file it is.
+    pub kind: UnreadableKind,
+}
+
+/// The kind of file an [`UnreadableSeed`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableKind {
+    /// A seed file (`data/seed.sql`). It may create the name, or change the
+    /// DuckDB session (`E070` reads this).
+    SeedFile,
+    /// The persistent database file of a DuckDB adapter (`[adapter.<name>]
+    /// path`, #2751). It may hold a macro of that name. It does not change
+    /// the session a model runs in.
+    Database,
 }
 
 /// The key a seed name and a call name are compared by: Unicode lower case,
@@ -914,7 +957,7 @@ fn check_model(
                     let (line, col) = at(call.line, call.col);
                     // A bound call is refused (E068). With an unreadable
                     // seed, it may be a seed macro: refuse it for that.
-                    let diagnostic = match seeds.unreadable.first() {
+                    let diagnostic = match seeds.unreadable_names() {
                         Some(seed) if call.bound => {
                             unreadable_seed_diagnostic(model, name, seed, &file, line, col)
                         }
@@ -931,7 +974,7 @@ fn check_model(
             }
             let (line, col) = at(call.line, call.col);
             if dialect == FunctionDialect::DuckDb
-                && let Some(seed) = seeds.unreadable.first()
+                && let Some(seed) = seeds.unreadable_names()
             {
                 diagnostics.push(unreadable_seed_diagnostic(
                     model, name, seed, &file, line, col,
@@ -969,9 +1012,10 @@ fn check_model(
     diagnostics
 }
 
-/// E073: a DuckDB call the check would refuse (E057, E068), in a project
-/// whose seed file could not be read, so the call may be one of its macros
-/// (#2753). The check fails closed and names the reason.
+/// E073: a DuckDB call the check would refuse (E057, E068, E069), in a
+/// project whose seed file could not be read (#2753) or whose DuckDB
+/// adapter's database file could not be opened (#2751), so the call may be
+/// one of its macros. The check fails closed and names the reason.
 pub(crate) fn unreadable_seed_diagnostic(
     model: &rocky_core::models::Model,
     name: &str,
@@ -980,24 +1024,40 @@ pub(crate) fn unreadable_seed_diagnostic(
     line: usize,
     col: usize,
 ) -> Diagnostic {
-    Diagnostic::error(
-        E073,
-        &model.config.name,
-        format!(
-            "cannot check the call to `{name}` on DuckDB: the seed file `{}` could not be \
-             read ({}), so Rocky cannot tell whether it creates `{name}`",
-            seed.path, seed.error
+    let (message, suggestion) = match seed.kind {
+        UnreadableKind::SeedFile => (
+            format!(
+                "cannot check the call to `{name}` on DuckDB: the seed file `{}` could not be \
+                 read ({}), so Rocky cannot tell whether it creates `{name}`",
+                seed.path, seed.error
+            ),
+            format!(
+                "make `{}` readable (or remove it), then compile again",
+                seed.path
+            ),
         ),
-    )
-    .with_suggestion(format!(
-        "make `{}` readable (or remove it), then compile again",
-        seed.path
-    ))
-    .with_span(SourceSpan {
-        file: file.to_string(),
-        line,
-        col,
-    })
+        UnreadableKind::Database => (
+            format!(
+                "cannot check the call to `{name}` on DuckDB: the DuckDB database `{}` could \
+                 not be opened ({}), so Rocky cannot tell whether it holds a macro named \
+                 `{name}`",
+                seed.path, seed.error
+            ),
+            format!(
+                "compile again when `{}` can be opened: another process (a running \
+                 `rocky run`, for example) may hold it. Or call the macro schema-qualified \
+                 (`main.{name}(...)`), which Rocky does not check",
+                seed.path
+            ),
+        ),
+    };
+    Diagnostic::error(E073, &model.config.name, message)
+        .with_suggestion(suggestion)
+        .with_span(SourceSpan {
+            file: file.to_string(),
+            line,
+            col,
+        })
 }
 
 /// E073: `CASE` or `COALESCE` branches E070 would refuse, in a project whose
@@ -1075,9 +1135,11 @@ fn count_diagnostic(
     };
     diagnostic
         .with_suggestion(format!(
-            "pass the number of arguments `{name}` takes. If `{name}` is a macro created \
-             outside Rocky, call it schema-qualified (`main.{name}(...)`), which Rocky does not \
-             check"
+            "pass the number of arguments `{name}` takes. A macro named `{name}` in the \
+             project's `data/seed.sql` is not checked. Nor is one in the `main` schema \
+             of a DuckDB adapter's database file, except by `rocky ci` and `rocky test`, which run the models in \
+             memory. If `{name}` is a macro created elsewhere, call it schema-qualified \
+             (`main.{name}(...)`), which Rocky does not check"
         ))
         .with_span(SourceSpan {
             file: file.to_string(),
@@ -1631,6 +1693,7 @@ mod tests {
             unreadable: vec![UnreadableSeed {
                 path: "proj/data/seed.sql".to_string(),
                 error: "stream did not contain valid UTF-8".to_string(),
+                kind: UnreadableKind::SeedFile,
             }],
             ..Default::default()
         };

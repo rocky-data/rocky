@@ -1,5 +1,5 @@
 /**
- * The shell's client router: seven lanes under `/ui/`, each with optional
+ * The shell's client router: eight lanes under `/ui/`, each with optional
  * sub-routes (`/ui/governor/scorecard`). The server answers the shell for
  * every `/ui/*` path (U2-P1), so a deep link loads; in the page, a route
  * change is a `pushState`, not a reload. The sidebar's thirteen areas sit on
@@ -10,9 +10,9 @@ import { useEffect, useState } from "react";
 
 export const UI_BASE = "/ui";
 
-export type Lane = "estate" | "review" | "governor" | "catalog" | "runs" | "quality" | "settings";
+export type Lane = "estate" | "review" | "governor" | "catalog" | "runs" | "quality" | "settings" | "scheduler";
 
-const LANES: readonly Lane[] = ["estate", "review", "governor", "catalog", "runs", "quality", "settings"];
+const LANES: readonly Lane[] = ["estate", "review", "governor", "catalog", "runs", "quality", "settings", "scheduler"];
 
 /** The segments after `/ui`, empty for the shell's root. */
 export function segmentsFromPath(pathname: string): string[] {

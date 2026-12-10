@@ -35,6 +35,7 @@ describe("AREAS", () => {
       governance: "/ui/governor/scorecard",
       policies: "/ui/governor/policies",
       settings: "/ui/settings",
+      scheduler: "/ui/scheduler",
     });
   });
 
@@ -75,6 +76,7 @@ describe("areaFromPath", () => {
     ["/ui/quality/freshness", "quality"],
     ["/ui/settings", "settings"],
     ["/ui/settings/alerts", "settings"],
+    ["/ui/scheduler", "scheduler"],
     // A bare governor path opens the brief, so it is Inbox, not Oversight.
     ["/ui/governor", "needs-you"],
     ["/ui/governor/brief", "needs-you"],

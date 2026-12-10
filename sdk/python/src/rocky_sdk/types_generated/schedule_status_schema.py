@@ -194,7 +194,11 @@ class ScheduleStatusCounts(BaseModel):
     """
     overdue: conint(ge=0)
     """
-    How many have a `next_fire_at` in the past (overdue).
+    How many have a `next_fire_at` in the past (overdue). A paused pipeline is not counted: it is held, not late.
+    """
+    paused: conint(ge=0)
+    """
+    How many are paused at runtime (`paused`).
     """
     scheduled: conint(ge=0)
     """
@@ -510,6 +514,12 @@ class SchedulePipelineStatus(BaseModel):
     When the cron is next expected to fire.
 
     **A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.
+
+    A paused pipeline (`paused`) does not fire at this instant. The value is the occurrence that becomes due when it is resumed, subject to `catchup`.
+    """
+    paused: bool
+    """
+    True when the pipeline is paused at runtime by `rocky state schedule pause`. A paused pipeline does not fire until `rocky state schedule resume`, whatever its triggers say. False when no state store exists yet: no pause was ever recorded.
     """
     pipeline: str
     """

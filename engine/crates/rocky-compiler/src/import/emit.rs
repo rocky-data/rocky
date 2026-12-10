@@ -1759,6 +1759,7 @@ mod tests {
             name: "stamps_order_key".into(),
             description: Some("order key stamped via md5".into()),
             given: vec![TestFixture {
+                types: Default::default(),
                 model_ref: "int_orders".into(),
                 rows: vec![serde_json::json!({ "order_id": 1001, "customer_id": 50 })],
             }],
@@ -1820,6 +1821,7 @@ mod tests {
             name: "null_handling".into(),
             description: None,
             given: vec![TestFixture {
+                types: Default::default(),
                 model_ref: "u".into(),
                 // `note` set in row 1, null in row 2 (the union/mixed case).
                 rows: vec![
@@ -1868,6 +1870,7 @@ mod tests {
             name: "t".into(),
             description: None,
             given: vec![TestFixture {
+                types: Default::default(),
                 model_ref: "u".into(),
                 rows: vec![serde_json::json!({ "id": 1, "name": "a", "flag": false })],
             }],
