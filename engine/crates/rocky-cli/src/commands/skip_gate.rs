@@ -265,9 +265,9 @@ impl<'a> SkipGate<'a> {
     /// the freshly-computed signatures to persist on success).
     ///
     /// Always computes the current `skip_hash` + upstream signatures so the
-    /// `Build` path can persist them; the work is cheap (one hash, one
-    /// `SELECT MAX`/`COUNT` per raw source) and only runs when the gate is
-    /// active.
+    /// `Build` path can persist them. The work is one hash, plus per raw
+    /// source a `SELECT MAX`/`COUNT` and one change-marker metadata query
+    /// (no per-run cache). It only runs when the gate is active.
     pub(crate) async fn evaluate(
         &self,
         model: &rocky_core::models::Model,
@@ -738,22 +738,27 @@ fn change_marker_vetoes(prev: Option<&str>, cur: Option<&str>) -> bool {
 /// The adapter's change marker for a raw-source read, or `None`.
 ///
 /// Probed only for an exact `catalog.schema.table` name whose every part is a
-/// plain identifier. A shorter name resolves against the session's default
-/// catalog, and filling one in could probe a different table; a quoted name
-/// keeps its quote characters. Either way there is no marker, and the veto
-/// does not apply. A probe error is `None` too, logged as a warning: with a
+/// plain identifier, except that on BigQuery the catalog may be a
+/// backtick-quoted GCP project ID (see [`plain_three_part_ref`]). A shorter name resolves against
+/// the session's default catalog, and filling one in could probe a different
+/// table; any other quoted name keeps its quote characters. Either way there
+/// is no marker, and the veto does not apply. A probe error is `None` too, logged as a warning: with a
 /// marker in the baseline, that one-sided reading forces a build. A probe that
 /// fails on every run leaves `None` on both sides, so the old rules decide
 /// alone; the warning is the only sign of that.
 async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) -> Option<String> {
-    let table = plain_three_part_ref(table_ref)?;
-    match warehouse.source_change_marker(&table).await {
+    // The backtick-quoted project form is a BigQuery rule. On another
+    // warehouse (Databricks also quotes with backticks) it would give a
+    // marker by the GCP project-ID pattern, which means nothing there.
+    let allow_backtick_project = warehouse.dialect().name() == "bigquery";
+    let table = plain_three_part_ref(table_ref, allow_backtick_project)?;
+    match warehouse.skip_gate_change_marker(&table).await {
         Ok(marker) => marker,
         Err(e) => {
             tracing::warn!(
                 table = %table_ref,
                 error = %e,
-                "source_change_marker failed; the skip gate checks this source without a change marker"
+                "skip_gate_change_marker failed; the skip gate checks this source without a change marker"
             );
             None
         }
@@ -762,12 +767,31 @@ async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) 
 
 /// Split `catalog.schema.table` into a [`rocky_ir::TableRef`], or `None`
 /// unless there are exactly three parts and each is a valid identifier.
-fn plain_three_part_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+///
+/// With `allow_backtick_project` (BigQuery only), one quoted form is
+/// accepted: a catalog in backticks whose content is a GCP project ID, such
+/// as `` `my-project`.raw.orders ``. A BigQuery project with a hyphen must be
+/// quoted to parse, so without this a typical BigQuery source never gets a
+/// marker. The backticks are removed. Inside backticks the name is taken as
+/// written, and a project ID has only lowercase letters, digits and hyphens,
+/// so the probe names the same table.
+fn plain_three_part_ref(
+    table_ref: &str,
+    allow_backtick_project: bool,
+) -> Option<rocky_ir::TableRef> {
     let parts: Vec<&str> = table_ref.split('.').collect();
     let [catalog, schema, table] = parts.as_slice() else {
         return None;
     };
-    for part in [catalog, schema, table] {
+    let catalog = match catalog
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .filter(|_| allow_backtick_project)
+    {
+        Some(project) => rocky_sql::validation::validate_gcp_project_id(project).ok()?,
+        None => rocky_sql::validation::validate_identifier(catalog).ok()?,
+    };
+    for part in [schema, table] {
         rocky_sql::validation::validate_identifier(part).ok()?;
     }
     Some(rocky_ir::TableRef {
@@ -1329,6 +1353,13 @@ mod tests {
 
         async fn source_change_marker(
             &self,
+            _table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            panic!("the skip gate must read skip_gate_change_marker, not the prune marker");
+        }
+
+        async fn skip_gate_change_marker(
+            &self,
             table: &rocky_ir::TableRef,
         ) -> rocky_core::traits::AdapterResult<Option<String>> {
             self.probed.lock().unwrap().push(table.full_name());
@@ -1472,11 +1503,13 @@ mod tests {
 
     #[test]
     fn plain_three_part_ref_accepts_only_three_plain_identifiers() {
-        let t = plain_three_part_ref("c.raw.orders").unwrap();
-        assert_eq!(
-            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
-            ("c", "raw", "orders")
-        );
+        for allow in [false, true] {
+            let t = plain_three_part_ref("c.raw.orders", allow).unwrap();
+            assert_eq!(
+                (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+                ("c", "raw", "orders")
+            );
+        }
         for bad in [
             "orders",
             "raw.orders",
@@ -1485,8 +1518,101 @@ mod tests {
             "\"C\".raw.orders",
             "c..orders",
             "c.raw.or-ders",
+            "my-project.raw.orders",
+            "`my-project.raw.orders`",
+            "`my-project`.`raw`.orders",
+            "`My-Project`.raw.orders",
+            "`my-project`.raw.or-ders",
+            "`a`.raw.orders",
+            "`c.raw.orders",
         ] {
-            assert!(plain_three_part_ref(bad).is_none(), "{bad}");
+            assert!(plain_three_part_ref(bad, true).is_none(), "{bad}");
+            assert!(plain_three_part_ref(bad, false).is_none(), "{bad}");
+        }
+    }
+
+    /// A BigQuery project with a hyphen must be backtick-quoted to parse.
+    /// The gate still probes it, without the backticks (#2895).
+    #[test]
+    fn plain_three_part_ref_accepts_a_quoted_gcp_project() {
+        let t = plain_three_part_ref("`my-project-1`.raw.orders", true).unwrap();
+        assert_eq!(
+            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
+            ("my-project-1", "raw", "orders")
+        );
+        // The name the lineage walk produces for that spelling, so the test
+        // above covers what the gate actually sees.
+        let lineage =
+            rocky_sql::lineage::extract_lineage("SELECT id FROM `my-project-1`.raw.orders")
+                .unwrap();
+        let names: Vec<&str> = lineage
+            .source_tables
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["`my-project-1`.raw.orders"]);
+        // Off BigQuery the quoted form is refused.
+        assert!(plain_three_part_ref("`my-project-1`.raw.orders", false).is_none());
+    }
+
+    /// The trait default hands the gate the prune marker, so an adapter that
+    /// has only `source_change_marker` (Databricks) keeps its veto.
+    #[tokio::test]
+    async fn skip_gate_change_marker_defaults_to_the_prune_marker() {
+        let wh = PruneOnly(crate::testing::RecordingDialect);
+        let marker = query_change_marker(&wh, "c.raw.orders").await;
+        assert_eq!(marker.as_deref(), Some("m:c.raw.orders"));
+    }
+
+    /// The backtick-quoted project form gets a marker on BigQuery only. On
+    /// Databricks, which also quotes with backticks, a hyphenated catalog
+    /// keeps no marker, as before #2895.
+    #[tokio::test]
+    async fn backtick_project_gets_a_marker_only_on_bigquery() {
+        let quoted = "`prod-analytics`.raw.orders";
+        let databricks = PruneOnly(rocky_databricks::dialect::DatabricksSqlDialect);
+        assert_eq!(query_change_marker(&databricks, quoted).await, None);
+        // A plain name still gets one on Databricks.
+        assert_eq!(
+            query_change_marker(&databricks, "c.raw.orders")
+                .await
+                .as_deref(),
+            Some("m:c.raw.orders")
+        );
+        let bigquery = PruneOnly(rocky_bigquery::dialect::BigQueryDialect);
+        assert_eq!(
+            query_change_marker(&bigquery, quoted).await.as_deref(),
+            Some("m:prod-analytics.raw.orders")
+        );
+    }
+
+    /// An adapter with only `source_change_marker`, under any dialect.
+    struct PruneOnly<D>(D);
+    #[async_trait::async_trait]
+    impl<D: rocky_core::traits::SqlDialect + 'static> WarehouseAdapter for PruneOnly<D> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.0
+        }
+        async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+            Ok(())
+        }
+        async fn execute_query(
+            &self,
+            _: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            unreachable!()
+        }
+        async fn describe_table(
+            &self,
+            _: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ir::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn source_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            Ok(Some(format!("m:{}", table.full_name())))
         }
     }
 
