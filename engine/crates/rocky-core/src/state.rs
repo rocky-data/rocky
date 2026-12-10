@@ -3188,12 +3188,13 @@ pub struct UpstreamSig {
     #[serde(default)]
     pub row_count: Option<u64>,
     /// The adapter's opaque per-table change marker
-    /// ([`crate::traits::WarehouseAdapter::source_change_marker`]) for the
+    /// ([`crate::traits::WarehouseAdapter::skip_gate_change_marker`]) for the
     /// upstream, compared only for equality. The skip gate uses it as a veto:
     /// a marker that moved, or one present on only one side, means changed.
     /// An equal marker alone never proves the upstream unchanged. `None` when
     /// the adapter has no marker, the probe failed, or the upstream name is
-    /// not a plain `catalog.schema.table`. Omitted when `None`, so a record
+    /// not `catalog.schema.table` with plain parts (on BigQuery, a
+    /// backtick-quoted GCP project ID is accepted as the catalog). Omitted when `None`, so a record
     /// without it is byte-identical to an older one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_marker: Option<String>,
