@@ -23,6 +23,10 @@ export interface StateOutput {
   [k: string]: unknown;
 }
 export interface WatermarkEntry {
+  /**
+   * An earlier copy applied, or may have applied, rows past `last_value` without storing a new watermark. The next incremental run refuses the table. Omitted when false.
+   */
+  append_unconfirmed?: boolean;
   last_value: string;
   table: string;
   updated_at: string;
