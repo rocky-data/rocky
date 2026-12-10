@@ -685,6 +685,15 @@ impl StateAuthority {
     }
 }
 
+/// What [`RemoteStateSession::finalize_reporting`] left undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalUpload {
+    /// Uploaded, or no upload was owed (local backend, suppressed upload).
+    NothingOwed,
+    /// The upload failed and `on_upload_failure = "skip"` swallowed it.
+    SkippedAfterFailure,
+}
+
 /// How [`RemoteStateSession::finalize`] treats a failed terminal upload.
 ///
 /// The split is by governance class, not by backend: a governed run's terminal
@@ -2398,7 +2407,19 @@ impl RemoteStateSession {
     ///
     /// Propagates the upload failure per the durability policy above. The
     /// session counts as consumed either way (no Drop tripwire).
-    pub async fn finalize(mut self) -> Result<(), StateSyncError> {
+    pub async fn finalize(self) -> Result<(), StateSyncError> {
+        self.finalize_reporting().await.map(|_| ())
+    }
+
+    /// [`finalize`][Self::finalize], but says whether `on_upload_failure =
+    /// "skip"` swallowed a failed upload. Both are `Ok`, so a caller that
+    /// still owes rows to the remote cannot tell them apart without this
+    /// (#2942).
+    ///
+    /// # Errors
+    ///
+    /// As [`finalize`][Self::finalize].
+    pub async fn finalize_reporting(mut self) -> Result<TerminalUpload, StateSyncError> {
         self.stop_periodic().await;
         // Deliberately consumed even when the upload below fails: the caller
         // made the terminal decision and handles the Err; the tripwire exists
@@ -2411,16 +2432,30 @@ impl RemoteStateSession {
                 outcome = "suppressed",
                 "skipping end-of-run state upload"
             );
-            return breach_marker_suppressed(&self.cfg, breach_bits, reason);
+            breach_marker_suppressed(&self.cfg, breach_bits, reason)?;
+            return Ok(TerminalUpload::NothingOwed);
         }
-        terminal_upload(
+        // Upload fail-closed to see the failure, then apply the configured
+        // mode here. A durable session keeps the error.
+        let durability = breach_durability(self.durability, breach_bits);
+        let Err(error) = terminal_upload(
             &self.cfg,
-            breach_durability(self.durability, breach_bits),
+            FinalizeDurability::Durable,
             &self.state_path,
             self.base.as_ref(),
             self.replicate_schema_cache,
         )
         .await
+        else {
+            return Ok(TerminalUpload::NothingOwed);
+        };
+        match durability {
+            FinalizeDurability::Durable => Err(error),
+            FinalizeDurability::ConfigDefault => {
+                apply_upload_failure_policy(&self.cfg, Err(error))?;
+                Ok(TerminalUpload::SkippedAfterFailure)
+            }
+        }
     }
 
     /// Consumption for error/interrupted exits: stops (aborts + joins) the

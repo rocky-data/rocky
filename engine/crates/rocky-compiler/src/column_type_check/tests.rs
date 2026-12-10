@@ -487,6 +487,7 @@ fn a_seed_that_changes_the_session_is_not_an_error() {
         .push(crate::function_check::UnreadableSeed {
             path: "data/seed.sql".into(),
             error: "no".into(),
+            kind: crate::function_check::UnreadableKind::SeedFile,
         });
     assert_eq!(codes(&setup.run()), ["W069"]);
 }
@@ -546,6 +547,7 @@ fn another_dialect_and_the_projects_own_functions_are_not_judged() {
         .push(crate::function_check::UnreadableSeed {
             path: "data/seed.sql".into(),
             error: "no".into(),
+            kind: crate::function_check::UnreadableKind::SeedFile,
         });
     assert_eq!(codes(&setup.run()), ["E073"]);
     // E042 judges its own aggregates, and E068 a wrong argument count.
@@ -897,6 +899,7 @@ fn an_unreadable_seed_turns_e069_and_e070_into_e073() {
             .push(crate::function_check::UnreadableSeed {
                 path: "data/seed.sql".into(),
                 error: "not valid UTF-8".into(),
+                kind: crate::function_check::UnreadableKind::SeedFile,
             });
     };
     let untrusted = SourceSchemaOrigin::Cache {
@@ -952,5 +955,43 @@ fn an_unreadable_seed_turns_e069_and_e070_into_e073() {
         let mut setup = Setup::new(&cte);
         unreadable(&mut setup);
         assert_eq!(codes(&setup.run()), [format!("W{code}")], "{cte}");
+    }
+}
+
+/// A DuckDB adapter's database file that could not be opened (#2751) may
+/// hold a macro, so it turns an E069 into E073. It does not change the
+/// DuckDB session, so an E070 stays an E070.
+#[test]
+fn an_unopenable_database_turns_e069_but_not_e070_into_e073() {
+    let unopenable = |setup: &mut Setup| {
+        setup
+            .seeds
+            .unreadable
+            .push(crate::function_check::UnreadableSeed {
+                path: "warehouse.duckdb".into(),
+                error: "Could not set lock on file".into(),
+                kind: crate::function_check::UnreadableKind::Database,
+            });
+    };
+    let sql = "SELECT lower(qty) AS x FROM raw.orders";
+    let mut setup = Setup::new(sql);
+    unopenable(&mut setup);
+    let found = setup.run();
+    assert_eq!(codes(&found), ["E073"]);
+    assert!(
+        found[0]
+            .message
+            .contains("DuckDB database `warehouse.duckdb`")
+            && found[0].message.contains("could not be opened"),
+        "{}",
+        found[0].message
+    );
+    for sql in [
+        "SELECT coalesce(qty, status) AS x FROM raw.orders",
+        "SELECT CASE WHEN qty > 1 THEN qty ELSE status END AS x FROM raw.orders",
+    ] {
+        let mut setup = Setup::new(sql);
+        unopenable(&mut setup);
+        assert_eq!(codes(&setup.run()), ["E070"], "{sql}");
     }
 }

@@ -606,7 +606,7 @@ impl Check<'_, '_> {
             return;
         };
         let bound = self.is_bound(at);
-        if let Some(seed) = self.unreadable_seed(bound, proven.origin.current) {
+        if let Some(seed) = self.unreadable_seed(bound, proven.origin.current, false) {
             // The call may be a macro of the seed that could not be read.
             let file = self.model.file_path.display().to_string();
             let (line, col) = self.position(at);
@@ -677,7 +677,7 @@ impl Check<'_, '_> {
             + seed_hint(a.origin.seed || b.origin.seed);
         let current = columns.iter().all(|(_, p)| p.origin.current);
         let bound = self.is_bound(at);
-        if let Some(seed) = self.unreadable_seed(bound, current) {
+        if let Some(seed) = self.unreadable_seed(bound, current, true) {
             // The seed that could not be read may change the DuckDB session.
             let file = self.model.file_path.display().to_string();
             let (line, col) = self.position(at);
@@ -693,14 +693,22 @@ impl Check<'_, '_> {
     /// The seed that could not be read, when E069 or E070 would be an error
     /// at this place. Rocky cannot tell what that seed creates or whether it
     /// changes the DuckDB session, so the check fails closed with E073
-    /// (#2753, #2906). A warning stays a warning.
+    /// (#2753, #2906). A warning stays a warning. `session` is true for
+    /// E070, which only a seed file can change: a DuckDB adapter's database
+    /// file that could not be opened (#2751) may hold a macro, but it does
+    /// not change the session.
     fn unreadable_seed(
         &self,
         bound: bool,
         current: bool,
+        session: bool,
     ) -> Option<&crate::function_check::UnreadableSeed> {
         if bound && current && self.seeds.session_change.is_none() {
-            self.seeds.unreadable.first()
+            if session {
+                self.seeds.unreadable_session()
+            } else {
+                self.seeds.unreadable_names()
+            }
         } else {
             None
         }
