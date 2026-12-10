@@ -38,6 +38,12 @@ These three ADRs were authored under adversarial review (Codex, 10 findings disp
 |---|---|---|
 | [`ADR-TYPES.md`](ADR-TYPES.md) | Accepted (ratified 2026-10-08; amended 2026-10-16) | RD-010 (decimal arithmetic, literal typing, digit validation), the inference half of RD-028. Defines the sound-bound rule, `Unknown` in inference, nullability rules, cross-dialect mapping classes, and inference versioning. Decides the unmerged WP-03 decimal branch (Open question F). |
 
+## #2758 — Local unit tests for non-DuckDB targets (design gate)
+
+| ADR | Status | Closes |
+|---|---|---|
+| [`ADR-LOCAL-EQUIVALENCE.md`](ADR-LOCAL-EQUIVALENCE.md) | Proposed | The design half of #2758. Defines when a DuckDB unit-test verdict may stand for another warehouse: a fail-closed gate, typed fixtures and a differential suite. |
+
 ## A-09 / open storage — Table replace (design gate)
 
 | ADR | Status | Closes |

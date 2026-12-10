@@ -6852,14 +6852,14 @@
         "description": "How a pipeline's cron compares with its latest start.\n\nChecked in this order; the first that applies wins.",
         "oneOf": [
           {
-            "description": "The schedule is disabled or cannot be resolved, so the scheduler never starts the pipeline: neither its cron nor its `after` trigger will meet the deadline. `warning` says so.",
+            "description": "The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it: neither its cron nor its `after` trigger will meet the deadline. `warning` says which. A pause is reported here even when a slot is already overdue.",
             "enum": [
               "disabled"
             ],
             "type": "string"
           },
           {
-            "description": "`next_fire_at` is earlier than `now`: a cron slot was missed and has not run. The same strict test as `counts.overdue`, but a paused pipeline is reported here too: it will not start in time either. Reported whether or not the latest start is known. `warning` says so. When `at` is known and `now` is later than it, `cron_too_late` is `true` too.",
+            "description": "`next_fire_at` is earlier than `now`: a cron slot was missed and has not run. The same strict test as `counts.overdue`. Reported whether or not the latest start is known. `warning` says so. When `at` is known and `now` is later than it, `cron_too_late` is `true` too.",
             "enum": [
               "overdue"
             ],
@@ -29041,6 +29041,10 @@
       },
       "WatermarkEntry": {
         "properties": {
+          "append_unconfirmed": {
+            "description": "An earlier copy applied, or may have applied, rows past `last_value` without storing a new watermark. The next incremental run refuses the table. Omitted when false.",
+            "type": "boolean"
+          },
           "last_value": {
             "format": "date-time",
             "type": "string"
