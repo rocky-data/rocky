@@ -1314,7 +1314,8 @@ impl KnownSchema<'_> {
 /// absent from a schema Rocky knows.
 ///
 /// A schema is known when at least one source schema with a recorded origin
-/// lives in it. The check never fires for a schema Rocky knows nothing about,
+/// lives in it. Its table list holds every source schema in it, with or
+/// without an origin. The check never fires for a schema Rocky knows nothing about,
 /// for a schema that a model of this project writes to (the project adds
 /// tables Rocky has no source schema for), for a table a model writes, or for
 /// a one-part or three-part name. A `WITH`-bound name is never a read.
@@ -1331,11 +1332,12 @@ pub fn check_source_table_refs(
     if provenance.origins.is_empty() {
         return Vec::new();
     }
+    // Every `<schema>.<table>` key is a table Rocky holds a schema for, so it
+    // goes in the table list with or without an origin. A key with no origin
+    // (a cache entry under two catalogs, #2954) is not a missing table. Only
+    // keys with an origin make a schema known and decide its completeness.
     let mut schemas: HashMap<String, KnownSchema<'_>> = HashMap::new();
     for key in source_schemas.keys() {
-        let Some(origin) = provenance.origins.get(key) else {
-            continue;
-        };
         let Some((schema, table)) = key.split_once('.') else {
             continue;
         };
@@ -1351,8 +1353,11 @@ pub fn check_source_table_refs(
             });
         entry.tables.insert(table.to_lowercase());
         entry.display_tables.push(table);
-        entry.origins.push(origin);
+        if let Some(origin) = provenance.origins.get(key) {
+            entry.origins.push(origin);
+        }
     }
+    schemas.retain(|_, schema| !schema.origins.is_empty());
     if schemas.is_empty() {
         return Vec::new();
     }
@@ -1497,7 +1502,7 @@ fn read_span(model: &rocky_core::models::Model, read: &str) -> Option<SourceSpan
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::diagnostic::Severity;
     use crate::types::RockyType;
@@ -1530,7 +1535,7 @@ mod tests {
         ])
     }
 
-    fn model(name: &str, sql: &str) -> Model {
+    pub(crate) fn model(name: &str, sql: &str) -> Model {
         Model {
             drop_existing_kind: None,
             config: ModelConfig {
@@ -2094,6 +2099,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A key with no origin (the loader drops the origin of a cache entry
+    /// held under two catalogs, #2954) is still a table Rocky holds a schema
+    /// for, so a read of it is never "missing". It does not make the schema
+    /// known on its own.
+    #[test]
+    fn a_table_with_no_origin_is_present_but_does_not_make_its_schema_known() {
+        let schemas = schemas();
+        let cached = SourceSchemaOrigin::Cache {
+            cached_at: Utc::now(),
+            trusted: true,
+        };
+        let mut provenance = SourceProvenance::default().with_strict(true);
+        provenance.origins.insert("raw.customers".into(), cached);
+        let m = [model("m", "SELECT order_id FROM raw.orders")];
+        let diagnostics = check_source_table_refs(&m, &schemas, &provenance);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        // A schema whose every key lacks an origin stays unknown.
+        let mut other = schemas.clone();
+        other.insert("stage.items".into(), vec![col("id")]);
+        let m = [model("m", "SELECT * FROM stage.missing")];
+        let diagnostics = check_source_table_refs(&m, &other, &provenance);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

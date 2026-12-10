@@ -60,7 +60,7 @@ function resultNotes(job: JobStatus): { notes: string[]; notEnforced: boolean } 
  * never a bare "done" over them. Only "NOT enforced" is a warning; any other
  * note is shown as the engine wrote it.
  */
-function FreezeJobLine({ label, view, cancel }: { label: string; view: JobView; cancel: JobCancel }) {
+export function FreezeJobLine({ label, view, cancel }: { label: string; view: JobView; cancel: JobCancel }) {
   if (view.kind !== "done" || view.job.state !== "succeeded") {
     return <JobLine label={label} view={view} cancel={cancel} />;
   }

@@ -29,6 +29,9 @@ struct Catalog {
     blind: Mutex<Vec<String>>,
     /// Probing one of these tables fails with a retryable error.
     flaky: Mutex<Vec<String>>,
+    /// A statement starting with one of these runs, then fails: its answer
+    /// is lost.
+    lose_answer: Mutex<Vec<String>>,
 }
 
 impl Catalog {
@@ -45,6 +48,7 @@ impl Catalog {
             fail: Mutex::new(Vec::new()),
             blind: Mutex::new(Vec::new()),
             flaky: Mutex::new(Vec::new()),
+            lose_answer: Mutex::new(Vec::new()),
         }
     }
     fn fail_on(&self, prefix: String) {
@@ -77,17 +81,9 @@ fn err(msg: impl Into<String>) -> AdapterError {
     AdapterError::msg(msg.into())
 }
 
-#[async_trait]
-impl WarehouseAdapter for Catalog {
-    fn dialect(&self) -> &dyn SqlDialect {
-        &self.dialect
-    }
-
-    async fn execute_statement(&self, sql: &str) -> AdapterResult<()> {
-        self.log.lock().unwrap().push(sql.to_string());
-        if self.fail.lock().unwrap().iter().any(|p| sql.starts_with(p)) {
-            return Err(err(format!("scripted failure: {sql}")));
-        }
+impl Catalog {
+    /// Runs `sql` against the scripted tables.
+    fn apply(&self, sql: &str) -> AdapterResult<()> {
         let mut tables = self.tables.lock().unwrap();
         if let Some(rest) = sql.strip_prefix("CREATE TABLE ") {
             let (name, _) = rest.split_once(" AS").ok_or_else(|| err("bad CTAS"))?;
@@ -124,6 +120,31 @@ impl WarehouseAdapter for Catalog {
             return Ok(());
         }
         Err(err(format!("unscripted statement: {sql}")))
+    }
+}
+
+#[async_trait]
+impl WarehouseAdapter for Catalog {
+    fn dialect(&self) -> &dyn SqlDialect {
+        &self.dialect
+    }
+
+    async fn execute_statement(&self, sql: &str) -> AdapterResult<()> {
+        self.log.lock().unwrap().push(sql.to_string());
+        if self.fail.lock().unwrap().iter().any(|p| sql.starts_with(p)) {
+            return Err(err(format!("scripted failure: {sql}")));
+        }
+        let lose = self
+            .lose_answer
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| sql.starts_with(p));
+        let result = self.apply(sql);
+        if lose && result.is_ok() {
+            return Err(err(format!("answer lost: {sql}")));
+        }
+        result
     }
 
     async fn execute_query(&self, _sql: &str) -> AdapterResult<QueryResult> {
@@ -289,6 +310,37 @@ async fn a_failed_rollback_names_the_rename_that_restores_the_table() {
         .unwrap();
     assert!(recovered.is_some());
     assert_eq!(wh.table("orders").as_deref(), Some("old"));
+}
+
+/// #2889: the final rename is applied, but its answer is lost. The rollback
+/// rename then fails because the target exists. The target holds the new
+/// table, the backup the old one, and the error must not say the target is
+/// missing. The next run's recovery leaves both alone: the target exists.
+#[tokio::test]
+async fn a_lost_final_rename_answer_leaves_the_new_table_under_the_target() {
+    let wh = Catalog::new(&[("orders", "old")]);
+    wh.lose_answer
+        .lock()
+        .unwrap()
+        .push(format!("ALTER TABLE {} RENAME", fq("orders__rocky_stage")));
+    let e = swap().execute(&wh).await.unwrap_err();
+    let ReplaceError::RestoreFailed { restore_error, .. } = &e else {
+        panic!("expected RestoreFailed, got {e}");
+    };
+    assert!(restore_error.contains("already exists"), "{restore_error}");
+    assert_eq!(wh.table("orders").as_deref(), Some("new"));
+    assert_eq!(wh.table("orders__rocky_old").as_deref(), Some("old"));
+    let msg = e.to_string();
+    assert!(!msg.contains("does not exist."), "{msg}");
+    assert!(
+        msg.contains("Rocky does not know which of the two renames were applied"),
+        "{msg}"
+    );
+    let recovered = recover_interrupted_swap(&wh, &tref("orders"))
+        .await
+        .unwrap();
+    assert!(recovered.is_none());
+    assert_eq!(wh.table("orders").as_deref(), Some("new"));
 }
 
 #[tokio::test]

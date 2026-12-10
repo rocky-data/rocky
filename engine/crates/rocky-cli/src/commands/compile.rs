@@ -939,7 +939,8 @@ fn apply_adapter_gates(result: &mut compile::CompileResult, targets: &ModelTarge
 
 /// Aggregate-argument and comparison-operand checks (E042/W042, E043/W043),
 /// calls to functions the target warehouse does not have (E057, W057), and
-/// DuckDB calls with an argument count DuckDB refuses (E068, W068).
+/// DuckDB calls with an argument count DuckDB refuses (E068, W068) or a
+/// source column of a type it refuses (E069, W069, E070, W070).
 /// These judge against the warehouse that will run the SQL, so they need a
 /// dialect the compiler core does not carry; see `operand_target_for` for
 /// the precedence. `project_root` is where the project's `data/seed.sql`
@@ -969,7 +970,10 @@ fn apply_operand_gates(
                     .names
                     .extend(rocky_compiler::function_check::seed_function_names_in_text(
                         &sql,
-                    ))
+                    ));
+                seeds.session_change = seeds
+                    .session_change
+                    .or_else(|| rocky_compiler::function_check::seed_session_change_in_text(&sql));
             }
             // The file is there but does not read: its names are unknown.
             // Fail closed (#2753): a DuckDB call the check would refuse may
@@ -1016,6 +1020,16 @@ fn apply_operand_gates(
             written_for,
         ),
     );
+    // DuckDB calls and branch lists it refuses for a source column's type.
+    operand_diags.extend(rocky_compiler::column_type_check::check_column_types(
+        &result.project.models,
+        &result.type_check.typed_models,
+        &result.source_provenance,
+        result.semantic_graph.functions(),
+        &seeds,
+        &target_for,
+        written_for,
+    ));
     if operand_diags.iter().any(|d| d.severity == Severity::Error) {
         result.has_errors = true;
     }
@@ -1559,11 +1573,41 @@ pub fn compile_output(
     with_seed: bool,
     cache_ttl_override: Option<u64>,
 ) -> Result<CompileOutput> {
-    let (output, _text_data) = compile_inner(
+    compile_output_scoped(
         config_path,
         state_path,
         models_dir,
         ModelScope::Dir,
+        contracts_dir,
+        model_filter,
+        do_expand_macros,
+        target_dialect,
+        with_seed,
+        cache_ttl_override,
+    )
+}
+
+/// [`compile_output`] with a [`ModelScope`]: `GET /api/v1/compile` passes
+/// [`ModelScope::WholeProject`] when no `--models` was named, so it reads the
+/// same models the server compiled and the lint route reads.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_output_scoped(
+    config_path: Option<&Path>,
+    state_path: &Path,
+    models_dir: &Path,
+    scope: ModelScope,
+    contracts_dir: Option<&Path>,
+    model_filter: Option<&str>,
+    do_expand_macros: bool,
+    target_dialect: Option<Dialect>,
+    with_seed: bool,
+    cache_ttl_override: Option<u64>,
+) -> Result<CompileOutput> {
+    let (output, _text_data) = compile_inner(
+        config_path,
+        state_path,
+        models_dir,
+        scope,
         contracts_dir,
         model_filter,
         do_expand_macros,
@@ -1589,6 +1633,24 @@ pub fn compile_output(
         // refusal (#2618).
         compile::ParseFailures::RefuseProject,
     )?;
+    let mut output = output;
+    // A whole-project read skips a pipeline whose models folder is missing.
+    // `rocky run` fails on it, so say so as the server's own compile does
+    // (`W014`). A pipeline with `allow_empty_models = true` stays silent.
+    if scope == ModelScope::WholeProject {
+        let config_file_path = config_path.unwrap_or_else(|| Path::new("rocky.toml"));
+        if let Some(project) = rocky_config::load_optional_project_config(config_path)? {
+            let missing =
+                crate::models_loader::missing_transformation_roots(config_file_path, &project)?;
+            output
+                .diagnostics
+                .extend(crate::models_loader::missing_models_dir_diagnostics(
+                    &project,
+                    &missing,
+                    "this compile read none of its models",
+                ));
+        }
+    }
     Ok(output)
 }
 
