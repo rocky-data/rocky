@@ -195,7 +195,7 @@ These calls are never reported:
   does not cover a call to `f`. A seed that may set a search path (`USE`,
   `SET`) still counts every macro it creates.
 - On DuckDB, a function or macro in the `main` schema of the database file
-  of a DuckDB adapter (`[adapter.<name>] path`), except in `rocky ci` and
+  the model runs in (`[adapter.<name>] path`), except in `rocky ci` and
   `rocky test`. See
   [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file).
 
@@ -212,6 +212,13 @@ the `main` schema of that file by `E057`, `E068` or `E069`:
 -- warehouse.duckdb holds: CREATE MACRO lower(a, b) AS a || b;
 SELECT lower(first_name, last_name) AS n FROM customers  -- not E068
 ```
+
+Rocky reads only the files of the adapters that the model's pipelines target.
+A macro in the file of a source adapter, an unused adapter or another
+pipeline's adapter does not skip the check. When two pipelines load a model, a
+name is skipped only when both files hold it. A model that no pipeline lists
+by name can run on any pipeline's target, so it needs the macro in each of
+those files.
 
 A macro in another schema of the file is not skipped. `rocky run` sets no
 `search_path`, so a call with no schema does not reach it, and DuckDB
