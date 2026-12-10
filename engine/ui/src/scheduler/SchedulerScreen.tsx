@@ -21,6 +21,8 @@ export const defaultSchedulerLoaders: SchedulerLoaders = {
   spool: () => apiGet<ScheduleSpoolOutput>("schedule/spool"),
 };
 
+/** The engine lists at most this many planned fires per pipeline. */
+const FIRES_CAP = 1440;
 /** How many planned fires a row lists before it only counts the rest. */
 const FIRES_SHOWN = 6;
 
@@ -164,7 +166,7 @@ function Tiles({ status }: { status: ScheduleStatusOutput }) {
   );
 }
 
-const COLUMNS = ["Pipeline", "Cron", "Next fire", "Last attempt", "Failures in a row", "Delivery deadline", "Status"];
+const COLUMNS = ["Pipeline", "Status", "Cron", "Next fire", "Last attempt", "Failures in a row", "Delivery deadline"];
 
 function Pipelines({ status }: { status: ScheduleStatusOutput }) {
   const now = Date.parse(status.now);
@@ -219,6 +221,9 @@ function Row({ pipeline, now }: { pipeline: SchedulePipelineStatus; now: number 
     <tr className={DATA_TABLE.row}>
       <td className={`${DATA_TABLE.td} font-mono`}>{pipeline.pipeline}</td>
       <td className={DATA_TABLE.td}>
+        <span className={`rounded-chip px-2 py-0.5 text-xs font-medium ${TONE_PILL[tone]}`}>{words}</span>
+      </td>
+      <td className={DATA_TABLE.td}>
         {cron ? (
           <>
             <div>{wordsForCron ?? <Missing reason="this expression has no plain wording here" />}</div>
@@ -269,9 +274,6 @@ function Row({ pipeline, now }: { pipeline: SchedulePipelineStatus; now: number 
           </>
         )}
       </td>
-      <td className={DATA_TABLE.td}>
-        <span className={`rounded-chip px-2 py-0.5 text-xs font-medium ${TONE_PILL[tone]}`}>{words}</span>
-      </td>
     </tr>
   );
 }
@@ -304,6 +306,7 @@ function NextDay({ status }: { status: ScheduleStatusOutput }) {
                   {plural(fires.length, "fire", "fires")}:{" "}
                   {fires.slice(0, FIRES_SHOWN).map((at) => formatInstant(at)).join(", ")}
                   {fires.length > FIRES_SHOWN && `, and ${fires.length - FIRES_SHOWN} more`}
+                  {fires.length >= FIRES_CAP && " (the list stops here, before 24 hours may be over)"}
                 </span>
               )}
             </li>

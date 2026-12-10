@@ -9,7 +9,7 @@ sidebar:
 
 ![A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost](/demo-ui-tour.gif)
 
-The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Ten open a screen today:
+The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Eleven open a screen today:
 
 ```
   WORK
@@ -24,11 +24,12 @@ The UI ships inside the release binaries and the container image. A sidebar list
     Data products    each data product, and its history
   GOVERN
     Oversight        agent activity, compliance, trace, audit log
+    Policies         the policy rules and what they allow
   SYSTEM
     Settings         how the server runs, health checks, packages, hooks
 ```
 
-The other three are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
+The other two are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
 
 ## Open the UI
 
