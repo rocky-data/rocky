@@ -557,12 +557,16 @@
           "description": "The latest time this pipeline can start and still meet every product deadline it feeds, directly or through pipelines that run `after` it. Present on each pipeline that has a `delivery`; on each transformation pipeline whose models cannot all be read, whenever any product declares `deliver_by` (then `unknown`, reason `models_unreadable`, with a `warning`: neither config nor run history can show that it builds no deadlined output model); and on every pipeline any of those runs `after`, directly or through others. Absent otherwise. A deadline only derives this value: it never adds an `after` edge and never moves a cron."
         },
         "next_fire_at": {
-          "description": "When the cron is next expected to fire.\n\n**A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.",
+          "description": "When the cron is next expected to fire.\n\n**A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.\n\nA paused pipeline (`paused`) does not fire at this instant. The value is the occurrence that becomes due when it is resumed, subject to `catchup`.",
           "format": "date-time",
           "type": [
             "string",
             "null"
           ]
+        },
+        "paused": {
+          "description": "True when the pipeline is paused at runtime by `rocky state schedule pause`. A paused pipeline does not fire until `rocky state schedule resume`, whatever its triggers say. False when no state store exists yet: no pause was ever recorded.",
+          "type": "boolean"
         },
         "pipeline": {
           "description": "The pipeline name.",
@@ -593,6 +597,7 @@
         "catchup",
         "consecutive_failures",
         "enabled",
+        "paused",
         "pipeline"
       ],
       "type": "object"
@@ -619,7 +624,13 @@
           "type": "integer"
         },
         "overdue": {
-          "description": "How many have a `next_fire_at` in the past (overdue).",
+          "description": "How many have a `next_fire_at` in the past (overdue). A paused pipeline is not counted: it is held, not late.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "paused": {
+          "description": "How many are paused at runtime (`paused`).",
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
@@ -642,6 +653,7 @@
         "enabled",
         "in_flight",
         "overdue",
+        "paused",
         "scheduled",
         "throttled"
       ],
