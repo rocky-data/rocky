@@ -113,6 +113,14 @@ class JobKind13(StrEnum):
     diff = "diff"
 
 
+class JobKind14(StrEnum):
+    """
+    `rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.
+    """
+
+    lineage_diff = "lineage_diff"
+
+
 class JobState1(StrEnum):
     """
     Accepted, not yet started.
@@ -186,6 +194,7 @@ class JobStatus(BaseModel):
         | JobKind11
         | JobKind12
         | JobKind13
+        | JobKind14
     )
     """
     Which operation the job wraps.

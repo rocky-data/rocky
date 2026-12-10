@@ -28,14 +28,18 @@ Without a reachable Docker daemon, `run.sh` only validates and compiles, then ex
 ./run.sh
 ```
 
-`rocky.toml` reads the coordinator URL and auth from env (default URL `http://localhost:8080`):
+`rocky.toml` reads the coordinator URL, user and token from env (default URL `http://localhost:8080`):
 
 ```bash
-TRINO_HOST=http://my-trino:8080 \
+TRINO_HOST=https://my-trino:8443 \
 TRINO_USER=alice \
-TRINO_PASSWORD=secret \
-./run.sh
+TRINO_JWT=<token> \
+rocky -c rocky.toml run
 ```
+
+`run.sh` itself always boots and checks the local container, so use `rocky` directly against your own cluster.
+
+The local container takes a dummy bearer token, because stock Trino refuses a password over plain HTTP (401). To use HTTP Basic against a secured `https://` cluster, replace the `token` line in `rocky.toml` with `password = "${TRINO_PASSWORD}"`.
 
 ## Expected output
 

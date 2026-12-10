@@ -17,7 +17,9 @@
 //! `<schema>.<table>` under different catalogs (a legitimate
 //! multi-pipeline setup), the last one wins — this matches the behaviour
 //! a compiler operating without catalog awareness would see from a live
-//! `batch_describe_schema` call today.
+//! `batch_describe_schema` call today. Such a key gets no
+//! [`SourceSchemaOrigin`], even when one of the entries has expired, so the
+//! cache never proves one of its columns absent (#2954).
 
 use std::collections::{HashMap, HashSet};
 
@@ -71,7 +73,8 @@ pub fn load_source_schemas_from_cache(
 /// written within it is marked `trusted`, which lets the missing-source-column
 /// check refuse (E041) rather than warn (W041). `None` trusts no entry.
 ///
-/// A `<schema>.<table>` written under two catalogs gets no origin at all.
+/// A `<schema>.<table>` written under two catalogs gets no origin at all,
+/// even when one of the two entries has expired.
 /// The map still carries the last entry (for typing, as before), but which
 /// catalog a two-part `FROM <schema>.<table>` reads is the warehouse's
 /// call, so the entry cannot prove a column absent.
@@ -84,18 +87,26 @@ pub fn load_source_schemas_with_provenance_from_cache(
     let entries = state.list_schema_cache()?;
     let mut out: HashMap<String, Vec<TypedColumn>> = HashMap::with_capacity(entries.len());
     let mut provenance = SourceProvenance::default();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
 
     for (key, entry) in entries {
-        if entry.is_expired(now, ttl) {
-            continue;
-        }
         let Some(compiler_key) = strip_catalog_prefix(&key) else {
             // Malformed key ("<catalog>.<schema>.<table>" requires two
             // dots). Skip rather than error — a hand-edited or
             // future-format key shouldn't take down the whole compile.
             continue;
         };
+        // Count the catalog before the expiry check: an expired entry under
+        // catalog A still means `FROM <schema>.<table>` may read catalog A,
+        // so a fresh entry under catalog B cannot prove a column absent
+        // (#2954).
+        if !seen.insert(compiler_key.clone()) {
+            ambiguous.insert(compiler_key.clone());
+        }
+        if entry.is_expired(now, ttl) {
+            continue;
+        }
         let trusted = trusted_max_age
             .is_some_and(|max_age| now.signed_duration_since(entry.cached_at) <= max_age);
         let origin = SourceSchemaOrigin::Cache {
@@ -107,9 +118,7 @@ pub fn load_source_schemas_with_provenance_from_cache(
             .into_iter()
             .map(stored_column_to_typed_column)
             .collect();
-        if out.insert(compiler_key.clone(), typed).is_some() {
-            ambiguous.insert(compiler_key.clone());
-        }
+        out.insert(compiler_key.clone(), typed);
         provenance.origins.insert(compiler_key, origin);
     }
     for key in &ambiguous {
@@ -305,6 +314,69 @@ mod tests {
             !provenance.origins.contains_key("s.orders"),
             "an ambiguous entry must not prove a column absent"
         );
+    }
+
+    /// An expired entry under one catalog still makes the table ambiguous:
+    /// `FROM s.orders` may read that catalog, whose schema Rocky no longer
+    /// holds (#2954). Both orders, since the scan is sorted by key.
+    #[test]
+    fn provenance_drops_a_table_whose_other_catalog_entry_expired() {
+        for (expired, fresh) in [("cat_a", "cat_b"), ("cat_b", "cat_a")] {
+            let (store, _dir) = temp_state();
+            let now = Utc::now();
+            seed(&store, expired, "s", "orders", now - Duration::hours(48));
+            seed(&store, fresh, "s", "orders", now);
+
+            let (map, provenance) = load_source_schemas_with_provenance_from_cache(
+                &store,
+                now,
+                Duration::hours(24),
+                Some(Duration::hours(1)),
+            )
+            .unwrap();
+            assert!(
+                map.contains_key("s.orders"),
+                "typing still uses the fresh entry"
+            );
+            assert!(
+                !provenance.origins.contains_key("s.orders"),
+                "expired {expired}: an ambiguous entry must not prove a column absent"
+            );
+        }
+    }
+
+    /// End to end through the table check: an expired entry under another
+    /// catalog must not turn a fresh, cached table into a "missing" one
+    /// (`W045`, or `E045` under strict sources).
+    #[test]
+    fn an_expired_other_catalog_entry_never_makes_a_fresh_table_missing() {
+        use crate::source_refs::check_source_table_refs;
+        use crate::source_refs::tests::model;
+
+        for (expired, fresh) in [("cat_a", "cat_b"), ("cat_b", "cat_a")] {
+            let (store, _dir) = temp_state();
+            let now = Utc::now();
+            seed(&store, expired, "raw", "orders", now - Duration::days(400));
+            seed(&store, fresh, "raw", "orders", now);
+            seed(&store, fresh, "raw", "customers", now);
+
+            let (map, provenance) = load_source_schemas_with_provenance_from_cache(
+                &store,
+                now,
+                Duration::hours(24),
+                Some(Duration::hours(1)),
+            )
+            .unwrap();
+            let models = [model("m", "SELECT id FROM raw.orders")];
+            for strict in [false, true] {
+                let provenance = provenance.clone().with_strict(strict);
+                let diagnostics = check_source_table_refs(&models, &map, &provenance);
+                assert!(
+                    diagnostics.is_empty(),
+                    "expired {expired}, strict {strict}: {diagnostics:?}"
+                );
+            }
+        }
     }
 
     #[test]

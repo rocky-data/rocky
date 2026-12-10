@@ -1000,6 +1000,39 @@ pub(crate) fn unreadable_seed_diagnostic(
     })
 }
 
+/// E073: `CASE` or `COALESCE` branches E070 would refuse, in a project whose
+/// seed file could not be read (#2906). That seed may change the DuckDB
+/// session (`SET old_implicit_casting = true` makes DuckDB accept the
+/// branches), so the check fails closed and names the reason, as for a call.
+pub(crate) fn unreadable_seed_branches_diagnostic(
+    model: &rocky_core::models::Model,
+    construct: &str,
+    seed: &UnreadableSeed,
+    file: &str,
+    line: usize,
+    col: usize,
+) -> Diagnostic {
+    Diagnostic::error(
+        E073,
+        &model.config.name,
+        format!(
+            "cannot check the `{construct}` branches on DuckDB: the seed file `{}` could not \
+             be read ({}), so Rocky cannot tell whether it changes the DuckDB session in a way \
+             that makes DuckDB accept them",
+            seed.path, seed.error
+        ),
+    )
+    .with_suggestion(format!(
+        "make `{}` readable (or remove it), then compile again",
+        seed.path
+    ))
+    .with_span(SourceSpan {
+        file: file.to_string(),
+        line,
+        col,
+    })
+}
+
 /// E068 / W068: DuckDB has no overload of `name` that takes `count`
 /// arguments. `bound` says whether DuckDB is shown to bind the call
 /// ([`crate::set_operation::bound_exprs`]): an error then, else a warning.
