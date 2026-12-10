@@ -9127,6 +9127,10 @@ pub(crate) async fn run_with_direct_gate(
             &output.product_budgets,
         )
         .await;
+        // Read now: the rows are owed to the remote ledger if the upload
+        // below fails (#2943).
+        let custody_rows =
+            super::drift_governance::drift_custody_rows(state_store.as_ref(), &run_id);
         // WP-01 PR-C: drop the owned state store BEFORE finalize so its copy is
         // structurally lock-free. Legal here because this failure branch returns
         // `verify_after_result` below and never touches `state_store` again.
@@ -9138,7 +9142,10 @@ pub(crate) async fn run_with_direct_gate(
         // traveled. The custody failure stays the primary error: a finalize
         // failure is logged, and the run still exits with `verify_after_result`
         // (nonzero either way, so the Durable fail-closed contract holds).
-        if let Some(session) = session_opt.take() {
+        if let Some(mut session) = session_opt.take() {
+            // A lost custody row hides a failure from autonomy budgets, so
+            // `on_upload_failure = "skip"` must not swallow this upload.
+            session.require_durable_upload();
             let suppressed = session.suppress_reason().is_some();
             match session.finalize().await {
                 Ok(()) => {
@@ -9153,8 +9160,10 @@ pub(crate) async fn run_with_direct_gate(
                         error = %e,
                         "terminal state upload failed on the verify-after failure path"
                     );
-                    // The error exit publishes the gate rows (#2885).
+                    // The error exit publishes the gate rows (#2885) and,
+                    // in the same write, the drift custody rows (#2943).
                     gate_rows_owed = !suppressed;
+                    gate_rows.extend(custody_rows);
                 }
             }
         }
@@ -60770,6 +60779,166 @@ timestamp_column = "ts"
                 && r.effect == rocky_core::config::PolicyEffect::Allow),
             "rows: {rows:?}"
         );
+    }
+
+    /// Run an incremental replication on pod A twice, adding a source column
+    /// between the runs, so the second run auto-applies the drift and then
+    /// fails its `verify_after` gate. `arm` sets up the faults for the second
+    /// run. Returns that run's error, the policy rows pod B downloads, and the
+    /// number of puts the second run made (#2943).
+    #[cfg(feature = "duckdb")]
+    fn failed_verify_after_rows_on_pod_b(
+        state_extra: &str,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>, u64) {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let raw = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(
+                "strategy = \"full_refresh\"",
+                "strategy = \"incremental\"\ntimestamp_column = \"ts\"",
+            )
+            .replace(
+                "backend = \"local\"",
+                &format!(
+                    "backend = \"s3\"\ns3_bucket = \"test\"\n{state_extra}\n\n[state.retry]\n\
+                     max_retries = 0\n\n[resilience]\nauto_apply_additive_drift = true\n\n\
+                     [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+                     capability = \"run\"\nscope = {{ any = true }}\neffect = \"allow\"\n\n\
+                     [[policy.rules]]\nprincipal = \"agent\"\n\
+                     capability = \"schema_change.additive\"\nscope = {{ any = true }}\n\
+                     effect = \"allow\"\nverify_after = [\"no_such_check\"]"
+                ),
+            );
+        std::fs::write(&config, raw).unwrap();
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        let run = |run_id: &str| {
+            rt.block_on(super::run_with_direct_gate(
+                &config,
+                std::sync::Arc::new(
+                    rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                ),
+                None,
+                Some("rep"),
+                &harness.pod_a.state_path,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &PartitionRunOptions::default(),
+                None,
+                None,
+                None,
+                None,
+                &DeferOptions::default(),
+                &SkipRunOptions::default(),
+                &rocky_core::run_vars::RunVars::new(),
+                Some(run_id),
+                None,
+                false,
+                None,
+                None,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                None,
+                Some(&gate),
+            ))
+            .map(|_| ())
+        };
+        let source_sql = |sql: &str| {
+            rt.block_on(async {
+                rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                    &dir.path().join("warehouse.duckdb"),
+                )
+                .unwrap()
+                .execute_statement(sql)
+                .await
+                .unwrap();
+            });
+        };
+        source_sql(
+            "CREATE OR REPLACE TABLE raw__acme.t00 AS \
+             SELECT 0 AS id, TIMESTAMP '2026-01-01' AS ts",
+        );
+        run("seed").expect("the first run must succeed");
+        source_sql("ALTER TABLE raw__acme.t00 ADD COLUMN extra INTEGER");
+        arm(&harness);
+        let before = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+        let error = run("drifted").expect_err("the verify_after gate must fail the run");
+        let puts = harness.faults.count(rocky_core::fault_store::FaultOp::Put) - before;
+        harness.faults.clear();
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let rows = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        (format!("{error:#}"), rows, puts)
+    }
+
+    /// The plain apply row and the failed `verify_after` row of the drifted
+    /// run. A budget burn needs both.
+    #[cfg(feature = "duckdb")]
+    fn assert_budget_pair(rows: &[rocky_core::state::PolicyDecisionRecord]) {
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && r.verify_after.is_empty()
+                && r.auto_apply.as_ref().is_some_and(|a| a.applied)),
+            "no plain apply row: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && !r.verify_after.is_empty()
+                && r.effect == rocky_core::config::PolicyEffect::Deny),
+            "no failed verify_after row: {rows:?}"
+        );
+    }
+
+    /// Fail the terminal upload, and only it, of a failed `verify_after` run
+    /// whose `[state]` block carries `state_extra`.
+    #[cfg(feature = "duckdb")]
+    fn assert_failed_terminal_upload_publishes_the_budget_pair(state_extra: &str) {
+        // The terminal upload is the last put of a run with no fault.
+        let (_, rows, puts) = failed_verify_after_rows_on_pod_b(state_extra, |_| {});
+        assert_budget_pair(&rows);
+        let (error, rows, _) = failed_verify_after_rows_on_pod_b(state_extra, |harness| {
+            let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+            harness.faults.arm(
+                rocky_core::fault_store::FaultOp::Put,
+                rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+            );
+        });
+        assert!(error.contains("verify_after gate FAILED"), "{error}");
+        assert_budget_pair(&rows);
+    }
+
+    /// #2943: a failed `verify_after` run whose terminal upload fails still
+    /// publishes the custody rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_verify_after_run_whose_terminal_upload_fails_publishes_its_custody_rows() {
+        assert_failed_terminal_upload_publishes_the_budget_pair("on_upload_failure = \"fail\"");
+    }
+
+    /// #2943: the default `on_upload_failure = "skip"` must not swallow that
+    /// upload and drop the custody rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_verify_after_run_under_skip_still_publishes_its_custody_rows() {
+        assert_failed_terminal_upload_publishes_the_budget_pair("");
     }
 
     #[cfg(feature = "duckdb")]
