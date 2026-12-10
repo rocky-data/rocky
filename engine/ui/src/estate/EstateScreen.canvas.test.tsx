@@ -52,7 +52,7 @@ function loaders(models: () => Promise<ModelListOutput>, load: EstateLoaders["de
     runs: async () => historyFixture as unknown as HistoryOutput,
     schedule: async () =>
       ({
-        counts: { config_errors: 0, enabled: 0, in_flight: 0, overdue: 0, scheduled: 0, throttled: 0 },
+        counts: { config_errors: 0, enabled: 0, in_flight: 0, paused: 0, overdue: 0, scheduled: 0, throttled: 0 },
         now: "2026-09-05T08:00:00Z",
         pipelines: [],
         tick_lock: { state: "never" },

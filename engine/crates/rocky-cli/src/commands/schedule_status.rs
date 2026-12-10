@@ -469,9 +469,17 @@ fn build_pipelines(
         std::collections::BTreeMap::new();
 
     for (name, resolved) in scheduled {
-        let cursor = store
-            .and_then(|s| s.get_schedule_state(&name).ok().flatten())
-            .unwrap_or_default();
+        // A cursor that cannot be read fails the request. Read as the
+        // default, it would report `paused: false` and zero failures for a
+        // pipeline that may be paused. With no store, no pause was ever
+        // recorded, so the default is the truth.
+        let cursor = match store {
+            Some(s) => s
+                .get_schedule_state(&name)
+                .map_err(anyhow::Error::from)?
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
         if cursor.paused {
             paused.insert(name.clone());
         }
@@ -548,6 +556,7 @@ fn build_pipelines(
             SchedulePipelineStatus {
                 pipeline: name.clone(),
                 enabled,
+                paused: cursor.paused,
                 cron,
                 after,
                 freshness_budget_seconds,
@@ -849,9 +858,10 @@ fn count(pipelines: &[SchedulePipelineStatus], now: DateTime<Utc>) -> ScheduleSt
             .iter()
             .filter(|p| p.claims.iter().any(|c| c.state == "submitted"))
             .count(),
+        paused: pipelines.iter().filter(|p| p.paused).count(),
         overdue: pipelines
             .iter()
-            .filter(|p| p.next_fire_at.is_some_and(|at| at < now))
+            .filter(|p| !p.paused && p.next_fire_at.is_some_and(|at| at < now))
             .count(),
         config_errors: pipelines
             .iter()
@@ -1079,6 +1089,65 @@ mod delivery_state_tests {
         let delivery = delivery_json(&config_path, &state_path, at(2, 5, 55));
         assert_eq!(delivery["estimate"]["state"], "unknown");
         assert!(delivery["at_risk"].is_null(), "{delivery}");
+    }
+
+    /// The status of pipeline `revenue` with a cursor anchored on day 1 at
+    /// 05:00, read on day 6 at noon: the next cron slot is in the past.
+    fn status_with_anchor(paused: bool) -> serde_json::Value {
+        let (_dir, config_path, state_path, store) = project();
+        store
+            .put_schedule_state(
+                "revenue",
+                &ScheduleStateRecord {
+                    last_fire_logical_ts: Some(at(1, 5, 0).to_rfc3339()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if paused {
+            assert!(store.set_schedule_paused("revenue", true).unwrap());
+        }
+        drop(store);
+        let rocky_dir = config_path.parent().unwrap().join(".rocky");
+        let output = schedule_status_output(&config_path, &state_path, &rocky_dir, at(6, 12, 0))
+            .expect("status");
+        serde_json::to_value(&output).unwrap()
+    }
+
+    /// A paused pipeline says so, keeps its `next_fire_at` (the slot that
+    /// becomes due on resume) and is counted as paused, not overdue.
+    #[test]
+    fn schedule_status_reports_a_paused_pipeline() {
+        let json = status_with_anchor(true);
+        let p = &json["pipelines"][0];
+        assert_eq!(p["paused"], true, "{p}");
+        assert!(p["next_fire_at"].is_string(), "{p}");
+        assert_eq!(json["counts"]["paused"], 1);
+        assert_eq!(json["counts"]["overdue"], 0);
+    }
+
+    /// The same missed slot without a pause is overdue, and `paused` is
+    /// serialized as `false`.
+    #[test]
+    fn schedule_status_counts_an_unpaused_missed_slot_as_overdue() {
+        let json = status_with_anchor(false);
+        let p = &json["pipelines"][0];
+        assert_eq!(p["paused"], false, "{p}");
+        assert_eq!(json["counts"]["paused"], 0);
+        assert_eq!(json["counts"]["overdue"], 1);
+    }
+
+    /// A cursor that cannot be decoded fails the request. Read as the
+    /// default, it would claim the pipeline is not paused.
+    #[test]
+    fn schedule_status_fails_on_an_unreadable_cursor() {
+        let (_dir, config_path, state_path, store) = project();
+        store.insert_corrupt_schedule_state_row("revenue").unwrap();
+        drop(store);
+        let rocky_dir = config_path.parent().unwrap().join(".rocky");
+        let err = schedule_status_output(&config_path, &state_path, &rocky_dir, at(6, 12, 0))
+            .expect_err("a corrupt cursor must fail the request");
+        assert!(matches!(err, ScheduleStatusError::State(_)), "{err}");
     }
 
     #[test]
