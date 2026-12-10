@@ -191,6 +191,57 @@ These calls are never reported:
   check the call: the seed runs only in DuckDB. A macro the seed brings in
   with `IMPORT DATABASE` or `ATTACH` is not in its text, so only the commands
   that run the seed (`rocky compile`, `rocky ci`, `rocky test`) skip it.
+- On DuckDB, a function or macro in the `main` schema of the database file
+  of a DuckDB adapter (`[adapter.<name>] path`), except in `rocky ci` and
+  `rocky test`. See
+  [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file).
+
+#### A macro in the DuckDB database file
+
+`rocky run` runs the models in the database file that a DuckDB adapter's
+`path` names. A macro in that file can have the name of a built-in, such as
+`lower`. When the macro is in the file's `main` schema, DuckDB uses it for
+every call to that name with no schema. So `rocky compile`, `rocky emit-sql`,
+`rocky serve` and `rocky lsp` do not judge a call to a function or macro in
+the `main` schema of that file by `E057`, `E068` or `E069`:
+
+```sql
+-- warehouse.duckdb holds: CREATE MACRO lower(a, b) AS a || b;
+SELECT lower(first_name, last_name) AS n FROM customers  -- not E068
+```
+
+A macro in another schema of the file is not skipped. `rocky run` sets no
+`search_path`, so a call with no schema does not reach it, and DuckDB
+refuses the call. A call to `clean(x)` still gets `E057` when the file holds
+only `utils.clean`. Call it `utils.clean(x)`, which Rocky does not check.
+
+Rocky reads the names from the file's catalog. It opens the file read-only,
+and only when a DuckDB call would otherwise be refused. A relative `path` is
+tried against the current directory and against the directory of
+`rocky.toml`. A file that does not exist holds no macros.
+
+While Rocky reads the file, a `rocky run` that starts at that moment cannot
+open it to write. `rocky lsp` and `rocky serve` keep the names until the
+file changes, so they do not read it again on each edit. They read the names
+again on the next compile after the file changes.
+
+`rocky ci` and `rocky test` run the models in a new in-memory database, not
+in the file. A macro that only the file holds does not exist there. So they
+do not read the file, and they still refuse such a call with `E057`, `E068`
+or `E069`. To use the macro in `rocky ci` and `rocky test`, create it in
+`data/seed.sql` too.
+
+When the file is there but cannot be opened, Rocky cannot tell which macros
+it holds. The check then fails closed. This happens, for example, when a
+running `rocky run` holds the file. A call that `E057`, `E068` or `E069`
+would refuse is refused with `E073`, which names the file and the reason:
+
+```
+E073: cannot check the call to `lower` on DuckDB: the DuckDB database `warehouse.duckdb` could not be opened (IO Error: Could not set lock on file ...), so Rocky cannot tell whether it holds a macro named `lower`
+```
+
+Compile again when the file is free. Or call the macro schema-qualified
+(`main.lower(...)`), which Rocky does not check.
 
 #### A seed file that cannot be read (`E073`)
 
@@ -605,7 +656,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `E069` / `W069` | A source column has a type that a DuckDB function does not take. Only when the model runs on DuckDB. `W069` in a place DuckDB may skip, when the source schema may be out of date, or when the seed file may change the DuckDB session. See [Source column types DuckDB refuses](#source-column-types-duckdb-refuses-e069-w069-e070-w070) |
 | `E070` / `W070` | The branches of a `CASE` or `COALESCE` are source columns with no common DuckDB type. `W070` as for `W069` |
 | `E071` / `W071` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different numbers of columns. `W071` in a place the warehouse may skip. See [Set operations](#set-operations-with-different-column-counts-e071-w071) |
-| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057`, `E068` or `E069`, or `CASE` or `COALESCE` branches would get `E070`. The seed may create that name or change the DuckDB session, so the call or the branches are refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073) |
+| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057`, `E068` or `E069`, or `CASE` or `COALESCE` branches would get `E070`. The seed may create that name or change the DuckDB session, so the call or the branches are refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073). Also when a DuckDB adapter's database file is there but cannot be opened, and a DuckDB call would get `E057`, `E068` or `E069` (not in `rocky ci` or `rocky test`, which do not read the file). See [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file) |
 | `E074` | `rocky compile` and the language server only: the model's SQL does not parse, or the model reads one whose SQL does not parse. The rest of the project still compiles. See [A model whose SQL does not parse](#a-model-whose-sql-does-not-parse-e074) |
 | `W001` | Unused model (no downstream consumers) |
 | `W002` | The output repeats a column name and the strategy rebuilds the relation (`full_refresh`, `view`, `materialized_view`, `dynamic_table`, `ephemeral`, `snapshot`, `content_addressed`): the warehouse may rename the repeat or refuse the table. Also emitted when a `SELECT *` reads an upstream with unknown schema |
