@@ -779,6 +779,9 @@ pub enum FinalizeDurability {
 /// instead of tripping (#1603).
 #[derive(Debug)]
 pub struct RemoteStateSession {
+    /// Policy decision rows the run recorded, kept for a dropped-session
+    /// settle whose upload fails (#2976).
+    decision_rows: Vec<crate::state::PolicyDecisionRecord>,
     /// Owned config snapshot — never a path (execute-from-owned).
     cfg: StateConfig,
     /// The local ledger this session syncs.
@@ -1993,6 +1996,7 @@ impl RemoteStateSession {
             durability,
             suppress_reason: None,
             finalized: false,
+            decision_rows: Vec::new(),
             periodic: None,
             periodic_shutdown: None,
             base: None,
@@ -2389,6 +2393,13 @@ impl RemoteStateSession {
         self.suppress_reason
     }
 
+    /// Keep the run's policy decision rows with the session. If the future
+    /// that holds it is dropped and the settle's upload then fails,
+    /// [`DroppedSessionSink::take_unpublished_rows`] hands them back (#2976).
+    pub fn carry_decision_rows(&mut self, rows: Vec<crate::state::PolicyDecisionRecord>) {
+        self.decision_rows = rows;
+    }
+
     /// One-shot terminal upload. Stops (aborts + joins) the periodic uploader,
     /// then — unless suppressed — uploads via [`upload_state`]:
     ///
@@ -2579,6 +2590,7 @@ impl RemoteStateSession {
     fn take_for_settlement(&mut self) -> DroppedSession {
         self.finalized = true;
         DroppedSession {
+            decision_rows: std::mem::take(&mut self.decision_rows),
             cfg: std::mem::take(&mut self.cfg),
             state_path: std::mem::take(&mut self.state_path),
             acquired: self.acquired,
@@ -2672,6 +2684,21 @@ pub struct DroppedSessionSink {
 struct DroppedSessionSinkInner {
     armed: std::sync::atomic::AtomicBool,
     sessions: std::sync::Mutex<Vec<DroppedSession>>,
+    unpublished: std::sync::Mutex<Vec<UnpublishedDecisionRows>>,
+}
+
+/// Policy decision rows of a dropped session whose terminal upload failed.
+/// The caller still owes them to the remote ledger.
+#[derive(Debug)]
+pub struct UnpublishedDecisionRows {
+    /// The session's `[state]` config.
+    pub state: StateConfig,
+    /// The session's `[cache.schemas] replicate` setting.
+    pub replicate_schema_cache: bool,
+    /// The local ledger the session synced.
+    pub state_path: PathBuf,
+    /// The rows the upload did not publish.
+    pub rows: Vec<crate::state::PolicyDecisionRecord>,
 }
 
 impl std::fmt::Debug for DroppedSessionSink {
@@ -2743,7 +2770,14 @@ impl DroppedSessionSink {
         let count = sessions.len();
         let mut first_error = None;
         for session in sessions {
-            if let Err(e) = session.settle().await {
+            let mut unpublished = Vec::new();
+            let settled = session.settle(&mut unpublished).await;
+            self.inner
+                .unpublished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .append(&mut unpublished);
+            if let Err(e) = settled {
                 warn!(error = %e, "settling an interrupted run's state session failed");
                 first_error.get_or_insert(e);
             }
@@ -2752,6 +2786,19 @@ impl DroppedSessionSink {
             Some(e) => Err(e),
             None => Ok(count),
         }
+    }
+
+    /// Take the decision rows of the settled sessions whose upload failed,
+    /// whether `skip` swallowed the failure or [`settle_all`][Self::settle_all]
+    /// returned it.
+    pub fn take_unpublished_rows(&self) -> Vec<UnpublishedDecisionRows> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .unpublished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Whether any session waiting to be settled will attempt a remote
@@ -2779,6 +2826,7 @@ impl DroppedSessionSink {
 /// `finalize` or `abandon`, waiting for [`settle`][Self::settle].
 #[derive(Debug)]
 pub struct DroppedSession {
+    decision_rows: Vec<crate::state::PolicyDecisionRecord>,
     cfg: StateConfig,
     state_path: PathBuf,
     acquired: bool,
@@ -2818,7 +2866,10 @@ impl DroppedSession {
     /// A lost upload, or a writer that never let go, as the durability policy
     /// decides: `Durable` (governed) always errs, `ConfigDefault` errs only
     /// under `on_upload_failure = "fail"`. A CAS conflict always errs.
-    pub async fn settle(mut self) -> Result<(), StateSyncError> {
+    pub async fn settle(
+        mut self,
+        unpublished: &mut Vec<UnpublishedDecisionRows>,
+    ) -> Result<(), StateSyncError> {
         if let Some(shutdown) = self.periodic_shutdown.take() {
             shutdown.notify_one();
         }
@@ -2846,7 +2897,10 @@ impl DroppedSession {
 
         let _writer = match wait_for_writer_lock(&self.state_path).await {
             Ok(lock) => lock,
-            Err(e) => return apply_upload_failure_policy(&self.effective_cfg(), Err(e)),
+            Err(e) => {
+                self.owe_decision_rows(unpublished);
+                return apply_upload_failure_policy(&self.effective_cfg(), Err(e));
+            }
         };
         info!(
             state_path = %self.state_path.display(),
@@ -2858,14 +2912,37 @@ impl DroppedSession {
         // without recording the new generation — but it cannot be told apart
         // from a lost cross-pod race, and overwriting a winner is the worse
         // error. The cost is a non-zero exit, never lost or clobbered state.
-        terminal_upload(
+        // Upload fail-closed to see the failure, as `finalize_reporting` does,
+        // then apply the configured mode here.
+        let Err(error) = terminal_upload(
             &self.cfg,
-            self.durability,
+            FinalizeDurability::Durable,
             &self.state_path,
             self.base.as_ref(),
             self.replicate_schema_cache,
         )
         .await
+        else {
+            return Ok(());
+        };
+        self.owe_decision_rows(unpublished);
+        match self.durability {
+            FinalizeDurability::Durable => Err(error),
+            FinalizeDurability::ConfigDefault => apply_upload_failure_policy(&self.cfg, Err(error)),
+        }
+    }
+
+    /// Hand the carried decision rows to the caller: this upload failed.
+    fn owe_decision_rows(&mut self, unpublished: &mut Vec<UnpublishedDecisionRows>) {
+        if self.decision_rows.is_empty() {
+            return;
+        }
+        unpublished.push(UnpublishedDecisionRows {
+            state: self.cfg.clone(),
+            replicate_schema_cache: self.replicate_schema_cache,
+            state_path: self.state_path.clone(),
+            rows: std::mem::take(&mut self.decision_rows),
+        });
     }
 
     /// Why this session owes no terminal upload, if it owes none: it never
