@@ -766,7 +766,9 @@ pub trait WarehouseAdapter: Send + Sync {
     /// never prunes. The marker MUST advance on every source data write and
     /// stay stable when the source is untouched; a marker that misses a write
     /// would let the runner skip a changed table, so adapters must err toward
-    /// a marker that changes too often rather than too rarely.
+    /// a marker that changes too often rather than too rarely. A marker that
+    /// is good enough only to force a build belongs in
+    /// [`Self::skip_gate_change_marker`] instead.
     ///
     /// # Errors
     ///
@@ -775,6 +777,36 @@ pub trait WarehouseAdapter: Send + Sync {
     /// metadata failure never causes a false skip.
     async fn source_change_marker(&self, _table: &TableRef) -> AdapterResult<Option<String>> {
         Ok(None)
+    }
+
+    /// A change marker for a source table that the `--skip-unchanged` gate
+    /// reads (#2895). The gate uses it only to force a build: a marker that
+    /// moved, or one present on only one side, rebuilds the model. An equal
+    /// marker never lets a model skip by itself.
+    ///
+    /// Because the gate never skips on it, this marker may be weaker than
+    /// [`Self::source_change_marker`]. It may miss some writes; it must
+    /// never claim a change for a table that the caller did not name. The
+    /// default returns [`Self::source_change_marker`].
+    ///
+    /// - **Databricks:** the default (`DESCRIBE DETAIL`).
+    /// - **Snowflake:** `LAST_ALTERED`, `ROW_COUNT` and `BYTES` from
+    ///   `INFORMATION_SCHEMA.TABLES`, for a base table only.
+    /// - **BigQuery:** `last_modified_time`, `row_count` and `size_bytes`
+    ///   from the dataset's `__TABLES__`, for a table only.
+    /// - **DuckDB and the rest:** `Ok(None)`. They have no per-table change
+    ///   signal, so the gate decides on `MAX(ts)` and `COUNT(*)` alone.
+    ///
+    /// Never implement [`Self::source_change_marker`] with a marker that is
+    /// only good enough here: replication `prune_unchanged` skips a copy on
+    /// an equal `source_change_marker`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AdapterError` if the metadata query fails. The gate treats
+    /// an error the same as `None`.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        self.source_change_marker(table).await
     }
 
     /// The current version number of a table, read after Rocky wrote it.
