@@ -20,6 +20,7 @@ use rocky_ir::{
     SnapshotSpec,
 };
 use rocky_snowflake::dialect::SnowflakeSqlDialect;
+use rocky_trino::TrinoDialect;
 
 fn spec(change: SnapshotChangeStrategy, hard_deletes: SnapshotHardDeletes) -> SnapshotSpec {
     SnapshotSpec {
@@ -235,4 +236,28 @@ fn snapshot_models_refuse_dialects_without_snapshot_support() {
     // PostgreSQL 15+ (`merge_mode = "merge"`, the default) still runs them.
     let pg = rocky_postgres::PostgresDialect::with_merge_mode(rocky_postgres::MergeMode::Merge);
     assert!(generate_snapshot_bootstrap_select(&s, model, &pg, now).is_ok());
+}
+
+/// Trino's `md5` takes `varbinary`: the `scd_id` hashes UTF-8 bytes and
+/// prints lower-case hex (#2929). Its UPDATE has no alias, so the
+/// hard-delete statement correlates through the full table name.
+#[test]
+fn trino_hashes_utf8_bytes_and_updates_without_alias() {
+    let stmts = statements(
+        &TrinoDialect::new(),
+        &spec(timestamp(), SnapshotHardDeletes::Invalidate),
+        &["id", "region", "name", "updated_at"],
+    );
+    assert_eq!(stmts.len(), 3);
+    assert!(
+        stmts[1].contains("lower(to_hex(md5(to_utf8(cast(coalesce(cast(source.\"id\" as VARCHAR)"),
+        "{}",
+        stmts[1]
+    );
+    assert!(!stmts.iter().any(|s| s.contains(" md5(cast(")), "{stmts:?}");
+    assert!(
+        stmts[2].starts_with("UPDATE \"cat\".\"sch\".\"snap\" SET"),
+        "{}",
+        stmts[2]
+    );
 }
