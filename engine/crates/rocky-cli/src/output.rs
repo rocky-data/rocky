@@ -8667,9 +8667,11 @@ impl From<rocky_core::delivery::UnknownReason> for LatestStartUnknownReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CronCheck {
-    /// The schedule is disabled or cannot be resolved, so the scheduler
-    /// never starts the pipeline: neither its cron nor its `after` trigger
-    /// will meet the deadline. `warning` says so.
+    /// The schedule is disabled or cannot be resolved, or the pipeline is
+    /// paused (`rocky state schedule pause`), so the scheduler does not
+    /// start it: neither its cron nor its `after` trigger will meet the
+    /// deadline. `warning` says which. A pause is reported here even when a
+    /// slot is already overdue.
     Disabled,
     /// `next_fire_at` is earlier than `now`: a cron slot was missed and has
     /// not run. The same strict test as `counts.overdue`. Reported whether
@@ -8722,6 +8724,9 @@ pub struct CronContext {
     pub next_fire_at: Option<DateTime<Utc>>,
     /// Whether the schedule is enabled and resolves.
     pub enabled: bool,
+    /// Whether the pipeline is paused at runtime. The scheduler starts
+    /// nothing for a paused pipeline until it is resumed.
+    pub paused: bool,
     /// The pipeline's `after` trigger, and whether its upstreams are judged
     /// in time.
     pub after: AfterTrigger,
@@ -8783,7 +8788,7 @@ impl LatestStartStatus {
             ),
         };
 
-        let cron_check = if !cron.enabled {
+        let cron_check = if !cron.enabled || cron.paused {
             CronCheck::Disabled
         } else if !cron.has_cron {
             // No cron: only the `after` trigger starts the pipeline (the
@@ -8867,13 +8872,26 @@ impl LatestStartStatus {
                      upstream is judged in time; {wanted}"
                 )),
             ),
-            (CronCheck::Disabled, _) => (
-                Some(format!(
-                    "the schedule is disabled or cannot be resolved, so the scheduler will not \
-                     start this pipeline for the deadline it feeds: {wanted}"
-                )),
-                None,
-            ),
+            (CronCheck::Disabled, _) => {
+                // Name every cause: resuming alone does not start a disabled
+                // schedule.
+                let resume = "resume it with `rocky state schedule resume <pipeline>`";
+                let cause = match (cron.enabled, cron.paused) {
+                    (true, true) => format!("the pipeline is paused ({resume})"),
+                    (false, true) => format!(
+                        "the schedule is disabled or cannot be resolved, and the pipeline is \
+                         paused (also {resume})"
+                    ),
+                    (_, false) => "the schedule is disabled or cannot be resolved".to_string(),
+                };
+                (
+                    Some(format!(
+                        "{cause}, so the scheduler will not start this pipeline for the \
+                         deadline it feeds: {wanted}"
+                    )),
+                    None,
+                )
+            }
             (CronCheck::Overdue, Some(fire)) => (
                 Some(format!(
                     "the cron is overdue: the fire at {} was missed and has not run; {wanted}",
