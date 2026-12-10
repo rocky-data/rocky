@@ -1904,19 +1904,42 @@ where
         ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
         + Send,
 {
-    rocky_core::state_sync::LedgerSeamSession::new(
+    commit_ledger_seam(
         &cfg.state,
-        state_path,
         cfg.cache.schemas.replicate,
+        state_path,
+        context_label,
+        attempt,
     )
-    .execute(attempt)
     .await
-    .with_context(|| {
-        format!(
-            "failed to commit {context_label} to the shared remote `[state]` ledger \
+}
+
+/// [`commit_remote_ledger_seam`] for a caller that holds only the `[state]`
+/// settings, not the whole config.
+async fn commit_ledger_seam<T, F>(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    context_label: &str,
+    attempt: F,
+) -> Result<T>
+where
+    T: Send,
+    F: for<'a> FnMut(
+            &'a StateStore,
+            Option<&'a rocky_core::object_store::Generation>,
+        ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
+        + Send,
+{
+    rocky_core::state_sync::LedgerSeamSession::new(state, state_path, replicate_schema_cache)
+        .execute(attempt)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to commit {context_label} to the shared remote `[state]` ledger \
              (fail-closed)"
-        )
-    })
+            )
+        })
 }
 
 /// Finding 3 (pre-run half), migrated to the ledger seam (#1242): make this
@@ -2169,6 +2192,24 @@ pub(crate) async fn publish_gate_rows(
     let Some(cfg) = remote_ledger_config(Some(cfg)) else {
         return;
     };
+    publish_rows(
+        &cfg.state,
+        cfg.cache.schemas.replicate,
+        state_path,
+        rows,
+        suppressed,
+    )
+    .await;
+}
+
+/// The body of [`publish_gate_rows`], for a remote `[state]` backend.
+async fn publish_rows(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+) {
     let Some(plan_id) = rows.first().map(|r| r.plan_id.clone()) else {
         return;
     };
@@ -2185,8 +2226,9 @@ pub(crate) async fn publish_gate_rows(
         return;
     }
     let seam_rows = rows.clone();
-    let result = commit_remote_ledger_seam(
-        cfg,
+    let result = commit_ledger_seam(
+        state,
+        replicate_schema_cache,
         state_path,
         "the run's policy decision",
         move |fresh_store, _fresh_base| {
@@ -2234,7 +2276,21 @@ pub(crate) async fn publish_gate_rows_from_scratch(
     state_path: &Path,
     rows: Vec<PolicyDecisionRecord>,
 ) {
-    if rows.is_empty() || remote_ledger_config(Some(cfg)).is_none() {
+    if remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    publish_rows_from_scratch(&cfg.state, cfg.cache.schemas.replicate, state_path, rows).await;
+}
+
+/// The body of [`publish_gate_rows_from_scratch`], for a remote `[state]`
+/// backend. A `--watch` dropped-session settle calls it too (#2976).
+pub(crate) async fn publish_rows_from_scratch(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if rows.is_empty() {
         return;
     }
     // The remote key comes from the file name and from whether the parent is
@@ -2251,7 +2307,7 @@ pub(crate) async fn publish_gate_rows_from_scratch(
         Ok((dir, path))
     });
     match scratch {
-        Ok((_dir, path)) => publish_gate_rows(cfg, &path, rows, None).await,
+        Ok((_dir, path)) => publish_rows(state, replicate_schema_cache, &path, rows, None).await,
         Err(e) => tracing::error!(
             target: "rocky::policy",
             rows = rows.len(),

@@ -6294,6 +6294,11 @@ pub(crate) async fn run_with_direct_gate(
             &mut gate_rows,
         )?;
     }
+    // `--watch` can drop this future from here on. The settle then holds only
+    // the session, so it keeps the rows for a failed upload (#2976).
+    if let Some(session) = session_opt.as_mut() {
+        session.carry_decision_rows(gate_rows.clone());
+    }
 
     // ONE source-table read per connector, taken here and reused by BOTH the
     // collision preflight and the collection loop below.
@@ -61093,6 +61098,109 @@ timestamp_column = "ts"
         });
         run.result.expect("the run succeeds on local state");
         assert!(run.rows.is_empty(), "rows: {:?}", run.rows);
+    }
+
+    /// #2976: `rocky run --watch` drops an interrupted run and settles its
+    /// state upload. When that upload fails, the allow row still reaches the
+    /// remote, whether `on_upload_failure` swallows the failure or not.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_dropped_watch_run_whose_settle_upload_fails_publishes_its_allow_row() {
+        for (run_id, mode, settles) in [
+            ("dropped-skip", "skip", true),
+            ("dropped-fail", "fail", false),
+        ] {
+            let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+            let rt = remote_state_test_runtime();
+            let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+            let dir = tempfile::tempdir().unwrap();
+            let config = rt.block_on(write_many_table_project(dir.path(), 2, Some(1)));
+            let raw = std::fs::read_to_string(&config).unwrap().replace(
+                "backend = \"local\"",
+                &format!(
+                    "backend = \"s3\"\ns3_bucket = \"test\"\non_upload_failure = \"{mode}\"\n\n\
+                     [state.retry]\nmax_retries = 0\n\n[policy]\nversion = 1\n\n\
+                     [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                     scope = {{ any = true }}\neffect = \"allow\""
+                ),
+            );
+            std::fs::write(&config, raw).unwrap();
+            super::STALL_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .insert(format!("{run_id}/t01"));
+            let gate = crate::commands::run_policy_gate::DirectRunGate {
+                principal: rocky_core::config::PolicyPrincipal::Agent,
+                actor: rocky_core::config::PrincipalRef::unnamed(),
+                pregated: false,
+            };
+            let loaded = std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+            );
+            let partition = PartitionRunOptions::default();
+            let defer = DeferOptions::default();
+            let skip = SkipRunOptions::default();
+            let vars = rocky_core::run_vars::RunVars::new();
+            let principal = rocky_core::config::PrincipalRef::unnamed();
+            let sink = rocky_core::state_sync::DroppedSessionSink::new();
+            let result = rt.block_on(async {
+                let mut run = Box::pin(sink.scope(super::super::run_cancel::scope(
+                    tokio_util::sync::CancellationToken::new(),
+                    super::run_with_direct_gate(
+                        &config,
+                        loaded,
+                        None,
+                        Some("rep"),
+                        &harness.pod_a.state_path,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        &partition,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &defer,
+                        &skip,
+                        &vars,
+                        Some(run_id),
+                        None,
+                        false,
+                        None,
+                        None,
+                        &principal,
+                        None,
+                        Some(&gate),
+                    ),
+                )));
+                let dropped =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), run.as_mut()).await;
+                assert!(dropped.is_err(), "the stalled copy must hold the run");
+                sink.arm();
+                drop(run);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNext(1),
+                );
+                super::super::run_watch::settle_and_publish(&sink).await
+            });
+            assert_eq!(result.is_ok(), settles, "{mode}: {result:?}");
+            harness.faults.clear();
+            let _authority = rt
+                .block_on(harness.download(&harness.pod_b))
+                .expect("pod B downloads");
+            assert_allow_row(
+                &harness
+                    .open_store(&harness.pod_b)
+                    .list_policy_decisions()
+                    .unwrap(),
+                run_id,
+            );
+        }
     }
 
     /// Run an allowed direct replication run on pod A with `state_extra`
