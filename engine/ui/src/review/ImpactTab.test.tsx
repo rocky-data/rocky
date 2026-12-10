@@ -2,8 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CiDiffOutput } from "@rocky-types/ci_diff";
 import type { JobStatus } from "@rocky-types/job_status";
+import type { LineageDiffOutput } from "@rocky-types/lineage_diff";
 import { READ_ONLY_REASON, WriteAccessProvider, type JobClient } from "../operator";
-import { DIFF_JOB_LABEL, ImpactTab, diffCommand, diffResultOf } from "./ImpactTab";
+import { DIFF_JOB_LABEL, ImpactTab, READERS_JOB_LABEL, diffCommand, diffResultOf } from "./ImpactTab";
+import { lineageResultOf, readersCommand } from "./Readers";
 
 // No live capture of a `ci-diff` payload exists in the fixture roster, so this
 // one is written here, typed against the generated schema.
@@ -228,5 +230,135 @@ describe("ImpactTab", () => {
     fireEvent.click(screen.getByRole("button", { name: DIFF_JOB_LABEL }));
     expect(await screen.findByText(/without a report the page can read/, undefined, { timeout: 4000 })).toBeTruthy();
     expect(diffResultOf(succeeded(null))).toBeNull();
+  });
+});
+
+const LINEAGE: LineageDiffOutput = {
+  version: "1.96.0",
+  command: "lineage-diff",
+  base_ref: "main",
+  head_ref: "HEAD",
+  mode: "head",
+  base_commit: "0123456789abcdef0123",
+  summary: DIFF.summary,
+  markdown: "",
+  incomplete_lineage: [],
+  results: [
+    {
+      model_name: "orders",
+      status: "modified",
+      column_changes: [
+        {
+          column_name: "legacy_flag",
+          change_type: "removed",
+          consumer_impact: [
+            { model: "still_reads", status: "newly_broken", reason: "HEAD still reads it", via: ["join_key"] },
+            { model: "cannot_tell", status: "unknown", reason: "ambiguous mention" },
+            { model: "gone", status: "deleted", reason: "consumer model was removed on HEAD" },
+            { model: "fixed", status: "repaired", reason: "HEAD no longer reads it" },
+          ],
+        },
+        {
+          column_name: "total",
+          change_type: "type_changed",
+          downstream_consumers: [{ model: "revenue", column: "sum_total" }],
+        },
+        { column_name: "unused", change_type: "removed" },
+      ],
+    },
+  ],
+};
+
+/** A client whose answers follow the job kind it was last asked to run. */
+function twoJobs(lineage: unknown = LINEAGE, submittedAt = "2026-12-08T10:01:00Z") {
+  const jobs = {
+    submit: vi.fn(async (kind: string) => ({ job_id: kind })),
+    status: vi.fn(async (id: string) =>
+      id === "diff"
+        ? { ...succeeded(DIFF), job_id: id }
+        : { ...succeeded(lineage), job_id: id, kind: "lineage_diff" as const, submitted_at: submittedAt },
+    ),
+    cancel: vi.fn(),
+  };
+  return jobs as unknown as JobClient & { submit: typeof jobs.submit };
+}
+
+async function runTrace(jobs: JobClient) {
+  await runDiff(jobs);
+  fireEvent.click(screen.getByRole("button", { name: READERS_JOB_LABEL }));
+}
+
+describe("ImpactTab readers", () => {
+  it("traces readers only on its own click, with the diff's base and no semantic flag", async () => {
+    const jobs = twoJobs();
+    await runDiff(jobs);
+    expect(jobs.submit).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: READERS_JOB_LABEL }));
+    await waitFor(() => expect(jobs.submit).toHaveBeenLastCalledWith("lineage_diff", { base: "main" }));
+  });
+
+  it("shows every status, keeps unknown, and lists newly broken to act on", async () => {
+    await runTrace(twoJobs());
+    const section = await screen.findByRole("region", { name: "Who reads changed columns" }, { timeout: 4000 });
+    for (const [label, token] of [
+      ["newly broken", "text-fail-ink"],
+      ["deleted", "text-fail-ink"],
+      ["repaired", "text-ok-ink"],
+      ["unknown", "text-ink-2"],
+    ]) {
+      expect(within(section).getByText(label).className, label).toContain(token);
+    }
+    expect(section.textContent).toContain("revenue.sum_total");
+    expect(section.textContent).toContain("every column · via join key");
+    expect(section.textContent).toContain("no reader found");
+    const broken = screen.getByRole("list", { name: "Newly broken readers" });
+    expect(broken.textContent).toContain("still_reads still reads the removed column orders.legacy_flag");
+    expect(broken.textContent).not.toContain("cannot_tell");
+  });
+
+  it("does not say there is no reader when lineage is not known", async () => {
+    await runTrace(
+      twoJobs({
+        ...LINEAGE,
+        incomplete_lineage: null,
+        results: [
+          { model_name: "orders", status: "modified", column_changes: [{ column_name: "a", change_type: "added" }] },
+          { model_name: "customers", status: "modified", column_changes: [] },
+        ],
+      }),
+    );
+    const section = await screen.findByRole("region", { name: "Who reads changed columns" }, { timeout: 4000 });
+    expect(section.textContent).not.toContain("no reader found");
+    expect(section.textContent).toContain("readers not known");
+    expect(section.textContent).toContain("columns not compared");
+  });
+
+  it("hides a trace of another base or an earlier run", async () => {
+    for (const jobs of [
+      twoJobs({ ...LINEAGE, base_commit: "ffffffffffffffffffff" }),
+      twoJobs(LINEAGE, "2026-12-08T09:00:00Z"),
+    ]) {
+      await runTrace(jobs);
+      expect(await screen.findByText(/so it is not shown/, undefined, { timeout: 4000 })).toBeTruthy();
+      expect(screen.queryByRole("region", { name: "Who reads changed columns" })).toBeNull();
+      expect(screen.queryByRole("list", { name: "Newly broken readers" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("says so when the trace carries no readable report", async () => {
+    await runTrace(twoJobs({ unexpected: true }));
+    expect(await screen.findByText(/trace job ended without a report/, undefined, { timeout: 4000 })).toBeTruthy();
+    expect(lineageResultOf(succeeded(null))).toBeNull();
+  });
+
+  it("shows the terminal command on a read-only page", () => {
+    render(
+      <WriteAccessProvider value={{ kind: "read_only", reason: READ_ONLY_REASON }}>
+        <ImpactTab jobs={client()} />
+      </WriteAccessProvider>,
+    );
+    expect(screen.getByText(readersCommand("main"))).toBeTruthy();
+    expect(readersCommand("main")).toBe("rocky lineage-diff main --seed-from-head --output json");
   });
 });
