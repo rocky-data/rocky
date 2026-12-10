@@ -169,6 +169,8 @@ pub(crate) fn open(
         return Ok((conn, None));
     };
     let root = conn.try_clone()?;
+    // `FileKey` is `Copy` on Unix only; elsewhere it is a `PathBuf`.
+    #[cfg_attr(unix, allow(clippy::clone_on_copy))]
     instances.insert(
         key.clone(),
         Instance {

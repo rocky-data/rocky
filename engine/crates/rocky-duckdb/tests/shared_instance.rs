@@ -181,3 +181,27 @@ fn a_close_never_overlaps_the_next_open() {
     });
     assert!(another_process_can_lock(&path));
 }
+
+/// `ATTACH` is instance-wide, so a second connection of the instance gets the
+/// entries the first attached, and other entries are refused. The refused
+/// entry is never attached, so this needs no extension or catalog.
+#[test]
+fn a_second_connection_cannot_attach_other_catalogs() {
+    let (_dir, path) = database();
+    let opts = ExtensionOptions::default();
+    let lake: rocky_core::config::DuckDbAttach = serde_json::from_value(serde_json::json!({
+        "type": "iceberg",
+        "alias": "lake",
+        "warehouse": "w",
+        "endpoint": "http://127.0.0.1:9/catalog",
+    }))
+    .unwrap();
+    let first = DuckDbConnector::open(&path).unwrap();
+    first.attach_catalogs(&[], "w", &opts).unwrap();
+    let second = DuckDbConnector::open(&path).unwrap();
+    match second.attach_catalogs(std::slice::from_ref(&lake), "w", &opts) {
+        Err(DuckDbError::AttachedDifferently) => {}
+        other => panic!("expected AttachedDifferently, got {other:?}"),
+    }
+    second.attach_catalogs(&[], "w", &opts).unwrap();
+}
