@@ -4422,6 +4422,10 @@ pub(crate) async fn run_with_direct_gate(
     // body fills it; an error exit that abandons the session publishes them to
     // the remote ledger (#2622, #2833).
     let mut gate_rows = Vec::new();
+    // Set by an exit that took the session but could not confirm its upload:
+    // a failed terminal upload or interrupt checkpoint whose upload was not
+    // suppressed. The error exit then still publishes `gate_rows` (#2885).
+    let mut gate_rows_owed = false;
 
     // FR-004 F1: wrap the entire run body so that any `?` / `bail!` /
     // early error return *after the claim* still releases the idempotency
@@ -8156,7 +8160,8 @@ pub(crate) async fn run_with_direct_gate(
         // terminal record failed. Snapshot the live store after joining the
         // periodic uploader; unconfirmed intent travels with its partial rows.
         if let Some(mut session) = session_opt.take() {
-            if let Err(error) = session
+            let suppressed = session.suppress_reason().is_some();
+            let published = match session
                 .publish_checkpoint(
                     &shared_state,
                     if governed {
@@ -8167,8 +8172,15 @@ pub(crate) async fn run_with_direct_gate(
                 )
                 .await
             {
-                warn!(error = %error, "interrupted recovery checkpoint upload failed");
-            }
+                Ok(published) => published,
+                Err(error) => {
+                    warn!(error = %error, "interrupted recovery checkpoint upload failed");
+                    false
+                }
+            };
+            // A checkpoint that did not land leaves the gate rows owed, unless
+            // the upload is suppressed (#2885).
+            gate_rows_owed = !published && !suppressed;
             session.abandon("interrupted checkpoint publication completed").await;
         }
 
@@ -9127,6 +9139,7 @@ pub(crate) async fn run_with_direct_gate(
         // failure is logged, and the run still exits with `verify_after_result`
         // (nonzero either way, so the Durable fail-closed contract holds).
         if let Some(session) = session_opt.take() {
+            let suppressed = session.suppress_reason().is_some();
             match session.finalize().await {
                 Ok(()) => {
                     // §P2.6 emit: state_synced — fires where the upload
@@ -9140,6 +9153,8 @@ pub(crate) async fn run_with_direct_gate(
                         error = %e,
                         "terminal state upload failed on the verify-after failure path"
                     );
+                    // The error exit publishes the gate rows (#2885).
+                    gate_rows_owed = !suppressed;
                 }
             }
         }
@@ -9194,10 +9209,18 @@ pub(crate) async fn run_with_direct_gate(
     // `upload_state` (warn + Ok), an explicit `fail` now propagates here (the
     // configured contract, previously swallowed by the old warn-and-continue).
     if let Some(session) = session_opt.take() {
-        session.finalize().await.context(
-            "refusing to exit 0: the state ledger mutation could not be persisted to the \
-             remote [state] backend",
-        )?;
+        let suppressed = session.suppress_reason().is_some();
+        // An ungoverned run under `on_upload_failure = "skip"` gets `Ok` from
+        // a failed (non-CAS) upload, so its gate rows are not published: the
+        // run exits 0 and this site cannot see the loss (follow-up issue).
+        if let Err(e) = session.finalize().await {
+            // The error exit publishes the gate rows (#2885).
+            gate_rows_owed = !suppressed;
+            return Err(anyhow::Error::new(e).context(
+                "refusing to exit 0: the state ledger mutation could not be persisted to the \
+                 remote [state] backend",
+            ));
+        }
     }
     // §P2.6 emit: state_synced — the terminal upload (or its deliberate
     // suppression) just completed; the hook fires where the upload actually
@@ -9534,12 +9557,12 @@ pub(crate) async fn run_with_direct_gate(
         // `Ok` result the happy path already finalized (took the session), so
         // there is nothing here to consume — and a hypothetical Ok-path leak
         // should trip the tripwire, not be silently abandoned.
-        // Only a run that still HELD its session abandons here. One that
-        // finalized took the session before its upload result was known, so
-        // this exit cannot tell an uploaded run from one whose upload failed
-        // or was suppressed. It publishes nothing: publishing again would
-        // bypass a suppression. A finalize whose upload FAILED therefore
-        // still loses its allow rows (follow-up to #2833).
+        // A run that still HELD its session abandons here and publishes its
+        // gate rows. A run whose exit already took the session publishes them
+        // only when that exit recorded them as owed: its terminal upload or
+        // interrupt checkpoint failed and was not suppressed (#2885). A
+        // suppressed or successful upload owes nothing; publishing after a
+        // suppression would bypass it.
         if let Some(session) = session_opt.take() {
             let upload_suppressed = session.suppress_reason();
             session
@@ -9558,6 +9581,8 @@ pub(crate) async fn run_with_direct_gate(
                 upload_suppressed,
             )
             .await;
+        } else if gate_rows_owed {
+            super::apply::publish_gate_rows(&loaded.config, state_path, gate_rows, None).await;
         }
     }
 
@@ -60598,6 +60623,152 @@ timestamp_column = "ts"
         assert!(
             rows.is_empty(),
             "a suppressed run must publish no policy rows: {rows:?}"
+        );
+    }
+
+    /// Run an allowed direct replication run on pod A with `state_extra`
+    /// added to its `[state]` block, after `arm` sets up the faults. Returns
+    /// the run's error, the policy rows pod B downloads, and whether pod B
+    /// sees the run's progress checkpoint (#2885).
+    #[cfg(feature = "duckdb")]
+    fn allowed_replication_run_rows_on_pod_b(
+        run_id: &str,
+        state_extra: &str,
+        cancel: bool,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> (
+        anyhow::Error,
+        Vec<rocky_core::state::PolicyDecisionRecord>,
+        bool,
+    ) {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let raw = std::fs::read_to_string(&config).unwrap().replace(
+            "backend = \"local\"",
+            &format!(
+                "backend = \"s3\"\ns3_bucket = \"test\"\n{state_extra}\n\n[state.retry]\n\
+                 max_retries = 0\n\n[policy]\nversion = 1\n\n[[policy.rules]]\n\
+                 principal = \"agent\"\ncapability = \"run\"\nscope = {{ any = true }}\n\
+                 effect = \"allow\""
+            ),
+        );
+        std::fs::write(&config, raw).unwrap();
+        arm(&harness);
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        if cancel {
+            token.cancel();
+        }
+        let error = rt
+            .block_on(super::super::run_cancel::scope(
+                token,
+                super::run_with_direct_gate(
+                    &config,
+                    std::sync::Arc::new(
+                        rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                    ),
+                    None,
+                    Some("rep"),
+                    &harness.pod_a.state_path,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    &PartitionRunOptions::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &DeferOptions::default(),
+                    &SkipRunOptions::default(),
+                    &rocky_core::run_vars::RunVars::new(),
+                    Some(run_id),
+                    None,
+                    false,
+                    None,
+                    None,
+                    &rocky_core::config::PrincipalRef::unnamed(),
+                    None,
+                    Some(&gate),
+                ),
+            ))
+            .map(|_| ())
+            .expect_err("the run must fail after the gate allowed it");
+        harness.faults.clear();
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let store = harness.open_store(&harness.pod_b);
+        let rows = store.list_policy_decisions().unwrap();
+        let has_progress = store.get_run_progress(run_id).unwrap().is_some();
+        (error, rows, has_progress)
+    }
+
+    /// #2885: an allowed run whose terminal upload loses its compare-and-swap
+    /// still publishes the gate's `allow` row. Fails without the owed publish
+    /// at `run()`'s error exit: `finalize` took the session, so the exit held
+    /// none.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_allowed_replication_run_whose_terminal_upload_conflicts_publishes_its_allow_row() {
+        let key = format!(
+            "v{}/state.redb",
+            rocky_core::state::current_schema_version()
+        );
+        let (error, rows, _) = allowed_replication_run_rows_on_pod_b(
+            "conflicted-direct",
+            "concurrency_control = \"cas\"",
+            false,
+            |harness| harness.faults.arm_precondition_failures(&key, 1),
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("refusing to exit 0"),
+            "the run must fail on its terminal upload: {message}"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:conflicted-direct"
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "error: {message}; rows: {rows:?}"
+        );
+    }
+
+    /// #2885: an allowed run interrupted before its copies, whose interrupt
+    /// checkpoint upload fails, still publishes the gate's `allow` row. Fails
+    /// without the owed flag on the interrupt exit.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_interrupted_allowed_replication_run_whose_checkpoint_fails_publishes_its_allow_row() {
+        // The fifth put of this run is the interrupt checkpoint's upload.
+        let (error, rows, has_progress) =
+            allowed_replication_run_rows_on_pod_b("interrupted-direct", "", true, |harness| {
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(5),
+                );
+            });
+        assert!(error.is::<super::Interrupted>(), "{error:#}");
+        assert!(
+            !has_progress,
+            "precondition: the failed put must be the interrupt checkpoint, so its \
+             progress row never reaches pod B"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:interrupted-direct"
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "rows: {rows:?}"
         );
     }
 
