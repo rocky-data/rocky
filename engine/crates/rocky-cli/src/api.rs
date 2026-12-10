@@ -12423,6 +12423,8 @@ mod tests {
         assert!(p.awaiting_first_anchor);
         assert!(p.next_fire_at.is_none());
         assert!(p.last_evaluated_at.is_none());
+        assert!(!p.paused);
+        assert_eq!(body.counts.paused, 0);
     }
 
     /// The bytes the endpoint returns are exactly what the backing function

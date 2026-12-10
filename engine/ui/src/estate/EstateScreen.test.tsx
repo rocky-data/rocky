@@ -45,7 +45,7 @@ const project: ProjectOutput = {
 };
 
 const emptySchedule: ScheduleStatusOutput = {
-  counts: { config_errors: 0, enabled: 0, in_flight: 0, overdue: 0, scheduled: 0, throttled: 0 },
+  counts: { config_errors: 0, enabled: 0, in_flight: 0, paused: 0, overdue: 0, scheduled: 0, throttled: 0 },
   now: "2026-09-05T08:00:00Z",
   pipelines: [],
   tick_lock: { state: "never" },
@@ -182,11 +182,12 @@ describe("EstateScreen", () => {
   it("renders unrecorded schedule fields as the status and a config error in red text", async () => {
     const schedule: ScheduleStatusOutput = {
       ...emptySchedule,
-      counts: { ...emptySchedule.counts, scheduled: 2, enabled: 1, config_errors: 1 },
+      counts: { ...emptySchedule.counts, scheduled: 2, enabled: 1, config_errors: 1, paused: 1 },
       pipelines: [
         {
           pipeline: "core",
           enabled: true,
+          paused: true,
           cron: "0 * * * *",
           next_fire_at: null,
           last_attempt_outcome: null,
@@ -197,6 +198,7 @@ describe("EstateScreen", () => {
         {
           pipeline: "broken",
           enabled: false,
+          paused: false,
           config_error: "cron does not parse",
           consecutive_failures: 3,
           awaiting_first_anchor: false,
@@ -210,6 +212,9 @@ describe("EstateScreen", () => {
     const core = within(table).getByText("core").closest("tr") as HTMLElement;
     expect(within(core).getAllByText(NOT_RECORDED)).toHaveLength(2);
     expect(within(core).getByText("0 * * * *")).toBeInTheDocument();
+    expect(within(core).getByText("paused")).toBeInTheDocument();
+    const broken = within(table).getByText("broken").closest("tr") as HTMLElement;
+    expect(within(broken).queryByText("paused")).toBeNull();
     expect(within(table).getByText(/config error: cron does not parse/)).toBeInTheDocument();
     expect(screen.getByText("free")).toBeInTheDocument();
   });
