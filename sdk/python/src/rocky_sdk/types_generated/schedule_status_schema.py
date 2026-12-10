@@ -10,7 +10,7 @@ from pydantic import AwareDatetime, BaseModel, conint
 
 class CronCheck1(StrEnum):
     """
-    The schedule is disabled or cannot be resolved, so the scheduler never starts the pipeline: neither its cron nor its `after` trigger will meet the deadline. `warning` says so.
+    The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it: neither its cron nor its `after` trigger will meet the deadline. `warning` says which. A pause is reported here even when a slot is already overdue.
     """
 
     disabled = "disabled"

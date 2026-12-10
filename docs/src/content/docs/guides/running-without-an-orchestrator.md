@@ -405,7 +405,7 @@ GET /api/v1/schedule/spool     # webhook demands accepted but not yet run
 
   | `cron_check` | When | Text |
   |---|---|---|
-  | `disabled` | The schedule is disabled or cannot be resolved, so it never fires. | `warning` |
+  | `disabled` | The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it. A pause wins over `overdue`, and `cron_too_late` stays `false`. | `warning` |
   | `overdue` | `next_fire_at` is earlier than now. Same test as `counts.overdue`. Checked even when `state` is `unknown`. When `at` is known and already passed, `cron_too_late` is `true`. | `warning` |
   | `not_judged` | `state` is `unknown` (unless the pipeline has no cron and an `after` upstream is known late: then `too_late`). Or the cron has no next fire yet. Or the pipeline has neither cron nor `after`. Or it has no cron, no upstream known late, and some `after` upstream cannot be judged. | none; in the last case, `note` names those upstreams |
   | `on_time` | `next_fire_at` is at or before `at`. | none |

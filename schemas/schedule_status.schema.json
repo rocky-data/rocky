@@ -5,7 +5,7 @@
       "description": "How a pipeline's cron compares with its latest start.\n\nChecked in this order; the first that applies wins.",
       "oneOf": [
         {
-          "description": "The schedule is disabled or cannot be resolved, so the scheduler never starts the pipeline: neither its cron nor its `after` trigger will meet the deadline. `warning` says so.",
+          "description": "The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it: neither its cron nor its `after` trigger will meet the deadline. `warning` says which. A pause is reported here even when a slot is already overdue.",
           "enum": [
             "disabled"
           ],
