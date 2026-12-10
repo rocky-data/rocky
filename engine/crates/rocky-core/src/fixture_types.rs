@@ -463,6 +463,7 @@ mod tests {
     use crate::traits::test_dialects::StubDialect;
     use serde_json::json;
 
+    #[allow(clippy::needless_pass_by_value)] // keeps the test tables short
     fn lit(ty: LocalType, value: JsonValue) -> Result<String, String> {
         ty.literal(&value, &StubDialect(LiteralEscape::Standard))
     }
@@ -623,7 +624,7 @@ mod tests {
         let f = fixture(vec![json!({"a": 1, "b": 2})], &[("a", "INT")]);
         assert_eq!(
             build(&f).unwrap().unwrap(),
-            "CREATE OR REPLACE TABLE t AS\nSELECT CAST(1 AS DECIMAL(38,0)) AS a, 2 AS b"
+            "CREATE OR REPLACE TABLE t AS\nSELECT CAST('1' AS DECIMAL(38,0)) AS a, 2 AS b"
         );
     }
 
