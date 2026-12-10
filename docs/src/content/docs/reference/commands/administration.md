@@ -818,6 +818,7 @@ Rocky reads each target's effective timestamp column from the pipeline and its t
 It then reads the target's maximum timestamp.
 An empty target has no cursor, so the next incremental run replaces it.
 Rocky updates all selected cursors in one state transaction.
+A new cursor also clears an unconfirmed mark, which a copy that failed after its write leaves. Until then, the next incremental run refuses that table.
 The remote state upload uses the same authority and CAS rules as a run.
 
 ```bash

@@ -84,7 +84,10 @@ pub struct PhysicalEdgeModel<'a> {
     /// DuckDB file and DuckLake, but Rocky cannot see it for an attached
     /// Iceberg catalog. Matching any schema can add an extra guessed edge;
     /// matching `main` only could miss a real one. An extra edge that closes
-    /// a cycle is skipped with a warning; reading `x.main.table` avoids it.
+    /// a cycle is skipped with a warning. When two such guesses contradict
+    /// each other, both edges are withdrawn. Reading `x.main.table` avoids
+    /// both cases. A producer on an adapter of another known warehouse type
+    /// never matches: DuckDB cannot read that table as `catalog.table`.
     pub two_part_reads_catalog_table: bool,
 }
 
@@ -372,7 +375,8 @@ pub fn derive_physical_edges(
     // `(catalog, table)` → producers, for a two-part read that a DuckDB reader
     // binds as `catalog.table` (#2824). A catalogless target counts in its
     // established catalog; one with no established catalog is not indexed.
-    let mut by_catalog_table: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
+    let mut by_catalog_table: BTreeMap<(String, String), Vec<&PhysicalEdgeModel<'_>>> =
+        BTreeMap::new();
     // Every producer of a `(schema, table)`, whatever catalog it declares: the
     // catalog fallback needs the whole set to know whether it is the only one.
     let mut models_by_two: BTreeMap<(String, String), Vec<&PhysicalEdgeModel<'_>>> =
@@ -397,7 +401,7 @@ pub fn derive_physical_edges(
             by_catalog_table
                 .entry((read_catalog, key3.2.clone()))
                 .or_default()
-                .push(m.name);
+                .push(m);
         }
         models_by_two.entry(key2.clone()).or_default().push(m);
         by_three.entry(key3).or_default().push(m);
@@ -527,14 +531,23 @@ pub fn derive_physical_edges(
                     // That reading is a guess about which one the SQL means,
                     // so it orders like a bare read: the loosest tier, where
                     // two contradicting guesses derive neither edge. A model
-                    // that matches both readings keeps its exact edge.
+                    // that matches both readings keeps its exact edge. A
+                    // producer on an adapter of another known warehouse type
+                    // writes through another engine, so the reader cannot
+                    // bind it this way (#2913).
                     if m.two_part_reads_catalog_table {
                         for p in by_catalog_table.get(&key).into_iter().flatten() {
-                            if p != &m.name && !by_schema.is_some_and(|s| s.contains(p)) {
+                            if matches!(
+                                (m.adapter_type, p.adapter_type),
+                                (Some(a), Some(b)) if fold_identifier(a) != fold_identifier(b)
+                            ) {
+                                continue;
+                            }
+                            if p.name != m.name && !by_schema.is_some_and(|s| s.contains(&p.name)) {
                                 candidates.insert((
                                     Evidence::Bare,
                                     m.name.to_string(),
-                                    (*p).to_string(),
+                                    p.name.to_string(),
                                 ));
                             }
                         }
@@ -836,6 +849,31 @@ mod tests {
                 .with_two_part_reads_catalog_table(true),
         ];
         assert!(derive_physical_edges(&models, &[]).edges.is_empty());
+    }
+
+    /// #2913: a producer on an adapter of another warehouse type is never the
+    /// table a DuckDB reader binds as `catalog.table`. A producer whose type
+    /// is unknown, or of the reader's type, still matches.
+    #[test]
+    fn a_catalog_table_read_skips_a_producer_of_another_adapter_type() {
+        let derive = |producer_type: Option<&'static str>| {
+            let producer = m("bad", "c2", "main", "bad", "SELECT 1 AS id");
+            let producer = match producer_type {
+                Some(t) => producer.with_adapter_type(t),
+                None => producer,
+            };
+            let models = [
+                producer,
+                m("reader", "c2", "main", "reader", "SELECT id FROM c2.bad")
+                    .with_adapter_type("duckdb")
+                    .with_two_part_reads_catalog_table(true),
+            ];
+            derive_physical_edges(&models, &[]).edges
+        };
+        let edge = vec![("reader".to_string(), "bad".to_string())];
+        assert!(derive(Some("databricks")).is_empty());
+        assert_eq!(derive(Some("DuckDB")), edge);
+        assert_eq!(derive(None), edge);
     }
 
     /// #2824: a read that matches several producers is ordered after every one

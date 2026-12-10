@@ -62,6 +62,20 @@ struct MissingTimestampColumn {
     columns: String,
 }
 
+/// A refused incremental copy: an earlier copy appended rows after the stored
+/// watermark, and its new watermark was not stored (#2902). Appending again
+/// from the old watermark could add the same rows twice.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "an earlier copy of {table} applied, or may have applied, its rows, but its watermark was \
+     not stored; Rocky refuses to append again from the old watermark, because the same rows \
+     could be added twice. Check {table}, then run rocky state reconcile-watermark --pipeline \
+     <name> to store its watermark from the target, or copy it once with the full_refresh strategy"
+)]
+struct AppendUnconfirmed {
+    table: String,
+}
+
 /// How a failed replication copy is reported, and whether the auto-retry arm
 /// may run it again.
 struct CopyErrorClass {
@@ -251,7 +265,9 @@ fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
 }
 
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
-    if err.is::<CopyWriteOutcomeUnknown>() {
+    // A refused append (#2902) wrote nothing, but a retry would refuse again,
+    // and a person must check the target first: same class as an unknown write.
+    if err.is::<CopyWriteOutcomeUnknown>() || err.is::<AppendUnconfirmed>() {
         return CopyErrorClass {
             failure_kind: FailureKind::Unknown,
             cooldown_seconds: None,
@@ -559,6 +575,7 @@ fn flush_interrupted_watermarks(
         .map(|wm| WatermarkState {
             last_value: wm.timestamp,
             updated_at: wm.timestamp,
+            append_unconfirmed: false,
         })
         .collect();
     let entries: Vec<(&str, &WatermarkState)> = deferred
@@ -8358,6 +8375,7 @@ pub(crate) async fn run_with_direct_gate(
                 WatermarkState {
                     last_value: wm.timestamp,
                     updated_at: wm.timestamp,
+                    append_unconfirmed: false,
                 },
             )
         })
@@ -15431,7 +15449,8 @@ async fn execute_models_phase(
         product_volumes: Some(&product_volumes),
     };
 
-    // Intra-layer concurrency is strictly opt-in via `--parallel N`.
+    // Intra-layer concurrency is strictly opt-in via `--parallel N`. This
+    // covers the model builds and the `--skip-unchanged` gate probes alike.
     // Kahn's layering guarantees no dependencies within a layer, so every
     // model in a layer can run concurrently; the per-layer barrier (await
     // the whole layer before the next) preserves cross-layer dependency
@@ -15724,20 +15743,24 @@ async fn execute_models_phase(
             Option<crate::output::ModelSkipState>,
         )> = Vec::with_capacity(matched.len());
         if gate.config().is_active() {
-            for &(idx, name, model) in &matched {
+            // Pass 1, in order: set aside the models the gate must not
+            // decide, and build the typed IR of every other one. `None` means
+            // "build without a gate decision".
+            let mut typed_irs: Vec<Option<rocky_ir::ModelIr>> = Vec::with_capacity(matched.len());
+            for &(_, name, model) in &matched {
                 // A source volume refused this output: it must reach its
                 // refusal at dispatch, not be skipped as unchanged, or an
                 // `error` breach would pass silently (T-6 slice 2). The gate
                 // records no verdict for it.
                 if source_refusals.get(name).is_some() {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // An open volume breach holds this output (#2581): build it,
                 // so the volume check fails it, rather than skip it as
                 // unchanged and let its descendants build.
                 if super::run_volume::held_by_marker(&product_volumes, &breach_ledger, name) {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // Build the fully-typed IR (merge the typechecker's columns,
@@ -15750,10 +15773,43 @@ async fn execute_models_phase(
                     exec_ctx.surrogate_keys,
                     dialect,
                 )?;
-                match gate
-                    .evaluate(model, &typed_ir, warehouse, state_store)
-                    .await
-                {
+                typed_irs.push(Some(typed_ir));
+            }
+
+            // Pass 2: evaluate the gate for the whole layer, with bounded
+            // concurrency where the adapter runs statements concurrently
+            // (#2876). The decisions come back in input order.
+            let gated: Vec<(&rocky_core::models::Model, &rocky_ir::ModelIr)> = matched
+                .iter()
+                .zip(&typed_irs)
+                .filter_map(|(&(_, _, model), ir)| ir.as_ref().map(|ir| (model, ir)))
+                .collect();
+            // `--parallel` bounds the probes as it bounds the builds: with
+            // `--parallel 1`, or in a `--dag` sub-run (pinned to 1, #1288),
+            // the probes run one at a time.
+            let probe_concurrency = if adapter_supports_concurrency {
+                super::skip_gate::PROBE_CONCURRENCY.min(requested_parallel)
+            } else {
+                1
+            };
+            let mut decisions = gate
+                .evaluate_layer(&gated, warehouse, state_store, probe_concurrency)
+                .await
+                .into_iter();
+
+            // Pass 3, in order: record each verdict and decision.
+            for (&(idx, name, model), ir) in matched.iter().zip(&typed_irs) {
+                if ir.is_none() {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                }
+                // `evaluate_layer` returns one decision per gated model. If
+                // that ever broke, build: a missing decision never skips.
+                let Some(decision) = decisions.next() else {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                };
+                match decision {
                     super::skip_gate::GateDecision::Skip { reason } => {
                         gate.record(name, super::skip_gate::Verdict::Skipped);
                         output.tables_skipped += 1;
@@ -17241,6 +17297,7 @@ fn compute_consumer_baseline(
             upstream_key,
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes,
         });
     }
@@ -20222,6 +20279,7 @@ async fn recovered_target_watermark(
     Ok(Some(WatermarkState {
         last_value: timestamp,
         updated_at: Utc::now(),
+        append_unconfirmed: false,
     }))
 }
 
@@ -20444,6 +20502,62 @@ async fn reconcile_prior_watermarks(
     Ok(replaced)
 }
 
+/// Store the prior watermark of `target` again with `append_unconfirmed` set,
+/// after a copy appended, or may have appended, rows past it and the new
+/// watermark was not stored (#2902). The next append refuses the table until
+/// a new watermark is written. Where recovery covers the table, the in-run
+/// retry or the next run's recovery writes that watermark from the target.
+///
+/// Returns `err`, with a note added if the flag could not be stored.
+async fn mark_append_unconfirmed(
+    state: &Arc<StateStore>,
+    target: &TableRef,
+    prior: Option<&WatermarkState>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let Some(prior) = prior else {
+        return err;
+    };
+    let flagged = WatermarkState {
+        append_unconfirmed: true,
+        ..prior.clone()
+    };
+    let store = Arc::clone(state);
+    let key = target.state_key();
+    let stored = tokio::task::spawn_blocking(move || store.set_watermark(&key, &flagged)).await;
+    let failure = match stored {
+        Ok(Ok(())) => return err,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    warn!(
+        table = %target.full_name(),
+        error = %failure,
+        "could not mark the watermark as unconfirmed; the next run may append the same rows again"
+    );
+    err.context(format!(
+        "Rocky could not record that {} needs a check ({failure}); \
+         do not run it again before you check it",
+        target.full_name()
+    ))
+}
+
+/// [`mark_append_unconfirmed`] for an error of a copy's write statement: only
+/// when the warehouse may have applied it ([`CopyWriteOutcomeUnknown`]). A
+/// write known to have failed left the rows the stored watermark describes.
+async fn mark_unknown_write(
+    state: &Arc<StateStore>,
+    target: &TableRef,
+    prior: Option<&WatermarkState>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.is::<CopyWriteOutcomeUnknown>() {
+        mark_append_unconfirmed(state, target, prior, err).await
+    } else {
+        err
+    }
+}
+
 /// The ordinary retry path repairs only this table. Its run remains
 /// unconfirmed until the final batch accounts for every eligible target.
 #[allow(clippy::too_many_arguments)]
@@ -20624,7 +20738,7 @@ async fn process_table(
         &strategy,
         MaterializationStrategy::Incremental { .. } | MaterializationStrategy::Microbatch { .. }
     );
-    let prior_watermark = if uses_watermark {
+    let prior_state = if uses_watermark {
         let store = Arc::clone(state);
         let key = target_table.state_key();
         let table_name = target_table.full_name();
@@ -20632,10 +20746,18 @@ async fn process_table(
             .await
             .with_context(|| format!("watermark read task panicked for {table_name}"))?
             .with_context(|| format!("could not read prior watermark for {table_name}"))?
-            .map(|watermark| watermark.last_value)
     } else {
         None
     };
+    // #2902: an earlier copy appended rows and its watermark was not stored.
+    // Refuse before the prune check: a pruned table carries its prior
+    // watermark forward as a fresh deferred write, which would clear the flag.
+    if prior_state.as_ref().is_some_and(|wm| wm.append_unconfirmed) {
+        return Err(anyhow::Error::new(AppendUnconfirmed {
+            table: target_table.full_name(),
+        }));
+    }
+    let prior_watermark = prior_state.as_ref().map(|watermark| watermark.last_value);
 
     // --- Skip-unchanged pruning (config `prune_unchanged`, off by default) ---
     //
@@ -21277,6 +21399,8 @@ async fn process_table(
                 statements = ?swap.statements(),
                 "staged replace"
             );
+            // Not flagged (#2902): a staged swap's unknown outcome carries
+            // its own advice (#2889), and the next run restores the backup.
             let outcome = swap.execute(warehouse).await.map_err(|e| {
                 tag_swap_error(
                     e,
@@ -21288,10 +21412,15 @@ async fn process_table(
             swap_notes.extend(outcome.warning);
             outcome.stats
         }
-        None => warehouse
-            .execute_statement_with_stats(&sql)
-            .await
-            .map_err(|e| tag_copy_write_error(anyhow::Error::from(e), &target_table))?,
+        None => match warehouse.execute_statement_with_stats(&sql).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                let err = tag_copy_write_error(anyhow::Error::from(e), &target_table);
+                return Err(
+                    mark_unknown_write(state, &target_table, prior_state.as_ref(), err).await,
+                );
+            }
+        },
     };
 
     // Tagging and watermark updates are deferred to post-run batch phase
@@ -21319,7 +21448,7 @@ async fn process_table(
     // the next strict-`>` run. On the replication path the ts column is an
     // identity-mapped passthrough, so target-MAX is in the same value space as
     // source-MAX for the loaded rows. See `resolve_new_watermark`.
-    let (new_watermark, target_max) = resolve_new_watermark(
+    let (new_watermark, target_max) = match resolve_new_watermark(
         &strategy,
         warehouse,
         dialect,
@@ -21329,17 +21458,22 @@ async fn process_table(
         now,
     )
     .await
-    .map_err(|e| {
+    {
+        Ok(resolved) => resolved,
         // An appending copy's rows are already in the target (#2817). With no
         // stored watermark the copy is a first copy, and a retry is safe.
-        if uses_watermark && prior_watermark.is_some() {
-            e.context(CopyWriteApplied {
+        Err(e) if uses_watermark && prior_watermark.is_some() => {
+            let err = e.context(CopyWriteApplied {
                 table: target_table.full_name(),
-            })
-        } else {
-            e
+            });
+            // The next run would append the same rows from the old watermark
+            // (#2902). A rebuild also leaves rows past it in the target.
+            return Err(
+                mark_append_unconfirmed(state, &target_table, prior_state.as_ref(), err).await,
+            );
         }
-    })?;
+        Err(e) => return Err(e),
+    };
 
     let mut notes = swap_notes;
     if let Some(cutoff) = &hold_back {
@@ -32074,6 +32208,7 @@ merge_keys = ["id"]
                 &WatermarkState {
                     last_value: Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap(),
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -34426,6 +34561,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: deferred.timestamp,
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -35697,6 +35833,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: resolved,
                     updated_at: chrono::Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -36096,6 +36233,7 @@ backend = "local"
                 &rocky_ir::WatermarkState {
                     last_value: watermark.timestamp,
                     updated_at: watermark.timestamp,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -36470,6 +36608,7 @@ backend = "local"
                 &rocky_ir::WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -46335,12 +46474,64 @@ auto_create_schemas = true
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
         let adapter = DuckDbWarehouseAdapter::open(db_path).expect("open duckdb");
-        let opts = PartitionRunOptions::default();
+        run_with_gate_on(
+            &adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_selected`] against a given adapter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_on(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
+        run_with_gate_on_parallel(
+            adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+            0,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_on`] with a given `--parallel` value.
+    #[cfg(feature = "duckdb")]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_gate_on_parallel(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+        parallel: u32,
+    ) -> RunOutput {
+        let opts = PartitionRunOptions {
+            parallel,
+            ..PartitionRunOptions::default()
+        };
         let mut output = RunOutput::new(String::new(), 0, 1);
         super::execute_models(
             models_dir,
             None,
-            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            adapter,
             Some(state_store),
             &opts,
             run_id,
@@ -46578,6 +46769,187 @@ auto_create_schemas = true
             out_off.model_decisions.is_empty(),
             "a gate-off run must surface no per-model decisions"
         );
+    }
+
+    /// A DuckDB adapter that claims concurrent execution and makes each
+    /// target describe slow, so the skip gate's target probes can be seen
+    /// overlapping (#2876). It counts the describes in flight at once, and it
+    /// fails the first describe of one named table, to show a failed probe
+    /// still builds.
+    #[cfg(feature = "duckdb")]
+    struct SlowTargetProbes<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        fail_once: std::sync::Mutex<Option<String>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        describes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for SlowTargetProbes<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+        fn supports_concurrent_execution(&self) -> bool {
+            true
+        }
+        fn classify_failure(
+            &self,
+            err: &rocky_core::traits::AdapterError,
+        ) -> rocky_core::failure_class::FailureClass {
+            self.inner.classify_failure(err)
+        }
+        fn is_missing_object_error(&self, err: &rocky_core::traits::AdapterError) -> bool {
+            self.inner.is_missing_object_error(err)
+        }
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            self.inner.execute_statement_with_stats(sql).await
+        }
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            use std::sync::atomic::Ordering;
+            if table.table.starts_with('m') {
+                self.describes.fetch_add(1, Ordering::SeqCst);
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let mut fail = self.fail_once.lock().unwrap();
+                if fail.as_deref() == Some(table.table.as_str()) {
+                    *fail = None;
+                    return Err(rocky_core::traits::AdapterError::msg(
+                        "injected target describe failure",
+                    ));
+                }
+            }
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #2876: on an adapter that runs statements concurrently, the gate probes
+    /// the targets of one layer at once, at most `min(--parallel,
+    /// PROBE_CONCURRENCY)` at a time, and every decision is the one a serial
+    /// run would make. A target probe that fails still builds its model; the
+    /// others skip. Returns the most target probes seen in flight at once.
+    #[cfg(feature = "duckdb")]
+    async fn gate_probes_with_parallel(models: usize, parallel: u32) -> usize {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+
+        seed_src(&db, 3).await;
+        let names: Vec<String> = (1..=models).map(|i| format!("m{i}")).collect();
+        for name in &names {
+            write_model_with_skip(&models_dir, name, "SELECT id FROM main.src", "");
+        }
+
+        // Baseline build, serial (plain DuckDB).
+        let out1 = run_with_gate(
+            &models_dir,
+            &db,
+            &state,
+            active_gate(true, 0),
+            "run-1",
+            rocky_core::state::RunStatus::Success,
+        )
+        .await;
+        for name in &names {
+            assert!(built(&out1, name), "first run builds {name}");
+        }
+
+        // Second run through the slow, concurrent wrapper. Nothing changed,
+        // so every model would skip, except that `m3`'s target probe fails.
+        let inner = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db).expect("open duckdb");
+        let adapter = SlowTargetProbes {
+            inner: &inner,
+            fail_once: std::sync::Mutex::new(Some("m3".to_string())),
+            in_flight: Default::default(),
+            max_in_flight: Default::default(),
+            describes: Default::default(),
+        };
+        let out2 = run_with_gate_on_parallel(
+            &adapter,
+            &models_dir,
+            &state,
+            active_gate(true, 0),
+            "run-2",
+            rocky_core::state::RunStatus::Success,
+            None,
+            parallel,
+        )
+        .await;
+
+        assert!(built(&out2, "m3"), "a failed target probe must build");
+        assert_eq!(
+            decision_for(&out2, "m3"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            ))
+        );
+        for name in names.iter().filter(|n| *n != "m3") {
+            assert!(!built(&out2, name), "{name} is unchanged and must skip");
+            assert_eq!(
+                decision_for(&out2, name).map(|(d, _)| d),
+                Some(crate::output::ModelDecision::Skip)
+            );
+        }
+        assert_eq!(out2.tables_skipped, models - 1);
+
+        // The decisions keep the serial order.
+        let order = |o: &RunOutput| -> Vec<String> {
+            o.model_decisions.iter().map(|d| d.model.clone()).collect()
+        };
+        assert_eq!(order(&out2), order(&out1));
+
+        // Each gated model probed its target once (the rebuilt `m3`
+        // describes it again to build).
+        assert!(adapter.describes.load(Ordering::SeqCst) >= names.len());
+        adapter.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// #2876: with more models than the bound, the probes fill it exactly.
+    /// `--parallel 3` caps them at 3; `--parallel 16` at `PROBE_CONCURRENCY`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_layer_concurrently_and_a_failed_probe_builds() {
+        let cap = super::super::skip_gate::PROBE_CONCURRENCY;
+        let max = gate_probes_with_parallel(12, 3).await;
+        assert_eq!(max, 3, "--parallel 3: 3 probes at once, saw {max}");
+        let max = gate_probes_with_parallel(cap + 4, 16).await;
+        assert_eq!(
+            max, cap,
+            "--parallel 16: PROBE_CONCURRENCY probes at once, saw {max}"
+        );
+    }
+
+    /// #2876: `--parallel 1` (and the default, and a `--dag` sub-run, both 1)
+    /// keeps the gate probes one at a time, even on a concurrent adapter.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_run_one_at_a_time_under_parallel_1() {
+        let max = gate_probes_with_parallel(6, 1).await;
+        assert_eq!(max, 1, "--parallel 1: one probe at a time, saw {max}");
+        let max = gate_probes_with_parallel(6, 0).await;
+        assert_eq!(max, 1, "default parallel: one probe at a time, saw {max}");
     }
 
     /// Logic changed (a different WHERE predicate) ⇒ BUILD even when upstream
@@ -56937,6 +57309,7 @@ auto_create_schemas = true
                 &WatermarkState {
                     last_value: prior,
                     updated_at: prior,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -57014,6 +57387,7 @@ timestamp_column = "ts"
                     &WatermarkState {
                         last_value: checkpoint.timestamp,
                         updated_at: checkpoint.timestamp,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -57248,7 +57622,8 @@ timestamp_column = "ts"
     /// the target's row count.
     #[cfg(feature = "duckdb")]
     async fn lost_answer_case(mode: LostAnswer) -> (TableError, u32, String) {
-        lost_answer_case_from(mode, false).await
+        let (entry, inserts, rows, _) = lost_answer_case_from(mode, false).await;
+        (entry, inserts, rows)
     }
 
     /// [`lost_answer_case`], or, with `first_copy`, the same copy with no target
@@ -57258,7 +57633,7 @@ timestamp_column = "ts"
     async fn lost_answer_case_from(
         mode: LostAnswer,
         first_copy: bool,
-    ) -> (TableError, u32, String) {
+    ) -> (TableError, u32, String, NextRun) {
         use chrono::TimeZone;
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
@@ -57298,6 +57673,7 @@ timestamp_column = "ts"
                     &WatermarkState {
                         last_value: prior,
                         updated_at: prior,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -57355,13 +57731,70 @@ timestamp_column = "ts"
                 retried.unwrap();
             }
         }
+        let count_rows = || async {
+            inner
+                .execute_query("SELECT COUNT(*) FROM tgt.events")
+                .await
+                .map(|rows| rows.rows[0][0].as_str().unwrap_or_default().to_string())
+                .unwrap_or_default()
+        };
         let inserts = warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst);
-        let rows = inner
-            .execute_query("SELECT COUNT(*) FROM tgt.events")
+        let rows = count_rows().await;
+
+        // #2902: the next run (or a scheduler `retry.max`) starts from the
+        // stored watermark. The warehouse fails only once, so it now answers.
+        let flagged = state
+            .get_watermark(&target.state_key())
+            .unwrap()
+            .is_some_and(|wm| wm.append_unconfirmed);
+        let refused = process_table(&warehouse, &state, &pipeline, &task, false)
             .await
-            .map(|rows| rows.rows[0][0].as_str().unwrap_or_default().to_string())
-            .unwrap_or_default();
-        (entry, inserts, rows)
+            .err();
+        let refused_class = refused
+            .as_ref()
+            .map(|e| classify_table_error(e).failure_kind);
+        let refused = refused.map(|e| format!("{e:#}"));
+        let rows_after_next_run = count_rows().await;
+        // `rocky state reconcile-watermark` stores the target `MAX` without
+        // the flag; the run after it appends again.
+        let reconciled = query_target_max_timestamp(&inner, inner.dialect(), &target, "ts")
+            .await
+            .unwrap()
+            .map(|last_value| WatermarkState {
+                last_value,
+                updated_at: Utc::now(),
+                append_unconfirmed: false,
+            });
+        state
+            .batch_reconcile_watermarks(&[(target.state_key(), reconciled)])
+            .unwrap();
+        let after_reconcile = process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        let next = NextRun {
+            flagged,
+            refused,
+            refused_class,
+            rows_after_next_run,
+            after_reconcile,
+            rows_after_reconcile: count_rows().await,
+        };
+        (entry, inserts, rows, next)
+    }
+
+    /// What the run after a [`lost_answer_case_from`] failure did (#2902).
+    #[cfg(feature = "duckdb")]
+    struct NextRun {
+        /// The stored watermark carried `append_unconfirmed` after the failure.
+        flagged: bool,
+        /// The next run's error, when it refused the table.
+        refused: Option<String>,
+        refused_class: Option<FailureKind>,
+        rows_after_next_run: String,
+        /// The run after `rocky state reconcile-watermark`.
+        after_reconcile: Result<(), String>,
+        rows_after_reconcile: String,
     }
 
     /// Runs every statement on DuckDB under Trino's dialect, so a rebuild of
@@ -57548,6 +57981,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: prior,
                     updated_at: prior,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -57770,6 +58204,147 @@ timestamp_column = "ts"
         );
     }
 
+    /// #2902: after the failure above, the stored watermark stayed old, and
+    /// the next run (or a scheduler `retry.max`) appended the same rows again.
+    /// The next run must refuse the table and write nothing, until
+    /// `rocky state reconcile-watermark` stores the target's watermark.
+    ///
+    /// Fails before the fix: the next run succeeds and the target holds three
+    /// rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_next_run_after_an_applied_write_refuses_to_append_again() {
+        let (_, inserts, rows, next) =
+            lost_answer_case_from(LostAnswer::OnPostWriteRead, false).await;
+        assert_eq!((inserts, rows.as_str()), (1, "2"));
+        assert!(next.flagged, "the failure must mark the stored watermark");
+        let refused = next.refused.expect("the next run must refuse the table");
+        assert!(
+            refused.contains("its watermark was not stored")
+                && refused.contains("rocky state reconcile-watermark"),
+            "{refused}"
+        );
+        assert_eq!(next.refused_class, Some(FailureKind::Unknown));
+        assert_eq!(
+            next.rows_after_next_run, "2",
+            "the rows must not be appended again"
+        );
+        next.after_reconcile.unwrap();
+        assert_eq!(next.rows_after_reconcile, "2");
+    }
+
+    /// #2902: the same for a write whose answer was lost: the warehouse may
+    /// have applied it, so the next run must not append from the old watermark.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_next_run_after_an_unknown_write_refuses_to_append_again() {
+        let (_, _, rows, next) = lost_answer_case_from(LostAnswer::OnWrite, false).await;
+        assert_eq!(rows, "2");
+        assert!(next.flagged);
+        assert!(next.refused.is_some());
+        assert_eq!(next.rows_after_next_run, "2");
+        next.after_reconcile.unwrap();
+        assert_eq!(next.rows_after_reconcile, "2");
+    }
+
+    /// #2902: where recovery covers the table, the in-run retry stores the
+    /// target's watermark first, which clears the flag. The retry must run
+    /// and append nothing twice.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_retry_with_recovery_clears_the_unconfirmed_flag() {
+        use chrono::TimeZone;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        let warehouse = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            // Row 2 was appended; its watermark was not stored.
+            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id <= 2",
+        ] {
+            warehouse.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let recovery = events_recovery().remove(0);
+        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &recovery.target.state_key(),
+                &WatermarkState {
+                    last_value: prior,
+                    updated_at: prior,
+                    append_unconfirmed: true,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let refused = process_table(&warehouse, &state, &pipeline, &task, false).await;
+        assert!(refused.is_err_and(|e| e.is::<AppendUnconfirmed>()));
+
+        retry_table_after_recovery(
+            &warehouse,
+            &state,
+            &pipeline,
+            &task,
+            Some(&recovery),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let rows = warehouse
+            .execute_query("SELECT COUNT(*) FROM tgt.events")
+            .await
+            .unwrap();
+        assert_eq!(rows.rows[0][0].as_str(), Some("2"));
+        let stored = state
+            .get_watermark(&recovery.target.state_key())
+            .unwrap()
+            .unwrap();
+        assert!(!stored.append_unconfirmed);
+    }
+
+    /// #2902: a read that failed before the copy wrote nothing. The stored
+    /// watermark is still right, so nothing is flagged and the next run copies.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_before_the_write_does_not_block_the_next_run() {
+        let (_, _, _, next) = lost_answer_case_from(LostAnswer::OnPreCopyRead, false).await;
+        assert!(!next.flagged);
+        assert_eq!(next.refused, None);
+    }
+
     /// #2817: where recovery covers the table, the retry reads the target's
     /// watermark first, so the same failure is still retried.
     #[test]
@@ -57828,7 +58403,10 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_failure_after_a_first_copy_is_still_retried() {
-        let (entry, _, _) = lost_answer_case_from(LostAnswer::OnPostWriteRead, true).await;
+        let (entry, _, _, next) = lost_answer_case_from(LostAnswer::OnPostWriteRead, true).await;
+        // #2902: a first copy stores no watermark, so nothing is flagged.
+        assert!(!next.flagged);
+        assert_eq!(next.refused, None);
         assert!(!entry.may_still_run, "{}", entry.error);
         assert_eq!(entry.failure_kind, FailureKind::Transient);
         assert!(!entry.error.contains("was applied"), "{}", entry.error);
@@ -58512,6 +59090,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -58707,6 +59286,7 @@ timestamp_column = "ts"
         let durable = WatermarkState {
             last_value: watermark.timestamp,
             updated_at: watermark.timestamp,
+            append_unconfirmed: false,
         };
         state
             .batch_set_watermarks_and_confirm_runs(

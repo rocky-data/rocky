@@ -913,8 +913,8 @@ pub trait WarehouseAdapter: Send + Sync {
     /// it — so it returns `false`.
     ///
     /// The transformation runner consults this to cap intra-layer model
-    /// concurrency: adapters returning `false` always run serially regardless
-    /// of the `--parallel` flag.
+    /// concurrency and the `--skip-unchanged` gate probes: adapters returning
+    /// `false` always run serially regardless of the `--parallel` flag.
     fn supports_concurrent_execution(&self) -> bool {
         true
     }
@@ -2017,11 +2017,12 @@ pub trait SqlDialect: Send + Sync {
 
     /// The dialect's variable-length string type name, for an explicit
     /// `CAST(... AS <type>)`. Used by the data-grounding tools to coerce a
-    /// column to text for min/max display and value listing.
+    /// column to text for min/max display and value listing, by surrogate
+    /// keys, and to type `snapshot_id` in the snapshot bootstrap DDL.
     ///
-    /// Default: `"VARCHAR"` — accepted by DuckDB, Snowflake, Databricks, and
-    /// Trino. BigQuery overrides to `"STRING"` because `VARCHAR` is not a
-    /// BigQuery type and the cast is rejected.
+    /// Default: `"VARCHAR"` — accepted by DuckDB, Snowflake and Trino.
+    /// Dialects that need another spelling override it, for example
+    /// BigQuery (`"STRING"`), where `VARCHAR` is not a type.
     fn string_type_name(&self) -> &'static str {
         "VARCHAR"
     }

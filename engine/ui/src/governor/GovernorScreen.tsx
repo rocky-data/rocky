@@ -5,6 +5,7 @@ import { AuditScreen } from "./AuditScreen";
 import { BriefScreen } from "./BriefScreen";
 import { ComplianceScreen } from "./ComplianceScreen";
 import { CustodyScreen } from "./CustodyScreen";
+import { PoliciesScreen } from "./PoliciesScreen";
 import { ProductsScreen } from "./ProductsScreen";
 import { ScorecardScreen } from "./ScorecardScreen";
 import { GOVERNOR_TABS, governorAreaOf, governorTabFromSegment } from "./tabs";
@@ -30,6 +31,7 @@ export function GovernorScreen({
   custody,
   audit,
   products,
+  policies,
 }: {
   brief?: ReactNode;
   scorecard?: ReactNode;
@@ -38,6 +40,7 @@ export function GovernorScreen({
   custody?: (subject: string | null) => ReactNode;
   audit?: (product: string | null) => ReactNode;
   products?: (name: string | null) => ReactNode;
+  policies?: ReactNode;
 }) {
   const segments = useSegments();
   const tab = governorTabFromSegment(segments[1]);
@@ -69,6 +72,9 @@ export function GovernorScreen({
       break;
     case "products":
       screen = products ? products(productName) : <ProductsScreen name={productName} />;
+      break;
+    case "policies":
+      screen = policies ?? <PoliciesScreen />;
       break;
   }
 
