@@ -695,10 +695,27 @@ async fn stop_interrupted_iteration<F: std::future::Future>(
         eprintln!("\n[watch] second signal — terminating without the state upload");
         std::process::exit(130);
     });
-    sink.settle_all().await.context(
+    settle_and_publish(sink).await.context(
         "the interrupted run's terminal state upload failed, so the remote state ledger does \
          not hold what the run committed",
-    )?;
+    )
+}
+
+/// Settle the dropped sessions, then publish the policy decision rows of any
+/// whose upload failed, as a run that finishes does (#2976). The next state
+/// download would drop them otherwise.
+pub(super) async fn settle_and_publish(sink: &DroppedSessionSink) -> Result<()> {
+    let settled = sink.settle_all().await;
+    for owed in sink.take_unpublished_rows() {
+        super::apply::publish_rows_from_scratch(
+            &owed.state,
+            owed.replicate_schema_cache,
+            &owed.state_path,
+            owed.rows,
+        )
+        .await;
+    }
+    settled?;
     Ok(())
 }
 
