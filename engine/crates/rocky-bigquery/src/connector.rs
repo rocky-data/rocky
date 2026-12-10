@@ -1623,6 +1623,16 @@ impl WarehouseAdapter for BigQueryAdapter {
         Ok(columns)
     }
 
+    /// `last_modified_time`, `row_count` and `size_bytes` of a table, from
+    /// the dataset's `__TABLES__` (#2895). This is a veto-only marker:
+    /// replication `prune_unchanged` does not use it. Rows still in the
+    /// streaming buffer may not move `last_modified_time` yet. The skip gate
+    /// then decides on `MAX(ts)` and `COUNT(*)`, as it did before.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        let sql = skip_gate_marker_sql(table)?;
+        Ok(skip_gate_marker_from(&self.execute_query(&sql).await?))
+    }
+
     async fn list_tables(&self, catalog: &str, schema: &str) -> AdapterResult<Vec<String>> {
         // BigQuery: catalog = project (allows hyphens), schema = dataset.
         validate_gcp_project_id(catalog).map_err(AdapterError::new)?;
@@ -1750,6 +1760,45 @@ impl WarehouseAdapter for BigQueryAdapter {
         );
         self.execute_statement(&sql).await
     }
+}
+
+/// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2895).
+///
+/// Reads the dataset's `__TABLES__` metadata view. `type = 1` keeps a table
+/// and drops a view (`2`) and an external table (`3`), whose metadata does
+/// not move when their data does. BigQuery names are case-sensitive, so the
+/// table matches exactly.
+fn skip_gate_marker_sql(table: &TableRef) -> AdapterResult<String> {
+    validate_gcp_project_id(&table.catalog).map_err(AdapterError::new)?;
+    validate_identifier(&table.schema).map_err(AdapterError::new)?;
+    validate_identifier(&table.table).map_err(AdapterError::new)?;
+    Ok(format!(
+        "SELECT last_modified_time, row_count, size_bytes \
+         FROM `{}`.`{}`.__TABLES__ WHERE table_id = '{}' AND type = 1",
+        table.catalog, table.schema, table.table
+    ))
+}
+
+/// `last_modified_time|row_count|size_bytes` from exactly one row, or
+/// `None`. No row means no table by that name; a missing
+/// `last_modified_time` gives no marker.
+fn skip_gate_marker_from(result: &QueryResult) -> Option<String> {
+    let [row] = result.rows.as_slice() else {
+        return None;
+    };
+    let cell = |i: usize| -> Option<String> {
+        match row.get(i)? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    };
+    let last_modified = cell(0)?;
+    Some(format!(
+        "{last_modified}|{}|{}",
+        cell(1).unwrap_or_default(),
+        cell(2).unwrap_or_default()
+    ))
 }
 
 fn describe_columns_sql(table: &TableRef) -> String {
@@ -2692,6 +2741,68 @@ fn is_nullable_cell(cell: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marker_table(c: &str, s: &str, t: &str) -> TableRef {
+        TableRef {
+            catalog: c.into(),
+            schema: s.into(),
+            table: t.into(),
+        }
+    }
+
+    #[test]
+    fn skip_gate_marker_sql_reads_tables_metadata_for_a_hyphenated_project() {
+        let sql = skip_gate_marker_sql(&marker_table("my-project-1", "raw", "Orders")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_modified_time, row_count, size_bytes \
+             FROM `my-project-1`.`raw`.__TABLES__ WHERE table_id = 'Orders' AND type = 1"
+        );
+    }
+
+    #[test]
+    fn skip_gate_marker_sql_refuses_an_unsafe_part() {
+        for t in [
+            marker_table("my_project'", "raw", "orders"),
+            marker_table("my-project-1", "ra-w", "orders"),
+            marker_table("my-project-1", "raw", "o'rders"),
+        ] {
+            assert!(skip_gate_marker_sql(&t).is_err(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn skip_gate_marker_needs_exactly_one_row_with_a_modified_time() {
+        use serde_json::json;
+        let result = |rows| QueryResult {
+            columns: vec![
+                "last_modified_time".into(),
+                "row_count".into(),
+                "size_bytes".into(),
+            ],
+            rows,
+        };
+        let one = result(vec![vec![
+            json!("1733700000123"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_eq!(
+            skip_gate_marker_from(&one).as_deref(),
+            Some("1733700000123|10|2048")
+        );
+        let moved = result(vec![vec![
+            json!("1733700009999"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_ne!(skip_gate_marker_from(&one), skip_gate_marker_from(&moved));
+        assert_eq!(skip_gate_marker_from(&result(vec![])), None);
+        let null = vec![serde_json::Value::Null, json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![null])), None);
+        let row = vec![json!("1"), json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![row.clone(), row])), None);
+    }
 
     #[test]
     fn nullable_cell_fails_safe() {

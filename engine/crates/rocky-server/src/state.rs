@@ -667,10 +667,13 @@ impl ServerState {
                         rocky_compiler::compile::compile_preloaded_models(models, &config)
                             .map_err(|e| e.to_string())?;
                     if let Some(project) = &gate_config {
-                        result.diagnostics.extend(missing_models_dir_diagnostics(
-                            project,
-                            &loaded.missing_roots,
-                        ));
+                        result.diagnostics.extend(
+                            rocky_compiler::models_loader::missing_models_dir_diagnostics(
+                                project,
+                                &loaded.missing_roots,
+                                "/models and /dag show none of its models",
+                            ),
+                        );
                     }
                     result
                 }
@@ -899,37 +902,6 @@ fn has_transformation_pipeline(project: &rocky_core::config::RockyConfig) -> boo
         .pipelines
         .values()
         .any(|pipeline| pipeline.as_transformation().is_some())
-}
-
-/// A `W014` warning for each transformation pipeline whose models directory
-/// does not exist and that does not set `allow_empty_models = true`.
-/// `rocky run` fails on such a pipeline, so the served project must not show
-/// it as one with no models without saying why.
-fn missing_models_dir_diagnostics(
-    project: &rocky_core::config::RockyConfig,
-    missing_roots: &[(String, PathBuf)],
-) -> Vec<rocky_compiler::diagnostic::Diagnostic> {
-    missing_roots
-        .iter()
-        .filter(|(pipeline, _)| {
-            project
-                .pipelines
-                .get(pipeline)
-                .and_then(|p| p.as_transformation())
-                .is_some_and(|tx| !tx.allow_empty_models)
-        })
-        .map(|(pipeline, dir)| {
-            rocky_compiler::diagnostic::Diagnostic::warning(
-                rocky_compiler::diagnostic::W014,
-                "rocky.toml",
-                rocky_compiler::models_loader::missing_models_dir_warning(
-                    dir,
-                    pipeline,
-                    "/models and /dag show none of its models",
-                ),
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1349,7 +1349,7 @@ async fn execute_run_plan(
     // For Phase 2, `run` emits its output directly and we emit the
     // ApplyOutput envelope *after* on a best-effort basis. A future phase
     // can capture run's output to embed it in `ApplyOutput.result`.
-    crate::commands::run::run(
+    Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: `run` executes the SAME snapshot the apply gate
         // verified — no internal re-load a timed swap could redirect (#1120).
@@ -1388,7 +1388,7 @@ async fn execute_run_plan(
         false,
         None, // #1460: not a replication plan
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply run plan '{plan_id}' failed"))
 
@@ -2179,7 +2179,7 @@ pub(crate) async fn publish_gate_rows(
             plan_id,
             rows = count,
             reason,
-            "policy decision rows of a run that exited early were not published to the remote state: this \
+            "policy decision rows of a run that exited without uploading them were not published to the remote state: this \
              run's state upload is suppressed. The next state download drops them"
         );
         return;
@@ -2205,7 +2205,7 @@ pub(crate) async fn publish_gate_rows(
         plan_id,
         rows = count,
         error = %format!("{e:#}"),
-        "policy decision rows of a run that exited early were not published to the remote state. The next \
+        "policy decision rows of a run that exited without uploading them were not published to the remote state. The next \
          state download drops them"
     );
     // A failed seam leaves the remote copy in the local file, without these
@@ -6175,7 +6175,7 @@ async fn run_apply_replication_plan(
 
     let replication_shadow_config = replication_shadow_config(&replication_plan, state_path)?;
 
-    let termination = crate::commands::run::run(
+    let termination = Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: the SAME snapshot the drift check read (#1120).
         std::sync::Arc::clone(&loaded),
@@ -6218,7 +6218,7 @@ async fn run_apply_replication_plan(
         false,
         Some((plan_id, replication_plan.source_state_snapshot.as_slice())), // #1460
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply replication plan '{plan_id}' failed"));
     let termination = match termination {

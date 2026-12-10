@@ -698,6 +698,11 @@
       },
       "AiSyncProposal": {
         "properties": {
+          "applied": {
+            "default": false,
+            "description": "Whether `--apply` wrote this proposal to the model file and advanced its upstream baseline. Always `false` without `--apply`.",
+            "type": "boolean"
+          },
           "diff": {
             "type": "string"
           },
@@ -3236,7 +3241,7 @@
         "type": "object"
       },
       "BriefAutonomySection": {
-        "description": "Autonomy section — rules whose autonomy budget is currently exhausted (degraded to `require_review`) and policy freezes in force.\n\nThis is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, `no_data` when nothing is degraded or frozen.",
+        "description": "Autonomy section — rules whose autonomy budget is currently exhausted (degraded to `require_review`) and policy freezes in force.\n\nThis is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, or when `[state]` is a remote backend, nothing is frozen, and either a `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no durable freeze-marker tier read (Valkey, or an unreadable tier). The local ledger is only a mirror there: budget failures are not counted, freezes may be missing, and the note says which. `no_data` when nothing is degraded or frozen.",
         "properties": {
           "active_freezes": {
             "description": "Policy freezes currently in force.",
@@ -11814,6 +11819,13 @@
             "description": "`rocky ci-diff` — the structural model diff between a git ref and the `HEAD` commit, with the column lineage it moves. Uncommitted edits are not compared. Read-only: the job writes nothing itself, except its job record, which the server keeps in its state store (by default `models/.rocky-state.redb`, inside the project). It reads `data/seed.sql` from `HEAD`; a seed committed there runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`, so in a partial clone a missing object fails the job and nothing is fetched. It takes no mutation permit, so it never blocks a run. At most one runs at a time; a second submission is refused `409 mutation_in_progress`.",
             "enum": [
               "diff"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "`rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.",
+            "enum": [
+              "lineage_diff"
             ],
             "type": "string"
           }
@@ -30829,7 +30841,7 @@
                 }
               }
             },
-            "description": "Another diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
           }
         },
         "summary": "Submit a model diff job",
@@ -30905,6 +30917,78 @@
           }
         },
         "summary": "Submit a freeze job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/lineage_diff": {
+      "post": {
+        "description": "Submit a `lineage_diff` job: `rocky lineage-diff`, the same model diff as `diff` with each changed column's downstream consumers on `HEAD` and, for a removed column, `consumer_impact` (what happened to each model that read it). The result is the `lineage-diff` output, which names both refs (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It runs under the rules of `diff`: read-only, `data/seed.sql` read from `HEAD`, the same git environment, no mutation permit. It shares the diff's single-flight slot: while a `diff` or a `lineage_diff` runs, a second submission of either answers `409 mutation_in_progress` with the running job's id. Body field, optional: `base` (a git ref, default `main`, validated before the job starts). Any other field, `semantic` included, is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
+        "operationId": "submitLineageDiffJob",
+        "parameters": [
+          {
+            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "in": "header",
+            "name": "X-Rocky-Principal",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobRequest"
+              }
+            }
+          },
+          "description": "Optional job parameters. An empty body runs the verb with its defaults.",
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "job_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "job_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Job accepted. Poll `GET /api/v1/jobs/{id}` for status."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request body or a header could not be parsed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+          }
+        },
+        "summary": "Submit a lineage diff job",
         "tags": [
           "jobs"
         ]

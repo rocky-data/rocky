@@ -157,12 +157,12 @@ export const NOT_YET_HEADING = "No page yet";
 /**
  * Whether an area's screen carries its own tab bar. Governance does: its
  * Scorecard, Custody and Audit tabs; Quality does too: Tests and Freshness;
- * and Settings, with its four. There the tab is the current page, and
+ * Settings, with its four; and Project (the estate): Overview, Problems and Maintenance. There the tab is the current page, and
  * the sidebar entry is only the current section — two `aria-current="page"`
  * marks on one page would tell a screen reader two different things are it.
  */
 export function areaHasTabs(id: AreaId): boolean {
-  if (id === "quality" || id === "settings") return true;
+  if (id === "quality" || id === "settings" || id === "estate") return true;
   return GOVERNOR_TABS.filter((tab) => tab.area === id).length > 1;
 }
 

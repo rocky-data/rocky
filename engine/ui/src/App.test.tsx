@@ -13,6 +13,7 @@ import {
   type Waiting,
 } from "./App";
 import { AREAS, NOT_YET_HEADING, areaFromPath } from "./areas";
+import { EstateScreen, defaultLoaders } from "./estate/EstateScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { OPERATOR_MODE_LABEL, READ_ONLY_REASON } from "./operator";
 import type { JobListClient } from "./jobs/store";
@@ -524,7 +525,7 @@ describe("App", () => {
     ["/ui/governor/audit/revenue%20daily", "Oversight", "true", "governor slot"],
     ["/ui/governor/products/revenue%20daily", "Data products", "page", "governor slot"],
     ["/ui/review/plan-1", "Changes", "page", "review slot"],
-    ["/ui/nope", "Project", "page", "estate slot"],
+    ["/ui/nope", "Project", "true", "estate slot"],
   ])("deep-links %s under %s", (path, area, mark, slot) => {
     window.history.pushState(null, "", path);
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -538,7 +539,6 @@ describe("App", () => {
     ["/ui/governor/custody/freeze%3Aglobal", "Trace"],
     ["/ui/governor/audit", "Audit log"],
     ["/ui/governor/products", "Data products"],
-    ["/ui/estate", "Project"],
   ])("marks exactly one current page on the whole page at %s", (path, page) => {
     // The real governor tab bar, not a slot: the defect this pins was a tab
     // and a sidebar entry both claiming the page, which a slot cannot show.
@@ -557,6 +557,33 @@ describe("App", () => {
     expect([...pages].map((node) => node.textContent)).toEqual([page]);
   });
 
+  it.each([
+    ["/ui/estate", "Overview"],
+    ["/ui/estate/problems", "Problems"],
+    ["/ui/estate/maintenance", "Maintenance"],
+    ["/ui/nope/problems", "Overview"],
+  ])("marks exactly one current page on the real Project screen at %s", (path, page) => {
+    // The real Project screen, not a stub: its own tab bar and the sidebar
+    // entry must not both claim the page.
+    window.history.pushState(null, "", path);
+    const down = () => Promise.reject(new Error("offline"));
+    const estate = (
+      <EstateScreen
+        loaders={{ ...defaultLoaders, project: down, dag: down, models: down, runs: down, schedule: down, spool: down }}
+        refreshMs={0}
+        loadCompile={down}
+        loadLint={down}
+        loadRetention={down}
+        loadRetentionDrift={down}
+        loadGc={down}
+      />
+    );
+    render(<App fetchMeta={readyMeta} {...slots} estate={estate} />);
+    const pages = document.querySelectorAll('[aria-current="page"]');
+    expect([...pages].map((node) => node.textContent)).toEqual([page]);
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
+  });
+
   it("follows Back and Forward", async () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -567,7 +594,8 @@ describe("App", () => {
       window.history.back();
     });
     await waitFor(() => expect(screen.getByText("estate slot")).toBeInTheDocument());
-    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "page");
+    // Project has tabs, so its sidebar entry is the current section.
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
   });
 
   describe("the drawer below the breakpoint", () => {
@@ -593,7 +621,7 @@ describe("App", () => {
     });
 
     it("leaves one set of areas in the reading order while it is open", async () => {
-      window.history.pushState(null, "", "/ui/estate");
+      window.history.pushState(null, "", "/ui/review");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const button = openButton();
       fireEvent.click(button);
@@ -607,7 +635,7 @@ describe("App", () => {
       const announced = [...document.querySelectorAll('[aria-current="page"]')].filter(
         (node) => node.closest('[aria-hidden="true"]') === null,
       );
-      expect(announced.map((node) => node.textContent)).toEqual(["Project"]);
+      expect(announced.map((node) => node.textContent)).toEqual(["Changes"]);
       // And the engine line is drawn twice but read once, from one request.
       expect(screen.getAllByText("engine slot")).toHaveLength(2);
     });

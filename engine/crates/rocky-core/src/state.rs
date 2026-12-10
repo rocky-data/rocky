@@ -1296,6 +1296,17 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   `None`, which means "not recorded". Guarded by
 ///   `test_pre_delivery_timing_model_execution_forward_deserializes_to_none`
 ///   and `test_pre_queued_ms_run_record_forward_deserializes_to_none`.
+///
+/// - **[`UpstreamSig::change_marker`]** (#2895, at v36). The upstream's
+///   per-table change marker, read by the `--skip-unchanged` gate as a veto
+///   only: it can turn a skip into a build, never a build into a skip. A
+///   binary that ignores it decides on `MAX(ts)` and `COUNT(*)` exactly as
+///   before, so it loses only the extra rebuild, never safety. It is omitted
+///   when `None`, so a row without it is byte-identical to an older row. A
+///   row from an older binary reads back `None`. The gate then rebuilds once
+///   if the adapter now has a marker, because there is no baseline to
+///   compare. Guarded by
+///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
 const CURRENT_SCHEMA_VERSION: u32 = 36;
 
 /// Errors from the embedded redb state store.
@@ -3176,6 +3187,17 @@ pub struct UpstreamSig {
     /// the rowcount fallback is enabled. `None` otherwise.
     #[serde(default)]
     pub row_count: Option<u64>,
+    /// The adapter's opaque per-table change marker
+    /// ([`crate::traits::WarehouseAdapter::skip_gate_change_marker`]) for the
+    /// upstream, compared only for equality. The skip gate uses it as a veto:
+    /// a marker that moved, or one present on only one side, means changed.
+    /// An equal marker alone never proves the upstream unchanged. `None` when
+    /// the adapter has no marker, the probe failed, or the upstream name is
+    /// not `catalog.schema.table` with plain parts (on BigQuery, a
+    /// backtick-quoted GCP project ID is accepted as the catalog). Omitted when `None`, so a record
+    /// without it is byte-identical to an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_marker: Option<String>,
 
     // --- Consumer-side column baseline (schema v13) ----------------------
     /// The per-column content hashes this downstream **consumed** from this
@@ -15991,6 +16013,7 @@ mod tests {
             upstream_key: "cat.sch.orders".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![ColumnHash {
                 column: "id".to_string(),
                 hash: "col-hash".to_string(),
@@ -15999,6 +16022,26 @@ mod tests {
         let json = serde_json::to_string(&v13).unwrap();
         let back: UpstreamSig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, v13);
+    }
+
+    /// An `UpstreamSig` written before `change_marker` existed reads back
+    /// `None`, and a `None` marker is not written, so such a row stays
+    /// byte-identical. A present marker round-trips.
+    #[test]
+    fn test_pre_change_marker_upstream_sig_forward_deserializes_to_none() {
+        let old_blob = br#"{"upstream_key":"cat.sch.orders","max_ts":null,"row_count":42}"#;
+        let sig: UpstreamSig = serde_json::from_slice(old_blob).unwrap();
+        assert_eq!(sig.change_marker, None);
+        let json = serde_json::to_string(&sig).unwrap();
+        assert!(!json.contains("change_marker"), "{json}");
+
+        let with_marker = UpstreamSig {
+            change_marker: Some("2026-12-07T10:00:00Z|3|4096".to_string()),
+            ..sig
+        };
+        let json = serde_json::to_string(&with_marker).unwrap();
+        let back: UpstreamSig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, with_marker);
     }
 
     /// A v11 `ModelExecution` blob (carrying the triple) must back-read on a
