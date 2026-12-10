@@ -42,9 +42,10 @@ export interface ApiClientOptions {
   /** Defaults to `""` (same origin). Tests pass an absolute base. */
   base?: string;
   /**
-   * Extra request headers. The one caller today is the samples panel, which
-   * must send `X-Rocky-Allow-Warehouse: true` — and only when the viewer has
-   * asked for rows, never on a page load. Kept out of the default so a header
+   * Extra request headers. The callers are the warehouse reads (samples,
+   * freshness, the retention read on Maintenance), which must send
+   * `X-Rocky-Allow-Warehouse: true` — and only when the viewer has pressed
+   * their button, never on a page load. Kept out of the default so a header
    * that spends money is always written at its call site.
    */
   headers?: Record<string, string>;

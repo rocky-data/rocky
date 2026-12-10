@@ -253,6 +253,56 @@ pub fn missing_models_dir_warning(models_dir: &Path, pipeline: &str, consequence
     )
 }
 
+/// The transformation pipelines whose models root does not exist, with the
+/// path that failed to resolve. It reads no model, so it is cheap.
+///
+/// # Errors
+///
+/// Returns the [`locate_models_dir`] refusal, such as a glob that resolves
+/// outside the project.
+pub fn missing_transformation_roots(
+    config_path: &Path,
+    cfg: &rocky_core::config::RockyConfig,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut missing = Vec::new();
+    for (name, pipeline) in &cfg.pipelines {
+        let Some(t) = pipeline.as_transformation() else {
+            continue;
+        };
+        if let ModelsDir::Absent(path) = locate_models_dir(&t.models, config_path)? {
+            missing.push((name.clone(), path));
+        }
+    }
+    Ok(missing)
+}
+
+/// A `W014` warning for each transformation pipeline in `missing_roots` that
+/// does not set `allow_empty_models = true`. `rocky run` fails on such a
+/// pipeline, so a report must not show it as one with no models without
+/// saying why. `consequence` names what the report is missing.
+pub fn missing_models_dir_diagnostics(
+    cfg: &rocky_core::config::RockyConfig,
+    missing_roots: &[(String, PathBuf)],
+    consequence: &str,
+) -> Vec<crate::diagnostic::Diagnostic> {
+    missing_roots
+        .iter()
+        .filter(|(pipeline, _)| {
+            cfg.pipelines
+                .get(pipeline)
+                .and_then(|p| p.as_transformation())
+                .is_some_and(|tx| !tx.allow_empty_models)
+        })
+        .map(|(pipeline, dir)| {
+            crate::diagnostic::Diagnostic::warning(
+                crate::diagnostic::W014,
+                "rocky.toml",
+                missing_models_dir_warning(dir, pipeline, consequence),
+            )
+        })
+        .collect()
+}
+
 /// Load all models under `models_dir` (every directory beneath it, #1328),
 /// including `.rocky` DSL files.
 ///

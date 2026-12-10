@@ -25,7 +25,7 @@ An `incremental` model that reads a raw source follows one of two rules:
 
 | Model | When it can skip |
 |---|---|
-| `lookback` above `0` | `MAX(<timestamp>)` is within `lag_tolerance_seconds` and `COUNT(*)` is unchanged, so it needs `skip_rowcount_fallback`. Its build re-reads rows below the watermark. |
+| `lookback` above `0` | `MAX(<timestamp>)` is within `lag_tolerance_seconds` and `COUNT(*)` is unchanged, so it needs `skip_rowcount_fallback`. Its build re-reads rows below the watermark. On Databricks, a moved change marker rebuilds first, so the tolerance has no effect there. |
 | No `lookback` (or `0`) | Never. It always builds, whatever its SQL, and `skip_rowcount_fallback` cannot make it skip. |
 
 A model without a `lookback` reads only the rows above its target's own `MAX(<timestamp>)`. That value can sit below the source's, for example when the SQL filters or joins rows away, or when a `unique_key` upsert keeps the older of two rows for one key. A late row in that gap changes the output while the source `MAX(<timestamp>)` stays the same. Rocky does not try to prove from the SQL that a model copies every row.
@@ -72,6 +72,8 @@ A `full_refresh` model **is** eligible. A deterministic full-refresh whose logic
 ### What the signals miss
 
 - `COUNT(*)` (`skip_rowcount_fallback`) misses any change that keeps the row count: a same-count `UPDATE`, a `DELETE` plus an `INSERT`, a truncate and reload, a view redefinition or a column type change.
+- On Databricks the gate also reads a change marker for each raw source, from `DESCRIBE DETAIL`. A Delta table's marker moves on every commit, so a same-count write there now forces a rebuild. The marker can only force a build: it never lets a model skip. It is read only for a source named in full as `catalog.schema.table`. A view has no marker, so the gap stays for views and for every other warehouse. Maintenance commits, such as `OPTIMIZE` or predictive optimization, also move the marker, so they rebuild the models that read that table. A write that adds no rows can also record a commit, for example an incremental load that found nothing new. If your replication writes into a source table on every run, the models that read it can rebuild on every run; `prune_unchanged` skips the copy of an unchanged table. A model whose last build recorded no marker rebuilds once, on its first run with one. If Rocky cannot read the marker on every run (for example, a missing privilege), the gap stays for that source, and each run logs a warning. A quoted name, such as a catalog with a hyphen, gets no marker.
+- The marker is checked before `lag_tolerance_seconds`. A forward move of `MAX(ts)` needs a commit, and a commit moves the marker. So on Databricks, for a source named as `catalog.schema.table`, `lag_tolerance_seconds` has no effect: any write rebuilds.
 - The upstream build check compares build start times in the state store. Runs from hosts whose clocks disagree can defeat it. So can two runs at once, if the upstream build starts first and finishes after the model reads it.
 - The target check asks only whether the table exists. It does not detect rows changed in the target by hand.
 
@@ -114,7 +116,7 @@ lag_tolerance_seconds = 0        # default: any MAX(ts) movement forces a rebuil
 ```
 
 - `skip_rowcount_fallback` allows a `COUNT(*)` stability signal: the only signal when an upstream has no timestamp to probe, and a second required one for an `incremental` model with a `lookback`. It does not let an `incremental` model without a `lookback` that reads a raw source skip. Rowcount equality is weaker than a watermark: it can miss a same-size in-place `UPDATE`, or a matched insert plus delete.
-- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. Only an `incremental` model with a `lookback` reads it, with `skip_rowcount_fallback` on, and its `COUNT(*)` must also be unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
+- `lag_tolerance_seconds` (default `0`) is the largest forward move of a raw source's `MAX(ts)`, against the prior build, that still counts as unchanged. Only an `incremental` model with a `lookback` reads it, with `skip_rowcount_fallback` on, and its `COUNT(*)` must also be unchanged. At `300`, a move from `10:00:00` to `10:03:00` can skip; a move to `10:06:00` rebuilds. On Databricks, a source named as `catalog.schema.table` has a change marker, which is checked first. Any write moves it, so the tolerance has no effect there. A `MAX(ts)` that went backwards forces a rebuild whatever the value. It is not a wait-before-rebuild window like the `lag_tolerance` setting in other tools: Rocky never delays a build.
 
 The full `[run]` reference is in the [configuration reference](/reference/configuration/#run).
 

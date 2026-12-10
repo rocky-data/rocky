@@ -269,6 +269,13 @@ fn compile_for_propose(
 /// The sources a propose describes to settle its contract verdicts. Empty
 /// when nothing needs a describe, or when the config or the adapter cannot be
 /// resolved: the propose then keeps its cache-only verdict, as before #2896.
+///
+/// It describes for the whole project, also for a `--model` propose, and it
+/// runs before the policy gate (#2934). Both are deliberate: the described
+/// map is part of the plan's capabilities, which the `plan_id` hashes, and
+/// the gate needs that id. So an `E011` in another model refuses a `--model`
+/// propose (as any compile error there already does in `build_ai_run_plan`),
+/// and a propose the policy denies has still opened the warehouse read-only.
 async fn describe_for_propose(
     config_path: &Path,
     model_only: bool,

@@ -135,7 +135,7 @@ pub(crate) fn approval_scope_at(
 /// sub-runs resolve them. A pipeline whose directory is absent is kept: it
 /// compiles to nothing now, and a directory created after the plan then
 /// moves the fingerprint.
-fn dag_units(cfg: &RockyConfig, config_path: &Path) -> Result<Vec<ScopeUnit>> {
+pub(crate) fn dag_units(cfg: &RockyConfig, config_path: &Path) -> Result<Vec<ScopeUnit>> {
     let mut units = Vec::new();
     for (name, pipeline) in &cfg.pipelines {
         let PipelineConfig::Transformation(t) = pipeline else {
