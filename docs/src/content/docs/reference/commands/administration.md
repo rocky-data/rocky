@@ -820,7 +820,7 @@ An empty target has no cursor, so the next incremental run replaces it.
 Rocky updates all selected cursors in one state transaction.
 A new cursor also clears an unconfirmed mark, which a copy that failed after its write leaves. Until then, the next incremental run refuses that table.
 The remote state upload uses the same authority and CAS rules as a run.
-A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL and Redshift.
+A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL, Redshift and SQL Server.
 A target that was dropped cannot be read: copy it once with the `full_refresh` strategy.
 
 ```bash
@@ -838,7 +838,7 @@ rocky state reconcile-watermark --pipeline bronze --table wh.raw.orders
 
 Stop earlier warehouse writes before repair. Use `--dry-run` to inspect the values.
 If a recorded plan includes a removed target, select the current targets with `--table`.
-The command refuses an unpinned remote catalog.
+On other adapters, the command refuses a target with no catalog.
 It also refuses a connector-specific override when it cannot identify the target's source connector.
 
 ### Related Commands

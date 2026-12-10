@@ -174,19 +174,20 @@ pub async fn state_reconcile_watermark(
     Ok(())
 }
 
-/// Resolve against the same discovered connector and rendered target names
-/// used by replication. A historical target without a current source can be
-/// repaired only when its table-level override is unambiguous.
 /// Adapters whose targets may name no catalog: DuckDB, ClickHouse (which
-/// refuses one), PostgreSQL and Redshift. There the schema and table, with the
-/// endpoint the plan recorded, name one physical table (#2939).
+/// refuses one), PostgreSQL, Redshift and SQL Server (the connected database).
+/// There the schema and table, with the endpoint the plan recorded, name one
+/// physical table (#2939).
 fn has_catalogless_targets(adapter_type: &str) -> bool {
     matches!(
         adapter_type,
-        "duckdb" | "clickhouse" | "postgres" | "redshift"
+        "duckdb" | "clickhouse" | "postgres" | "redshift" | "sqlserver"
     )
 }
 
+/// Resolve against the same discovered connector and rendered target names
+/// used by replication. A historical target without a current source can be
+/// repaired only when its table-level override is unambiguous.
 async fn repair_timestamp_columns(
     pipeline: &ReplicationPipelineConfig,
     registry: &AdapterRegistry,
@@ -963,7 +964,7 @@ table = "special"
 
     #[test]
     fn only_catalogless_adapters_accept_an_empty_catalog() {
-        for adapter in ["duckdb", "clickhouse", "postgres", "redshift"] {
+        for adapter in ["duckdb", "clickhouse", "postgres", "redshift", "sqlserver"] {
             assert!(has_catalogless_targets(adapter), "{adapter}");
         }
         for adapter in ["databricks", "snowflake", "bigquery", "trino"] {
