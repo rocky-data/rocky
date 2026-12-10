@@ -208,7 +208,10 @@ pub fn source_schemas_from_db(
 }
 
 /// The names, as [`rocky_compiler::function_check::seed_name_key`], of the
-/// functions and macros a seed created in `db` (#2691).
+/// functions and macros a seed created in `db` that an unqualified call
+/// reaches (#2691, #2980): the temporary ones and those in the default
+/// schema. When the seed set a search path (`USE`, `SET search_path`), every
+/// one counts, since the path is not read back schema by schema.
 ///
 /// Read from DuckDB's own catalog (`duckdb_functions()`, the entries that are
 /// not internal), so a macro the seed's text hides from a scan, or brings in
@@ -225,7 +228,12 @@ pub fn seed_function_names_from_db(
     // (#2688); the names are folded in Rust, not with a SQL `lower` a seed
     // macro could shadow.
     let result = db
-        .execute_sql("SELECT function_name FROM system.main.duckdb_functions() WHERE NOT internal")
+        .execute_sql(
+            "SELECT function_name FROM system.main.duckdb_functions() WHERE NOT internal \
+             AND (database_name = 'temp' \
+             OR (database_name = system.main.current_database() AND schema_name = 'main') \
+             OR system.main.current_setting('search_path') <> '')",
+        )
         .map_err(|e| anyhow::anyhow!("duckdb_functions() query failed: {e}"))?;
     Ok(result
         .rows
@@ -1204,7 +1212,8 @@ mod tests {
              CREATE MACRO lower(a, b) AS a || b; \
              SELECT 'raw/events/*/part.parquet', 'CREATE MACRO fake(x) AS x'; \
              CREATE OR REPLACE TEMP MACRO My_Macro(x) AS x + 1; \
-             CREATE SCHEMA util; CREATE FUNCTION util.\"Shout\"(s) AS upper(s); \
+             CREATE SCHEMA util; CREATE FUNCTION util.hidden(s) AS upper(s); \
+             CREATE FUNCTION main.\"Shout\"(s) AS upper(s); \
              CREATE MACRO rows_of() AS TABLE SELECT 1 AS one; \
              CREATE MACRO duckdb_functions() AS TABLE SELECT 'x' AS function_name; \
              -- CREATE MACRO commented(x) AS x\n\
@@ -1227,6 +1236,21 @@ mod tests {
                 .is_empty(),
             "a seed with no macros creates no names"
         );
+    }
+
+    /// #2980: a macro in another schema counts only when the seed puts that
+    /// schema on the search path.
+    #[test]
+    fn a_seed_macro_off_the_search_path_is_not_a_name() {
+        let names = |sql: &str| {
+            let db = DuckDbConnector::in_memory().expect("db");
+            db.execute_statement(sql).expect("seed");
+            seed_function_names_from_db(&db).expect("names")
+        };
+        let made = "CREATE SCHEMA s; CREATE MACRO s.f(x) AS x";
+        assert!(names(made).is_empty());
+        assert!(names(&format!("{made}; USE s")).contains("f"));
+        assert!(names(&format!("{made}; SET search_path = 's,main'")).contains("f"));
     }
 
     /// #2657: a table in DuckDB's default schema is also keyed by its bare

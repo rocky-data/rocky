@@ -191,6 +191,9 @@ These calls are never reported:
   check the call: the seed runs only in DuckDB. A macro the seed brings in
   with `IMPORT DATABASE` or `ATTACH` is not in its text, so only the commands
   that run the seed (`rocky compile`, `rocky ci`, `rocky test`) skip it.
+  Only a name an unqualified call reaches counts: a macro created as `s.f`
+  does not cover a call to `f`. A seed that may set a search path (`USE`,
+  `SET`) still counts every macro it creates.
 
 #### A seed file that cannot be read (`E073`)
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **compile:** a seed macro in another schema (`CREATE MACRO s.f`) no longer turns off the DuckDB function checks (`E057`, `E068`, `E069`) for an unqualified `f` (#2980). DuckDB does not resolve that call. A seed that may set a search path (`USE`, `SET`) still counts every macro it creates.
+
 ### Changed
 
 - **ui:** the schedule table moved from Project to a new Scheduler screen. Project keeps the queued webhook counts and links there (#2857).
