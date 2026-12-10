@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Schedules: `croner` 4.0.3 to 5.0.1. A schedule's cron expression is now stricter. A weekday name (`MON` to `SUN`) is only valid in the day-of-week field, and a month name (`JAN` to `DEC`) only in the month field. A bare `L` in the day-of-week field is refused. Before, `0 0 * * jan` ran on Mondays and `0 0 * * L` never ran. Now each is refused as an invalid cron expression. A range such as `SUN-SUN` in the day-of-week field also changed: it fired every day, and now fires only on Sundays, with no error. A schedule that croner 5 refuses stops running, and the tick reports it only as `NotDue`, not as an error. This also affects a product spec's `deliver_by` deadline. After you upgrade, run `rocky validate`, and fix any such expression: write `0 0 * * MON` or `0 0 1 JAN *`. Fixed-time jobs also no longer fail in a DST or offset gap longer than two hours. The pin stays exact (`=5.0.1`).
 ### Added
 
 - **ui:** Project has a Problems tab at `/ui/estate/problems` (#2860). It lists the compile diagnostics (`GET /api/v1/compile`) and the lint findings (`GET /api/v1/lint`) in one table, with filters by severity and source. A fixable finding points to `rocky lint --fix` with the file paths. The tab changes no file. A source that was not read is named and never counted as zero. The page is not green while a source is unread, or while the style rules skipped a file whose SQL did not parse (it names those files). Project's sidebar entry is now the current section and its own tab is the current page, as on the other screens with tabs.
