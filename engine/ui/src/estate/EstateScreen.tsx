@@ -5,7 +5,6 @@ import type { ModelDetailOutput } from "@rocky-types/model_detail";
 import type { ModelListOutput } from "@rocky-types/model_list";
 import type { ProjectOutput } from "@rocky-types/project";
 import type { ScheduleSpoolOutput } from "@rocky-types/schedule_spool";
-import type { ScheduleStatusOutput } from "@rocky-types/schedule_status";
 import { apiGet } from "../api";
 import { ArrowPathIcon } from "@heroicons/react/20/solid";
 import { READ_BUTTON, ScreenHeader, StatusCard } from "../components";
@@ -29,7 +28,7 @@ import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab"
 import { MaintenanceTab, type GcLoader, type RetentionLoader } from "./MaintenanceTab";
 import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
-import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
+import { SpoolCounts } from "./SpoolCounts";
 import { type Resource, useResource } from "./useResource";
 
 /** The producers this screen reads. Tests hand in fixtures. */
@@ -39,8 +38,7 @@ export interface EstateLoaders {
   /** The compiled model set: which DAG nodes the detail route can serve. */
   models: () => Promise<ModelListOutput>;
   runs: () => Promise<HistoryOutput>;
-  schedule: () => Promise<ScheduleStatusOutput>;
-  /** The webhook demands waiting in the spool, which `schedule` cannot see. */
+  /** The webhook demands waiting in the spool. The rest is on Scheduler. */
   spool: () => Promise<ScheduleSpoolOutput>;
   detail: (name: string) => Promise<ModelDetailOutput>;
   /** One model's rebuild check, read once with its detail. */
@@ -53,14 +51,13 @@ export const defaultLoaders: EstateLoaders = {
   dag: () => apiGet<DagOutput>("dag"),
   models: () => apiGet<ModelListOutput>("models"),
   runs: () => apiGet<HistoryOutput>("runs"),
-  schedule: () => apiGet<ScheduleStatusOutput>("schedule"),
   spool: () => apiGet<ScheduleSpoolOutput>("schedule/spool"),
   detail: (name) => apiGet<ModelDetailOutput>(`models/${encodeURIComponent(name)}`),
   replayCheck: defaultReplayCheckLoader,
   recipeHistory: defaultRecipeHistoryLoader,
 };
 
-/** Runs and the schedule are ledger reads and refresh on their own; the DAG composes per request and refreshes on demand. */
+/** Runs and the spool are ledger reads and refresh on their own; the DAG composes per request and refreshes on demand. */
 export const LEDGER_REFRESH_MS = 30_000;
 
 /**
@@ -118,7 +115,7 @@ function ProjectTabs({ tab }: { tab: ProjectTab }) {
 }
 
 /**
- * Project: the Overview (the DAG, the runs list, the schedule status),
+ * Project: the Overview (the DAG, the runs list, the queued webhook triggers),
  * Problems (compile diagnostics and lint findings) and Maintenance (retention
  * and derivable ledger artifacts). Each tab is mounted only while it is
  * open, so Problems and Maintenance read their routes on their tab, once.
@@ -168,7 +165,7 @@ export function EstateScreen({
 }
 
 /**
- * The estate: the DAG, the runs list, the schedule status. Each panel owns
+ * The estate: the DAG, the runs list, the queued webhook triggers. Each panel owns
  * its producer's state, so one refused route shows its envelope while the
  * others render.
  */
@@ -195,7 +192,6 @@ function EstateOverview({
   const [recheck, setRecheck] = useState(false);
   const models = useResource(loaders.models, [loaders], recheck ? recheckMs : undefined);
   const runs = useResource(loaders.runs, [loaders], refreshMs);
-  const schedule = useResource(loaders.schedule, [loaders], refreshMs);
   const spool = useResource(loaders.spool, [loaders], refreshMs);
   // A link from another screen (the catalog) names the model to open.
   const [selected, setSelected] = useState<string | null>(() => modelFromSearch(window.location.search));
@@ -272,7 +268,6 @@ function EstateOverview({
     dag.reload();
     models.reload();
     runs.reload();
-    schedule.reload();
     spool.reload();
     setGeneration((g) => g + 1);
   };
@@ -361,14 +356,23 @@ function EstateOverview({
         <Loaded resource={runs}>{(value) => <RunsPanel history={value} now={now} />}</Loaded>
       </Panel>
 
-      <Panel title="Schedule" producer="GET /api/v1/schedule + GET /api/v1/schedule/spool">
+      <Panel title="Schedule" producer="GET /api/v1/schedule/spool">
         <div className="space-y-3">
-          {/* Its own resource, so a refused spool read shows as that refusal
-              while the claims above still render — and never as 0 waiting. */}
           <Loaded resource={spool}>{(value) => <SpoolCounts spool={value} />}</Loaded>
-          <Loaded resource={schedule}>
-            {(value) => <SchedulePanel status={value} now={now} />}
-          </Loaded>
+          <p className="text-sm text-ink-2">
+            Pipelines, their next fire and planned runs are on{" "}
+            <a
+              href={pathForLane("scheduler")}
+              onClick={(event) => {
+                event.preventDefault();
+                navigateTo(pathForLane("scheduler"));
+              }}
+              className="text-accent-ink underline underline-offset-2"
+            >
+              Scheduler
+            </a>
+            .
+          </p>
         </div>
       </Panel>
     </div>

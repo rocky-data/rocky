@@ -9,25 +9,27 @@ sidebar:
 
 ![A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost](/demo-ui-tour.gif)
 
-The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Nine open a screen today:
+The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Eleven open a screen today:
 
 ```
   WORK
     Inbox            what waits for you now
     Changes          changes that need approval, one change in full
   DATA
-    Project          models, their lineage, runs and schedules
+    Project          models, their lineage and runs
     Catalog          every model and source, with columns and lineage
     Runs             the newest 50 runs, one run in full
+    Scheduler        what runs on its own, and what needs you
     Quality          test results runs recorded, and freshness
     Data products    each data product, and its history
   GOVERN
     Oversight        agent activity, compliance, trace, audit log
+    Policies         the policy rules and what they allow
   SYSTEM
     Settings         how the server runs, health checks, packages, hooks
 ```
 
-The other four are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
+The other two are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
 
 ## Open the UI
 
@@ -90,7 +92,7 @@ The printed address opens Project, even though Inbox is first in the sidebar. It
 
 ![The Project screen for the playground project: a project strip with one transformation pipeline, one DuckDB adapter and three compiled models, the newest run, Plan a change (disabled, because the project has no replication pipeline), Run, Test, CI and Refresh buttons, and the lineage of raw_orders, customer_orders and revenue_summary](/ui-estate.png)
 
-Below the strip, the Lineage panel draws every model and the edges between them. Click a model to open its columns (with types, where the compiler inferred them) and its compiled SQL. The server caps the SQL at 256 KiB and says so when it cuts it. Further down are the recent runs and the pipelines that declare a `[schedule]`. The Schedule panel also shows the queued triggers: webhook calls waiting in the spool that the scheduler has not picked up yet. If the server cannot read the spool, the panel shows that error instead of a count.
+Below the strip, the Lineage panel draws every model and the edges between them. Click a model to open its columns (with types, where the compiler inferred them) and its compiled SQL. The server caps the SQL at 256 KiB and says so when it cuts it. Further down are the recent runs and the queued triggers: webhook calls waiting in the spool that the scheduler has not picked up yet. If the server cannot read the spool, the panel shows that error instead of a count. The pipelines that declare a `[schedule]` are on [Scheduler](#scheduler).
 
 An open model also has a **Rebuild check**. It picks the newest run in the runs list that executed the model, reads `GET /api/v1/runs/<run>/replay-check?model=<name>` once, and says whether the recording of that run alone can rebuild the table: a verdict sentence, a Why table (program recorded, program readable by this engine, inputs recorded, same result every time) and an Inputs table. Nothing runs. Rocky writes provenance only when `[reuse] enabled = true`; without it the verdict is "Not recorded" and the other rows are grey dashes, not findings. **Runs of this exact program** reads `GET /api/v1/recipes/<hash>/history` for the recipe hash the runs list holds for that model and run, or shows a grey dash with the reason. The panel shows `rocky replay <run> --check` and `rocky history --recipe <hash>` as copyable code.
 
@@ -111,6 +113,12 @@ Runs reads `GET /api/v1/runs` once when it opens. The route returns the newest 5
 The page shows, in order: a sentence with how many runs succeeded, partly failed and failed (the counts include shadow and branch runs); a note when runs started but left no record (still running, crashed, or the record write failed); **Needs a look**, the failed and partly failed runs; four cards (the last counts shadow and branch runs); and the runs table with status, pipeline, trigger, models, duration and start time. A shadow or branch run is tagged `shadow` or `branch <name>`. A run that recorded no scope is tagged `scope not recorded`: where it wrote is not known.
 
 Open a run to see its models, the failed ones first, with each model's duration and row count. The run id links to the run's trace. For a production or a named-branch run, the panel shows the command that runs the pipeline again (`rocky run --pipeline <name>`, with `--branch <name>` for a branch run) as copyable code. A shadow run, a run with no recorded scope and a run with no pipeline get a grey `-` with the reason: the run history does not record a shadow run's schema or suffix, or where an unscoped run wrote. The page has no Run or Re-run button.
+
+## Scheduler
+
+Scheduler (`/ui/scheduler`) reads `GET /api/v1/schedule` and `GET /api/v1/schedule/spool` once when it opens, and again on **Refresh**. It does not poll. It is marked Experimental, as the scheduler is.
+
+The page shows, in order: a sentence that says how many things need you; **To act on** (config errors, a wedged scheduler lock, overdue pipelines, repeated failures, deadlines at risk, paused pipelines, and webhook triggers that could not be read); six tiles (enabled, running, overdue, throttled, config errors, and the scheduler lock with its heartbeat age); the pipeline table sorted by next fire, with each cron in words (for simple expressions) and as written; the planned fires of the next 24 hours; and the webhook triggers that are pending, skipped or corrupt. A pause is a note, not a thing to act on: the count leaves it out. The page writes nothing. Each action is a command to copy, such as `rocky state schedule resume <pipeline>`.
 
 ## Quality
 
@@ -233,12 +241,11 @@ Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the
 
 ## Areas without a screen
 
-Three of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Two of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
 | Projects | One project for now: the one this server runs. |
-| Scheduler | No page of its own yet. The schedule status is on Project. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
 
 ## Operator mode

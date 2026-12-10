@@ -189,6 +189,7 @@ describe("App", () => {
     catalog: <span>catalog slot</span>,
     runs: <span>runs slot</span>,
     quality: <span>quality slot</span>,
+    scheduler: <span>scheduler slot</span>,
   };
 
   /**
@@ -247,6 +248,7 @@ describe("App", () => {
       "Project",
       "Catalog",
       "Runs",
+      "Scheduler",
       "Quality",
       "Data products",
       "Oversight",
@@ -254,10 +256,10 @@ describe("App", () => {
       "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(3);
+    expect(disabled).toHaveLength(2);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
-    expect(within(nav).getByText("No page of its own yet. The schedule status is on Project.")).toBeInTheDocument();
+    expect(within(nav).getByText("No page yet. Agent activity is on Oversight.")).toBeInTheDocument();
     expect(screen.getByText("engine slot")).toBeInTheDocument();
   });
 
@@ -280,7 +282,7 @@ describe("App", () => {
       const found = groups();
       expect(found.map(({ heading, links }) => [heading, links])).toEqual([
         ["Work", ["Inbox", "Changes"]],
-        ["Data", ["Project", "Catalog", "Runs", "Quality", "Data products"]],
+        ["Data", ["Project", "Catalog", "Runs", "Scheduler", "Quality", "Data products"]],
         ["Govern", ["Oversight", "Policies"]],
         ["System", ["Settings"]],
       ]);
@@ -300,6 +302,7 @@ describe("App", () => {
         "/ui/estate",
         "/ui/catalog",
         "/ui/runs",
+        "/ui/scheduler",
         "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
@@ -569,7 +572,7 @@ describe("App", () => {
     const down = () => Promise.reject(new Error("offline"));
     const estate = (
       <EstateScreen
-        loaders={{ ...defaultLoaders, project: down, dag: down, models: down, runs: down, schedule: down, spool: down }}
+        loaders={{ ...defaultLoaders, project: down, dag: down, models: down, runs: down, spool: down }}
         refreshMs={0}
         loadCompile={down}
         loadLint={down}
