@@ -25,10 +25,11 @@ export function SchedulePanel({ status, now }: { status: ScheduleStatusOutput; n
   const { counts } = status;
   return (
     <div className="space-y-3">
-      <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-7">
         <StatusCard label="scheduled" value={counts.scheduled} />
         <StatusCard label="enabled" value={counts.enabled} tone={counts.enabled > 0 ? "ok" : "muted"} />
         <StatusCard label="overdue" value={counts.overdue} tone={counts.overdue > 0 ? "warn" : "muted"} />
+        <StatusCard label="paused" value={counts.paused} tone={counts.paused > 0 ? "warn" : "muted"} />
         <StatusCard label="in flight" value={counts.in_flight} tone={counts.in_flight > 0 ? "pending" : "muted"} />
         <StatusCard label="throttled" value={counts.throttled} tone={counts.throttled > 0 ? "warn" : "muted"} />
         <StatusCard
@@ -77,6 +78,9 @@ export function SchedulePanel({ status, now }: { status: ScheduleStatusOutput; n
               <tr key={pipeline.pipeline} className="border-t border-zinc-100 dark:border-zinc-800">
                 <td className="pr-3 font-medium">
                   {pipeline.pipeline}
+                  {pipeline.paused ? (
+                    <span className="ml-1 text-amber-700 dark:text-amber-400">paused</span>
+                  ) : null}
                   {pipeline.config_error ? (
                     <span className="ml-1 text-red-700 dark:text-red-400">
                       config error: {pipeline.config_error}

@@ -182,12 +182,12 @@ describe("EstateScreen", () => {
   it("renders unrecorded schedule fields as the status and a config error in red text", async () => {
     const schedule: ScheduleStatusOutput = {
       ...emptySchedule,
-      counts: { ...emptySchedule.counts, scheduled: 2, enabled: 1, config_errors: 1 },
+      counts: { ...emptySchedule.counts, scheduled: 2, enabled: 1, config_errors: 1, paused: 1 },
       pipelines: [
         {
           pipeline: "core",
           enabled: true,
-          paused: false,
+          paused: true,
           cron: "0 * * * *",
           next_fire_at: null,
           last_attempt_outcome: null,
@@ -212,6 +212,9 @@ describe("EstateScreen", () => {
     const core = within(table).getByText("core").closest("tr") as HTMLElement;
     expect(within(core).getAllByText(NOT_RECORDED)).toHaveLength(2);
     expect(within(core).getByText("0 * * * *")).toBeInTheDocument();
+    expect(within(core).getByText("paused")).toBeInTheDocument();
+    const broken = within(table).getByText("broken").closest("tr") as HTMLElement;
+    expect(within(broken).queryByText("paused")).toBeNull();
     expect(within(table).getByText(/config error: cron does not parse/)).toBeInTheDocument();
     expect(screen.getByText("free")).toBeInTheDocument();
   });
