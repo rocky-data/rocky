@@ -6296,9 +6296,7 @@ pub(crate) async fn run_with_direct_gate(
     }
     // `--watch` can drop this future from here on. The settle then holds only
     // the session, so it keeps the rows for a failed upload (#2976).
-    if let Some(session) = session_opt.as_mut() {
-        session.carry_decision_rows(gate_rows.clone());
-    }
+    session.carry_decision_rows(gate_rows.clone());
 
     // ONE source-table read per connector, taken here and reused by BOTH the
     // collision preflight and the collection loop below.
