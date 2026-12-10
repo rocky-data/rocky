@@ -425,11 +425,6 @@ pub fn seed_name_key(name: &str) -> String {
 /// inside a comment or a literal is not one DuckDB runs, so it is read the
 /// older, wider way ([`seed_function_names_in_any_reading`]). The reading
 /// takes time linear in the text.
-///
-/// Only a name an unqualified call reaches counts (#2980): DuckDB does not
-/// resolve `f(x)` to a macro created as `s.f`. A name is dropped when it is
-/// qualified with a schema or catalog other than the default ones and the
-/// seed has no statement that may change the search path.
 pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
     let Some(tokens) = seed_tokens(seed_sql) else {
         return seed_function_names_in_any_reading(seed_sql);
@@ -445,8 +440,6 @@ pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
         }
         _ => None,
     };
-    // A `USE` or `SET search_path` can put another schema on the path.
-    let may_move = seed_session_change_in_text(seed_sql).is_some();
     let mut names = HashSet::new();
     for start in 0..tokens.len() {
         if !word_at(start, &["create"]) {
@@ -470,24 +463,13 @@ pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
             continue;
         };
         // `schema.name`, `catalog.schema.name`: the last part is the name.
-        let mut qualifiers = Vec::new();
         while matches!(tokens.get(i + 1), Some(SeedToken::Dot))
             && let Some(part) = name_at(i + 2)
         {
-            qualifiers.push(name.to_ascii_lowercase());
             name = part;
             i += 2;
         }
-        // `memory` is the seed's in-memory catalog, `temp` the temporary one.
-        let on_default_path = match qualifiers.as_slice() {
-            [] => true,
-            [one] => matches!(one.as_str(), "main" | "memory" | "temp"),
-            [catalog, schema] => matches!(catalog.as_str(), "memory" | "temp") && schema == "main",
-            _ => false,
-        };
-        if on_default_path || may_move {
-            names.insert(seed_name_key(name));
-        }
+        names.insert(seed_name_key(name));
     }
     names
 }
@@ -1789,7 +1771,7 @@ mod tests {
             "CREATE MACRO upper /* a /* b */ . c */ (a, b) AS a;",
             // Names.
             "CREATE MACRO café(x) AS x; CREATE MACRO My_Macro(x) AS x;",
-            "CREATE FUNCTION main.\"Shout\"(s) AS upper(s); \
+            "CREATE SCHEMA util; CREATE FUNCTION util.\"Shout\"(s) AS upper(s); \
              CREATE TEMPORARY FUNCTION shout_temp(s) AS upper(s);",
             "CREATE MACRO IF NOT EXISTS keep(x) AS x; CREATE FUNCTION \"we\"\"ird\"(x) AS x;",
             "CREATE MACRO rows_of() AS TABLE SELECT 1 AS one;",
@@ -1800,28 +1782,6 @@ mod tests {
             let scanned = seed_function_names_in_text(seed);
             let missed: Vec<&String> = from_duckdb.difference(&scanned).collect();
             assert!(missed.is_empty(), "{seed}: missed {missed:?}");
-        }
-    }
-
-    /// #2980: DuckDB does not resolve `f(x)` to a macro created as `s.f`, so
-    /// that name does not count unless the seed may put `s` on the path.
-    #[test]
-    fn the_seed_text_scan_drops_a_name_off_the_search_path() {
-        let names = seed_function_names_in_text;
-        let made = "CREATE SCHEMA s; CREATE MACRO s.f(x) AS x";
-        assert!(names(made).is_empty());
-        assert!(names("CREATE MACRO memory.s.f(x) AS x").is_empty());
-        assert!(names(&format!("{made}; USE s")).contains("f"));
-        assert!(names(&format!("{made}; SET search_path = 's'")).contains("f"));
-        for reached in [
-            "main.f",
-            "MAIN.f",
-            "memory.f",
-            "memory.main.f",
-            "temp.main.f",
-        ] {
-            let seed = format!("CREATE TEMP MACRO {reached}(x) AS x");
-            assert!(names(&seed).contains("f"), "{reached}");
         }
     }
 

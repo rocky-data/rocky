@@ -191,9 +191,9 @@ These calls are never reported:
   check the call: the seed runs only in DuckDB. A macro the seed brings in
   with `IMPORT DATABASE` or `ATTACH` is not in its text, so only the commands
   that run the seed (`rocky compile`, `rocky ci`, `rocky test`) skip it.
-  Only a name an unqualified call reaches counts: a macro created as `s.f`
-  does not cover a call to `f`. A seed that may set a search path (`USE`,
-  `SET`) still counts every macro it creates.
+  A macro the seed creates in any schema counts, not only one in `main`.
+  Before each model, `rocky test` and `rocky ci` put the schemas of the
+  models it reads on the search path, so a call with no schema can reach it.
 - On DuckDB, a function or macro in the `main` schema of the database file
   the model runs in (`[adapter.<name>] path`), except in `rocky ci` and
   `rocky test`. See
