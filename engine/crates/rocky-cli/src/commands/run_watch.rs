@@ -639,12 +639,9 @@ async fn stop_interrupted_iteration<F: std::future::Future>(
 ) -> Result<()> {
     sink.arm();
     drop(iteration);
-    if sink.pending() == 0 {
-        return Ok(());
-    }
     if !sink.owes_upload() {
-        // Local backend, suppressed, or never downloaded: settling only
-        // consumes the sessions, so there is nothing to wait for.
+        // Nothing handed over, or local backend, suppressed, or never
+        // downloaded: settling only consumes the sessions, so there is nothing to wait for.
         sink.settle_all().await?;
         return Ok(());
     }

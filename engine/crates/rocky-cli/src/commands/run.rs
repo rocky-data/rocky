@@ -558,6 +558,25 @@ pub(crate) const SLOW_HOOK_COMMAND_FOR_TEST: &str = "sleep 120";
 #[cfg(all(test, windows))]
 pub(crate) const SLOW_HOOK_COMMAND_FOR_TEST: &str = "ping -n 121 127.0.0.1 > nul";
 
+/// Record in `owed` the decision rows a run still owes a remote `[state]`
+/// ledger, so a `--watch` drop hands them to its settle (#2985).
+fn owe_rows_if_dropped(
+    owed: &mut rocky_core::state_sync::OwedDecisionRows,
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: &[rocky_core::state::PolicyDecisionRecord],
+) {
+    if super::apply::remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    owed.owe(rocky_core::state_sync::UnpublishedDecisionRows {
+        state: cfg.state.clone(),
+        replicate_schema_cache: cfg.cache.schemas.replicate,
+        state_path: state_path.to_path_buf(),
+        rows: rows.to_vec(),
+    });
+}
+
 /// Run ids that never get past the `verify_after` gate (#2985): a
 /// deterministic stall between its custody rows and the terminal upload.
 #[cfg(test)]
@@ -4466,6 +4485,9 @@ pub(crate) async fn run_with_direct_gate(
     // a failed terminal upload or interrupt checkpoint whose upload was not
     // suppressed. The error exit then still publishes `gate_rows` (#2885).
     let mut gate_rows_owed = false;
+    // The owed rows again, for a `--watch` drop while no session holds them
+    // (#2985). Empty unless an upload was lost or the session abandoned.
+    let mut dropped_rows = rocky_core::state_sync::OwedDecisionRows::default();
 
     // FR-004 F1: wrap the entire run body so that any `?` / `bail!` /
     // early error return *after the claim* still releases the idempotency
@@ -8228,6 +8250,9 @@ pub(crate) async fn run_with_direct_gate(
             // A checkpoint that did not land leaves the gate rows owed, unless
             // the upload is suppressed (#2885).
             gate_rows_owed = !published && !suppressed;
+            if gate_rows_owed {
+                owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+            }
             session.abandon("interrupted checkpoint publication completed").await;
         }
 
@@ -9226,6 +9251,14 @@ pub(crate) async fn run_with_direct_gate(
                     // in the same write, the drift custody rows (#2943).
                     gate_rows_owed = !suppressed;
                     gate_rows.extend(custody_rows);
+                    if gate_rows_owed {
+                        owe_rows_if_dropped(
+                            &mut dropped_rows,
+                            &loaded.config,
+                            state_path,
+                            &gate_rows,
+                        );
+                    }
                 }
             }
         }
@@ -9288,16 +9321,28 @@ pub(crate) async fn run_with_direct_gate(
             // remote ledger (#2942). Here, not at the error exit: a run can
             // succeed from this point. Boxed to keep `run()`'s future small.
             Ok(rocky_core::state_sync::TerminalUpload::SkippedAfterFailure) => {
+                // A `--watch` drop during the publish still owes them (#2985).
+                // With the drift custody rows, as the session carried them.
+                owe_rows_if_dropped(
+                    &mut dropped_rows,
+                    &loaded.config,
+                    state_path,
+                    &[gate_rows.as_slice(), &custody_rows].concat(),
+                );
                 Box::pin(super::apply::publish_gate_rows_from_scratch(
                     &loaded.config,
                     state_path,
                     std::mem::take(&mut gate_rows),
                 ))
                 .await;
+                dropped_rows.clear();
             }
             Err(e) => {
                 // The error exit publishes the gate rows (#2885).
                 gate_rows_owed = !suppressed;
+                if gate_rows_owed {
+                    owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+                }
                 return Err(anyhow::Error::new(e).context(
                     "refusing to exit 0: the state ledger mutation could not be persisted to \
                      the remote [state] backend",
@@ -9656,6 +9701,9 @@ pub(crate) async fn run_with_direct_gate(
         // suppression would bypass it.
         if let Some(session) = session_opt.take() {
             let upload_suppressed = session.suppress_reason();
+            if upload_suppressed.is_none() {
+                owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+            }
             session
                 .abandon("run exited before terminal state writes")
                 .await;
@@ -61736,7 +61784,7 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     fn failed_verify_after_rows_on_pod_b(
         state_extra: &str,
-        drop_after_verify: bool,
+        drop_after_verify: DropAt,
         arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
     ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>, u64) {
         use rocky_core::traits::WarehouseAdapter;
@@ -61746,6 +61794,10 @@ timestamp_column = "ts"
         let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
         let dir = tempfile::tempdir().unwrap();
         let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let verify_after = match drop_after_verify {
+            DropAt::NeverPassing | DropAt::InPassingPublish => "",
+            _ => "\nverify_after = [\"no_such_check\"]",
+        };
         let raw = std::fs::read_to_string(&config)
             .unwrap()
             .replace(
@@ -61761,7 +61813,7 @@ timestamp_column = "ts"
                      capability = \"run\"\nscope = {{ any = true }}\neffect = \"allow\"\n\n\
                      [[policy.rules]]\nprincipal = \"agent\"\n\
                      capability = \"schema_change.additive\"\nscope = {{ any = true }}\n\
-                     effect = \"allow\"\nverify_after = [\"no_such_check\"]"
+                     effect = \"allow\"{verify_after}"
                 ),
             );
         std::fs::write(&config, raw).unwrap();
@@ -61837,12 +61889,15 @@ timestamp_column = "ts"
         source_sql("ALTER TABLE raw__acme.t00 ADD COLUMN extra INTEGER");
         arm(&harness);
         let before = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
-        let error = if drop_after_verify {
+        let error = if !matches!(drop_after_verify, DropAt::Never | DropAt::NeverPassing) {
             // As `rocky run --watch` does: drop the stalled run, then settle.
-            super::STALL_AFTER_VERIFY_FOR_TEST
-                .lock()
-                .unwrap()
-                .insert("drifted".to_string());
+            // `AfterGate` stalls at the seam; the others hang a put.
+            if drop_after_verify == DropAt::AfterGate {
+                super::STALL_AFTER_VERIFY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string());
+            }
             let sink = rocky_core::state_sync::DroppedSessionSink::new();
             let settled = rt.block_on(async {
                 let mut future = Box::pin(sink.scope(super::super::run_cancel::scope(
@@ -61854,13 +61909,22 @@ timestamp_column = "ts"
                 assert!(dropped.is_err(), "the run must stall after the gate");
                 sink.arm();
                 drop(future);
-                harness.faults.arm(
-                    rocky_core::fault_store::FaultOp::Put,
-                    rocky_core::fault_store::FaultMode::FailNext(1),
-                );
+                if !matches!(
+                    drop_after_verify,
+                    DropAt::InPublish | DropAt::InPassingPublish
+                ) {
+                    harness.faults.arm(
+                        rocky_core::fault_store::FaultOp::Put,
+                        rocky_core::fault_store::FaultMode::FailNext(1),
+                    );
+                }
                 super::super::run_watch::settle_and_publish(&sink).await
             });
             settled.map_or_else(|e| e, |()| anyhow::anyhow!("settled"))
+        } else if drop_after_verify == DropAt::NeverPassing {
+            rt.block_on(run("drifted"))
+                .expect("the passing run must succeed");
+            anyhow::anyhow!("succeeded")
         } else {
             rt.block_on(run("drifted"))
                 .expect_err("the verify_after gate must fail the run")
@@ -61875,6 +61939,24 @@ timestamp_column = "ts"
             .list_policy_decisions()
             .unwrap();
         (format!("{error:#}"), rows, puts)
+    }
+
+    /// Where `failed_verify_after_rows_on_pod_b` drops the drifted run.
+    #[cfg(feature = "duckdb")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DropAt {
+        Never,
+        /// After the `verify_after` gate, before the terminal upload.
+        AfterGate,
+        /// Inside the terminal upload.
+        InUpload,
+        /// Inside the publish that follows a failed run's lost terminal upload.
+        InPublish,
+        /// No drop, and no `verify_after` check: the run succeeds.
+        NeverPassing,
+        /// With no `verify_after` check, inside the publish that follows an
+        /// upload `on_upload_failure = "skip"` swallowed.
+        InPassingPublish,
     }
 
     /// The plain apply row and the failed `verify_after` row of the drifted
@@ -61900,15 +61982,16 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     fn assert_failed_terminal_upload_publishes_the_budget_pair(state_extra: &str) {
         // The terminal upload is the last put of a run with no fault.
-        let (_, rows, puts) = failed_verify_after_rows_on_pod_b(state_extra, false, |_| {});
+        let (_, rows, puts) = failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |_| {});
         assert_budget_pair(&rows);
-        let (error, rows, _) = failed_verify_after_rows_on_pod_b(state_extra, false, |harness| {
-            let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
-            harness.faults.arm(
-                rocky_core::fault_store::FaultOp::Put,
-                rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
-            );
-        });
+        let (error, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+            });
         assert!(error.contains("verify_after gate FAILED"), "{error}");
         assert_budget_pair(&rows);
     }
@@ -61938,12 +62021,61 @@ timestamp_column = "ts"
         for (mode, settles) in [("skip", true), ("fail", false)] {
             let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
                 &format!("on_upload_failure = \"{mode}\""),
-                true,
+                DropAt::AfterGate,
                 |_| {},
             );
             assert_eq!(settled == "settled", settles, "{mode}: {settled}");
             assert_budget_pair(&rows);
         }
+    }
+
+    /// #2985: a `--watch` drop inside the terminal upload must hand the
+    /// session over, and one inside the publish that follows a lost upload
+    /// must hand the rows over.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_inside_its_upload_or_publish_keeps_its_custody_rows() {
+        let state_extra = "on_upload_failure = \"skip\"";
+        let (_, _, puts) = failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |_| {});
+        // The terminal upload is the last put of a run with no fault.
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InUpload, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.hang_nth_put(seeded + puts);
+            });
+        // A failed `verify_after` run uploads durably, whatever the mode.
+        assert!(settled.contains("injected fault"), "{settled}");
+        assert_budget_pair(&rows);
+        // Fail the terminal upload; the publish's put is the next one.
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert_budget_pair(&rows);
+        // The same on a run that carries on after the lost upload.
+        let (_, _, puts) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::NeverPassing, |_| {});
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InPassingPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && r.auto_apply.as_ref().is_some_and(|a| a.applied)),
+            "no plain apply row: {rows:?}"
+        );
     }
 
     #[cfg(feature = "duckdb")]

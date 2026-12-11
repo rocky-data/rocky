@@ -800,6 +800,10 @@ pub struct RemoteStateSession {
     /// One-shot: set by `finalize`/`abandon`; arms the Drop tripwire while
     /// false.
     finalized: bool,
+    /// Set while `finalize` is inside the terminal upload. A drop there hands
+    /// the session to an armed [`DroppedSessionSink`], and otherwise stays
+    /// quiet: the caller did not forget the session (#2985).
+    uploading: bool,
     /// The owned mid-run periodic uploader, when started.
     periodic: Option<tokio::task::JoinHandle<()>>,
     /// Cooperative-drain signal for the periodic uploader. `stop_periodic` fires
@@ -1996,6 +2000,7 @@ impl RemoteStateSession {
             durability,
             suppress_reason: None,
             finalized: false,
+            uploading: false,
             decision_rows: Vec::new(),
             periodic: None,
             periodic_shutdown: None,
@@ -2359,11 +2364,14 @@ impl RemoteStateSession {
         if let Some(shutdown) = self.periodic_shutdown.take() {
             shutdown.notify_one();
         }
-        if let Some(handle) = self.periodic.take() {
+        if let Some(handle) = self.periodic.as_mut() {
             // Cooperative exit is the expected outcome; a JoinError panics-variant
             // is surfaced by the task's own panic hook, not here.
+            // Awaited in place: a drop here leaves the handle with the
+            // session, so a settle still joins it (#2985).
             let _ = handle.await;
         }
+        self.periodic = None;
     }
 
     /// Make the terminal upload durable, whatever `on_upload_failure` says.
@@ -2432,12 +2440,9 @@ impl RemoteStateSession {
     /// As [`finalize`][Self::finalize].
     pub async fn finalize_reporting(mut self) -> Result<TerminalUpload, StateSyncError> {
         self.stop_periodic().await;
-        // Deliberately consumed even when the upload below fails: the caller
-        // made the terminal decision and handles the Err; the tripwire exists
-        // for *forgotten* sessions.
-        self.finalized = true;
         let breach_bits = self.breach_writes.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(reason) = self.suppress_reason {
+            self.finalized = true;
             info!(
                 reason,
                 outcome = "suppressed",
@@ -2449,15 +2454,24 @@ impl RemoteStateSession {
         // Upload fail-closed to see the failure, then apply the configured
         // mode here. A durable session keeps the error.
         let durability = breach_durability(self.durability, breach_bits);
-        let Err(error) = terminal_upload(
+        // The session stays unconsumed while the upload is in flight, so a
+        // `--watch` drop here hands it over and the settle repeats the upload
+        // (#2985). Under CAS an upload that already landed then conflicts,
+        // which fails closed.
+        self.uploading = true;
+        let uploaded = terminal_upload(
             &self.cfg,
             FinalizeDurability::Durable,
             &self.state_path,
             self.base.as_ref(),
             self.replicate_schema_cache,
         )
-        .await
-        else {
+        .await;
+        // Consumed even when the upload failed: the caller made the terminal
+        // decision and handles the Err; the tripwire exists for *forgotten*
+        // sessions. No `.await` sits between the upload and this line.
+        self.finalized = true;
+        let Err(error) = uploaded else {
             return Ok(TerminalUpload::NothingOwed);
         };
         match durability {
@@ -2804,12 +2818,25 @@ impl DroppedSessionSink {
     /// Whether any session waiting to be settled will attempt a remote
     /// upload — the only case where settling can take noticeable time.
     pub fn owes_upload(&self) -> bool {
-        self.inner
-            .sessions
+        self.has_unpublished_rows()
+            || self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(DroppedSession::owes_upload)
+    }
+
+    /// Whether decision rows wait to be published, from a settle whose upload
+    /// failed or from a dropped [`OwedDecisionRows`].
+    pub fn has_unpublished_rows(&self) -> bool {
+        !self
+            .inner
+            .unpublished
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(DroppedSession::owes_upload)
+            .is_empty()
     }
 
     /// How many sessions are waiting to be settled.
@@ -2819,6 +2846,47 @@ impl DroppedSessionSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+}
+
+/// Decision rows a run still owes the remote ledger after its session is
+/// consumed (#2985).
+///
+/// Between an upload that `on_upload_failure` let fail and the publish that
+/// makes up for it, no session holds the rows. A run future dropped there
+/// drops this value, which hands the rows to an armed [`DroppedSessionSink`].
+/// Dropped any other way it does nothing. Publishing skips rows the remote
+/// already holds, so a hand-over after a partial publish is safe.
+#[derive(Debug, Default)]
+pub struct OwedDecisionRows(Option<Box<UnpublishedDecisionRows>>);
+
+impl OwedDecisionRows {
+    /// Record `owed`, replacing what was recorded before.
+    pub fn owe(&mut self, owed: UnpublishedDecisionRows) {
+        self.0 = (!owed.rows.is_empty()).then(|| Box::new(owed));
+    }
+
+    /// The rows are published: nothing is owed any more.
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OwedDecisionRows {
+    fn drop(&mut self) {
+        let Some(owed) = self.0.take() else {
+            return;
+        };
+        // No sink installed: an ordinary run, which publishes on its own exit.
+        let _ = DROPPED_SESSIONS.try_with(|sink| {
+            if sink.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                sink.inner
+                    .unpublished
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(*owed);
+            }
+        });
     }
 }
 
@@ -3046,6 +3114,14 @@ impl Drop for RemoteStateSession {
             .unwrap_or(false)
         {
             debug!("RemoteStateSession handed to the dropped-session sink for settlement");
+            return;
+        }
+        // Cancelled inside its own `finalize`, outside a `--watch` drop.
+        if self.uploading {
+            warn!(
+                state_path = %self.state_path.display(),
+                "the terminal state upload was cancelled before it finished"
+            );
             return;
         }
         // Resource net first (the debug_assert below panics in debug builds):
@@ -8115,6 +8191,78 @@ mod tests {
             "the uploaded ledger carries what the run committed before the drop"
         );
         test_support::clear();
+    }
+
+    /// #2985. A drop inside the terminal upload hands the session over, and
+    /// the settle repeats the upload.
+    #[tokio::test]
+    async fn a_session_dropped_inside_its_terminal_upload_is_settled() {
+        use crate::fault_store::{FaultOp, FaultingStore};
+        test_support::clear();
+        let (store, faults) = FaultingStore::wrap(Arc::new(object_store::memory::InMemory::new()));
+        let _guard =
+            test_support::install(ObjectStoreProvider::from_store(store, "s3", "test", ""));
+        let dir = TempDir::new().unwrap();
+        let local = dir.path().join(".rocky-state.redb");
+        let cfg = s3_session_config(StateUploadFailureMode::Fail);
+
+        let mut session = RemoteStateSession::new(&cfg, &local, FinalizeDurability::Durable, false);
+        assert_eq!(session.acquire().await.unwrap(), StateAuthority::FreshStart);
+        StateStore::open(&local)
+            .unwrap()
+            .init_run_progress("interrupted-run", &["wh.raw.orders".into()], None)
+            .unwrap();
+        let first = faults.count(FaultOp::Put) + 1;
+        faults.hang_nth_put(first);
+
+        let sink = DroppedSessionSink::new();
+        {
+            let mut upload = Box::pin(sink.scope(session.finalize()));
+            // Drive the upload until it is inside the hung put. Waiting a fixed
+            // time instead would race the snapshot on a loaded machine.
+            tokio::select! {
+                _ = upload.as_mut() => panic!("the upload must hang"),
+                () = async {
+                    while faults.count(FaultOp::Put) < first {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            sink.arm();
+        }
+        assert_eq!(faults.count(FaultOp::Put), first, "dropped inside the put");
+        assert_eq!(sink.pending(), 1);
+        sink.settle_all().await.unwrap();
+        assert_eq!(faults.count(FaultOp::Put), first + 1);
+        test_support::clear();
+    }
+
+    /// #2985. Rows owed by a dropped run reach an armed sink with no session
+    /// behind them, and the sink says it still has work to do.
+    #[tokio::test]
+    async fn owed_rows_dropped_under_an_armed_sink_are_handed_over() {
+        let sink = DroppedSessionSink::new();
+        let mut iteration = Box::pin(sink.scope(async {
+            let mut owed = OwedDecisionRows::default();
+            owed.owe(UnpublishedDecisionRows {
+                state: StateConfig::default(),
+                replicate_schema_cache: false,
+                state_path: PathBuf::from("state.redb"),
+                rows: vec![seam_policy_record("owed")],
+            });
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            biased;
+            () = &mut iteration => unreachable!("the iteration never completes"),
+            () = std::future::ready(()) => {}
+        }
+        sink.arm();
+        drop(iteration);
+        assert_eq!(sink.pending(), 0);
+        assert!(sink.owes_upload(), "the rows still have to be published");
+        assert_eq!(sink.take_unpublished_rows().len(), 1);
+        assert!(!sink.owes_upload());
     }
 
     /// A session whose store opened a breach marker: acquired on an empty
