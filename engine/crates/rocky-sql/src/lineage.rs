@@ -633,6 +633,30 @@ pub struct LineageResult {
     column_origins: Vec<Option<ColumnOrigin>>,
 }
 
+impl LineageResult {
+    /// The lineage of a query Rocky cannot parse (#2618): no source tables,
+    /// no columns, and one star that cannot be expanded. A consumer that
+    /// reads the query's output then sees its columns as unknown, not as
+    /// absent.
+    #[must_use]
+    pub fn unparseable() -> Self {
+        Self {
+            source_tables: Vec::new(),
+            columns: Vec::new(),
+            has_star: true,
+            star_modifiers: StarModifiers {
+                unmodelled: true,
+                ..StarModifiers::default()
+            },
+            unresolved_projections: 0,
+            nested_sources: Vec::new(),
+            row_selection: Vec::new(),
+            lineage_gaps: None,
+            column_origins: Vec::new(),
+        }
+    }
+}
+
 /// What a name in a `FROM`/`JOIN` position actually refers to.
 ///
 /// A `WITH` clause binds names that look exactly like table reads, so the name

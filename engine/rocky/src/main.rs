@@ -4660,6 +4660,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                             pipeline.as_deref(),
                             models_dir.as_deref(),
                             &selection,
+                            rocky_cli::selection::UnparseableModels::Refuse,
                         )?;
                         match set.len() {
                             0 => anyhow::bail!(
@@ -4861,6 +4862,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                     pipeline.as_deref(),
                     models_dir.as_deref(),
                     &selection,
+                    rocky_cli::selection::UnparseableModels::Keep,
                 )?;
                 if set.is_empty() {
                     // dbt semantics: an empty selection is "nothing to do",

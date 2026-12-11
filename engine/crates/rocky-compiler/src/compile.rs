@@ -3,7 +3,7 @@
 //! Orchestrates: load models → resolve deps → build semantic graph →
 //! type check → validate contracts → produce `CompileResult`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -289,6 +289,13 @@ pub enum ParseFailures {
     /// Refuse that model and every model that reads it, and compile the
     /// rest: `rocky compile` and the LSP only.
     RefuseModel,
+    /// Refuse that model alone with `E074`, and keep it in the project as
+    /// the producer of its target: `rocky run` only. Its readers stay in the
+    /// project and compile against an unknown schema. The run holds each of
+    /// them back through the same containment that holds back a reader of a
+    /// model with any other compile error, whether it reads the model by its
+    /// name or by its target's qualified name.
+    KeepAsProducer,
 }
 
 /// [`compile`], but a model whose SQL does not parse is refused alone with
@@ -320,6 +327,86 @@ pub fn compile_preloaded_models_refusing_unparseable(
         load_start,
         ParseFailures::RefuseModel,
     )
+}
+
+/// [`compile`], but a model whose SQL does not parse is refused alone with
+/// [`E074`](crate::diagnostic::E074) and stays in the project as the
+/// producer of its target (#2618).
+///
+/// Only `rocky run` calls this. The model keeps its declared `depends_on`
+/// and derives no edge from its SQL; every check that reads its SQL skips
+/// it. A model that reads it compiles against an unknown schema, so the run
+/// can hold it back by its edge to the refused model. `rocky compile` uses
+/// [`compile_refusing_unparseable_models`] instead, which also refuses the
+/// readers; `rocky plan` and the policy plane keep [`compile`].
+pub fn compile_keeping_unparseable_producers(
+    config: &CompilerConfig,
+) -> Result<CompileResult, CompileError> {
+    let mut db = crate::salsa_compile::RockyDatabase::default();
+    compile_with_db_inner(&mut db, config, None, ParseFailures::KeepAsProducer)
+}
+
+/// [`compile_matching`] with the parse-failure rule of
+/// [`compile_keeping_unparseable_producers`].
+pub fn compile_matching_keeping_unparseable_producers(
+    config: &CompilerConfig,
+    models_glob: &str,
+) -> Result<CompileResult, CompileError> {
+    let mut db = crate::salsa_compile::RockyDatabase::default();
+    compile_with_db_inner(
+        &mut db,
+        config,
+        Some(models_glob),
+        ParseFailures::KeepAsProducer,
+    )
+}
+
+/// [`compile_preloaded_models`] with the parse-failure rule of
+/// [`compile_keeping_unparseable_producers`].
+pub fn compile_preloaded_models_keeping_unparseable_producers(
+    models: Vec<rocky_core::models::Model>,
+    config: &CompilerConfig,
+) -> Result<CompileResult, CompileError> {
+    let total_start = Instant::now();
+    let load_start = Instant::now();
+    compile_preloaded_models_inner(
+        models,
+        config,
+        total_start,
+        load_start,
+        ParseFailures::KeepAsProducer,
+    )
+}
+
+/// One `E074` error for each model in `failures`, a model whose SQL does not
+/// parse, kept in the project by [`ParseFailures::KeepAsProducer`].
+fn unparseable_producer_diagnostics(
+    models: &[rocky_core::models::Model],
+    failures: &[(String, String)],
+) -> Vec<Diagnostic> {
+    failures
+        .iter()
+        .map(|(name, reason)| {
+            let file = models
+                .iter()
+                .find(|m| &m.config.name == name)
+                .map(|m| m.file_path.display().to_string())
+                .unwrap_or_default();
+            Diagnostic::error(
+                crate::diagnostic::E074,
+                name,
+                format!(
+                    "the SQL of this model does not parse, so the model is refused and every \
+                     model that reads it is held back: {reason}"
+                ),
+            )
+            .with_span(crate::diagnostic::SourceSpan {
+                file,
+                line: 1,
+                col: 1,
+            })
+        })
+        .collect()
 }
 
 /// Split `models` into the models to compile and one `E074` error for each
@@ -503,6 +590,8 @@ fn compile_preloaded_models_inner(
     parse_failures: ParseFailures,
 ) -> Result<CompileResult, CompileError> {
     let mut run_var_diagnostics = substitute_run_vars_into_models(&mut models, &config.run_vars);
+    // The models kept by `KeepAsProducer` though their SQL does not parse.
+    let mut unparseable: HashSet<String> = HashSet::new();
     let project = match parse_failures {
         ParseFailures::RefuseProject => {
             Project::from_models_with_externals(models, &config.external_dependencies)?
@@ -523,10 +612,25 @@ fn compile_preloaded_models_inner(
                 Err(e) => return Err(e.into()),
             }
         }
+        ParseFailures::KeepAsProducer => {
+            let (project, failures) =
+                Project::from_models_keeping_unparseable(models, &config.external_dependencies)?;
+            run_var_diagnostics
+                .extend(unparseable_producer_diagnostics(&project.models, &failures));
+            unparseable.extend(failures.into_iter().map(|(name, _)| name));
+            project
+        }
     };
     let project_load_ms = load_start.elapsed().as_millis() as u64;
 
     let mut result = compile_project(project, config, run_var_diagnostics)?;
+    // A kept model's SQL is unknown, so any other statement about it (a
+    // `SELECT *` note from its stand-in lineage) is not about its SQL.
+    if !unparseable.is_empty() {
+        result
+            .diagnostics
+            .retain(|d| &*d.code == crate::diagnostic::E074 || !unparseable.contains(&d.model));
+    }
     result.timings.project_load_ms = project_load_ms;
     result.timings.total_ms = total_start.elapsed().as_millis() as u64;
 
@@ -3831,6 +3935,123 @@ mod tests {
         let strict = compile(&config).expect("compile");
         assert_eq!(diagnostic_set(&tolerant), diagnostic_set(&strict));
         assert!(!tolerant.has_errors);
+    }
+
+    /// `rocky run`'s compile (#2618): a model whose SQL does not parse is
+    /// refused alone and stays the producer of its target. Its readers, by
+    /// any spelling, compile with no error of their own, so the run holds
+    /// them back as readers of a refused model.
+    #[test]
+    fn an_unparseable_model_is_kept_as_a_producer_for_the_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::write(
+            models_dir.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        )
+        .expect("write _defaults.toml");
+        let write = |name: &str, sql: &str, extra: &str| {
+            std::fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!("name = \"{name}\"\n{extra}"),
+            )
+            .expect("write sidecar");
+            std::fs::write(models_dir.join(format!("{name}.sql")), sql).expect("write model");
+        };
+        write("good", "SELECT 1 AS id", "");
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere", "");
+        write("reads_bad", "SELECT id, amount + 1 AS next FROM bad", "");
+        write("reads_reader", "SELECT id FROM reads_bad", "");
+        write("reads_bad_2part", "SELECT id FROM marts.bad", "");
+        write("reads_bad_3part", "SELECT id FROM analytics.marts.bad", "");
+        write("reads_good", "SELECT id FROM good", "");
+        write("declares_bad", "SELECT 2 AS id", "depends_on = [\"bad\"]\n");
+        let config = CompilerConfig {
+            models_dir: models_dir.clone(),
+            ..Default::default()
+        };
+
+        let result = compile_keeping_unparseable_producers(&config).expect("compile");
+        assert!(result.has_errors, "a refused model fails the compile");
+        let errors: Vec<(String, String)> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+            .map(|d| (d.code.to_string(), d.model.clone()))
+            .collect();
+        assert_eq!(
+            errors,
+            vec![("E074".to_string(), "bad".to_string())],
+            "only the unparseable model is refused: {:?}",
+            result.diagnostics
+        );
+        let bad = result
+            .diagnostics
+            .iter()
+            .find(|d| d.model == "bad")
+            .expect("bad is reported");
+        assert!(bad.message.contains("does not parse"), "{bad:?}");
+        assert!(
+            bad.span
+                .as_ref()
+                .is_some_and(|s| s.file.ends_with("bad.sql")),
+            "the span names the file: {bad:?}"
+        );
+        // Every model stays in the project: the run reads its target and
+        // edges from here.
+        for name in [
+            "good",
+            "bad",
+            "reads_bad",
+            "reads_reader",
+            "reads_bad_2part",
+            "reads_bad_3part",
+            "reads_good",
+            "declares_bad",
+        ] {
+            assert!(result.project.model(name).is_some(), "{name} is kept");
+        }
+        let depends_on = |name: &str| {
+            result
+                .project
+                .dag_nodes
+                .iter()
+                .find(|n| n.name == name)
+                .map(|n| n.depends_on.clone())
+                .expect("dag node")
+        };
+        assert_eq!(
+            depends_on("bad"),
+            Vec::<String>::new(),
+            "no edge from bad SQL"
+        );
+        assert_eq!(depends_on("reads_bad"), vec!["bad".to_string()]);
+        assert_eq!(depends_on("declares_bad"), vec!["bad".to_string()]);
+        assert_eq!(depends_on("reads_reader"), vec!["reads_bad".to_string()]);
+        // A reader sees the refused model's columns as unknown, not absent.
+        let reads_bad = result
+            .type_check
+            .typed_models
+            .get("reads_bad")
+            .expect("reads_bad typed");
+        assert!(
+            reads_bad.iter().any(|c| c.name == "id"),
+            "the reader keeps its columns: {reads_bad:?}"
+        );
+
+        // The other compiles are unchanged: the strict one refuses the
+        // project, `rocky compile`'s refuses the readers too.
+        assert!(compile(&config).is_err());
+        let compile_cmd = compile_refusing_unparseable_models(&config).expect("compile");
+        assert!(compile_cmd.project.model("bad").is_none());
+
+        // Healthy project: the same result as the strict compile.
+        write("bad", "SELECT 3 AS id, 4 AS amount", "");
+        let kept = compile_keeping_unparseable_producers(&config).expect("compile");
+        let strict = compile(&config).expect("compile");
+        assert_eq!(diagnostic_set(&kept), diagnostic_set(&strict));
+        assert!(!kept.has_errors);
     }
 
     /// The guard behind the rules above. `compile_incremental` keeps a

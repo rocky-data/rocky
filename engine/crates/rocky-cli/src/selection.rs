@@ -554,7 +554,12 @@ pub fn resolve_in_dir(
     models_glob: Option<&str>,
     ctx: &StateContext<'_>,
 ) -> Result<BTreeSet<String>> {
-    let project = load_project(models_dir, models_glob, &args.run_vars)?;
+    let project = load_project(
+        models_dir,
+        models_glob,
+        &args.run_vars,
+        UnparseableModels::Refuse,
+    )?;
     resolve(args, &project, models_dir, ctx)
 }
 
@@ -564,13 +569,19 @@ pub fn resolve_in_dir(
 /// through `state:modified`) builds nothing. A model named by the literal
 /// `--model` flag (`args.required_model`) stays, so the runner refuses it
 /// with E038 rather than silently doing nothing.
+///
+/// `unparseable` says what a model whose SQL does not parse does to the
+/// graph. `rocky plan` refuses the whole project. `rocky run` keeps the model
+/// as a node with its declared `depends_on` only, so the run can refuse it
+/// alone with `E074` and withhold its readers (#2618).
 pub fn resolve_buildable_in_dir(
     args: &SelectionArgs,
     models_dir: &Path,
     models_glob: Option<&str>,
     ctx: &StateContext<'_>,
+    unparseable: UnparseableModels,
 ) -> Result<BTreeSet<String>> {
-    let project = load_project(models_dir, models_glob, &args.run_vars)?;
+    let project = load_project(models_dir, models_glob, &args.run_vars, unparseable)?;
     let mut selected = resolve(args, &project, models_dir, ctx)?;
     let had_models = !selected.is_empty();
     selected.retain(|name| {
@@ -591,16 +602,38 @@ pub fn resolve_buildable_in_dir(
     Ok(selected)
 }
 
+/// What [`resolve_buildable_in_dir`] does with a model whose SQL does not
+/// parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnparseableModels {
+    /// Fail the whole selection (`rocky plan`).
+    Refuse,
+    /// Keep the model in the graph with its declared `depends_on` only
+    /// (`rocky run`). The run's compile refuses it with `E074`.
+    Keep,
+}
+
 fn load_project(
     models_dir: &Path,
     models_glob: Option<&str>,
     run_vars: &rocky_core::run_vars::RunVars,
+    unparseable: UnparseableModels,
 ) -> Result<Project> {
-    let models = match models_glob {
+    let mut models = match models_glob {
         Some(glob) => crate::models_loader::load_project_models_matching(models_dir, glob, None)?,
         None => crate::models_loader::load_project_models(models_dir, None)?,
     };
-    project_from_models(models, run_vars).context("failed to resolve the model graph for --select")
+    match unparseable {
+        UnparseableModels::Refuse => project_from_models(models, run_vars)
+            .context("failed to resolve the model graph for --select"),
+        UnparseableModels::Keep => {
+            rocky_compiler::compile::substitute_run_vars_into_models(&mut models, run_vars);
+            Project::from_models_keeping_unparseable(models, &BTreeSet::new())
+                .map(|(project, _unparseable)| project)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .context("failed to resolve the model graph for --select")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +666,59 @@ mod tests {
             state_path: dir,
             cache_ttl_override: None,
         }
+    }
+
+    /// #2618: `rocky run --select` keeps a model whose SQL does not parse in
+    /// the graph, so `bad+` selects it and every model that reads it, and the
+    /// run refuses `bad` alone. `rocky plan --select` still refuses the whole
+    /// project.
+    #[test]
+    fn run_selection_keeps_an_unparseable_model_and_plan_selection_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("bad", "SELECT * EXCLUDE (id FROM nowhere\n"),
+            ("reader", "SELECT id FROM bad\n"),
+            ("deep", "SELECT id FROM reader\n"),
+            ("other", "SELECT 1 AS id\n"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let args = SelectionArgs {
+            select: vec!["bad+".into()],
+            ..Default::default()
+        };
+        let got = resolve_buildable_in_dir(
+            &args,
+            dir.path(),
+            None,
+            &ctx(dir.path()),
+            UnparseableModels::Keep,
+        )
+        .unwrap();
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bad".to_string(), "deep".to_string(), "reader".to_string()]
+        );
+        let err = resolve_buildable_in_dir(
+            &args,
+            dir.path(),
+            None,
+            &ctx(dir.path()),
+            UnparseableModels::Refuse,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed to resolve the model graph for --select"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -728,7 +814,14 @@ mod tests {
             run_vars,
             ..Default::default()
         };
-        let got = resolve_buildable_in_dir(&args, dir.path(), None, &ctx(dir.path())).unwrap();
+        let got = resolve_buildable_in_dir(
+            &args,
+            dir.path(),
+            None,
+            &ctx(dir.path()),
+            UnparseableModels::Refuse,
+        )
+        .unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["m".to_string()]);
     }
 

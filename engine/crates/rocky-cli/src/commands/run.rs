@@ -13026,6 +13026,7 @@ pub fn resolve_run_selection(
     pipeline_name_arg: Option<&str>,
     models_dir: Option<&Path>,
     selection: &crate::selection::SelectionArgs,
+    unparseable: crate::selection::UnparseableModels,
 ) -> Result<BTreeSet<String>> {
     let (mdir, models_glob) = if let Some(dir) = models_dir {
         (dir.to_path_buf(), None)
@@ -13063,6 +13064,7 @@ pub fn resolve_run_selection(
             state_path,
             cache_ttl_override,
         },
+        unparseable,
     )
 }
 
@@ -14495,9 +14497,15 @@ async fn execute_models_phase(
         ..Default::default()
     };
 
+    // A model whose SQL does not parse is refused alone (`E074`) and stays the
+    // producer of its target, so every reader of it is held back below like a
+    // reader of any refused model, whether it reads the model by name or by
+    // its target's qualified name (#2618).
     let run_compile = |config: &rocky_compiler::compile::CompilerConfig| match models_glob {
-        Some(glob) => rocky_compiler::compile::compile_matching(config, glob),
-        None => rocky_compiler::compile::compile(config),
+        Some(glob) => {
+            rocky_compiler::compile::compile_matching_keeping_unparseable_producers(config, glob)
+        }
+        None => rocky_compiler::compile::compile_keeping_unparseable_producers(config),
     };
     let mut compile = run_compile(&compile_config);
     // A contract that declares a column type the compile could not infer
@@ -49126,6 +49134,342 @@ auto_create_schemas = true
                 2,
                 "contain_failures={contain_failures}: the stale `main.g` is untouched"
             );
+        }
+    }
+
+    /// Runs the unparseable-model project (#2618). `bad`'s SQL does not
+    /// parse. `reads_bare` reads it by its bare target name, `reads_2part` by
+    /// `main.bad`, `reads_3part` by `wh.main.bad`, `declares_bad` by
+    /// `depends_on`, and `deep` reads `main.reads_2part`. `unrelated` reads
+    /// none of them. `main.bad` and `main.reads_2part` hold two stale rows,
+    /// so a rebuild would leave one. `model_filter` is `--model`. Returns the
+    /// run output (with `model_statuses` rolled up) and the database path.
+    #[cfg(feature = "duckdb")]
+    async fn run_unparseable_project(
+        tmp: &tempfile::TempDir,
+        model_filter: Option<&str>,
+        contain_failures: bool,
+    ) -> (RunOutput, std::path::PathBuf) {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("wh.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        {
+            let s = DuckDbWarehouseAdapter::open(&db).unwrap();
+            for table in ["bad", "reads_2part"] {
+                s.execute_statement(&format!(
+                    "CREATE TABLE main.{table} AS SELECT * FROM (VALUES (98), (99)) AS v(id)"
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        let write = |name: &str, sql: &str, header: &str| {
+            std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!(
+                    "{header}[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\n\
+                     schema = \"main\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere\n", "");
+        write("reads_bare", "SELECT id FROM bad\n", "");
+        write("reads_2part", "SELECT id FROM main.bad\n", "");
+        write("reads_3part", "SELECT id FROM wh.main.bad\n", "");
+        write(
+            "declares_bad",
+            "SELECT 7 AS id\n",
+            "depends_on = [\"bad\"]\n\n",
+        );
+        write("deep", "SELECT id FROM main.reads_2part\n", "");
+        write("unrelated", "SELECT 1 AS id\n", "");
+
+        let adapter = DuckDbWarehouseAdapter::open(&db).expect("open duckdb");
+        let mut output = RunOutput::new(String::new(), 0, 1);
+        let gate_off = SkipGateConfig {
+            feature_enabled: false,
+            force_rebuild: false,
+            rowcount_fallback: false,
+            lag_tolerance_seconds: 0,
+            shadow_or_branch: false,
+            full_refresh: false,
+            tests_on_run: Default::default(),
+            test_batching: Default::default(),
+        };
+        let res = super::execute_models(
+            &models_dir,
+            None,
+            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            Some(&state),
+            &PartitionRunOptions::default(),
+            "run-unparseable",
+            model_filter,
+            None,
+            &mut output,
+            None,
+            None,
+            &rocky_core::config::SchemaCacheConfig::default(),
+            false,
+            None,
+            &DeferOptions::default(),
+            gate_off,
+            false,
+            false,
+            &rocky_core::run_vars::RunVars::new(),
+            rocky_core::config::ResilienceConfig {
+                contain_failures,
+                ..Default::default()
+            },
+            false,
+            true,
+            None,
+            None,
+            false,
+            false,
+        )
+        .await;
+        drop(adapter);
+        assert!(
+            res.is_ok(),
+            "contain_failures={contain_failures}: {:?}",
+            res.as_ref().err()
+        );
+        output.roll_up_model_statuses();
+        (output, db)
+    }
+
+    /// `bad`'s SQL does not parse (#2618). The run refuses `bad` alone with
+    /// `E074` and holds back every model that reads it: by its bare target
+    /// name, by `main.bad`, by the catalog-qualified name, by `depends_on`,
+    /// and a reader of a reader. A model that reads none of them still
+    /// builds. Before #2618 the whole project was refused. Containment and
+    /// fail-fast must agree, and `model_statuses` says the same.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unparseable_model_is_refused_alone_and_its_readers_are_withheld() {
+        use crate::output::{ModelRunStatus, ModelRunStatusReason};
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, None, contain_failures).await;
+
+            let refused: Vec<&Vec<String>> = output.errors.iter().map(|e| &e.asset_key).collect();
+            assert_eq!(
+                refused,
+                vec![&vec!["bad".to_string()]],
+                "contain_failures={contain_failures}: only `bad` is an error: {:?}",
+                output.errors
+            );
+            let bad = &output.errors[0];
+            assert!(
+                bad.error.contains("[E074]") && bad.error.contains("does not parse"),
+                "contain_failures={contain_failures}: {bad:?}"
+            );
+            assert!(
+                matches!(bad.failure_kind, crate::output::FailureKind::CompileError),
+                "contain_failures={contain_failures}: {bad:?}"
+            );
+            assert!(output.tables_failed >= 1, "the run is not a success");
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: a run with a refused model is not Success"
+            );
+            for withheld in [
+                "bad",
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                assert!(
+                    !built(&output, withheld),
+                    "contain_failures={contain_failures}: `{withheld}` must not build: {:?}",
+                    output.materializations
+                );
+            }
+            for withheld in [
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                assert!(
+                    output.contained.iter().any(|c| c.model == withheld),
+                    "contain_failures={contain_failures}: `{withheld}` is reported as \
+                     withheld: {:?}",
+                    output.contained
+                );
+            }
+            assert!(
+                built(&output, "unrelated"),
+                "contain_failures={contain_failures}: `unrelated` still builds: {:?}",
+                output.materializations
+            );
+
+            // The per-model roll-up the run record and the UI read.
+            let status = |model: &str| {
+                output
+                    .model_statuses
+                    .iter()
+                    .find(|s| s.model == model)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "contain_failures={contain_failures}: no status for `{model}`: {:?}",
+                            output.model_statuses
+                        )
+                    })
+            };
+            assert!(
+                matches!(status("bad").status, ModelRunStatus::Failed),
+                "contain_failures={contain_failures}: {:?}",
+                status("bad")
+            );
+            for withheld in [
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                let s = status(withheld);
+                assert!(
+                    matches!(s.status, ModelRunStatus::Skipped)
+                        && matches!(s.reason, Some(ModelRunStatusReason::UpstreamFailed))
+                        && !s.blocked_by.is_empty(),
+                    "contain_failures={contain_failures}: {s:?}"
+                );
+            }
+            assert!(
+                matches!(status("unrelated").status, ModelRunStatus::Built),
+                "contain_failures={contain_failures}: {:?}",
+                status("unrelated")
+            );
+
+            let verify = DuckDbWarehouseAdapter::open(&db).unwrap();
+            for absent in ["reads_bare", "reads_3part", "declares_bad", "deep"] {
+                assert!(
+                    !table_exists(&verify, absent).await,
+                    "contain_failures={contain_failures}: `{absent}` must not build"
+                );
+            }
+            drop(verify);
+            for stale in ["bad", "reads_2part"] {
+                assert_eq!(
+                    count_rows(&db, stale).await,
+                    2,
+                    "contain_failures={contain_failures}: the stale `main.{stale}` is untouched"
+                );
+            }
+        }
+    }
+
+    /// `rocky run --model deep`, where `deep` reads `main.reads_2part` and
+    /// `reads_2part` reads the unparseable `main.bad`, both out of scope
+    /// (#2618). `deep` is withheld and does not build on the stale
+    /// `main.reads_2part`. The run built nothing it was asked to build, so it
+    /// is not Success. `rocky run --model bad` is refused and not Success too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_scoped_reader_of_an_unparseable_model_fails_the_run() {
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, Some("deep"), contain_failures).await;
+            assert!(
+                !built(&output, "deep"),
+                "contain_failures={contain_failures}: {:?}",
+                output.materializations
+            );
+            assert!(
+                output.contained.iter().any(|c| c.model == "deep"),
+                "contain_failures={contain_failures}: `deep` is reported as withheld: {:?}",
+                output.contained
+            );
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.asset_key == vec!["deep".to_string()]
+                        && matches!(e.failure_kind, crate::output::FailureKind::CompileError)),
+                "contain_failures={contain_failures}: `deep` carries a compile error: {:?}",
+                output.errors
+            );
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: a run that withheld its only model is \
+                 not Success"
+            );
+            let verify = DuckDbWarehouseAdapter::open(&db).unwrap();
+            assert!(
+                !table_exists(&verify, "deep").await,
+                "contain_failures={contain_failures}: `deep` must not build"
+            );
+            drop(verify);
+            assert_eq!(count_rows(&db, "reads_2part").await, 2);
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, Some("bad"), contain_failures).await;
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.asset_key == vec!["bad".to_string()] && e.error.contains("[E074]")),
+                "contain_failures={contain_failures}: {:?}",
+                output.errors
+            );
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: `--model bad` is not Success"
+            );
+            assert_eq!(count_rows(&db, "bad").await, 2);
+        }
+    }
+
+    /// `rocky run --model unrelated` (#2618). `unrelated` reads nothing that
+    /// `bad` produces, so it builds and the run succeeds, the same as for an
+    /// out-of-scope model with any other compile error.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_scoped_model_disjoint_from_an_unparseable_model_builds() {
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) =
+                run_unparseable_project(&tmp, Some("unrelated"), contain_failures).await;
+            assert!(
+                built(&output, "unrelated"),
+                "contain_failures={contain_failures}: {:?} {:?}",
+                output.materializations,
+                output.errors
+            );
+            assert!(
+                matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: {:?}",
+                output.errors
+            );
+            assert_eq!(count_rows(&db, "unrelated").await, 1);
+            assert_eq!(count_rows(&db, "bad").await, 2);
         }
     }
 
