@@ -782,6 +782,8 @@ pub struct RemoteStateSession {
     /// Policy decision rows the run recorded, kept for a dropped-session
     /// settle whose upload fails (#2976).
     decision_rows: Vec<crate::state::PolicyDecisionRecord>,
+    /// See [`RemoteStateSession::carry_decision_log`].
+    decision_log: DecisionRowLog,
     /// Owned config snapshot — never a path (execute-from-owned).
     cfg: StateConfig,
     /// The local ledger this session syncs.
@@ -2002,6 +2004,7 @@ impl RemoteStateSession {
             finalized: false,
             uploading: false,
             decision_rows: Vec::new(),
+            decision_log: DecisionRowLog::default(),
             periodic: None,
             periodic_shutdown: None,
             base: None,
@@ -2408,6 +2411,15 @@ impl RemoteStateSession {
         self.decision_rows = rows;
     }
 
+    /// Share the log of decision rows this run files in its local ledger as
+    /// it goes. A settle whose upload fails hands them over with the carried
+    /// rows, so a future dropped before the run collected them still owes
+    /// them (#2996). It needs no ledger read, so it also works when a writer
+    /// never releases the state file (#2998).
+    pub fn carry_decision_log(&mut self, log: DecisionRowLog) {
+        self.decision_log = log;
+    }
+
     /// One-shot terminal upload. Stops (aborts + joins) the periodic uploader,
     /// then — unless suppressed — uploads via [`upload_state`]:
     ///
@@ -2605,6 +2617,7 @@ impl RemoteStateSession {
         self.finalized = true;
         DroppedSession {
             decision_rows: std::mem::take(&mut self.decision_rows),
+            decision_log: std::mem::take(&mut self.decision_log),
             cfg: std::mem::take(&mut self.cfg),
             state_path: std::mem::take(&mut self.state_path),
             acquired: self.acquired,
@@ -2659,6 +2672,11 @@ pub const DROPPED_SESSION_WRITER_WAIT: Duration = Duration::from_secs(30);
 
 /// Poll interval for [`DROPPED_SESSION_WRITER_WAIT`].
 const DROPPED_SESSION_WRITER_POLL: Duration = Duration::from_millis(25);
+
+/// Policy decision rows a run files in its local ledger as it goes, shared
+/// with its [`RemoteStateSession`]. The writer pushes a row once it is
+/// committed. See [`RemoteStateSession::carry_decision_log`].
+pub type DecisionRowLog = Arc<std::sync::Mutex<Vec<crate::state::PolicyDecisionRecord>>>;
 
 tokio::task_local! {
     /// Where a [`RemoteStateSession`] dropped without `finalize`/`abandon`
@@ -2895,6 +2913,8 @@ impl Drop for OwedDecisionRows {
 #[derive(Debug)]
 pub struct DroppedSession {
     decision_rows: Vec<crate::state::PolicyDecisionRecord>,
+    /// See [`RemoteStateSession::carry_decision_log`].
+    decision_log: DecisionRowLog,
     cfg: StateConfig,
     state_path: PathBuf,
     acquired: bool,
@@ -3002,6 +3022,7 @@ impl DroppedSession {
 
     /// Hand the carried decision rows to the caller: this upload failed.
     fn owe_decision_rows(&mut self, unpublished: &mut Vec<UnpublishedDecisionRows>) {
+        self.take_logged_rows();
         if self.decision_rows.is_empty() {
             return;
         }
@@ -3011,6 +3032,25 @@ impl DroppedSession {
             state_path: self.state_path.clone(),
             rows: std::mem::take(&mut self.decision_rows),
         });
+    }
+
+    /// Add the rows of the decision log to the carried rows, skipping the
+    /// ones already held.
+    fn take_logged_rows(&mut self) {
+        let logged = std::mem::take(
+            &mut *self
+                .decision_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for row in logged {
+            let held = self.decision_rows.iter().any(|r| {
+                (r.timestamp, &r.plan_id, &r.model) == (row.timestamp, &row.plan_id, &row.model)
+            });
+            if !held {
+                self.decision_rows.push(row);
+            }
+        }
     }
 
     /// Why this session owes no terminal upload, if it owes none: it never
@@ -8560,6 +8600,63 @@ mod tests {
         assert_eq!(faults.count(crate::fault_store::FaultOp::Put), 1);
     }
 
+    /// #2998: a writer that never lets go leaves the ledger unreadable. The
+    /// logged rows are still owed to the remote.
+    #[tokio::test]
+    async fn a_settle_that_cannot_take_the_writer_lock_owes_its_logged_rows() {
+        let _serial = test_support::serial_guard();
+        test_support::clear();
+        let (faults, _global) = install_counting_provider_global();
+        let dir = TempDir::new().unwrap();
+        let local = dir.path().join(".rocky-state.redb");
+        seed_state_file(&local);
+
+        let mut session = RemoteStateSession::new(
+            &s3_session_config(StateUploadFailureMode::Fail),
+            &local,
+            FinalizeDurability::Durable,
+            false,
+        );
+        let _ = session.acquire().await.unwrap();
+        let log = DecisionRowLog::default();
+        session.carry_decision_log(Arc::clone(&log));
+        let row = crate::state::PolicyDecisionRecord {
+            approval: None,
+            seq: 0,
+            keys_recorded: false,
+            fail_closed: false,
+            models: Vec::new(),
+            timestamp: chrono::Utc::now(),
+            plan_id: "autoapply:run".to_string(),
+            principal: crate::config::PolicyPrincipal::Agent,
+            capability: crate::config::PolicyCapability::SchemaChangeAdditive,
+            model: "t00".to_string(),
+            effect: crate::config::PolicyEffect::Allow,
+            rule_id: None,
+            reason: "test".to_string(),
+            verify_after: Vec::new(),
+            auto_apply: None,
+            principal_ref: None,
+        };
+
+        let writer = StateStore::open(&local).unwrap();
+        let sink = DroppedSessionSink::new();
+        drop_inside_scope(&sink, session, true).await;
+        // Logged after the drop, as a detached commit would.
+        log.lock().unwrap().push(row);
+        tokio::time::pause();
+        sink.settle_all()
+            .await
+            .expect_err("a durable settle must not lose its upload quietly");
+        drop(writer);
+
+        assert_eq!(faults.count(crate::fault_store::FaultOp::Put), 0);
+        let owed = sink.take_unpublished_rows();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].rows.len(), 1);
+        assert_eq!(owed[0].rows[0].model, "t00");
+    }
+
     /// `abandon` disarms the tripwire — a deliberate no-upload consumption
     /// must not panic on drop.
     #[tokio::test]
@@ -10272,6 +10369,36 @@ mod tests {
             1,
             "exactly the terminal upload — the periodic loop must never have fired"
         );
+    }
+
+    /// #2985. A drop while `stop_periodic` waits leaves the handle with the
+    /// session, so a settle can still join the task.
+    #[tokio::test]
+    async fn a_stop_periodic_dropped_while_waiting_keeps_the_task_handle() {
+        let dir = TempDir::new().unwrap();
+        let mut session = RemoteStateSession::new(
+            &s3_session_config(StateUploadFailureMode::Fail),
+            &dir.path().join(".rocky-state.redb"),
+            FinalizeDurability::ConfigDefault,
+            false,
+        );
+        // Stands in for a tick that is still uploading.
+        session.periodic = Some(tokio::spawn(std::future::pending::<()>()));
+        {
+            let stop = session.stop_periodic();
+            tokio::pin!(stop);
+            tokio::select! {
+                biased;
+                () = &mut stop => unreachable!("the task never exits"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let handle = session
+            .periodic
+            .take()
+            .expect("the handle stays with the session");
+        handle.abort();
+        session.abandon("test").await;
     }
 
     fn wm_now() -> rocky_ir::WatermarkState {

@@ -81,7 +81,7 @@ redb = { workspace = true, features = ["cache_metrics"] }
 # integration tests without extra flags.
 rocky-core = { path = ".", features = ["test-support"] }
 rocky-duckdb = { path = "../rocky-duckdb" }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 # JSON Schema validator used in `tests/adapter_schema.rs` to assert every
 # committed `rocky.toml` under `examples/playground/pocs/` passes the
 # schemars-generated AdapterConfig schema.
