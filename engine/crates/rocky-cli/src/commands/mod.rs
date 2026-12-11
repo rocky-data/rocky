@@ -250,7 +250,7 @@ pub use preview::{
     PreviewDiffAlgorithmSelector, run_preview_cost, run_preview_create, run_preview_diff,
 };
 #[cfg(test)]
-pub(crate) use preview_rows::PREPARE_HOLD_FOR_TEST;
+pub(crate) use preview_rows::{PREPARE_HOLD_FOR_TEST, QUERY_HOLD_FOR_TEST};
 pub use preview_rows::{PreviewFailure, compute_preview_rows, run_preview_rows};
 pub use product::{
     run_product_approve, run_product_clear_breach, run_product_compile, run_product_journal,

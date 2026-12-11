@@ -104,6 +104,34 @@ struct PreparedPreview {
     final_sql: String,
 }
 
+/// Test hook: after the adapter is built, keep it on a blocking task for this
+/// long, as a slow warehouse query does (#2987). Keyed like
+/// [`PREPARE_HOLD_FOR_TEST`].
+#[cfg(test)]
+pub(crate) static QUERY_HOLD_FOR_TEST: std::sync::Mutex<
+    Option<(std::path::PathBuf, std::time::Duration)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn hold_query_for_test(config_path: &Path, adapter: &Arc<dyn WarehouseAdapter>) {
+    let hold = QUERY_HOLD_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some((held_path, delay)) = hold
+        && held_path == config_path
+    {
+        let adapter = Arc::clone(adapter);
+        // Detached from the caller on purpose: dropping this future does not
+        // stop the blocking task, which is how `execute_query` behaves.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _held = adapter;
+            std::thread::sleep(delay);
+        })
+        .await;
+    }
+}
+
 /// Test hook: hold the blocking stage of every preview of the named config
 /// for this long, so a test can watch a caller's deadline fire during a
 /// compile that outlives it (#1816). Keyed by config path so tests that share
@@ -430,6 +458,9 @@ pub async fn compute_preview_rows(
     // The last check before the warehouse sees it. The wrapper is text around
     // user SQL, so the string that is actually sent is what gets checked.
     refuse_a_second_statement(&adapter_type, &final_sql)?;
+
+    #[cfg(test)]
+    hold_query_for_test(config_path, &adapter).await;
 
     adapter.ping().await.map_err(|e| {
         fail(

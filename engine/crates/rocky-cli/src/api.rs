@@ -2211,8 +2211,8 @@ async fn review_diff(
 ///   pool, so the deadline is observed while it runs (#1816). Only one sample
 ///   runs at a time — a second is refused at once rather than queued behind
 ///   a call that may take the whole 30 seconds — and the permit rides with
-///   the blocking stage, so a compile the route stopped waiting for keeps the
-///   lane until it returns.
+///   the work, so a compile or a query the route stopped waiting for keeps
+///   the lane until it returns (#2987).
 ///
 /// The response carries `Cache-Control: no-store`: the body is warehouse rows,
 /// and `GET` is the one method a browser, a proxy or a service worker caches
@@ -2257,25 +2257,33 @@ async fn model_rows(
     };
 
     let timeout = state.sample_timeout();
-    let sample = tokio::time::timeout(
-        timeout,
-        crate::commands::compute_preview_rows(
-            &config,
+    let models_dir = state.models_dir.clone();
+    let run_config = config.clone();
+    let runtime = tokio::runtime::Handle::current();
+    // The whole sample runs on the blocking pool and the permit rides with it,
+    // as in `bounded_warehouse_read`: a compile or a query that outlives the
+    // deadline keeps the lane until it ends (#1816). A query left running
+    // still holds its DuckDB lease, so freeing the lane early would let the
+    // next read collide with it (#2987).
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(crate::commands::compute_preview_rows(
+            &run_config,
             &name,
             query.cte.as_deref(),
             limit,
             consented,
             query.pipeline.as_deref(),
-            &state.models_dir,
+            &models_dir,
             // Ad-hoc SQL is never reachable over HTTP.
             None,
-            // The permit goes with the sample, into its blocking stage: a
-            // compile that outlives the deadline keeps the lane until it
-            // returns (#1816).
             Some(permit),
-        ),
-    )
-    .await;
+        ))
+    });
+    let sample = match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(join)) => return Err(map_join_err(&join)),
+        Err(elapsed) => Err(elapsed),
+    };
 
     match sample {
         Ok(Ok(output)) => {
@@ -9391,6 +9399,63 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// #2987. A sample the route stopped waiting for leaves its query running,
+    /// and the query holds the DuckDB lease. The permit stays with it, so the
+    /// next read is told the engine is busy instead of colliding with the
+    /// lease as `InUseInProcess`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_timed_out_sample_query_keeps_the_lane_until_it_releases_the_database() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let database = root.join("w.duckdb");
+        rocky_duckdb::DuckDbConnector::open(&database).unwrap();
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("models/orders.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            root.join("models/orders.toml"),
+            "name = \"orders\"\n[target]\ncatalog = \"w\"\nschema = \"main\"\ntable = \"orders\"\n",
+        )
+        .unwrap();
+
+        let hold = Duration::from_millis(3000);
+        *crate::commands::QUERY_HOLD_FOR_TEST.lock().unwrap() = Some((config.clone(), hold));
+        let state_path = root.join("models/.rocky-state.redb");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.set_sample_timeout(Duration::from_millis(1000));
+        let base = spawn_router(Arc::clone(&state)).await;
+        wait_compiled(&state).await;
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/models/orders/rows")).await;
+        assert_eq!(status, 504, "{body}");
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"engine_busy\""), "{body}");
+
+        // The query ends, the lease goes, and the next read opens the file.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.warehouse_samples.available_permits() == 0 {
+            assert!(Instant::now() < deadline, "the permit never came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state.set_sample_timeout(Duration::from_secs(30));
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 200, "{body}");
     }
 
     /// One sample at a time: the second is refused at once, with `Retry-After`,
