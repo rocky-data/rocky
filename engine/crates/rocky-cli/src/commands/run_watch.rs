@@ -2051,7 +2051,7 @@ mod tests {
 
         stop_interrupted_iteration(iteration, &sink).await.unwrap();
 
-        harness.download(&harness.pod_b).await.unwrap();
+        let _ = harness.download(&harness.pod_b).await.unwrap();
         let published = harness
             .open_store(&harness.pod_b)
             .list_policy_decisions()

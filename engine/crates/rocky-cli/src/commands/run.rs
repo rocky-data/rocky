@@ -62178,10 +62178,12 @@ timestamp_column = "ts"
         let (settled, rows, _) =
             failed_verify_after_rows_on_pod_b(state_extra, DropAt::InCancelledPublish, |harness| {
                 let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
-                // The interrupt checkpoint is the last put of a cancelled run.
+                // The checkpoints before the copy carry the rows too, so fail
+                // every put up to the interrupt checkpoint, the last one of a
+                // cancelled run.
                 harness.faults.arm(
                     rocky_core::fault_store::FaultOp::Put,
-                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                    rocky_core::fault_store::FaultMode::FailNext(u32::try_from(puts).unwrap()),
                 );
                 harness.faults.hang_nth_put(seeded + puts + 1);
             });
