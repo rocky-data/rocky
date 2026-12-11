@@ -4521,6 +4521,30 @@ pub(crate) async fn run_with_direct_gate(
     // (#2985). Empty unless an upload was lost or the session abandoned.
     let mut dropped_rows = rocky_core::state_sync::OwedDecisionRows::default();
 
+    // Built before the run body: it loads the models from disk, and a debug
+    // build's run-body frame is too large to carry that on a 2 MiB thread.
+    //
+    // Every compile in this run judges `consumers/` against the whole project,
+    // not against the models of one pipeline, glob or selection. A `--dag`
+    // sub-run arrives with the context already built, once for the graph.
+    // Likewise each compile types a model's casts for the warehouse that
+    // model's pipelines write to, not for this pipeline's (#2333).
+    let defer_with_project;
+    let defer_opts = if defer_opts.project.is_none() || defer_opts.target_dialects.is_none() {
+        defer_with_project = DeferOptions {
+            project: Some(defer_opts.project.clone().unwrap_or_else(|| {
+                rocky_compiler::consumers::project_context(config_path, &loaded.config)
+            })),
+            target_dialects: Some(defer_opts.target_dialects.clone().unwrap_or_else(|| {
+                super::compile::target_dialects(Some(&loaded.config), config_path)
+            })),
+            ..defer_opts.clone()
+        };
+        &defer_with_project
+    } else {
+        defer_opts
+    };
+
     // FR-004 F1: wrap the entire run body so that any `?` / `bail!` /
     // early error return *after the claim* still releases the idempotency
     // stamp. Without this wrapper, a run that errored before the existing
@@ -4532,7 +4556,8 @@ pub(crate) async fn run_with_direct_gate(
     // partial-failure paths each call `finalize_idempotency` which is
     // one-shot (takes the ctx out of the `Option`); if that already fired,
     // the wrapper's error-path finalize is a no-op.
-    let run_result: Result<()> = async {
+    // Boxed: inline, the body's state also sits in every caller's poll frame.
+    let run_result: Result<()> = Box::pin(async {
 
     // The caller's threaded snapshot (formerly a second disk load — #1120).
     // The fingerprint was captured over the exact bytes THIS config parsed
@@ -4540,27 +4565,6 @@ pub(crate) async fn run_with_direct_gate(
     // (the F10 gate-path fix), never a re-read a swap could redirect.
     let rocky_cfg = &loaded.config;
     let config_hash = loaded.fingerprint.clone();
-
-    // Every compile in this run judges `consumers/` against the whole project,
-    // not against the models of one pipeline, glob or selection. A `--dag`
-    // sub-run arrives with the context already built, once for the graph.
-    // Likewise each compile types a model's casts for the warehouse that
-    // model's pipelines write to, not for this pipeline's (#2333).
-    let defer_with_project;
-    let defer_opts = if defer_opts.project.is_none() || defer_opts.target_dialects.is_none() {
-        defer_with_project = DeferOptions {
-            project: Some(defer_opts.project.clone().unwrap_or_else(|| {
-                rocky_compiler::consumers::project_context(config_path, rocky_cfg)
-            })),
-            target_dialects: Some(defer_opts.target_dialects.clone().unwrap_or_else(|| {
-                super::compile::target_dialects(Some(rocky_cfg), config_path)
-            })),
-            ..defer_opts.clone()
-        };
-        &defer_with_project
-    } else {
-        defer_opts
-    };
 
     // #1095(c): refuse a governed apply that configures `[hook]`/`[hook.webhooks]`
     // BEFORE any hook is built or fired — hooks run outside (and before) the
@@ -9694,7 +9698,7 @@ pub(crate) async fn run_with_direct_gate(
     record_result?;
 
         Ok(())
-    }
+    })
     .await;
 
     // End-of-run retention auto-sweep. Wires `StateStore::sweep_retention`
