@@ -482,7 +482,7 @@ fn policy_demands_verification(policy: Option<&PolicyConfig>) -> bool {
     policy.is_some_and(|p| p.rules.iter().any(|r| !r.verify_after.is_empty()))
 }
 
-fn decision_plan_id(run_id: &str) -> String {
+pub(crate) fn decision_plan_id(run_id: &str) -> String {
     format!("autoapply:{run_id}")
 }
 

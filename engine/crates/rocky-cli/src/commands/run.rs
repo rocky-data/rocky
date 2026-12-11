@@ -602,6 +602,13 @@ pub(crate) static STALL_AFTER_VERIFY_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// Run ids that stall after the copy loop and its checks (#2996): a `--watch`
+/// drop before the `verify_after` gate.
+#[cfg(test)]
+pub(crate) static STALL_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// Run ids that fail with a hard error after the copy loop (#2994): a stand-in
 /// for any `?` that abandons the session after a drift auto-apply.
 #[cfg(test)]
@@ -6349,8 +6356,11 @@ pub(crate) async fn run_with_direct_gate(
         )?;
     }
     // `--watch` can drop this future from here on. The settle then holds only
-    // the session, so it keeps the rows for a failed upload (#2976).
+    // the session, so it keeps the rows for a failed upload (#2976). The copy
+    // below files drift rows in the local ledger as it goes; the plan id lets
+    // the settle read them back (#2996).
     session.carry_decision_rows(gate_rows.clone());
+    session.carry_decision_plan(super::drift_governance::decision_plan_id(&run_id));
 
     // ONE source-table read per connector, taken here and reused by BOTH the
     // collision preflight and the collection loop below.
@@ -8617,6 +8627,15 @@ pub(crate) async fn run_with_direct_gate(
     .await?;
 
     #[cfg(test)]
+    if STALL_AFTER_COPY_FOR_TEST
+        .lock()
+        .ok()
+        .is_some_and(|mut ids| ids.remove(&run_id))
+    {
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(test)]
     if FAIL_AFTER_COPY_FOR_TEST
         .lock()
         .ok()
@@ -9726,6 +9745,8 @@ pub(crate) async fn run_with_direct_gate(
         {
             match StateStore::open_read_only(state_path) {
                 Ok(store) => add_drift_custody_rows(&mut gate_rows, Some(&store), &run_id),
+                // The run failed before it wrote any state: no rows.
+                Err(rocky_core::state::StateError::NotFound { .. }) => {}
                 Err(error) => warn!(
                     target: "rocky::policy",
                     error = %error,
@@ -61863,6 +61884,24 @@ timestamp_column = "ts"
         drop_after_verify: DropAt,
         arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
     ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>, u64) {
+        let (error, rows, puts, _) =
+            failed_verify_after_run_on_pod_b(state_extra, drop_after_verify, arm);
+        (error, rows, puts)
+    }
+
+    /// [`failed_verify_after_rows_on_pod_b`], also saying whether pod B holds
+    /// the drifted run's record.
+    #[cfg(feature = "duckdb")]
+    fn failed_verify_after_run_on_pod_b(
+        state_extra: &str,
+        drop_after_verify: DropAt,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> (
+        String,
+        Vec<rocky_core::state::PolicyDecisionRecord>,
+        u64,
+        bool,
+    ) {
         use rocky_core::traits::WarehouseAdapter;
 
         let _serial = rocky_core::state_sync::remote_testing::serial_guard();
@@ -61904,7 +61943,11 @@ timestamp_column = "ts"
             pregated: false,
         };
         // An ungated run owes no gate rows, only its drift custody rows.
-        let gate = (drop_after_verify != DropAt::CancelledUngated).then_some(&gate);
+        let gate = (!matches!(
+            drop_after_verify,
+            DropAt::CancelledUngated | DropAt::BeforeGateUngated
+        ))
+        .then_some(&gate);
         let partition = PartitionRunOptions::default();
         let defer = DeferOptions::default();
         let skip = SkipRunOptions::default();
@@ -62008,6 +62051,15 @@ timestamp_column = "ts"
                     .unwrap()
                     .insert("drifted".to_string());
             }
+            if matches!(
+                drop_after_verify,
+                DropAt::BeforeGate | DropAt::BeforeGateUngated
+            ) {
+                super::STALL_AFTER_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string());
+            }
             let sink = rocky_core::state_sync::DroppedSessionSink::new();
             let settled = rt.block_on(async {
                 let mut future = Box::pin(sink.scope(super::super::run_cancel::scope(
@@ -62046,11 +62098,10 @@ timestamp_column = "ts"
         let _authority = rt
             .block_on(harness.download(&harness.pod_b))
             .expect("pod B downloads the shared state");
-        let rows = harness
-            .open_store(&harness.pod_b)
-            .list_policy_decisions()
-            .unwrap();
-        (format!("{error:#}"), rows, puts)
+        let store = harness.open_store(&harness.pod_b);
+        let rows = store.list_policy_decisions().unwrap();
+        let run_landed = store.get_run("drifted").unwrap().is_some();
+        (format!("{error:#}"), rows, puts, run_landed)
     }
 
     /// Where `failed_verify_after_rows_on_pod_b` drops the drifted run.
@@ -62078,6 +62129,10 @@ timestamp_column = "ts"
         /// A cancelled run, dropped inside the publish that follows its lost
         /// interrupt checkpoint.
         InCancelledPublish,
+        /// After the copy loop and checks, before the `verify_after` gate.
+        BeforeGate,
+        /// The same, with no gate rows.
+        BeforeGateUngated,
     }
 
     /// The plain apply row and the failed `verify_after` row of the drifted
@@ -62147,6 +62202,24 @@ timestamp_column = "ts"
             );
             assert_eq!(settled == "settled", settles, "{mode}: {settled}");
             assert_budget_pair(&rows);
+        }
+    }
+
+    /// #2996: a `--watch` drop before the `verify_after` gate must not lose the
+    /// drift custody rows the copy already filed when the settle upload fails.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_before_its_gate_publishes_its_apply_row() {
+        for drop_at in [DropAt::BeforeGate, DropAt::BeforeGateUngated] {
+            for (mode, settles) in [("skip", true), ("fail", false)] {
+                let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
+                    &format!("on_upload_failure = \"{mode}\""),
+                    drop_at,
+                    |_| {},
+                );
+                assert_eq!(settled == "settled", settles, "{mode}: {settled}");
+                assert_apply_row(&rows);
+            }
         }
     }
 
@@ -62274,16 +62347,22 @@ timestamp_column = "ts"
     fn a_cancelled_run_whose_checkpoint_fails_publishes_its_apply_row() {
         let state_extra = "on_upload_failure = \"skip\"";
         for drop_at in [DropAt::Cancelled, DropAt::CancelledUngated] {
-            let (_, _, puts) = failed_verify_after_rows_on_pod_b(state_extra, drop_at, |_| {});
-            let (result, rows, _) =
-                failed_verify_after_rows_on_pod_b(state_extra, drop_at, |harness| {
+            let (_, _, puts, landed) =
+                failed_verify_after_run_on_pod_b(state_extra, drop_at, |_| {});
+            assert!(landed, "a checkpoint with no fault lands the run record");
+            let (result, rows, _, landed) =
+                failed_verify_after_run_on_pod_b(state_extra, drop_at, |harness| {
                     // Every put up to the interrupt checkpoint, the last one.
                     harness.faults.arm(
                         rocky_core::fault_store::FaultOp::Put,
                         rocky_core::fault_store::FaultMode::FailNext(u32::try_from(puts).unwrap()),
                     );
                 });
-            assert!(result != "succeeded", "{result}");
+            assert!(
+                result.contains("run was interrupted by a shutdown signal"),
+                "{result}"
+            );
+            assert!(!landed, "the checkpoint must not land");
             assert_apply_row(&rows);
         }
     }

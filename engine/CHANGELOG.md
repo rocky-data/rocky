@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **run:** a `--watch` run dropped between its table copy and its `verify_after` gate no longer loses the drift auto-apply decision rows when its final state upload also fails (#2996). Rocky now reads those rows from the local ledger and publishes them. A run that fails before it writes any state no longer warns that it could not read them.
+
 ### Changed
 
 - **run:** one model whose SQL does not parse no longer refuses the whole project (#2618). `rocky run` refuses that model alone with `E074` (`failure_kind: "compile_error"`) and holds back every model that reads it, listed in `contained`: by its bare name, by `schema.table` or `catalog.schema.table`, by `depends_on`, and readers of readers. The rest builds; the run exits non-zero. This holds for `--model`, `--select`, `--retry-failed` and each node of `--dag`. `rocky plan`, a policy-gated run, `serve`, MCP, `ci` and `dag` still refuse the whole project.
