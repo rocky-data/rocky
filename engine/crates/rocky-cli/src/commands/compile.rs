@@ -1274,7 +1274,9 @@ fn duckdb_database_functions(
 /// So only the default schema of the default database is read, and such a
 /// call still gets `E057` or `E068`. The seed path
 /// ([`rocky_engine::test_runner::seed_function_names_from_db`]) is not
-/// filtered this way.
+/// filtered this way: `rocky test` and `rocky ci` set the search path to
+/// the schemas of the models each model reads, so a seed macro in any
+/// schema may be reached (#2980).
 ///
 /// The file is opened read-only and sealed (no network, no extension
 /// install), read with one query and closed at once: while it is open, a

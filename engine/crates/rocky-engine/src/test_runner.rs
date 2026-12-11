@@ -210,6 +210,10 @@ pub fn source_schemas_from_db(
 /// The names, as [`rocky_compiler::function_check::seed_name_key`], of the
 /// functions and macros a seed created in `db` (#2691).
 ///
+/// Every schema counts, not only `main` (#2980): before each model,
+/// [`crate::executor`] puts the schemas of the models it reads on the search
+/// path, so a call with no schema may reach a macro in any of them.
+///
 /// Read from DuckDB's own catalog (`duckdb_functions()`, the entries that are
 /// not internal), so a macro the seed's text hides from a scan, or brings in
 /// with `ATTACH` or `IMPORT DATABASE`, is found too. Built-ins and the
