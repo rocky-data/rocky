@@ -6361,10 +6361,11 @@ pub(crate) async fn run_with_direct_gate(
     }
     // `--watch` can drop this future from here on. The settle then holds only
     // the session, so it keeps the rows for a failed upload (#2976). The copy
-    // below files drift rows in the local ledger as it goes; the plan id lets
-    // the settle read them back (#2996).
+    // below files drift rows in the local ledger as it goes; the shared log
+    // keeps them for the settle too (#2996).
+    let drift_row_log = rocky_core::state_sync::DecisionRowLog::default();
     session.carry_decision_rows(gate_rows.clone());
-    session.carry_decision_plan(super::drift_governance::decision_plan_id(&run_id));
+    session.carry_decision_log(Arc::clone(&drift_row_log));
 
     // ONE source-table read per connector, taken here and reused by BOTH the
     // collision preflight and the collection loop below.
@@ -7162,7 +7163,8 @@ pub(crate) async fn run_with_direct_gate(
                         // marker-only freeze must refuse auto-apply too.
                         &entry_marker_freezes,
                         actor,
-                    ),
+                    )
+                    .map(|governor| governor.with_row_log(Arc::clone(&drift_row_log))),
                 });
             }
             if skipped_source_missing > 0 {
