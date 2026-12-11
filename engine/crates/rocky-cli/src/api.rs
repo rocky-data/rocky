@@ -9420,7 +9420,8 @@ mod tests {
             &config,
             format!(
                 "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
-                 [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n",
+                 [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.main.target.governance]\nauto_create_schemas = true\n",
                 database.display()
             ),
         )
