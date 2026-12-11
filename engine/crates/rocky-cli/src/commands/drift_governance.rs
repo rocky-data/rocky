@@ -34,6 +34,7 @@ use rocky_core::config::{
 };
 use rocky_core::policy::{self, ModelAttributes};
 use rocky_core::state::{AutoApplyCustody, PolicyDecisionRecord, StateStore};
+use rocky_core::state_sync::DecisionRowLog;
 use rocky_ir::DriftResult;
 
 /// The wire spelling of a change-classification capability, for custody rows.
@@ -103,9 +104,18 @@ pub(crate) struct DriftGovernor {
     /// Who is running (RV4-P1), stamped on every custody row this governor
     /// writes. The rows are still evaluated as the `agent` class.
     actor: PrincipalRef,
+    /// Receives each custody row once the ledger holds it, so a dropped
+    /// `--watch` run can publish it without reading the ledger (#2998).
+    row_log: DecisionRowLog,
 }
 
 impl DriftGovernor {
+    /// Share `row_log` with the run's state session.
+    pub(crate) fn with_row_log(mut self, row_log: DecisionRowLog) -> Self {
+        self.row_log = row_log;
+        self
+    }
+
     /// Build the governor for one table, or `None` when auto-apply is not
     /// enabled for this run (`[resilience] auto_apply_additive_drift` is off).
     ///
@@ -162,6 +172,7 @@ impl DriftGovernor {
                 ledger_authoritative,
                 marker_freezes: marker_freezes.to_vec(),
                 actor: actor.clone(),
+                row_log: DecisionRowLog::default(),
             });
         };
         let decision = policy::evaluate(
@@ -192,6 +203,7 @@ impl DriftGovernor {
             ledger_authoritative,
             marker_freezes: marker_freezes.to_vec(),
             actor: actor.clone(),
+            row_log: DecisionRowLog::default(),
         })
     }
 
@@ -382,8 +394,20 @@ impl DriftGovernor {
         // the fail-closed decision below: a panicking write task counts as
         // not-persisted, same as a returned error.
         let store = Arc::clone(state);
-        let write_outcome =
-            tokio::task::spawn_blocking(move || store.record_policy_decision(&record)).await;
+        let row_log = Arc::clone(&self.row_log);
+        // Log the row on the blocking thread: the run future can be dropped
+        // while this task is awaited, and the commit still lands.
+        let write_outcome = tokio::task::spawn_blocking(move || {
+            let written = store.record_policy_decision(&record);
+            if written.is_ok() {
+                row_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(record);
+            }
+            written
+        })
+        .await;
         let row_persisted = matches!(write_outcome, Ok(Ok(_)));
         match &write_outcome {
             Ok(Ok(_)) => {}
