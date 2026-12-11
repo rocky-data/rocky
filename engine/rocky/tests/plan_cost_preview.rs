@@ -102,6 +102,20 @@ fn plan_reports_rebuild_scope_and_heuristic_estimates_offline() {
     assert_eq!(adapter["models"], plan["models"]);
     let notes = adapter["cost_preview"]["notes"].as_array().unwrap();
     assert!(!notes.is_empty(), "{adapter:#}");
+    // The estimate reached DuckDB. `plan` closes its read-write adapters
+    // before the estimate opens the file read-only (#2979). (`report` reads
+    // `stg_orders`, which no run has built, so its EXPLAIN fails.)
+    let reached = "model 'stg_orders': the adapter's EXPLAIN reports no row, byte or cost figures";
+    assert!(
+        notes.iter().any(|note| note.as_str() == Some(reached)),
+        "{adapter:#}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.as_str().is_some_and(|n| n.contains("in use"))),
+        "{adapter:#}"
+    );
 }
 
 #[test]

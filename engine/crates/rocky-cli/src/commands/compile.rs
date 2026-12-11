@@ -1316,41 +1316,17 @@ fn database_function_names(
     }
 
     let extensions = rocky_duckdb::ExtensionOptions::from_adapter(adapter);
-    let conn = rocky_duckdb::DuckDbConnector::open_sealed_read_only_with(file, &extensions)
-        .map_err(|e| e.to_string())?;
-    let names = default_schema_function_names(&conn).map_err(|e| e.to_string());
-    drop(conn);
-    let names = names?;
+    // The seed names are folded in Rust, so these are too.
+    let names: std::collections::HashSet<String> =
+        rocky_duckdb::DuckDbConnector::default_schema_function_names(file, &extensions)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|name| rocky_compiler::function_check::seed_name_key(name))
+            .collect();
     if cacheable && let Ok(mut cache) = CACHE.lock() {
         cache.insert(file.to_path_buf(), (stamp, names.clone()));
     }
     Ok(names)
-}
-
-/// The functions and macros in the default schema of the default database of
-/// `conn`, the only ones a call with no schema reaches (#2751).
-///
-/// Every function in the query is called as `system.main.<name>`, so a macro
-/// in the file cannot shadow it. The names are folded in Rust, as the seed
-/// names are.
-#[cfg(feature = "duckdb")]
-fn default_schema_function_names(
-    conn: &rocky_duckdb::DuckDbConnector,
-) -> anyhow::Result<std::collections::HashSet<String>> {
-    let result = conn
-        .execute_sql(
-            "SELECT function_name FROM system.main.duckdb_functions() \
-             WHERE NOT internal \
-             AND database_name = system.main.current_database() \
-             AND schema_name = system.main.current_schema()",
-        )
-        .map_err(|e| anyhow::anyhow!("duckdb_functions() query failed: {e}"))?;
-    Ok(result
-        .rows
-        .iter()
-        .filter_map(|row| row.first()?.as_str())
-        .map(rocky_compiler::function_check::seed_name_key)
-        .collect())
 }
 
 /// A build without DuckDB cannot read the file, so it fails the check closed.
