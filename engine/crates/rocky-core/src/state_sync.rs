@@ -8218,9 +8218,16 @@ mod tests {
         let sink = DroppedSessionSink::new();
         {
             let mut upload = Box::pin(sink.scope(session.finalize()));
-            let hung =
-                tokio::time::timeout(std::time::Duration::from_millis(500), upload.as_mut()).await;
-            assert!(hung.is_err(), "the upload must hang");
+            // Drive the upload until it is inside the hung put. Waiting a fixed
+            // time instead would race the snapshot on a loaded machine.
+            tokio::select! {
+                _ = upload.as_mut() => panic!("the upload must hang"),
+                () = async {
+                    while faults.count(FaultOp::Put) < first {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
             sink.arm();
         }
         assert_eq!(faults.count(FaultOp::Put), first, "dropped inside the put");
