@@ -585,13 +585,55 @@ fn add_drift_custody_rows(
     store: Option<&StateStore>,
     run_id: &str,
 ) {
-    for row in super::drift_governance::drift_custody_rows(store, run_id) {
+    push_unheld_rows(
+        rows,
+        super::drift_governance::drift_custody_rows(store, run_id),
+    );
+}
+
+fn push_unheld_rows(
+    rows: &mut Vec<rocky_core::state::PolicyDecisionRecord>,
+    new: Vec<rocky_core::state::PolicyDecisionRecord>,
+) {
+    for row in new {
         let held = rows.iter().any(|r| {
             (r.timestamp, &r.plan_id, &r.model) == (row.timestamp, &row.plan_id, &row.model)
         });
         if !held {
             rows.push(row);
         }
+    }
+}
+
+/// Append the rows of the in-memory drift log to the decision rows a run
+/// still owes a remote `[state]` backend (#3000). Needs no ledger read. Rows
+/// already in `rows` are skipped.
+fn add_logged_drift_rows(
+    rows: &mut Vec<rocky_core::state::PolicyDecisionRecord>,
+    log: &rocky_core::state_sync::DecisionRowLog,
+) {
+    let logged = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    push_unheld_rows(rows, logged);
+}
+
+/// Publish the decision rows a failed run still owes the remote `[state]`
+/// backend. The usual publish replaces the local state file. When a writer
+/// still holds that file (`ledger_held`), publish from a scratch copy instead,
+/// as the `--watch` settle does (#3000). A suppressed upload publishes nothing.
+async fn publish_failed_run_rows(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<rocky_core::state::PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+    ledger_held: bool,
+) {
+    if ledger_held && suppressed.is_none() {
+        super::apply::publish_gate_rows_from_scratch(cfg, state_path, rows).await;
+    } else {
+        super::apply::publish_gate_rows(cfg, state_path, rows, suppressed).await;
     }
 }
 
@@ -622,6 +664,13 @@ pub(crate) static FAIL_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
 pub(crate) static CANCEL_AT_COPY_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Run ids whose state store stays open past the copy loop (#3000): a
+/// stand-in for a detached writer. The hook parks its handle in the value.
+#[cfg(test)]
+pub(crate) static HOLD_STORE_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<StateStore>>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Persist the watermarks an interrupted replication run has collected (#1606).
 ///
@@ -4517,6 +4566,10 @@ pub(crate) async fn run_with_direct_gate(
     // a failed terminal upload or interrupt checkpoint whose upload was not
     // suppressed. The error exit then still publishes `gate_rows` (#2885).
     let mut gate_rows_owed = false;
+    // Drift decision rows the copy loop committed, kept in memory. A settle
+    // takes them from the session (#2996); the error exit reads them here
+    // when it cannot read the ledger (#3000).
+    let drift_row_log = rocky_core::state_sync::DecisionRowLog::default();
     // The owed rows again, for a `--watch` drop while no session holds them
     // (#2985). Empty unless an upload was lost or the session abandoned.
     let mut dropped_rows = rocky_core::state_sync::OwedDecisionRows::default();
@@ -6363,7 +6416,6 @@ pub(crate) async fn run_with_direct_gate(
     // the session, so it keeps the rows for a failed upload (#2976). The copy
     // below files drift rows in the local ledger as it goes; the shared log
     // keeps them for the settle too (#2996).
-    let drift_row_log = rocky_core::state_sync::DecisionRowLog::default();
     session.carry_decision_rows(gate_rows.clone());
     session.carry_decision_log(Arc::clone(&drift_row_log));
 
@@ -8581,6 +8633,13 @@ pub(crate) async fn run_with_direct_gate(
     // happy-path watermark flush's blocking closure has dropped its clone, so
     // the refcount is back to 1 and `try_unwrap` recovers the owned store for
     // the serial tail below.
+    #[cfg(test)]
+    if let Ok(mut held) = HOLD_STORE_AFTER_COPY_FOR_TEST.lock()
+        && let Some(slot) = held.get_mut(&run_id)
+    {
+        *slot = Some(Arc::clone(&shared_state));
+    }
+
     let state_store = Some(Arc::try_unwrap(shared_state).map_err(|_| {
         anyhow::anyhow!("cannot persist post-copy check completion: state store is still shared")
     })?);
@@ -9746,6 +9805,7 @@ pub(crate) async fn run_with_direct_gate(
         finalize_idempotency_on_error(&mut idempotency_ctx, state_path, &run_id).await;
         // A run that failed after auto-applying drift owes its custody rows
         // too (#2994). Read them before a publish replaces the local ledger.
+        let mut ledger_held = false;
         if (session_opt.is_some() || gate_rows_owed)
             && super::apply::remote_ledger_config(Some(&loaded.config)).is_some()
         {
@@ -9753,12 +9813,17 @@ pub(crate) async fn run_with_direct_gate(
                 Ok(store) => add_drift_custody_rows(&mut gate_rows, Some(&store), &run_id),
                 // The run failed before it wrote any state: no rows.
                 Err(rocky_core::state::StateError::NotFound { .. }) => {}
-                Err(error) => warn!(
-                    target: "rocky::policy",
-                    error = %error,
-                    "could not open the state store to read the run's auto-apply custody rows"
-                ),
+                Err(error) => {
+                    ledger_held = matches!(error, rocky_core::state::StateError::Busy { .. });
+                    warn!(
+                        target: "rocky::policy",
+                        error = %error,
+                        "could not open the state store to read the run's auto-apply custody rows"
+                    );
+                }
             }
+            // A writer that still holds the file leaves it unreadable (#3000).
+            add_logged_drift_rows(&mut gate_rows, &drift_row_log);
         }
         // WP-01 PR-B: the error-path abandon choke-point. Any `?`/`bail!`/
         // interrupted exit inside the run body leaves the session un-finalized
@@ -9790,15 +9855,23 @@ pub(crate) async fn run_with_direct_gate(
             // already dropped. A session that uploaded earlier (recovery
             // checkpoint, periodic upload) already carries them: the seam
             // skips rows the remote holds.
-            super::apply::publish_gate_rows(
+            Box::pin(publish_failed_run_rows(
                 &loaded.config,
                 state_path,
                 gate_rows,
                 upload_suppressed,
-            )
+                ledger_held,
+            ))
             .await;
         } else if gate_rows_owed {
-            super::apply::publish_gate_rows(&loaded.config, state_path, gate_rows, None).await;
+            Box::pin(publish_failed_run_rows(
+                &loaded.config,
+                state_path,
+                gate_rows,
+                None,
+                ledger_held,
+            ))
+            .await;
         }
     }
 
@@ -61927,6 +62000,7 @@ timestamp_column = "ts"
             | DropAt::Cancelled
             | DropAt::CancelledUngated
             | DropAt::FailsAfterCopy
+            | DropAt::FailsWithStoreHeld
             | DropAt::InCancelledPublish => "",
             _ => "\nverify_after = [\"no_such_check\"]",
         };
@@ -62059,7 +62133,10 @@ timestamp_column = "ts"
             .expect_err("a cancelled run must not succeed")
         } else if !matches!(
             drop_after_verify,
-            DropAt::Never | DropAt::NeverPassing | DropAt::FailsAfterCopy
+            DropAt::Never
+                | DropAt::NeverPassing
+                | DropAt::FailsAfterCopy
+                | DropAt::FailsWithStoreHeld
         ) {
             // As `rocky run --watch` does: drop the stalled run, then settle.
             // `AfterGate` stalls at the seam; the others hang a put.
@@ -62109,10 +62186,22 @@ timestamp_column = "ts"
             settled.map_or_else(|e| e, |()| anyhow::anyhow!("settled"))
         } else if matches!(
             drop_after_verify,
-            DropAt::NeverPassing | DropAt::FailsAfterCopy
+            DropAt::NeverPassing | DropAt::FailsAfterCopy | DropAt::FailsWithStoreHeld
         ) {
-            rt.block_on(run("drifted"))
-                .map_or_else(|e| e, |()| anyhow::anyhow!("succeeded"))
+            if drop_after_verify == DropAt::FailsWithStoreHeld {
+                super::HOLD_STORE_AFTER_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string(), None);
+            }
+            let error = rt
+                .block_on(run("drifted"))
+                .map_or_else(|e| e, |()| anyhow::anyhow!("succeeded"));
+            super::HOLD_STORE_AFTER_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .remove("drifted");
+            error
         } else {
             rt.block_on(run("drifted"))
                 .expect_err("the verify_after gate must fail the run")
@@ -62150,6 +62239,9 @@ timestamp_column = "ts"
         CancelledUngated,
         /// No drop: a hard error after the copy loop abandons the session.
         FailsAfterCopy,
+        /// No drop: a writer still holds the state file after the copy loop,
+        /// so the run fails and cannot open it.
+        FailsWithStoreHeld,
         /// A cancelled run, dropped inside the publish that follows its lost
         /// interrupt checkpoint.
         InCancelledPublish,
@@ -62419,6 +62511,25 @@ timestamp_column = "ts"
             "{result}"
         );
         assert_apply_row(&rows);
+    }
+
+    /// #3000: a run that fails while a writer still holds the state file
+    /// publishes its apply row from the in-memory log.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_run_with_a_held_state_file_publishes_its_apply_row() {
+        for mode in ["skip", "fail"] {
+            let (result, rows, _) = failed_verify_after_rows_on_pod_b(
+                &format!("on_upload_failure = \"{mode}\""),
+                DropAt::FailsWithStoreHeld,
+                |_| {},
+            );
+            assert!(
+                result.contains("state store is still shared"),
+                "{mode}: {result}"
+            );
+            assert_apply_row(&rows);
+        }
     }
 
     /// #2985: a run that exits holding its session still owes its gate rows

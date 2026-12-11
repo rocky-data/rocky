@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **run:** a run that fails while another writer still holds the state file now publishes its drift auto-apply rows to a remote `[state]` backend (#3000). Before, Rocky could not read those rows from the locked file, and the run only warned. It now also keeps them in memory, and publishes from a scratch copy so the held file is not replaced.
 - **run:** a `--watch` run dropped while another writer still holds the state file now publishes its drift auto-apply decision rows too (#2998). Before, Rocky read those rows from the locked ledger after the 30 s wait, so the read failed and the apply row was lost. Rocky now keeps the rows in memory as it files them.
 - **run:** a `--watch` run dropped between its table copy and its `verify_after` gate no longer loses the drift auto-apply decision rows when its final state upload also fails (#2996). Rocky now reads those rows from the local ledger and publishes them. A run that fails before it writes any state no longer warns that it could not read them.
 - **policy:** a run that passes now publishes its auto-applied drift record to a remote `[state]` backend when the terminal state upload fails, under either `on_upload_failure` (#2991). Before, only the gate rows were published, and the next state download dropped the record of the schema change. Under `"fail"` the publish also removed it from the local state file.
