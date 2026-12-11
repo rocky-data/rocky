@@ -614,6 +614,47 @@ mod tests {
     const RULE: &str = "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
                         scope = { any = true }\neffect = ";
 
+    /// #2618 leaves the policy gate strict: an unparseable model makes the
+    /// run's write set unknown, so a gated run is refused whole, although
+    /// the ungated run refuses only that model. A healthy project lists its
+    /// models.
+    #[test]
+    fn the_gate_refuses_a_project_with_an_unparseable_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, sql: &str| {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("good", "SELECT 1 AS id\n");
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: Some(dir.path()),
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (models, empty) = selected_models(dir.path(), None, &selection);
+        assert_eq!(
+            (models, empty),
+            (vec!["good".to_string()], EmptyTouched::NoOp)
+        );
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere\n");
+        let (models, empty) = selected_models(dir.path(), None, &selection);
+        assert_eq!(
+            (models, empty),
+            (Vec::<String>::new(), EmptyTouched::Refuse)
+        );
+    }
+
     /// Only an `allow` can let a run through, so only an `allow` default or
     /// an `allow` `run` rule defers a replication run to its in-run gate.
     /// `require_review` refuses a run as `deny` does, at the same point.

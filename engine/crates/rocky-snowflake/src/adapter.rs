@@ -150,22 +150,30 @@ fn promotion_kind(result: &QueryResult) -> AdapterResult<Option<ObjectKind>> {
 
 /// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2895).
 ///
-/// The skip gate passes the parts of an unquoted `db.schema.table` read, and
-/// Snowflake resolves unquoted names in upper case. So the database stays
-/// unquoted and the schema and table match their upper-case form exactly:
-/// the probe names the table the model reads. Only a `BASE TABLE` matches,
-/// because a view's `LAST_ALTERED` moves on its DDL, not on its data.
+/// The parts are stored names: the skip gate has already upper-cased the
+/// unquoted ones. So the schema and table match exactly, and the database is
+/// quoted. An empty catalog reads the session database, where a two-part read
+/// resolves. Only a `BASE TABLE` matches, because a view's `LAST_ALTERED`
+/// moves on its DDL, not on its data.
 fn skip_gate_marker_sql(dialect: &dyn SqlDialect, table: &TableRef) -> AdapterResult<String> {
-    for part in [&table.catalog, &table.schema, &table.table] {
+    for part in [&table.schema, &table.table] {
         validation::validate_identifier(part).map_err(AdapterError::new)?;
     }
-    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema.to_uppercase());
-    let name = rocky_core::sql_gen::string_literal(dialect, &table.table.to_uppercase());
+    let information_schema = if table.catalog.is_empty() {
+        "INFORMATION_SCHEMA".to_string()
+    } else {
+        validation::validate_identifier(&table.catalog).map_err(AdapterError::new)?;
+        format!(
+            "{}.INFORMATION_SCHEMA",
+            dialect.quote_identifier(&table.catalog)
+        )
+    };
+    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema);
+    let name = rocky_core::sql_gen::string_literal(dialect, &table.table);
     Ok(format!(
-        "SELECT last_altered, row_count, bytes FROM {}.INFORMATION_SCHEMA.TABLES \
+        "SELECT last_altered, row_count, bytes FROM {information_schema}.TABLES \
          WHERE table_schema = {schema} AND table_name = {name} \
-         AND table_type = 'BASE TABLE'",
-        table.catalog
+         AND table_type = 'BASE TABLE'"
     ))
 }
 
@@ -1208,12 +1216,23 @@ mod skip_gate_marker_tests {
     }
 
     #[test]
-    fn sql_names_the_upper_case_base_table_an_unquoted_read_resolves_to() {
+    fn sql_matches_the_stored_names_exactly() {
         let sql =
-            skip_gate_marker_sql(&SnowflakeSqlDialect, &table("acme", "raw", "orders")).unwrap();
+            skip_gate_marker_sql(&SnowflakeSqlDialect, &table("ACME", "raw", "Orders")).unwrap();
         assert_eq!(
             sql,
-            "SELECT last_altered, row_count, bytes FROM acme.INFORMATION_SCHEMA.TABLES \
+            "SELECT last_altered, row_count, bytes FROM \"ACME\".INFORMATION_SCHEMA.TABLES \
+             WHERE table_schema = 'raw' AND table_name = 'Orders' \
+             AND table_type = 'BASE TABLE'"
+        );
+    }
+
+    #[test]
+    fn sql_reads_the_session_database_for_an_empty_catalog() {
+        let sql = skip_gate_marker_sql(&SnowflakeSqlDialect, &table("", "RAW", "ORDERS")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_altered, row_count, bytes FROM INFORMATION_SCHEMA.TABLES \
              WHERE table_schema = 'RAW' AND table_name = 'ORDERS' \
              AND table_type = 'BASE TABLE'"
         );
@@ -1222,7 +1241,7 @@ mod skip_gate_marker_tests {
     #[test]
     fn sql_refuses_a_part_that_is_not_a_plain_identifier() {
         for t in [
-            table("", "raw", "orders"),
+            table("acme", "", "orders"),
             table("acme", "raw'", "orders"),
             table("acme", "raw", "or ders"),
             table("ac\"me", "raw", "orders"),
