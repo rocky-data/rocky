@@ -8207,7 +8207,7 @@ mod tests {
         let cfg = s3_session_config(StateUploadFailureMode::Fail);
 
         let mut session = RemoteStateSession::new(&cfg, &local, FinalizeDurability::Durable, false);
-        session.acquire().await.unwrap();
+        assert_eq!(session.acquire().await.unwrap(), StateAuthority::FreshStart);
         StateStore::open(&local)
             .unwrap()
             .init_run_progress("interrupted-run", &["wh.raw.orders".into()], None)
