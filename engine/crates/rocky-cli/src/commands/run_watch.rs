@@ -2005,4 +2005,60 @@ mod tests {
             [StatementHandle::new("watch-second-1")]
         );
     }
+
+    /// #2985. Rows a dropped iteration still owed are published even when it
+    /// handed over no session.
+    #[tokio::test]
+    async fn an_interrupted_iteration_with_only_owed_rows_publishes_them() {
+        use rocky_core::state_sync::{OwedDecisionRows, UnpublishedDecisionRows};
+
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let rows = vec![rocky_core::state::PolicyDecisionRecord {
+            approval: None,
+            seq: 0,
+            keys_recorded: false,
+            fail_closed: false,
+            models: Vec::new(),
+            timestamp: chrono::Utc::now(),
+            plan_id: "autoapply:owed".into(),
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            capability: rocky_core::config::PolicyCapability::Apply,
+            model: "*".into(),
+            effect: rocky_core::config::PolicyEffect::Allow,
+            rule_id: None,
+            reason: "seeded".into(),
+            verify_after: Vec::new(),
+            auto_apply: None,
+            principal_ref: None,
+        }];
+        let sink = DroppedSessionSink::new();
+        let mut iteration = Box::pin(sink.scope(async {
+            let mut owed = OwedDecisionRows::default();
+            owed.owe(UnpublishedDecisionRows {
+                state: harness.pod_a.cfg.clone(),
+                replicate_schema_cache: false,
+                state_path: harness.pod_a.state_path.clone(),
+                rows,
+            });
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            biased;
+            () = &mut iteration => unreachable!("the iteration never completes"),
+            () = std::future::ready(()) => {}
+        }
+
+        stop_interrupted_iteration(iteration, &sink).await.unwrap();
+
+        let _ = harness.download(&harness.pod_b).await.unwrap();
+        let published = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        assert!(
+            published.iter().any(|r| r.plan_id == "autoapply:owed"),
+            "rows: {published:?}"
+        );
+    }
 }
