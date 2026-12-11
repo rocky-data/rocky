@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **run:** `--skip-unchanged` now reads the change marker for more source names (#2964). On BigQuery, any backticked spelling of `project.dataset.table`, such as `` `my-project.raw.orders` ``. On Snowflake, quoted names such as `"raw"."orders"`, and every two-part `schema.table` name, quoted or not. A same-count write to one of these sources now forces a rebuild. Each model that reads one rebuilds once after the upgrade. On Snowflake, a source that is written on every sync now rebuilds its readers on every run, because `LAST_ALTERED` moves each time.
+
 - **run:** one model whose SQL does not parse no longer refuses the whole project (#2618). `rocky run` refuses that model alone with `E074` (`failure_kind: "compile_error"`) and holds back every model that reads it, listed in `contained`: by its bare name, by `schema.table` or `catalog.schema.table`, by `depends_on`, and readers of readers. The rest builds; the run exits non-zero. This holds for `--model`, `--select`, `--retry-failed` and each node of `--dag`. `rocky plan`, a policy-gated run, `serve`, MCP, `ci` and `dag` still refuse the whole project.
 
 - **ui:** the schedule table moved from Project to a new Scheduler screen. Project keeps the queued webhook counts and links there (#2857).
