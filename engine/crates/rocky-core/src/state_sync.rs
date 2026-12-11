@@ -782,6 +782,8 @@ pub struct RemoteStateSession {
     /// Policy decision rows the run recorded, kept for a dropped-session
     /// settle whose upload fails (#2976).
     decision_rows: Vec<crate::state::PolicyDecisionRecord>,
+    /// See [`RemoteStateSession::carry_decision_plan`].
+    decision_plan_id: Option<String>,
     /// Owned config snapshot — never a path (execute-from-owned).
     cfg: StateConfig,
     /// The local ledger this session syncs.
@@ -2002,6 +2004,7 @@ impl RemoteStateSession {
             finalized: false,
             uploading: false,
             decision_rows: Vec::new(),
+            decision_plan_id: None,
             periodic: None,
             periodic_shutdown: None,
             base: None,
@@ -2408,6 +2411,14 @@ impl RemoteStateSession {
         self.decision_rows = rows;
     }
 
+    /// Name the `plan_id` under which this run files decision rows in its
+    /// local ledger as it goes. A settle whose upload fails reads them back
+    /// and hands them over with the carried rows, so a future dropped before
+    /// the run collected them still owes them (#2996).
+    pub fn carry_decision_plan(&mut self, plan_id: String) {
+        self.decision_plan_id = Some(plan_id);
+    }
+
     /// One-shot terminal upload. Stops (aborts + joins) the periodic uploader,
     /// then — unless suppressed — uploads via [`upload_state`]:
     ///
@@ -2605,6 +2616,7 @@ impl RemoteStateSession {
         self.finalized = true;
         DroppedSession {
             decision_rows: std::mem::take(&mut self.decision_rows),
+            decision_plan_id: self.decision_plan_id.take(),
             cfg: std::mem::take(&mut self.cfg),
             state_path: std::mem::take(&mut self.state_path),
             acquired: self.acquired,
@@ -2895,6 +2907,8 @@ impl Drop for OwedDecisionRows {
 #[derive(Debug)]
 pub struct DroppedSession {
     decision_rows: Vec<crate::state::PolicyDecisionRecord>,
+    /// See [`RemoteStateSession::carry_decision_plan`].
+    decision_plan_id: Option<String>,
     cfg: StateConfig,
     state_path: PathBuf,
     acquired: bool,
@@ -3002,6 +3016,7 @@ impl DroppedSession {
 
     /// Hand the carried decision rows to the caller: this upload failed.
     fn owe_decision_rows(&mut self, unpublished: &mut Vec<UnpublishedDecisionRows>) {
+        self.read_plan_rows();
         if self.decision_rows.is_empty() {
             return;
         }
@@ -3011,6 +3026,37 @@ impl DroppedSession {
             state_path: self.state_path.clone(),
             rows: std::mem::take(&mut self.decision_rows),
         });
+    }
+
+    /// Add the local ledger's rows for `decision_plan_id` to the carried
+    /// rows, skipping the ones already held. Runs before any publish, which
+    /// replaces the local ledger. A read failure warns and adds nothing.
+    fn read_plan_rows(&mut self) {
+        let Some(plan_id) = self.decision_plan_id.take() else {
+            return;
+        };
+        let listed = match crate::state::StateStore::open_read_only(&self.state_path) {
+            Ok(store) => store.list_policy_decisions(),
+            Err(crate::state::StateError::NotFound { .. }) => return,
+            Err(e) => Err(e),
+        };
+        match listed {
+            Ok(rows) => {
+                for row in rows.into_iter().filter(|r| r.plan_id == plan_id) {
+                    let held = self.decision_rows.iter().any(|r| {
+                        (r.timestamp, &r.plan_id, &r.model)
+                            == (row.timestamp, &row.plan_id, &row.model)
+                    });
+                    if !held {
+                        self.decision_rows.push(row);
+                    }
+                }
+            }
+            Err(error) => warn!(
+                %error,
+                "could not read the interrupted run's decision rows to publish them"
+            ),
+        }
     }
 
     /// Why this session owes no terminal upload, if it owes none: it never

@@ -197,13 +197,15 @@ pub(crate) async fn run_apply_core_in(
     // `Allow` / `NotConfigured` included), so no gate outcome can bypass it.
     enforce_spec_digest_expectation(&plan, plan_id, expect_spec_digest)?;
 
+    // Every arm is boxed. A debug build gives this future's poll a stack slot
+    // for each inline child, which overflows a 2 MiB thread (#2996).
     match plan.kind {
         PlanKind::Compact => {
             // Delegate to the compact apply path. It emits its own output
             // directly; we don't need to re-wrap it for compat. The apply-time
             // principal + state path are threaded so the sink gates under
             // `PolicyCapability::Apply` exactly like the sibling kinds.
-            run_compact_apply_in(
+            Box::pin(run_compact_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -211,7 +213,7 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
@@ -232,7 +234,7 @@ pub(crate) async fn run_apply_core_in(
             }
             // Delegate to the archive apply path (destructive: DELETE + VACUUM),
             // gated at the sink under `PolicyCapability::Apply`.
-            run_archive_apply_in(
+            Box::pin(run_archive_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -240,12 +242,12 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
         PlanKind::Run => {
-            run_apply_run_plan(
+            Box::pin(run_apply_run_plan(
                 root,
                 config_path,
                 plan_id,
@@ -254,11 +256,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Replication => {
-            run_apply_replication_plan(
+            Box::pin(run_apply_replication_plan(
                 root,
                 config_path,
                 plan_id,
@@ -266,10 +268,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Promote => run_apply_promote_plan(
+        PlanKind::Promote => Box::pin(run_apply_promote_plan(
             root,
             config_path,
             plan_id,
@@ -277,11 +279,11 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
         PlanKind::AiAuthored => {
-            run_apply_ai_authored_plan(
+            Box::pin(run_apply_ai_authored_plan(
                 root,
                 config_path,
                 plan_id,
@@ -290,11 +292,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Backfill => {
-            run_apply_backfill_plan(
+            Box::pin(run_apply_backfill_plan(
                 root,
                 config_path,
                 plan_id,
@@ -302,10 +304,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Gc => super::gc::run_gc_apply_in(
+        PlanKind::Gc => Box::pin(super::gc::run_gc_apply_in(
             root,
             config_path,
             plan_id,
@@ -313,10 +315,10 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
-        PlanKind::Restore => super::restore::run_restore_apply_in(
+        PlanKind::Restore => Box::pin(super::restore::run_restore_apply_in(
             root,
             config_path,
             plan_id,
@@ -324,7 +326,7 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
     }
@@ -689,7 +691,7 @@ async fn run_apply_run_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -701,7 +703,7 @@ async fn run_apply_run_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
@@ -5416,7 +5418,7 @@ async fn run_apply_ai_authored_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -5428,7 +5430,7 @@ async fn run_apply_ai_authored_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
