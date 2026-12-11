@@ -10274,6 +10274,36 @@ mod tests {
         );
     }
 
+    /// #2985. A drop while `stop_periodic` waits leaves the handle with the
+    /// session, so a settle can still join the task.
+    #[tokio::test]
+    async fn a_stop_periodic_dropped_while_waiting_keeps_the_task_handle() {
+        let dir = TempDir::new().unwrap();
+        let mut session = RemoteStateSession::new(
+            &s3_session_config(StateUploadFailureMode::Fail),
+            &dir.path().join(".rocky-state.redb"),
+            FinalizeDurability::ConfigDefault,
+            false,
+        );
+        // Stands in for a tick that is still uploading.
+        session.periodic = Some(tokio::spawn(std::future::pending::<()>()));
+        {
+            let stop = session.stop_periodic();
+            tokio::pin!(stop);
+            tokio::select! {
+                biased;
+                () = &mut stop => unreachable!("the task never exits"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let handle = session
+            .periodic
+            .take()
+            .expect("the handle stays with the session");
+        handle.abort();
+        session.abandon("test").await;
+    }
+
     fn wm_now() -> rocky_ir::WatermarkState {
         let now = chrono::Utc::now();
         rocky_ir::WatermarkState {
