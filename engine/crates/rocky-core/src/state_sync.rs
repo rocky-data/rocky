@@ -8237,6 +8237,34 @@ mod tests {
         test_support::clear();
     }
 
+    /// #2985. Rows owed by a dropped run reach an armed sink with no session
+    /// behind them, and the sink says it still has work to do.
+    #[tokio::test]
+    async fn owed_rows_dropped_under_an_armed_sink_are_handed_over() {
+        let sink = DroppedSessionSink::new();
+        let mut iteration = Box::pin(sink.scope(async {
+            let mut owed = OwedDecisionRows::default();
+            owed.owe(UnpublishedDecisionRows {
+                state: StateConfig::default(),
+                replicate_schema_cache: false,
+                state_path: PathBuf::from("state.redb"),
+                rows: vec![seam_policy_record("owed")],
+            });
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            biased;
+            () = &mut iteration => unreachable!("the iteration never completes"),
+            () = std::future::ready(()) => {}
+        }
+        sink.arm();
+        drop(iteration);
+        assert_eq!(sink.pending(), 0);
+        assert!(sink.owes_upload(), "the rows still have to be published");
+        assert_eq!(sink.take_unpublished_rows().len(), 1);
+        assert!(!sink.owes_upload());
+    }
+
     /// A session whose store opened a breach marker: acquired on an empty
     /// in-memory S3, the store bound to its sink, one marker opened.
     async fn session_with_an_opened_marker(local: &Path, cfg: &StateConfig) -> RemoteStateSession {
