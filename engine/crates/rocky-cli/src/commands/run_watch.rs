@@ -639,7 +639,7 @@ async fn stop_interrupted_iteration<F: std::future::Future>(
 ) -> Result<()> {
     sink.arm();
     drop(iteration);
-    if sink.pending() == 0 {
+    if sink.pending() == 0 && !sink.has_unpublished_rows() {
         return Ok(());
     }
     if !sink.owes_upload() {
