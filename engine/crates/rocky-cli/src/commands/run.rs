@@ -61908,7 +61908,13 @@ timestamp_column = "ts"
         let rt = remote_state_test_runtime();
         let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
         let dir = tempfile::tempdir().unwrap();
-        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let tables = if drop_after_verify == DropAt::MidCopy {
+            2
+        } else {
+            1
+        };
+        // One at a time, so `t00` has drifted before `t01` starts.
+        let config = rt.block_on(write_many_table_project(dir.path(), tables, Some(1)));
         let verify_after = match drop_after_verify {
             DropAt::NeverPassing
             | DropAt::InPassingPublish
@@ -62010,6 +62016,12 @@ timestamp_column = "ts"
             "CREATE OR REPLACE TABLE raw__acme.t00 AS \
              SELECT 0 AS id, TIMESTAMP '2026-01-01' AS ts",
         );
+        if drop_after_verify == DropAt::MidCopy {
+            source_sql(
+                "CREATE OR REPLACE TABLE raw__acme.t01 AS \
+                 SELECT 1 AS id, TIMESTAMP '2026-01-01' AS ts",
+            );
+        }
         rt.block_on(run("seed"))
             .expect("the first run must succeed");
         source_sql("ALTER TABLE raw__acme.t00 ADD COLUMN extra INTEGER");
@@ -62059,6 +62071,12 @@ timestamp_column = "ts"
                     .lock()
                     .unwrap()
                     .insert("drifted".to_string());
+            }
+            if drop_after_verify == DropAt::MidCopy {
+                super::STALL_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted/t01".to_string());
             }
             let sink = rocky_core::state_sync::DroppedSessionSink::new();
             let settled = rt.block_on(async {
@@ -62133,6 +62151,8 @@ timestamp_column = "ts"
         BeforeGate,
         /// The same, with no gate rows.
         BeforeGateUngated,
+        /// Mid-copy: the drifted table is copied and a second one stalls.
+        MidCopy,
     }
 
     /// The plain apply row and the failed `verify_after` row of the drifted
@@ -62221,6 +62241,19 @@ timestamp_column = "ts"
                 assert_apply_row(&rows);
             }
         }
+    }
+
+    /// #2996: the same for a drop in the middle of the copy loop.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_mid_copy_publishes_its_apply_row() {
+        let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
+            "on_upload_failure = \"skip\"",
+            DropAt::MidCopy,
+            |_| {},
+        );
+        assert_eq!(settled, "settled");
+        assert_apply_row(&rows);
     }
 
     /// The plain apply row of the drifted run.

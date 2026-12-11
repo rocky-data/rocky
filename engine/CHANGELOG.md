@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **run:** a `--watch` run dropped between its table copy and its `verify_after` gate no longer loses the drift auto-apply decision rows when its final state upload also fails (#2996). Rocky now reads those rows from the local ledger and publishes them. A run that fails before it writes any state no longer warns that it could not read them.
-
 ### Changed
 
 - **run:** one model whose SQL does not parse no longer refuses the whole project (#2618). `rocky run` refuses that model alone with `E074` (`failure_kind: "compile_error"`) and holds back every model that reads it, listed in `contained`: by its bare name, by `schema.table` or `catalog.schema.table`, by `depends_on`, and readers of readers. The rest builds; the run exits non-zero. This holds for `--model`, `--select`, `--retry-failed` and each node of `--dag`. `rocky plan`, a policy-gated run, `serve`, MCP, `ci` and `dag` still refuse the whole project.
@@ -38,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **run:** a `--watch` run dropped between its table copy and its `verify_after` gate no longer loses the drift auto-apply decision rows when its final state upload also fails (#2996). Rocky now reads those rows from the local ledger and publishes them. A run that fails before it writes any state no longer warns that it could not read them.
 - **policy:** a run that passes now publishes its auto-applied drift record to a remote `[state]` backend when the terminal state upload fails, under either `on_upload_failure` (#2991). Before, only the gate rows were published, and the next state download dropped the record of the schema change. Under `"fail"` the publish also removed it from the local state file.
 - **policy:** an interrupted run, and a run that fails after auto-applying drift, now publish the auto-applied drift record to a remote `[state]` backend when their state upload does not happen (#2994). Before, only the gate rows were published, and the next state download dropped the record of the schema change. A `--watch` iteration dropped before it reaches the interrupt checkpoint still publishes only the gate rows when its settle upload fails.
 - **compiler:** a macro in a DuckDB database file now skips `E057`, `E068` and `E069` only for the models that run in that file (#2978). Before, the file of any DuckDB adapter, including a source-only or unused one, skipped the check for every model, and `rocky run` then failed at bind time. A model that two pipelines load skips a name only when both files hold it.
