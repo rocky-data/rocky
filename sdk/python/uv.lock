@@ -1362,7 +1362,7 @@ wheels = [
 
 [[package]]
 name = "rocky-sdk"
-version = "0.35.0"
+version = "0.36.0"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },
@@ -1389,7 +1389,7 @@ provides-extras = ["classify"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "datamodel-code-generator", specifier = ">=0.99.0,<0.100" },
+    { name = "datamodel-code-generator", specifier = ">=0.99.0,<0.109" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.4" },
 ]
