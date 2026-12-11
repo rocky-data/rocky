@@ -797,6 +797,10 @@ pub trait WarehouseAdapter: Send + Sync {
     /// - **DuckDB and the rest:** `Ok(None)`. They have no per-table change
     ///   signal, so the gate decides on `MAX(ts)` and `COUNT(*)` alone.
     ///
+    /// On Snowflake the gate passes stored names: a quoted part as written
+    /// and an unquoted part in upper case. `catalog` is empty for a two-part
+    /// read, which resolves in the session's database.
+    ///
     /// Never implement [`Self::source_change_marker`] with a marker that is
     /// only good enough here: replication `prune_unchanged` skips a copy on
     /// an equal `source_change_marker`.

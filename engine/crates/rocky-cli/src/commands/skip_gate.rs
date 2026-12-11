@@ -737,21 +737,14 @@ fn change_marker_vetoes(prev: Option<&str>, cur: Option<&str>) -> bool {
 
 /// The adapter's change marker for a raw-source read, or `None`.
 ///
-/// Probed only for an exact `catalog.schema.table` name whose every part is a
-/// plain identifier, except that on BigQuery the catalog may be a
-/// backtick-quoted GCP project ID (see [`plain_three_part_ref`]). A shorter name resolves against
-/// the session's default catalog, and filling one in could probe a different
-/// table; any other quoted name keeps its quote characters. Either way there
-/// is no marker, and the veto does not apply. A probe error is `None` too, logged as a warning: with a
-/// marker in the baseline, that one-sided reading forces a build. A probe that
-/// fails on every run leaves `None` on both sides, so the old rules decide
-/// alone; the warning is the only sign of that.
+/// Probed only for the names [`marker_table_ref`] accepts for the
+/// warehouse's dialect. Any other name gets no marker, and the veto does not
+/// apply. A probe error is `None` too, logged as a warning: with a marker in
+/// the baseline, that one-sided reading forces a build. A probe that fails on
+/// every run leaves `None` on both sides, so the old rules decide alone; the
+/// warning is the only sign of that.
 async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) -> Option<String> {
-    // The backtick-quoted project form is a BigQuery rule. On another
-    // warehouse (Databricks also quotes with backticks) it would give a
-    // marker by the GCP project-ID pattern, which means nothing there.
-    let allow_backtick_project = warehouse.dialect().name() == "bigquery";
-    let table = plain_three_part_ref(table_ref, allow_backtick_project)?;
+    let table = marker_table_ref(table_ref, warehouse.dialect().name())?;
     match warehouse.skip_gate_change_marker(&table).await {
         Ok(marker) => marker,
         Err(e) => {
@@ -765,32 +758,70 @@ async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) 
     }
 }
 
-/// Split `catalog.schema.table` into a [`rocky_ir::TableRef`], or `None`
-/// unless there are exactly three parts and each is a valid identifier.
+/// The table a source name reads, for the change marker probe, or `None`.
 ///
-/// With `allow_backtick_project` (BigQuery only), one quoted form is
-/// accepted: a catalog in backticks whose content is a GCP project ID, such
-/// as `` `my-project`.raw.orders ``. A BigQuery project with a hyphen must be
-/// quoted to parse, so without this a typical BigQuery source never gets a
-/// marker. The backticks are removed. Inside backticks the name is taken as
-/// written, and a project ID has only lowercase letters, digits and hyphens,
-/// so the probe names the same table.
-fn plain_three_part_ref(
-    table_ref: &str,
-    allow_backtick_project: bool,
-) -> Option<rocky_ir::TableRef> {
+/// The quoting rules differ per warehouse, so each quoted form is accepted on
+/// its own dialect only. Every part must still be a plain identifier.
+fn marker_table_ref(table_ref: &str, dialect: &str) -> Option<rocky_ir::TableRef> {
+    match dialect {
+        "bigquery" => bigquery_table_ref(table_ref),
+        "snowflake" => snowflake_table_ref(table_ref),
+        _ => plain_three_part_ref(table_ref),
+    }
+}
+
+/// `catalog.schema.table`, each part a plain identifier. A shorter name
+/// resolves against the session's default catalog, and filling one in could
+/// probe a different table.
+fn plain_three_part_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
     let parts: Vec<&str> = table_ref.split('.').collect();
     let [catalog, schema, table] = parts.as_slice() else {
         return None;
     };
-    let catalog = match catalog
-        .strip_prefix('`')
-        .and_then(|rest| rest.strip_suffix('`'))
-        .filter(|_| allow_backtick_project)
-    {
-        Some(project) => rocky_sql::validation::validate_gcp_project_id(project).ok()?,
-        None => rocky_sql::validation::validate_identifier(catalog).ok()?,
+    for part in [catalog, schema, table] {
+        rocky_sql::validation::validate_identifier(part).ok()?;
+    }
+    Some(rocky_ir::TableRef {
+        catalog: (*catalog).to_string(),
+        schema: (*schema).to_string(),
+        table: (*table).to_string(),
+    })
+}
+
+/// A BigQuery `project.dataset.table` path, with any of it in backticks:
+/// `` `my-project.raw.orders` ``, `` `my-project`.raw.orders `` and
+/// `` `my-project`.`raw`.`orders` `` name the same table. A dot inside
+/// backticks separates parts, as BigQuery reads it. A hyphenated project must
+/// be quoted to parse, so a quoted project takes the GCP project-ID rule.
+/// BigQuery names are case-sensitive and are kept as written.
+fn bigquery_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    // Each part, with whether it was written inside backticks.
+    let mut parts: Vec<(&str, bool)> = Vec::new();
+    let mut rest = table_ref;
+    loop {
+        let tail = if let Some(quoted) = rest.strip_prefix('`') {
+            let (path, tail) = quoted.split_once('`')?;
+            parts.extend(path.split('.').map(|part| (part, true)));
+            tail
+        } else {
+            let end = rest.find('.').unwrap_or(rest.len());
+            let (part, tail) = rest.split_at(end);
+            parts.push((part, false));
+            tail
+        };
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail.strip_prefix('.')?;
+    }
+    let [(catalog, quoted), (schema, _), (table, _)] = parts.as_slice() else {
+        return None;
     };
+    if *quoted {
+        rocky_sql::validation::validate_gcp_project_id(catalog).ok()?;
+    } else {
+        rocky_sql::validation::validate_identifier(catalog).ok()?;
+    }
     for part in [schema, table] {
         rocky_sql::validation::validate_identifier(part).ok()?;
     }
@@ -798,6 +829,41 @@ fn plain_three_part_ref(
         catalog: (*catalog).to_string(),
         schema: (*schema).to_string(),
         table: (*table).to_string(),
+    })
+}
+
+/// A Snowflake `database.schema.table` or `schema.table` name, each part
+/// quoted or not. The parts returned are the stored names: a quoted part as
+/// written, an unquoted part in upper case, as Snowflake resolves it.
+///
+/// A two-part name keeps an empty catalog. The adapter then reads the
+/// session's database, which is the one the model's own read resolves in.
+fn snowflake_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    let parts = table_ref
+        .split('.')
+        .map(|part| {
+            match part
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                Some(name) => rocky_sql::validation::validate_identifier(name)
+                    .ok()
+                    .map(str::to_string),
+                None => rocky_sql::validation::validate_identifier(part)
+                    .ok()
+                    .map(str::to_ascii_uppercase),
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (catalog, schema, table) = match parts.as_slice() {
+        [catalog, schema, table] => (catalog.clone(), schema.clone(), table.clone()),
+        [schema, table] => (String::new(), schema.clone(), table.clone()),
+        _ => return None,
+    };
+    Some(rocky_ir::TableRef {
+        catalog,
+        schema,
+        table,
     })
 }
 
@@ -1488,9 +1554,8 @@ mod tests {
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
     }
 
-    /// The marker is probed only for an exact `catalog.schema.table` whose
-    /// parts are plain identifiers. A two-part name resolves against the
-    /// session's default catalog, so it is never probed and keeps no marker.
+    /// Off Snowflake, a two-part name resolves against the session's default
+    /// catalog, so it is never probed and keeps no marker.
     #[tokio::test]
     async fn a_two_part_name_is_never_probed_for_a_marker() {
         let (project, model) = rowcount_gate_and_model("SELECT id FROM raw.orders");
@@ -1501,58 +1566,126 @@ mod tests {
         assert!(wh.probed.lock().unwrap().is_empty());
     }
 
+    fn parts(t: Option<rocky_ir::TableRef>) -> Option<(String, String, String)> {
+        t.map(|t| (t.catalog, t.schema, t.table))
+    }
+
+    fn owned(c: &str, s: &str, t: &str) -> Option<(String, String, String)> {
+        Some((c.to_string(), s.to_string(), t.to_string()))
+    }
+
+    /// The source names the lineage walk produces for `from`, so the tests
+    /// below cover what the gate actually sees.
+    fn source_name(from: &str) -> String {
+        let lineage =
+            rocky_sql::lineage::extract_lineage(&format!("SELECT id FROM {from}")).unwrap();
+        lineage.source_tables[0].name.clone()
+    }
+
     #[test]
-    fn plain_three_part_ref_accepts_only_three_plain_identifiers() {
-        for allow in [false, true] {
-            let t = plain_three_part_ref("c.raw.orders", allow).unwrap();
+    fn marker_table_ref_accepts_only_three_plain_identifiers_elsewhere() {
+        for dialect in ["databricks", "duckdb"] {
             assert_eq!(
-                (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
-                ("c", "raw", "orders")
+                parts(marker_table_ref("c.raw.orders", dialect)),
+                owned("c", "raw", "orders")
+            );
+            for bad in [
+                "orders",
+                "raw.orders",
+                "a.b.c.d",
+                "`c`.`raw`.`orders`",
+                "`my-project.raw.orders`",
+                "`my-project`.raw.orders",
+                "\"C\".raw.orders",
+                "\"raw\".\"orders\"",
+                "c..orders",
+                "c.raw.or-ders",
+                "my-project.raw.orders",
+            ] {
+                assert!(marker_table_ref(bad, dialect).is_none(), "{bad}");
+            }
+        }
+    }
+
+    /// A BigQuery project with a hyphen must be backtick-quoted to parse, and
+    /// the whole path in one pair of backticks is the usual spelling (#2964).
+    #[test]
+    fn marker_table_ref_reads_a_bigquery_backticked_path() {
+        for from in [
+            "`my-project.raw.orders`",
+            "`my-project`.raw.orders",
+            "`my-project`.`raw`.`orders`",
+            "`my-project`.`raw`.orders",
+            "`my-project.raw`.orders",
+            "`my-project`.`raw.orders`",
+        ] {
+            assert_eq!(
+                parts(marker_table_ref(&source_name(from), "bigquery")),
+                owned("my-project", "raw", "orders"),
+                "{from}"
+            );
+        }
+        // BigQuery names are case-sensitive and stay as written.
+        assert_eq!(
+            parts(marker_table_ref("`Raw_DB.Raw.Orders`", "bigquery")),
+            None,
+            "a quoted project takes the GCP project-ID rule"
+        );
+        assert_eq!(
+            parts(marker_table_ref("proj.Raw.Orders", "bigquery")),
+            owned("proj", "Raw", "Orders")
+        );
+        for bad in [
+            "`raw.orders`",
+            "raw.orders",
+            "`my-project.raw.orders.x`",
+            "`my-project.raw.or-ders`",
+            "`my-project..orders`",
+            "`My-Project`.raw.orders",
+            "`a`.raw.orders",
+            "my-project.raw.orders",
+            "`c.raw.orders",
+            "my-project`.raw.orders",
+            "`my-project`raw.orders",
+            "`my-project.raw.orders`.",
+        ] {
+            assert!(marker_table_ref(bad, "bigquery").is_none(), "{bad}");
+        }
+    }
+
+    /// Snowflake keeps a quoted name's case and upper-cases an unquoted one
+    /// (#2964). A two-part name keeps an empty catalog.
+    #[test]
+    fn marker_table_ref_folds_snowflake_names_to_the_stored_names() {
+        for (from, expected) in [
+            ("\"raw\".\"orders\"", owned("", "raw", "orders")),
+            ("raw.orders", owned("", "RAW", "ORDERS")),
+            (
+                "\"acme\".\"raw\".\"orders\"",
+                owned("acme", "raw", "orders"),
+            ),
+            ("acme.raw.orders", owned("ACME", "RAW", "ORDERS")),
+            ("acme.\"Raw\".orders", owned("ACME", "Raw", "ORDERS")),
+        ] {
+            assert_eq!(
+                parts(marker_table_ref(&source_name(from), "snowflake")),
+                expected,
+                "{from}"
             );
         }
         for bad in [
             "orders",
-            "raw.orders",
+            "\"orders\"",
             "a.b.c.d",
-            "`c`.`raw`.`orders`",
-            "\"C\".raw.orders",
-            "c..orders",
-            "c.raw.or-ders",
-            "my-project.raw.orders",
-            "`my-project.raw.orders`",
-            "`my-project`.`raw`.orders",
-            "`My-Project`.raw.orders",
-            "`my-project`.raw.or-ders",
-            "`a`.raw.orders",
-            "`c.raw.orders",
+            "\"a.b\".orders",
+            "\"raw.orders",
+            "\"ra\"\"w\".orders",
+            "raw.\"or ders\"",
+            "`raw`.orders",
+            "raw..orders",
         ] {
-            assert!(plain_three_part_ref(bad, true).is_none(), "{bad}");
-            assert!(plain_three_part_ref(bad, false).is_none(), "{bad}");
+            assert!(marker_table_ref(bad, "snowflake").is_none(), "{bad}");
         }
-    }
-
-    /// A BigQuery project with a hyphen must be backtick-quoted to parse.
-    /// The gate still probes it, without the backticks (#2895).
-    #[test]
-    fn plain_three_part_ref_accepts_a_quoted_gcp_project() {
-        let t = plain_three_part_ref("`my-project-1`.raw.orders", true).unwrap();
-        assert_eq!(
-            (t.catalog.as_str(), t.schema.as_str(), t.table.as_str()),
-            ("my-project-1", "raw", "orders")
-        );
-        // The name the lineage walk produces for that spelling, so the test
-        // above covers what the gate actually sees.
-        let lineage =
-            rocky_sql::lineage::extract_lineage("SELECT id FROM `my-project-1`.raw.orders")
-                .unwrap();
-        let names: Vec<&str> = lineage
-            .source_tables
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        assert_eq!(names, ["`my-project-1`.raw.orders"]);
-        // Off BigQuery the quoted form is refused.
-        assert!(plain_three_part_ref("`my-project-1`.raw.orders", false).is_none());
     }
 
     /// The trait default hands the gate the prune marker, so an adapter that
