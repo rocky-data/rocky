@@ -130,6 +130,7 @@ use crate::typecheck::{
     rename_relation_columns, select_type_scope,
 };
 use crate::types::{RockyType, TypedColumn};
+use crate::with_names::WithNames;
 
 /// The warehouse dialects this pass has an implicit-cast table for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -741,12 +742,10 @@ fn walk_query<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     ctx: &mut Ctx<'_>,
 ) {
-    let mut ctes: crate::typecheck::WithNames<Vec<TypedColumn>> =
-        crate::typecheck::WithNames::new();
+    let mut ctes: WithNames<Vec<TypedColumn>> = WithNames::new(&ctx.target);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let cte_lookup =
-                |name: &str| ctes.get(name).map(Vec::as_slice).or_else(|| lookup(name));
+            let cte_lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
             walk_query(&cte.query, &cte_lookup, ctx);
             let relation = |name: &str| cte_lookup(name).map(RelationRef::from);
             let env = InferEnv {
@@ -760,7 +759,7 @@ fn walk_query<'a>(
             ctes.insert(&cte.alias.name, columns);
         }
     }
-    let lookup = |name: &str| ctes.get(name).map(Vec::as_slice).or_else(|| lookup(name));
+    let lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
     walk_set_expr(&query.body, &lookup, ctx);
 }
 
@@ -1336,10 +1335,7 @@ mod tests {
     /// #2674: which relation a `WITH` name hides, case by case, as DuckDB
     /// binds it. The CTE's `status` is VARCHAR and the table's is BIGINT, so
     /// DuckDB refuses `SUM(status)` exactly when the read reaches the CTE.
-    /// With unquoted names, Rocky refuses (`E042`) in the same cases. With a
-    /// quoted name on either side, the match depends on the warehouse
-    /// (Snowflake keeps a quoted name's case), so Rocky matches it exactly,
-    /// as before #2674 (#2696).
+    /// Rocky refuses (`E042`) in the same cases, quoted names included (#2696).
     fn a_with_name_hides_the_table_exactly_where_duckdb_says() {
         const CTE: &str = "SELECT 'x' AS status";
         let cases = [
@@ -1349,6 +1345,10 @@ mod tests {
                 "WITH a AS (SELECT status AS s FROM orders), Orders AS ({CTE}) \
                  SELECT SUM(o.status) AS t FROM a CROSS JOIN orders o"
             ),
+            // Quoted on one side or both, any case: the CTE on DuckDB.
+            format!("WITH \"Orders\" AS ({CTE}) SELECT SUM(status) AS t FROM orders"),
+            format!("WITH Orders AS ({CTE}) SELECT SUM(status) AS t FROM \"orders\""),
+            format!("WITH \"Orders\" AS ({CTE}) SELECT SUM(status) AS t FROM \"oRDERS\""),
             // A CTE defined before it reads the table.
             format!(
                 "WITH a AS (SELECT SUM(status) AS t FROM orders), Orders AS ({CTE}) \
@@ -1391,46 +1391,90 @@ mod tests {
             refused += usize::from(duckdb_refuses);
         }
         // Both outcomes are exercised.
-        assert_eq!(refused, 2);
+        assert_eq!(refused, 5);
+    }
 
-        // Quoted on one side: DuckDB reads the CTE, Snowflake the table.
-        // Rocky does not guess. Here the CTE's `status` is DOUBLE and the
-        // source table's is VARCHAR, with a model `orders` (writing
-        // `orders_v2`) in the project: DuckDB runs `SUM`, and a Rocky that
-        // took the table's VARCHAR would refuse it. The read binding lists
-        // the name as a `WITH` name, so the read is Unknown and nothing is
-        // refused.
-        let double_cte = "SELECT CAST(1.5 AS DOUBLE) AS status";
+    /// The codes this pass gives `models` when every one of them runs on
+    /// `target`, over a source table `table` with a STRING `status`.
+    fn codes_on(models: Vec<Model>, table: &str, target: &OperandTarget) -> Vec<String> {
+        let targets = TargetDialects::uniform(target.clone());
+        let mut source_schemas = sources();
+        source_schemas.insert(table.to_string(), vec![col("status", RockyType::String)]);
+        let config = crate::compile::CompilerConfig {
+            source_schemas,
+            target_dialects: targets.clone(),
+            ..Default::default()
+        };
+        let result = crate::compile::compile_preloaded_models(models, &config).expect("compile");
+        let diags = check_operand_types_per_model(
+            &result.project.models,
+            &result.semantic_graph,
+            &result.type_check.typed_models,
+            &result.type_check.shadowed_sources,
+            &|_| target.clone(),
+            &targets,
+        );
+        diags.iter().map(|d| d.code.to_string()).collect()
+    }
+
+    /// #2696: model `Orders` has a STRING `status`, and the reader's CTE
+    /// `"ORDERS"` hides it on DuckDB, which runs the `SUM`. Rocky used to take
+    /// the model's type and refuse the reader.
+    #[test]
+    fn a_quoted_with_name_over_a_mixed_case_model_is_not_refused() {
+        const READER: &str =
+            "WITH \"ORDERS\" AS (SELECT 2.5 AS status) SELECT SUM(status) AS s FROM Orders";
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE orders AS SELECT 'x'::VARCHAR AS status")
+        conn.execute_batch("CREATE TABLE orders AS SELECT 'x' AS status")
             .unwrap();
-        for sql in [
-            format!("WITH \"Orders\" AS ({double_cte}) SELECT SUM(status) AS t FROM orders"),
-            format!("WITH Orders AS ({double_cte}) SELECT SUM(status) AS t FROM \"orders\""),
+        assert!(conn.prepare(READER).is_ok(), "DuckDB reads the CTE");
+        for target in [
+            OperandTarget::Unconfigured,
+            Some(OperandDialect::DuckDb).into(),
+            Some(OperandDialect::Snowflake).into(),
         ] {
-            assert!(conn.prepare(&sql).is_ok(), "DuckDB reads the CTE: {sql}");
-            let mut source_schemas = sources();
-            source_schemas.insert("orders".to_string(), vec![col("status", RockyType::String)]);
-            let config = crate::compile::CompilerConfig {
-                source_schemas,
-                ..Default::default()
-            };
-            let mut orders = model("orders", "SELECT CAST(1 AS INTEGER) AS status");
+            let mut orders = model("Orders", "SELECT CAST('x' AS VARCHAR) AS status");
             orders.config.target.table = "orders_v2".to_string();
-            let result = crate::compile::compile_preloaded_models(
-                vec![orders, model("reader", &sql)],
-                &config,
-            )
-            .expect("compile");
-            let diags = check_operand_types(
-                &result.project.models,
-                &result.semantic_graph,
-                &result.type_check.typed_models,
-                &result.type_check.shadowed_sources,
-                Some(OperandDialect::DuckDb),
-            );
-            assert!(!codes(&diags).contains(&"E042"), "{sql}: {diags:?}");
+            let codes = codes_on(vec![orders, model("reader", READER)], "orders", &target);
+            assert!(codes.is_empty(), "{target:?}: {codes:?}");
         }
+    }
+
+    /// #2696: ClickHouse compares names as spelled, so `orders` is not the
+    /// `WITH` name `Orders`, also when a model has that name. The read
+    /// bindings still say `WITH` name there, so the read has no type.
+    #[test]
+    fn a_with_name_in_another_case_is_a_miss_on_clickhouse() {
+        let clickhouse = OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let mut orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
+        orders.config.target.table = "orders_v2".to_string();
+        let reader = "WITH Orders AS (SELECT 1 AS status) SELECT SUM(status) AS s FROM orders";
+        let codes = codes_on(vec![orders, model("reader", reader)], "orders", &clickhouse);
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
+    /// #2696: the same read on three warehouses. The table's `status` is
+    /// STRING and the CTE's is a number, so `SUM` is refused only where the
+    /// read is the table. PostgreSQL reads the table. On Snowflake a setting
+    /// decides, so nothing is refused.
+    #[test]
+    fn a_quoted_with_name_hides_the_table_as_the_target_says() {
+        let refused = |dialect: OperandDialect| {
+            let reader = "WITH \"Raw_Orders\" AS (SELECT 1 AS status) \
+                          SELECT SUM(status) AS s FROM raw_orders";
+            codes_on(
+                vec![model("reader", reader)],
+                "raw_orders",
+                &Some(dialect).into(),
+            )
+            .contains(&"E042".to_string())
+        };
+        assert!(!refused(OperandDialect::DuckDb));
+        assert!(!refused(OperandDialect::Snowflake));
+        assert!(refused(OperandDialect::Postgres));
     }
 
     #[test]
