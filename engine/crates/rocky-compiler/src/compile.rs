@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::blast_radius;
 use crate::contracts::{self, CompilerContract};
 use crate::diagnostic::{Diagnostic, W011};
+use crate::operand_check::TargetDialects;
 use crate::project::{Project, ProjectError};
 use crate::semantic::{self, SemanticGraph};
 use crate::source_refs;
@@ -420,6 +421,7 @@ fn unparseable_producer_diagnostics(
 fn split_unparseable_models(
     models: Vec<rocky_core::models::Model>,
     failures: &[(String, String)],
+    dialects: &TargetDialects,
 ) -> (Vec<rocky_core::models::Model>, Vec<Diagnostic>) {
     use std::collections::{BTreeMap, BTreeSet};
     let failed: BTreeMap<&str, &str> = failures
@@ -427,7 +429,7 @@ fn split_unparseable_models(
         .map(|(model, reason)| (model.as_str(), reason.as_str()))
         .collect();
     let mut readers: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for (consumer, producer) in crate::resolve::derived_model_edges(&models) {
+    for (consumer, producer) in crate::resolve::derived_model_edges(&models, dialects) {
         readers.entry(producer).or_default().insert(consumer);
     }
     for model in &models {
@@ -593,28 +595,41 @@ fn compile_preloaded_models_inner(
     // The models kept by `KeepAsProducer` though their SQL does not parse.
     let mut unparseable: HashSet<String> = HashSet::new();
     let project = match parse_failures {
-        ParseFailures::RefuseProject => {
-            Project::from_models_with_externals(models, &config.external_dependencies)?
-        }
+        ParseFailures::RefuseProject => Project::from_models_for_targets(
+            models,
+            &config.external_dependencies,
+            &config.target_dialects,
+        )?,
         // Only a project with a model that does not parse is split and
         // resolved a second time.
         ParseFailures::RefuseModel => {
-            match Project::from_models_with_externals(models.clone(), &config.external_dependencies)
-            {
+            match Project::from_models_for_targets(
+                models.clone(),
+                &config.external_dependencies,
+                &config.target_dialects,
+            ) {
                 Ok(project) => project,
                 Err(ProjectError::Resolve(
                     crate::resolve::ResolveError::LineageExtractionMany { failures },
                 )) => {
-                    let (kept, refusals) = split_unparseable_models(models, &failures);
+                    let (kept, refusals) =
+                        split_unparseable_models(models, &failures, &config.target_dialects);
                     run_var_diagnostics.extend(refusals);
-                    Project::from_models_with_externals(kept, &config.external_dependencies)?
+                    Project::from_models_for_targets(
+                        kept,
+                        &config.external_dependencies,
+                        &config.target_dialects,
+                    )?
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         ParseFailures::KeepAsProducer => {
-            let (project, failures) =
-                Project::from_models_keeping_unparseable(models, &config.external_dependencies)?;
+            let (project, failures) = Project::from_models_keeping_unparseable(
+                models,
+                &config.external_dependencies,
+                &config.target_dialects,
+            )?;
             run_var_diagnostics
                 .extend(unparseable_producer_diagnostics(&project.models, &failures));
             unparseable.extend(failures.into_iter().map(|(name, _)| name));
@@ -845,12 +860,14 @@ pub fn compile_project(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E045 / W045: two-part reads of a table absent from a known schema.
     diagnostics.extend(source_refs::check_source_table_refs(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E064: a one-part read that is a near-miss of a model name. Reads every
     // model's name, so it is recomputed whole on both paths.
@@ -858,6 +875,7 @@ pub fn compile_project(
         &project.models,
         &config.source_schemas,
         &names_outside_the_compile(config),
+        &config.target_dialects,
     ));
     // Downstream consumers: every `depends_on` entry must name a model (E060).
     let (consumers, consumer_diagnostics) =
@@ -868,6 +886,7 @@ pub fn compile_project(
     diagnostics.extend(crate::udf::check_model_calls(
         &project.models,
         semantic_graph.functions(),
+        &config.target_dialects,
     ));
     diagnostics.extend(crate::governance::governance_diagnostics(
         &project,
@@ -984,7 +1003,11 @@ pub fn compile_incremental(
     let load_start = Instant::now();
     let mut models = Project::load_models(&config.models_dir, Some(&config.project_freshness))?;
     let run_var_diagnostics = substitute_run_vars_into_models(&mut models, &config.run_vars);
-    let project = Project::from_models_with_externals(models, &config.external_dependencies)?;
+    let project = Project::from_models_for_targets(
+        models,
+        &config.external_dependencies,
+        &config.target_dialects,
+    )?;
     let project_load_ms = load_start.elapsed().as_millis() as u64;
 
     let sg_start = Instant::now();
@@ -1216,12 +1239,14 @@ pub fn compile_incremental(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E045 / W045: two-part reads of a table absent from a known schema.
     diagnostics.extend(source_refs::check_source_table_refs(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E064: a one-part read that is a near-miss of a model name. Reads every
     // model's name, so it is recomputed whole on both paths.
@@ -1229,6 +1254,7 @@ pub fn compile_incremental(
         &project.models,
         &config.source_schemas,
         &names_outside_the_compile(config),
+        &config.target_dialects,
     ));
     // Same check as the full path; it reads only the consumer files and the
     // model names, so recomputing it keeps incremental equal to from-scratch.
@@ -1239,6 +1265,7 @@ pub fn compile_incremental(
     diagnostics.extend(crate::udf::check_model_calls(
         &project.models,
         semantic_graph.functions(),
+        &config.target_dialects,
     ));
     diagnostics.extend(crate::governance::governance_diagnostics(
         &project,
@@ -3014,6 +3041,7 @@ mod tests {
                 models: vec!["a".to_string(), "b".to_string()],
             }],
             unified_dag: None,
+            target_dialects: TargetDialects::default(),
         };
 
         let diags = target_collision_diagnostics(&project);
@@ -3048,6 +3076,7 @@ mod tests {
             resolve_diagnostics: vec![],
             target_collisions: vec![],
             unified_dag: None,
+            target_dialects: TargetDialects::default(),
         };
         assert!(target_collision_diagnostics(&project).is_empty());
     }

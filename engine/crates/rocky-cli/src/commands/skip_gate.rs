@@ -201,9 +201,9 @@ pub(crate) struct SkipGate<'a> {
     /// Never eligible: the logic hash covers the model's SQL, not the bodies
     /// of the functions it calls, so a function-only edit would go unseen.
     function_callers: std::collections::HashSet<String>,
-    /// Marker so the unused-lifetime bound is meaningful even if the borrow
-    /// set changes; keeps the struct tied to the compile result's scope.
-    _marker: std::marker::PhantomData<&'a ()>,
+    /// The warehouses each model runs on. They decide where a comment or a
+    /// string ends, so they decide what SQL the scans below see (#2693).
+    target_dialects: &'a rocky_compiler::operand_check::TargetDialects,
 }
 
 impl<'a> SkipGate<'a> {
@@ -241,7 +241,7 @@ impl<'a> SkipGate<'a> {
             depends_on,
             verdict_map: HashMap::new(),
             function_callers: std::collections::HashSet::new(),
-            _marker: std::marker::PhantomData,
+            target_dialects: &project.target_dialects,
         }
     }
 
@@ -475,7 +475,10 @@ impl<'a> SkipGate<'a> {
         // (unknown function ⇒ non-deterministic ⇒ not eligible).
         match skip_cfg.and_then(|s| s.deterministic) {
             Some(declared) => declared,
-            None => rocky_sql::determinism::is_deterministic(&typed_ir.sql),
+            None => rocky_sql::determinism::is_deterministic(
+                &typed_ir.sql,
+                self.target_dialects.parse_dialect(&model.config.name),
+            ),
         }
     }
 
@@ -656,7 +659,8 @@ impl<'a> SkipGate<'a> {
         // or any future construct the lineage walk would silently drop) is
         // unprovable ⇒ `None` ⇒ the caller builds. This is the load-bearing
         // fail-safe against skipping on an upstream we never examined.
-        if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql) {
+        let dialect = self.target_dialects.parse_dialect(&model.config.name);
+        if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql, dialect) {
             return None;
         }
 
@@ -665,7 +669,7 @@ impl<'a> SkipGate<'a> {
         // gate above already guarantees the source set is exhaustive; we use
         // `extract_lineage` (not `referenced_tables`) so the `(subquery)`
         // marker is preserved rather than silently dropped, as defence in depth.
-        let lineage = rocky_sql::lineage::extract_lineage(&model.sql).ok()?;
+        let lineage = rocky_sql::lineage::extract_lineage_with(&model.sql, dialect).ok()?;
 
         let mut sigs = Vec::new();
         for source in &lineage.source_tables {

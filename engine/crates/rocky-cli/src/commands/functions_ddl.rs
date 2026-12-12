@@ -40,7 +40,11 @@ pub(crate) fn function_statements(
     if registry.is_empty() {
         return Ok(Vec::new());
     }
-    let usage = rocky_compiler::udf::function_usage(&compile_result.project.models, registry);
+    let usage = rocky_compiler::udf::function_usage(
+        &compile_result.project.models,
+        registry,
+        &compile_result.project.target_dialects,
+    );
     let needed: Vec<&str> = usage
         .iter()
         .filter(|(_, callers)| callers.iter().any(|model| selected(model)))
@@ -138,7 +142,14 @@ pub(crate) fn callers_of_failed(
         return out;
     }
     for model in &compile_result.project.models {
-        let calls = rocky_compiler::udf::model_calls(&model.sql, registry);
+        let calls = rocky_compiler::udf::model_calls(
+            &model.sql,
+            registry,
+            compile_result
+                .project
+                .target_dialects
+                .parse_dialect(&model.config.name),
+        );
         if let Some(sig) = registry
             .creation_order(calls.iter().map(String::as_str))
             .into_iter()

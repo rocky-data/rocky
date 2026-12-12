@@ -38,6 +38,7 @@ pub async fn run_retention_status(
     // retention flattened to a typed `Option<RetentionPolicy>`). We
     // don't need the full SQL typecheck result — just the models.
     let compile = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+        target_dialects: super::compile::target_dialects_at(config_path),
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: std::collections::HashMap::new(),

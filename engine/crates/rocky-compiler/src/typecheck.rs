@@ -5,6 +5,7 @@
 //! CASE/WHEN, and comparisons. Detects type mismatches, join key
 //! incompatibilities, and provides diagnostics with suggestions.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,6 @@ use std::time::Instant;
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use sqlparser::ast::{self, Expr, InTarget, SelectItem, SetExpr, Statement, TableFactor};
-use sqlparser::parser::Parser;
 
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
@@ -424,7 +424,7 @@ pub fn typecheck_project_for_targets(
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
-                    targets.for_model(model_name),
+                    targets,
                 ))
             })
             .collect();
@@ -611,7 +611,7 @@ pub fn typecheck_project_incremental(
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
-                    targets.for_model(model_name),
+                    targets,
                 ))
             })
             .collect();
@@ -675,8 +675,10 @@ fn compute_model_typecheck(
     model_by_name: &HashMap<&str, &rocky_core::models::Model>,
     model_names: &HashSet<String>,
     join_keys_acc: Option<&Arc<AtomicU64>>,
-    target: &OperandTarget,
+    dialects: &TargetDialects,
 ) -> ModelTypecheckOutput {
+    let target = dialects.for_model(model_name);
+    let dialect = target.parse_dialect();
     let model_start = Instant::now();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     // User-defined functions: installed for this model's inference only.
@@ -692,6 +694,7 @@ fn compute_model_typecheck(
             &model.sql,
             &model.file_path.display().to_string(),
             model_names,
+            dialect,
         )
     } else {
         ReferenceMap::default()
@@ -777,7 +780,7 @@ fn compute_model_typecheck(
     // arguments (#2553).
     let renames_columns = model_by_name
         .get(model_name)
-        .is_some_and(|m| sql_has_column_list_alias(&m.sql));
+        .is_some_and(|m| sql_has_column_list_alias(&m.sql, dialect));
     let needs_inference = udf_scope.is_active()
         || mentions_set_operation
         || renames_columns
@@ -1005,7 +1008,12 @@ fn compute_model_typecheck(
     if udf_scope.is_active()
         && let Some(model) = model_by_name.get(model_name)
     {
-        crate::udf::apply_direct_call_types(&model.sql, graph.functions(), &mut typed_cols);
+        crate::udf::apply_direct_call_types(
+            &model.sql,
+            graph.functions(),
+            &mut typed_cols,
+            dialect,
+        );
     }
     diagnostics.extend(udf_scope.finish());
     let enhanced_diags = enhanced_inference(
@@ -1029,6 +1037,7 @@ fn compute_model_typecheck(
         model_schema,
         graph,
         model_by_name,
+        dialects,
     ));
 
     // Step 2c: GROUP BY validity (E044) and ambiguous bare names (E029).
@@ -1055,15 +1064,16 @@ fn compute_model_typecheck(
             model_name,
             &model.sql,
             &relation_columns,
+            dialect,
         ));
         // E065 / E066 / E067: an aggregate or window in WHERE, and a
         // GROUP BY position out of range. Read from the SQL alone.
         diagnostics.extend(crate::clause_placement::check_clause_placement(
-            model_name, &model.sql,
+            model_name, &model.sql, dialect,
         ));
         // E071: set-operation branches with different column counts.
         diagnostics.extend(crate::set_operation::check_set_operation_widths(
-            model_name, &model.sql,
+            model_name, &model.sql, dialect,
         ));
         // W072: set-operation branch types with no common supertype.
         diagnostics.extend(check_set_branch_types(
@@ -1077,6 +1087,7 @@ fn compute_model_typecheck(
             model_name,
             &model.sql,
             &relation_columns,
+            dialect,
         ));
         // E061 / W002: the output repeats a column name. Error for strategies
         // that write into the existing table, warning otherwise.
@@ -1138,8 +1149,10 @@ fn compute_model_typecheck(
             model,
             &typed_cols,
             model_schema.schema_is_complete(),
+            dialect,
         ));
-        let mut time_interval_diagnostics = check_time_interval_strategy(model, &typed_cols);
+        let mut time_interval_diagnostics =
+            check_time_interval_strategy(model, &typed_cols, dialect);
         // E022 reads the column's nullable bit, which is only a fact when every
         // column it traces back to has a known type. A cast takes its target
         // type whatever its input is, so `CAST(d AS DATE)` over a source with
@@ -1158,14 +1171,18 @@ fn compute_model_typecheck(
             model_schema.schema_is_complete(),
         ));
         // W075 reads nullable bits too, so it asks the same proof as E022.
-        diagnostics.extend(check_merge_key_nullability(model, &typed_cols, |column| {
-            nullability_is_proven(graph, relations, model_name, column)
-        }));
+        diagnostics.extend(check_merge_key_nullability(
+            model,
+            &typed_cols,
+            |column| nullability_is_proven(graph, relations, model_name, column),
+            dialect,
+        ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
             model,
             &typed_cols,
             model_schema.schema_is_complete(),
             model_schema.has_star,
+            dialect,
         ));
         // After the checks above (which judge the SELECT's own columns):
         // a snapshot's table also holds its metadata columns.
@@ -1218,6 +1235,7 @@ fn check_known_missing_upstream_refs(
     model_schema: &ModelSchema,
     graph: &SemanticGraph,
     model_by_name: &HashMap<&str, &rocky_core::models::Model>,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     use rocky_core::physical_edges::fold_identifier;
     let Some(model) = model_by_name.get(model_name) else {
@@ -1238,6 +1256,7 @@ fn check_known_missing_upstream_refs(
         if !has_provably_fixed_output_names(
             &upstream_model.sql,
             upstream_schema.star_columns_complete,
+            dialects.parse_dialect(&upstream_model.config.name),
         ) {
             continue;
         }
@@ -1302,7 +1321,11 @@ fn check_known_missing_upstream_refs(
             }
         })
         .collect();
-    crate::source_refs::check_upstream_model_column_refs(model, &upstreams)
+    crate::source_refs::check_upstream_model_column_refs(
+        model,
+        &upstreams,
+        dialects.parse_dialect(model_name),
+    )
 }
 
 /// The upstream model whose `[target]` table a qualified read names, for a
@@ -1361,8 +1384,12 @@ pub(crate) fn is_warehouse_pseudo_column(name: &str) -> bool {
 /// neither does a set operation, a star, or a string-quoted alias. A plain
 /// `*` counts only with `plain_star_is_known`: the semantic graph proved what
 /// it expands to ([`ModelSchema::star_columns_complete`], #2701).
-pub(crate) fn has_provably_fixed_output_names(sql: &str, plain_star_is_known: bool) -> bool {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+pub(crate) fn has_provably_fixed_output_names(
+    sql: &str,
+    plain_star_is_known: bool,
+    dialect: ParseDialect,
+) -> bool {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -1437,6 +1464,7 @@ fn calls_expanding_function(expr: &Expr) -> bool {
 fn check_time_interval_strategy(
     model: &rocky_core::models::Model,
     typed_cols: &[crate::types::TypedColumn],
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::models::StrategyConfig;
     use rocky_ir::TimeGrain;
@@ -1496,6 +1524,7 @@ fn check_time_interval_strategy(
             model_name,
             &model.sql,
             time_column,
+            dialect,
         ));
         if let Some(fp) = first_partition {
             diagnostics.extend(check_first_partition(model_name, granularity, fp));
@@ -1536,7 +1565,7 @@ fn check_time_interval_strategy(
     // whatever the upstream column allows.
     if type_known
         && column.nullable
-        && !where_rejects_null_column(&model.sql, time_column, NullFilter::Comparison)
+        && !where_rejects_null_column(&model.sql, time_column, NullFilter::Comparison, dialect)
     {
         diagnostics.push(
             Diagnostic::error(
@@ -1590,6 +1619,7 @@ fn check_time_interval_strategy(
         model_name,
         &model.sql,
         time_column,
+        dialect,
     ));
 
     // E026: first_partition format must match the granularity.
@@ -1740,6 +1770,7 @@ fn check_merge_key_nullability(
     model: &rocky_core::models::Model,
     typed_cols: &[crate::types::TypedColumn],
     nullability_proven: impl Fn(&str) -> bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::models::StrategyConfig;
 
@@ -1760,7 +1791,7 @@ fn check_merge_key_nullability(
             let nullable = column.data_type != crate::types::RockyType::Unknown
                 && column.nullable
                 && nullability_proven(name)
-                && !where_rejects_null_column(&model.sql, name, NullFilter::AlsoIsNotNull);
+                && !where_rejects_null_column(&model.sql, name, NullFilter::AlsoIsNotNull, dialect);
             nullable.then(|| {
                 Diagnostic::warning(
                     W075,
@@ -1815,6 +1846,7 @@ fn check_incremental_strategy(
     model: &rocky_core::models::Model,
     typed_cols: &[TypedColumn],
     schema_complete: bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::incremental_filter::{PLACEHOLDER, has_placeholder};
     use rocky_core::models::StrategyConfig;
@@ -1925,7 +1957,9 @@ fn check_incremental_strategy(
         );
     }
 
-    if !has_placeholder(&model.sql) && !watermark_is_direct_passthrough(&model.sql, watermark) {
+    if !has_placeholder(&model.sql)
+        && !watermark_is_direct_passthrough(&model.sql, watermark, dialect)
+    {
         diagnostics.push(
             Diagnostic::error(
                 E046,
@@ -1996,10 +2030,10 @@ fn check_incremental_strategy(
 /// name, a column read from a CTE or a derived table (whose own body may
 /// aggregate), or a top-level `LIMIT` / `OFFSET` / `FETCH` (which picks rows
 /// before the filter would).
-fn watermark_is_direct_passthrough(sql: &str, watermark: &str) -> bool {
+fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDialect) -> bool {
     use rocky_sql::lineage::{TableBinding, TransformKind};
 
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -2008,7 +2042,7 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str) -> bool {
     if query.with.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
         return false;
     }
-    let Ok(lineage) = rocky_sql::lineage::extract_lineage(sql) else {
+    let Ok(lineage) = rocky_sql::lineage::extract_lineage_with(sql, dialect) else {
         return false;
     };
     let mut edges = lineage
@@ -2078,8 +2112,9 @@ fn check_time_interval_placeholders(
     model_name: &str,
     sql: &str,
     time_column: &str,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return vec![
             Diagnostic::error(
                 E024,
@@ -2626,8 +2661,13 @@ enum NullFilter {
 /// failure, a set operation, an aliased or computed projection, a comparison
 /// under `OR`, a `GROUP BY` with `ROLLUP`, `CUBE` or `GROUPING SETS` (their
 /// subtotal rows carry a NULL key) — answers `false`.
-fn where_rejects_null_column(sql: &str, column: &str, filter: NullFilter) -> bool {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+fn where_rejects_null_column(
+    sql: &str,
+    column: &str,
+    filter: NullFilter,
+    dialect: ParseDialect,
+) -> bool {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -3189,10 +3229,14 @@ fn merge_reference_map(into: &mut ReferenceMap, other: ReferenceMap) {
 ///
 /// Returns a per-model `ReferenceMap` so callers can merge multiple in
 /// parallel without contention. Empty if SQL parsing fails.
-fn collect_references(sql: &str, file_path: &str, model_names: &HashSet<String>) -> ReferenceMap {
+fn collect_references(
+    sql: &str,
+    file_path: &str,
+    model_names: &HashSet<String>,
+    dialect: ParseDialect,
+) -> ReferenceMap {
     let mut ref_map = ReferenceMap::default();
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = match Parser::parse_sql(&dialect, sql) {
+    let stmts = match dialect.parse(sql) {
         Ok(s) => s,
         Err(_) => return ref_map,
     };
@@ -5450,8 +5494,10 @@ fn infer_select_types_with_lookup<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
 ) -> Result<SelectInference, String> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+    let stmts = target
+        .parse_dialect()
+        .parse(sql)
+        .map_err(|e| e.to_string())?;
     let Statement::Query(query) = stmts.first().ok_or("empty SQL")? else {
         return Err("only SELECT statements supported".to_string());
     };
@@ -5699,7 +5745,7 @@ fn check_set_branch_types<'a>(
     {
         return Vec::new();
     }
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = target.parse_dialect().parse(sql) else {
         return Vec::new();
     };
     let Some(Statement::Query(query)) = statements.first() else {
@@ -6474,7 +6520,7 @@ fn table_factor_alias(factor: &TableFactor) -> Option<&ast::TableAlias> {
 /// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage does not
 /// apply such a rename, so the model needs inference to check its types
 /// (#2572). A query that does not parse answers `false`.
-fn sql_has_column_list_alias(sql: &str) -> bool {
+fn sql_has_column_list_alias(sql: &str, dialect: ParseDialect) -> bool {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
 
@@ -6502,7 +6548,8 @@ fn sql_has_column_list_alias(sql: &str) -> bool {
             }
         }
     }
-    Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql)
+    dialect
+        .parse(sql)
         .is_ok_and(|statements| statements.visit(&mut Finder).is_break())
 }
 
@@ -6844,6 +6891,7 @@ mod tests {
     use crate::project::Project;
     use crate::semantic::build_semantic_graph;
     use rocky_core::models::{Model, ModelConfig, StrategyConfig, TargetConfig};
+    use sqlparser::parser::Parser;
 
     /// The typed columns of `model`, as `(name, type, nullable)`.
     fn typed_columns_of(result: &TypeCheckResult, model: &str) -> Vec<(String, RockyType, bool)> {
@@ -7734,7 +7782,8 @@ mod tests {
         assert!(where_rejects_null_column(
             &format!("{filter} GROUP BY d"),
             "d",
-            NullFilter::Comparison
+            NullFilter::Comparison,
+            ParseDialect::UNTARGETED
         ));
         for group_by in [
             "GROUP BY ROLLUP(d)",
@@ -7745,7 +7794,8 @@ mod tests {
                 !where_rejects_null_column(
                     &format!("{filter} {group_by}"),
                     "d",
-                    NullFilter::Comparison
+                    NullFilter::Comparison,
+                    ParseDialect::UNTARGETED
                 ),
                 "{group_by}"
             );
@@ -11419,6 +11469,7 @@ mod tests {
         assert!(!has_provably_fixed_output_names(
             "SELECT id FROM raw.left UNION BY NAME SELECT id FROM raw.right",
             true,
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -11437,12 +11488,12 @@ mod tests {
 
     #[test]
     fn parser_062_star_modifier_compatibility_gate_is_explicit() {
-        let dialect = rocky_sql::dialect::DatabricksDialect;
+        let dialect = ParseDialect::UNTARGETED;
         // `* EXCLUDE` and `* REPLACE` parse since #2618 and are in the
         // incomplete-upstream controls above.
         let sql = "SELECT * RENAME (amount AS order_amount) FROM raw.orders";
         assert!(
-            Parser::parse_sql(&dialect, sql).is_err(),
+            dialect.parse(sql).is_err(),
             "sqlparser 0.62 baseline unexpectedly accepts {sql}; add it to the incomplete-upstream controls before upgrading"
         );
     }
@@ -12308,8 +12359,8 @@ mod tests {
     /// Helper to parse a single SQL expression for testing.
     fn parse_expr(expr_str: &str) -> Expr {
         let sql = format!("SELECT {expr_str}");
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        let stmts = Parser::parse_sql(&dialect, &sql).unwrap();
+        let dialect = ParseDialect::UNTARGETED;
+        let stmts = dialect.parse(&sql).unwrap();
         if let Statement::Query(q) = &stmts[0]
             && let SetExpr::Select(s) = q.body.as_ref()
         {
@@ -12391,7 +12442,7 @@ mod tests {
     fn test_time_interval_clean_model_no_diags() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             diags.is_empty(),
             "expected no diagnostics for clean time_interval model, got: {diags:?}"
@@ -12405,7 +12456,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.config.strategy = StrategyConfig::FullRefresh;
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.is_empty());
     }
 
@@ -12413,7 +12464,7 @@ mod tests {
     fn test_e020_missing_time_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("other_col", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E020"));
     }
 
@@ -12421,7 +12472,7 @@ mod tests {
     fn test_e021_wrong_column_type() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::String, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E021"));
     }
 
@@ -12434,7 +12485,7 @@ mod tests {
         // Unknown + nullable=true would normally fire E021 (not temporal),
         // E022 (nullable), AND E025 (hour grain on non-TIMESTAMP).
         let cols = vec![typed_col("order_date", RockyType::Unknown, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let codes: Vec<&str> = diags.iter().map(|d| &*d.code).collect();
         assert!(
             !codes.contains(&"E021"),
@@ -12459,7 +12510,7 @@ mod tests {
                      WHERE ts >= @start_date AND ts < @end_date"
             .to_string();
         let cols = vec![typed_col("order_date", RockyType::Date, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E022"));
     }
 
@@ -12471,7 +12522,7 @@ mod tests {
     fn test_e022_skipped_when_where_compares_the_time_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::Date, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E022"),
             "unexpected E022: {diags:?}"
@@ -12482,7 +12533,7 @@ mod tests {
         qualified.sql = "SELECT f.order_date AS order_date, f.category FROM fct AS f \
                          WHERE @start_date <= f.order_date AND f.order_date < @end_date"
             .to_string();
-        let diags = check_time_interval_strategy(&qualified, &cols);
+        let diags = check_time_interval_strategy(&qualified, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E022"),
             "unexpected E022: {diags:?}"
@@ -12524,7 +12575,7 @@ mod tests {
         ] {
             let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
             model.sql = sql.to_string();
-            let diags = check_time_interval_strategy(&model, &cols);
+            let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
             assert!(
                 diags.iter().any(|d| &*d.code == "E022"),
                 "expected E022 for {sql}: {diags:?}"
@@ -12536,7 +12587,7 @@ mod tests {
     fn test_e023_invalid_identifier() {
         let model = make_time_interval_model("m", "order date", TimeGrain::Day, None);
         let cols = vec![typed_col("order date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E023"));
     }
 
@@ -12545,7 +12596,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E024"));
     }
 
@@ -12554,7 +12605,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE order_date >= @start_date".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let e024: Vec<_> = diags.iter().filter(|d| &*d.code == "E024").collect();
         assert_eq!(e024.len(), 1, "expected one E024, got: {diags:?}");
         assert!(e024[0].is_error());
@@ -12565,7 +12616,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE order_date < @end_date".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E024" && d.is_error()));
     }
 
@@ -12573,7 +12624,7 @@ mod tests {
     fn test_e025_hour_grain_on_date_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Hour, None);
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E025"));
     }
 
@@ -12581,7 +12632,7 @@ mod tests {
     fn test_e025_hour_grain_on_timestamp_ok() {
         let model = make_time_interval_model("m", "event_at", TimeGrain::Hour, None);
         let cols = vec![typed_col("event_at", RockyType::Timestamp, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E025"),
             "TIMESTAMP column should accept hour granularity"
@@ -12592,7 +12643,7 @@ mod tests {
     fn test_e026_bad_first_partition_format() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, Some("2024-13-01"));
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12602,7 +12653,7 @@ mod tests {
         // fail because Year keys are "YYYY" not "YYYY-MM-DD".
         let model = make_time_interval_model("m", "year_col", TimeGrain::Year, Some("2024-01-01"));
         let cols = vec![typed_col("year_col", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12610,7 +12661,7 @@ mod tests {
     fn test_first_partition_valid_passes() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, Some("2024-01-01"));
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(!diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12620,7 +12671,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE x = @start_date_extra".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         // Should fire E024 (neither placeholder present, since @start_date_extra
         // doesn't count).
         assert!(diags.iter().any(|d| &*d.code == "E024"));
@@ -12631,7 +12682,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = sql.into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        check_time_interval_strategy(&model, &cols)
+        check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED)
             .iter()
             .any(|d| &*d.code == "E024" && d.is_error())
     }
@@ -12915,7 +12966,7 @@ mod tests {
         let mut model = make_time_interval_model("m", time_column, TimeGrain::Day, None);
         model.sql = sql.into();
         let cols = vec![typed_col(time_column, RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let w024: Vec<_> = diags.iter().filter(|d| &*d.code == "W024").collect();
         assert!(w024.len() <= 1, "at most one W024, got: {diags:?}");
         if let Some(d) = w024.first() {

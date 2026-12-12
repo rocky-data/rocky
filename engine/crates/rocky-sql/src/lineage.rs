@@ -11,9 +11,8 @@ use sqlparser::ast::{
     Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value, Visit, Visitor,
     WildcardAdditionalOptions, WindowSpec, WindowType,
 };
-use sqlparser::parser::Parser;
 
-use crate::dialect::DatabricksDialect;
+use crate::dialect::ParseDialect;
 
 /// How a column value is transformed from source to target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -741,7 +740,12 @@ pub struct TableReference {
 /// Names bound by a `WITH` clause are dropped: a CTE is local to the query and
 /// names no object a consumer could depend on or schedule against (#1892).
 pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
-    let result = extract_lineage(sql)?;
+    referenced_tables_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// [`referenced_tables`], reading comments and strings as `dialect` does.
+pub fn referenced_tables_with(sql: &str, dialect: ParseDialect) -> Result<Vec<String>, String> {
+    let result = extract_lineage_with(sql, dialect)?;
     let mut names: Vec<String> = result
         .source_tables
         .iter()
@@ -760,8 +764,12 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
 /// Parses the SQL and traces which columns from which tables
 /// are selected or aliased in the output.
 pub fn extract_lineage(sql: &str) -> Result<LineageResult, String> {
-    let dialect = DatabricksDialect;
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+    extract_lineage_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// [`extract_lineage`], reading comments and strings as `dialect` does.
+pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageResult, String> {
+    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
 
     let stmt = statements.first().ok_or_else(|| "empty SQL".to_string())?;
 
@@ -2181,9 +2189,11 @@ pub struct ColumnReference {
 /// this answers "does the SQL mention this column name anywhere", which is
 /// the conservative question an impact check needs when lineage could not
 /// attribute a reference. Aliases (`expr AS name`) are not references.
-pub fn all_column_references(sql: &str) -> Result<Vec<ColumnReference>, String> {
-    let dialect = DatabricksDialect;
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+pub fn all_column_references(
+    sql: &str,
+    dialect: ParseDialect,
+) -> Result<Vec<ColumnReference>, String> {
+    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for stmt in &statements {
         let mut collector = ColumnRefCollector {
@@ -3950,6 +3960,7 @@ mod tests {
         let refs = all_column_references(
             "WITH s AS (SELECT amount FROM stg) SELECT o.order_id, x AS amount_alias FROM s o \
              WHERE o.id IN (SELECT v.id FROM vip v)",
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         let has = |q: Option<&str>, c: &str| {

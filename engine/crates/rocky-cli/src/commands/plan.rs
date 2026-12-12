@@ -1244,7 +1244,7 @@ pub(crate) fn conditional_drops_for_run_plan(
     use rocky_compiler::compile::{self, CompilerConfig};
 
     let config = CompilerConfig {
-        target_dialects: Default::default(),
+        target_dialects: super::compile::target_dialects_at(config_path),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -3554,6 +3554,7 @@ fn compute_semantic_verdict(
 
     let head_compile = {
         let config = CompilerConfig {
+            target_dialects: super::compile::target_dialects_at(config_path),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),

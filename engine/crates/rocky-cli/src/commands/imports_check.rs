@@ -165,12 +165,14 @@ pub fn imports_diagnostics(
     config: &RockyConfig,
     config_dir: &Path,
     consumer_models: &[Model],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Vec<Diagnostic> {
     imports_diagnostics_at(
         config,
         config_dir,
         consumer_models,
         rocky_core::model_governance::governance_today(),
+        target_dialects,
     )
 }
 
@@ -181,6 +183,7 @@ pub fn imports_diagnostics_at(
     config_dir: &Path,
     consumer_models: &[Model],
     today: chrono::NaiveDate,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
@@ -318,7 +321,10 @@ pub fn imports_diagnostics_at(
             // missed. When the guard can't prove completeness, we fall back to
             // the conservative Unfiltered (flag every producer change) rather
             // than trust a possibly-incomplete set.
-            let reference = match rocky_sql::consumed_columns::consumed_columns(&model.sql) {
+            let reference = match rocky_sql::consumed_columns::consumed_columns(
+                &model.sql,
+                target_dialects.parse_dialect(&model.config.name),
+            ) {
                 rocky_sql::consumed_columns::ConsumedColumns::Complete(map) => {
                     // Single-source consumer (guaranteed by `single_source`
                     // above): the read-set against the one producer is the union
@@ -606,7 +612,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id, customer_id, shipped_at FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         let e030: Vec<_> = diags.iter().filter(|d| &*d.code == "E030").collect();
         assert_eq!(e030.len(), 1, "expected one E030, got: {diags:?}");
         assert!(e030[0].message.contains("shipped_at"));
@@ -622,7 +628,7 @@ mod tests {
         // Consumer reads only id + customer_id — the dropped shipped_at is irrelevant.
         let model = consumer_model("SELECT id, customer_id FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             !diags.iter().any(|d| &*d.code == "E030"),
             "expected no E030, got: {diags:?}"
@@ -638,7 +644,7 @@ mod tests {
         // SELECT * can't enumerate columns — any dropped column is flagged.
         let model = consumer_model("SELECT * FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             diags.iter().any(|d| &*d.code == "E030"),
             "SELECT * should conservatively flag the drop, got: {diags:?}"
@@ -662,7 +668,7 @@ mod tests {
              JOIN shop.core.customers c USING (cust_id)",
         );
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             diags.iter().any(|d| &*d.code == "E030"),
             "dropped USING join key must be flagged, got: {diags:?}"
@@ -682,7 +688,7 @@ mod tests {
         let model =
             consumer_model("WITH staged AS (SELECT * FROM shop.core.orders) SELECT id FROM staged");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             diags.iter().any(|d| &*d.code == "E030"),
             "CTE-wrapped consumer must conservatively flag the drop, got: {diags:?}"
@@ -696,7 +702,7 @@ mod tests {
         let config = fixture(dir.path(), &snapshot, &snapshot, Some("*"));
         let model = consumer_model("SELECT id, shipped_at FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(diags.iter().all(|d| &*d.code != "E030"));
     }
 
@@ -751,7 +757,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id, amount FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         let e031: Vec<_> = diags.iter().filter(|d| &*d.code == "E031").collect();
         assert_eq!(e031.len(), 1, "expected one E031, got: {diags:?}");
         assert!(e031[0].message.contains("amount"));
@@ -772,7 +778,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             !diags.iter().any(|d| &*d.code == "E031"),
             "narrowed column not read — expected no E031, got: {diags:?}"
@@ -793,7 +799,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id, email FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         let e032: Vec<_> = diags.iter().filter(|d| &*d.code == "E032").collect();
         assert_eq!(e032.len(), 1, "expected one E032, got: {diags:?}");
         assert!(e032[0].message.contains("email"));
@@ -814,7 +820,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id, email FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             !diags.iter().any(|d| &*d.code == "E032"),
             "loosening nullability is safe — expected no E032, got: {diags:?}"
@@ -836,7 +842,7 @@ mod tests {
         let config = fixture(dir.path(), &baseline, &current, Some("*"));
         let model = consumer_model("SELECT id, amount FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         let w031: Vec<_> = diags.iter().filter(|d| &*d.code == "W031").collect();
         assert_eq!(w031.len(), 1, "expected one W031, got: {diags:?}");
         assert_eq!(w031[0].severity, diagnostic::Severity::Warning);
@@ -851,7 +857,7 @@ mod tests {
 
         // SELECT * consumer: positional projection shifts -> W030 (info).
         let star = consumer_model("SELECT * FROM shop.core.orders");
-        let star_diags = imports_diagnostics(&config, dir.path(), &[star]);
+        let star_diags = imports_diagnostics(&config, dir.path(), &[star], &Default::default());
         let w030: Vec<_> = star_diags.iter().filter(|d| &*d.code == "W030").collect();
         assert_eq!(
             w030.len(),
@@ -862,7 +868,8 @@ mod tests {
 
         // Explicit-column consumer never names the new column -> no W030.
         let explicit = consumer_model("SELECT id, customer_id FROM shop.core.orders");
-        let explicit_diags = imports_diagnostics(&config, dir.path(), &[explicit]);
+        let explicit_diags =
+            imports_diagnostics(&config, dir.path(), &[explicit], &Default::default());
         assert!(
             !explicit_diags.iter().any(|d| &*d.code == "W030"),
             "explicit columns should not get W030, got: {explicit_diags:?}"
@@ -876,7 +883,7 @@ mod tests {
         let config = fixture(dir.path(), &snapshot, &snapshot, Some("deadbeef"));
         let model = consumer_model("SELECT id FROM shop.core.orders");
 
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(
             diags.iter().any(|d| &*d.code == "E033"),
             "expected E033 on pin mismatch, got: {diags:?}"
@@ -897,7 +904,7 @@ mod tests {
             },
         );
         let model = consumer_model("SELECT id FROM shop.core.orders");
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         assert!(diags.iter().any(|d| &*d.code == "W012"));
         assert!(
             diags
@@ -936,7 +943,7 @@ mod tests {
             },
         );
         let model = consumer_model("SELECT id FROM shop.core.orders");
-        let diags = imports_diagnostics(&config, dir.path(), &[model]);
+        let diags = imports_diagnostics(&config, dir.path(), &[model], &Default::default());
         let e034: Vec<_> = diags.iter().filter(|d| &*d.code == "E034").collect();
         assert_eq!(e034.len(), 1, "expected one E034, got: {diags:?}");
         assert_eq!(e034[0].severity, diagnostic::Severity::Error);

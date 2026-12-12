@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **compile, run:** Rocky now reads comments and string literals as the model's target warehouse does (#2693). Before, every model was read with one set of rules, so some SQL was checked as a different query from the one that ran. On DuckDB, `select a /* /* */, b -- */` was read as two columns, but DuckDB nests comments and returns one. Nested comments are now read on DuckDB, Databricks, SQL Server and PostgreSQL. `'it\'s'` is now accepted on Databricks, Snowflake, BigQuery and Redshift. `E'it\'s'` is now accepted on DuckDB, PostgreSQL and Redshift. A model with no known target, or with targets that disagree, is read as before. `--skip-unchanged` and content-addressed reuse now always build a model whose SQL two warehouses would read differently.
+
 ## [1.98.0] — 2026-12-11
 
 ### Changed

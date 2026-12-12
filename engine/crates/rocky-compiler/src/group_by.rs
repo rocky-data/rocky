@@ -52,6 +52,7 @@
 //! - Subqueries are checked as their own scopes. Outer references inside a
 //!   subquery (correlation) are never reported, in either scope.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -59,7 +60,6 @@ use sqlparser::ast::{
     self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Query,
     Select, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor, WindowType,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E044, Severity, W044};
 
@@ -102,8 +102,9 @@ pub(crate) fn check_group_by(
     model_name: &str,
     sql: &str,
     relation_columns: &dyn Fn(&str) -> Option<Vec<String>>,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -1092,7 +1093,7 @@ mod tests {
     }
 
     fn check(sql: &str) -> Vec<Diagnostic> {
-        check_group_by("m", sql, &lookup)
+        check_group_by("m", sql, &lookup, ParseDialect::UNTARGETED)
     }
 
     #[test]
@@ -1128,7 +1129,7 @@ mod tests {
             diags[0].message
         );
         // Another model's E044 is untouched.
-        let mut other = check_group_by("n", sql, &lookup);
+        let mut other = check_group_by("n", sql, &lookup, ParseDialect::UNTARGETED);
         downgrade_for_postgres(&mut other, |m| m == "m");
         assert_eq!(&*other[0].code, E044);
     }
@@ -1254,7 +1255,7 @@ mod tests {
         for sql in VALID {
             // A clean result must come from the check, not a parse failure.
             assert_eq!(
-                Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql).is_ok(),
+                ParseDialect::UNTARGETED.parse(sql).is_ok(),
                 *sql != UNPARSEABLE,
                 "parse outcome for `{sql}`"
             );

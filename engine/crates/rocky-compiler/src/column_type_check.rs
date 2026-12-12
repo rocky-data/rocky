@@ -50,6 +50,8 @@
 //! and `rocky ci` set their own search path before each model, so there the
 //! second only costs an error DuckDB then gives.)
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -59,7 +61,6 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Spanned, Statement, TableAlias, TableFactor, TableWithJoins, Visit,
     Visitor,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E069, E070, SourceSpan, W069, W070};
 use crate::duckdb_signatures::{self, ArgClass};
@@ -85,6 +86,7 @@ pub fn check_column_types(
     seeds: &SeedFunctions,
     target_for: &dyn Fn(&str) -> OperandTarget,
     written_for: Option<OperandDialect>,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     if written_for.is_some_and(|w| w != OperandDialect::DuckDb) {
         return Vec::new();
@@ -100,7 +102,14 @@ pub fn check_column_types(
             OperandTarget::Targets { dialects, .. } if dialects.contains(&OperandDialect::DuckDb)
         );
         if on_duckdb {
-            check_model(model, &sources, registry, seeds, &mut out);
+            check_model(
+                model,
+                &sources,
+                registry,
+                seeds,
+                &mut out,
+                dialects.parse_dialect(&model.config.name),
+            );
         }
     }
     out
@@ -240,9 +249,9 @@ fn check_model(
     registry: &FunctionRegistry,
     seeds: &SeedFunctions,
     out: &mut Vec<Diagnostic>,
+    dialect: ParseDialect,
 ) {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return;
     };
     let [Statement::Query(query)] = statements.as_slice() else {

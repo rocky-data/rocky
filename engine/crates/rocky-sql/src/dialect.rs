@@ -1,13 +1,169 @@
+//! The grammar Rocky parses model SQL with, and the lexer rules that differ
+//! between warehouses.
+//!
+//! Every model parses with one grammar. Three lexer rules change where a
+//! comment or a string ends, so they follow the model's target warehouse
+//! (#2693). Read wrong, SQL can still parse, as a different query:
+//!
+//! ```text
+//! select a /* /* */, b -- */        DuckDB nests comments: one column, a
+//!  from t                           read flat:             two columns, a and b
+//! ```
+
+use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::Dialect;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, Tokenizer};
 
-/// Databricks SQL dialect for sqlparser-rs.
+/// How one warehouse reads comments and string literals.
 ///
-/// Extends the generic dialect with Databricks-specific syntax support
-/// (backtick quoting, SET TAGS, Unity Catalog three-part names).
-#[derive(Debug, Default)]
-pub struct DatabricksDialect;
+/// The default, [`ParseDialect::UNTARGETED`], is for SQL whose warehouse is
+/// not known. The per-warehouse rules live with the warehouse list, in
+/// `rocky_compiler::operand_check::OperandDialect::parse_dialect`.
+///
+/// Always parse through [`ParseDialect::parse`]. It keeps the text of an
+/// escaped literal, which `sqlparser`'s own entry point does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ParseDialect {
+    /// `/* a /* b */ c */` is one comment. Off: it ends at the first `*/`.
+    pub nested_comments: bool,
+    /// `\'` inside a plain `'…'` is a quote. Off: the `\` is an ordinary
+    /// character and the `'` ends the string.
+    pub backslash_escapes: bool,
+    /// `E'…'` is a string whose `\'` is a quote. Off: `E` is a name.
+    pub escape_string_constants: bool,
+}
 
-impl Dialect for DatabricksDialect {
+impl ParseDialect {
+    /// No rule on: comments end at the first `*/` and `\` is an ordinary
+    /// character.
+    pub const UNTARGETED: Self = Self {
+        nested_comments: false,
+        backslash_escapes: false,
+        escape_string_constants: false,
+    };
+
+    /// True when every warehouse reads `sql` the same way: the comments and
+    /// strings end at the same place under every combination of the rules.
+    ///
+    /// For a caller that does not know the warehouse and must not act on a
+    /// wrong reading. SQL that does not parse under one of them is `false`.
+    pub fn reads_alike_everywhere(sql: &str) -> bool {
+        // Without one of these no rule applies. This keeps the usual model at
+        // no extra parse.
+        let may_differ = sql.contains('\\')
+            || sql.matches("/*").nth(1).is_some()
+            || sql.contains("e'")
+            || sql.contains("E'");
+        if !may_differ {
+            return true;
+        }
+        // Printed, because a literal that holds a `\` keeps its source text in
+        // the tree only under `backslash_escapes`. See `parse`.
+        let print = |dialect: Self| {
+            let statements = dialect.parse(sql).ok()?;
+            Some(
+                statements
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let Some(untargeted) = print(Self::UNTARGETED) else {
+            return false;
+        };
+        (1..8u8).all(|rules| {
+            let dialect = Self {
+                nested_comments: rules & 1 != 0,
+                backslash_escapes: rules & 2 != 0,
+                escape_string_constants: rules & 4 != 0,
+            };
+            print(dialect).as_ref() == Some(&untargeted)
+        })
+    }
+
+    /// Parse `sql` into its statements.
+    ///
+    /// With `backslash_escapes` on, a literal that holds a `\` keeps its
+    /// source text: `'it\'s'` has the value `it\'s`, and `'\n'` the two
+    /// characters `\n`. `sqlparser` would decode them and then print the
+    /// decoded text without escaping it again, so SQL that Rocky re-prints
+    /// (`defer`, ephemeral inlining) would change value: `'a\\b'` would come
+    /// back as `'a\b'`, which the warehouse reads as a backspace.
+    ///
+    /// # Errors
+    ///
+    /// [`ParserError`] when the text does not tokenize or parse.
+    pub fn parse(self, sql: &str) -> Result<Vec<Statement>, ParserError> {
+        let grammar = Grammar(self);
+        if !self.backslash_escapes {
+            return Parser::parse_sql(&grammar, sql);
+        }
+        let mut tokens = Tokenizer::new(&grammar, sql)
+            .with_unescape(false)
+            .tokenize_with_location()?;
+        for token in &mut tokens {
+            undouble_quotes(&mut token.token);
+        }
+        Parser::new(&grammar)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    }
+}
+
+/// `with_unescape(false)` also leaves a doubled quote doubled. Undo that
+/// where no backslash is involved, so identifiers and plain literals have the
+/// same value under every [`ParseDialect`].
+fn undouble_quotes(token: &mut Token) {
+    match token {
+        Token::Word(word) => {
+            if let Some(quote) = word.quote_style
+                && word.value.contains(quote)
+            {
+                word.value = word
+                    .value
+                    .replace(&format!("{quote}{quote}"), &quote.to_string());
+            }
+        }
+        Token::SingleQuotedString(text) | Token::NationalStringLiteral(text)
+            if !text.contains('\\') && text.contains('\'') =>
+        {
+            *text = text.replace("''", "'");
+        }
+        _ => {}
+    }
+}
+
+/// The one grammar Rocky parses model SQL with, for every warehouse.
+///
+/// Private, so no caller can hand it to `sqlparser` and skip
+/// [`ParseDialect::parse`].
+#[derive(Debug)]
+struct Grammar(ParseDialect);
+
+impl Dialect for Grammar {
+    fn supports_nested_comments(&self) -> bool {
+        self.0.nested_comments
+    }
+
+    fn supports_string_literal_backslash_escape(&self) -> bool {
+        self.0.backslash_escapes
+    }
+
+    fn supports_string_escape_constant(&self) -> bool {
+        self.0.escape_string_constants
+    }
+
+    /// `sqlparser` accepts an `E'…'` token as an expression only under its own
+    /// PostgreSQL and generic dialects.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        matches!(
+            parser.peek_token_ref().token,
+            Token::EscapedStringLiteral(_)
+        )
+        .then(|| parser.parse_value().map(Expr::Value))
+    }
+
     fn is_identifier_start(&self, ch: char) -> bool {
         ch.is_ascii_alphabetic() || ch == '_'
     }
@@ -44,7 +200,7 @@ impl Dialect for DatabricksDialect {
 
     /// `SELECT * EXCLUDE (a, b)` — DuckDB's and Snowflake's star-exclusion.
     ///
-    /// `parse_sql` uses this one dialect for every target warehouse, so this
+    /// Rocky uses this one grammar for every target warehouse, so this
     /// accepts `EXCLUDE` for a Databricks or BigQuery model too. That is
     /// deliberate (#2618): refusing to parse a DuckDB model refused the whole
     /// project, while a warehouse that lacks the syntax rejects it at run
@@ -147,7 +303,7 @@ mod tests {
 
     #[test]
     fn test_identifier_rules() {
-        let dialect = DatabricksDialect;
+        let dialect = Grammar(ParseDialect::UNTARGETED);
         assert!(dialect.is_identifier_start('a'));
         assert!(dialect.is_identifier_start('_'));
         assert!(!dialect.is_identifier_start('1'));
@@ -155,5 +311,99 @@ mod tests {
         assert!(dialect.is_identifier_part('1'));
         assert!(dialect.is_identifier_part('_'));
         assert!(!dialect.is_identifier_part('-'));
+    }
+
+    const BACKSLASH: ParseDialect = ParseDialect {
+        backslash_escapes: true,
+        ..ParseDialect::UNTARGETED
+    };
+    const NESTED: ParseDialect = ParseDialect {
+        nested_comments: true,
+        ..ParseDialect::UNTARGETED
+    };
+    const ESCAPE_CONSTANT: ParseDialect = ParseDialect {
+        escape_string_constants: true,
+        ..ParseDialect::UNTARGETED
+    };
+
+    /// `sql` parsed as one statement and printed again.
+    fn reprint(dialect: ParseDialect, sql: &str) -> String {
+        let statements = dialect
+            .parse(sql)
+            .unwrap_or_else(|e| panic!("{sql:?} must parse: {e}"));
+        assert_eq!(statements.len(), 1, "{sql:?}");
+        statements[0].to_string()
+    }
+
+    /// #2693: SQL Rocky prints again must mean what the author wrote. Mutation
+    /// that must turn this red: drop `with_unescape(false)`.
+    #[test]
+    fn a_backslash_literal_prints_as_it_was_written() {
+        for sql in [
+            r"SELECT 'it\'s' AS x",
+            r"SELECT 'a\\b' AS x",
+            r"SELECT '\n' AS x",
+            r"SELECT 'a\\''b' AS x",
+            r"SELECT 'x\'''' AS x",
+            r"SELECT '''\\' AS x",
+            r"SELECT 'x\\' AS a, 'y' AS b",
+            r"SELECT N'it\'s' AS x",
+            r"SELECT a FROM t WHERE a LIKE 'x\_%' ESCAPE '\\'",
+        ] {
+            assert_eq!(reprint(BACKSLASH, sql), sql);
+        }
+    }
+
+    /// A literal or identifier with no backslash reads the same under every
+    /// rule set. Mutation that must turn this red: drop `undouble_quotes`.
+    #[test]
+    fn sql_without_a_backslash_parses_the_same_under_every_rule_set() {
+        for sql in [
+            "SELECT 'it''s' AS x, N'it''s' AS y FROM t",
+            "SELECT '''abc''' AS x",
+            "SELECT '' AS x, '''' AS y",
+            "SELECT \"a\"\"b\", `c``d` FROM t",
+            "SELECT a /* one */, b -- two\n FROM t",
+        ] {
+            let plain = ParseDialect::UNTARGETED.parse(sql).expect(sql);
+            for dialect in [BACKSLASH, NESTED, ESCAPE_CONSTANT] {
+                assert_eq!(dialect.parse(sql).expect(sql), plain, "{sql:?} {dialect:?}");
+            }
+        }
+    }
+
+    /// Each rule moves the end of a comment or a string, and only its own.
+    #[test]
+    fn each_rule_changes_only_its_own_form() {
+        let columns = |dialect: ParseDialect, sql: &str| -> Option<usize> {
+            let statements = dialect.parse(sql).ok()?;
+            let Some(Statement::Query(query)) = statements.first() else {
+                return None;
+            };
+            Some(query.body.as_select()?.projection.len())
+        };
+        let nested = "SELECT a /* /* */, b -- */\n FROM t";
+        assert_eq!(columns(NESTED, nested), Some(1));
+        for other in [ParseDialect::UNTARGETED, BACKSLASH, ESCAPE_CONSTANT] {
+            assert_eq!(columns(other, nested), Some(2), "{other:?}");
+        }
+
+        let backslash = r"SELECT 'x\' AS a, b, '' AS c FROM t";
+        assert_eq!(columns(ParseDialect::UNTARGETED, backslash), Some(3));
+        assert_eq!(columns(NESTED, backslash), Some(3));
+        assert_eq!(columns(ESCAPE_CONSTANT, backslash), Some(3));
+        // The string runs on to the next quote, so the rest is unterminated.
+        assert_eq!(columns(BACKSLASH, backslash), None);
+
+        let constant = "SELECT e'\\'' AS q, a FROM t -- '";
+        assert_eq!(columns(ESCAPE_CONSTANT, constant), Some(2));
+        for other in [ParseDialect::UNTARGETED, NESTED, BACKSLASH] {
+            assert_ne!(columns(other, constant), Some(2), "{other:?}");
+        }
+        // A plain string in the same SQL keeps its backslash.
+        assert_eq!(
+            reprint(ESCAPE_CONSTANT, r"SELECT E'it\'s' AS q, 'a\' AS p"),
+            r"SELECT E'it\'s' AS q, 'a\' AS p"
+        );
     }
 }

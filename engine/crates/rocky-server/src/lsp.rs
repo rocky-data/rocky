@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use salsa::Setter;
 use sqlparser::ast::{self, SetExpr, Statement};
-use sqlparser::parser::Parser;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -1687,8 +1686,11 @@ impl RockyLsp {
             SQL_FUNCTIONS.iter().map(|(name, _)| *name).collect();
 
         let mut tokens: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_semantic_tokens_from_query(
@@ -2778,7 +2780,13 @@ impl LanguageServer for RockyLsp {
             }
         } else {
             // For .sql files, extract CTEs as symbols with actual positions
-            let ctes = extract_cte_info(&model.sql);
+            let ctes = extract_cte_info(
+                &model.sql,
+                result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
+            );
             for cte in &ctes {
                 let cte_range = Range::new(
                     Position::new(cte.line.saturating_sub(1) as u32, cte.col as u32),
@@ -2976,6 +2984,7 @@ impl LanguageServer for RockyLsp {
                         &diag.message,
                         model,
                         &result.type_check.typed_models,
+                        rocky_sql::dialect::ParseDialect::UNTARGETED,
                     ) {
                         let mut changes = HashMap::new();
                         changes.insert(uri.clone(), vec![edit]);
@@ -3340,8 +3349,11 @@ impl LanguageServer for RockyLsp {
         let mut hints = Vec::new();
 
         // Parse the SQL to find SELECT column expression positions
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_inlay_hints_from_select(query, typed_cols, &mut hints);
@@ -3552,9 +3564,8 @@ struct CteInfo {
 }
 
 /// Extract CTE names and positions from SQL.
-fn extract_cte_info(sql: &str) -> Vec<CteInfo> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = match Parser::parse_sql(&dialect, sql) {
+fn extract_cte_info(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> Vec<CteInfo> {
+    let stmts = match dialect.parse(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -3870,6 +3881,7 @@ pub(crate) fn build_contract_quickfix(
     message: &str,
     model: &rocky_core::models::Model,
     typed_models: &indexmap::IndexMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> Option<(TextEdit, String)> {
     // 1. `.rocky` DSL files use a different syntax — skip.
     // `extension()`, not `ends_with`: on a `Path` the latter compares whole
@@ -3915,8 +3927,7 @@ pub(crate) fn build_contract_quickfix(
 
     // 4. Parse the model SQL and locate a single top-level SELECT with a
     //    non-wildcard projection.
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = Parser::parse_sql(&dialect, &model.sql).ok()?;
+    let stmts = dialect.parse(&model.sql).ok()?;
     if stmts.len() != 1 {
         return None;
     }
@@ -9565,9 +9576,14 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models)
-                .expect("E010 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix(
+            "E010",
+            &msg,
+            model,
+            &result.type_check.typed_models,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("E010 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Add required column 'email' to projection");
@@ -9595,9 +9611,14 @@ adapter = "db"
 
         let msg = diag_message(&result, "E013");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E013", &msg, model, &result.type_check.typed_models)
-                .expect("E013 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix(
+            "E013",
+            &msg,
+            model,
+            &result.type_check.typed_models,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("E013 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Restore protected column 'email'");
@@ -9612,8 +9633,14 @@ adapter = "db"
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models,)
-                .is_none(),
+            build_contract_quickfix(
+                "E010",
+                &msg,
+                model,
+                &result.type_check.typed_models,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_none(),
             "must not offer a fix when the column does not exist upstream"
         );
     }
@@ -9668,7 +9695,14 @@ adapter = "db"
 
         let msg = "required column 'email' missing from model output";
         assert!(
-            build_contract_quickfix("E010", msg, &model, &typed_models).is_none(),
+            build_contract_quickfix(
+                "E010",
+                msg,
+                &model,
+                &typed_models,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_none(),
             "must skip `.rocky` DSL files"
         );
     }
@@ -9736,7 +9770,14 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", msg, model, &result.type_check.typed_models,).is_none(),
+            build_contract_quickfix(
+                "E010",
+                msg,
+                model,
+                &result.type_check.typed_models,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_none(),
             "must skip when the projection is a wildcard"
         );
     }
@@ -9870,6 +9911,7 @@ adapter = "db"
                 "required column 'email' missing from model output",
                 &model,
                 &typed,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_none(),
             "a .rocky model must take the DSL auto-fix path even when its body \
@@ -9890,6 +9932,7 @@ adapter = "db"
                 "required column 'email' missing from model output",
                 &sql_model,
                 &typed,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_some(),
             "precondition: this input yields a quick-fix on a .sql model, so \
