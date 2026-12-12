@@ -421,8 +421,7 @@ mod tests {
         }
     }
 
-    /// The form of an ordinary quoted text is the text as written, so hashes
-    /// stored before #3010 still match.
+    /// The form of an ordinary quoted text is the text as written.
     #[test]
     fn a_doubled_quote_is_kept_as_written() {
         let sql = r#"SELECT 'it''s' AS "say ""hi""" FROM t"#;
