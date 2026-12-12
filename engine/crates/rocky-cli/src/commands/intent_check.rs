@@ -1127,6 +1127,28 @@ mod tests {
             .expect("the table must survive");
     }
 
+    /// DuckDB nests comments, so the quote below is inside a comment and the
+    /// `;` ends a statement. Read without nesting, the quote hides the `;`.
+    /// Mutation that must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `has_statement_separator` in `static_verdict`.
+    #[tokio::test]
+    async fn a_nested_comment_does_not_hide_a_second_statement() {
+        let adapter = seeded().await;
+        let head = "SELECT id FROM t /* /* */ ' */ ; DROP TABLE t --'";
+        let v = check_one(&adapter, "duckdb", candidate("SELECT id FROM t", head)).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("more than one statement")),
+            "the guard, not a failed build, must refuse it: {v:?}"
+        );
+        adapter
+            .execute_query("SELECT count(*) FROM t")
+            .await
+            .expect("the table must survive");
+    }
+
     /// A quote inside a dollar-quoted string must not hide a second
     /// statement. A `COPY ... TO` outside the transaction would otherwise
     /// write a file that ROLLBACK cannot undo.

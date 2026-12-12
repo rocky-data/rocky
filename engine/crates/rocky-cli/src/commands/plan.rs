@@ -7862,6 +7862,42 @@ mod warehouse_reading_tests {
         assert!(verdict.is_some());
     }
 
+    /// #3011: the base types a `CAST` as HEAD does, so a real narrowing is
+    /// breaking and an unchanged cast is no finding. Mutation that must turn
+    /// this red: compile the base with default dialects in
+    /// `compute_semantic_verdict`.
+    #[test]
+    fn plan_semantic_verdict_types_a_cast_alike_on_both_sides() {
+        use rocky_core::breaking_change::{BreakingChange, BreakingSeverity};
+
+        let fx = narrowed_cast_fixture();
+        let verdict = in_dir(fx.dir.path(), || {
+            super::compute_semantic_verdict(&fx.config, &fx.models, "HEAD", &fx.state)
+        })
+        .expect("verdict");
+        // The edit itself is reported as a changed SQL body, for `narrowed`
+        // only. Every other finding comes from the types.
+        let typed: Vec<_> = verdict
+            .findings
+            .iter()
+            .filter(|f| !matches!(f.change, BreakingChange::SqlBodyChanged { .. }))
+            .collect();
+        assert!(
+            matches!(
+                typed.as_slice(),
+                [finding]
+                    if finding.severity == BreakingSeverity::Breaking
+                        && matches!(
+                            &finding.change,
+                            BreakingChange::ColumnTypeChanged { model, .. }
+                                if model.ends_with("narrowed")
+                        )
+            ),
+            "{:?}",
+            verdict.findings
+        );
+    }
+
     /// Mutation that must turn this red: build the embedded scope with
     /// default dialects, or compile the base with them.
     #[test]

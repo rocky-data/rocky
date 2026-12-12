@@ -71,6 +71,42 @@ pub(crate) fn fixture() -> Fixture {
 /// The fixture as one commit, then `down` gains a column in the working tree.
 pub(crate) fn committed_fixture() -> Fixture {
     let fixture = fixture();
+    commit(&fixture);
+    std::fs::write(
+        fixture.models.join("down.sql"),
+        "SELECT id, 2 AS extra FROM /* /* */ -- */ up\n",
+    )
+    .unwrap();
+    fixture
+}
+
+/// The fixture with two more models that cast `up.id`, as one commit. Then
+/// `narrowed` goes from `BIGINT` to `INT` and `unchanged` stays as it is.
+/// `down` is plain SQL here, so a base read with default dialects still
+/// compiles and the types are what differ.
+pub(crate) fn narrowed_cast_fixture() -> Fixture {
+    let fixture = fixture();
+    write_model(&fixture.models, "down", "SELECT id FROM up\n");
+    write_model(
+        &fixture.models,
+        "narrowed",
+        "SELECT CAST(id AS BIGINT) AS id FROM up\n",
+    );
+    write_model(
+        &fixture.models,
+        "unchanged",
+        "SELECT CAST(id AS INT) AS id FROM up\n",
+    );
+    commit(&fixture);
+    std::fs::write(
+        fixture.models.join("narrowed.sql"),
+        "SELECT CAST(id AS INT) AS id FROM up\n",
+    )
+    .unwrap();
+    fixture
+}
+
+fn commit(fixture: &Fixture) {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)
@@ -89,12 +125,6 @@ pub(crate) fn committed_fixture() -> Fixture {
     git(&["config", "commit.gpgsign", "false"]);
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "base"]);
-    std::fs::write(
-        fixture.models.join("down.sql"),
-        "SELECT id, 2 AS extra FROM /* /* */ -- */ up\n",
-    )
-    .unwrap();
-    fixture
 }
 
 /// Cwd is process-wide, and some gates run git from it, so a test that moves

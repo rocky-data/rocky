@@ -917,6 +917,32 @@ type = "some-future-warehouse"
         }
     }
 
+    /// DuckDB nests comments, so the quote below is inside a comment and the
+    /// `;` ends a statement. Read without nesting, the quote hides the `;`.
+    /// Mutation that must turn this red: check with `ParseDialect::UNTARGETED`
+    /// in `compute_estimate_as`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_estimate_gate_reads_nested_comments_as_duckdb_does() {
+        let project = OneModel::new(
+            "SELECT v FROM victim /* /* */ ' */ ; DROP TABLE victim --'",
+            "type = \"full_refresh\"",
+        )
+        .await;
+        let report = project.estimate().await;
+        assert!(report.output.explain_failed.is_empty(), "{report:?}");
+        assert_eq!(report.output.skipped.len(), 1, "{report:?}");
+        assert!(
+            report.output.skipped[0].reason.contains("statement"),
+            "{report:?}"
+        );
+        project
+            .adapter()
+            .execute_query("SELECT count(*) FROM victim")
+            .await
+            .expect("the table must survive");
+    }
+
     /// The guard does not turn ordinary models into skips.
     #[cfg(feature = "duckdb")]
     #[tokio::test]

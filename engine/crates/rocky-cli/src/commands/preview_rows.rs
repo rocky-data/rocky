@@ -1052,6 +1052,53 @@ mod tests {
         assert!(result.is_err(), "the selection is refused: {result:?}");
     }
 
+    /// DuckDB nests comments, so `SELECT 1 AS a` is inside a comment here and
+    /// the selection is a `DELETE`. The gate must read it that way. Mutation
+    /// that must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `is_single_select` for a selection in `prepare_preview`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_selection_gate_reads_nested_comments_as_duckdb_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n",
+                dir.path().join("p.duckdb").display()
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("m.sql"), "SELECT 1 AS a\n").unwrap();
+        std::fs::write(
+            models.join("m.toml"),
+            "name = \"m\"\n[target]\ncatalog = \"p\"\nschema = \"main\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        let selection = dir.path().join("selection.sql");
+        std::fs::write(&selection, "/* /* */ SELECT 1 AS a -- */ DELETE FROM m").unwrap();
+
+        let failure = compute_preview_rows(
+            &config,
+            "m",
+            None,
+            10,
+            true,
+            None,
+            &models,
+            Some(&selection),
+            None,
+        )
+        .await
+        .expect_err("the selection is refused");
+
+        assert_eq!(failure.kind, "unsupported_model_kind", "{failure:?}");
+    }
+
     /// A nested block comment hides a quote from T-SQL but opens a string for
     /// the parser, so a second statement needs no `;` at all.
     #[test]
