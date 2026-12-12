@@ -16143,6 +16143,8 @@ async fn execute_models_phase(
                                 model: name.to_string(),
                                 decision: crate::output::ModelDecision::Skip,
                                 reason: reason.message().to_string(),
+                                reason_code: reason.as_str(),
+                                reused_from_run_id: None,
                             });
                         info!(
                             model = name.as_str(),
@@ -16167,6 +16169,8 @@ async fn execute_models_phase(
                                     model: name.to_string(),
                                     decision: crate::output::ModelDecision::Build,
                                     reason: reason.message().to_string(),
+                                    reason_code: reason.as_str(),
+                                    reused_from_run_id: None,
                                 });
                         }
                         to_build.push((idx, name, model, Some(skip_state)));
@@ -16558,6 +16562,8 @@ async fn execute_models_phase(
                             model: model_name.to_string(),
                             decision: crate::output::ModelDecision::Skip,
                             reason: super::column_skip::SKIP_MESSAGE.to_string(),
+                            reason_code: crate::output::decision_code::CONSUMED_COLUMNS_UNCHANGED,
+                            reused_from_run_id: None,
                         });
                     let target_full = format!(
                         "{}.{}.{}",
@@ -16820,21 +16826,29 @@ async fn execute_models_phase(
                         // the skip gate is active or `[reuse]` is enabled so a
                         // default run's output stays byte-identical.
                         if gate.config().is_active() || reuse_enabled {
-                            let (decision, reason) = match &summary.reused_from {
+                            let (decision, reason, reason_code, reused_from_run_id) = match &summary
+                                .reused_from
+                            {
                                 Some(reuse) => (
                                     crate::output::ModelDecision::Reused,
                                     format!(
                                         "reused prior run {}'s bytes ({} proof)",
                                         reuse.reused_run_id, reuse.proof_class
                                     ),
+                                    crate::output::decision_code::REUSED_PRIOR_BYTES,
+                                    Some(reuse.reused_run_id.clone()),
                                 ),
                                 None if reuse_enabled => (
                                     crate::output::ModelDecision::Build,
                                     "content-addressed: no reusable prior run; built".to_string(),
+                                    crate::output::decision_code::NO_REUSABLE_RUN,
+                                    None,
                                 ),
                                 None => (
                                     crate::output::ModelDecision::Build,
                                     "content-addressed: built".to_string(),
+                                    crate::output::decision_code::CONTENT_ADDRESSED,
+                                    None,
                                 ),
                             };
                             output
@@ -16843,6 +16857,8 @@ async fn execute_models_phase(
                                     model: model_name.to_string(),
                                     decision,
                                     reason,
+                                    reason_code,
+                                    reused_from_run_id,
                                 });
                         }
                         info!(
@@ -17152,6 +17168,8 @@ async fn execute_models_phase(
                             model: model_name.to_string(),
                             decision: crate::output::ModelDecision::Build,
                             reason: "time_interval: built (not skip-eligible)".to_string(),
+                            reason_code: crate::output::decision_code::TIME_INTERVAL,
+                            reused_from_run_id: None,
                         });
                 }
                 if let (Some(reg), Some(pipe)) = (hook_registry, pipeline_name) {
@@ -47109,6 +47127,24 @@ auto_create_schemas = true
             )),
             "first build must report the no-prior-baseline reason"
         );
+        // Both decisions are stored on the run record, as codes (#2759).
+        let stored = |run_id: &str| {
+            let run = state.get_run(run_id).unwrap().expect("run recorded");
+            let decisions: Vec<(String, String, String)> = run
+                .model_decisions
+                .into_iter()
+                .map(|d| (d.model_name, d.decision, d.reason_code))
+                .collect();
+            (decisions, run.models_executed.len())
+        };
+        let row = |decision: &str, code: &str| {
+            vec![("agg".to_string(), decision.to_string(), code.to_string())]
+        };
+        assert_eq!(stored("run-1"), (row("build", "no_prior_build"), 1));
+        // The skip adds no `models_executed` entry, so the gate's baseline
+        // stays the build of run-1.
+        assert_eq!(stored("run-2"), (row("skip", "skipped_unchanged"), 0));
+
         // A default (gate-off) run surfaces NO decisions — byte-identical.
         let tmp_off = tempfile::TempDir::new().unwrap();
         let db_off = tmp_off.path().join("off.duckdb");
@@ -47893,6 +47929,7 @@ auto_create_schemas = true
         // older success (run-1) still carries a matching hash.
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000 + 120, 0).unwrap();
         let failed = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-2-failed".to_string(),
             started_at: now,
             finished_at: now,
@@ -51313,6 +51350,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
             finished_at: now,
@@ -51528,6 +51566,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let base_run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-prior".to_string(),
             started_at: now,
             finished_at: now,
@@ -51791,6 +51830,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
             finished_at: now,
@@ -52823,6 +52863,7 @@ auto_create_schemas = true
                 wait_for_upstream_ms: None,
             };
             let run = rocky_core::state::RunRecord {
+                model_decisions: Vec::new(),
                 run_id: "run-1".to_string(),
                 started_at: now,
                 finished_at: now,
@@ -53144,6 +53185,7 @@ auto_create_schemas = true
             };
             store
                 .record_run(&rocky_core::state::RunRecord {
+                    model_decisions: Vec::new(),
                     run_id: "run-live-1".to_string(),
                     started_at: now,
                     finished_at: now,

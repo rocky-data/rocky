@@ -57,6 +57,10 @@ export interface RunHistoryRecord {
    */
   idempotency_key?: string | null;
   /**
+   * The skip, build and reuse decisions this run recorded. Omitted when none were recorded: the run had neither `--skip-unchanged` nor `[reuse]` on, or an older engine wrote it. Never read an absent list as "nothing was skipped". Not audit-gated.
+   */
+  model_decisions?: RunModelDecisionRecord[];
+  /**
    * Per-model execution details for this run.
    */
   models: RunModelRecord[];
@@ -101,6 +105,30 @@ export interface RunHistoryRecord {
    * Resolved caller identity (Unix `$USER` / Windows `$USERNAME`). `None` in CI / container contexts where no human caller is discernible.
    */
   triggering_identity?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * One persisted skip, build or reuse decision in `rocky history`.
+ *
+ * The values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.
+ */
+export interface RunModelDecisionRecord {
+  /**
+   * `build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.
+   */
+  decision: string;
+  /**
+   * The model's name.
+   */
+  model_name: string;
+  /**
+   * Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.
+   */
+  reason_code: string;
+  /**
+   * The prior run a `reused` model points to.
+   */
+  reused_from_run_id?: string | null;
   [k: string]: unknown;
 }
 /**

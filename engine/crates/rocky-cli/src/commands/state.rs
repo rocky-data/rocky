@@ -1002,6 +1002,7 @@ mod retention_sweep_config_tests {
     fn aged_run(id: &str, days_old: i64) -> RunRecord {
         let at = chrono::Utc::now() - chrono::Duration::days(days_old);
         RunRecord {
+            model_decisions: Vec::new(),
             check_gate_failed: false,
             verify_after_failed: false,
             run_id: id.to_string(),

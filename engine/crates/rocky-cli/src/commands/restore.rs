@@ -1822,6 +1822,7 @@ mod tests {
             let now = Utc::now();
             store
                 .record_run(&RunRecord {
+                    model_decisions: Vec::new(),
                     run_id: run_id.to_string(),
                     started_at: now,
                     finished_at: now,
@@ -3193,6 +3194,7 @@ mod tests {
                 let now = Utc::now();
                 store
                     .record_run(&RunRecord {
+                        model_decisions: Vec::new(),
                         run_id: run_id.to_string(),
                         started_at: now,
                         finished_at: now,

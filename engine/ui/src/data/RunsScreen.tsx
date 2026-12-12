@@ -38,6 +38,28 @@ const BUCKET_TONE: Record<RunBucket, DataTone> = {
   other: "none",
 };
 
+/** The engine's decision reason codes, in words. An unknown code is shown as it is. */
+const REASON_WORDS: Record<string, string> = {
+  skipped_unchanged: "logic and upstream data unchanged since the last build",
+  consumed_columns_unchanged: "the columns it reads are unchanged since the last build",
+  reused_prior_bytes: "pointed at a prior run's files",
+  not_eligible: "not eligible for a skip",
+  upstreams_not_enumerable: "its upstreams could not all be listed",
+  no_state_store: "no state store to compare against",
+  no_prior_build: "no prior successful build",
+  last_build_not_success: "the last build did not succeed",
+  no_logic_key: "no comparable logic key",
+  logic_changed: "its logic changed",
+  upstream_changed: "upstream data may have changed",
+  target_not_found: "its target table was missing or unreadable",
+  no_reusable_run: "no prior run's files could be reused",
+  content_addressed: "content-addressed write",
+  time_interval: "time-interval models are never skipped",
+};
+
+/** Skips and reuses first: they are what a build-everything run does not have. */
+const DECISION_ORDER: Record<string, number> = { skip: 0, reused: 1, build: 2 };
+
 const NO_PIPELINE = "this run recorded no pipeline: a model-only or backfill run";
 
 /** Newest first, whatever order the route used. */
@@ -350,6 +372,8 @@ function RunPanel({ run, now, onClose }: { run: RunHistoryRecord; now?: number; 
         )}
       </section>
 
+      <Decisions run={run} />
+
       <div className="space-y-1">
         <p className="text-xs text-muted">Run this pipeline again from a terminal:</p>
         {"reason" in command ? (
@@ -361,5 +385,42 @@ function RunPanel({ run, now, onClose }: { run: RunHistoryRecord; now?: number; 
         )}
       </div>
     </aside>
+  );
+}
+
+/**
+ * What the run decided per model: skip, reuse or build, and why. A decision
+ * is not an outcome: the models list above says what was built.
+ */
+function Decisions({ run }: { run: RunHistoryRecord }) {
+  const decisions = [...(run.model_decisions ?? [])].sort(
+    (a, b) => (DECISION_ORDER[a.decision] ?? 3) - (DECISION_ORDER[b.decision] ?? 3),
+  );
+  return (
+    <section aria-label="Skip and reuse decisions" className="space-y-2">
+      <h4 className="text-sm font-semibold text-ink">Skip and reuse decisions</h4>
+      {decisions.length === 0 ? (
+        <p className="text-sm text-ink-2">
+          None recorded. The run had neither --skip-unchanged nor [reuse] on, or an older engine wrote it.
+        </p>
+      ) : (
+        <ul className="divide-y divide-divider text-sm">
+          {decisions.map((d, index) => (
+            <li key={`${d.model_name}-${index}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
+              <span className="font-mono text-xs text-ink">{d.model_name}</span>
+              <span className="rounded-chip border border-line px-1.5 py-0.5 text-xs font-medium text-ink-2">
+                {d.decision}
+              </span>
+              <span className="text-xs text-muted">{REASON_WORDS[d.reason_code] ?? d.reason_code}</span>
+              {d.reused_from_run_id && (
+                <span className="text-xs text-muted">
+                  from <CustodyLink subject={d.reused_from_run_id} clip />
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

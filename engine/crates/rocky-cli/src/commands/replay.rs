@@ -2368,6 +2368,7 @@ mod tests {
             })
             .collect();
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: now,
             finished_at: now,
@@ -3301,6 +3302,7 @@ mod tests {
                 .unwrap();
             let now = chrono::Utc::now();
             let record = RunRecord {
+                model_decisions: Vec::new(),
                 run_id: run_id.to_string(),
                 started_at: now,
                 finished_at: now,

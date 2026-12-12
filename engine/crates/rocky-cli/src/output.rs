@@ -2103,6 +2103,28 @@ pub enum ModelDecision {
     Reused,
 }
 
+impl ModelDecision {
+    /// The token persisted on the run record. The same as the JSON form.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ModelDecision::Build => "build",
+            ModelDecision::Skip => "skip",
+            ModelDecision::Reused => "reused",
+        }
+    }
+}
+
+/// Persisted reason codes for decisions taken outside the skip gate. The gate's
+/// own codes are [`crate::commands::skip_gate::GateReason::as_str`]. Stored in
+/// the state store: never rename one.
+pub(crate) mod decision_code {
+    pub(crate) const CONSUMED_COLUMNS_UNCHANGED: &str = "consumed_columns_unchanged";
+    pub(crate) const REUSED_PRIOR_BYTES: &str = "reused_prior_bytes";
+    pub(crate) const NO_REUSABLE_RUN: &str = "no_reusable_run";
+    pub(crate) const CONTENT_ADDRESSED: &str = "content_addressed";
+    pub(crate) const TIME_INTERVAL: &str = "time_interval";
+}
+
 /// One per-model decision entry on [`RunOutput::model_decisions`].
 ///
 /// Surfaces the skip/build/reuse verdict the engine reached for a single
@@ -2121,6 +2143,13 @@ pub struct ModelDecisionOutput {
     /// "not skip-eligible", "upstream data may have changed", "reused prior
     /// run's bytes (strong proof)").
     pub reason: String,
+    /// Stable token for [`Self::reason`], persisted on the run record (#2759).
+    /// Not part of this payload.
+    #[serde(skip)]
+    pub reason_code: &'static str,
+    /// The prior run a `reused` model points to. Persisted, not in this payload.
+    #[serde(skip)]
+    pub reused_from_run_id: Option<String>,
 }
 
 /// What happened to one model in a transformation run.
@@ -3925,6 +3954,29 @@ pub struct RollingDimension {
     pub latest_z_score: Option<f64>,
 }
 
+/// One persisted skip, build or reuse decision in `rocky history`.
+///
+/// The values are strings, not enums: a newer engine can add a code without
+/// breaking a consumer generated from this schema.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunModelDecisionRecord {
+    /// The model's name.
+    pub model_name: String,
+    /// `build`, `skip` or `reused`. The decision, not proof the model was
+    /// built: `models` carries the outcomes.
+    pub decision: String,
+    /// Stable token naming why: `skipped_unchanged`,
+    /// `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`,
+    /// `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`,
+    /// `last_build_not_success`, `no_logic_key`, `logic_changed`,
+    /// `upstream_changed`, `target_not_found`, `no_reusable_run`,
+    /// `content_addressed` or `time_interval`.
+    pub reason_code: String,
+    /// The prior run a `reused` model points to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
+}
+
 /// One run from the state store, mirroring `rocky_core::state::RunRecord`
 /// with serializable field types (no enums or non-JSON-friendly Rust types).
 ///
@@ -3970,6 +4022,12 @@ pub struct RunHistoryRecord {
     /// on production count only `production` runs.
     #[serde(default)]
     pub run_scope: RunScopeKind,
+    /// The skip, build and reuse decisions this run recorded. Omitted when
+    /// none were recorded: the run had neither `--skip-unchanged` nor
+    /// `[reuse]` on, or an older engine wrote it. Never read an absent list
+    /// as "nothing was skipped". Not audit-gated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_decisions: Vec<RunModelDecisionRecord>,
 
     // --- Governance audit trail (populated only with `--audit`) ---
     /// Resolved caller identity (Unix `$USER` / Windows `$USERNAME`).
@@ -7619,6 +7677,16 @@ impl RunOutput {
                 .collect(),
             output_volumes,
             hold: self.hold.clone(),
+            model_decisions: self
+                .model_decisions
+                .iter()
+                .map(|d| rocky_core::state::ModelDecisionRecord {
+                    model_name: d.model.clone(),
+                    decision: d.decision.as_str().to_string(),
+                    reason_code: d.reason_code.to_string(),
+                    reused_from_run_id: d.reused_from_run_id.clone(),
+                })
+                .collect(),
         }
     }
 

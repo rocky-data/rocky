@@ -110,6 +110,39 @@ describe("RunsScreen", () => {
     expect(within(panel).getByRole("img", { name: /no row count/ })).toBeInTheDocument();
   });
 
+  it("shows a run's skip and reuse decisions, an unknown code as it is", async () => {
+    const output: HistoryOutput = {
+      ...HISTORY,
+      runs: [
+        run({
+          run_id: "run-d",
+          model_decisions: [
+            { model_name: "built", decision: "build", reason_code: "logic_changed" },
+            { model_name: "kept", decision: "skip", reason_code: "skipped_unchanged" },
+            { model_name: "pointed", decision: "reused", reason_code: "a_later_code", reused_from_run_id: "run-0" },
+          ],
+        }),
+      ],
+    };
+    render(<RunsScreen load={async () => output} now={NOW} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open run run-d" }));
+    const section = screen.getByRole("region", { name: "Skip and reuse decisions" });
+    const items = within(section).getAllByRole("listitem");
+    expect(items.map((li) => li.textContent)).toEqual([
+      "keptskiplogic and upstream data unchanged since the last build",
+      expect.stringContaining("pointedreuseda_later_code"),
+      "builtbuildits logic changed",
+    ]);
+    expect(within(items[1]).getByRole("link", { name: "run-0" })).toHaveAttribute("href", "/ui/governor/custody/run-0");
+  });
+
+  it("says no decision was recorded, never that nothing was skipped", async () => {
+    render(<RunsScreen load={async () => HISTORY} now={NOW} />);
+    await screen.findByRole("table", { name: "Runs" });
+    fireEvent.click(screen.getByRole("button", { name: "Open run run-20261125-220222-352" }));
+    expect(screen.getByRole("region", { name: "Skip and reuse decisions" })).toHaveTextContent("None recorded.");
+  });
+
   it("offers no command for a run that recorded no pipeline", async () => {
     render(<RunsScreen load={async () => HISTORY} now={NOW} />);
     await screen.findByRole("table", { name: "Runs" });

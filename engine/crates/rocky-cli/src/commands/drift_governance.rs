@@ -1045,6 +1045,7 @@ mod tests {
 
     fn run_with_checks(run_id: &str, checks: &[(&str, bool)]) -> rocky_core::state::RunRecord {
         rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: chrono::Utc::now(),
             finished_at: chrono::Utc::now(),

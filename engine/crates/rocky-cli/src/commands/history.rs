@@ -87,6 +87,16 @@ fn record_to_history(run: &RunRecord, audit: bool) -> RunHistoryRecord {
         // require `--audit` to appear.
         rocky_branch: run.rocky_branch.clone(),
         run_scope: crate::output::RunScopeKind::of(run),
+        model_decisions: run
+            .model_decisions
+            .iter()
+            .map(|d| crate::output::RunModelDecisionRecord {
+                model_name: d.model_name.clone(),
+                decision: d.decision.clone(),
+                reason_code: d.reason_code.clone(),
+                reused_from_run_id: d.reused_from_run_id.clone(),
+            })
+            .collect(),
         triggering_identity,
         session_source,
         git_commit,
@@ -822,6 +832,7 @@ mod tests {
 
     fn sample_record() -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-abc-001".to_string(),
             started_at: Utc::now(),
             finished_at: Utc::now() + chrono::Duration::seconds(30),
@@ -953,6 +964,32 @@ mod tests {
 
     /// #2201: every recorded scope surfaces in `rocky history`, and a record
     /// written before runs carried a scope reads as `unrecorded`.
+    /// Stored decisions reach `rocky history` without `--audit`, and a run
+    /// that stored none omits the key.
+    #[test]
+    fn record_to_history_reports_model_decisions() {
+        let mut run = sample_record();
+        let bare = serde_json::to_value(record_to_history(&run, false)).unwrap();
+        assert!(bare.get("model_decisions").is_none(), "{bare}");
+
+        run.model_decisions = vec![rocky_core::state::ModelDecisionRecord {
+            model_name: "orders".to_string(),
+            decision: "reused".to_string(),
+            reason_code: "reused_prior_bytes".to_string(),
+            reused_from_run_id: Some("run-0".to_string()),
+        }];
+        let value = serde_json::to_value(record_to_history(&run, false)).unwrap();
+        assert_eq!(
+            value["model_decisions"],
+            serde_json::json!([{
+                "model_name": "orders",
+                "decision": "reused",
+                "reason_code": "reused_prior_bytes",
+                "reused_from_run_id": "run-0",
+            }])
+        );
+    }
+
     #[test]
     fn record_to_history_reports_every_run_scope() {
         use crate::output::RunScopeKind;
@@ -1038,6 +1075,7 @@ mod tests {
 
     fn run_with(run_id: &str, execs: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
             finished_at: Utc::now() + chrono::Duration::seconds(1),

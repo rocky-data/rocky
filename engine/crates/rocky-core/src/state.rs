@@ -1297,6 +1297,19 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   `test_pre_delivery_timing_model_execution_forward_deserializes_to_none`
 ///   and `test_pre_queued_ms_run_record_forward_deserializes_to_none`.
 ///
+/// - **[`RunRecord::model_decisions`]** (#2759, at v36). The skip, build and
+///   reuse decisions a run reached. Only history readers report it
+///   (`rocky history`, `GET /api/v1/runs`, the UI); no gate or write decision
+///   reads it, so a binary that ignores it acts the same. It is a run-level
+///   list, apart from `models_executed`, which the skip gate reads as its
+///   baseline. It is omitted when empty, so a row without it is
+///   byte-identical to an older row. A row from an older binary reads back
+///   empty, which means "not recorded", never "nothing was skipped". Every
+///   value is a plain string, so a newer code never fails the decode of a row.
+///   **A change that makes a gate read it MUST bump.** Guarded by
+///   `test_pre_model_decisions_run_record_forward_deserializes_empty` and
+///   `test_model_decisions_round_trip_keeps_an_unknown_code`.
+///
 /// - **[`UpstreamSig::change_marker`]** (#2895, at v36). The upstream's
 ///   per-table change marker, read by the `--skip-unchanged` gate as a veto
 ///   only: it can turn a skip into a build, never a build into a skip. A
@@ -4066,6 +4079,23 @@ impl RunTestRecord {
 /// is zero-touch at the storage layer: no in-place migration, no blob
 /// walk. A `test_v5_run_record_forward_deserializes_with_defaults` guard
 /// in this file pins the contract.
+/// One skip, build or reuse decision a run reached for a model.
+///
+/// Reporting-only. Every value is a string, not an enum: a row written by a
+/// newer binary with a new code must still decode on this one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelDecisionRecord {
+    /// The model's name.
+    pub model_name: String,
+    /// `build`, `skip` or `reused`.
+    pub decision: String,
+    /// Stable token naming why, such as `logic_changed`.
+    pub reason_code: String,
+    /// The prior run whose bytes a `reused` model points to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunRecord {
     pub run_id: String,
@@ -4302,6 +4332,14 @@ pub struct RunRecord {
     /// `ledger_record_serialization_pinned` golden stays byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<RunHold>,
+
+    /// The skip, build and reuse decisions this run reached, one per model.
+    /// Empty when the run had neither `--skip-unchanged` nor `[reuse]` on, and
+    /// on records from before the field (#2759). Apart from
+    /// [`Self::models_executed`]: the skip gate reads that list as its
+    /// baseline, and a skipped model did not execute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_decisions: Vec<ModelDecisionRecord>,
 }
 
 /// What kind of governance hold stopped a run.
@@ -12093,6 +12131,7 @@ pub fn run_with_output_versions(
 ) -> RunRecord {
     let now = chrono::Utc::now();
     RunRecord {
+        model_decisions: Vec::new(),
         run_id: run_id.to_string(),
         started_at: now,
         finished_at: now,
@@ -13560,6 +13599,7 @@ mod tests {
     /// field doesn't churn every existing test in this file.
     fn minimal_run_record(run_id: &str, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
             finished_at: Utc::now(),
@@ -15706,6 +15746,36 @@ mod tests {
 
     /// A `RunRecord` written before `queued_ms` existed reads with it `None`;
     /// `None` is omitted on write, and a value round-trips.
+    /// A record from before #2759 reads back with no decisions, and a record
+    /// with none adds no key.
+    #[test]
+    fn test_pre_model_decisions_run_record_forward_deserializes_empty() {
+        let value = serde_json::to_value(minimal_run_record("run-pre-decisions", vec![]))
+            .expect("serialize run record");
+        assert!(
+            !value.as_object().unwrap().contains_key("model_decisions"),
+            "an empty list adds no key"
+        );
+        let record: RunRecord = serde_json::from_value(value)
+            .expect("a pre-model_decisions RunRecord must forward-deserialize");
+        assert!(record.model_decisions.is_empty());
+    }
+
+    /// A code this binary has never heard of must not fail the decode: every
+    /// history reader decodes every row it returns, and one bad row fails all.
+    #[test]
+    fn test_model_decisions_round_trip_keeps_an_unknown_code() {
+        let mut run = minimal_run_record("run-decisions", vec![]);
+        run.model_decisions = vec![ModelDecisionRecord {
+            model_name: "orders".to_string(),
+            decision: "a_later_decision".to_string(),
+            reason_code: "a_later_code".to_string(),
+            reused_from_run_id: None,
+        }];
+        let round: RunRecord = serde_json::from_slice(&serde_json::to_vec(&run).unwrap()).unwrap();
+        assert_eq!(round.model_decisions, run.model_decisions);
+    }
+
     #[test]
     fn test_pre_queued_ms_run_record_forward_deserializes_to_none() {
         let mut value = serde_json::to_value(minimal_run_record("run-pre-queue", vec![]))
