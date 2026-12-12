@@ -2675,11 +2675,20 @@ impl RockyMcpServer {
     /// agent as "no breaking changes" on a gate — fail-open.
     fn compute_breaking_change(&self, base_ref: &str) -> anyhow::Result<BreakingChangeResult> {
         let source_schemas = self.load_source_schemas()?;
+        // Head and base are read alike, as `rocky compile` reads them (#3009).
+        let target_dialects = rocky_compiler::model_targets::target_dialects(
+            rocky_core::config::load_optional_project_config(Some(&self.config_path))
+                .ok()
+                .flatten()
+                .as_ref(),
+            &self.config_path,
+        );
 
         let config = CompilerConfig {
             models_dir: self.models_dir.clone(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
+            target_dialects: target_dialects.clone(),
             ..Default::default()
         };
         let head_compile = match compile::compile(&config) {
@@ -2692,16 +2701,20 @@ impl RockyMcpServer {
             }
         };
 
-        let base_compile =
-            match commands::extract_base_compile(base_ref, &self.models_dir, source_schemas) {
-                Ok(r) => r,
-                Err(reason) => {
-                    return Ok(BreakingChangeResult {
-                        skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
-                        ..Default::default()
-                    });
-                }
-            };
+        let base_compile = match commands::extract_base_compile(
+            base_ref,
+            &self.models_dir,
+            source_schemas,
+            &target_dialects,
+        ) {
+            Ok(r) => r,
+            Err(reason) => {
+                return Ok(BreakingChangeResult {
+                    skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
+                    ..Default::default()
+                });
+            }
+        };
 
         let base_ir = commands::project_ir_from_compile(&base_compile);
         let head_ir = commands::project_ir_from_compile(&head_compile);
@@ -4013,6 +4026,7 @@ impl RockyMcpServer {
             env.as_deref(),
             &adapter_type,
             &mut output,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
         )
         .map_err(|e| ToolError::compile_failed(format!("governance preview failed: {e:#}")))?;
 
@@ -4642,6 +4656,7 @@ impl RockyMcpServer {
             &touched,
             rocky_cli::commands::EmptyTouched::Refuse,
             &self.models_dir,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
             &state_path,
             marker_freezes,
             prior_classifications,
@@ -11965,5 +11980,47 @@ database = ":memory:"
                 "{profile:?} must not introduce itself as the library"
             );
         }
+    }
+}
+
+/// #3009: DuckDB nests comments, so `down` reads `FROM up`.
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::*;
+
+    /// Mutation that must turn this red: drop `target_dialects` from the head
+    /// compile in `compute_breaking_change`.
+    #[test]
+    fn the_breaking_change_tool_reads_as_the_warehouse_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            "[adapter]\ntype = \"duckdb\"\n\n[pipeline.main]\ntype = \"transformation\"\n\n\
+             [pipeline.main.target]\nadapter = \"default\"\n",
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql) in [
+            ("up", "SELECT 1 AS id"),
+            ("down", "SELECT id FROM /* /* */ -- */ up"),
+        ] {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let server = RockyMcpServer::new(config);
+        let result = server
+            .compute_breaking_change("HEAD")
+            .expect("config loads");
+        let skipped = result.skipped_reason.unwrap_or_default();
+        assert!(!skipped.contains("HEAD compile failed"), "{skipped}");
     }
 }

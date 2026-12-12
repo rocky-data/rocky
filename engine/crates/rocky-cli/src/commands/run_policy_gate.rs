@@ -140,6 +140,7 @@ fn pre_run_subjects(
     branch: bool,
 ) -> Result<(BTreeMap<String, PolicyCapability>, EmptyTouched, PathBuf)> {
     let plan = selection_plan(selection);
+    let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
     if !selection.model_only() {
         if let Some((writes, empty_touched)) = modelless_pipeline_writes(cfg, selection.pipeline) {
@@ -162,13 +163,22 @@ fn pre_run_subjects(
                 return Ok((touched, EmptyTouched::NoOp, models_dir));
             }
             // `--all` / `--models`: the model leg runs too.
-            let (models, empty_touched) =
-                selected_models(&models_dir, models_glob.as_deref(), selection);
+            let (models, empty_touched) = selected_models(
+                &models_dir,
+                models_glob.as_deref(),
+                selection,
+                target_dialects,
+            );
             touched.extend(run_subjects(models));
             return Ok((touched, empty_touched, models_dir));
         }
     }
-    let (models, empty_touched) = selected_models(&models_dir, models_glob.as_deref(), selection);
+    let (models, empty_touched) = selected_models(
+        &models_dir,
+        models_glob.as_deref(),
+        selection,
+        target_dialects,
+    );
     Ok((run_subjects(models), empty_touched, models_dir))
 }
 
@@ -178,11 +188,13 @@ fn selected_models(
     models_dir: &Path,
     models_glob: Option<&str>,
     selection: &RunSelection<'_>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> (Vec<String>, EmptyTouched) {
     use rocky_compiler::compile::{self, CompilerConfig};
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         run_vars: selection.run_vars.clone(),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let result = match models_glob {
@@ -339,6 +351,7 @@ pub(crate) async fn gate_pre_run(
         empty_touched,
         &models_dir,
         branch,
+        &super::compile::target_dialects(Some(cfg), config_path),
     )
     .await
 }
@@ -354,6 +367,7 @@ pub(crate) async fn gate_subjects(
     empty_touched: EmptyTouched,
     models_dir: &Path,
     branch: bool,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
     if !gate.applies(cfg) {
         return Ok(());
@@ -369,6 +383,7 @@ pub(crate) async fn gate_subjects(
         touched,
         empty_touched,
         models_dir,
+        target_dialects,
         state_path,
         &marker_freezes,
         None,
@@ -401,6 +416,7 @@ pub(crate) fn enforce_replication_targets(
         return Ok(());
     }
     let touched = run_subjects(targets.iter().cloned());
+    let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let models_dir = resolve_confined_config_models_dir(config_path, Some(cfg))?;
     let models_glob = resolve_config_models_glob(config_path, Some(cfg));
     let plan_id = ledger_id(run_id);
@@ -416,6 +432,7 @@ pub(crate) fn enforce_replication_targets(
         EmptyTouched::Refuse,
         &models_dir,
         models_glob.as_deref(),
+        target_dialects,
         ledger,
         marker_freezes,
         GateSubjects::ReplicationTargets,
@@ -548,6 +565,7 @@ pub(crate) async fn gate_dag<'a>(
             &models_dir,
             // `--dag` refuses `--branch`.
             false,
+            &super::compile::target_dialects(Some(cfg), config_path),
         )
         .await?;
     }
@@ -642,13 +660,13 @@ mod tests {
             run_all: false,
             run_vars: &run_vars,
         };
-        let (models, empty) = selected_models(dir.path(), None, &selection);
+        let (models, empty) = selected_models(dir.path(), None, &selection, &Default::default());
         assert_eq!(
             (models, empty),
             (vec!["good".to_string()], EmptyTouched::NoOp)
         );
         write("bad", "SELECT * EXCLUDE (id FROM nowhere\n");
-        let (models, empty) = selected_models(dir.path(), None, &selection);
+        let (models, empty) = selected_models(dir.path(), None, &selection, &Default::default());
         assert_eq!(
             (models, empty),
             (Vec::<String>::new(), EmptyTouched::Refuse)
@@ -739,5 +757,30 @@ mod tests {
                 "a branch run defers to the in-run gate: {policy}"
             );
         }
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `selected_models`.
+    #[test]
+    fn the_run_gate_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = super::RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: None,
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (touched, _, _) =
+            super::pre_run_subjects(&fx.config(), &fx.config, &selection, false).expect("subjects");
+        assert!(touched.contains_key("down"), "{touched:?}");
     }
 }

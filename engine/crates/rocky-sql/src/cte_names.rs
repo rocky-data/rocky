@@ -38,9 +38,9 @@ use sqlparser::ast::{
     Ident, ObjectName, Query, Statement, TableAlias, TableFactor, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::Dialect;
-use sqlparser::parser::Parser;
 
 use crate::defer::{CteScopeStack, IdentifierCaseRules, RecursiveCteVisibility};
+use crate::dialect::parse_verbatim_with;
 use crate::ephemeral::collect_names;
 use crate::parser::ParseError;
 
@@ -55,7 +55,7 @@ use crate::parser::ParseError;
 ///
 /// [`ParseError`] when `sql` is not exactly one statement in `dialect`.
 pub fn uniquify_cte_names(sql: &str, dialect: &dyn Dialect) -> Result<Option<String>, ParseError> {
-    let mut statements = Parser::parse_sql(dialect, sql)?;
+    let mut statements = parse_verbatim_with(dialect, sql)?;
     match statements.len() {
         0 => return Err(ParseError::EmptyInput),
         1 => {}
@@ -318,5 +318,18 @@ mod tests {
         assert_eq!(uniquify("DELETE FROM t"), None);
         assert!(uniquify_cte_names("SELECT 1; SELECT 2", &MsSqlDialect {}).is_err());
         assert!(uniquify_cte_names("SELECT (", &MsSqlDialect {}).is_err());
+    }
+
+    /// #3017: a renamed statement is printed and run.
+    #[test]
+    fn a_rename_keeps_doubled_quotes() {
+        let out = uniquify(
+            "WITH a AS (WITH f AS (SELECT 'a''''b' AS [x]]]]y]) SELECT * FROM f), \
+             f AS (SELECT * FROM a) SELECT '''''' AS v FROM f",
+        )
+        .expect("renamed");
+        for kept in ["'a''''b'", "[x]]]]y]", "''''''"] {
+            assert!(out.contains(kept), "{out}");
+        }
     }
 }

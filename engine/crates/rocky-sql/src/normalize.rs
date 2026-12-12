@@ -88,7 +88,7 @@ pub fn normalize(sql: &str) -> Option<String> {
     }
     // Quoted text is kept as written. Decoded and printed again, two different
     // literals can come out the same (#3010).
-    let mut statements = ParseDialect::parse_verbatim(sql).ok()?;
+    let mut statements = ParseDialect::UNTARGETED.parse_verbatim(sql).ok()?;
     if statements.len() != 1 {
         return None;
     }
