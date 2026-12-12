@@ -32,6 +32,7 @@
 //! ever skip a LATER, weaker edge: a guess never displaces an exact edge, and
 //! that does not depend on the order model names sort in.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One model's identity for the derivation: its name, its rendered target
@@ -52,6 +53,8 @@ pub struct PhysicalEdgeModel<'a> {
     pub schema: &'a str,
     pub table: &'a str,
     pub sql: &'a str,
+    /// How this model's warehouse reads comments and strings (#2693).
+    pub parse_dialect: ParseDialect,
     /// Whether this model actually writes its configured target. An
     /// ephemeral model (inlined into its consumers, no table created) must never be
     /// indexed as a PRODUCER: its configured target does not exist, so a
@@ -107,10 +110,18 @@ impl<'a> PhysicalEdgeModel<'a> {
             schema: &m.config.target.schema,
             table: &m.config.target.table,
             sql: &m.sql,
+            parse_dialect: ParseDialect::UNTARGETED,
             materializes: !matches!(m.config.strategy, crate::models::StrategyConfig::Ephemeral),
             effective_catalog: None,
             two_part_reads_catalog_table: false,
         }
+    }
+
+    /// Read this model's SQL as its warehouse does. Untargeted by default.
+    #[must_use]
+    pub fn with_parse_dialect(mut self, dialect: ParseDialect) -> Self {
+        self.parse_dialect = dialect;
+        self
     }
 
     /// Record that this model's SQL runs on a warehouse that also reads
@@ -468,7 +479,7 @@ pub fn derive_physical_edges(
     // parser lists twice is reported once.
     let mut reported_unbound: HashSet<(String, String)> = HashSet::new();
     for m in models {
-        let refs = match rocky_sql::lineage::referenced_tables(m.sql) {
+        let refs = match rocky_sql::lineage::referenced_tables_with(m.sql, m.parse_dialect) {
             Ok(refs) => refs,
             Err(_) => {
                 out.unparsed.push(m.name.to_string());
@@ -761,6 +772,7 @@ mod tests {
             schema,
             table,
             sql,
+            parse_dialect: ParseDialect::UNTARGETED,
             materializes: true,
             effective_catalog: None,
             two_part_reads_catalog_table: false,

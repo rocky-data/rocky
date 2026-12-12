@@ -27,13 +27,14 @@
 //! rayon worker with no nested parallelism, and scopes nest as a stack, so a
 //! scope is never observed by another model's inference.
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement, Visit};
-use sqlparser::parser::Parser;
 
 use rocky_core::functions::{FunctionDef, LoadedFunctions, functions_dir_for};
 
@@ -456,8 +457,8 @@ pub fn build_registry(loaded: LoadedFunctions) -> (FunctionRegistry, Vec<Diagnos
         .collect();
     for cand in &mut candidates {
         let body = cand.def.body.clone().unwrap_or_default();
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        match Parser::parse_sql(&dialect, &format!("SELECT {body}")) {
+        // A function is not tied to one model, so no target warehouse is known.
+        match ParseDialect::UNTARGETED.parse(&format!("SELECT {body}")) {
             Ok(stmts) => {
                 let mut calls = BTreeSet::new();
                 let _ = stmts.visit(&mut FunctionCallVisitor(|f: &ast::Function| {
@@ -609,9 +610,8 @@ fn positional_args(func: &ast::Function) -> Option<Vec<&Expr>> {
     }
 }
 
-fn parse_query(sql: &str) -> Option<Vec<Statement>> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    Parser::parse_sql(&dialect, sql).ok()
+fn parse_query(sql: &str, dialect: ParseDialect) -> Option<Vec<Statement>> {
+    dialect.parse(sql).ok()
 }
 
 /// Which project functions each model calls: function name → calling models.
@@ -622,13 +622,18 @@ fn parse_query(sql: &str) -> Option<Vec<Statement>> {
 pub fn function_usage(
     models: &[rocky_core::models::Model],
     registry: &FunctionRegistry,
+    dialects: &TargetDialects,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut usage: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if registry.valid.is_empty() {
         return usage;
     }
     for model in models {
-        for name in model_calls(&model.sql, registry) {
+        for name in model_calls(
+            &model.sql,
+            registry,
+            dialects.parse_dialect(&model.config.name),
+        ) {
             usage
                 .entry(name)
                 .or_default()
@@ -640,12 +645,16 @@ pub fn function_usage(
 
 /// The valid project functions `sql` calls (display names).
 #[must_use]
-pub fn model_calls(sql: &str, registry: &FunctionRegistry) -> BTreeSet<String> {
+pub fn model_calls(
+    sql: &str,
+    registry: &FunctionRegistry,
+    dialect: ParseDialect,
+) -> BTreeSet<String> {
     let mut calls = BTreeSet::new();
     if registry.valid.is_empty() {
         return calls;
     }
-    if let Some(stmts) = parse_query(sql) {
+    if let Some(stmts) = parse_query(sql, dialect) {
         let _ = stmts.visit(&mut FunctionCallVisitor(|f: &ast::Function| {
             if let Some(Resolved::Valid(sig)) = registry.resolve_call(&f.name) {
                 calls.insert(sig.def.name.clone());
@@ -693,13 +702,15 @@ fn mentions_call(sql: &str, name: &str) -> bool {
 pub fn check_model_calls(
     models: &[rocky_core::models::Model],
     registry: &FunctionRegistry,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     if registry.is_empty() {
         return diagnostics;
     }
     for model in models {
-        let Some(stmts) = parse_query(&model.sql) else {
+        let Some(stmts) = parse_query(&model.sql, dialects.parse_dialect(&model.config.name))
+        else {
             continue;
         };
         let model_name = model.config.name.as_str();
@@ -1005,11 +1016,12 @@ pub(crate) fn apply_direct_call_types(
     sql: &str,
     registry: &FunctionRegistry,
     typed_cols: &mut [TypedColumn],
+    dialect: ParseDialect,
 ) {
     if registry.valid.is_empty() {
         return;
     }
-    let Some(stmts) = parse_query(sql) else {
+    let Some(stmts) = parse_query(sql, dialect) else {
         return;
     };
     let Some(Statement::Query(query)) = stmts.first() else {
@@ -1229,7 +1241,7 @@ mod tests {
                 "SELECT elsewhere.unrelated(amount) AS usd FROM raw.orders",
             ),
         ];
-        let diags = check_model_calls(&models, &reg);
+        let diags = check_model_calls(&models, &reg, &TargetDialects::default());
         let by_model = |m: &str| diags.iter().filter(|d| d.model == m).count();
         assert_eq!(by_model("too_many"), 1);
         assert_eq!(by_model("in_where"), 1);
@@ -1238,7 +1250,7 @@ mod tests {
         assert_eq!(by_model("other_schema"), 0);
         assert!(diags.iter().all(|d| &*d.code == E051 && d.is_error()));
 
-        let usage = function_usage(&models, &reg);
+        let usage = function_usage(&models, &reg, &TargetDialects::default());
         assert_eq!(
             usage["cents_to_dollars"],
             ["fine", "in_where", "too_many"]
@@ -1254,23 +1266,52 @@ mod tests {
         d.config.target.schema = Some("util".to_string());
         let (reg, _) = registry(vec![d]);
         assert_eq!(
-            model_calls("SELECT util.f(a) AS b FROM t", &reg).len(),
+            model_calls(
+                "SELECT util.f(a) AS b FROM t",
+                &reg,
+                ParseDialect::UNTARGETED
+            )
+            .len(),
             1,
             "matching schema resolves"
         );
-        assert!(model_calls("SELECT other.f(a) AS b FROM t", &reg).is_empty());
-        assert_eq!(model_calls("SELECT f(a) AS b FROM t", &reg).len(), 1);
-        assert!(model_calls("SELECT cat.other.f(a) AS b FROM t", &reg).is_empty());
+        assert!(
+            model_calls(
+                "SELECT other.f(a) AS b FROM t",
+                &reg,
+                ParseDialect::UNTARGETED
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            model_calls("SELECT f(a) AS b FROM t", &reg, ParseDialect::UNTARGETED).len(),
+            1
+        );
+        assert!(
+            model_calls(
+                "SELECT cat.other.f(a) AS b FROM t",
+                &reg,
+                ParseDialect::UNTARGETED
+            )
+            .is_empty()
+        );
 
         // No declared target: any qualified call is someone else's function,
         // so a different arity there is not this project's E051.
         let (reg, _) = registry(vec![def("mask_email", &[("s", "VARCHAR")], "VARCHAR", "s")]);
-        assert!(model_calls("SELECT governance.mask_email(s, '*') AS m FROM t", &reg).is_empty());
+        assert!(
+            model_calls(
+                "SELECT governance.mask_email(s, '*') AS m FROM t",
+                &reg,
+                ParseDialect::UNTARGETED
+            )
+            .is_empty()
+        );
         let models = vec![model(
             "m",
             "SELECT governance.mask_email(s, '*') AS m FROM t",
         )];
-        assert!(check_model_calls(&models, &reg).is_empty());
+        assert!(check_model_calls(&models, &reg, &TargetDialects::default()).is_empty());
     }
 
     #[test]
@@ -1284,16 +1325,23 @@ mod tests {
                 .any(|d| &*d.code == W051 && d.message.contains("built-in"))
         );
         let models = vec![model("m", "SELECT ROUND(x, 2) AS r FROM t")];
-        assert!(check_model_calls(&models, &reg).is_empty());
+        assert!(check_model_calls(&models, &reg, &TargetDialects::default()).is_empty());
     }
 
     #[test]
     fn unparseable_model_sql_still_records_its_calls() {
         let (reg, _) = registry(vec![def("f", &[("x", "BIGINT")], "BIGINT", "x")]);
         let sql = "SELECT f (x) AS y, [i FOR i IN xs IF ] FROM t WHERE ((";
-        assert!(parse_query(sql).is_none());
-        assert_eq!(model_calls(sql, &reg).len(), 1);
-        assert!(model_calls("SELECT xf(x), f_other(1) FROM ((", &reg).is_empty());
+        assert!(parse_query(sql, ParseDialect::UNTARGETED).is_none());
+        assert_eq!(model_calls(sql, &reg, ParseDialect::UNTARGETED).len(), 1);
+        assert!(
+            model_calls(
+                "SELECT xf(x), f_other(1) FROM ((",
+                &reg,
+                ParseDialect::UNTARGETED
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1326,6 +1374,7 @@ mod tests {
              cents_to_dollars(amount) + 1 AS arith FROM raw.orders",
             &reg,
             &mut cols,
+            ParseDialect::UNTARGETED,
         );
         assert_eq!(cols[0].data_type, RockyType::Float64);
         assert_eq!(cols[1].data_type, RockyType::Float64);

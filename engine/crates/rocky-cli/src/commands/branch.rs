@@ -1680,6 +1680,7 @@ fn production_view_sql(
         &renames,
         rules,
         super::run::dialect_recursive_cte_visibility(dialect),
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
     )?;
     anyhow::ensure!(
         rewritten.ambiguous_refs.is_empty() && rewritten.case_fold_only_refs.is_empty(),
@@ -2431,6 +2432,7 @@ fn evaluate_breaking_change_gate(
 
     let head_compile = {
         let config = CompilerConfig {
+            target_dialects: super::compile::target_dialects_at(config_path),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),

@@ -182,7 +182,11 @@ pub fn list_models_selected(
         return list_models(models_dir, json);
     }
     let models = load_all_models(models_dir)?;
-    let project = crate::selection::project_from_models(models.clone(), &selection.run_vars)?;
+    let project = crate::selection::project_from_models(
+        models.clone(),
+        &selection.run_vars,
+        &super::compile::target_dialects_at(ctx.config_path),
+    )?;
     let selected = crate::selection::resolve(selection, &project, models_dir, ctx)?;
     let models: Vec<_> = models
         .into_iter()

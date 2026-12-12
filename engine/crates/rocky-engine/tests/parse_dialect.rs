@@ -1,0 +1,167 @@
+//! #2693: a model's comments and strings are read as its warehouse reads them.
+//!
+//! The DuckDB cases also run on a live in-process DuckDB, and the compiled
+//! column list must be the one DuckDB returns.
+
+use std::path::Path;
+
+use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
+use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+/// Both queries of the issue.
+const NESTED: &str = "select a /* /* */, b -- */\n from t union all select a from u";
+const ESCAPE_CONSTANT: &str = "select e'\\'' as q, a from t -- '\nunion all select a, b from u";
+const BACKSLASH: &str = r"select 'it\'s' as q, a from raw.t";
+
+fn targets(dialects: &[OperandDialect]) -> TargetDialects {
+    TargetDialects::uniform(OperandTarget::Targets {
+        dialects: dialects.to_vec(),
+        unruled: Vec::new(),
+    })
+}
+
+fn write_model(dir: &Path, name: &str, sql: &str) {
+    std::fs::write(dir.join(format!("{name}.sql")), sql).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.toml")),
+        format!(
+            "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Compile `sql` as model `m`, or the error text of a refusal.
+fn compile_model(sql: &str, target_dialects: TargetDialects) -> Result<CompileResult, String> {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "m", sql);
+    write_model(dir.path(), "t", "select 1 as a, 2 as b");
+    write_model(dir.path(), "u", "select 1 as a, 2 as b");
+    compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects,
+        ..Default::default()
+    })
+    .map_err(|e| format!("{e:#}"))
+}
+
+fn columns(sql: &str, target_dialects: TargetDialects) -> Vec<String> {
+    let result = compile_model(sql, target_dialects).unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+    result.type_check.typed_models["m"]
+        .iter()
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+#[cfg(feature = "duckdb")]
+fn duckdb_columns(sql: &str) -> Vec<String> {
+    let db = rocky_duckdb::DuckDbConnector::in_memory().unwrap();
+    for table in ["t", "u"] {
+        db.execute_sql(&format!("create table {table} as select 1 as a, 2 as b"))
+            .unwrap();
+    }
+    db.execute_sql(sql).unwrap().columns
+}
+
+/// Mutation that must turn this red: give DuckDB no rule in
+/// `OperandDialect::parse_dialect`.
+#[cfg(feature = "duckdb")]
+#[test]
+fn the_compiled_columns_are_the_ones_duckdb_returns() {
+    for (sql, expected) in [
+        (NESTED, &["a"][..]),
+        // The `'` in the line comment does not open a string.
+        ("select e'\\'' as q, a from t -- '", &["q", "a"]),
+        // DuckDB reads a plain `'a\'` as the two characters `a\`.
+        (r"select 'a\' as p, b from t", &["p", "b"]),
+    ] {
+        assert_eq!(duckdb_columns(sql), expected, "DuckDB: {sql:?}");
+        assert_eq!(
+            columns(sql, targets(&[OperandDialect::DuckDb])),
+            expected,
+            "compiled: {sql:?}"
+        );
+    }
+}
+
+/// The second query of the issue: two columns in each branch on DuckDB.
+#[cfg(feature = "duckdb")]
+#[test]
+fn an_escape_string_before_a_union_reads_as_duckdb_reads_it() {
+    let sql = ESCAPE_CONSTANT;
+    assert_eq!(duckdb_columns(sql), ["q", "a"]);
+    let result = compile_model(sql, targets(&[OperandDialect::DuckDb])).unwrap();
+    assert!(
+        result
+            .semantic_graph
+            .models
+            .get("m")
+            .is_some_and(|m| m.columns.len() == 2),
+        "both columns are seen"
+    );
+    let reads = &result
+        .project
+        .dag_nodes
+        .iter()
+        .find(|n| n.name == "m")
+        .unwrap()
+        .depends_on;
+    assert!(reads.contains(&"u".to_string()), "reads `u`: {reads:?}");
+}
+
+/// Controls: the same text on a warehouse that does not nest comments, with no
+/// target, and with two targets that disagree.
+#[test]
+fn a_nested_comment_is_flat_elsewhere() {
+    let sql = "select a /* /* */, b -- */\n from t";
+    for nests in [
+        OperandDialect::DuckDb,
+        OperandDialect::Databricks,
+        OperandDialect::SqlServer,
+        OperandDialect::Postgres,
+    ] {
+        assert_eq!(columns(sql, targets(&[nests])), ["a"], "{nests:?}");
+    }
+    for flat in [
+        OperandDialect::Snowflake,
+        OperandDialect::BigQuery,
+        OperandDialect::Trino,
+        OperandDialect::Redshift,
+    ] {
+        assert_eq!(columns(sql, targets(&[flat])), ["a", "b"], "{flat:?}");
+    }
+    assert_eq!(columns(sql, TargetDialects::default()), ["a", "b"]);
+    let disagree = targets(&[OperandDialect::DuckDb, OperandDialect::Snowflake]);
+    assert_eq!(columns(sql, disagree), ["a", "b"]);
+    let agree = targets(&[OperandDialect::DuckDb, OperandDialect::Postgres]);
+    assert_eq!(columns(sql, agree), ["a"]);
+}
+
+#[test]
+fn an_escaped_quote_compiles_only_where_the_warehouse_escapes_it() {
+    for escapes in [
+        OperandDialect::Databricks,
+        OperandDialect::Snowflake,
+        OperandDialect::BigQuery,
+        OperandDialect::Redshift,
+    ] {
+        assert_eq!(
+            columns(BACKSLASH, targets(&[escapes])),
+            ["q", "a"],
+            "{escapes:?}"
+        );
+    }
+    for plain in [
+        targets(&[OperandDialect::DuckDb]),
+        targets(&[OperandDialect::Trino]),
+        targets(&[OperandDialect::SqlServer]),
+        targets(&[OperandDialect::Postgres]),
+        targets(&[OperandDialect::DuckDb, OperandDialect::Snowflake]),
+        TargetDialects::default(),
+    ] {
+        assert!(
+            compile_model(BACKSLASH, plain.clone()).is_err(),
+            "{plain:?}"
+        );
+    }
+}

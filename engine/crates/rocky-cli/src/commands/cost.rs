@@ -661,6 +661,7 @@ fn declared_children(
         match crate::selection::project_from_models(
             models,
             &rocky_core::run_vars::RunVars::default(),
+            &super::compile::target_dialects(Some(cfg), config_path),
         ) {
             Ok(project) => {
                 for node in &project.dag_nodes {

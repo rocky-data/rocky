@@ -117,11 +117,11 @@
 //!   gets the least severe verdict across the dialects above, and the
 //!   message says ClickHouse has no rules, not that no dialect is configured.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
 use sqlparser::ast::{self, Expr, InTarget, SetExpr, Spanned, Statement, TableFactor};
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E042, E043, SourceSpan, W042, W043};
 use crate::semantic::SemanticGraph;
@@ -172,6 +172,13 @@ impl OperandDialect {
         }
     }
 
+    /// [`Self::parse_dialect`] of the warehouse named by an adapter `type` or
+    /// by a SQL dialect's name. [`ParseDialect::UNTARGETED`] for a warehouse
+    /// this crate has no rules for.
+    pub fn parse_dialect_of(warehouse: &str) -> ParseDialect {
+        Self::from_adapter_type(warehouse).map_or(ParseDialect::UNTARGETED, Self::parse_dialect)
+    }
+
     /// The display name used in diagnostics.
     pub fn name(self) -> &'static str {
         match self {
@@ -183,6 +190,43 @@ impl OperandDialect {
             Self::SqlServer => "SQL Server",
             Self::Postgres => "PostgreSQL",
             Self::Redshift => "Redshift",
+        }
+    }
+
+    /// How this warehouse reads comments and string literals (#2693).
+    ///
+    /// | Warehouse | Nested comments | `\'` in `'…'` | `E'…'` | Source |
+    /// |---|---|---|---|---|
+    /// | DuckDB | yes | no | yes | run on DuckDB 2.0; the string literal docs |
+    /// | Snowflake | no | yes | no | run on Snowflake (`count_statements`); the string docs |
+    /// | Databricks | yes | yes | no | the comments and `STRING` docs |
+    /// | BigQuery | no | yes | no | the lexical structure docs |
+    /// | Trino | no | no | no | the `SqlBase.g4` lexer rules |
+    /// | SQL Server | yes | no | no | the block comment and constants docs |
+    /// | PostgreSQL | yes | no | yes | the lexical structure docs |
+    /// | Redshift | not known: no | yes | yes | see below |
+    ///
+    /// PostgreSQL reads `\` as an ordinary character only with
+    /// `standard_conforming_strings = on`, which the adapter sets per session.
+    ///
+    /// The Redshift docs say nothing on any of the three. Its adapter writes
+    /// literals with backslash escapes, the PostgreSQL 8.0 rule Redshift kept.
+    /// `sqlparser`'s Redshift dialect reads `E'…'`, and no other reading of it
+    /// is valid SQL there. No source was found for nested comments, so they
+    /// keep the flat reading.
+    pub fn parse_dialect(self) -> ParseDialect {
+        let (nested_comments, backslash_escapes, escape_string_constants) = match self {
+            Self::DuckDb | Self::Postgres => (true, false, true),
+            Self::Databricks => (true, true, false),
+            Self::Snowflake | Self::BigQuery => (false, true, false),
+            Self::Trino => (false, false, false),
+            Self::SqlServer => (true, false, false),
+            Self::Redshift => (false, true, true),
+        };
+        ParseDialect {
+            nested_comments,
+            backslash_escapes,
+            escape_string_constants,
         }
     }
 }
@@ -384,6 +428,20 @@ impl OperandTarget {
             Self::Targets { .. } | Self::Unconfigured => &[],
         }
     }
+
+    /// The reading every warehouse this model runs on agrees on.
+    ///
+    /// [`ParseDialect::UNTARGETED`] when no target is known, when one target
+    /// is a warehouse this crate has no rules for, or when two targets read
+    /// comments or strings differently: no single parse is then right for
+    /// every target.
+    pub fn parse_dialect(&self) -> ParseDialect {
+        let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
+        match dialects.next() {
+            Some(first) if dialects.all(|d| d == first) => first,
+            _ => ParseDialect::UNTARGETED,
+        }
+    }
 }
 
 /// The warehouse each model runs on, for the passes that need it inside the
@@ -412,6 +470,11 @@ impl TargetDialects {
     /// The target of `model`.
     pub fn for_model(&self, model: &str) -> &OperandTarget {
         self.by_model.get(model).unwrap_or(&self.otherwise)
+    }
+
+    /// How to parse the SQL of `model`.
+    pub fn parse_dialect(&self, model: &str) -> ParseDialect {
+        self.for_model(model).parse_dialect()
     }
 }
 
@@ -487,26 +550,41 @@ pub fn check_operand_types(
     dialect: Option<OperandDialect>,
 ) -> Vec<Diagnostic> {
     let target = OperandTarget::from(dialect);
-    check_operand_types_per_model(models, graph, typed_models, shadowed_sources, &|_| {
-        target.clone()
-    })
+    check_operand_types_per_model(
+        models,
+        graph,
+        typed_models,
+        shadowed_sources,
+        &|_| target.clone(),
+        &TargetDialects::uniform(target.clone()),
+    )
 }
 
 /// [`check_operand_types`] with a target per model: `target_for` maps a model
 /// name to the dialects that model runs on.
+///
+/// `dialects` says how to parse each model, as the compile did. `target_for`
+/// can name another warehouse (`[portability] target_dialect`).
 pub fn check_operand_types_per_model(
     models: &[rocky_core::models::Model],
     graph: &SemanticGraph,
     typed_models: &IndexMap<String, Vec<TypedColumn>>,
     shadowed_sources: &std::collections::HashMap<String, Vec<TypedColumn>>,
     target_for: &dyn Fn(&str) -> OperandTarget,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     // A qualified read is looked up as spelled here, so no model map.
     let relations = Relations::new(graph, typed_models, None, shadowed_sources, None);
     let mut diagnostics = Vec::new();
     for model in models {
         let target = target_for(&model.config.name);
-        diagnostics.extend(check_model(model, graph, relations, target));
+        diagnostics.extend(check_model(
+            model,
+            graph,
+            relations,
+            target,
+            dialects.parse_dialect(&model.config.name),
+        ));
     }
     diagnostics
 }
@@ -516,9 +594,9 @@ fn check_model(
     graph: &SemanticGraph,
     relations: Relations<'_>,
     target: OperandTarget,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return Vec::new();
     };
     let Some(Statement::Query(query)) = statements.first() else {
@@ -1639,6 +1717,7 @@ mod tests {
             &result.type_check.typed_models,
             &result.type_check.shadowed_sources,
             &|_| target.clone(),
+            &TargetDialects::default(),
         )
     }
 

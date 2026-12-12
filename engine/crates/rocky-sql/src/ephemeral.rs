@@ -44,6 +44,7 @@
 //! and every inlined model are kept, at the top. A statement with no ephemeral
 //! reference is never re-serialized ([`InlineOutcome::sql`] is `None`).
 
+use crate::dialect::ParseDialect;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -53,7 +54,7 @@ use sqlparser::ast::{
 };
 
 use crate::defer::{CteScopeStack, IdentifierCaseRules, RecursiveCteVisibility};
-use crate::parser::{ParseError, parse_single_statement};
+use crate::parser::{ParseError, parse_single_statement_with};
 
 /// Prefix of every CTE name the inliner introduces.
 pub const CTE_PREFIX: &str = "__rocky_ephemeral__";
@@ -136,12 +137,15 @@ pub enum InlineError {
 ///
 /// See [`InlineError`]. An input with no ephemeral reference only fails when
 /// it does not parse.
+///
+/// `dialect` is the consumer's: its warehouse reads every spliced body.
 pub fn inline_ephemeral_refs(
     consumer: &str,
     sql: &str,
     ephemerals: &BTreeMap<String, EphemeralModel>,
+    dialect: ParseDialect,
 ) -> Result<InlineOutcome, InlineError> {
-    let mut root = parse_query(consumer, sql)?;
+    let mut root = parse_query(consumer, sql, dialect)?;
 
     // Pass 1: which ephemeral models are read, transitively.
     let direct = scan(&mut root, ephemerals, true);
@@ -162,7 +166,7 @@ pub fn inline_ephemeral_refs(
             continue;
         }
         let model = &ephemerals[&name];
-        let mut body = parse_query(&name, &model.sql)?;
+        let mut body = parse_query(&name, &model.sql, dialect)?;
         let refs = scan(&mut body, ephemerals, false).found;
         queue.extend(refs.iter().cloned());
         body_refs.insert(name.clone(), refs);
@@ -266,8 +270,8 @@ pub fn inline_ephemeral_refs(
     })
 }
 
-fn parse_query(model: &str, sql: &str) -> Result<Query, InlineError> {
-    match parse_single_statement(sql) {
+fn parse_query(model: &str, sql: &str, dialect: ParseDialect) -> Result<Query, InlineError> {
+    match parse_single_statement_with(sql, dialect) {
         Ok(Statement::Query(query)) => Ok(*query),
         Ok(_) => Err(InlineError::NotAQuery {
             model: model.to_string(),
@@ -539,7 +543,7 @@ mod tests {
     }
 
     fn inline(sql: &str, ephemerals: &BTreeMap<String, EphemeralModel>) -> String {
-        inline_ephemeral_refs("consumer", sql, ephemerals)
+        inline_ephemeral_refs("consumer", sql, ephemerals, ParseDialect::UNTARGETED)
             .unwrap()
             .sql
             .expect("an ephemeral reference was rewritten")
@@ -573,7 +577,7 @@ mod tests {
     fn no_reference_leaves_sql_untouched() {
         let e = map(&[("eph", eph("SELECT 1 AS a", "eph"))]);
         let sql = "SELECT  a -- comment\nFROM other";
-        let outcome = inline_ephemeral_refs("c", sql, &e).unwrap();
+        let outcome = inline_ephemeral_refs("c", sql, &e, ParseDialect::UNTARGETED).unwrap();
         assert_eq!(outcome.sql, None);
         assert!(outcome.inlined.is_empty());
     }
@@ -592,14 +596,22 @@ mod tests {
     #[test]
     fn a_cte_with_the_models_name_shadows_it() {
         let e = map(&[("eph", eph("SELECT id FROM raw.t", "eph"))]);
-        let outcome =
-            inline_ephemeral_refs("c", "WITH eph AS (SELECT 1 AS id) SELECT id FROM eph", &e)
-                .unwrap();
+        let outcome = inline_ephemeral_refs(
+            "c",
+            "WITH eph AS (SELECT 1 AS id) SELECT id FROM eph",
+            &e,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert_eq!(outcome.sql, None, "the CTE wins, nothing to inline");
         // Case-insensitive shadowing: any dialect that could bind to the CTE wins.
-        let outcome =
-            inline_ephemeral_refs("c", "WITH EPH AS (SELECT 1 AS id) SELECT id FROM eph", &e)
-                .unwrap();
+        let outcome = inline_ephemeral_refs(
+            "c",
+            "WITH EPH AS (SELECT 1 AS id) SELECT id FROM eph",
+            &e,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert_eq!(outcome.sql, None);
     }
 
@@ -627,9 +639,13 @@ mod tests {
             ("b", eph("SELECT id FROM a", "b")),
             ("c", eph("SELECT b.id FROM b JOIN a ON a.id = b.id", "c")),
         ]);
-        let outcome =
-            inline_ephemeral_refs("fct", "SELECT id FROM c UNION ALL SELECT id FROM a", &e)
-                .unwrap();
+        let outcome = inline_ephemeral_refs(
+            "fct",
+            "SELECT id FROM c UNION ALL SELECT id FROM a",
+            &e,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert_eq!(outcome.inlined, vec!["a", "b", "c"]);
         assert_eq!(
             outcome.sql.unwrap(),
@@ -652,7 +668,8 @@ mod tests {
              SELECT \"eph\".id FROM __rocky_ephemeral__eph AS \"eph\""
         );
         // A different case is a different model name: not a reference.
-        let outcome = inline_ephemeral_refs("c", "SELECT id FROM EPH", &e).unwrap();
+        let outcome =
+            inline_ephemeral_refs("c", "SELECT id FROM EPH", &e, ParseDialect::UNTARGETED).unwrap();
         assert_eq!(outcome.sql, None);
     }
 
@@ -663,6 +680,7 @@ mod tests {
             "c",
             "SELECT id FROM raw.eph UNION ALL SELECT id FROM main.eph",
             &e,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(
@@ -720,6 +738,7 @@ mod tests {
             "WITH RECURSIVE orders AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM orders \
              WHERE id < 3) SELECT id FROM eph",
             &e,
+            ParseDialect::UNTARGETED,
         )
         .unwrap_err();
         assert!(matches!(err, InlineError::RecursiveCapture { ref name, .. } if name == "orders"));
@@ -747,14 +766,16 @@ mod tests {
             ("a", eph("SELECT id FROM b", "a")),
             ("b", eph("SELECT id FROM a", "b")),
         ]);
-        let err = inline_ephemeral_refs("c", "SELECT id FROM a", &e).unwrap_err();
+        let err = inline_ephemeral_refs("c", "SELECT id FROM a", &e, ParseDialect::UNTARGETED)
+            .unwrap_err();
         assert!(matches!(err, InlineError::Cycle { .. }), "{err}");
     }
 
     #[test]
     fn a_body_that_does_not_parse_names_the_model() {
         let e = map(&[("eph", eph("SELEC nope", "eph"))]);
-        let err = inline_ephemeral_refs("c", "SELECT 1 FROM eph", &e).unwrap_err();
+        let err = inline_ephemeral_refs("c", "SELECT 1 FROM eph", &e, ParseDialect::UNTARGETED)
+            .unwrap_err();
         assert!(matches!(err, InlineError::Parse { ref model, .. } if model == "eph"));
     }
 }

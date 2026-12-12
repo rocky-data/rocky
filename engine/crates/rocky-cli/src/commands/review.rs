@@ -1226,6 +1226,7 @@ fn compute_review_findings(
         None
     } else {
         let config = CompilerConfig {
+            target_dialects: super::compile::target_dialects_at(config_path),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),

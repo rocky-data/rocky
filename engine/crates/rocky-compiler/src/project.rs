@@ -14,6 +14,7 @@ use rocky_sql::lineage;
 use thiserror::Error;
 use tracing::info;
 
+use crate::operand_check::TargetDialects;
 use crate::resolve;
 
 /// A loaded and resolved project ready for compilation.
@@ -50,6 +51,10 @@ pub struct Project {
     /// (config + models + seeds). `None` when only model-level compilation
     /// is performed.
     pub unified_dag: Option<UnifiedDag>,
+    /// The warehouses each model runs on. They decide how its SQL parses, so
+    /// a later pass that parses a model again reads it as the load did
+    /// (#2693). The default knows no target.
+    pub target_dialects: TargetDialects,
 }
 
 /// Two or more models resolving to one physical `catalog.schema.table`.
@@ -375,8 +380,18 @@ impl Project {
         models: Vec<Model>,
         externals: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ProjectError> {
-        Self::build(models, |models| {
-            resolve::resolve_dependencies_with_externals(models, externals)
+        Self::from_models_for_targets(models, externals, &TargetDialects::default())
+    }
+
+    /// [`Self::from_models_with_externals`], parsing each model as the
+    /// warehouses it runs on read it (#2693).
+    pub fn from_models_for_targets(
+        models: Vec<Model>,
+        externals: &std::collections::BTreeSet<String>,
+        dialects: &TargetDialects,
+    ) -> Result<Self, ProjectError> {
+        Self::build(models, dialects, |models| {
+            resolve::resolve_dependencies_for_targets(models, externals, dialects)
                 .map(|output| (output, Vec::new()))
         })
         .map(|(project, _)| project)
@@ -391,10 +406,11 @@ impl Project {
     pub fn from_models_keeping_unparseable(
         models: Vec<Model>,
         externals: &std::collections::BTreeSet<String>,
+        dialects: &TargetDialects,
     ) -> Result<(Self, Vec<(String, String)>), ProjectError> {
-        Self::build(models, |models| {
+        Self::build(models, dialects, |models| {
             Ok(resolve::resolve_dependencies_keeping_unparseable(
-                models, externals,
+                models, externals, dialects,
             ))
         })
     }
@@ -402,6 +418,7 @@ impl Project {
     #[allow(clippy::type_complexity)]
     fn build(
         mut models: Vec<Model>,
+        dialects: &TargetDialects,
         resolve: impl FnOnce(
             &[Model],
         ) -> Result<
@@ -457,6 +474,7 @@ impl Project {
             resolve_diagnostics,
             target_collisions,
             unified_dag: None,
+            target_dialects: dialects.clone(),
         };
         Ok((project, parse_failures))
     }

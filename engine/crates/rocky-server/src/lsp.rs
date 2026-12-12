@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use salsa::Setter;
 use sqlparser::ast::{self, SetExpr, Statement};
-use sqlparser::parser::Parser;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -1687,8 +1686,11 @@ impl RockyLsp {
             SQL_FUNCTIONS.iter().map(|(name, _)| *name).collect();
 
         let mut tokens: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_semantic_tokens_from_query(
@@ -2778,7 +2780,13 @@ impl LanguageServer for RockyLsp {
             }
         } else {
             // For .sql files, extract CTEs as symbols with actual positions
-            let ctes = extract_cte_info(&model.sql);
+            let ctes = extract_cte_info(
+                &model.sql,
+                result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
+            );
             for cte in &ctes {
                 let cte_range = Range::new(
                     Position::new(cte.line.saturating_sub(1) as u32, cte.col as u32),
@@ -2971,12 +2979,9 @@ impl LanguageServer for RockyLsp {
                         continue;
                     };
                     let code_str = code.unwrap();
-                    if let Some((edit, title)) = build_contract_quickfix(
-                        code_str,
-                        &diag.message,
-                        model,
-                        &result.type_check.typed_models,
-                    ) {
+                    if let Some((edit, title)) =
+                        build_contract_quickfix(code_str, &diag.message, model, result)
+                    {
                         let mut changes = HashMap::new();
                         changes.insert(uri.clone(), vec![edit]);
                         actions.push(CodeActionOrCommand::CodeAction(CodeAction {
@@ -3340,8 +3345,11 @@ impl LanguageServer for RockyLsp {
         let mut hints = Vec::new();
 
         // Parse the SQL to find SELECT column expression positions
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_inlay_hints_from_select(query, typed_cols, &mut hints);
@@ -3552,9 +3560,8 @@ struct CteInfo {
 }
 
 /// Extract CTE names and positions from SQL.
-fn extract_cte_info(sql: &str) -> Vec<CteInfo> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = match Parser::parse_sql(&dialect, sql) {
+fn extract_cte_info(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> Vec<CteInfo> {
+    let stmts = match dialect.parse(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -3869,7 +3876,7 @@ pub(crate) fn build_contract_quickfix(
     code: &str,
     message: &str,
     model: &rocky_core::models::Model,
-    typed_models: &indexmap::IndexMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    result: &CompileResult,
 ) -> Option<(TextEdit, String)> {
     // 1. `.rocky` DSL files use a different syntax — skip.
     // `extension()`, not `ends_with`: on a `Path` the latter compares whole
@@ -3905,7 +3912,7 @@ pub(crate) fn build_contract_quickfix(
             .config
             .depends_on
             .iter()
-            .any(|dep| match typed_models.get(dep) {
+            .any(|dep| match result.type_check.typed_models.get(dep) {
                 Some(cols) => cols.iter().any(|c| c.name == column),
                 None => false,
             });
@@ -3915,8 +3922,12 @@ pub(crate) fn build_contract_quickfix(
 
     // 4. Parse the model SQL and locate a single top-level SELECT with a
     //    non-wildcard projection.
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = Parser::parse_sql(&dialect, &model.sql).ok()?;
+    let stmts = result
+        .project
+        .target_dialects
+        .parse_dialect(&model.config.name)
+        .parse(&model.sql)
+        .ok()?;
     if stmts.len() != 1 {
         return None;
     }
@@ -9565,9 +9576,8 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models)
-                .expect("E010 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix("E010", &msg, model, &result)
+            .expect("E010 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Add required column 'email' to projection");
@@ -9595,12 +9605,43 @@ adapter = "db"
 
         let msg = diag_message(&result, "E013");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E013", &msg, model, &result.type_check.typed_models)
-                .expect("E013 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix("E013", &msg, model, &result)
+            .expect("E013 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Restore protected column 'email'");
+    }
+
+    /// #2693: DuckDB nests comments, so `, name -- */` is a comment there and
+    /// the projection ends at `id`. Read flat, the fix lands inside it and adds
+    /// no column. Mutation that must turn this red: parse with
+    /// `ParseDialect::UNTARGETED` in `build_contract_quickfix`.
+    #[test]
+    fn test_contract_quickfix_reads_comments_as_the_target_does() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_, downstream) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        std::fs::write(
+            &downstream,
+            "SELECT id /* /* */, name -- */\n FROM upstream\n",
+        )
+        .unwrap();
+        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: downstream.parent().unwrap().to_path_buf(),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let msg = diag_message(&result, "E010");
+        let model = result.project.model("downstream").unwrap();
+        let (edit, _) = build_contract_quickfix("E010", &msg, model, &result).unwrap();
+        let before_the_comment = Position::new(0, "SELECT id ".len() as u32);
+        assert!(
+            edit.range.start <= before_the_comment,
+            "the edit must land before the comment: {:?}",
+            edit.range.start
+        );
     }
 
     #[test]
@@ -9612,27 +9653,17 @@ adapter = "db"
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models,)
-                .is_none(),
+            build_contract_quickfix("E010", &msg, model, &result).is_none(),
             "must not offer a fix when the column does not exist upstream"
         );
     }
 
     #[test]
     fn test_contract_quickfix_skipped_on_rocky_dsl_file() {
-        // The helper short-circuits on extension before touching anything else,
-        // so this test doesn't need a compile pipeline — we synthesise the
-        // smallest `Model` shape that flips the file-path check.
-        let mut typed_models: IndexMap<String, Vec<rocky_compiler::types::TypedColumn>> =
-            IndexMap::new();
-        typed_models.insert(
-            "upstream".into(),
-            vec![rocky_compiler::types::TypedColumn {
-                name: "email".into(),
-                data_type: rocky_compiler::types::RockyType::String,
-                nullable: true,
-            }],
-        );
+        // The fixture's `upstream` exposes `email`, so only the file extension
+        // can stop the fix.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
 
         let model = rocky_core::models::Model {
             drop_existing_kind: None,
@@ -9668,7 +9699,7 @@ adapter = "db"
 
         let msg = "required column 'email' missing from model output";
         assert!(
-            build_contract_quickfix("E010", msg, &model, &typed_models).is_none(),
+            build_contract_quickfix("E010", msg, &model, &result).is_none(),
             "must skip `.rocky` DSL files"
         );
     }
@@ -9736,7 +9767,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", msg, model, &result.type_check.typed_models,).is_none(),
+            build_contract_quickfix("E010", msg, model, &result).is_none(),
             "must skip when the projection is a wildcard"
         );
     }
@@ -9853,23 +9884,15 @@ adapter = "db"
             "/tmp/m/downstream.rocky",
             vec!["upstream".into()],
         );
-        let mut typed: indexmap::IndexMap<String, Vec<rocky_compiler::types::TypedColumn>> =
-            indexmap::IndexMap::new();
-        typed.insert(
-            "upstream".to_string(),
-            vec![rocky_compiler::types::TypedColumn {
-                name: "email".to_string(),
-                data_type: rocky_ir::types::RockyType::Unknown,
-                nullable: true,
-            }],
-        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
 
         assert!(
             build_contract_quickfix(
                 "E010",
                 "required column 'email' missing from model output",
                 &model,
-                &typed,
+                &result
             )
             .is_none(),
             "a .rocky model must take the DSL auto-fix path even when its body \
@@ -9889,7 +9912,7 @@ adapter = "db"
                 "E010",
                 "required column 'email' missing from model output",
                 &sql_model,
-                &typed,
+                &result
             )
             .is_some(),
             "precondition: this input yields a quick-fix on a .sql model, so \

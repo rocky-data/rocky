@@ -62,6 +62,7 @@ use sqlparser::ast::{
     Visitor, visit_expressions_mut, visit_relations_mut,
 };
 
+use crate::dialect::ParseDialect;
 use crate::parser::parse_single_statement;
 
 /// Re-emit `sql` in a canonical, cosmetic-invariant form.
@@ -76,8 +77,16 @@ use crate::parser::parse_single_statement;
 /// **not** a semantic-equivalence oracle — it does not fold join-order,
 /// parenthesisation, or `AS`-keyword optionality, and it never rewrites
 /// string-literal or output-column-name content.
+///
+/// The warehouse is not known here, so SQL that two warehouses read
+/// differently (a `/*` inside a comment, a `\` before a quote) also returns
+/// `None`. Read with the wrong rules, an edit to a column can look like an edit
+/// to a comment, and the changed model would be skipped (#2693).
 #[must_use]
 pub fn normalize(sql: &str) -> Option<String> {
+    if !ParseDialect::reads_alike_everywhere(sql) {
+        return None;
+    }
     let mut statement = parse_single_statement(sql).ok()?;
 
     // Pass 1: collect internal table-level alias names in deterministic
@@ -360,6 +369,34 @@ fn rewrite_alias_opt(alias: &mut Option<TableAlias>, renames: &BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2693: DuckDB nests comments, so `, b -- */` is a comment there and a
+    /// column elsewhere. The two texts differ only in it. Mutation that must
+    /// turn this red: drop the `reads_alike_everywhere` check.
+    #[test]
+    fn sql_that_warehouses_read_differently_never_normalizes() {
+        for sql in [
+            "SELECT a /* /* */, b -- */\n FROM t",
+            r"SELECT 'x\' AS a, b, '' AS c FROM t",
+            r"SELECT 'it\'s' AS a FROM t",
+        ] {
+            assert_eq!(normalize(sql), None, "{sql:?}");
+        }
+    }
+
+    /// A backslash or two comments alone must not cost a model its skip.
+    #[test]
+    fn sql_that_every_warehouse_reads_alike_still_normalizes() {
+        for sql in [
+            r"SELECT regexp_extract(a, '\d+') AS n FROM t",
+            r"SELECT 'it''s \d' AS n FROM t",
+            "SELECT a /* /* */ -- */\n FROM t",
+            "SELECT a /* one */, b /* two */ FROM t",
+            "SELECT a FROM t WHERE a LIKE'x%'",
+        ] {
+            assert!(normalize(sql).is_some(), "{sql:?}");
+        }
+    }
 
     #[test]
     fn comments_are_stripped() {

@@ -1326,6 +1326,7 @@ async fn execute_run_plan(
             .unwrap_or_else(|| std::path::PathBuf::from("models"));
         let compiles_to_models =
             rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+                target_dialects: super::compile::target_dialects(Some(&loaded.config), config_path),
                 models_dir: mdir.clone(),
                 ..Default::default()
             })

@@ -179,6 +179,7 @@ pub struct LiveLeafSchemas {
 pub fn leaf_source_reads(
     models: &[rocky_core::models::Model],
     scope: &HashSet<String>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> BTreeSet<String> {
     let written: HashSet<String> = models
         .iter()
@@ -192,7 +193,10 @@ pub fn leaf_source_reads(
         .collect();
     let mut leaves = BTreeSet::new();
     for model in models.iter().filter(|m| scope.contains(&m.config.name)) {
-        let Ok(reads) = rocky_sql::lineage::referenced_tables(&model.sql) else {
+        let Ok(reads) = rocky_sql::lineage::referenced_tables_with(
+            &model.sql,
+            target_dialects.parse_dialect(&model.config.name),
+        ) else {
             continue;
         };
         for read in reads {
@@ -233,7 +237,11 @@ pub async fn describe_leaf_sources(
     scope: &HashSet<String>,
 ) -> LiveLeafSchemas {
     let mut out = LiveLeafSchemas::default();
-    for read in leaf_source_reads(models, scope) {
+    // `adapter` is the warehouse these models run on.
+    let target =
+        rocky_compiler::operand_check::OperandDialect::from_adapter_type(adapter.dialect().name());
+    let target_dialects = rocky_compiler::operand_check::TargetDialects::uniform(target.into());
+    for read in leaf_source_reads(models, scope, &target_dialects) {
         let parts: Vec<&str> = read.split('.').collect();
         let (catalog, schema, table) = match parts.as_slice() {
             [s, t] => ("", *s, *t),
@@ -572,7 +580,11 @@ async fn first_existing_source(
     // SQL-extracted fallback. `referenced_tables` returns lowercased
     // `schema.table` or three-part names; unqualified names (no dot) can't be
     // resolved without a default schema, so we skip them.
-    let refs = rocky_sql::lineage::referenced_tables(&model.sql).ok()?;
+    let refs = rocky_sql::lineage::referenced_tables_with(
+        &model.sql,
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter.dialect().name()),
+    )
+    .ok()?;
     for name in refs {
         let parts: Vec<&str> = name.split('.').collect();
         let table_ref = match parts.as_slice() {
@@ -1478,7 +1490,7 @@ adapter = "warehouse"
             "a downstream model is not in the scope"
         );
         assert_eq!(
-            leaf_source_reads(&cold.project.models, &scope),
+            leaf_source_reads(&cold.project.models, &scope, &Default::default()),
             BTreeSet::from(["raw.orders".to_string()]),
             "`main.stg` is a model's target, not a leaf"
         );
@@ -1594,7 +1606,7 @@ adapter = "warehouse"
             HashSet::from(["top".to_string(), "base".to_string()])
         );
         assert_eq!(
-            leaf_source_reads(&compiled.project.models, &scope),
+            leaf_source_reads(&compiled.project.models, &scope, &Default::default()),
             BTreeSet::from(["raw.base".to_string()]),
             "`raw.elsewhere` is read only by the refused model, `raw.side` by none in scope"
         );

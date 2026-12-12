@@ -570,7 +570,14 @@ fn compile_inner(
         let mut portability_errors = false;
         for model in &result.project.models {
             let model_pragmas = pragma::parse_pragmas(&model.sql);
-            for issue in portability::detect_portability_issues(&model.sql, dialect) {
+            for issue in portability::detect_portability_issues(
+                &model.sql,
+                dialect,
+                result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
+            ) {
                 let upper = issue.construct.to_ascii_uppercase();
                 if project_allow.contains(&upper) || model_pragmas.allows(&upper) {
                     continue;
@@ -633,6 +640,7 @@ fn compile_inner(
             config,
             config_dir,
             &result.project.models,
+            &result.project.target_dialects,
         );
         if import_diags.iter().any(|d| d.severity == Severity::Error) {
             result.has_errors = true;
@@ -1026,6 +1034,7 @@ fn apply_operand_gates(
         &result.type_check.typed_models,
         &result.type_check.shadowed_sources,
         &target_for,
+        &result.project.target_dialects,
     );
     // Calls to functions the target warehouse does not have: E057 on the
     // warehouses whose list was checked against a live engine, W057 on the
@@ -1044,6 +1053,7 @@ fn apply_operand_gates(
             seeds,
             &target_for,
             written_for,
+            &result.project.target_dialects,
         );
         diags.extend(rocky_compiler::column_type_check::check_column_types(
             &result.project.models,
@@ -1053,6 +1063,7 @@ fn apply_operand_gates(
             seeds,
             &target_for,
             written_for,
+            &result.project.target_dialects,
         ));
         diags
     };
@@ -1500,7 +1511,11 @@ fn function_details(
     if registry.is_empty() {
         return Vec::new();
     }
-    let usage = rocky_compiler::udf::function_usage(&result.project.models, registry);
+    let usage = rocky_compiler::udf::function_usage(
+        &result.project.models,
+        registry,
+        &result.project.target_dialects,
+    );
     let wanted: Option<std::collections::HashSet<String>> = model_filter.map(|filter| {
         let roots: Vec<&str> = if registry.get(filter).is_some() {
             vec![filter]
@@ -1602,7 +1617,11 @@ fn function_adapter_diagnostics(
             }
         }
     };
-    let usage = rocky_compiler::udf::function_usage(&result.project.models, registry);
+    let usage = rocky_compiler::udf::function_usage(
+        &result.project.models,
+        registry,
+        &result.project.target_dialects,
+    );
     let mut names: Vec<&String> = usage.keys().collect();
     names.sort();
     names
