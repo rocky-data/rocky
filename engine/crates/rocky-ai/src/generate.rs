@@ -759,3 +759,22 @@ mod tests {
         );
     }
 }
+
+/// #3009: DuckDB nests comments, so this reads `FROM up`.
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::*;
+    use rocky_compiler::operand_check::{OperandDialect, OperandTarget};
+
+    /// Mutation that must turn this red: parse with `ParseDialect::UNTARGETED`
+    /// in `parse_to_sql`, or compile with default dialects.
+    #[test]
+    fn a_proposal_is_read_as_the_warehouse_reads_it() {
+        let sql = "SELECT 1 AS id /* /* */ -- */";
+        let duckdb = TargetDialects::uniform(OperandTarget::from(Some(OperandDialect::DuckDb)));
+        validate_proposed_source(sql, "sql", None, None, None, &duckdb).expect("DuckDB reads it");
+        assert!(
+            validate_proposed_source(sql, "sql", None, None, None, &Default::default()).is_err()
+        );
+    }
+}

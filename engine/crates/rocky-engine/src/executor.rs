@@ -1165,3 +1165,33 @@ mod tests {
         assert_eq!(value(&db, "c2.s.r"), "5");
     }
 }
+
+/// #3009: DuckDB nests comments, so `down` reads `FROM up`.
+#[cfg(all(test, feature = "duckdb"))]
+mod warehouse_reading_tests {
+    use super::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compile_and_execute`.
+    #[test]
+    fn local_execution_reads_as_duckdb_does() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("up", "SELECT 1 AS id"),
+            ("down", "SELECT id FROM /* /* */ -- */ up"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"main\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let result = compile_and_execute(dir.path(), &Default::default()).expect("executes");
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(result.succeeded.len(), 2);
+    }
+}

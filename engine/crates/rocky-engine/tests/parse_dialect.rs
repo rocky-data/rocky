@@ -165,3 +165,31 @@ fn an_escaped_quote_compiles_only_where_the_warehouse_escapes_it() {
         );
     }
 }
+
+/// #3009: a literal Rocky prints again keeps the value DuckDB gives it.
+/// Mutation that must turn this red: clear
+/// `escape_constants_keep_capital_u` for DuckDB.
+#[cfg(feature = "duckdb")]
+#[test]
+fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
+    let db = rocky_duckdb::DuckDbConnector::in_memory().unwrap();
+    let dialect = OperandDialect::DuckDb.parse_dialect();
+    for literal in [
+        r"E'\U0001F600'",
+        r"E'a\U00000041b'",
+        r"E'\\U0041'",
+        r"E'\u0041'",
+        r"E'\uD6A9'",
+        r"E'\x41\101\n\t\\\'q'",
+    ] {
+        let sql = format!("SELECT {literal} AS v");
+        let statements = dialect.parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let reprinted = statements[0].to_string();
+        let value = |sql: &str| {
+            db.execute_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .rows
+        };
+        assert_eq!(value(&reprinted), value(&sql), "{sql} printed as {reprinted}");
+    }
+}

@@ -1487,6 +1487,27 @@ mod tests {
         (dir, models)
     }
 
+    /// #3009: DuckDB nests comments, so this reads `FROM orders`. Mutation that
+    /// must turn this red: compile with default dialects in `run_unit_tests`.
+    #[test]
+    fn a_unit_test_reads_the_model_as_the_warehouse_does() {
+        let (_tmp, models) = scaffold_unit_test_project(true);
+        std::fs::write(
+            models.join("flagged.sql"),
+            "SELECT id, amount, true AS is_high FROM /* /* */ -- */ orders WHERE amount > 100",
+        )
+        .unwrap();
+        let run = run_unit_tests(
+            &models,
+            None,
+            &ExtensionOptions::default(),
+            &duckdb_target(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(run.passed(), 1, "error: {:?}", run.results[0].error);
+    }
+
     /// Scaffold a `time_interval` model whose body filters on `@start_date` /
     /// `@end_date`, with a `[[test]]` whose fixture rows sit near both ends
     /// of the calendar (#2020).

@@ -11983,3 +11983,43 @@ database = ":memory:"
         }
     }
 }
+
+/// #3009: DuckDB nests comments, so `down` reads `FROM up`.
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::*;
+
+    /// Mutation that must turn this red: drop `target_dialects` from the head
+    /// compile in `compute_breaking_change`.
+    #[test]
+    fn the_breaking_change_tool_reads_as_the_warehouse_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            "[adapter]\ntype = \"duckdb\"\n\n[pipeline.main]\ntype = \"transformation\"\n\n\
+             [pipeline.main.target]\nadapter = \"default\"\n",
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql) in [
+            ("up", "SELECT 1 AS id"),
+            ("down", "SELECT id FROM /* /* */ -- */ up"),
+        ] {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let server = RockyMcpServer::new(config);
+        let result = server.compute_breaking_change("HEAD").expect("config loads");
+        let skipped = result.skipped_reason.unwrap_or_default();
+        assert!(!skipped.contains("HEAD compile failed"), "{skipped}");
+    }
+}

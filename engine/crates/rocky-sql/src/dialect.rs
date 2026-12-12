@@ -432,6 +432,25 @@ mod tests {
         }
     }
 
+    /// #3009: with the rule on, `\U` is a plain `U`, on every line. Mutation
+    /// that must turn this red: skip `keep_capital_u` in `parse`.
+    #[test]
+    fn a_capital_u_escape_stays_a_plain_u() {
+        let keeps = ParseDialect {
+            escape_constants_keep_capital_u: true,
+            ..ESCAPE_CONSTANT
+        };
+        let sql = "SELECT 'é' AS a,\n E'é\\U0001F600' AS b, E'\\\\U1' AS c";
+        assert_eq!(
+            reprint(keeps, sql),
+            "SELECT 'é' AS a, E'éU0001F600' AS b, E'\\\\U1' AS c"
+        );
+        assert_eq!(
+            reprint(ESCAPE_CONSTANT, r"SELECT E'\U0001F600' AS b"),
+            "SELECT E'\u{1F600}' AS b"
+        );
+    }
+
     /// A literal or identifier with no backslash reads the same under every
     /// rule set. Mutation that must turn this red: drop `undouble_quotes`.
     #[test]
