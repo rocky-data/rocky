@@ -4054,6 +4054,23 @@ impl RunTestRecord {
     }
 }
 
+/// One skip, build or reuse decision a run reached for a model.
+///
+/// Reporting-only. Every value is a string, not an enum: a row written by a
+/// newer binary with a new code must still decode on this one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelDecisionRecord {
+    /// The model's name.
+    pub model_name: String,
+    /// `build`, `skip` or `reused`.
+    pub decision: String,
+    /// Stable token naming why, such as `logic_changed`.
+    pub reason_code: String,
+    /// The prior run whose bytes a `reused` model points to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
+}
+
 /// A complete pipeline run record.
 ///
 /// # Governance audit trail (schema v6)
@@ -4079,23 +4096,6 @@ impl RunTestRecord {
 /// is zero-touch at the storage layer: no in-place migration, no blob
 /// walk. A `test_v5_run_record_forward_deserializes_with_defaults` guard
 /// in this file pins the contract.
-/// One skip, build or reuse decision a run reached for a model.
-///
-/// Reporting-only. Every value is a string, not an enum: a row written by a
-/// newer binary with a new code must still decode on this one.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ModelDecisionRecord {
-    /// The model's name.
-    pub model_name: String,
-    /// `build`, `skip` or `reused`.
-    pub decision: String,
-    /// Stable token naming why, such as `logic_changed`.
-    pub reason_code: String,
-    /// The prior run whose bytes a `reused` model points to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reused_from_run_id: Option<String>,
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunRecord {
     pub run_id: String,
@@ -15744,8 +15744,6 @@ mod tests {
         assert_eq!(back.late_by_seconds(), Some(2));
     }
 
-    /// A `RunRecord` written before `queued_ms` existed reads with it `None`;
-    /// `None` is omitted on write, and a value round-trips.
     /// A record from before #2759 reads back with no decisions, and a record
     /// with none adds no key.
     #[test]
@@ -15776,6 +15774,8 @@ mod tests {
         assert_eq!(round.model_decisions, run.model_decisions);
     }
 
+    /// A `RunRecord` written before `queued_ms` existed reads with it `None`;
+    /// `None` is omitted on write, and a value round-trips.
     #[test]
     fn test_pre_queued_ms_run_record_forward_deserializes_to_none() {
         let mut value = serde_json::to_value(minimal_run_record("run-pre-queue", vec![]))

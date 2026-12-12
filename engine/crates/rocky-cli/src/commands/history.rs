@@ -962,8 +962,6 @@ mod tests {
         assert_eq!(history.run_scope, crate::output::RunScopeKind::Branch);
     }
 
-    /// #2201: every recorded scope surfaces in `rocky history`, and a record
-    /// written before runs carried a scope reads as `unrecorded`.
     /// Stored decisions reach `rocky history` without `--audit`, and a run
     /// that stored none omits the key.
     #[test]
@@ -990,6 +988,8 @@ mod tests {
         );
     }
 
+    /// #2201: every recorded scope surfaces in `rocky history`, and a record
+    /// written before runs carried a scope reads as `unrecorded`.
     #[test]
     fn record_to_history_reports_every_run_scope() {
         use crate::output::RunScopeKind;
