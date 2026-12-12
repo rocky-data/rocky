@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::Model;
-use rocky_sql::dialect::ParseDialect;
+use rocky_sql::dialect::{ParseDialect, UnicodeEscapes};
 
 use crate::client::{AiError, LlmClient, LlmResponse};
 use crate::prompt;
@@ -385,7 +385,7 @@ fn validate_generated_code(
 /// [`OperandTarget::parse_dialect`].
 fn refuse_ambiguous_reading(sql: &str, target: &OperandTarget) -> Result<(), String> {
     let mut readings = target.known_dialects().iter().map(|d| ParseDialect {
-        escape_constants_keep_u: false,
+        unicode_escapes: UnicodeEscapes::Decode,
         ..d.parse_dialect()
     });
     let Some(first) = readings.next() else {
