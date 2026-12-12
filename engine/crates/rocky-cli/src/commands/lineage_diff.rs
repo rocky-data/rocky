@@ -218,8 +218,9 @@ fn unattributed_mention(
     upstream: &str,
     column: &str,
     head_graph: &SemanticGraph,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> Option<String> {
-    let lineage = match rocky_sql::lineage::extract_lineage(sql) {
+    let lineage = match rocky_sql::lineage::extract_lineage_with(sql, dialect) {
         Ok(l) => l,
         Err(e) => return Some(format!("lineage could not parse the HEAD SQL ({e})")),
     };
@@ -252,7 +253,7 @@ fn unattributed_mention(
         }
     }
 
-    let refs = match rocky_sql::lineage::all_column_references(sql) {
+    let refs = match rocky_sql::lineage::all_column_references(sql, dialect) {
         Ok(r) => r,
         Err(e) => return Some(format!("lineage could not parse the HEAD SQL ({e})")),
     };
@@ -364,7 +365,13 @@ fn classify_removed_column_consumers(
             ));
             continue;
         };
-        match unattributed_mention(&head_model.sql, upstream, column, &head.semantic_graph) {
+        match unattributed_mention(
+            &head_model.sql,
+            upstream,
+            column,
+            &head.semantic_graph,
+            head.project.target_dialects.parse_dialect(&consumer),
+        ) {
             Some(reason) => out.push(impact(ConsumerImpactStatus::Unknown, before, reason)),
             None if !before.is_empty() => out.push(impact(
                 ConsumerImpactStatus::Repaired,

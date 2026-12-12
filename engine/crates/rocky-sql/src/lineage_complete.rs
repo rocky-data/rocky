@@ -64,11 +64,12 @@
 //! builds. A false "incomplete" verdict costs at most a redundant rebuild; a
 //! false "complete" verdict could let the gate skip on stale data.
 
+use crate::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 
-use crate::parser::parse_single_statement;
+use crate::parser::parse_single_statement_with;
 
 /// Returns `true` iff the plain FROM/JOIN table walk is *guaranteed* to
 /// enumerate every upstream source of `sql` — i.e. `sql` is a single plain
@@ -79,8 +80,8 @@ use crate::parser::parse_single_statement;
 /// The caller must treat `false` as "lineage may be incomplete — do not trust
 /// the enumerated source set", not merely "is complex".
 #[must_use]
-pub fn lineage_is_provably_complete(sql: &str) -> bool {
-    let Ok(statement) = parse_single_statement(sql) else {
+pub fn lineage_is_provably_complete(sql: &str, dialect: ParseDialect) -> bool {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return false;
     };
     let Statement::Query(query) = &statement else {
@@ -179,8 +180,8 @@ impl Visitor for CompletenessVisitor {
 ///   listed;
 /// - any query body is `TABLE t` or a DML form.
 #[must_use]
-pub fn containment_read_set(sql: &str) -> Option<Vec<String>> {
-    let Ok(statement) = parse_single_statement(sql) else {
+pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<String>> {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return None;
     };
     if !matches!(statement, Statement::Query(_)) {
@@ -335,9 +336,13 @@ mod tests {
 
     #[test]
     fn plain_select_from_bare_table_is_complete() {
-        assert!(lineage_is_provably_complete("SELECT id FROM main.src"));
         assert!(lineage_is_provably_complete(
-            "SELECT id, name FROM cat.sch.t WHERE id > 10"
+            "SELECT id FROM main.src",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(lineage_is_provably_complete(
+            "SELECT id, name FROM cat.sch.t WHERE id > 10",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -348,12 +353,14 @@ mod tests {
         // stay eligible (otherwise the feature is inert for joined models).
         assert!(lineage_is_provably_complete(
             "SELECT o.id, c.name FROM cat.sch.orders o \
-             JOIN cat.sch.customers c ON o.cid = c.id"
+             JOIN cat.sch.customers c ON o.cid = c.id",
+            ParseDialect::UNTARGETED
         ));
         assert!(lineage_is_provably_complete(
             "SELECT a.id FROM s.a a \
              JOIN s.b b ON a.id = b.id \
-             LEFT JOIN s.c c ON b.id = c.id"
+             LEFT JOIN s.c c ON b.id = c.id",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -361,7 +368,8 @@ mod tests {
     fn aggregation_over_bare_table_is_complete() {
         assert!(lineage_is_provably_complete(
             "SELECT customer_id, SUM(amount) AS total \
-             FROM cat.sch.orders GROUP BY customer_id HAVING SUM(amount) > 0"
+             FROM cat.sch.orders GROUP BY customer_id HAVING SUM(amount) > 0",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -369,7 +377,8 @@ mod tests {
     fn subquery_in_from_is_incomplete() {
         // Derived table — the lineage walk records only `(subquery)`.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM (SELECT id FROM main.src) t"
+            "SELECT id FROM (SELECT id FROM main.src) t",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -378,7 +387,8 @@ mod tests {
         // Parenthesised join parses as TableFactor::NestedJoin, dropped by the
         // lineage walk's `_ => {}` arm.
         assert!(!lineage_is_provably_complete(
-            "SELECT a.id FROM (cat.sch.a a JOIN cat.sch.b b ON a.id = b.id)"
+            "SELECT a.id FROM (cat.sch.a a JOIN cat.sch.b b ON a.id = b.id)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -386,7 +396,8 @@ mod tests {
     fn pivot_source_is_incomplete() {
         assert!(!lineage_is_provably_complete(
             "SELECT * FROM main.monthly_sales \
-             PIVOT(SUM(amount) FOR month IN ('jan', 'feb'))"
+             PIVOT(SUM(amount) FOR month IN ('jan', 'feb'))",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -396,13 +407,15 @@ mod tests {
         // (a table-valued function), so the plain walk would record only the
         // bare "UNNEST" name and miss the real input column.
         assert!(!lineage_is_provably_complete(
-            "SELECT x FROM UNNEST(ARRAY[1, 2, 3]) AS t(x)"
+            "SELECT x FROM UNNEST(ARRAY[1, 2, 3]) AS t(x)",
+            ParseDialect::UNTARGETED
         ));
         // The realistic lateral-over-a-source form: the source `main.events`
         // IS enumerable, but the UNNEST table function still disqualifies the
         // whole model (fail-safe over partial enumeration).
         assert!(!lineage_is_provably_complete(
-            "SELECT id, e FROM main.events CROSS JOIN UNNEST(items) AS t(e)"
+            "SELECT id, e FROM main.events CROSS JOIN UNNEST(items) AS t(e)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -412,7 +425,8 @@ mod tests {
         // as `Table { args: Some(...) }` — reject it; its inputs aren't a
         // surfaced source.
         assert!(!lineage_is_provably_complete(
-            "SELECT v FROM generate_series(1, 10) AS t(v)"
+            "SELECT v FROM generate_series(1, 10) AS t(v)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -421,7 +435,8 @@ mod tests {
         // The hidden source `facts` lives only inside the IN sub-query, which
         // the lineage walk never descends into.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM cat.sch.dim WHERE id IN (SELECT dim_id FROM cat.sch.facts)"
+            "SELECT id FROM cat.sch.dim WHERE id IN (SELECT dim_id FROM cat.sch.facts)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -429,14 +444,16 @@ mod tests {
     fn exists_subquery_is_incomplete() {
         assert!(!lineage_is_provably_complete(
             "SELECT id FROM cat.sch.dim d \
-             WHERE EXISTS (SELECT 1 FROM cat.sch.facts f WHERE f.dim_id = d.id)"
+             WHERE EXISTS (SELECT 1 FROM cat.sch.facts f WHERE f.dim_id = d.id)",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn scalar_subquery_in_projection_is_incomplete() {
         assert!(!lineage_is_provably_complete(
-            "SELECT id, (SELECT MAX(v) FROM cat.sch.facts) AS m FROM cat.sch.dim"
+            "SELECT id, (SELECT MAX(v) FROM cat.sch.facts) AS m FROM cat.sch.dim",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -446,7 +463,8 @@ mod tests {
         // `Exists`, so an Expr-variant blacklist would miss it — but it adds a
         // Query node, so the structural count rejects it.
         assert!(!lineage_is_provably_complete(
-            "SELECT ARRAY(SELECT v FROM cat.sch.facts) AS vs FROM cat.sch.dim"
+            "SELECT ARRAY(SELECT v FROM cat.sch.facts) AS vs FROM cat.sch.dim",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -454,7 +472,8 @@ mod tests {
     fn cte_is_incomplete() {
         // CTE bodies are never walked by the lineage extractor.
         assert!(!lineage_is_provably_complete(
-            "WITH c AS (SELECT id FROM cat.sch.facts) SELECT id FROM c"
+            "WITH c AS (SELECT id FROM cat.sch.facts) SELECT id FROM c",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -463,19 +482,26 @@ mod tests {
         // A top-level UNION's branches are not enumerated by the plain walk and
         // do not add a nested Query node — the body-shape check rejects them.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM cat.sch.a UNION ALL SELECT id FROM cat.sch.b"
+            "SELECT id FROM cat.sch.a UNION ALL SELECT id FROM cat.sch.b",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn unparseable_or_non_select_is_incomplete() {
-        assert!(!lineage_is_provably_complete("SELCT FROM"));
-        assert!(!lineage_is_provably_complete(""));
-        assert!(!lineage_is_provably_complete("CREATE TABLE t (id INT)"));
+        assert!(!lineage_is_provably_complete(
+            "SELCT FROM",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!lineage_is_provably_complete("", ParseDialect::UNTARGETED));
+        assert!(!lineage_is_provably_complete(
+            "CREATE TABLE t (id INT)",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     fn reads(sql: &str) -> Option<Vec<String>> {
-        containment_read_set(sql)
+        containment_read_set(sql, ParseDialect::UNTARGETED)
     }
 
     fn list(names: &[&str]) -> Option<Vec<String>> {

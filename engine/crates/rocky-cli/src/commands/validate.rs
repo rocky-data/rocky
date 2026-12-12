@@ -1395,6 +1395,7 @@ fn resolve_rerun_writes(
                         };
                     }
                     let (functions, _) = rocky_compiler::udf::load_for_models_dir(&dir);
+                    let target_dialects = super::compile::target_dialects(Some(cfg), config_path);
                     ResolvedWrites::Models(
                         models
                             .iter()
@@ -1402,7 +1403,9 @@ fn resolve_rerun_writes(
                                 name: model.config.name.clone(),
                                 strategy: model.to_model_ir().materialization,
                                 calls_functions: rocky_compiler::udf::model_calls(
-                                    &model.sql, &functions,
+                                    &model.sql,
+                                    &functions,
+                                    target_dialects.parse_dialect(&model.config.name),
                                 )
                                 .into_iter()
                                 .collect(),

@@ -891,6 +891,7 @@ pub async fn observe_max_time_column(
         .context("failed to build the adapter registry")?;
 
     let compiler_cfg = CompilerConfig {
+        target_dialects: super::compile::target_dialects_at(config_path),
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: std::collections::HashMap::new(),

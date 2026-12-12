@@ -1,8 +1,7 @@
 use sqlparser::ast::Statement;
-use sqlparser::parser::Parser;
 use thiserror::Error;
 
-use crate::dialect::DatabricksDialect;
+use crate::dialect::ParseDialect;
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -110,11 +109,11 @@ pub enum CteError {
 /// [`CteError::Parse`] when `sql` isn't a single query, [`CteError::NoCtes`]
 /// when there's no `WITH` clause, and [`CteError::NotFound`] when no CTE
 /// matches `cte_name`.
-pub fn isolate_cte(sql: &str, cte_name: &str) -> Result<String, CteError> {
+pub fn isolate_cte(sql: &str, cte_name: &str, dialect: ParseDialect) -> Result<String, CteError> {
     crate::validation::validate_identifier(cte_name)
         .map_err(|_| CteError::InvalidName(cte_name.to_string()))?;
 
-    let Statement::Query(query) = parse_single_statement(sql)? else {
+    let Statement::Query(query) = parse_single_statement_with(sql, dialect)? else {
         return Err(CteError::NoCtes);
     };
 
@@ -200,19 +199,32 @@ fn line_col_to_offset(source: &str, line: usize, col: usize) -> Option<usize> {
     None
 }
 
-/// Parses a SQL string using the Databricks dialect.
+/// [`parse_sql_with`] for SQL whose warehouse is not known.
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, ParseError> {
-    let dialect = DatabricksDialect;
-    let statements = Parser::parse_sql(&dialect, sql)?;
+    parse_sql_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// Parses a SQL string, reading its comments and strings as `dialect` does.
+pub fn parse_sql_with(sql: &str, dialect: ParseDialect) -> Result<Vec<Statement>, ParseError> {
+    let statements = dialect.parse(sql)?;
     if statements.is_empty() {
         return Err(ParseError::EmptyInput);
     }
     Ok(statements)
 }
 
-/// Parses a SQL string expecting exactly one statement.
+/// [`parse_single_statement_with`] for SQL whose warehouse is not known.
 pub fn parse_single_statement(sql: &str) -> Result<Statement, ParseError> {
-    let mut statements = parse_sql(sql)?;
+    parse_single_statement_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// Parses a SQL string expecting exactly one statement, reading its comments
+/// and strings as `dialect` does.
+pub fn parse_single_statement_with(
+    sql: &str,
+    dialect: ParseDialect,
+) -> Result<Statement, ParseError> {
+    let mut statements = parse_sql_with(sql, dialect)?;
     if statements.len() != 1 {
         return Err(ParseError::MultipleStatements(statements.len()));
     }
@@ -226,8 +238,11 @@ pub fn parse_single_statement(sql: &str) -> Result<Statement, ParseError> {
 /// Used to reject non-`SELECT` model bodies (DDL, multi-statement, INSERT)
 /// before they're executed as a preview. Keeps the `sqlparser` AST dependency
 /// inside `rocky-sql`.
-pub fn is_single_select(sql: &str) -> bool {
-    matches!(parse_single_statement(sql), Ok(Statement::Query(_)))
+pub fn is_single_select(sql: &str, dialect: ParseDialect) -> bool {
+    matches!(
+        parse_single_statement_with(sql, dialect),
+        Ok(Statement::Query(_))
+    )
 }
 
 /// Why [`require_single_statement`] could not accept a string.
@@ -269,9 +284,12 @@ pub enum SingleStatementError {
 ///
 /// [`SingleStatementError`] when the SQL holds several statements, cannot be
 /// parsed, or holds a `;` the lexical check cannot clear.
-pub fn require_single_statement(sql: &str) -> Result<&str, SingleStatementError> {
+pub fn require_single_statement(
+    sql: &str,
+    dialect: ParseDialect,
+) -> Result<&str, SingleStatementError> {
     let sql = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    match parse_sql(sql) {
+    match parse_sql_with(sql, dialect) {
         Ok(statements) if statements.len() == 1 => {}
         Ok(statements) => return Err(SingleStatementError::Several(statements.len())),
         Err(error) => return Err(SingleStatementError::Unparseable(error.to_string())),
@@ -368,7 +386,7 @@ mod tests {
     #[test]
     fn test_isolate_cte_basic() {
         let sql = "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) SELECT * FROM b";
-        let isolated = isolate_cte(sql, "a").unwrap();
+        let isolated = isolate_cte(sql, "a", ParseDialect::UNTARGETED).unwrap();
         assert!(isolated.to_uppercase().contains("WITH"));
         assert!(isolated.contains("SELECT * FROM a"));
         // Both CTE definitions are preserved; only the trailing query changes.
@@ -380,7 +398,7 @@ mod tests {
     #[test]
     fn test_isolate_cte_second() {
         let sql = "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) SELECT * FROM a";
-        let isolated = isolate_cte(sql, "b").unwrap();
+        let isolated = isolate_cte(sql, "b", ParseDialect::UNTARGETED).unwrap();
         assert!(isolated.trim_end().ends_with("SELECT * FROM b"));
         parse_single_statement(&isolated).unwrap();
     }
@@ -389,7 +407,7 @@ mod tests {
     fn test_isolate_cte_unknown_name() {
         let sql = "WITH a AS (SELECT 1 AS x) SELECT * FROM a";
         assert!(matches!(
-            isolate_cte(sql, "missing"),
+            isolate_cte(sql, "missing", ParseDialect::UNTARGETED),
             Err(CteError::NotFound(_))
         ));
     }
@@ -397,7 +415,10 @@ mod tests {
     #[test]
     fn test_isolate_cte_no_with_clause() {
         let sql = "SELECT * FROM some_table";
-        assert!(matches!(isolate_cte(sql, "a"), Err(CteError::NoCtes)));
+        assert!(matches!(
+            isolate_cte(sql, "a", ParseDialect::UNTARGETED),
+            Err(CteError::NoCtes)
+        ));
     }
 
     #[test]
@@ -406,7 +427,7 @@ mod tests {
         // Identifier validation runs before parsing, so an injection attempt
         // never reaches the SQL.
         assert!(matches!(
-            isolate_cte(sql, "a; DROP TABLE users"),
+            isolate_cte(sql, "a; DROP TABLE users", ParseDialect::UNTARGETED),
             Err(CteError::InvalidName(_))
         ));
     }
@@ -414,7 +435,10 @@ mod tests {
     #[test]
     fn test_isolate_cte_rejects_multi_statement() {
         let sql = "WITH a AS (SELECT 1) SELECT * FROM a; SELECT 2";
-        assert!(matches!(isolate_cte(sql, "a"), Err(CteError::Parse(_))));
+        assert!(matches!(
+            isolate_cte(sql, "a", ParseDialect::UNTARGETED),
+            Err(CteError::Parse(_))
+        ));
     }
 
     #[test]
@@ -428,9 +452,15 @@ mod tests {
             "SELECT /* a; b */ 1",
             "CREATE OR REPLACE TABLE c.s.t AS\nSELECT 1",
         ] {
-            assert!(require_single_statement(sql).is_ok(), "{sql}");
+            assert!(
+                require_single_statement(sql, ParseDialect::UNTARGETED).is_ok(),
+                "{sql}"
+            );
         }
-        assert_eq!(require_single_statement("SELECT 1;\n").unwrap(), "SELECT 1");
+        assert_eq!(
+            require_single_statement("SELECT 1;\n", ParseDialect::UNTARGETED).unwrap(),
+            "SELECT 1"
+        );
     }
 
     #[test]
@@ -450,18 +480,28 @@ mod tests {
             "",
             "SELEC 1",
         ] {
-            assert!(require_single_statement(sql).is_err(), "{sql}");
+            assert!(
+                require_single_statement(sql, ParseDialect::UNTARGETED).is_err(),
+                "{sql}"
+            );
         }
     }
 
     #[test]
     fn test_is_single_select() {
-        assert!(is_single_select("SELECT 1"));
+        assert!(is_single_select("SELECT 1", ParseDialect::UNTARGETED));
         assert!(is_single_select(
-            "WITH a AS (SELECT 1 AS x) SELECT * FROM a"
+            "WITH a AS (SELECT 1 AS x) SELECT * FROM a",
+            ParseDialect::UNTARGETED
         ));
-        assert!(!is_single_select("CREATE TABLE t (id INT)"));
-        assert!(!is_single_select("SELECT 1; SELECT 2"));
-        assert!(!is_single_select(""));
+        assert!(!is_single_select(
+            "CREATE TABLE t (id INT)",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!is_single_select(
+            "SELECT 1; SELECT 2",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!is_single_select("", ParseDialect::UNTARGETED));
     }
 }

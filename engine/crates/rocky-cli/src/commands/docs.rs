@@ -80,8 +80,11 @@ pub fn run_docs(
     let all_models = models;
     let models = match selection {
         Some(args) if args.is_active() => {
-            let project =
-                crate::selection::project_from_models(all_models.clone(), &args.run_vars)?;
+            let project = crate::selection::project_from_models(
+                all_models.clone(),
+                &args.run_vars,
+                &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+            )?;
             let selected = crate::selection::resolve(
                 args,
                 &project,

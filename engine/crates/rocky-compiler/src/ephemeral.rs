@@ -111,7 +111,12 @@ pub fn apply_ephemerals(project: &mut Project, write_back: bool) -> Vec<Diagnost
         if !reads_ephemeral && !may_read_target {
             continue;
         }
-        match inline_ephemeral_refs(name, &model.sql, &ephemerals) {
+        match inline_ephemeral_refs(
+            name,
+            &model.sql,
+            &ephemerals,
+            project.target_dialects.parse_dialect(name),
+        ) {
             Ok(outcome) => {
                 for (ephemeral, spelled) in &outcome.target_refs {
                     diagnostics.push(

@@ -226,6 +226,8 @@ fn prepare_preview(
     // remote execution requires an explicit opt-in.
     require_warehouse_consent("preview", &adapter_name, &adapter_type, allow_warehouse)?;
 
+    let parse_dialect =
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(&adapter_type);
     let compiler_cfg = CompilerConfig {
         // Each model's warehouse, as `rocky compile` resolves it (#2342).
         target_dialects: super::compile::target_dialects(Some(&rocky_cfg), config_path),
@@ -317,7 +319,7 @@ fn prepare_preview(
             )
         })?;
         let ad_trimmed = ad_expanded.trim().trim_end_matches(';').trim();
-        if !rocky_sql::parser::is_single_select(ad_trimmed) {
+        if !rocky_sql::parser::is_single_select(ad_trimmed, parse_dialect) {
             return Err(fail(
                 "unsupported_model_kind",
                 "selection is not a single SELECT statement",
@@ -326,7 +328,7 @@ fn prepare_preview(
         }
         wrap_with_limit(&adapter_type, ad_trimmed, limit)
     } else if let Some(cte_name) = cte {
-        let isolated = rocky_sql::parser::isolate_cte(&expanded, cte_name)
+        let isolated = rocky_sql::parser::isolate_cte(&expanded, cte_name, parse_dialect)
             .map_err(|e| fail("cte_error", &format!("{e}"), None))?;
         wrap_with_limit(
             &adapter_type,
@@ -906,7 +908,10 @@ pub(crate) fn admit_model<'a>(
         )
     })?;
 
-    if !rocky_sql::parser::is_single_select(&expanded) {
+    if !rocky_sql::parser::is_single_select(
+        &expanded,
+        result.project.target_dialects.parse_dialect(model),
+    ) {
         return Err(fail(
             "unsupported_model_kind",
             &format!("model '{model}' did not compile to a single SELECT statement"),
@@ -927,7 +932,12 @@ pub(crate) fn admit_model<'a>(
 /// one ends a line comment on the warehouse but not in the parser.
 fn refuse_a_second_statement(adapter_type: &str, sql: &str) -> Result<(), PreviewFailure> {
     let lone_return = sql.replace("\r\n", "\n").contains('\r');
-    let unproven = sql.contains(';') && rocky_sql::parser::require_single_statement(sql).is_err();
+    let unproven = sql.contains(';')
+        && rocky_sql::parser::require_single_statement(
+            sql,
+            rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter_type),
+        )
+        .is_err();
     // T-SQL needs no `;` between statements, and nests block comments where
     // the parser does not. So SQL Server text is scanned whether or not it
     // holds a `;`.

@@ -4,6 +4,7 @@
 //! semantic graph tracking which source columns flow through which models to
 //! which final outputs.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -490,7 +491,7 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
 /// inner, outer or cross joins. Anything else (a nested join, a derived
 /// table, `PIVOT`, a table function, a semi or anti join, a second star) can
 /// add, drop or rename columns the expansion would not see.
-fn has_only_plain_stars(sql: &str) -> bool {
+fn has_only_plain_stars(sql: &str, dialect: ParseDialect) -> bool {
     use sqlparser::ast::{JoinOperator, SelectItem, SetExpr, Statement, TableFactor};
     fn plain_table(factor: &TableFactor) -> bool {
         matches!(
@@ -513,9 +514,7 @@ fn has_only_plain_stars(sql: &str) -> bool {
                 && index_directives.is_empty()
         )
     }
-    let Ok(statements) =
-        sqlparser::parser::Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql)
-    else {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -617,8 +616,11 @@ pub fn build_semantic_graph(
 
         let lineage_result = match project.lineage_cache.get(model_name) {
             Some(cached) => cached.clone(),
-            None => lineage::extract_lineage(&model.sql)
-                .map_err(|e| format!("lineage extraction failed for '{}': {}", model_name, e))?,
+            None => lineage::extract_lineage_with(
+                &model.sql,
+                project.target_dialects.parse_dialect(model_name),
+            )
+            .map_err(|e| format!("lineage extraction failed for '{}': {}", model_name, e))?,
         };
 
         // What each bare read reaches (#2674): the binding `resolve.rs` derived
@@ -796,7 +798,10 @@ pub fn build_semantic_graph(
             && top.excluded.is_empty()
             && top.replaced.is_empty()
             && top.by_relation.is_empty()
-            && has_only_plain_stars(&model.sql);
+            && has_only_plain_stars(
+                &model.sql,
+                project.target_dialects.parse_dialect(model_name),
+            );
         // Output names so far, lower-cased, to spot a name the star repeats.
         let mut star_names: std::collections::HashSet<String> = if star_complete {
             output_names.iter().map(|n| n.to_lowercase()).collect()
@@ -954,6 +959,7 @@ pub fn build_semantic_graph(
                         crate::typecheck::has_provably_fixed_output_names(
                             &m.sql,
                             upstream_schema.star_columns_complete,
+                            project.target_dialects.parse_dialect(table_name),
                         )
                     });
                     // A dependency can be declared while the bare read reaches

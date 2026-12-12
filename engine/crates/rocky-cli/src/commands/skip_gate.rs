@@ -201,9 +201,9 @@ pub(crate) struct SkipGate<'a> {
     /// Never eligible: the logic hash covers the model's SQL, not the bodies
     /// of the functions it calls, so a function-only edit would go unseen.
     function_callers: std::collections::HashSet<String>,
-    /// Marker so the unused-lifetime bound is meaningful even if the borrow
-    /// set changes; keeps the struct tied to the compile result's scope.
-    _marker: std::marker::PhantomData<&'a ()>,
+    /// The warehouses each model runs on. They decide where a comment or a
+    /// string ends, so they decide what SQL the scans below see (#2693).
+    target_dialects: &'a rocky_compiler::operand_check::TargetDialects,
 }
 
 impl<'a> SkipGate<'a> {
@@ -241,7 +241,7 @@ impl<'a> SkipGate<'a> {
             depends_on,
             verdict_map: HashMap::new(),
             function_callers: std::collections::HashSet::new(),
-            _marker: std::marker::PhantomData,
+            target_dialects: &project.target_dialects,
         }
     }
 
@@ -475,7 +475,10 @@ impl<'a> SkipGate<'a> {
         // (unknown function ⇒ non-deterministic ⇒ not eligible).
         match skip_cfg.and_then(|s| s.deterministic) {
             Some(declared) => declared,
-            None => rocky_sql::determinism::is_deterministic(&typed_ir.sql),
+            None => rocky_sql::determinism::is_deterministic(
+                &typed_ir.sql,
+                self.target_dialects.parse_dialect(&model.config.name),
+            ),
         }
     }
 
@@ -656,7 +659,8 @@ impl<'a> SkipGate<'a> {
         // or any future construct the lineage walk would silently drop) is
         // unprovable ⇒ `None` ⇒ the caller builds. This is the load-bearing
         // fail-safe against skipping on an upstream we never examined.
-        if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql) {
+        let dialect = self.target_dialects.parse_dialect(&model.config.name);
+        if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql, dialect) {
             return None;
         }
 
@@ -665,7 +669,7 @@ impl<'a> SkipGate<'a> {
         // gate above already guarantees the source set is exhaustive; we use
         // `extract_lineage` (not `referenced_tables`) so the `(subquery)`
         // marker is preserved rather than silently dropped, as defence in depth.
-        let lineage = rocky_sql::lineage::extract_lineage(&model.sql).ok()?;
+        let lineage = rocky_sql::lineage::extract_lineage_with(&model.sql, dialect).ok()?;
 
         let mut sigs = Vec::new();
         for source in &lineage.source_tables {
@@ -1099,6 +1103,46 @@ mod tests {
         let gate = SkipGate::new(cfg, &project)
             .with_function_callers(std::iter::once("m".to_string()).collect());
         assert!(!gate.is_eligible(&model, &ir));
+    }
+
+    /// #2693: DuckDB nests comments, so this model calls `random()` there. Read
+    /// flat, the call is inside a string and the model looks deterministic.
+    /// Mutation that must turn this red: scan with `ParseDialect::UNTARGETED`
+    /// in `is_eligible`.
+    #[test]
+    fn a_random_call_only_the_target_sees_is_never_skipped() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("m.sql"),
+            "SELECT a AS /* /* */ ' */ x, random() AS r -- '\n FROM raw.t",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        for (target, eligible) in [
+            (OperandDialect::DuckDb, false),
+            // Control: Trino reads the same text flat, so it runs no `random()`.
+            (OperandDialect::Trino, true),
+        ] {
+            let models = rocky_core::models::load_models_from_dir(tmp.path(), None).unwrap();
+            let project = rocky_compiler::project::Project::from_models_for_targets(
+                models,
+                &Default::default(),
+                &TargetDialects::uniform(Some(target).into()),
+            )
+            .unwrap();
+            let model = project.model("m").unwrap();
+            let gate = SkipGate::new(rowcount_cfg(), &project);
+            assert_eq!(
+                gate.is_eligible(model, &model.to_model_ir()),
+                eligible,
+                "{target:?}"
+            );
+        }
     }
 
     /// B3a finding: a watermark that advanced by less than one second has

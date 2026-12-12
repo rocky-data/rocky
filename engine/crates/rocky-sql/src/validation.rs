@@ -335,7 +335,7 @@ pub fn validate_principal(value: &str) -> Result<&str, ValidationError> {
 /// | `$$…$$` / `$tag$…$tag$` | dollar quoting is Snowflake and DuckDB; on the others the quotes inside it are real quotes |
 /// | a backtick | an identifier quote on Databricks and BigQuery, a syntax error on Snowflake — and a `'` inside one is inert for the first group, a literal opener for the second |
 /// | `//` | a line comment on Snowflake only; elsewhere the rest of the line is live SQL |
-/// | `/*` inside a block comment | Spark nests block comments, the others end at the first `*/` |
+/// | `/*` inside a block comment | Databricks, DuckDB, SQL Server and PostgreSQL nest block comments, the others end at the first `*/` |
 /// | an unterminated `'…'`, `"…"` or `/* … */` | see below |
 ///
 /// Every one of these is a *refusal*, never a guess. Refusing an exotic but

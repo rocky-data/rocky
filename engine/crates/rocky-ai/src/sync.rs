@@ -417,6 +417,7 @@ mod tests {
                 resolve_diagnostics: vec![],
                 target_collisions: vec![],
                 unified_dag: None,
+                target_dialects: Default::default(),
             },
             semantic_graph: SemanticGraph::new(IndexMap::new(), vec![]),
             type_check: rocky_compiler::typecheck::TypeCheckResult {

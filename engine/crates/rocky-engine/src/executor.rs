@@ -32,6 +32,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
+use rocky_compiler::operand_check::OperandDialect;
 use rocky_compiler::resolve::{BareBinding, BareReadIndex};
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::physical_edges::fold_identifier;
@@ -378,6 +379,7 @@ fn execution_order(
         .iter()
         .map(|m| {
             rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
+                .with_parse_dialect(OperandDialect::DuckDb.parse_dialect())
                 .with_effective_catalog(Some(default_catalog))
                 // Local execution is always DuckDB, which reads `x.table` as
                 // `catalog.table` when no schema `x` holds it.
@@ -456,8 +458,9 @@ fn set_search_path(
     default_catalog: &str,
     db: &DuckDbConnector,
 ) -> Result<(), String> {
-    let lineage = rocky_sql::lineage::extract_lineage(sql)
-        .map_err(|e| format!("could not read the model's table references: {e}"))?;
+    let lineage =
+        rocky_sql::lineage::extract_lineage_with(sql, OperandDialect::DuckDb.parse_dialect())
+            .map_err(|e| format!("could not read the model's table references: {e}"))?;
     let bare_reads: Vec<String> = {
         let mut seen = HashSet::new();
         lineage

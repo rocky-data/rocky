@@ -1111,6 +1111,7 @@ pub fn build_runtime_dag(
         seed_default_catalog,
         default_catalog_of,
         &[],
+        &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
     )
 }
 
@@ -1123,6 +1124,9 @@ pub fn build_runtime_dag(
 /// [`build_runtime_dag`] passes none, and then no edge between two models
 /// comes from their SQL except a physical read of a target.
 ///
+/// `parse_dialect_of` says how the warehouse of a model, given by name, reads
+/// comments and strings (#2693). It also needs the compiler.
+///
 /// # Errors
 ///
 /// Everything [`build_runtime_dag`] refuses.
@@ -1133,6 +1137,7 @@ pub fn build_runtime_dag_with_model_edges(
     seed_default_catalog: Option<&str>,
     default_catalog_of: &dyn Fn(&AdapterConfig) -> Option<String>,
     model_edges: &[(String, String)],
+    parse_dialect_of: &dyn Fn(&str) -> rocky_sql::dialect::ParseDialect,
 ) -> Result<RuntimeDag, UnifiedDagError> {
     let mut dag = build_unified_dag(config, models_by_pipeline, seeds)?;
     add_model_edges(&mut dag, model_edges);
@@ -1170,6 +1175,7 @@ pub fn build_runtime_dag_with_model_edges(
                 // DuckDB also binds a two-part read `x.table` as
                 // `catalog.table` (#2824); `rocky run` derives the same.
                 let input = PhysicalEdgeModel::from_model(m)
+                    .with_parse_dialect(parse_dialect_of(&m.config.name))
                     .with_effective_catalog(catalog)
                     .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
                 let input = match adapter {
@@ -1226,7 +1232,13 @@ pub fn build_runtime_dag_with_model_edges(
         seed_default_catalog,
         &targets,
     )?;
-    let labels = infer_label_dependencies(&mut dag, &sql_by_name, &targets, &physical_edges)?;
+    let labels = infer_label_dependencies(
+        &mut dag,
+        &sql_by_name,
+        &targets,
+        &physical_edges,
+        parse_dialect_of,
+    )?;
 
     let mut warnings = labels.warnings();
     warnings.extend(derivation_warnings(&physical));
@@ -1592,6 +1604,7 @@ fn infer_label_dependencies(
     model_sql_by_name: &HashMap<String, String>,
     targets: &HashMap<NodeId, ProducerTarget>,
     physical: &HashSet<(NodeId, NodeId)>,
+    parse_dialect_of: &dyn Fn(&str) -> rocky_sql::dialect::ParseDialect,
 ) -> Result<LabelInferenceReport, UnifiedDagError> {
     let mut report = LabelInferenceReport::default();
     // Every node that creates a table, by lowercase label so case-insensitive
@@ -1633,16 +1646,17 @@ fn infer_label_dependencies(
         let Some(sql) = model_sql_by_name.get(&node.label) else {
             continue;
         };
-        let refs = match rocky_sql::lineage::referenced_tables(sql) {
-            Ok(refs) => refs,
-            // A model whose reads cannot be extracted derives no edges here —
-            // it may be co-scheduled with an unordered upstream. Surfaced,
-            // never silent (#1351).
-            Err(_) => {
-                report.unparsed.push(node.label.clone());
-                continue;
-            }
-        };
+        let refs =
+            match rocky_sql::lineage::referenced_tables_with(sql, parse_dialect_of(&node.label)) {
+                Ok(refs) => refs,
+                // A model whose reads cannot be extracted derives no edges here —
+                // it may be co-scheduled with an unordered upstream. Surfaced,
+                // never silent (#1351).
+                Err(_) => {
+                    report.unparsed.push(node.label.clone());
+                    continue;
+                }
+            };
         for read in refs {
             let parts: Vec<String> = read.split('.').map(fold_identifier).collect();
             // Match by the bare table name (last segment of any qualified ref).
@@ -3818,8 +3832,10 @@ mod tests {
     /// physical edges. Fixtures here have no label collision, so it cannot
     /// refuse; the collision cases go through [`build_runtime_dag`].
     fn infer_labels(dag: &mut UnifiedDag, sql: &HashMap<String, String>) -> LabelInferenceReport {
-        infer_label_dependencies(dag, sql, &HashMap::new(), &HashSet::new())
-            .expect("a fixture without a label collision cannot be refused")
+        infer_label_dependencies(dag, sql, &HashMap::new(), &HashSet::new(), &|_| {
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        })
+        .expect("a fixture without a label collision cannot be refused")
     }
 
     fn dag_with_models(models: &[(&str, NodeKind)]) -> UnifiedDag {
@@ -4586,6 +4602,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the exact edge stands");
         assert!(has_edge(
@@ -4629,6 +4646,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the DAG builds; the cycle is the executor's to refuse");
         assert!(
@@ -5348,6 +5366,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the DAG builds; the cycle is the executor's to refuse");
         assert!(

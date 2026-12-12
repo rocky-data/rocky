@@ -17,12 +17,13 @@
 //! (`schema.table`, `catalog.schema.table`), names that don't match a deferred
 //! model, and CTE names defined inside the statement are all left untouched.
 
+use crate::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, VisitMut, VisitorMut};
 
-use crate::parser::{ParseError, parse_single_statement};
+use crate::parser::{ParseError, parse_single_statement_with};
 
 /// A fully resolved target for a deferred upstream reference.
 ///
@@ -130,6 +131,7 @@ pub fn qualify_deferred_refs(
     deferred: &HashMap<String, DeferTarget>,
     case_rules: IdentifierCaseRules,
     recursive_visibility: RecursiveCteVisibility,
+    dialect: ParseDialect,
 ) -> Result<DeferQualifyOutcome, ParseError> {
     if deferred.is_empty() {
         return Ok(DeferQualifyOutcome {
@@ -139,7 +141,7 @@ pub fn qualify_deferred_refs(
         });
     }
 
-    let mut statement = parse_single_statement(sql)?;
+    let mut statement = parse_single_statement_with(sql, dialect)?;
 
     // Walk the whole AST with a scope-aware visitor. `visit_relations_mut`
     // reaches every relation (including those inside derived-table / scalar /
@@ -480,8 +482,9 @@ pub fn rewrite_upstream_refs(
     renames: &HashMap<TargetIdentity, DeferTarget>,
     case_rules: IdentifierCaseRules,
     recursive_visibility: RecursiveCteVisibility,
+    dialect: ParseDialect,
 ) -> Result<UpstreamRewriteOutcome, ParseError> {
-    let mut statement = parse_single_statement(sql)?;
+    let mut statement = parse_single_statement_with(sql, dialect)?;
 
     // The parts come straight off the key — no re-splitting on `.`, which used
     // to mis-handle a component containing one.
@@ -1040,8 +1043,10 @@ mod tests {
         deferred: &HashMap<String, DeferTarget>,
         case_rules: IdentifierCaseRules,
         recursive_visibility: RecursiveCteVisibility,
+        dialect: ParseDialect,
     ) -> Result<String, ParseError> {
-        let out = super::qualify_deferred_refs(sql, deferred, case_rules, recursive_visibility)?;
+        let out =
+            super::qualify_deferred_refs(sql, deferred, case_rules, recursive_visibility, dialect)?;
         assert!(
             out.setting_dependent_refs.is_empty(),
             "unexpected setting-dependent refs: {:?}",
@@ -1083,6 +1088,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out, "SELECT * FROM prod.orders");
@@ -1096,6 +1102,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out, "SELECT * FROM warehouse.prod.orders");
@@ -1112,6 +1119,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         // The table name is qualified; the alias `o` and the `o.col` column
@@ -1134,6 +1142,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.contains("FROM prod.orders"), "got: {out}");
@@ -1151,6 +1160,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1170,6 +1180,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1191,6 +1202,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1212,6 +1224,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1232,6 +1245,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1250,6 +1264,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1272,6 +1287,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         // Exactly one occurrence of the qualified production ref (the outer
@@ -1302,6 +1318,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out, "SELECT * FROM `my-gcp-project-123`.`prod`.`orders`");
@@ -1317,6 +1334,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.contains("staging.orders"), "got: {out}");
@@ -1333,6 +1351,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.contains("prod.orders"), "got: {out}");
@@ -1352,6 +1371,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out, sql);
@@ -1365,6 +1385,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         // Both occurrences qualified; aliases `a`/`b` preserved.
@@ -1380,6 +1401,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         );
         assert!(err.is_err());
     }
@@ -1431,7 +1453,7 @@ mod tests {
             }
         }
 
-        let mut stmt: Statement = parse_single_statement(
+        let mut stmt: Statement = crate::parser::parse_single_statement(
             "WITH a AS (SELECT * FROM x), b AS (SELECT * FROM y) SELECT * FROM z",
         )
         .unwrap();
@@ -1483,6 +1505,7 @@ mod tests {
             &deferred,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1496,6 +1519,7 @@ mod tests {
             &deferred,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1509,6 +1533,7 @@ mod tests {
             &deferred,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(!out.contains("prod.up"), "the body sees every CTE: {out}");
@@ -1520,6 +1545,7 @@ mod tests {
             &deferred,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1534,6 +1560,7 @@ mod tests {
             &deferred,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1561,6 +1588,7 @@ mod tests {
                 &deferred,
                 IdentifierCaseRules::all_insensitive(),
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert!(
@@ -1578,6 +1606,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::uniform_uppercasing(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1616,6 +1645,7 @@ mod tests {
                 &deferred,
                 snowflake,
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -1643,6 +1673,7 @@ mod tests {
                 &deferred,
                 snowflake,
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert!(!out.contains("prod."), "{cte} / {reference}: {out}");
@@ -1654,6 +1685,7 @@ mod tests {
             &deferred,
             snowflake,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(
@@ -1668,6 +1700,7 @@ mod tests {
             &deferred,
             snowflake,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.setting_dependent_refs.is_empty());
@@ -1678,6 +1711,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::uniform(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.setting_dependent_refs.is_empty());
@@ -1704,6 +1738,7 @@ mod tests {
                 &renames,
                 snowflake,
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -1759,7 +1794,14 @@ mod tests {
                 vec!["orders".to_string()],
             ),
         ] {
-            let out = rewrite_upstream_refs(sql, &renames, snowflake, visibility).unwrap();
+            let out = rewrite_upstream_refs(
+                sql,
+                &renames,
+                snowflake,
+                visibility,
+                ParseDialect::UNTARGETED,
+            )
+            .unwrap();
             assert_eq!(out.setting_dependent_refs, expected, "{sql}: {}", out.sql);
         }
         let out = rewrite_upstream_refs(
@@ -1768,6 +1810,7 @@ mod tests {
             &renames,
             snowflake,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1783,6 +1826,7 @@ mod tests {
             &renames,
             snowflake,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.setting_dependent_refs.is_empty());
@@ -1794,6 +1838,7 @@ mod tests {
             &renames,
             snowflake,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.setting_dependent_refs.is_empty());
@@ -1818,6 +1863,7 @@ mod tests {
                 &deferred,
                 rules,
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -1855,6 +1901,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM cat.replay_ns.raw__orders");
@@ -1870,6 +1917,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(two.sql, "SELECT * FROM cat.replay_ns.raw__orders");
@@ -1878,6 +1926,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(bare.sql, "SELECT * FROM cat.replay_ns.raw__orders");
@@ -1892,6 +1941,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM cat.replay_ns.raw__orders");
@@ -1913,6 +1963,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM orders", "ambiguous ref untouched");
@@ -1924,6 +1975,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(fq.sql, "SELECT * FROM cat.replay_ns.staging__orders");
@@ -1938,6 +1990,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -1956,6 +2009,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.rewritten_keys.is_empty());
@@ -1974,6 +2028,7 @@ mod tests {
                 &renames,
                 IdentifierCaseRules::all_insensitive(),
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -2000,6 +2055,7 @@ mod tests {
                 &renames,
                 IdentifierCaseRules::uniform(true),
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -2033,6 +2089,7 @@ mod tests {
                 &renames,
                 IdentifierCaseRules::uniform(true),
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -2064,6 +2121,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(upper.sql, "SELECT * FROM cat.shadow.upper__orders");
@@ -2075,6 +2133,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(lower.sql, "SELECT * FROM cat.shadow.lower__orders");
@@ -2095,6 +2154,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::uniform(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM cat.raw.ORDERS", "left as parsed");
@@ -2117,6 +2177,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.rewritten_keys.is_empty());
@@ -2144,6 +2205,7 @@ mod tests {
             &renames,
             catalog_only,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(
@@ -2164,6 +2226,7 @@ mod tests {
             &renames,
             schema_sensitive,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM cat.shadow.upper__raw");
@@ -2196,6 +2259,7 @@ mod tests {
                 &upper,
                 rules,
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert_eq!(
@@ -2213,6 +2277,7 @@ mod tests {
             &lower,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2232,6 +2297,7 @@ mod tests {
             &lower,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(out.sql, "SELECT * FROM cat.shadow.orders");
@@ -2260,6 +2326,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::uniform_uppercasing(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2274,6 +2341,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::uniform(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2285,6 +2353,7 @@ mod tests {
             &deferred,
             IdentifierCaseRules::uniform_uppercasing(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2309,9 +2378,14 @@ mod tests {
         let sql = "WITH \"orders\" AS (SELECT 1 AS id) SELECT * FROM orders";
 
         let upper = renames_map(&[("CAT.RAW.ORDERS", target("CAT", "SHADOW", "ORDERS"))]);
-        let out =
-            rewrite_upstream_refs(sql, &upper, rules, RecursiveCteVisibility::PrecedingAndSelf)
-                .unwrap();
+        let out = rewrite_upstream_refs(
+            sql,
+            &upper,
+            rules,
+            RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert!(out.rewritten_keys.is_empty(), "{}", out.sql);
         assert_eq!(out.setting_dependent_refs, vec!["orders".to_string()]);
 
@@ -2320,6 +2394,7 @@ mod tests {
             &upper,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2329,9 +2404,14 @@ mod tests {
         );
 
         let lower = renames_map(&[("cat.raw.orders", target("cat", "shadow", "orders"))]);
-        let out =
-            rewrite_upstream_refs(sql, &lower, rules, RecursiveCteVisibility::PrecedingAndSelf)
-                .unwrap();
+        let out = rewrite_upstream_refs(
+            sql,
+            &lower,
+            rules,
+            RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert!(out.rewritten_keys.is_empty());
         assert_eq!(
             out.setting_dependent_refs,
@@ -2352,6 +2432,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::uniform(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(out.rewritten_keys.is_empty());
@@ -2387,6 +2468,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2400,6 +2482,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::Forward,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2419,6 +2502,7 @@ mod tests {
                 &renames,
                 IdentifierCaseRules::all_insensitive(),
                 policy,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert!(
@@ -2457,6 +2541,7 @@ mod tests {
                 &renames,
                 IdentifierCaseRules::all_insensitive(),
                 RecursiveCteVisibility::PrecedingAndSelf,
+                ParseDialect::UNTARGETED,
             )
             .unwrap();
             assert!(
@@ -2479,6 +2564,7 @@ mod tests {
             &upper,
             IdentifierCaseRules::uniform_uppercasing(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2495,6 +2581,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::uniform(true),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(
@@ -2531,6 +2618,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2547,6 +2635,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2561,6 +2650,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2576,6 +2666,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2596,6 +2687,7 @@ mod tests {
             &renames,
             rules,
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
@@ -2613,6 +2705,7 @@ mod tests {
             &renames,
             IdentifierCaseRules::all_insensitive(),
             RecursiveCteVisibility::PrecedingAndSelf,
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert!(
