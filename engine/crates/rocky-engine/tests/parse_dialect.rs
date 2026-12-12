@@ -269,7 +269,7 @@ fn a_literal_kept_as_written_is_not_nullable() {
 
 /// #3019: the SQL of an inlined ephemeral model is printed again, on the
 /// consumer's two targets. Mutation that must turn this red: in
-/// `ParseDialect::parse`, skip `keep_as_written`.
+/// `ParseDialect::parse_verbatim`, skip `keep_as_written`.
 #[test]
 fn an_inlined_ephemeral_keeps_the_literal_two_targets_read_differently() {
     let dir = tempfile::tempdir().unwrap();
