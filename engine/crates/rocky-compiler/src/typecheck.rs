@@ -5,7 +5,7 @@
 //! CASE/WHEN, and comparisons. Detects type mismatches, join key
 //! incompatibilities, and provides diagnostics with suggestions.
 
-use rocky_sql::dialect::ParseDialect;
+use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2957,7 +2957,11 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Value(v) => {
-            placeholder_token(&v.value).is_none() && !matches!(v.value, ast::Value::Placeholder(_))
+            placeholder_token(&v.value).is_none()
+                && match &v.value {
+                    ast::Value::Placeholder(p) => is_as_written_literal(p),
+                    _ => true,
+                }
         }
         Expr::TypedString(ts) => placeholder_token(&ts.value.value).is_none(),
         Expr::Interval(interval) => is_constant(&interval.value),
@@ -3790,7 +3794,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
             ast::Value::Null => (RockyType::Unknown, true),
             // A placeholder (`?`, `$1`, a Snowflake `$var`) is bound at run
             // time and may be bound to NULL.
-            ast::Value::Placeholder(_) => (RockyType::Unknown, true),
+            ast::Value::Placeholder(p) => (RockyType::Unknown, !is_as_written_literal(p)),
             _ => (RockyType::Unknown, false),
         },
 
