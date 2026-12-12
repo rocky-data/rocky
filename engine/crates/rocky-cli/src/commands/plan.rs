@@ -7871,34 +7871,12 @@ mod warehouse_reading_tests {
     /// `compute_semantic_verdict`.
     #[test]
     fn plan_semantic_verdict_types_a_cast_alike_on_both_sides() {
-        use rocky_core::breaking_change::{BreakingChange, BreakingSeverity};
-
         let fx = narrowed_cast_fixture();
         let verdict = in_dir(fx.dir.path(), || {
             super::compute_semantic_verdict(&fx.config, &fx.models, "HEAD", &fx.state)
         })
         .expect("verdict");
-        // The edit itself is reported as a changed SQL body, for `narrowed`
-        // only. Every other finding comes from the types.
-        let typed: Vec<_> = verdict
-            .findings
-            .iter()
-            .filter(|f| !matches!(f.change, BreakingChange::SqlBodyChanged { .. }))
-            .collect();
-        assert!(
-            matches!(
-                typed.as_slice(),
-                [finding]
-                    if finding.severity == BreakingSeverity::Breaking
-                        && matches!(
-                            &finding.change,
-                            BreakingChange::ColumnTypeChanged { model, .. }
-                                if model.ends_with("narrowed")
-                        )
-            ),
-            "{:?}",
-            verdict.findings
-        );
+        assert_only_the_narrowing(&verdict.findings);
     }
 
     /// Mutation that must turn this red: build the embedded scope with

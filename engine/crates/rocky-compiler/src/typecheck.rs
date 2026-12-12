@@ -5,7 +5,7 @@
 //! CASE/WHEN, and comparisons. Detects type mismatches, join key
 //! incompatibilities, and provides diagnostics with suggestions.
 
-use rocky_sql::dialect::ParseDialect;
+use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
 use crate::types::{
     DecimalOp, InferredType, RockyType, TypedColumn, arithmetic_result_type, common_supertype_of,
 };
+use crate::with_names::WithNames;
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
 
@@ -2956,7 +2957,11 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Value(v) => {
-            placeholder_token(&v.value).is_none() && !matches!(v.value, ast::Value::Placeholder(_))
+            placeholder_token(&v.value).is_none()
+                && match &v.value {
+                    ast::Value::Placeholder(p) => is_as_written_literal(p),
+                    _ => true,
+                }
         }
         Expr::TypedString(ts) => placeholder_token(&ts.value.value).is_none(),
         Expr::Interval(interval) => is_constant(&interval.value),
@@ -3789,7 +3794,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
             ast::Value::Null => (RockyType::Unknown, true),
             // A placeholder (`?`, `$1`, a Snowflake `$var`) is bound at run
             // time and may be bound to NULL.
-            ast::Value::Placeholder(_) => (RockyType::Unknown, true),
+            ast::Value::Placeholder(p) => (RockyType::Unknown, !is_as_written_literal(p)),
             _ => (RockyType::Unknown, false),
         },
 
@@ -5517,11 +5522,11 @@ pub(crate) fn infer_query_types(
 ) -> Result<SelectInference, String> {
     // Each CTE keeps which of its columns are exact, so an outer expression
     // over one is exact only when the CTE's expression is (#2320).
-    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new();
+    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let inferred = {
-                let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+                let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
                 // A CTE Rocky cannot infer fails the query: lineage may still
                 // list its columns (through `*`), and inference would then
                 // have nothing to check them against.
@@ -5538,7 +5543,7 @@ pub(crate) fn infer_query_types(
             ctes.insert(&cte.alias.name, (columns, inferred.relation_inexact));
         }
     }
-    let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+    let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
     infer_set_expr_types(
         query.body.as_ref(),
         InferEnv {
@@ -5548,57 +5553,21 @@ pub(crate) fn infer_query_types(
     )
 }
 
-fn cte_relation<'c>(
+/// The relation a read of `name` reaches: one of `ctes`, or what `outer`
+/// finds. `None` when Rocky cannot tell which (#2696).
+fn relation_in_scope<'c, 'o: 'c>(
     ctes: &'c WithNames<(Vec<TypedColumn>, HashSet<usize>)>,
+    outer: &dyn Fn(&str) -> Option<RelationRef<'o>>,
     name: &str,
 ) -> Option<RelationRef<'c>> {
-    ctes.get(name).map(|(columns, inexact)| RelationRef {
-        columns,
-        inexact: Some(inexact),
-    })
-}
-
-/// The `WITH` names in scope of one query, and what each holds (#2674).
-///
-/// A read matches a `WITH` name spelled exactly as written. It also matches
-/// one that differs only in case when both are unquoted: every warehouse
-/// folds two unquoted names the same way (DuckDB and PostgreSQL to lower
-/// case, Snowflake to upper case), so `WITH Orders AS (...) ... FROM orders`
-/// reads the CTE everywhere. A quoted name keeps its case on some warehouses
-/// and not on others, so it matches only exactly, as before (#2696).
-pub(crate) struct WithNames<V> {
-    entries: Vec<(String, bool, V)>,
-}
-
-impl<V> WithNames<V> {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    /// Bring the `WITH` name `alias` into scope; a later one of the same
-    /// name hides an earlier one.
-    pub(crate) fn insert(&mut self, alias: &ast::Ident, value: V) {
-        self.entries
-            .push((alias.value.clone(), alias.quote_style.is_some(), value));
-    }
-
-    /// What the read spelled `name` (as SQL text) reaches among these
-    /// `WITH` names, if any.
-    pub(crate) fn get(&self, name: &str) -> Option<&V> {
-        if let Some((_, _, value)) = self.entries.iter().rev().find(|(n, ..)| n == name) {
-            return Some(value);
-        }
-        if name.starts_with(['"', '`', '[']) || name.contains('.') {
-            return None;
-        }
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, quoted, _)| !quoted && n.eq_ignore_ascii_case(name))
-            .map(|(_, _, value)| value)
-    }
+    ctes.resolve(
+        name,
+        |(columns, inexact)| RelationRef {
+            columns,
+            inexact: Some(inexact),
+        },
+        || outer(name),
+    )
 }
 
 /// Infer the output columns of one query body: a `SELECT`, a parenthesised
@@ -5783,7 +5752,7 @@ impl SetBranchWalk<'_> {
         place: Option<&str>,
         report: bool,
     ) {
-        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new();
+        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 // A recursive CTE reads itself, not a table of the same name:
@@ -5792,8 +5761,7 @@ impl SetBranchWalk<'_> {
                     ctes.insert(&cte.alias.name, (Vec::new(), HashSet::new()));
                 }
                 let (mut columns, inexact) = {
-                    let lookup =
-                        |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+                    let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
                     let inner = InferEnv {
                         lookup: &lookup,
                         target: env.target,
@@ -5810,7 +5778,7 @@ impl SetBranchWalk<'_> {
                 ctes.insert(&cte.alias.name, (columns, inexact));
             }
         }
-        let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+        let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
         let env = InferEnv {
             lookup: &lookup,
             target: env.target,
@@ -7270,6 +7238,103 @@ mod tests {
             .iter()
             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
             .collect()
+    }
+
+    /// #2696: the CTE's `v` is DOUBLE and the table's is STRING, so the type
+    /// says which one the read reached. Unsure is `Unknown`: never the
+    /// table's type, and never an outer query's CTE.
+    #[test]
+    fn a_quoted_with_name_is_read_as_the_target_reads_it() {
+        use OperandDialect as D;
+        let table = source_schema(&[("v", RockyType::String, false)]);
+        let sources = HashMap::from([("t".to_string(), table)]);
+        let both = OperandTarget::Targets {
+            dialects: vec![D::DuckDb, D::Snowflake],
+            unruled: Vec::new(),
+        };
+        let (cte, table) = (RockyType::Float64, RockyType::String);
+        let unsure = RockyType::Unknown;
+        let body = "SELECT CAST(1 AS DOUBLE) AS v";
+        let expr = "MAX(v) AS v";
+        let one = |with, read| format!("WITH {with} AS ({body}) SELECT {expr} FROM {read}");
+        // A read inside a second CTE and inside a nested `WITH`.
+        let chained =
+            format!("WITH \"T\" AS ({body}), u AS (SELECT {expr} FROM t) SELECT {expr} FROM u");
+        let nested = format!(
+            "WITH t AS ({body}) SELECT {expr} FROM \
+             (WITH \"T\" AS ({body}) SELECT {expr} FROM t) AS q"
+        );
+        for (sql, duckdb, snowflake, postgres) in [
+            (one("T", "t"), &cte, &cte, &cte),
+            (one("\"T\"", "\"T\""), &cte, &cte, &cte),
+            (one("\"T\"", "t"), &cte, &cte, &table),
+            (one("\"t\"", "t"), &cte, &unsure, &cte),
+            (one("T", "\"t\""), &cte, &unsure, &cte),
+            (chained, &cte, &cte, &table),
+            (nested.replace("\"T\"", "\"t\""), &cte, &unsure, &cte),
+            (nested, &cte, &cte, &cte),
+        ] {
+            for (target, expected) in [
+                (OperandTarget::Unconfigured, duckdb),
+                (Some(D::DuckDb).into(), duckdb),
+                (Some(D::Snowflake).into(), snowflake),
+                (Some(D::Postgres).into(), postgres),
+                (both.clone(), snowflake),
+            ] {
+                let columns = infer_select_types_on(&sql, &sources, &target);
+                assert_eq!(&columns[0].data_type, expected, "{sql} on {target:?}");
+            }
+        }
+    }
+
+    /// #2696: `W072` binds a quoted `WITH` name the same way. The other branch
+    /// is a date, so only a read of the CTE (an integer) conflicts.
+    #[test]
+    fn a_set_branch_over_a_quoted_with_name_is_judged_as_the_target_reads_it() {
+        let table = source_schema(&[("v", RockyType::Date, false)]);
+        let sql = "WITH \"t\" AS (SELECT CAST(1 AS BIGINT) AS v) \
+                   SELECT v FROM T UNION ALL SELECT CAST('2026-01-01' AS DATE) AS v";
+        let warns = |sql: &str, dialect: OperandDialect| {
+            let lookup = |name: &str| name.eq_ignore_ascii_case("t").then_some(table.as_slice());
+            !check_set_branch_types("m", sql, &lookup, &Some(dialect).into()).is_empty()
+        };
+        assert!(warns(sql, OperandDialect::DuckDb));
+        assert!(warns(sql, OperandDialect::Postgres));
+        assert!(!warns(sql, OperandDialect::Snowflake));
+        let upper = sql.replace("\"t\"", "\"T\"");
+        assert!(warns(&upper, OperandDialect::Snowflake));
+        assert!(!warns(&upper, OperandDialect::Postgres));
+    }
+
+    /// #2696: `SELECT *` over a read Rocky cannot place claims no column and
+    /// raises nothing.
+    #[test]
+    fn a_star_over_an_unsure_read_raises_no_diagnostic() {
+        let sources = HashMap::from([(
+            "t".to_string(),
+            source_schema(&[("v", RockyType::String, false)]),
+        )]);
+        let sql = "WITH \"t\" AS (SELECT CAST(1 AS DOUBLE) AS v) SELECT * FROM t";
+        let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let diagnostics = |target| {
+            let result = typecheck_project_for_targets(
+                &graph,
+                &sources,
+                &project.models,
+                None,
+                &TargetDialects::uniform(target),
+            );
+            let mut codes: Vec<String> = result
+                .diagnostics
+                .iter()
+                .map(|d| d.code.to_string())
+                .collect();
+            codes.sort();
+            codes
+        };
+        let snowflake = diagnostics(Some(OperandDialect::Snowflake).into());
+        assert_eq!(snowflake, diagnostics(duckdb()));
     }
 
     /// Golden table for #2299, through the full typecheck (lineage edge plus
