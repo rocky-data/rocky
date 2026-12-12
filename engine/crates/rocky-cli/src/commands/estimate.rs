@@ -920,11 +920,11 @@ type = "some-future-warehouse"
     /// DuckDB nests comments, so the quote below is inside a comment and the
     /// `;` ends a statement. Read without nesting, the quote hides the `;`.
     ///
-    /// Mutations that must turn this red, both in `compute_estimate_as`: pass
-    /// `ParseDialect::UNTARGETED` to the second
-    /// `single_explainable_statement` call, on `input_query` (the
-    /// `delete_insert` case, the only check that strategy reaches on DuckDB);
-    /// or to both calls (the `full_refresh` case).
+    /// Mutations that must turn this red, in `compute_estimate_as`: pass
+    /// `ParseDialect::UNTARGETED` to the first
+    /// `single_explainable_statement` call (the `full_refresh` case), or to
+    /// the second, on `input_query` (the `delete_insert` case, which reaches
+    /// no other check on DuckDB).
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn the_estimate_gate_reads_nested_comments_as_duckdb_does() {

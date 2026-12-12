@@ -8699,13 +8699,7 @@ mod warehouse_reading_tests {
         // The base compile runs git from the working directory.
         let findings = in_dir(fx.dir.path(), || {
             super::evaluate_breaking_change_gate(
-                &fx.config,
-                &fx.models,
-                "HEAD",
-                &mut audit,
-                &actor,
-                &record,
-                "hash",
+                &fx.config, &fx.models, "HEAD", &mut audit, &actor, &record, "hash",
             )
         })
         .expect("the gate must not refuse")

@@ -1141,31 +1141,19 @@ mod tests {
         assert_eq!(preview.row_count, 1);
     }
 
-    /// The `;` is inside a nested comment, so DuckDB reads one statement.
-    /// Mutation that must turn this red: pass another adapter type to
-    /// `refuse_a_second_statement` in `compute_preview_rows`, or
-    /// `ParseDialect::UNTARGETED` to `require_single_statement` in it.
+    /// DuckDB reads `e';'` as one string. With no target it is a column `e`
+    /// aliased twice, which does not parse, so the statement check would
+    /// refuse it. A nested comment cannot show this: the lexical scan refuses
+    /// one on every warehouse. Mutation that must turn this red: pass another
+    /// adapter type to `refuse_a_second_statement` in `compute_preview_rows`,
+    /// or `ParseDialect::UNTARGETED` to `require_single_statement` in it.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn a_semicolon_in_a_nested_comment_is_no_second_statement() {
-        let preview = preview_model("SELECT 1 AS a /* /* */ ; */\n")
+    async fn the_statement_check_reads_an_escape_string_as_duckdb_does() {
+        let preview = preview_model("SELECT e';' AS a\n")
             .await
             .expect("DuckDB reads one statement");
         assert_eq!(preview.row_count, 1);
-    }
-
-    /// The reverse reading: DuckDB ends the comment after the quote, so the
-    /// `;` starts a second statement. Read without nesting, the quote hides
-    /// it. Mutation that must turn this red: pass `ParseDialect::UNTARGETED`
-    /// to `require_single_statement` in `refuse_a_second_statement`.
-    #[test]
-    fn the_statement_check_reads_nested_comments_as_duckdb_does() {
-        let sql = "SELECT 1 /* /* */ ' */ ; DROP TABLE victim --'";
-        let failure = refuse_a_second_statement("duckdb", sql).expect_err("two statements");
-        assert_eq!(
-            failure.message, "the preview SQL could not be shown to be one statement",
-            "{failure:?}"
-        );
     }
 
     /// A nested block comment hides a quote from T-SQL but opens a string for
