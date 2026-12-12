@@ -1074,9 +1074,12 @@ enum ReplayEngineKind {
 /// too: one of them could see a `random()` that another reads as text (#2693).
 fn scans_nondeterministic(sql: &str) -> bool {
     use rocky_sql::dialect::ParseDialect;
-    !sql.trim().is_empty()
-        && !(ParseDialect::reads_alike_everywhere(sql)
-            && rocky_sql::determinism::is_deterministic(sql, ParseDialect::UNTARGETED))
+    if sql.trim().is_empty() {
+        return false;
+    }
+    let provably_deterministic = ParseDialect::reads_alike_everywhere(sql)
+        && rocky_sql::determinism::is_deterministic(sql, ParseDialect::UNTARGETED);
+    !provably_deterministic
 }
 
 /// Pass A of DAG replay: reconstruct each recorded model from its provenance
