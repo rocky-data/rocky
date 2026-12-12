@@ -423,8 +423,11 @@ impl DatabricksLoaderAdapter {
             }
             let sql = build_create_table_from_files_sql(target_ref, path, format, options)?;
             info!(sql = %sql, "databricks CREATE TABLE AS read_files");
+            // No result rows are read, so none are checked: a failure here
+            // after the table exists would send a rerun to COPY INTO, which
+            // loads the same rows a second time.
             self.connector
-                .execute_sql(&sql)
+                .execute_statement(&sql)
                 .await
                 .map_err(|e| AdapterError::msg(e.to_string()))?;
             // CTAS doesn't return a load count — read it back.
