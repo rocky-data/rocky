@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rocky_compiler::operand_check::TargetDialects;
+use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::Model;
 use rocky_sql::dialect::ParseDialect;
@@ -298,6 +298,7 @@ fn validate_generated_code(
     // warehouse.
     let dialect = target_dialects.parse_dialect("generated_model");
     let (sql, name) = parse_to_sql(source, format, dialect)?;
+    refuse_ambiguous_reading(&sql, target_dialects.for_model(&name))?;
     // `None` means the caller passed no `--target`, so the model keeps the
     // default the sidecar writer would also derive — one definition, not two
     // that have to agree.
@@ -374,6 +375,30 @@ fn validate_generated_code(
     } else {
         Err(errors.join("\n"))
     }
+}
+
+/// Refuse a draft that the warehouses it can run on read differently (#3021).
+///
+/// Such a model is read with no warehouse's rules
+/// ([`ParseDialect::UNTARGETED`]), so a check could pass on SQL that one of
+/// them runs as something else. `\u` alone does not count, as in
+/// [`OperandTarget::parse_dialect`].
+fn refuse_ambiguous_reading(sql: &str, target: &OperandTarget) -> Result<(), String> {
+    let mut readings = target.known_dialects().iter().map(|d| ParseDialect {
+        escape_constants_keep_u: false,
+        ..d.parse_dialect()
+    });
+    let Some(first) = readings.next() else {
+        return Ok(());
+    };
+    if readings.all(|r| r == first) || ParseDialect::reads_alike_everywhere(sql) {
+        return Ok(());
+    }
+    Err(
+        "the warehouses this model can run on read this SQL differently. Rewrite it without a \
+         `/*` inside a comment, a `\\` inside a string, or an `E'...'` string."
+            .to_string(),
+    )
 }
 
 /// Parse Rocky DSL or raw SQL to a SQL string + suggested name.
@@ -463,6 +488,7 @@ fn build_generated_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocky_compiler::operand_check::OperandDialect;
 
     #[test]
     fn test_extract_code_plain() {
@@ -556,6 +582,37 @@ mod tests {
         assert!(
             validate_proposed_source("", "sql", None, None, None, &Default::default()).is_err()
         );
+    }
+
+    fn validate_on(dialects: &[OperandDialect], sql: &str) -> Result<(), String> {
+        let targets = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        });
+        validate_proposed_source(sql, "sql", None, None, None, &targets).map(|_| ())
+    }
+
+    /// #3021: DuckDB nests comments and Snowflake does not, so DuckDB reads a
+    /// `FROM` here that Snowflake reads as a comment.
+    ///
+    /// Mutation that must turn this red: drop `refuse_ambiguous_reading`.
+    #[test]
+    fn a_draft_two_warehouses_read_differently_is_refused() {
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        let err = validate_on(&[OperandDialect::DuckDb, OperandDialect::Snowflake], sql)
+            .expect_err("the two readings differ");
+        assert!(err.contains("read this SQL differently"), "{err}");
+    }
+
+    #[test]
+    fn a_draft_with_one_reading_is_not_refused_for_it() {
+        use OperandDialect::{DuckDb, Postgres, Snowflake, Trino};
+        let nested = "SELECT 1 AS id /* /* */ -- */";
+        validate_on(&[DuckDb, Snowflake], "SELECT 1 AS id").expect("reads alike");
+        validate_on(&[DuckDb], nested).expect("one warehouse");
+        validate_on(&[DuckDb, Postgres], nested).expect("the two agree");
+        // Trino's rules are the same as no target's, and it is still one target.
+        validate_on(&[Trino], "SELECT 'a\\b' AS id").expect("one warehouse");
     }
 
     #[test]
