@@ -13,7 +13,7 @@
 use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// How one warehouse reads comments and string literals.
 ///
@@ -82,6 +82,22 @@ impl ParseDialect {
         })
     }
 
+    /// Split `sql` into tokens, comments and whitespace included, each with
+    /// its source span. Comments and strings end where [`ParseDialect::parse`]
+    /// ends them.
+    ///
+    /// Lines and columns are 1-based, columns count `char`s, and a span's end
+    /// is the position just past the token.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError`] when the text does not tokenize.
+    pub fn tokenize(self, sql: &str) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+        Tokenizer::new(&Grammar(self), sql)
+            .with_unescape(false)
+            .tokenize_with_location()
+    }
+
     /// Parse `sql` with every quoted text kept as written, so printing the
     /// tree gives back different text for different source.
     ///
@@ -91,11 +107,8 @@ impl ParseDialect {
     /// [`ParseDialect::UNTARGETED`] does. `E'…'` is decoded either way, and is
     /// a name here.
     pub(crate) fn parse_verbatim(sql: &str) -> Result<Vec<Statement>, ParserError> {
-        let grammar = Grammar(Self::UNTARGETED);
-        let tokens = Tokenizer::new(&grammar, sql)
-            .with_unescape(false)
-            .tokenize_with_location()?;
-        Parser::new(&grammar)
+        let tokens = Self::UNTARGETED.tokenize(sql)?;
+        Parser::new(&Grammar(Self::UNTARGETED))
             .with_tokens_with_locations(tokens)
             .parse_statements()
     }
