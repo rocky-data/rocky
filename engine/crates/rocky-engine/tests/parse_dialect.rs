@@ -168,7 +168,7 @@ fn an_escaped_quote_compiles_only_where_the_warehouse_escapes_it() {
 
 /// #3009: a literal Rocky prints again keeps the value DuckDB gives it.
 /// Mutation that must turn this red: clear
-/// `escape_constants_keep_u` for DuckDB.
+/// `UnicodeEscapes::Letters` for DuckDB.
 #[cfg(feature = "duckdb")]
 #[test]
 fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
@@ -211,4 +211,88 @@ fn a_windows_path_in_an_escape_literal_compiles_on_duckdb() {
     let sql = r"select E'C:\Users\me' as p, a from t";
     assert_eq!(duckdb_columns(sql), ["p", "a"]);
     assert_eq!(columns(sql, targets(&[OperandDialect::DuckDb])), ["p", "a"]);
+}
+
+/// #3019: a model on DuckDB and PostgreSQL, which read `\u` differently.
+/// Each literal Rocky prints again is the literal that was written, so DuckDB
+/// gives it the value it gave before. Mutation that must turn this red: in
+/// `OperandTarget::parse_dialect`, do not set `AsWritten`.
+#[test]
+fn a_literal_two_targets_read_differently_prints_as_written() {
+    use OperandDialect::{DuckDb, Postgres};
+    for order in [[DuckDb, Postgres], [Postgres, DuckDb]] {
+        let dialect = targets(&order).parse_dialect("m");
+        for literal in [
+            r"E'\u0041'",
+            r"e'a\U0001F600b'",
+            r"E'\'\u0041\n'",
+            // No `\u` escape, so both targets read the printed text alike.
+            r"E'\\u0041'",
+            r"E'\n'",
+        ] {
+            let sql = format!("SELECT {literal} AS v");
+            let statements = dialect.parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let printed = statements[0].to_string();
+            assert_eq!(printed, sql, "{order:?}");
+            #[cfg(feature = "duckdb")]
+            {
+                let db = rocky_duckdb::DuckDbConnector::in_memory().unwrap();
+                let value = |sql: &str| {
+                    db.execute_sql(sql)
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                        .rows
+                };
+                assert_eq!(value(&printed), value(&sql), "{sql} printed as {printed}");
+            }
+        }
+        // PostgreSQL refuses a `\u` that names no character, so this target
+        // set still does.
+        assert!(dialect.parse(r"SELECT E'C:\Users'").is_err(), "{order:?}");
+    }
+}
+
+/// #3019: the literal kept as written is still a string constant to the
+/// compile, not a value bound at run time that may be NULL.
+/// Mutation that must turn this red: type every placeholder as nullable.
+#[test]
+fn a_literal_kept_as_written_is_not_nullable() {
+    let nullable = |dialects: &[OperandDialect]| {
+        let sql = r"select coalesce(E'\u0041', E'\u0041') as v";
+        let result = compile_model(sql, targets(dialects)).unwrap();
+        result.type_check.typed_models["m"][0].nullable
+    };
+    assert_eq!(
+        nullable(&[OperandDialect::DuckDb, OperandDialect::Postgres]),
+        nullable(&[OperandDialect::DuckDb])
+    );
+}
+
+/// #3019: the SQL of an inlined ephemeral model is printed again, on the
+/// consumer's two targets. Mutation that must turn this red: in
+/// `ParseDialect::parse_verbatim`, skip `keep_as_written`.
+#[test]
+fn an_inlined_ephemeral_keeps_the_literal_two_targets_read_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "e", r"select E'\u0041' as v");
+    let sidecar = dir.path().join("e.toml");
+    let config = std::fs::read_to_string(&sidecar).unwrap();
+    std::fs::write(
+        &sidecar,
+        format!("{config}\n[strategy]\ntype = \"ephemeral\"\n"),
+    )
+    .unwrap();
+    write_model(dir.path(), "m", "select v from e");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: targets(&[OperandDialect::DuckDb, OperandDialect::Postgres]),
+        ..Default::default()
+    })
+    .unwrap();
+    let consumer = result
+        .project
+        .models
+        .iter()
+        .find(|m| m.config.name == "m")
+        .unwrap();
+    assert!(consumer.sql.contains(r"E'\u0041'"), "{}", consumer.sql);
 }

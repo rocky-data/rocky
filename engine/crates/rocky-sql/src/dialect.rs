@@ -34,9 +34,30 @@ pub struct ParseDialect {
     pub backslash_escapes: bool,
     /// `E'…'` is a string whose `\'` is a quote. Off: `E` is a name.
     pub escape_string_constants: bool,
-    /// `\u` and `\U` inside `E'…'` are the plain letters. Off: `\uXXXX` and
-    /// `\UXXXXXXXX` are one Unicode character, as `sqlparser` reads them.
-    pub escape_constants_keep_u: bool,
+    /// What `\u` and `\U` mean inside `E'…'`.
+    pub unicode_escapes: UnicodeEscapes,
+}
+
+/// What `\u` and `\U` mean inside `E'…'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UnicodeEscapes {
+    /// `\uXXXX` and `\UXXXXXXXX` are one Unicode character, as `sqlparser`
+    /// reads them. PostgreSQL does this.
+    #[default]
+    Decode,
+    /// `\u` and `\U` are the plain letters. DuckDB does this.
+    Letters,
+    /// The warehouses the SQL runs on disagree (#3019). The literal is kept
+    /// as written, so re-printed SQL gives each of them its own reading. It
+    /// is refused where `Decode` refuses it.
+    AsWritten,
+}
+
+/// True when `placeholder` is an `E'…'` literal that
+/// [`UnicodeEscapes::AsWritten`] kept as written. It is a string constant,
+/// not a value bound at run time.
+pub fn is_as_written_literal(placeholder: &str) -> bool {
+    placeholder.starts_with("E'") || placeholder.starts_with("e'")
 }
 
 impl ParseDialect {
@@ -46,7 +67,7 @@ impl ParseDialect {
         nested_comments: false,
         backslash_escapes: false,
         escape_string_constants: false,
-        escape_constants_keep_u: false,
+        unicode_escapes: UnicodeEscapes::Decode,
     };
 
     /// True when every warehouse reads `sql` the same way: the comments and
@@ -83,7 +104,13 @@ impl ParseDialect {
                 nested_comments: rules & 1 != 0,
                 backslash_escapes: rules & 2 != 0,
                 escape_string_constants: rules & 4 != 0,
-                escape_constants_keep_u: rules & 8 != 0,
+                // `AsWritten` changes how a literal prints, not where it
+                // ends.
+                unicode_escapes: if rules & 8 != 0 {
+                    UnicodeEscapes::Letters
+                } else {
+                    UnicodeEscapes::Decode
+                },
             };
             print(dialect).as_ref() == Some(&untargeted)
         })
@@ -113,7 +140,7 @@ impl ParseDialect {
                 .tokenize_with_location()
         };
         let has_unicode_escape = sql.contains("\\u") || sql.contains("\\U");
-        if !(self.escape_constants_keep_u && has_unicode_escape) {
+        if !(self.unicode_escapes == UnicodeEscapes::Letters && has_unicode_escape) {
             return tokenize(sql);
         }
         // `sqlparser` refuses a `\u` that names no character, such as
@@ -153,9 +180,10 @@ impl ParseDialect {
     /// holds for a quoted name. Kept as written, the value of a literal or a
     /// quoted identifier still holds its doubled quotes, so do not read it as
     /// the value the warehouse sees. `E'…'` is decoded either way, and printed
-    /// escaped again.
+    /// escaped again, unless [`UnicodeEscapes::AsWritten`] keeps it as written,
+    /// as in [`ParseDialect::parse`].
     pub(crate) fn parse_verbatim(self, sql: &str) -> Result<Vec<Statement>, ParserError> {
-        parse_tokens(&Grammar(self), self.tokens(sql, false)?)
+        self.parse_model_tokens(sql, self.tokens(sql, false)?)
     }
 
     /// Parse `sql` into its statements.
@@ -169,10 +197,14 @@ impl ParseDialect {
     /// decoded text without escaping it again: `'a\\b'` would come back as
     /// `'a\b'`, which the warehouse reads as a backspace.
     ///
-    /// With `escape_constants_keep_u` on, `E'\U0001F600'` has the value
+    /// Under [`UnicodeEscapes::Letters`], `E'\U0001F600'` has the value
     /// `U0001F600` and `E'\u0041'` the value `u0041`. `sqlparser` would decode
     /// each to one character and print that, so re-printed SQL would change
     /// value, and refuse `E'C:\Users'`, where `\U` names no character (#3009).
+    ///
+    /// Under [`UnicodeEscapes::AsWritten`], an `E'…'` literal whose value
+    /// those two readings disagree on is a [`Value::Placeholder`] holding its
+    /// source text (see [`is_as_written_literal`]), so it prints unchanged.
     ///
     /// # Errors
     ///
@@ -184,8 +216,41 @@ impl ParseDialect {
                 undouble_quotes(&mut token.token);
             }
         }
+        self.parse_model_tokens(sql, tokens)
+    }
+
+    /// The statements of `tokens`, the tokens of `sql`. Both entry points
+    /// end here, so that each keeps a literal [`UnicodeEscapes::AsWritten`]
+    /// asks for.
+    fn parse_model_tokens(
+        self,
+        sql: &str,
+        mut tokens: Vec<TokenWithSpan>,
+    ) -> Result<Vec<Statement>, ParserError> {
+        if self.unicode_escapes == UnicodeEscapes::AsWritten {
+            keep_as_written(&Grammar(self), sql, &mut tokens)?;
+        }
         parse_tokens(&Grammar(self), tokens)
     }
+}
+
+/// Make a placeholder of every `E'…'` token that reads differently with `\u`
+/// and `\U` as plain letters. A placeholder prints its text unchanged.
+fn keep_as_written(
+    grammar: &Grammar,
+    sql: &str,
+    tokens: &mut [TokenWithSpan],
+) -> Result<(), TokenizerError> {
+    for token in tokens {
+        if !matches!(token.token, Token::EscapedStringLiteral(_)) {
+            continue;
+        }
+        let source = &sql[byte_range(sql, token)?];
+        if keep_u(grammar, source, token.span.start)? != token.token {
+            token.token = Token::Placeholder(source.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// [`ParseDialect::parse_verbatim`] for a caller that brings its own
@@ -522,7 +587,7 @@ mod tests {
     #[test]
     fn a_unicode_escape_stays_a_plain_letter() {
         let keeps = ParseDialect {
-            escape_constants_keep_u: true,
+            unicode_escapes: UnicodeEscapes::Letters,
             ..ESCAPE_CONSTANT
         };
         let sql = "SELECT 'é' AS a,\n E'é\\U0001F600' AS b, E'\\\\U1' AS c";
@@ -546,7 +611,7 @@ mod tests {
     #[test]
     fn a_unicode_escape_that_names_no_character_parses() {
         let keeps = ParseDialect {
-            escape_constants_keep_u: true,
+            unicode_escapes: UnicodeEscapes::Letters,
             ..ESCAPE_CONSTANT
         };
         for (literal, printed) in [
