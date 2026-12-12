@@ -123,6 +123,7 @@ pub(crate) enum GateReason {
 
 impl GateReason {
     /// Stable lowercase token for structured logs / programmatic branching.
+    /// Persisted on the run record (#2759): never rename one.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             GateReason::Skipped => "skipped_unchanged",

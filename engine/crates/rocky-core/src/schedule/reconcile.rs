@@ -2502,6 +2502,7 @@ cron = "also invalid"
         finished: DateTime<Utc>,
     ) -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: format!("run-{}", uuid::Uuid::new_v4()),
             started_at: started,
             finished_at: finished,

@@ -14950,6 +14950,7 @@ schema_template = "s__{source}"
         };
         let store = StateStore::open(state_path).unwrap();
         let record = RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at,
             finished_at: started_at,

@@ -79,6 +79,13 @@
             "null"
           ]
         },
+        "model_decisions": {
+          "description": "The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.",
+          "items": {
+            "$ref": "#/definitions/RunModelDecisionRecord"
+          },
+          "type": "array"
+        },
         "models": {
           "description": "Per-model execution details for this run.",
           "items": {
@@ -178,6 +185,36 @@
         "started_at",
         "status",
         "trigger"
+      ],
+      "type": "object"
+    },
+    "RunModelDecisionRecord": {
+      "description": "One persisted skip, build or reuse decision in `rocky history`.\n\nThe values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.",
+      "properties": {
+        "decision": {
+          "description": "`build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "The model's name.",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.",
+          "type": "string"
+        },
+        "reused_from_run_id": {
+          "description": "The prior run a `reused` model points to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decision",
+        "model_name",
+        "reason_code"
       ],
       "type": "object"
     },
