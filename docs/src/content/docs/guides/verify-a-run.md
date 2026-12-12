@@ -247,6 +247,10 @@ Four checks, none needing the `rocky` binary.
 
 **Check 1: the IR hash.** Parse `model_ir_canonical_json` back into a `ModelIr` (the exact canonical JSON the recorder hashed), recompute its `skip_hash`, and confirm it equals the recorded `skip_hash`.
 
+:::note[Records from Rocky 1.98.0 or older]
+The `skip_hash` includes a version number for the rules that normalise the SQL (`NORMALIZER_VERSION`). It is 1 in Rocky 1.98.0 and older, and 2 in later releases. A record written with version 1 does not recompute with version 2, even when nothing was tampered with. Recompute it with the hashing code of the release that wrote it. To find that release, read `rocky_version` on the run record with the same `run_id`.
+:::
+
 **Check 2: the input hash.** Every input is in the record:
 
 1. Read `skip_hash` and the target `catalog.schema.table` identity off `target` in the parsed `model_ir_canonical_json`.
