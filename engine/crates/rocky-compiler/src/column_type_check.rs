@@ -78,6 +78,7 @@ use crate::udf::FunctionRegistry;
 /// own functions, which are not judged against DuckDB's built-ins.
 /// `written_for` is the dialect `[portability] target_dialect` names: a
 /// project written for another dialect is not judged.
+#[allow(clippy::too_many_arguments)]
 pub fn check_column_types(
     models: &[rocky_core::models::Model],
     typed_models: &IndexMap<String, Vec<TypedColumn>>,
