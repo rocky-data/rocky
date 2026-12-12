@@ -630,7 +630,7 @@ pub(crate) fn verify_plan_models_for_apply(
                 models_glob: None,
             }],
             seeds_dir: None,
-            target_dialects: Default::default(),
+            target_dialects: super::compile::target_dialects(cfg, config_path),
         }
     } else {
         // `config_path` is resolved against `root` by the apply entry point,
@@ -695,5 +695,64 @@ mod warehouse_reading_tests {
             .compile(&Default::default(), super::NoModels::Error)
             .expect("compiles");
         assert_eq!(compiled[0].models().len(), 2);
+    }
+
+    /// Apply rebuilds a backfill's scope from the plan, so it must read the
+    /// models as the plan did. Mutation that must turn this red: give the
+    /// backfill scope in `verify_plan_models_for_apply` default
+    /// `target_dialects`.
+    #[test]
+    fn a_backfill_apply_reads_as_the_warehouse_does() {
+        use crate::plan_store::PlanKind;
+        use rocky_core::config::PolicyPrincipal;
+
+        let fx = fixture();
+        let root = fx.dir.path();
+        let cfg = fx.config();
+        let run_plan: crate::output::RunPlan = serde_json::from_value(serde_json::json!({
+            "filter": null,
+            "models_dir": fx.models.to_string_lossy(),
+        }))
+        .expect("run plan");
+        let scope = super::ApprovalScope {
+            dag: false,
+            units: vec![super::ScopeUnit {
+                pipeline: None,
+                models_dir: fx.models.clone(),
+                models_glob: None,
+            }],
+            seeds_dir: None,
+            target_dialects: crate::commands::target_dialects_at(&fx.config),
+        };
+        let capabilities = crate::commands::plan::compute_embedded_capabilities_for_scope(
+            &fx.config,
+            Some(&scope),
+            "HEAD",
+            Some(&fx.state),
+            None,
+            false,
+        )
+        .expect("capabilities");
+        assert!(capabilities.models_fingerprint.is_some());
+        let plan_id = crate::plan_store::write_plan_governed(
+            root,
+            PlanKind::Backfill,
+            &run_plan,
+            PolicyPrincipal::Agent,
+            capabilities,
+        )
+        .expect("plan");
+        let plan = crate::plan_store::read_plan(root, &plan_id).expect("read plan");
+
+        super::verify_plan_models_for_apply(
+            &plan,
+            &plan_id,
+            Some(&cfg),
+            &fx.config,
+            root,
+            &run_plan,
+            PolicyPrincipal::Agent,
+        )
+        .expect("unchanged models apply");
     }
 }
