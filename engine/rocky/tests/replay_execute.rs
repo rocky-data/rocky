@@ -163,6 +163,7 @@ fn record_run(store: &StateStore, models: &[&str]) {
     let now = Utc::now();
     store
         .record_run(&RunRecord {
+            model_decisions: Vec::new(),
             run_id: RUN_ID.to_string(),
             started_at: now,
             finished_at: now,

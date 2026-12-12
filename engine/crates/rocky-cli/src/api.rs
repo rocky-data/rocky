@@ -9771,6 +9771,7 @@ mod tests {
         let store = StateStore::open(&state_path).expect("store");
         store
             .record_run(&RunRecord {
+                model_decisions: Vec::new(),
                 run_id: "run-orders-1".to_string(),
                 started_at: started,
                 finished_at: started + chrono::Duration::minutes(1),

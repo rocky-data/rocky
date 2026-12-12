@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **run:** the skip, build and reuse decisions of a run are now stored with its run record (#2759). `rocky history --output json` and `GET /api/v1/runs` list them per run in a new `model_decisions` field: the model, `build`, `skip` or `reused`, a stable `reason_code`, and for a reuse the run whose files it points to. The Runs screen shows them in the run panel. The field is left out when a run recorded no decision, and for runs recorded before this release. An absent field does not mean that nothing was skipped. A decision is not an outcome: a model marked `build` may have failed or never started. The state schema version does not change: an older binary ignores the field. `rocky run --output json` does not change.
+
 ### Fixed
 
 - **compile, run:** a model that both a DuckDB pipeline and a PostgreSQL pipeline load now keeps the value of an `E'…'` string that holds a `\u` or `\U` escape when Rocky prints its SQL again (`defer`, ephemeral inlining) (#3019). Before, `E'\u0041'` was printed as `E'A'`, and DuckDB, which read `u0041`, then read `A`. Such a literal is now kept as written, so each warehouse reads it as before. A literal that PostgreSQL refuses is still refused.
