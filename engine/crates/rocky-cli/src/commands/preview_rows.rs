@@ -1097,6 +1097,63 @@ mod tests {
         .expect_err("the selection is refused");
 
         assert_eq!(failure.kind, "unsupported_model_kind", "{failure:?}");
+        assert_eq!(
+            failure.message, "selection is not a single SELECT statement",
+            "{failure:?}"
+        );
+    }
+
+    /// Preview the one model `sql` in a DuckDB project.
+    #[cfg(feature = "duckdb")]
+    async fn preview_model(sql: &str) -> Result<PreviewRowsOutput, PreviewFailure> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n",
+                dir.path().join("p.duckdb").display()
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("m.sql"), sql).unwrap();
+        std::fs::write(
+            models.join("m.toml"),
+            "name = \"m\"\n[target]\ncatalog = \"p\"\nschema = \"main\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        compute_preview_rows(&config, "m", None, 10, true, None, &models, None, None).await
+    }
+
+    /// Without comment nesting this reads as a bare `SELECT`. Mutation that
+    /// must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `is_single_select` in `admit_model`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_model_gate_reads_nested_comments_as_duckdb_does() {
+        let preview = preview_model("SELECT /* /* */ -- */ 1 AS a\n")
+            .await
+            .expect("DuckDB reads one SELECT");
+        assert_eq!(preview.row_count, 1);
+    }
+
+    /// DuckDB reads `e';'` as one string. With no target it is a column `e`
+    /// aliased twice, which does not parse, so the statement check would
+    /// refuse it. A nested comment cannot show this: the lexical scan refuses
+    /// one on every warehouse. Mutation that must turn this red: pass another
+    /// adapter type to `refuse_a_second_statement` in `compute_preview_rows`,
+    /// or `ParseDialect::UNTARGETED` to `require_single_statement` in it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_statement_check_reads_an_escape_string_as_duckdb_does() {
+        let preview = preview_model("SELECT e';' AS a\n")
+            .await
+            .expect("DuckDB reads one statement");
+        assert_eq!(preview.row_count, 1);
     }
 
     /// A nested block comment hides a quote from T-SQL but opens a string for

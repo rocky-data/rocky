@@ -6248,3 +6248,32 @@ max_retries = 0
         );
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// #3023: `review --approve` types a `CAST` on the base as on HEAD, so the
+    /// narrowing is the only type finding. Mutation that must turn this red:
+    /// compile the base or HEAD with default dialects in
+    /// `compute_review_findings`.
+    #[test]
+    fn review_findings_type_a_cast_alike_on_both_sides() {
+        let fx = narrowed_cast_fixture();
+        let findings = super::compute_review_findings(
+            &fx.config,
+            &fx.models,
+            None,
+            None,
+            &fx.state,
+            "HEAD",
+            Some(fx.dir.path()),
+        )
+        .expect("findings");
+        let super::ReviewFindings::Computed(findings) = findings else {
+            panic!("the compare must run");
+        };
+        assert_only_the_narrowing(&findings);
+    }
+}

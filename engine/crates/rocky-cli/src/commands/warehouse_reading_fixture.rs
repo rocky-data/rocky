@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rocky_core::breaking_change::{BreakingChange, BreakingFinding, BreakingSeverity};
+
 pub(crate) const NESTED_SQL: &str = "SELECT id FROM /* /* */ -- */ up\n";
 
 pub(crate) struct Fixture {
@@ -104,6 +106,29 @@ pub(crate) fn narrowed_cast_fixture() -> Fixture {
     )
     .unwrap();
     fixture
+}
+
+/// The edit itself is reported as a changed SQL body, for `narrowed` only.
+/// Every other finding comes from the types: [`narrowed_cast_fixture`] must
+/// give one breaking type change on `narrowed` and nothing on `unchanged`.
+pub(crate) fn assert_only_the_narrowing(findings: &[BreakingFinding]) {
+    let typed: Vec<_> = findings
+        .iter()
+        .filter(|f| !matches!(f.change, BreakingChange::SqlBodyChanged { .. }))
+        .collect();
+    assert!(
+        matches!(
+            typed.as_slice(),
+            [finding]
+                if finding.severity == BreakingSeverity::Breaking
+                    && matches!(
+                        &finding.change,
+                        BreakingChange::ColumnTypeChanged { model, .. }
+                            if model.ends_with("narrowed")
+                    )
+        ),
+        "{findings:?}"
+    );
 }
 
 fn commit(fixture: &Fixture) {
