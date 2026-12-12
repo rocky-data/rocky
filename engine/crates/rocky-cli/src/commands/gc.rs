@@ -5818,6 +5818,51 @@ effect = "allow"
         path
     }
 
+    /// #3021: the gc gate and both seam re-gates compile the models with the
+    /// warehouse's rules. Read without them the project has a cycle, and each
+    /// gate refuses the plan.
+    ///
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `run_gc_apply_in_with` or at any of its gates.
+    #[tokio::test]
+    async fn gc_apply_gates_read_models_as_the_warehouse_does() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let fx = crate::commands::warehouse_reading_fixture::cycle_fixture_with(
+            "\n[state]\nbackend = \"s3\"\ns3_bucket = \"test\"\n\
+             concurrency_control = \"cas\"\non_upload_failure = \"skip\"\n\
+             \n[state.retry]\nmax_retries = 0\n\
+             \n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"gc\"\neffect = \"allow\"\nscope = { any = true }\n",
+        );
+        let root = fx.dir.path();
+        let plan_id = {
+            let store = StateStore::open(&harness.pod_b.state_path).unwrap();
+            let old = Utc::now() - Duration::days(30);
+            seed(&store, "r1", "orders", "SELECT 1 AS id", &[], HA, 500, old);
+            record_run(&store, "r1", "orders");
+            let plan = plan_from_store(&store, Utc::now(), 7);
+            write_plan_with_principal(root, PlanKind::Gc, &plan, PolicyPrincipal::Human).unwrap()
+        };
+        crate::commands::review::write_test_review_marker(root, &plan_id);
+        rocky_core::state_sync::upload_state(&harness.pod_b.cfg, &harness.pod_b.state_path, false)
+            .await
+            .unwrap();
+
+        run_gc_apply_in_with(
+            root,
+            &fx.config,
+            &plan_id,
+            &harness.pod_b.state_path,
+            PolicyPrincipal::Human,
+            &rocky_core::config::PrincipalRef::unnamed(),
+            true,
+            std::sync::Arc::new(FixedLivenessOracle::reclaimable()),
+        )
+        .await
+        .expect("an allow rule over a project DuckDB can read");
+    }
+
     fn write_cas_config(root: &Path) -> std::path::PathBuf {
         let path = root.join("rocky.toml");
         std::fs::write(

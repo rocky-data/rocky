@@ -68,6 +68,21 @@ pub(crate) fn fixture() -> Fixture {
     fixture_with("")
 }
 
+/// `down` and `leaf` for [`cycle_fixture_with`]. DuckDB reads the second line
+/// of `down` as one comment. Read with no warehouse's rules, its `UNION ALL`
+/// reads `leaf`, which reads `down`: a cycle, so the project does not compile.
+const CYCLE_SQL: &str = "SELECT id FROM up\n/* /* */ UNION ALL SELECT id FROM leaf -- */\n";
+
+/// [`fixture_with`] for a reader whose only visible failure is a compile that
+/// errors. [`fixture_with`]'s own project still returns from a compile that
+/// reads it wrong.
+pub(crate) fn cycle_fixture_with(extra: &str) -> Fixture {
+    let fixture = fixture_with(extra);
+    write_model(&fixture.models, "down", CYCLE_SQL);
+    write_model(&fixture.models, "leaf", "SELECT id FROM down\n");
+    fixture
+}
+
 /// The fixture as one commit, then `down` gains a column in the working tree.
 pub(crate) fn committed_fixture() -> Fixture {
     let fixture = fixture();
