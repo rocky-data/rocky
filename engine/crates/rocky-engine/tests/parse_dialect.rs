@@ -180,6 +180,11 @@ fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
         r"E'\\U0041'",
         r"E'\u0041'",
         r"E'\uD6A9'",
+        // Not the form of one character.
+        r"E'\user'",
+        r"E'C:\Users\me'",
+        r"E'\uD83D'",
+        r"E'\u'",
         r"E'\x41\101\n\t\\\'q'",
     ] {
         let sql = format!("SELECT {literal} AS v");
@@ -196,4 +201,14 @@ fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
             "{sql} printed as {reprinted}"
         );
     }
+}
+
+/// #3009: DuckDB accepts a `\U` that names no character. Mutation that must
+/// turn this red: the same as for the test above.
+#[cfg(feature = "duckdb")]
+#[test]
+fn a_windows_path_in_an_escape_literal_compiles_on_duckdb() {
+    let sql = r"select E'C:\Users\me' as p, a from t";
+    assert_eq!(duckdb_columns(sql), ["p", "a"]);
+    assert_eq!(columns(sql, targets(&[OperandDialect::DuckDb])), ["p", "a"]);
 }
