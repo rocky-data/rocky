@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **databricks:** a query result that Databricks splits into chunks is now read in full (#2775). Before, Rocky kept the first chunk only and passed it on as the whole result, so a test or check that counts rows could count too few. A failed chunk read is read again; the statement is never submitted again. A result still shorter than the row count the warehouse reports is now an error (`failure_kind: "unknown"`, not retried). Tested against mocked responses, not a live warehouse.
+- **databricks:** a query result that Databricks splits into chunks is now read in full (#2775). Before, Rocky kept the first chunk only and passed it on as the whole result, so a test or check that counts rows could count too few. A `content_addressed` table on Databricks could also be committed with the first chunk only, with the run reported as success. Rebuild such tables with `rocky run --force-rebuild --no-reuse`, then the models that read them. A failed chunk read is read again; the statement is never submitted again. A result still shorter than the row count the warehouse reports is now an error (`failure_kind: "unknown"`, not retried). Tested against mocked responses, not a live warehouse.
 
 ## [1.98.0] — 2026-12-11
 

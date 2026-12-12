@@ -2197,6 +2197,20 @@ mod tests {
 
     /// A timed-out statement may still run on the warehouse, so it is never
     /// resubmitted (#2768): a resubmit could run it twice.
+    /// The statement already succeeded, so a retry would run it again.
+    #[test]
+    fn test_not_transient_incomplete_result() {
+        let err = ConnectorError::IncompleteResult {
+            id: "stmt-1".into(),
+            received: 1,
+            reason: "chunk 1: API error 503".into(),
+        };
+        assert!(!is_transient(&err));
+        let failure = classify_connector_failure(&AdapterError::new(err));
+        assert_eq!(failure, FailureClass::Permanent);
+        assert!(!failure.is_retryable());
+    }
+
     #[test]
     fn test_not_transient_timeout() {
         let err = ConnectorError::Timeout {

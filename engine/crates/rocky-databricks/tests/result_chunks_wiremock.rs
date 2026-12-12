@@ -4,15 +4,18 @@
 //! Response shapes follow the Statement Execution API reference: the first
 //! response nests `result`, and `.../result/chunks/{i}` returns a bare one.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use rocky_adapter_sdk::{LoadOptions, LoadSource, LoaderAdapter, TableRef};
 use rocky_core::config::RetryConfig;
 use rocky_databricks::auth::{Auth, AuthConfig};
 use rocky_databricks::connector::{
     ConnectorConfig, ConnectorError, DatabricksConnector, QueryResult,
 };
+use rocky_databricks::loader::DatabricksLoaderAdapter;
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn connector(server: &MockServer, max_retries: u32) -> DatabricksConnector {
@@ -226,4 +229,60 @@ async fn a_statement_with_no_result_rows_passes() {
         .unwrap();
 
     assert!(result.rows.is_empty());
+}
+
+/// A load creates the table first. An error there would make a rerun take
+/// `COPY INTO` and load the rows twice, so the create reads no result rows.
+#[tokio::test]
+async fn a_create_load_does_not_check_the_row_count_of_the_create() {
+    let server = MockServer::start().await;
+    let statements = [
+        ("DESCRIBE TABLE", json!({"state": "FAILED"}), 0, Value::Null),
+        (
+            "CREATE TABLE",
+            json!({"state": "SUCCEEDED"}),
+            5,
+            Value::Null,
+        ),
+        (
+            "SELECT COUNT",
+            json!({"state": "SUCCEEDED"}),
+            1,
+            json!({"data_array": [["5"]]}),
+        ),
+    ];
+    for (sql, status, total, result) in statements {
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_string_contains(sql))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "stmt-1",
+                "status": status,
+                "manifest": {"total_row_count": total},
+                "result": result
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let loader = DatabricksLoaderAdapter::new(Arc::new(connector(&server, 0)));
+
+    let loaded = loader
+        .load(
+            &LoadSource::CloudUri("s3://bucket/data.parquet".into()),
+            &TableRef {
+                catalog: "c".into(),
+                schema: "s".into(),
+                table: "t".into(),
+            },
+            &LoadOptions {
+                create_table: true,
+                truncate_first: false,
+                ..LoadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(loaded.rows_loaded, 5);
 }
