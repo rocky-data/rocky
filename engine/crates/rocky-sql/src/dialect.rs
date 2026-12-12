@@ -98,6 +98,21 @@ impl ParseDialect {
             .tokenize_with_location()
     }
 
+    /// Parse `sql` with every quoted text kept as written, so printing the
+    /// tree gives back different text for different source.
+    ///
+    /// `sqlparser` decodes `'a''''b'` to `a''b` and prints that without
+    /// escaping it again, which is how it prints `'a''b'`. For comparing SQL
+    /// only: a value in this tree still holds its doubled quotes. It reads as
+    /// [`ParseDialect::UNTARGETED`] does. `E'…'` is decoded either way, and is
+    /// a name here.
+    pub(crate) fn parse_verbatim(sql: &str) -> Result<Vec<Statement>, ParserError> {
+        let tokens = Self::UNTARGETED.tokenize(sql)?;
+        Parser::new(&Grammar(Self::UNTARGETED))
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    }
+
     /// Parse `sql` into its statements.
     ///
     /// With `backslash_escapes` on, a literal that holds a `\` keeps its
