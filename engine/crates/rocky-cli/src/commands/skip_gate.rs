@@ -1105,6 +1105,46 @@ mod tests {
         assert!(!gate.is_eligible(&model, &ir));
     }
 
+    /// #2693: DuckDB nests comments, so this model calls `random()` there. Read
+    /// flat, the call is inside a string and the model looks deterministic.
+    /// Mutation that must turn this red: scan with `ParseDialect::UNTARGETED`
+    /// in `is_eligible`.
+    #[test]
+    fn a_random_call_only_the_target_sees_is_never_skipped() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("m.sql"),
+            "SELECT a AS /* /* */ ' */ x, random() AS r -- '\n FROM raw.t",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        for (target, eligible) in [
+            (OperandDialect::DuckDb, false),
+            // Control: Trino reads the same text flat, so it runs no `random()`.
+            (OperandDialect::Trino, true),
+        ] {
+            let models = rocky_core::models::load_models_from_dir(tmp.path(), None).unwrap();
+            let project = rocky_compiler::project::Project::from_models_for_targets(
+                models,
+                &Default::default(),
+                &TargetDialects::uniform(Some(target).into()),
+            )
+            .unwrap();
+            let model = project.model("m").unwrap();
+            let gate = SkipGate::new(rowcount_cfg(), &project);
+            assert_eq!(
+                gate.is_eligible(model, &model.to_model_ir()),
+                eligible,
+                "{target:?}"
+            );
+        }
+    }
+
     /// B3a finding: a watermark that advanced by less than one second has
     /// moved. With the default tolerance of `0`, only an identical reading is
     /// unchanged; a tolerance compares the exact gap, in both directions.
