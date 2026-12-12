@@ -2657,7 +2657,8 @@ mod tests {
         let models = dir.path().join("models");
         fs::create_dir_all(&models).unwrap();
         write_model(&models, "orders", "SELECT 1 AS id");
-        let head = compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
+        let head =
+            compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
         let head_models: Vec<Model> = head.project.models.clone();
 
         // HEAD-only: the added row takes HEAD's target.
@@ -2807,7 +2808,8 @@ mod tests {
         let models = dir.path().join("models");
         fs::create_dir_all(&models).unwrap();
         write_model(&models, "orders", "SELECT 1 AS id");
-        let head = compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
+        let head =
+            compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
         let head_models: Vec<Model> = head.project.models.clone();
 
         let removed = classify_model_changes(
@@ -2878,7 +2880,8 @@ mod tests {
             "reader",
             "SELECT id FROM src_orders UNION ALL SELECT id FROM src_orders",
         );
-        let head_compile = compile_head(head, sources.clone(), &Default::default()).expect("head compile");
+        let head_compile =
+            compile_head(head, sources.clone(), &Default::default()).expect("head compile");
 
         let base_dir = TempDir::new().unwrap();
         let base = base_dir.path();
@@ -3076,8 +3079,10 @@ mod tests {
             "purchases",
             "SELECT id, status FROM src_orders",
         );
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(
             b"R100\tmodels/orders.sql\tmodels/purchases.sql\n\
               R100\tmodels/orders.toml\tmodels/purchases.toml\n\
@@ -3145,8 +3150,10 @@ mod tests {
             "orders",
             "SELECT id FROM src_orders",
         );
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(
             b"R100\tmodels/orders_v1.sql\tmodels/orders_v2.sql\n\
               R100\tmodels/orders_v1.toml\tmodels/orders_v2.toml\n",
@@ -3202,8 +3209,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3262,8 +3271,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3309,8 +3320,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s", "orders");
         write_model_at(head_dir.path(), "b", "b", "s2", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\nM\tmodels/b.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3372,8 +3385,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_ephemeral(head_dir.path(), "e", "e", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3409,8 +3424,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"A\tmodels/b.sql\nA\tmodels/b.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3450,8 +3467,10 @@ mod tests {
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
         write_model_at(head_dir.path(), "c", "c", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3491,8 +3510,10 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "a_tbl");
         write_model_at(head_dir.path(), "b", "b", "s", "b_tbl");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3715,7 +3736,8 @@ mod tests {
             "orders",
             "SELECT id FROM (SELECT 1 AS id) AS src",
         );
-        let compile = compile_head(dir.path(), HashMap::new(), &Default::default()).expect("compile");
+        let compile =
+            compile_head(dir.path(), HashMap::new(), &Default::default()).expect("compile");
 
         for status in ['A', 'D'] {
             let files = vec![changed("models/orders.contract.toml", status)];
@@ -3750,8 +3772,10 @@ mod tests {
             "---toml\nname = \"orders_sql\"\ntarget = { catalog = \"c\", schema = \"s\", table = \"orders_sql\" }\n---\nSELECT id FROM src_orders\n",
         )
         .unwrap();
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
 
         let changes = classify_model_changes(
             &[changed("models/orders.sql", 'A')],
@@ -3828,7 +3852,8 @@ mod tests {
                 ("name", rocky_ir::RockyType::String),
             ],
         );
-        let result = compile_head(models_dir, sources, &Default::default()).expect("compile succeeds");
+        let result =
+            compile_head(models_dir, sources, &Default::default()).expect("compile succeeds");
         let ir = project_ir_from_compile(&result);
 
         assert_eq!(ir.models.len(), 1);
@@ -3870,8 +3895,10 @@ mod tests {
         let head_dir = TempDir::new().unwrap();
         write_model(head_dir.path(), "orders", "SELECT id FROM src_orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default())
+            .expect("base compile");
+        let head_compile =
+            compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
 
         let findings = semantic_findings(Some(&base_compile), Some(&head_compile));
         let dropped: Vec<_> = findings

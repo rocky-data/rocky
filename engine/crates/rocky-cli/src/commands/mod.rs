@@ -114,9 +114,9 @@ mod trace;
 mod validate;
 mod validate_migration;
 mod warehouse_read;
-mod watch;
 #[cfg(test)]
 pub(crate) mod warehouse_reading_fixture;
+mod watch;
 
 pub use adapter::{
     discover_adapters_on_path, resolve_adapter_command, run_adapter_info, run_adapter_list,

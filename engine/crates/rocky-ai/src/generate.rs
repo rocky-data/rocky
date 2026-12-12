@@ -501,21 +501,36 @@ mod tests {
 
     #[test]
     fn test_validate_sql_isolated() {
-        let result =
-            validate_generated_code("SELECT id FROM orders", "sql", None, None, None, None, &Default::default());
+        let result = validate_generated_code(
+            "SELECT id FROM orders",
+            "sql",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_validate_empty() {
-        let result = validate_generated_code("", "rocky", None, None, None, None, &Default::default());
+        let result =
+            validate_generated_code("", "rocky", None, None, None, None, &Default::default());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_validate_invalid_rocky() {
-        let result =
-            validate_generated_code("this is not valid rocky", "rocky", None, None, None, None, &Default::default());
+        let result = validate_generated_code(
+            "this is not valid rocky",
+            "rocky",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_err());
     }
 
@@ -525,19 +540,37 @@ mod tests {
     fn validate_proposed_source_rejects_unparseable_sql() {
         // Garbage that is not a valid SQL statement must be rejected so it is
         // never written to a model file.
-        let result =
-            validate_proposed_source("this is not sql at all ;;;", "sql", None, None, None, &Default::default());
+        let result = validate_proposed_source(
+            "this is not sql at all ;;;",
+            "sql",
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_err(), "unparseable SQL must be rejected");
     }
 
     #[test]
     fn validate_proposed_source_rejects_empty() {
-        assert!(validate_proposed_source("", "sql", None, None, None, &Default::default()).is_err());
+        assert!(
+            validate_proposed_source("", "sql", None, None, None, &Default::default()).is_err()
+        );
     }
 
     #[test]
     fn validate_proposed_source_accepts_valid_sql() {
-        assert!(validate_proposed_source("SELECT id FROM orders", "sql", None, None, None, &Default::default()).is_ok());
+        assert!(
+            validate_proposed_source(
+                "SELECT id FROM orders",
+                "sql",
+                None,
+                None,
+                None,
+                &Default::default()
+            )
+            .is_ok()
+        );
     }
 
     /// Build an upstream `Model` by hand. Used in project-aware validation tests.
@@ -702,14 +735,29 @@ mod tests {
         );
         // And the resolved target is *returned*, so the caller writes the one
         // that was verified rather than deriving its own.
-        let (_, returned) =
-            validate_generated_code("SELECT 1 AS id", "sql", None, Some(&target), None, None, &Default::default())
-                .unwrap();
+        let (_, returned) = validate_generated_code(
+            "SELECT 1 AS id",
+            "sql",
+            None,
+            Some(&target),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(returned.catalog, "wh");
         assert_eq!(returned.schema, "mart");
         assert_eq!(returned.table, "fct_orders");
-        let (name, defaulted) =
-            validate_generated_code("SELECT 1 AS id", "sql", None, None, None, None, &Default::default()).unwrap();
+        let (name, defaulted) = validate_generated_code(
+            "SELECT 1 AS id",
+            "sql",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(defaulted.catalog, "generated");
         assert_eq!(defaulted.schema, "ai");
         assert_eq!(defaulted.table, name);
@@ -752,7 +800,15 @@ mod tests {
         };
 
         let valid = "from orders\nselect { id, name }";
-        let result = validate_generated_code(valid, "rocky", Some(&ctx), None, None, None, &Default::default());
+        let result = validate_generated_code(
+            valid,
+            "rocky",
+            Some(&ctx),
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(
             result.is_ok(),
             "expected Ok for real-upstream reference, got {result:?}"
@@ -770,7 +826,7 @@ mod warehouse_reading_tests {
     /// in `parse_to_sql`, or compile with default dialects.
     #[test]
     fn a_proposal_is_read_as_the_warehouse_reads_it() {
-        let sql = "SELECT 1 AS id /* /* */ -- */";
+        let sql = "SELECT 1 AS id /* /* */ , , */";
         let duckdb = TargetDialects::uniform(OperandTarget::from(Some(OperandDialect::DuckDb)));
         validate_proposed_source(sql, "sql", None, None, None, &duckdb).expect("DuckDB reads it");
         assert!(

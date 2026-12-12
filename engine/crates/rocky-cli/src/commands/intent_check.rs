@@ -112,8 +112,7 @@ pub(crate) async fn run_intent_check(
         "--intent needs at least one compiled model in '{}'",
         models_dir.display()
     );
-    let base =
-        super::ci_diff::extract_base_compile_in(
+    let base = super::ci_diff::extract_base_compile_in(
         base_ref,
         models_dir,
         HashMap::new(),

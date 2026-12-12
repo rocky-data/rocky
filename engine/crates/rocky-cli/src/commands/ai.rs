@@ -1102,15 +1102,14 @@ mod tests {
         let format = proposed_source_format(&model_path);
 
         // Mirror the apply gate: validate first, only write on success.
-        let validation =
-            rocky_ai::generate::validate_proposed_source(
-                bad_proposal,
-                format,
-                None,
-                None,
-                None,
-                &Default::default(),
-            );
+        let validation = rocky_ai::generate::validate_proposed_source(
+            bad_proposal,
+            format,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(validation.is_err(), "bad proposal must fail validation");
 
         // The gate bails before writing — confirm the file is unchanged.

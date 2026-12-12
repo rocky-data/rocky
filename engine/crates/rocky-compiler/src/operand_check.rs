@@ -214,6 +214,9 @@ impl OperandDialect {
     /// `sqlparser`'s Redshift dialect reads `E'…'`, and no other reading of it
     /// is valid SQL there. No source was found for nested comments, so they
     /// keep the flat reading.
+    ///
+    /// DuckDB alone keeps the `u` of `\u` and `\U` in `E'…'` as a plain
+    /// letter; the others decode it (`escape_constants_keep_u`, #3009).
     pub fn parse_dialect(self) -> ParseDialect {
         let (nested_comments, backslash_escapes, escape_string_constants) = match self {
             Self::DuckDb | Self::Postgres => (true, false, true),
@@ -229,7 +232,7 @@ impl OperandDialect {
             escape_string_constants,
             // Run on DuckDB 2.0: `E'\U0001F600'` is `U0001F600`. PostgreSQL
             // documents `\UXXXXXXXX` as one character.
-            escape_constants_keep_capital_u: matches!(self, Self::DuckDb),
+            escape_constants_keep_u: matches!(self, Self::DuckDb),
         }
     }
 }
@@ -439,21 +442,21 @@ impl OperandTarget {
     /// comments or strings differently: no single parse is then right for
     /// every target.
     pub fn parse_dialect(&self) -> ParseDialect {
-        // Targets that differ only in what `\U` means still read every comment
+        // Targets that differ only in what `\u` means still read every comment
         // and string alike, so they keep that reading with the rule off.
-        let without_capital_u = |d: ParseDialect| ParseDialect {
-            escape_constants_keep_capital_u: false,
+        let without_keep_u = |d: ParseDialect| ParseDialect {
+            escape_constants_keep_u: false,
             ..d
         };
         let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
         match dialects.next() {
             Some(first) => dialects
                 .try_fold(first, |agreed, d| {
-                    (without_capital_u(agreed) == without_capital_u(d)).then(|| {
+                    (without_keep_u(agreed) == without_keep_u(d)).then(|| {
                         if agreed == d {
                             agreed
                         } else {
-                            without_capital_u(agreed)
+                            without_keep_u(agreed)
                         }
                     })
                 })

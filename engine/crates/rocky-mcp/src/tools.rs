@@ -2701,21 +2701,20 @@ impl RockyMcpServer {
             }
         };
 
-        let base_compile =
-            match commands::extract_base_compile(
-                base_ref,
-                &self.models_dir,
-                source_schemas,
-                &target_dialects,
-            ) {
-                Ok(r) => r,
-                Err(reason) => {
-                    return Ok(BreakingChangeResult {
-                        skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
-                        ..Default::default()
-                    });
-                }
-            };
+        let base_compile = match commands::extract_base_compile(
+            base_ref,
+            &self.models_dir,
+            source_schemas,
+            &target_dialects,
+        ) {
+            Ok(r) => r,
+            Err(reason) => {
+                return Ok(BreakingChangeResult {
+                    skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
+                    ..Default::default()
+                });
+            }
+        };
 
         let base_ir = commands::project_ir_from_compile(&base_compile);
         let head_ir = commands::project_ir_from_compile(&head_compile);
@@ -12018,7 +12017,9 @@ mod warehouse_reading_tests {
             .unwrap();
         }
         let server = RockyMcpServer::new(config);
-        let result = server.compute_breaking_change("HEAD").expect("config loads");
+        let result = server
+            .compute_breaking_change("HEAD")
+            .expect("config loads");
         let skipped = result.skipped_reason.unwrap_or_default();
         assert!(!skipped.contains("HEAD compile failed"), "{skipped}");
     }

@@ -5582,8 +5582,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1, "only the consumer is promoted");
         assert_eq!(planned[0].prod.table, "fct");
     }
@@ -5610,8 +5615,13 @@ adapter = "default"
         )
         .unwrap();
         std::fs::write(&sidecar, "name = \"view\"\n[strategy]\ntype = \"view\"\n[target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"swapped\"\n").unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].prod.table, "original");
         let ir = planned[0].model_ir.as_ref().unwrap();
@@ -5653,8 +5663,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let base = planned[0].model_ir.as_ref().unwrap();
         let upstreams = [TargetRef {
             catalog: "WAREHOUSE".to_string(),
@@ -5843,9 +5858,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(loaded, &sample_record("fix"), Some("table=Orders"), &Default::default())
-                .unwrap();
+        let planned = plan_transformation_from_models(
+            loaded,
+            &sample_record("fix"),
+            Some("table=Orders"),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1);
         let dialect = rocky_snowflake::dialect::SnowflakeSqlDialect;
         let ordered = order_planned_promotes(&dialect, planned)
@@ -5913,7 +5932,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned = plan_transformation_from_models(loaded, &sample_record("fix"), None, &Default::default()).unwrap();
+        let planned = plan_transformation_from_models(
+            loaded,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::with_catalogs([(
             "dl",
             rocky_core::traits::CatalogKind::DuckLake,
@@ -8644,9 +8669,8 @@ mod warehouse_reading_tests {
             "description": null,
         }))
         .expect("record");
-        let planned =
-            super::plan_transformation_from_models(models, &record, None, &fx.dialects())
-                .expect("plans");
+        let planned = super::plan_transformation_from_models(models, &record, None, &fx.dialects())
+            .expect("plans");
         assert_eq!(planned.len(), 2);
     }
 }

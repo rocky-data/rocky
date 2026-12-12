@@ -32,9 +32,9 @@ pub struct ParseDialect {
     pub backslash_escapes: bool,
     /// `E'…'` is a string whose `\'` is a quote. Off: `E` is a name.
     pub escape_string_constants: bool,
-    /// `\U` inside `E'…'` is a plain `U`. Off: `\UXXXXXXXX` is one Unicode
-    /// character, as `sqlparser` reads it.
-    pub escape_constants_keep_capital_u: bool,
+    /// `\u` and `\U` inside `E'…'` are the plain letters. Off: `\uXXXX` and
+    /// `\UXXXXXXXX` are one Unicode character, as `sqlparser` reads them.
+    pub escape_constants_keep_u: bool,
 }
 
 impl ParseDialect {
@@ -44,7 +44,7 @@ impl ParseDialect {
         nested_comments: false,
         backslash_escapes: false,
         escape_string_constants: false,
-        escape_constants_keep_capital_u: false,
+        escape_constants_keep_u: false,
     };
 
     /// True when every warehouse reads `sql` the same way: the comments and
@@ -81,7 +81,7 @@ impl ParseDialect {
                 nested_comments: rules & 1 != 0,
                 backslash_escapes: rules & 2 != 0,
                 escape_string_constants: rules & 4 != 0,
-                escape_constants_keep_capital_u: rules & 8 != 0,
+                escape_constants_keep_u: rules & 8 != 0,
             };
             print(dialect).as_ref() == Some(&untargeted)
         })
@@ -96,9 +96,10 @@ impl ParseDialect {
     /// (`defer`, ephemeral inlining) would change value: `'a\\b'` would come
     /// back as `'a\b'`, which the warehouse reads as a backspace.
     ///
-    /// With `escape_constants_keep_capital_u` on, `E'\U0001F600'` has the
-    /// value `U0001F600`. `sqlparser` would decode it to one character and
-    /// print that, so re-printed SQL would change value (#3009).
+    /// With `escape_constants_keep_u` on, `E'\U0001F600'` has the value
+    /// `U0001F600` and `E'\u0041'` the value `u0041`. `sqlparser` would decode
+    /// each to one character and print that, so re-printed SQL would change
+    /// value (#3009).
     ///
     /// # Errors
     ///
@@ -106,11 +107,12 @@ impl ParseDialect {
     pub fn parse(self, sql: &str) -> Result<Vec<Statement>, ParserError> {
         let grammar = Grammar(self);
         if !self.backslash_escapes {
-            if !(self.escape_constants_keep_capital_u && sql.contains("\\U")) {
+            let has_unicode_escape = sql.contains("\\u") || sql.contains("\\U");
+            if !(self.escape_constants_keep_u && has_unicode_escape) {
                 return Parser::parse_sql(&grammar, sql);
             }
             let mut tokens = Tokenizer::new(&grammar, sql).tokenize_with_location()?;
-            keep_capital_u(&grammar, sql, &mut tokens)?;
+            keep_u(&grammar, sql, &mut tokens)?;
             return Parser::new(&grammar)
                 .with_tokens_with_locations(tokens)
                 .parse_statements();
@@ -127,14 +129,10 @@ impl ParseDialect {
     }
 }
 
-/// Give each `E'…'` token that holds `\U` the value it has when `\U` is a
-/// plain `U`: read its source text again with that `\` removed. The token
-/// keeps its location.
-fn keep_capital_u(
-    grammar: &Grammar,
-    sql: &str,
-    tokens: &mut [TokenWithSpan],
-) -> Result<(), ParserError> {
+/// Give each `E'…'` token that holds `\u` or `\U` the value it has when the
+/// letter is plain: read its source text again with that `\` removed. The
+/// token keeps its location.
+fn keep_u(grammar: &Grammar, sql: &str, tokens: &mut [TokenWithSpan]) -> Result<(), ParserError> {
     for token in tokens {
         if !matches!(token.token, Token::EscapedStringLiteral(_)) {
             continue;
@@ -152,9 +150,9 @@ fn keep_capital_u(
         while let Some(c) = chars.next() {
             if c != '\\' {
                 source.push(c);
-            } else if chars.peek() != Some(&'U') {
-                // Keep the escape whole, so the `\` of `\\U` is not
-                // read as the start of a `\U`.
+            } else if !matches!(chars.peek(), Some('u' | 'U')) {
+                // Keep the escape whole, so the `\` of `\\u` is not
+                // read as the start of a `\u`.
                 source.push(c);
                 source.extend(chars.next());
             }
@@ -432,18 +430,22 @@ mod tests {
         }
     }
 
-    /// #3009: with the rule on, `\U` is a plain `U`, on every line. Mutation
-    /// that must turn this red: skip `keep_capital_u` in `parse`.
+    /// #3009: with the rule on, `\u` and `\U` are plain letters, on every line. Mutation
+    /// that must turn this red: skip `keep_u` in `parse`.
     #[test]
-    fn a_capital_u_escape_stays_a_plain_u() {
+    fn a_unicode_escape_stays_a_plain_letter() {
         let keeps = ParseDialect {
-            escape_constants_keep_capital_u: true,
+            escape_constants_keep_u: true,
             ..ESCAPE_CONSTANT
         };
         let sql = "SELECT 'é' AS a,\n E'é\\U0001F600' AS b, E'\\\\U1' AS c";
         assert_eq!(
             reprint(keeps, sql),
             "SELECT 'é' AS a, E'éU0001F600' AS b, E'\\\\U1' AS c"
+        );
+        assert_eq!(
+            reprint(keeps, r"SELECT E'\u0041' AS b"),
+            "SELECT E'u0041' AS b"
         );
         assert_eq!(
             reprint(ESCAPE_CONSTANT, r"SELECT E'\U0001F600' AS b"),

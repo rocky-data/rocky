@@ -163,13 +163,22 @@ fn pre_run_subjects(
                 return Ok((touched, EmptyTouched::NoOp, models_dir));
             }
             // `--all` / `--models`: the model leg runs too.
-            let (models, empty_touched) =
-                selected_models(&models_dir, models_glob.as_deref(), selection, target_dialects);
+            let (models, empty_touched) = selected_models(
+                &models_dir,
+                models_glob.as_deref(),
+                selection,
+                target_dialects,
+            );
             touched.extend(run_subjects(models));
             return Ok((touched, empty_touched, models_dir));
         }
     }
-    let (models, empty_touched) = selected_models(&models_dir, models_glob.as_deref(), selection, target_dialects);
+    let (models, empty_touched) = selected_models(
+        &models_dir,
+        models_glob.as_deref(),
+        selection,
+        target_dialects,
+    );
     Ok((run_subjects(models), empty_touched, models_dir))
 }
 

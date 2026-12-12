@@ -430,7 +430,7 @@ pub async fn plan(
             &mut output,
             &super::compile::target_dialects(Some(&rocky_cfg), config_path),
         )
-            .context("failed to compute governance action preview")?;
+        .context("failed to compute governance action preview")?;
     }
 
     // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
@@ -466,8 +466,7 @@ pub async fn plan(
     // diagnostic (does not set has_budget_errors), "error" → Error diagnostic
     // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
     if models_dir.exists() {
-        let budget_diagnostics =
-            check_plan_budget(
+        let budget_diagnostics = check_plan_budget(
             &models_dir,
             &pipeline.target.adapter,
             &adapter_registry,
@@ -3593,22 +3592,21 @@ fn compute_semantic_verdict(
         }
     };
 
-    let base_compile =
-        match super::ci_diff::extract_base_compile(
-            base_ref,
-            models_dir,
-            source_schemas,
-            &target_dialects,
-        ) {
-            Ok(r) => r,
-            Err(reason) => {
-                tracing::debug!(
-                    reason = %reason,
-                    "plan --semantic: base ref '{base_ref}' compile unavailable — verdict omitted"
-                );
-                return None;
-            }
-        };
+    let base_compile = match super::ci_diff::extract_base_compile(
+        base_ref,
+        models_dir,
+        source_schemas,
+        &target_dialects,
+    ) {
+        Ok(r) => r,
+        Err(reason) => {
+            tracing::debug!(
+                reason = %reason,
+                "plan --semantic: base ref '{base_ref}' compile unavailable — verdict omitted"
+            );
+            return None;
+        }
+    };
 
     let base_ir = super::ci_diff::project_ir_from_compile(&base_compile);
     let head_ir = super::ci_diff::project_ir_from_compile(&head_compile);
@@ -5519,7 +5517,15 @@ email = "pii"
         let mut out = PlanOutput::new(String::new());
 
         // Default env — resolves `pii` to `hash`.
-        populate_governance_actions(&cfg, &models_dir, None, "databricks", &mut out, &Default::default()).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "databricks",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(out.classification_actions.len(), 1);
         assert_eq!(out.classification_actions[0].model, "users");
         assert_eq!(out.classification_actions[0].column, "email");
@@ -5541,8 +5547,15 @@ email = "pii"
 
         // --env prod — `[mask.prod]` flips pii to redact.
         let mut out_prod = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, Some("prod"), "databricks", &mut out_prod, &Default::default())
-            .unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            Some("prod"),
+            "databricks",
+            &mut out_prod,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(out_prod.mask_actions[0].resolved_strategy, "redact");
         // Classification + retention are env-invariant.
         assert_eq!(
@@ -5581,7 +5594,15 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out, &Default::default()).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "duckdb",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
 
         // Classification tagging still previews — it's env-invariant.
         assert_eq!(out.classification_actions.len(), 1);
@@ -5719,7 +5740,15 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out, &Default::default()).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "duckdb",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             out.classification_actions.len(),
             1,

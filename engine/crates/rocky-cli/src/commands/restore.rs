@@ -1266,7 +1266,8 @@ pub(crate) async fn restore_apply_output(
         Some(cfg) => crate::commands::apply::marker_freezes_before_gate(cfg, &touched).await?,
         None => Vec::new(),
     };
-    let target_dialects = crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
+    let target_dialects =
+        crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
     let gate = evaluate_apply_policy_with_policy_matching(
         loaded_cfg.as_ref().and_then(|c| c.policy.as_ref()),
         plan_id,

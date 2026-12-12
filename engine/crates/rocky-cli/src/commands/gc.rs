@@ -1835,7 +1835,7 @@ async fn gc_seam_regate(
         crate::commands::apply::EmptyTouched::NoOp,
         models_dir,
         models_glob,
-        &target_dialects,
+        target_dialects,
         prior_decisions,
         fresh_store,
         stage,
@@ -1881,7 +1881,7 @@ pub(crate) fn resolve_ledger_seam_regate(
             empty_touched,
             models_dir,
             models_glob,
-            &target_dialects,
+            target_dialects,
         )
     });
     ResolvedRegate { resolved }
@@ -1919,7 +1919,7 @@ pub(crate) async fn ledger_seam_regate(
         empty_touched,
         models_dir,
         models_glob,
-        &target_dialects,
+        target_dialects,
     );
     ledger_seam_regate_resolved(
         verb,
@@ -2177,7 +2177,8 @@ pub(crate) async fn run_gc_apply_in_with(
     // backend + models-dir above, rather than reloading the config inside
     // `evaluate_apply_policy` — a `rocky.toml` swap between the loads must not let
     // the state-backend/download and the policy gate disagree.
-    let target_dialects = crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
+    let target_dialects =
+        crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
     let gate = evaluate_apply_policy_with_policy_matching(
         loaded_cfg.as_ref().and_then(|c| c.policy.as_ref()),
         plan_id,

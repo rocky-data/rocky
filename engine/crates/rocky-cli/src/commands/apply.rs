@@ -591,7 +591,12 @@ async fn run_apply_run_plan(
         let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
             (Vec::new(), EmptyTouched::NoOp)
         } else {
-            match run_executable_models(&models_dir, models_glob.as_deref(), &run_plan, target_dialects) {
+            match run_executable_models(
+                &models_dir,
+                models_glob.as_deref(),
+                &run_plan,
+                target_dialects,
+            ) {
                 Some(models) => (models, EmptyTouched::NoOp),
                 // The compile failed, so the executed set is unknown: refuse.
                 None => (Vec::new(), EmptyTouched::Refuse),
@@ -2859,11 +2864,17 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
     subjects: GateSubjects<'_>,
 ) -> PolicyGate {
-    let (policy, attrs_map) =
-        match resolve_policy_and_attrs(policy, touched, empty_touched, models_dir, models_glob, target_dialects) {
-            Ok(pair) => pair,
-            Err(gate) => return gate,
-        };
+    let (policy, attrs_map) = match resolve_policy_and_attrs(
+        policy,
+        touched,
+        empty_touched,
+        models_dir,
+        models_glob,
+        target_dialects,
+    ) {
+        Ok(pair) => pair,
+        Err(gate) => return gate,
+    };
 
     // The pre-image attribute set: the post-image attributes with each listed
     // model's classifications replaced by the set its prior sidecar carried.
@@ -3251,11 +3262,17 @@ pub(crate) fn evaluate_apply_policy_with_store(
     // Finding 1: takes the SAME `[policy]` snapshot `run` already holds (its L1212
     // `rocky_cfg`), not a reload — the in-run replication gate must evaluate the
     // config `run` executed against, not one a mid-run `rocky.toml` swap points at.
-    let (policy, attrs_map) =
-        match resolve_policy_and_attrs(policy, touched, empty_touched, models_dir, models_glob, target_dialects) {
-            Ok(pair) => pair,
-            Err(gate) => return gate,
-        };
+    let (policy, attrs_map) = match resolve_policy_and_attrs(
+        policy,
+        touched,
+        empty_touched,
+        models_dir,
+        models_glob,
+        target_dialects,
+    ) {
+        Ok(pair) => pair,
+        Err(gate) => return gate,
+    };
 
     // Snapshot + record through the held handle. A genuine list error (real
     // corruption, not an in-process collision) still fails closed for agents.
@@ -5328,7 +5345,12 @@ async fn run_apply_ai_authored_plan(
         let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
             (Vec::new(), EmptyTouched::NoOp)
         } else {
-            match run_executable_models(&models_dir, models_glob.as_deref(), &run_plan, target_dialects) {
+            match run_executable_models(
+                &models_dir,
+                models_glob.as_deref(),
+                &run_plan,
+                target_dialects,
+            ) {
                 Some(models) => (models, EmptyTouched::NoOp),
                 // The compile failed, so the executed set is unknown: refuse.
                 None => (Vec::new(), EmptyTouched::Refuse),
@@ -5792,7 +5814,8 @@ async fn run_apply_backfill_plan(
     // (no upload), matching the old shape where the upload-after only ran
     // once execution had been reached.
     #[allow(clippy::type_complexity)]
-    let target_dialects = &super::compile::target_dialects(cfg.as_ref().map(|l| &l.config), config_path);
+    let target_dialects =
+        &super::compile::target_dialects(cfg.as_ref().map(|l| &l.config), config_path);
     let prep: Result<(
         BTreeSet<String>,
         crate::commands::run::PartitionRunOptions,
@@ -9807,7 +9830,10 @@ effect = "deny"
         let mut rp = minimal_run_plan();
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.model = None;
-        assert_eq!(super::run_executable_models(&models_dir, None, &rp, &Default::default()), None);
+        assert_eq!(
+            super::run_executable_models(&models_dir, None, &rp, &Default::default()),
+            None
+        );
     }
 
     #[test]
@@ -9820,7 +9846,8 @@ effect = "deny"
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.models = Vec::new(); // the informational list is EMPTY
         rp.model = None;
-        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default()).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         assert!(
             exec.contains(&"orders".to_string()) && exec.contains(&"customers".to_string()),
             "the executable set must come from the compile, not the empty list: {exec:?}"
@@ -9841,7 +9868,8 @@ effect = "deny"
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.models = vec!["orders".to_string(), "customers".to_string()]; // over-lists
         rp.model = Some("orders".to_string());
-        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default()).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         assert_eq!(
             exec,
             vec!["orders".to_string()],
@@ -9860,7 +9888,8 @@ effect = "deny"
         rp.model = None;
         let glob = models_dir.join("ord*.sql").to_string_lossy().into_owned();
 
-        let exec = super::run_executable_models(&models_dir, Some(&glob), &rp, &Default::default()).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, Some(&glob), &rp, &Default::default())
+            .expect("compiles");
         assert_eq!(
             exec,
             vec!["orders".to_string()],
@@ -9894,7 +9923,8 @@ effect = "deny"
         let plan_id = write_plan(dir.path(), PlanKind::Run, &rp)?;
         let plan = read_plan(dir.path(), &plan_id)?;
 
-        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default()).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         let touched = super::touched_models_for_run(&plan, &exec);
         assert!(!touched.is_empty(), "D1: real models must be gated");
         let gate = super::evaluate_apply_policy(
@@ -9942,7 +9972,8 @@ effect = "deny"
         let plan_id = write_plan(dir.path(), PlanKind::Run, &rp)?;
         let plan = read_plan(dir.path(), &plan_id)?;
 
-        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default()).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         let touched = super::touched_models_for_run(&plan, &exec);
         assert!(
             !touched.contains_key("customers"),
@@ -10358,8 +10389,12 @@ effect = "allow"
         };
         // Empty models_dir → nothing compiles; the fail-closed path must still
         // gate the plan's SQL target.
-        let (touched, _) =
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None, &Default::default());
+        let (touched, _) = super::touched_models_for_promote(
+            &promote,
+            Path::new("/nonexistent"),
+            None,
+            &Default::default(),
+        );
         assert_eq!(
             touched.get("cat.prod.orders"),
             Some(&PolicyCapability::Promote),
@@ -10397,8 +10432,12 @@ effect = "allow"
         };
         // No compilable project → target_to_name is empty → the fail-closed
         // path keeps the changed target under its own name.
-        let (touched, _) =
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None, &Default::default());
+        let (touched, _) = super::touched_models_for_promote(
+            &promote,
+            Path::new("/nonexistent"),
+            None,
+            &Default::default(),
+        );
         assert_eq!(
             touched.get("cat.prod.orders"),
             Some(&PolicyCapability::Promote),
@@ -10426,9 +10465,14 @@ effect = "allow"
             created_at: chrono::Utc::now(),
         };
         assert!(
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None, &Default::default())
-                .0
-                .is_empty()
+            super::touched_models_for_promote(
+                &promote,
+                Path::new("/nonexistent"),
+                None,
+                &Default::default()
+            )
+            .0
+            .is_empty()
         );
     }
 
@@ -10496,7 +10540,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, _) = super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
+        let (touched, _) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         // Both targets — mapped to their logical names — are gated, even though
         // only `orders` produced a finding.
         assert_eq!(touched.get("orders"), Some(&PolicyCapability::Promote));
@@ -10545,7 +10590,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, resolved) = super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
+        let (touched, resolved) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         assert!(
             touched.contains_key("orders"),
             "the FQN must map to the logical name 'orders': {touched:?}"
@@ -10626,7 +10672,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, resolved) = super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
+        let (touched, resolved) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         assert!(touched.contains_key("orders") && touched.contains_key("corp.prod.orders"));
         assert!(resolved.contains("orders") && !resolved.contains("corp.prod.orders"));
 

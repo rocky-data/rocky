@@ -168,7 +168,7 @@ fn an_escaped_quote_compiles_only_where_the_warehouse_escapes_it() {
 
 /// #3009: a literal Rocky prints again keeps the value DuckDB gives it.
 /// Mutation that must turn this red: clear
-/// `escape_constants_keep_capital_u` for DuckDB.
+/// `escape_constants_keep_u` for DuckDB.
 #[cfg(feature = "duckdb")]
 #[test]
 fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
@@ -190,6 +190,10 @@ fn a_reprinted_escape_literal_keeps_its_value_on_duckdb() {
                 .unwrap_or_else(|e| panic!("{sql}: {e}"))
                 .rows
         };
-        assert_eq!(value(&reprinted), value(&sql), "{sql} printed as {reprinted}");
+        assert_eq!(
+            value(&reprinted),
+            value(&sql),
+            "{sql} printed as {reprinted}"
+        );
     }
 }
