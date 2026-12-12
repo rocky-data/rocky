@@ -82,6 +82,7 @@ fn seed_last_month(state_path: &Path) -> String {
     let store = StateStore::open(state_path).unwrap();
     store
         .record_run(&RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: start,
             finished_at: start + chrono::Duration::minutes(2),

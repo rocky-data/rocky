@@ -1426,6 +1426,7 @@ mod tests {
             models: Vec<ModelExecution>,
         ) -> rocky_core::state::RunRecord {
             rocky_core::state::RunRecord {
+                model_decisions: Vec::new(),
                 run_id: id.to_string(),
                 started_at: started,
                 finished_at: finished,

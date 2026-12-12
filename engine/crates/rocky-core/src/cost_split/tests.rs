@@ -111,6 +111,7 @@ fn run(
     models: Vec<ModelExecution>,
 ) -> RunRecord {
     RunRecord {
+        model_decisions: Vec::new(),
         run_id: id.to_string(),
         started_at: started,
         finished_at: started + Duration::hours(1),
