@@ -10,10 +10,12 @@
 //!  from t                           read flat:             two columns, a and b
 //! ```
 
+use std::ops::Range;
+
 use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// How one warehouse reads comments and string literals.
 ///
@@ -32,6 +34,9 @@ pub struct ParseDialect {
     pub backslash_escapes: bool,
     /// `E'…'` is a string whose `\'` is a quote. Off: `E` is a name.
     pub escape_string_constants: bool,
+    /// `\u` and `\U` inside `E'…'` are the plain letters. Off: `\uXXXX` and
+    /// `\UXXXXXXXX` are one Unicode character, as `sqlparser` reads them.
+    pub escape_constants_keep_u: bool,
 }
 
 impl ParseDialect {
@@ -41,6 +46,7 @@ impl ParseDialect {
         nested_comments: false,
         backslash_escapes: false,
         escape_string_constants: false,
+        escape_constants_keep_u: false,
     };
 
     /// True when every warehouse reads `sql` the same way: the comments and
@@ -72,11 +78,12 @@ impl ParseDialect {
         let Some(untargeted) = print(Self::UNTARGETED) else {
             return false;
         };
-        (1..8u8).all(|rules| {
+        (1..16u8).all(|rules| {
             let dialect = Self {
                 nested_comments: rules & 1 != 0,
                 backslash_escapes: rules & 2 != 0,
                 escape_string_constants: rules & 4 != 0,
+                escape_constants_keep_u: rules & 8 != 0,
             };
             print(dialect).as_ref() == Some(&untargeted)
         })
@@ -93,9 +100,49 @@ impl ParseDialect {
     ///
     /// [`TokenizerError`] when the text does not tokenize.
     pub fn tokenize(self, sql: &str) -> Result<Vec<TokenWithSpan>, TokenizerError> {
-        Tokenizer::new(&Grammar(self), sql)
-            .with_unescape(false)
-            .tokenize_with_location()
+        self.tokens(sql, false)
+    }
+
+    /// The tokens of `sql`. `unescape` is [`Tokenizer::with_unescape`]; an
+    /// `E'…'` literal is decoded either way.
+    fn tokens(self, sql: &str, unescape: bool) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+        let grammar = Grammar(self);
+        let tokenize = |sql: &str| {
+            Tokenizer::new(&grammar, sql)
+                .with_unescape(unescape)
+                .tokenize_with_location()
+        };
+        let has_unicode_escape = sql.contains("\\u") || sql.contains("\\U");
+        if !(self.escape_constants_keep_u && has_unicode_escape) {
+            return tokenize(sql);
+        }
+        // `sqlparser` refuses a `\u` that names no character, such as
+        // `E'C:\Users'`. `\w` is a plain letter to it, so this text has the
+        // same tokens at the same places and shows where each literal is.
+        let hidden = hide_unicode_escapes(sql);
+        let mut literals = Vec::new();
+        for token in tokenize(&hidden)? {
+            if matches!(token.token, Token::EscapedStringLiteral(_)) {
+                literals.push(byte_range(sql, &token)?);
+            }
+        }
+        // Hide it in those literals only. Other text keeps its letters.
+        let mut masked = String::with_capacity(sql.len());
+        let mut end = 0;
+        for literal in &literals {
+            masked.push_str(&sql[end..literal.start]);
+            masked.push_str(&hidden[literal.clone()]);
+            end = literal.end;
+        }
+        masked.push_str(&sql[end..]);
+        let mut tokens = tokenize(&masked)?;
+        for token in &mut tokens {
+            if matches!(token.token, Token::EscapedStringLiteral(_)) {
+                let source = &sql[byte_range(sql, token)?];
+                token.token = keep_u(&grammar, source, token.span.start)?;
+            }
+        }
+        Ok(tokens)
     }
 
     /// Parse `sql` into its statements.
@@ -107,24 +154,90 @@ impl ParseDialect {
     /// (`defer`, ephemeral inlining) would change value: `'a\\b'` would come
     /// back as `'a\b'`, which the warehouse reads as a backspace.
     ///
+    /// With `escape_constants_keep_u` on, `E'\U0001F600'` has the value
+    /// `U0001F600` and `E'\u0041'` the value `u0041`. `sqlparser` would decode
+    /// each to one character and print that, so re-printed SQL would change
+    /// value, and refuse `E'C:\Users'`, where `\U` names no character (#3009).
+    ///
     /// # Errors
     ///
     /// [`ParserError`] when the text does not tokenize or parse.
     pub fn parse(self, sql: &str) -> Result<Vec<Statement>, ParserError> {
-        let grammar = Grammar(self);
-        if !self.backslash_escapes {
-            return Parser::parse_sql(&grammar, sql);
+        let mut tokens = self.tokens(sql, !self.backslash_escapes)?;
+        if self.backslash_escapes {
+            for token in &mut tokens {
+                undouble_quotes(&mut token.token);
+            }
         }
-        let mut tokens = Tokenizer::new(&grammar, sql)
-            .with_unescape(false)
-            .tokenize_with_location()?;
-        for token in &mut tokens {
-            undouble_quotes(&mut token.token);
-        }
-        Parser::new(&grammar)
+        Parser::new(&Grammar(self))
             .with_tokens_with_locations(tokens)
             .parse_statements()
     }
+}
+
+/// `sql` with the letter of every `\u` and `\U` replaced by `w`. No byte
+/// offset, line or column changes.
+fn hide_unicode_escapes(sql: &str) -> String {
+    sql.replace("\\u", "\\w").replace("\\U", "\\W")
+}
+
+/// The `E'…'` token of `source`, one literal, with `\u` and `\U` as plain
+/// letters: read again with that `\` removed. `start` is where the literal
+/// is, for an error.
+fn keep_u(grammar: &Grammar, source: &str, start: Location) -> Result<Token, TokenizerError> {
+    let mut plain = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            plain.push(c);
+        } else if !matches!(chars.peek(), Some('u' | 'U')) {
+            // Keep the escape whole, so the `\` of `\\u` is not
+            // read as the start of a `\u`.
+            plain.push(c);
+            plain.extend(chars.next());
+        }
+    }
+    let mut tokens = Tokenizer::new(grammar, &plain).tokenize()?;
+    match (tokens.pop(), tokens.is_empty()) {
+        (Some(token @ Token::EscapedStringLiteral(_)), true) => Ok(token),
+        _ => Err(TokenizerError {
+            message: format!("cannot read the literal {source} again"),
+            location: start,
+        }),
+    }
+}
+
+/// The bytes of `sql` that `token` covers.
+fn byte_range(sql: &str, token: &TokenWithSpan) -> Result<Range<usize>, TokenizerError> {
+    match (
+        byte_offset(sql, token.span.start),
+        byte_offset(sql, token.span.end),
+    ) {
+        (Some(start), Some(end)) if start <= end => Ok(start..end),
+        _ => Err(TokenizerError {
+            message: "an E'…' literal has no location in its SQL".to_string(),
+            location: token.span.start,
+        }),
+    }
+}
+
+/// The byte offset of a `sqlparser` location: 1-based line and column, the
+/// column counted in characters.
+fn byte_offset(sql: &str, location: Location) -> Option<usize> {
+    let mut line = 1;
+    let mut column = 1;
+    for (offset, c) in sql.char_indices() {
+        if (line, column) == (location.line, location.column) {
+            return Some(offset);
+        }
+        if c == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    ((line, column) == (location.line, location.column)).then_some(sql.len())
 }
 
 /// `with_unescape(false)` also leaves a doubled quote doubled. Undo that
@@ -368,6 +481,72 @@ mod tests {
         ] {
             assert_eq!(reprint(BACKSLASH, sql), sql);
         }
+    }
+
+    /// #3009: with the rule on, `\u` and `\U` are plain letters, on every line. Mutation
+    /// that must turn this red: skip `keep_u` in `parse`.
+    #[test]
+    fn a_unicode_escape_stays_a_plain_letter() {
+        let keeps = ParseDialect {
+            escape_constants_keep_u: true,
+            ..ESCAPE_CONSTANT
+        };
+        let sql = "SELECT 'é' AS a,\n E'é\\U0001F600' AS b, E'\\\\U1' AS c";
+        assert_eq!(
+            reprint(keeps, sql),
+            "SELECT 'é' AS a, E'éU0001F600' AS b, E'\\\\U1' AS c"
+        );
+        assert_eq!(
+            reprint(keeps, r"SELECT E'\u0041' AS b"),
+            "SELECT E'u0041' AS b"
+        );
+        assert_eq!(
+            reprint(ESCAPE_CONSTANT, r"SELECT E'\U0001F600' AS b"),
+            "SELECT E'\u{1F600}' AS b"
+        );
+    }
+
+    /// #3009: DuckDB accepts a `\u` that names no character, so Rocky does too,
+    /// and the text outside the literal keeps its `\u`. Mutation that must turn
+    /// this red: tokenize `sql` before its `\u` is hidden in `tokens`.
+    #[test]
+    fn a_unicode_escape_that_names_no_character_parses() {
+        let keeps = ParseDialect {
+            escape_constants_keep_u: true,
+            ..ESCAPE_CONSTANT
+        };
+        for (literal, printed) in [
+            (r"E'\user'", "E'user'"),
+            (r"E'C:\Users\me'", "E'C:Usersme'"),
+            (r"E'\uD83D'", "E'uD83D'"),
+            (r"E'\u'", "E'u'"),
+            (r"E'\U'", "E'U'"),
+            (r"E'\'\u\\\U'", r"E'\'u\\U'"),
+        ] {
+            let around = |literal: &str| {
+                format!(r#"SELECT 'é\user' AS "\Ua", {literal} AS b, '\uD83D' AS c"#)
+            };
+            let sql = around(literal);
+            assert_eq!(reprint(keeps, &sql), around(printed), "{sql}");
+
+            // The tokens cover the text: a hidden letter moves nothing.
+            let tokens = keeps.tokenize(&sql).expect(&sql);
+            let covered: String = tokens
+                .iter()
+                .map(|t| &sql[byte_range(&sql, t).unwrap()])
+                .collect();
+            assert_eq!(covered, sql);
+
+            // PostgreSQL refuses these, so the rule off still does.
+            assert!(ESCAPE_CONSTANT.parse(&sql).is_err(), "{sql}");
+        }
+        // A `\u` in a comment is not touched and opens nothing.
+        assert_eq!(
+            reprint(keeps, "SELECT a /* \\u E' */, E'\\user' AS b -- \\U'"),
+            "SELECT a, E'user' AS b"
+        );
+        // An unterminated literal is still refused.
+        assert!(keeps.parse(r"SELECT E'\user").is_err());
     }
 
     /// A literal or identifier with no backslash reads the same under every

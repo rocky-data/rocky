@@ -422,8 +422,15 @@ pub async fn plan(
             .get(&pipeline.target.adapter)
             .map(|a| a.adapter_type.as_str())
             .unwrap_or("");
-        populate_governance_actions(&rocky_cfg, &models_dir, env, adapter_type, &mut output)
-            .context("failed to compute governance action preview")?;
+        populate_governance_actions(
+            &rocky_cfg,
+            &models_dir,
+            env,
+            adapter_type,
+            &mut output,
+            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+        )
+        .context("failed to compute governance action preview")?;
     }
 
     // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
@@ -459,8 +466,13 @@ pub async fn plan(
     // diagnostic (does not set has_budget_errors), "error" → Error diagnostic
     // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
     if models_dir.exists() {
-        let budget_diagnostics =
-            check_plan_budget(&models_dir, &pipeline.target.adapter, &adapter_registry).await;
+        let budget_diagnostics = check_plan_budget(
+            &models_dir,
+            &pipeline.target.adapter,
+            &adapter_registry,
+            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+        )
+        .await;
         let has_errors = budget_diagnostics
             .iter()
             .any(|d| d.severity == rocky_compiler::diagnostic::Severity::Error);
@@ -532,6 +544,7 @@ pub async fn plan(
                 run_options.model.as_deref(),
                 adapter_type,
                 warehouse_adapter.as_ref(),
+                &super::compile::target_dialects(Some(&rocky_cfg), config_path),
             )
             .await?,
         );
@@ -2262,6 +2275,7 @@ pub fn compute_embedded_capabilities(
             models_glob: None,
         }],
         seeds_dir: None,
+        target_dialects: super::compile::target_dialects_at(config_path),
     };
     compute_embedded_capabilities_for_scope(
         config_path,
@@ -2527,6 +2541,8 @@ fn capabilities_and_fill_previews(
     // the whole plan (fail-closed to breaking); the fingerprint is kept so the
     // TOCTOU gate still binds.
     let mut changed = std::collections::BTreeMap::new();
+    // Both sides of the diff are read alike (#3009).
+    let target_dialects = super::compile::target_dialects_at(config_path);
     for unit in &heads {
         let Some(head) = unit.head.as_ref() else {
             continue;
@@ -2537,6 +2553,7 @@ fn capabilities_and_fill_previews(
             source_schemas.clone(),
             unit.unit.models_glob.as_deref(),
             None,
+            &target_dialects,
         ) else {
             return Ok((
                 EmbeddedCapabilities {
@@ -3029,11 +3046,12 @@ pub fn populate_governance_actions(
     env: Option<&str>,
     adapter_type: &str,
     output: &mut PlanOutput,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
     let tag_to_strategy = cfg.resolve_mask_for_env(env);
 
     let compile = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
-        target_dialects: Default::default(),
+        target_dialects: target_dialects.clone(),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -3127,6 +3145,7 @@ async fn check_plan_budget(
     models_dir: &Path,
     target_adapter_name: &str,
     adapter_registry: &crate::registry::AdapterRegistry,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Vec<rocky_compiler::diagnostic::Diagnostic> {
     use rocky_catalog_core::CatalogClient as _;
     use rocky_compiler::cost_check;
@@ -3141,7 +3160,7 @@ async fn check_plan_budget(
 
     // Compile models offline — no catalog I/O here.
     let compile_cfg = rocky_compiler::compile::CompilerConfig {
-        target_dialects: Default::default(),
+        target_dialects: target_dialects.clone(),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -3535,6 +3554,7 @@ fn compute_semantic_verdict(
     //
     // An absent config file is not that case: there is nothing to fail to
     // read, and the preview proceeds on empty types as before.
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let source_schemas = match rocky_core::config::load_optional_project_config(Some(config_path)) {
         Ok(Some(cfg)) => {
             let schema_cfg = cfg.cache.schemas.with_ttl_override(None);
@@ -3554,7 +3574,7 @@ fn compute_semantic_verdict(
 
     let head_compile = {
         let config = CompilerConfig {
-            target_dialects: super::compile::target_dialects_at(config_path),
+            target_dialects: target_dialects.clone(),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
@@ -3572,17 +3592,21 @@ fn compute_semantic_verdict(
         }
     };
 
-    let base_compile =
-        match super::ci_diff::extract_base_compile(base_ref, models_dir, source_schemas) {
-            Ok(r) => r,
-            Err(reason) => {
-                tracing::debug!(
-                    reason = %reason,
-                    "plan --semantic: base ref '{base_ref}' compile unavailable — verdict omitted"
-                );
-                return None;
-            }
-        };
+    let base_compile = match super::ci_diff::extract_base_compile(
+        base_ref,
+        models_dir,
+        source_schemas,
+        &target_dialects,
+    ) {
+        Ok(r) => r,
+        Err(reason) => {
+            tracing::debug!(
+                reason = %reason,
+                "plan --semantic: base ref '{base_ref}' compile unavailable — verdict omitted"
+            );
+            return None;
+        }
+    };
 
     let base_ir = super::ci_diff::project_ir_from_compile(&base_compile);
     let head_ir = super::ci_diff::project_ir_from_compile(&head_compile);
@@ -5493,7 +5517,15 @@ email = "pii"
         let mut out = PlanOutput::new(String::new());
 
         // Default env — resolves `pii` to `hash`.
-        populate_governance_actions(&cfg, &models_dir, None, "databricks", &mut out).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "databricks",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(out.classification_actions.len(), 1);
         assert_eq!(out.classification_actions[0].model, "users");
         assert_eq!(out.classification_actions[0].column, "email");
@@ -5515,8 +5547,15 @@ email = "pii"
 
         // --env prod — `[mask.prod]` flips pii to redact.
         let mut out_prod = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, Some("prod"), "databricks", &mut out_prod)
-            .unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            Some("prod"),
+            "databricks",
+            &mut out_prod,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(out_prod.mask_actions[0].resolved_strategy, "redact");
         // Classification + retention are env-invariant.
         assert_eq!(
@@ -5555,7 +5594,15 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "duckdb",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
 
         // Classification tagging still previews — it's env-invariant.
         assert_eq!(out.classification_actions.len(), 1);
@@ -5693,7 +5740,15 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out).unwrap();
+        populate_governance_actions(
+            &cfg,
+            &models_dir,
+            None,
+            "duckdb",
+            &mut out,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             out.classification_actions.len(),
             1,
@@ -7770,5 +7825,59 @@ mod promote_test_evidence_tests {
         let ev = assess_branch_test_evidence("b", &[], &tested(&["a"]), &BTreeSet::new());
         assert!(ev.failures.is_empty());
         assert!(ev.warnings[0].contains("no recorded run"), "{ev:?}");
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `populate_governance_actions`.
+    #[test]
+    fn plan_governance_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let mut output = crate::output::PlanOutput::new(String::new());
+        super::populate_governance_actions(
+            &fx.config(),
+            &fx.models,
+            None,
+            "duckdb",
+            &mut output,
+            &fx.dialects(),
+        )
+        .expect("compiles");
+    }
+
+    /// Mutation that must turn this red: compile either side with default
+    /// dialects in `compute_semantic_verdict`.
+    #[test]
+    fn plan_semantic_verdict_reads_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        // The base compile runs git from the working directory.
+        let verdict = in_dir(fx.dir.path(), || {
+            super::compute_semantic_verdict(&fx.config, &fx.models, "HEAD", &fx.state)
+        });
+        assert!(verdict.is_some());
+    }
+
+    /// Mutation that must turn this red: build the embedded scope with
+    /// default dialects, or compile the base with them.
+    #[test]
+    fn plan_capabilities_read_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let capabilities = in_dir(fx.dir.path(), || {
+            super::compute_embedded_capabilities(
+                &fx.config,
+                &fx.models,
+                "HEAD",
+                Some(&fx.state),
+                None,
+                false,
+            )
+        })
+        .expect("capabilities");
+        assert!(capabilities.diff_available);
     }
 }
