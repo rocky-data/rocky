@@ -210,7 +210,7 @@ class RunHistoryRecord(BaseModel):
     """
     model_decisions: list[RunModelDecisionRecord] | None = None
     """
-    The skip, build and reuse decisions this run recorded. Omitted when none were recorded: the run had neither `--skip-unchanged` nor `[reuse]` on, or an older engine wrote it. Never read an absent list as "nothing was skipped". Not audit-gated.
+    The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.
     """
     models: list[RunModelRecord]
     """

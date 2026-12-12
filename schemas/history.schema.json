@@ -80,7 +80,7 @@
           ]
         },
         "model_decisions": {
-          "description": "The skip, build and reuse decisions this run recorded. Omitted when none were recorded: the run had neither `--skip-unchanged` nor `[reuse]` on, or an older engine wrote it. Never read an absent list as \"nothing was skipped\". Not audit-gated.",
+          "description": "The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.",
           "items": {
             "$ref": "#/definitions/RunModelDecisionRecord"
           },

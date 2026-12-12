@@ -4334,8 +4334,8 @@ pub struct RunRecord {
     pub hold: Option<RunHold>,
 
     /// The skip, build and reuse decisions this run reached, one per model.
-    /// Empty when the run had neither `--skip-unchanged` nor `[reuse]` on, and
-    /// on records from before the field (#2759). Apart from
+    /// Empty when the run recorded none, and on records from before the field
+    /// (#2759). Empty never means that nothing was skipped. Apart from
     /// [`Self::models_executed`]: the skip gate reads that list as its
     /// baseline, and a skipped model did not execute.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

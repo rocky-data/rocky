@@ -127,6 +127,7 @@ describe("RunsScreen", () => {
     render(<RunsScreen load={async () => output} now={NOW} />);
     fireEvent.click(await screen.findByRole("button", { name: "Open run run-d" }));
     const section = screen.getByRole("region", { name: "Skip and reuse decisions" });
+    expect(section).toHaveTextContent("A decision is not an outcome.");
     const items = within(section).getAllByRole("listitem");
     expect(items.map((li) => li.textContent)).toEqual([
       "keptskiplogic and upstream data unchanged since the last build",

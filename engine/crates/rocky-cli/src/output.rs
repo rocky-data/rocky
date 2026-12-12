@@ -441,9 +441,9 @@ pub struct RunOutput {
     pub materializations: Vec<MaterializationOutput>,
     /// Per-model build/skip/reuse decision + reason, surfaced for
     /// transformation runs so orchestrators can explain *why* each model
-    /// ran, was skipped, or was reused. Populated only when the
-    /// `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and
-    /// omitted) for a default run, which stays byte-identical.
+    /// ran, was skipped, or was reused. Recorded by the `--skip-unchanged`
+    /// gate, by `[reuse]` and by the column-level skip (`[reuse]
+    /// column_level`, on by default). Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_decisions: Vec<ModelDecisionOutput>,
     /// Models withheld this run after an upstream compile failure, or while
@@ -2084,10 +2084,8 @@ pub(crate) fn recipe_manifest_properties(
 /// skip-gate and content-addressed reuse machinery actually decided.
 ///
 /// Reporting-only: this never changes build behavior, it surfaces a decision
-/// that today only reaches the run log. Populated on
-/// [`RunOutput::model_decisions`] only when the `--skip-unchanged` gate is
-/// active or `[reuse]` is enabled; a default run (both off) emits an empty
-/// list and the field is omitted.
+/// that otherwise only reaches the run log. See
+/// [`RunOutput::model_decisions`] for when one is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelDecision {
@@ -4023,9 +4021,8 @@ pub struct RunHistoryRecord {
     #[serde(default)]
     pub run_scope: RunScopeKind,
     /// The skip, build and reuse decisions this run recorded. Omitted when
-    /// none were recorded: the run had neither `--skip-unchanged` nor
-    /// `[reuse]` on, or an older engine wrote it. Never read an absent list
-    /// as "nothing was skipped". Not audit-gated.
+    /// it recorded none. An absent list does not say which options were on,
+    /// and never means that nothing was skipped. Not audit-gated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_decisions: Vec<RunModelDecisionRecord>,
 

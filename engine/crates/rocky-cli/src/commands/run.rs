@@ -47165,6 +47165,50 @@ auto_create_schemas = true
         );
     }
 
+    /// A time-interval model is never skipped, and its build is stored with
+    /// its own code (#2759).
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_stores_the_time_interval_decision_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+
+        seed_src(&db, 1).await;
+        std::fs::write(
+            models_dir.join("daily.sql"),
+            "SELECT id, order_date FROM (SELECT id, DATE '2026-04-07' AS order_date FROM main.src) AS s \
+             WHERE order_date >= @start_date AND order_date < @end_date\n",
+        )
+        .unwrap();
+        std::fs::write(
+            models_dir.join("daily.toml"),
+            "[strategy]\ntype = \"time_interval\"\ntime_column = \"order_date\"\n\
+             granularity = \"day\"\n\n[target]\ncatalog = \"\"\nschema = \"main\"\ntable = \"daily\"\n",
+        )
+        .unwrap();
+
+        run_with_gate(
+            &models_dir,
+            &db,
+            &state,
+            active_gate(true, 0),
+            "run-1",
+            rocky_core::state::RunStatus::Success,
+        )
+        .await;
+
+        let run = state.get_run("run-1").unwrap().expect("run recorded");
+        let codes: Vec<&str> = run
+            .model_decisions
+            .iter()
+            .map(|d| d.reason_code.as_str())
+            .collect();
+        assert_eq!(codes, ["time_interval"]);
+    }
+
     /// A DuckDB adapter that claims concurrent execution and makes each
     /// target describe slow, so the skip gate's target probes can be seen
     /// overlapping (#2876). It counts the describes in flight at once, and it

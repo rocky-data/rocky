@@ -401,25 +401,30 @@ function Decisions({ run }: { run: RunHistoryRecord }) {
       <h4 className="text-sm font-semibold text-ink">Skip and reuse decisions</h4>
       {decisions.length === 0 ? (
         <p className="text-sm text-ink-2">
-          None recorded. The run had neither --skip-unchanged nor [reuse] on, or an older engine wrote it.
+          None recorded. This does not mean that nothing was skipped.
         </p>
       ) : (
-        <ul className="divide-y divide-divider text-sm">
-          {decisions.map((d, index) => (
-            <li key={`${d.model_name}-${index}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
-              <span className="font-mono text-xs text-ink">{d.model_name}</span>
-              <span className="rounded-chip border border-line px-1.5 py-0.5 text-xs font-medium text-ink-2">
-                {d.decision}
-              </span>
-              <span className="text-xs text-muted">{REASON_WORDS[d.reason_code] ?? d.reason_code}</span>
-              {d.reused_from_run_id && (
-                <span className="text-xs text-muted">
-                  from <CustodyLink subject={d.reused_from_run_id} clip />
+        <>
+          <p className="text-xs text-muted">
+            A decision is not an outcome. A model marked build may have failed or never started.
+          </p>
+          <ul className="divide-y divide-divider text-sm">
+            {decisions.map((d, index) => (
+              <li key={`${d.model_name}-${index}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
+                <span className="font-mono text-xs text-ink">{d.model_name}</span>
+                <span className="rounded-chip border border-line px-1.5 py-0.5 text-xs font-medium text-ink-2">
+                  {d.decision}
                 </span>
-              )}
-            </li>
-          ))}
-        </ul>
+                <span className="text-xs text-muted">{REASON_WORDS[d.reason_code] ?? d.reason_code}</span>
+                {d.reused_from_run_id && (
+                  <span className="text-xs text-muted">
+                    from <CustodyLink subject={d.reused_from_run_id} clip />
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </section>
   );

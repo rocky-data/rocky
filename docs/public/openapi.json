@@ -14087,7 +14087,7 @@
         "type": "object"
       },
       "ModelDecision": {
-        "description": "The per-model build decision the engine made this run — what the skip-gate and content-addressed reuse machinery actually decided.\n\nReporting-only: this never changes build behavior, it surfaces a decision that today only reaches the run log. Populated on [`RunOutput::model_decisions`] only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; a default run (both off) emits an empty list and the field is omitted.",
+        "description": "The per-model build decision the engine made this run — what the skip-gate and content-addressed reuse machinery actually decided.\n\nReporting-only: this never changes build behavior, it surfaces a decision that otherwise only reaches the run log. See [`RunOutput::model_decisions`] for when one is recorded.",
         "oneOf": [
           {
             "description": "The model was (re-)materialized this run — its SQL ran (or its content-addressed write executed).",
@@ -23731,7 +23731,7 @@
             ]
           },
           "model_decisions": {
-            "description": "The skip, build and reuse decisions this run recorded. Omitted when none were recorded: the run had neither `--skip-unchanged` nor `[reuse]` on, or an older engine wrote it. Never read an absent list as \"nothing was skipped\". Not audit-gated.",
+            "description": "The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.",
             "items": {
               "$ref": "#/components/schemas/RunModelDecisionRecord"
             },
@@ -24081,7 +24081,7 @@
             ]
           },
           "model_decisions": {
-            "description": "Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Populated only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and omitted) for a default run, which stays byte-identical.",
+            "description": "Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Recorded by the `--skip-unchanged` gate, by `[reuse]` and by the column-level skip (`[reuse] column_level`, on by default). Omitted when empty.",
             "items": {
               "$ref": "#/components/schemas/ModelDecisionOutput"
             },
