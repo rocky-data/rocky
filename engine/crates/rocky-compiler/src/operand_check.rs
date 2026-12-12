@@ -130,7 +130,7 @@ use crate::typecheck::{
     rename_relation_columns, select_type_scope,
 };
 use crate::types::{RockyType, TypedColumn};
-use crate::with_names::WithNames;
+use rocky_sql::with_names::{NameRules, WithNames};
 
 /// The warehouse dialects this pass has an implicit-cast table for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -174,10 +174,16 @@ impl OperandDialect {
     }
 
     /// [`Self::parse_dialect`] of the warehouse named by an adapter `type` or
-    /// by a SQL dialect's name. [`ParseDialect::UNTARGETED`] for a warehouse
-    /// this crate has no rules for.
+    /// by a SQL dialect's name. For a warehouse this crate has no rules for,
+    /// [`ParseDialect::UNTARGETED`] with that warehouse's `WITH` name rules.
     pub fn parse_dialect_of(warehouse: &str) -> ParseDialect {
-        Self::from_adapter_type(warehouse).map_or(ParseDialect::UNTARGETED, Self::parse_dialect)
+        Self::from_adapter_type(warehouse).map_or_else(
+            || ParseDialect {
+                with_names: crate::with_names::rules_of_unruled(warehouse),
+                ..ParseDialect::UNTARGETED
+            },
+            Self::parse_dialect,
+        )
     }
 
     /// The display name used in diagnostics.
@@ -238,6 +244,7 @@ impl OperandDialect {
             } else {
                 UnicodeEscapes::Decode
             },
+            with_names: crate::with_names::rules_of(self),
         }
     }
 }
@@ -450,7 +457,31 @@ impl OperandTarget {
     /// Targets that differ only in what `\u` means still read every comment
     /// and string alike, so they keep that reading, and a literal they read
     /// differently stays as written ([`UnicodeEscapes::AsWritten`], #3019).
+    ///
+    /// The `WITH` name rules are those of every target together, whatever the
+    /// rest does: they do not change how the SQL parses (#2696).
     pub fn parse_dialect(&self) -> ParseDialect {
+        ParseDialect {
+            with_names: self.with_name_rules(),
+            ..self.agreed_reading()
+        }
+    }
+
+    fn with_name_rules(&self) -> NameRules {
+        let Self::Targets { dialects, unruled } = self else {
+            return NameRules::IGNORE_CASE;
+        };
+        dialects
+            .iter()
+            .map(|d| crate::with_names::rules_of(*d))
+            .chain(unruled.iter().map(|a| crate::with_names::rules_of_unruled(a)))
+            .reduce(NameRules::union)
+            // A target list that names no warehouse says nothing.
+            .unwrap_or(NameRules::ANY)
+    }
+
+    /// How every target reads comments and strings.
+    fn agreed_reading(&self) -> ParseDialect {
         let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
         let Some(first) = dialects.next() else {
             return ParseDialect::UNTARGETED;
@@ -459,6 +490,7 @@ impl OperandTarget {
         for dialect in dialects {
             let same_u = ParseDialect {
                 unicode_escapes: first.unicode_escapes,
+                with_names: first.with_names,
                 ..dialect
             };
             if same_u != first {
@@ -742,7 +774,7 @@ fn walk_query<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     ctx: &mut Ctx<'_>,
 ) {
-    let mut ctes: WithNames<Vec<TypedColumn>> = WithNames::new(&ctx.target);
+    let mut ctes: WithNames<Vec<TypedColumn>> = WithNames::new(ctx.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let cte_lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));

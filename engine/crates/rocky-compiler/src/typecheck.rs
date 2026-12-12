@@ -26,7 +26,7 @@ use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
 use crate::types::{
     DecimalOp, InferredType, RockyType, TypedColumn, arithmetic_result_type, common_supertype_of,
 };
-use crate::with_names::WithNames;
+use rocky_sql::with_names::WithNames;
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
 
@@ -5522,7 +5522,7 @@ pub(crate) fn infer_query_types(
 ) -> Result<SelectInference, String> {
     // Each CTE keeps which of its columns are exact, so an outer expression
     // over one is exact only when the CTE's expression is (#2320).
-    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
+    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let inferred = {
@@ -5752,7 +5752,7 @@ impl SetBranchWalk<'_> {
         place: Option<&str>,
         report: bool,
     ) {
-        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
+        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target.parse_dialect().with_names);
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 // A recursive CTE reads itself, not a table of the same name:

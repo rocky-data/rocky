@@ -114,7 +114,8 @@ pub struct ModelSchema {
     /// [`rocky_core::physical_edges::fold_identifier`], with the rule
     /// `resolve.rs` derives the DAG edge with (#1354). A `WITH` name the
     /// query reads is listed too, as [`ReadTarget::Local`], unless a table of
-    /// that name is also read.
+    /// that name is also read. Which of the two a read is follows the model's
+    /// target warehouse (#2696).
     ///
     /// `None` for a schema built without the project's SQL, such as a
     /// hand-built graph: read it through [`Self::named_read`]. Not serialized.
@@ -665,10 +666,12 @@ pub fn build_semantic_graph(
                 }
             }
         }
+        // A read that may be the `WITH` name or a table (#2696) is listed as
+        // the `WITH` name: its type is unknown either way.
         for cte in lineage_result
             .source_tables
             .iter()
-            .filter(|t| t.binding == lineage::TableBinding::Cte)
+            .filter(|t| t.binding != lineage::TableBinding::Physical)
         {
             reads
                 .entry(rocky_core::physical_edges::fold_identifier(&cte.name))
@@ -820,6 +823,13 @@ pub fn build_semantic_graph(
                 let through = rel.over(&table_ref.star_modifiers);
                 if through.unmodelled {
                     star_unresolved = true;
+                }
+                // The table or the `WITH` name, depending on the warehouse
+                // (#2696): neither one's columns may be claimed.
+                if table_ref.binding == lineage::TableBinding::Unsure {
+                    star_complete = false;
+                    star_unresolved = true;
+                    continue;
                 }
                 // A star over a CTE returns the CTE body's columns, never
                 // those of a source or model that shares its name (#2307).
