@@ -91,6 +91,17 @@ pub enum ConnectorError {
     #[error("Arrow IPC decode error: {0}")]
     Arrow(String),
 
+    /// Statement `id` succeeded, but its result could not be read in full
+    /// (`reason`); `received` rows had arrived. Returned instead of a short
+    /// result, so a caller never reads a partial one. Never retried: a
+    /// resubmit could run the statement twice.
+    #[error("statement {id}: result read is incomplete after {received} rows: {reason}")]
+    IncompleteResult {
+        id: String,
+        received: u64,
+        reason: String,
+    },
+
     /// The statement ended with `last`, but an earlier attempt of the same
     /// submit got no definite answer, so the warehouse may have accepted it
     /// (#2816). Only [`Self::outcome_unknown`] reads this; every other
@@ -134,6 +145,9 @@ impl ConnectorError {
             // The statement ran (or is in a state Rocky does not know), and
             // its result could not be read.
             Self::UnexpectedState { .. } | Self::NoArrowChunks { .. } | Self::Arrow(_) => true,
+            // Built only after the statement succeeded, so a write it made
+            // is applied; only the result read fell short.
+            Self::IncompleteResult { .. } => true,
             Self::Timeout { .. } | Self::Abandoned { .. } | Self::ResentAfterUnknown { .. } => true,
             Self::Auth(_)
             | Self::StatementFailed { .. }
@@ -326,9 +340,8 @@ pub struct Manifest {
     /// [`rocky_core::traits::ExecutionStats::bytes_scanned`] — see
     /// [`stats_from_response`] for the semantic-impurity note.
     pub total_byte_count: Option<u64>,
-    /// Total chunk count across the result set. Populated on
-    /// `disposition=EXTERNAL_LINKS` responses; `None` on the inline
-    /// JSON path where chunking does not apply.
+    /// Total chunk count across the result set. The Arrow path walks it; the
+    /// inline JSON path follows `result.next_chunk_index` instead.
     #[serde(default)]
     pub total_chunk_count: Option<u64>,
 }
@@ -361,6 +374,9 @@ pub struct ResultData {
     /// chunks are pulled via `GET /api/2.0/sql/statements/{id}/result/chunks/{i}`.
     #[serde(default)]
     pub external_links: Option<Vec<ExternalLink>>,
+    /// Index of the next chunk of an inline result. Absent on the last one.
+    #[serde(default)]
+    pub next_chunk_index: Option<u64>,
 }
 
 /// Response from `GET /api/2.0/sql/statements/{id}/result/chunks/{chunk_index}`.
@@ -466,25 +482,147 @@ impl DatabricksConnector {
             .record_query_duration_ms(query_start.elapsed().as_millis() as u64);
         rocky_observe::metrics::METRICS.inc_statements_executed();
 
-        let total_row_count = response.manifest.as_ref().and_then(|m| m.total_row_count);
+        let deadline = tokio::time::Instant::now() + self.config.timeout;
+        self.read_inline_result(response, deadline, self.config.retry.max_retries)
+            .await
+    }
 
+    /// Turn a succeeded inline response into a [`QueryResult`] with every row.
+    ///
+    /// Databricks splits an inline result into chunks: the response carries
+    /// the first and `next_chunk_index` names the next, read with
+    /// `GET .../statements/{id}/result/chunks/{i}` (#2775). The statement has
+    /// ended, so a failed chunk read is read again, up to `retries` times; the
+    /// statement is never submitted again.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectorError::IncompleteResult`] when a chunk cannot be read by
+    /// `deadline`, or the rows are fewer than `manifest.total_row_count`.
+    async fn read_inline_result(
+        &self,
+        response: StatementResponse,
+        deadline: tokio::time::Instant,
+        retries: u32,
+    ) -> Result<QueryResult, ConnectorError> {
+        let statement_id = response.statement_id;
+        let total_row_count = response.manifest.as_ref().and_then(|m| m.total_row_count);
         let columns = response
             .manifest
             .and_then(|m| m.schema)
             .map(|s| s.columns)
             .unwrap_or_default();
 
-        let rows = response
-            .result
-            .and_then(|r| r.data_array)
-            .unwrap_or_default();
+        let (mut rows, mut next, mut chunk) = match response.result {
+            Some(r) => (r.data_array.unwrap_or_default(), r.next_chunk_index, 0),
+            None => (Vec::new(), None, 0),
+        };
+        let incomplete = |received: usize, reason: String| ConnectorError::IncompleteResult {
+            id: statement_id.clone(),
+            received: received as u64,
+            reason,
+        };
+
+        while let Some(index) = next {
+            // Indexes only move forward; anything else would loop.
+            if index <= chunk {
+                return Err(incomplete(
+                    rows.len(),
+                    format!("chunk {chunk} named chunk {index} as the next one"),
+                ));
+            }
+            let data = self
+                .fetch_inline_chunk(&statement_id, index, deadline, retries)
+                .await
+                .map_err(|err| incomplete(rows.len(), format!("chunk {index}: {err}")))?;
+            rows.extend(data.data_array.unwrap_or_default());
+            next = data.next_chunk_index;
+            chunk = index;
+        }
+
+        // `total_row_count` counts the rows of the result set, so a statement
+        // that returns none reports 0 or omits it.
+        if let Some(expected) = total_row_count
+            && (rows.len() as u64) < expected
+        {
+            return Err(incomplete(
+                rows.len(),
+                format!("the warehouse reported {expected} rows"),
+            ));
+        }
 
         Ok(QueryResult {
-            statement_id: response.statement_id,
+            statement_id,
             columns,
             rows,
             total_row_count,
         })
+    }
+
+    /// Read one inline result chunk of the succeeded statement `statement_id`,
+    /// trying again up to `retries` times, all before `deadline`.
+    async fn fetch_inline_chunk(
+        &self,
+        statement_id: &str,
+        chunk_index: u64,
+        deadline: tokio::time::Instant,
+        retries: u32,
+    ) -> Result<ResultData, ConnectorError> {
+        let url = format!(
+            "{}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}",
+            self.api_base_url(),
+        );
+        let timed_out = || ConnectorError::Timeout {
+            id: statement_id.to_string(),
+            seconds: self.config.timeout.as_secs(),
+        };
+        let mut failed: u32 = 0;
+        loop {
+            let read = async {
+                let token = self.auth.get_token().await?;
+                let resp = self.client.get(&url).bearer_auth(&token).send().await?;
+                if !resp.status().is_success() {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(ConnectorError::ApiError { status, body });
+                }
+                Ok(resp.json::<ResultData>().await?)
+            };
+            let err = match tokio::time::timeout_at(deadline, read).await {
+                Ok(Ok(data)) => return Ok(data),
+                Ok(Err(err)) => err,
+                Err(_) => return Err(timed_out()),
+            };
+            // The statement has ended, so this GET is safe to send again: a
+            // broken body or a bad decode is retried too.
+            if failed >= retries || !(is_transient(&err) || matches!(err, ConnectorError::Http(_)))
+            {
+                return Err(err);
+            }
+            if matches!(
+                err,
+                ConnectorError::ApiError {
+                    status: 401 | 403,
+                    ..
+                }
+            ) {
+                self.auth.invalidate_cache().await;
+            }
+            let backoff_ms = compute_backoff(&self.config.retry, failed);
+            failed += 1;
+            warn!(
+                statement_id,
+                chunk_index,
+                attempt = failed,
+                backoff_ms,
+                error = %err,
+                "result chunk read failed, reading it again"
+            );
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_millis(backoff_ms)).min(deadline),
+            )
+            .await;
+        }
     }
 
     /// Executes a SQL statement without caring about the result data.
@@ -1046,6 +1184,8 @@ impl DatabricksConnector {
         sql: &str,
         timeout: Duration,
     ) -> Result<QueryResult, ConnectorError> {
+        // One cap for the whole call, chunk reads included.
+        let deadline = tokio::time::Instant::now() + timeout;
         let response = self
             .submit_and_wait_once(
                 sql,
@@ -1057,22 +1197,7 @@ impl DatabricksConnector {
             )
             .await?;
         rocky_observe::metrics::METRICS.inc_statements_executed();
-        let total_row_count = response.manifest.as_ref().and_then(|m| m.total_row_count);
-        let columns = response
-            .manifest
-            .and_then(|m| m.schema)
-            .map(|s| s.columns)
-            .unwrap_or_default();
-        let rows = response
-            .result
-            .and_then(|r| r.data_array)
-            .unwrap_or_default();
-        Ok(QueryResult {
-            statement_id: response.statement_id,
-            columns,
-            rows,
-            total_row_count,
-        })
+        self.read_inline_result(response, deadline, 0).await
     }
 
     /// Fetch table-level byte statistics using `DESCRIBE DETAIL`.
@@ -1515,7 +1640,8 @@ pub(crate) fn is_transient(err: &ConnectorError) -> bool {
         | ConnectorError::CircuitBreakerOpen { .. }
         | ConnectorError::RetryBudgetExhausted { .. }
         | ConnectorError::NoArrowChunks { .. }
-        | ConnectorError::Arrow(_) => false,
+        | ConnectorError::Arrow(_)
+        | ConnectorError::IncompleteResult { .. } => false,
         ConnectorError::ResentAfterUnknown { last } => is_transient(last),
     }
 }
@@ -1551,7 +1677,8 @@ pub(crate) fn classify_error(err: &ConnectorError) -> ErrorClass {
         ConnectorError::Canceled { .. }
         | ConnectorError::UnexpectedState { .. }
         | ConnectorError::NoArrowChunks { .. }
-        | ConnectorError::Arrow(_) => ErrorClass::Permanent,
+        | ConnectorError::Arrow(_)
+        | ConnectorError::IncompleteResult { .. } => ErrorClass::Permanent,
         ConnectorError::ResentAfterUnknown { last } => classify_error(last),
     }
 }
@@ -2070,6 +2197,20 @@ mod tests {
 
     /// A timed-out statement may still run on the warehouse, so it is never
     /// resubmitted (#2768): a resubmit could run it twice.
+    /// The statement already succeeded, so a retry would run it again.
+    #[test]
+    fn test_not_transient_incomplete_result() {
+        let err = ConnectorError::IncompleteResult {
+            id: "stmt-1".into(),
+            received: 1,
+            reason: "chunk 1: API error 503".into(),
+        };
+        assert!(!is_transient(&err));
+        let failure = classify_connector_failure(&AdapterError::new(err));
+        assert_eq!(failure, FailureClass::Permanent);
+        assert!(!failure.is_retryable());
+    }
+
     #[test]
     fn test_not_transient_timeout() {
         let err = ConnectorError::Timeout {
