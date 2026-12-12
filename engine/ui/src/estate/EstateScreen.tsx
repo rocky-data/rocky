@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DagOutput } from "@rocky-types/dag";
 import type { HistoryOutput } from "@rocky-types/history";
 import type { ModelDetailOutput } from "@rocky-types/model_detail";
 import type { ModelListOutput } from "@rocky-types/model_list";
 import type { ProjectOutput } from "@rocky-types/project";
 import type { ScheduleSpoolOutput } from "@rocky-types/schedule_spool";
-import type { ScheduleStatusOutput } from "@rocky-types/schedule_status";
 import { apiGet } from "../api";
 import { ArrowPathIcon } from "@heroicons/react/20/solid";
 import { READ_BUTTON, ScreenHeader, StatusCard } from "../components";
@@ -24,8 +23,12 @@ import { PreviewControls } from "./PreviewControls";
 import { PromoteControls } from "./PromoteControls";
 import { ProjectActions, planUnavailable } from "./ProjectActions";
 import { ProjectStrip } from "./ProjectStrip";
+import { modelFromSearch, navigateTo, pathForLane, useSegments } from "../router";
+import { ProblemsTab, type CompileLoader, type LintLoader } from "./ProblemsTab";
+import { MaintenanceTab, type GcLoader, type RetentionLoader } from "./MaintenanceTab";
+import { modelQueryFor } from "./modelQuery";
 import { RunsPanel } from "./RunsPanel";
-import { SchedulePanel, SpoolCounts } from "./SchedulePanel";
+import { SpoolCounts } from "./SpoolCounts";
 import { type Resource, useResource } from "./useResource";
 
 /** The producers this screen reads. Tests hand in fixtures. */
@@ -35,8 +38,7 @@ export interface EstateLoaders {
   /** The compiled model set: which DAG nodes the detail route can serve. */
   models: () => Promise<ModelListOutput>;
   runs: () => Promise<HistoryOutput>;
-  schedule: () => Promise<ScheduleStatusOutput>;
-  /** The webhook demands waiting in the spool, which `schedule` cannot see. */
+  /** The webhook demands waiting in the spool. The rest is on Scheduler. */
   spool: () => Promise<ScheduleSpoolOutput>;
   detail: (name: string) => Promise<ModelDetailOutput>;
   /** One model's rebuild check, read once with its detail. */
@@ -49,14 +51,13 @@ export const defaultLoaders: EstateLoaders = {
   dag: () => apiGet<DagOutput>("dag"),
   models: () => apiGet<ModelListOutput>("models"),
   runs: () => apiGet<HistoryOutput>("runs"),
-  schedule: () => apiGet<ScheduleStatusOutput>("schedule"),
   spool: () => apiGet<ScheduleSpoolOutput>("schedule/spool"),
   detail: (name) => apiGet<ModelDetailOutput>(`models/${encodeURIComponent(name)}`),
   replayCheck: defaultReplayCheckLoader,
   recipeHistory: defaultRecipeHistoryLoader,
 };
 
-/** Runs and the schedule are ledger reads and refresh on their own; the DAG composes per request and refreshes on demand. */
+/** Runs and the spool are ledger reads and refresh on their own; the DAG composes per request and refreshes on demand. */
 export const LEDGER_REFRESH_MS = 30_000;
 
 /**
@@ -70,18 +71,113 @@ export const LEDGER_REFRESH_MS = 30_000;
  */
 export const COMPILE_RECHECK_MS = 5_000;
 
+export const PROJECT_TABS = [
+  { id: "overview", label: "Overview", path: pathForLane("estate") },
+  { id: "problems", label: "Problems", path: pathForLane("estate", "problems") },
+  { id: "maintenance", label: "Maintenance", path: pathForLane("estate", "maintenance") },
+] as const;
+
+export type ProjectTab = (typeof PROJECT_TABS)[number]["id"];
+
 /**
- * The estate: the DAG, the runs list, the schedule status. Each panel owns
+ * `/ui/estate/problems` is Problems, `/ui/estate/maintenance` is Maintenance;
+ * the bare lane, or any other segment, is Overview.
+ */
+export function projectTabFromSegment(segment: string | null): ProjectTab {
+  if (segment === "problems" || segment === "maintenance") return segment;
+  return "overview";
+}
+
+function ProjectTabs({ tab }: { tab: ProjectTab }) {
+  return (
+    <nav aria-label="Project screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
+      {PROJECT_TABS.map((entry) => (
+        <a
+          key={entry.id}
+          href={entry.path}
+          aria-current={entry.id === tab ? "page" : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            // Already here: a push would add a history entry and drop `?model=`.
+            if (entry.id !== tab) navigateTo(entry.path);
+          }}
+          className={
+            entry.id === tab
+              ? "-mb-px border-b-2 border-ink pb-2 font-medium text-ink"
+              : "pb-2 text-ink-2 hover:text-ink"
+          }
+        >
+          {entry.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+/**
+ * Project: the Overview (the DAG, the runs list, the queued webhook triggers),
+ * Problems (compile diagnostics and lint findings) and Maintenance (retention
+ * and derivable ledger artifacts). Each tab is mounted only while it is
+ * open, so Problems and Maintenance read their routes on their tab, once.
+ */
+export function EstateScreen({
+  loadCompile,
+  loadLint,
+  loadRetention,
+  loadRetentionDrift,
+  loadGc,
+  ...overview
+}: Parameters<typeof EstateOverview>[0] & {
+  loadCompile?: CompileLoader;
+  loadLint?: LintLoader;
+  loadRetention?: RetentionLoader;
+  loadRetentionDrift?: RetentionLoader;
+  loadGc?: GcLoader;
+}) {
+  const segments = useSegments();
+  // Only the estate lane has these tabs: `/ui/nope/problems` is the estate by
+  // the lane rule, and it is Overview.
+  const tab = projectTabFromSegment(segments[0] === "estate" ? (segments[1] ?? null) : null);
+  if (tab === "problems") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="What the compiler and the linter found in its models." />
+        <ProjectTabs tab={tab} />
+        <ProblemsTab loadCompile={loadCompile} loadLint={loadLint} />
+      </div>
+    );
+  }
+  if (tab === "maintenance") {
+    return (
+      <div className="space-y-4">
+        <ScreenHeader title="Project" detail="Retention, and the derivable ledger artifacts." />
+        <ProjectTabs tab={tab} />
+        <MaintenanceTab
+          loadRetention={loadRetention}
+          loadRetentionDrift={loadRetentionDrift}
+          loadGc={loadGc}
+          now={overview.now}
+        />
+      </div>
+    );
+  }
+  return <EstateOverview {...overview} tabs={<ProjectTabs tab={tab} />} />;
+}
+
+/**
+ * The estate: the DAG, the runs list, the queued webhook triggers. Each panel owns
  * its producer's state, so one refused route shows its envelope while the
  * others render.
  */
-export function EstateScreen({
+function EstateOverview({
   loaders = defaultLoaders,
   jobs,
   refreshMs = LEDGER_REFRESH_MS,
   recheckMs = COMPILE_RECHECK_MS,
   now,
+  tabs,
 }: {
+  tabs?: ReactNode;
   loaders?: EstateLoaders;
   /** Where Run and Plan submit their jobs. Tests hand in a fake. */
   jobs?: JobClient;
@@ -96,9 +192,11 @@ export function EstateScreen({
   const [recheck, setRecheck] = useState(false);
   const models = useResource(loaders.models, [loaders], recheck ? recheckMs : undefined);
   const runs = useResource(loaders.runs, [loaders], refreshMs);
-  const schedule = useResource(loaders.schedule, [loaders], refreshMs);
   const spool = useResource(loaders.spool, [loaders], refreshMs);
-  const [selected, setSelected] = useState<string | null>(null);
+  // A link from another screen (the catalog) names the model to open.
+  const [selected, setSelected] = useState<string | null>(() => modelFromSearch(window.location.search));
+  // Whether the open model came from the address (a link, Back, Forward) or a click.
+  const fromAddress = useRef(selected !== null);
   // Bumped by Refresh, so an open model's detail is read again too.
   const [generation, setGeneration] = useState(0);
 
@@ -128,9 +226,40 @@ export function EstateScreen({
   // An open model the server no longer compiles closes: its node is now
   // drawn as having no detail, and the pane would contradict it.
   const shown = selected !== null && (compiled === "unknown" || compiled.has(selected)) ? selected : null;
+  // A model named by a link that the compile does not hold: said, not dropped.
+  const [notFound, setNotFound] = useState<{ name: string; fromAddress: boolean } | null>(null);
   useEffect(() => {
-    if (selected !== null && shown === null) setSelected(null);
+    if (selected !== null && shown === null) {
+      setNotFound({ name: selected, fromAddress: fromAddress.current });
+      setSelected(null);
+    }
   }, [selected, shown]);
+  const select = (model: string | null) => {
+    fromAddress.current = false;
+    setNotFound(null);
+    setSelected(model);
+  };
+
+  // Back, Forward and a sidebar link change the address under a mounted
+  // screen: follow it, so the pane and the address agree.
+  useEffect(() => {
+    const onChange = () => {
+      const model = modelFromSearch(window.location.search);
+      fromAddress.current = model !== null;
+      setNotFound(null);
+      setSelected(model);
+    };
+    window.addEventListener("popstate", onChange);
+    return () => window.removeEventListener("popstate", onChange);
+  }, []);
+
+  // The address names the open model, so a reload or a shared link opens it
+  // again, and a closed one is not reopened by Back. `replaceState`: opening a
+  // model is not a navigation.
+  useEffect(() => {
+    const next = modelQueryFor(window.location.search, selected);
+    if (next !== null) window.history.replaceState(window.history.state, "", `${window.location.pathname}${next}`);
+  }, [selected]);
 
   const planReason = planUnavailable(project.kind === "ready" ? project.value : null);
 
@@ -139,7 +268,6 @@ export function EstateScreen({
     dag.reload();
     models.reload();
     runs.reload();
-    schedule.reload();
     spool.reload();
     setGeneration((g) => g + 1);
   };
@@ -153,6 +281,7 @@ export function EstateScreen({
           Refresh
         </button>
       </ScreenHeader>
+      {tabs}
 
       <Panel title="Overview" producer="GET /api/v1/project">
         <Loaded resource={project}>{(value) => <ProjectStrip project={value} now={now} />}</Loaded>
@@ -163,7 +292,22 @@ export function EstateScreen({
           {(value) => (
             <div className={shown ? "grid gap-4 lg:grid-cols-[1fr_360px]" : ""}>
               <div>
-                <DagPanel dag={value} compiled={compiled} onSelect={setSelected} />
+                {notFound !== null && (
+                  <p role="status" className="mb-2 rounded-md border border-warn bg-warn-soft px-3 py-2 text-sm text-warn-ink">
+                    {notFound.fromAddress ? (
+                      <>
+                        No compiled model is named <span className="font-mono">{notFound.name}</span>. The link may name
+                        a model that was renamed, removed, or not compiled yet.
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono">{notFound.name}</span> is no longer in the compiled project, so its
+                        detail closed. It was renamed or removed, or the compile has not caught up.
+                      </>
+                    )}
+                  </p>
+                )}
+                <DagPanel dag={value} compiled={compiled} onSelect={select} />
                 <UnknownCompile models={models} />
               </div>
               {shown && (
@@ -174,7 +318,7 @@ export function EstateScreen({
                   runs={runs}
                   replayCheck={loaders.replayCheck}
                   recipeHistory={loaders.recipeHistory}
-                  onClose={() => setSelected(null)}
+                  onClose={() => select(null)}
                   actions={
                     <ProjectActions
                       model={shown}
@@ -212,14 +356,23 @@ export function EstateScreen({
         <Loaded resource={runs}>{(value) => <RunsPanel history={value} now={now} />}</Loaded>
       </Panel>
 
-      <Panel title="Schedule" producer="GET /api/v1/schedule + GET /api/v1/schedule/spool">
+      <Panel title="Schedule" producer="GET /api/v1/schedule/spool">
         <div className="space-y-3">
-          {/* Its own resource, so a refused spool read shows as that refusal
-              while the claims above still render — and never as 0 waiting. */}
           <Loaded resource={spool}>{(value) => <SpoolCounts spool={value} />}</Loaded>
-          <Loaded resource={schedule}>
-            {(value) => <SchedulePanel status={value} now={now} />}
-          </Loaded>
+          <p className="text-sm text-ink-2">
+            Pipelines, their next fire and planned runs are on{" "}
+            <a
+              href={pathForLane("scheduler")}
+              onClick={(event) => {
+                event.preventDefault();
+                navigateTo(pathForLane("scheduler"));
+              }}
+              className="text-accent-ink underline underline-offset-2"
+            >
+              Scheduler
+            </a>
+            .
+          </p>
         </div>
       </Panel>
     </div>

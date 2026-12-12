@@ -34,6 +34,7 @@ use rocky_core::config::{
     PolicyCapability, PolicyEffect, PolicyPrincipal, PrincipalRef, RockyConfig,
 };
 use rocky_core::policy::scope_matches_every_model;
+use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
@@ -379,7 +380,8 @@ pub(crate) async fn gate_subjects(
 
 /// Gate the replication targets a direct run discovered, before any
 /// warehouse statement. Records through the state handle the run holds,
-/// as the governed in-run gate does.
+/// as the governed in-run gate does. `gate_rows` receives the rows written, on
+/// every verdict, for the run to publish if it exits early (#2833).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_replication_targets(
     gate: Option<&DirectRunGate>,
@@ -390,6 +392,7 @@ pub(crate) fn enforce_replication_targets(
     targets: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
+    gate_rows: &mut Vec<PolicyDecisionRecord>,
 ) -> Result<()> {
     let Some(gate) = gate.filter(|g| g.applies(cfg)) else {
         return Ok(());
@@ -402,6 +405,7 @@ pub(crate) fn enforce_replication_targets(
     let models_glob = resolve_config_models_glob(config_path, Some(cfg));
     let plan_id = ledger_id(run_id);
     let eval_cfg = evaluation_config(cfg, branch);
+    let mut recorded = Vec::new();
     let verdict = evaluate_apply_policy_with_store(
         eval_cfg.policy.as_ref(),
         &plan_id,
@@ -415,8 +419,11 @@ pub(crate) fn enforce_replication_targets(
         ledger,
         marker_freezes,
         GateSubjects::ReplicationTargets,
+        &mut recorded,
     );
-    enforce(verdict, &plan_id, branch)
+    let outcome = enforce(verdict, &plan_id, branch);
+    gate_rows.append(&mut recorded);
+    outcome
 }
 
 /// The refusal of a run whose verdict is `require_review` (and nothing
@@ -606,6 +613,47 @@ mod tests {
 
     const RULE: &str = "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
                         scope = { any = true }\neffect = ";
+
+    /// #2618 leaves the policy gate strict: an unparseable model makes the
+    /// run's write set unknown, so a gated run is refused whole, although
+    /// the ungated run refuses only that model. A healthy project lists its
+    /// models.
+    #[test]
+    fn the_gate_refuses_a_project_with_an_unparseable_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, sql: &str| {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("good", "SELECT 1 AS id\n");
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: Some(dir.path()),
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (models, empty) = selected_models(dir.path(), None, &selection);
+        assert_eq!(
+            (models, empty),
+            (vec!["good".to_string()], EmptyTouched::NoOp)
+        );
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere\n");
+        let (models, empty) = selected_models(dir.path(), None, &selection);
+        assert_eq!(
+            (models, empty),
+            (Vec::<String>::new(), EmptyTouched::Refuse)
+        );
+    }
 
     /// Only an `allow` can let a run through, so only an `allow` default or
     /// an `allow` `run` rule defers a replication run to its in-run gate.

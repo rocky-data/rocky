@@ -141,7 +141,7 @@ rocky policy unfreeze --principal agent --scope 'model=fct_*'
 |---|---|
 | `check` | Explain the effect the policy plane resolves for a `(principal, capability, model)` triple: the verdict, the winning rule, and the reason. Read-only. |
 | `test` | Run the project's `[[policy.tests]]` scenario assertions through the real evaluator; exits non-zero if any resolved effect differs from its expectation, so a policy edit cannot silently open a hole in CI. |
-| `show` | The policy plane as it stands: the rules in file order with their position as `id` (the `matched_rule` that `check` reports), each rule's scope and its `verify_after` checks, the default agent effect, and the freezes in force that the read could see. Read-only. A source that exists but cannot be read is an error, never an empty list. `freeze_sources` says how each source was read. Read it before you treat the freeze list as complete: the two cases below say when it is not. |
+| `show` | The policy plane as it stands: the rules in file order with their position as `id` (the `matched_rule` that `check` reports), each rule's scope and its `verify_after` checks, the default agent effect, each rule's `autonomy_budget.used` (the verify-after failures it burned inside its window), and the freezes in force that the read could see. Read-only. A source that exists but cannot be read is an error, never an empty list. `freeze_sources` says how each source was read. Read it before you treat the freeze list as complete: the two cases below say when it is not. |
 | `freeze` | The kill switch. Records a freeze decision in the decision ledger; at the enforcement seam an active freeze forces `deny` for the matched `(principal, scope)`. No config file is rewritten, and freezing is always allowed. Omitting `--principal` freezes both principals; omitting `--scope` freezes every model. |
 | `unfreeze` | Lift a matching freeze by recording a superseding decision. Pass the same `--principal` / `--scope` used to freeze. |
 
@@ -166,7 +166,7 @@ Policy can only tighten at runtime: freeze and the autonomy-budget degradation m
 `show` reports two things rather than hiding them:
 
 - **No `[policy]` block means nothing is in force.** The enforcement gate answers `NotConfigured` before it reads a freeze source, so a freeze recorded earlier enforces nothing until a `[policy]` block exists. `show` reads no source and reports both as `not_consulted`.
-- **On a remote `[state]` backend the ledger is read from the local mirror.** A governed apply downloads the authoritative remote ledger before it gates, and that download replaces the local ledger file. `show` is read-only and does not do it. It reports `freeze_sources.ledger` as `local_mirror`, so a freeze recorded by another pod can be missing from the list while an apply still denies on it. A command that downloads remote state first, such as `rocky run` or a governed apply, refreshes the mirror. No separate command only pulls it.
+- **On a remote `[state]` backend the ledger is read from the local mirror.** A governed apply downloads the authoritative remote ledger before it gates, and that download replaces the local ledger file. `show` is read-only and does not do it. It reports `freeze_sources.ledger` as `local_mirror`, so a freeze recorded by another pod can be missing from the list while an apply still denies on it. For the same reason `autonomy_budget.used` is left out, because a stale or missing mirror would show a count that is too low. A command that downloads remote state first, such as `rocky run` or a governed apply, refreshes the mirror. No separate command only pulls it.
 
 Durable freeze markers are read wherever the `[state]` backend has an object tier, whatever `freeze_marker_writes` says. That flag gates writes only, and a marker written while it was on stays enforced after it is turned off.
 
@@ -232,7 +232,7 @@ Read-only. Only mutating enforcement seams record decisions — reads are never 
 
 ### Principal ids
 
-Each decision records two things about the actor. The class (`human` or `agent`) is what the policy gates enforce. The principal id is a name for who acted. Set it with the global `--principal-id` flag or `ROCKY_PRINCIPAL_ID`. When neither is set, the id is `unnamed`. The text output shows both as `class(id)`, for example `agent(mcp-worker)`.
+Each decision records two things about the actor. The class (`human` or `agent`) is what the policy gates enforce. The principal id is a name for who acted. Set it with the global `--principal-id` flag or `ROCKY_PRINCIPAL_ID`. When neither is set, the id is `unnamed`. A job submitted to `rocky serve` over HTTP does not inherit the server's `ROCKY_PRINCIPAL_ID`, so its rows read `unnamed`. The text output shows both as `class(id)`, for example `agent(mcp-worker)`.
 
 Each JSON entry carries `kind`: `evaluation` for a policy decision, or `verify_after_custody`, `freeze`, `unfreeze` or `approval`. Only `evaluation` rows count in the scorecard and in the brief's counts. An `approval` row comes from `rocky review --approve`. Its `effect` is `allow` as a sign-off, not a policy verdict, and `approval_channel` names the channel (`cli` or `http_api`). The text output prints a row that is not an evaluation by its kind, for example `approval (cli) [effect allow]`.
 
@@ -285,7 +285,7 @@ rocky review <plan-id> --approve
 
 The marker is a local file, so it unblocks `rocky apply` on this machine only. The ledger row is visible to every reader of the shared ledger. If the marker write fails after the row is recorded, run `--approve` again. That records a second row.
 
-The row names the approver by principal id (`--principal-id` or `ROCKY_PRINCIPAL_ID`, else `unnamed`) and class (`human` or `agent`). It also names the channel: `cli` for a terminal and for `rocky mcp`, and `http_api` for an approval from `rocky serve`. An approval from the browser UI records `unnamed`. The server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL` name the operator who started it, not the person who clicked, so the approve job drops them. The approver's git email stays in the local marker only. `--output json` gives the row's ledger key in `decision_ref`.
+The row names the approver by principal id (`--principal-id` or `ROCKY_PRINCIPAL_ID`, else `unnamed`) and class (`human` or `agent`). It also names the channel: `cli` for a terminal and for `rocky mcp`, and `http_api` for an approval from `rocky serve`. An approval from `rocky serve`, the browser UI included, records `unnamed` and `human`. The server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL` name the operator who started it, not the caller, so the approve job drops them. The approver's git email stays in the local marker only. `--output json` gives the row's ledger key in `decision_ref`.
 
 For a `gc`, `restore`, `compact` or `archive` plan, `--approve` reads `rocky.toml` to find the `[state]` backend. With no `rocky.toml`, the row goes to the local state file. A `rocky.toml` that is present but does not load refuses the approval, with no row and no marker. A dry run of these plans reads no config.
 

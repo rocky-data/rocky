@@ -242,7 +242,7 @@ name = "customer_sk"
 columns = ["tenant_id", "customer_id"]
 ```
 
-At `rocky run` (and on the emit-SQL path), Rocky appends `CAST(md5(...) AS <string_type>) AS <name>` to the projection, in the dialect's form (`STRING` on Databricks and BigQuery, `VARCHAR` on Snowflake, DuckDB and Trino; BigQuery uses `to_hex(...)` / `concat(...)`). The hash matches `dbt_utils.generate_surrogate_key` over the same columns on the same warehouse, so keys join across Rocky and dbt models. NULL inputs coalesce to a fixed sentinel first. The block refuses an unknown key (`colums = [...]` fails the load), an empty `columns` list, and a name or column that is not a valid identifier. Declare several blocks for several key columns.
+At `rocky run` (and on the emit-SQL path), Rocky appends `CAST(md5(...) AS <string_type>) AS <name>` to the projection, in the dialect's form (`STRING` on Databricks and BigQuery, `VARCHAR` on Snowflake, DuckDB and Trino; BigQuery uses `to_hex(...)` / `concat(...)`; Trino hashes the UTF-8 bytes with `lower(to_hex(md5(to_utf8(...))))`, because its `md5` takes binary input). The hash matches `dbt_utils.generate_surrogate_key` over the same columns on the same warehouse, so keys join across Rocky and dbt models. NULL inputs coalesce to a fixed sentinel first. The block refuses an unknown key (`colums = [...]` fails the load), an empty `columns` list, and a name or column that is not a valid identifier. Declare several blocks for several key columns.
 
 ### `[[tests]]`
 
@@ -340,6 +340,38 @@ rows = [
 ```
 
 A test may declare several `[[test.given]]` blocks to mock more than one upstream, and a model may declare several `[[test]]` blocks.
+
+#### Typed fixtures
+
+By default DuckDB infers each fixture column's type from the values you write. On Databricks, Snowflake or BigQuery you can declare the type the upstream column has on your warehouse. Add `types` to a `[[test.given]]` block and write each type in your warehouse's own names:
+
+```toml
+[[test.given]]
+ref = "orders"
+types = { amount = "NUMBER(10,2)", placed_on = "DATE" }
+rows = [ { id = 1, amount = "150.10", placed_on = "2026-01-31" } ]
+```
+
+Rocky builds the fixture table with the matching DuckDB types. This is still a DuckDB run. It does not show that the model behaves the same on your warehouse.
+
+When any fixture of a test declares `types`:
+
+- Every typed value must round-trip exactly. `1.5` in an integer column fails the test. It is never rounded.
+- Every `expect` value must also round-trip through the type of the output column. Floating-point and other unlisted output types are compared as in an untyped test.
+- Write dates as `"YYYY-MM-DD"` and timestamps as `"YYYY-MM-DD HH:MM:SS[.ffffff]"`, in quotes.
+- Write a decimal with more than 15 significant digits as a quoted string. A TOML float cannot carry it.
+- A column you do not list keeps its inferred type. A listed column that no row has fails the test.
+- `rows = []` creates an empty table with the listed columns.
+
+| Warehouse | Supported types |
+|---|---|
+| Databricks | `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `DECIMAL(p[,s])`, `BOOLEAN`, `STRING`, `DATE`, `TIMESTAMP_NTZ` |
+| Snowflake | `NUMBER(p[,s])`, `INTEGER` and its aliases, `BOOLEAN`, `VARCHAR`, `STRING`, `TEXT`, `DATE`, `TIMESTAMP_NTZ`, `DATETIME` |
+| BigQuery | `INT64` and its aliases, `NUMERIC[(p[,s])]`, `BOOL`, `STRING`, `DATE`, `DATETIME` |
+
+Common aliases of these names work too, such as `DEC` for `DECIMAL`. Floating-point types, time-zone-aware timestamps and length-limited strings (`VARCHAR(10)`, `CHAR(3)`) are not supported.
+
+A test that declares `types` fails when Rocky cannot read them: the target is another warehouse, there is more than one target, or no target is configured. A model that targets DuckDB only ignores `types`. A Rocky version without typed fixtures ignores them too.
 
 `rocky test` runs every `[[test]]` on DuckDB. For a model whose target warehouse is not DuckDB alone, each result says so, and `rocky test --strict-dialect` refuses the test. See [unit tests on a warehouse that is not DuckDB](/reference/commands/modeling/#unit-tests-on-a-warehouse-that-is-not-duckdb).
 
@@ -458,6 +490,7 @@ Rocky can filter the model's output instead: `SELECT * FROM (<model>) AS _rocky_
 | `E037` | `type = "incremental"` with no `timestamp_column`. Rocky could only append every row again on each run. |
 | `E046` | No placeholder and the watermark is not a provable passthrough. Also: the watermark is missing from the model's output, `timestamp_column` or `filter_column` is not a plain column name, or `@incremental_filter` appears in a model of another strategy. |
 | `W046` | `lookback` without `unique_key`. |
+| `W075` | A `unique_key` column can be NULL. See [NULL values in `unique_key`](#null-values-in-unique_key-w075). |
 | `W056` | No `lookback`. The filter is a strict `>`, so a late row whose timestamp equals the target's `MAX` is never loaded. `unique_key` alone does not fix this: it merges only the rows the filter reads. Set `lookback` with `unique_key`. |
 
 `rocky run` records a refused model as a failed table, leaves its existing table alone, and withholds every model that depends on it. With `contain_failures = true` under `[resilience]` (the default), the same holds for a model that fails while it runs. See [`[resilience]`](/reference/configuration/#resilience). On a replication pipeline, `incremental` copies source tables and filters each copy on a watermark in the state store: see [Incremental processing](/concepts/incremental/).
@@ -476,6 +509,24 @@ update_columns = ["customer_name", "email", "segment"]   # default: all non-key 
 ```
 
 Rocky runs `MERGE INTO <target> AS target USING (<model SELECT>) AS source ON target.customer_id = source.customer_id`, sets each `update_columns` column `WHEN MATCHED`, and inserts the row `WHEN NOT MATCHED`.
+
+### NULL values in `unique_key` (`W075`)
+
+`merge` writes with `MERGE ... ON target.key = source.key`. NULL never equals NULL. A source row with a NULL key matches nothing, so every run that reads it inserts it again. The same holds for an `incremental` model with a `unique_key`.
+
+`rocky compile` warns `W075` when a key column can be NULL. It warns only when it knows the column's type from your source schemas: the schema cache, or `data/seed.sql`. With no known source schema it stays quiet. Some queries also leave the key's type unknown even with schemas (for example a derived table, a window function such as `LAG`, or a scalar subquery), and Rocky stays quiet there too. The absence of `W075` does not prove the key is never NULL.
+
+Clear the warning in one of these ways:
+
+- Drop NULL keys in the outer `SELECT`: `WHERE order_id IS NOT NULL`, joined by `AND`, with `order_id` selected as a bare column.
+- Fill the key from a NOT NULL column: `COALESCE(order_id, line_id) AS order_id`. Pick a value that keeps the key unique.
+- Read a column that is NOT NULL in the source.
+
+A filter in an upstream model does not clear the warning.
+
+To fail the compile, run `rocky compile --deny-warnings W075`. The step needs source schemas, or it passes without checking. A fresh CI checkout has no schema cache, so give the sources in `data/seed.sql` and pass `--with-seed`. `rocky discover --with-schemas` fills the cache only for a replication pipeline on Databricks, Snowflake or BigQuery.
+
+`rocky run` does not refuse. It logs `W075` only when its own compile knows the key's type from the schema cache. It does not read a seed.
 
 ---
 
@@ -517,7 +568,7 @@ partition_by = ["activity_date"]
 
 ### Microbatch
 
-An alias for `time_interval` that defaults to `hour` granularity (the name matches dbt's). The SQL must use both `@start_date` and `@end_date` to bound each partition, as in [Time Interval](#time-interval). A missing placeholder is compile error `E024`. A placeholder counts as missing when it appears only in a comment, a string or the `SELECT` list, when it does not bound a column in an `AND`-joined comparison (`ts >= @start_date OR 1 = 1`, `NOT (ts >= @start_date)`), or when the filter misses emitted rows (an unfiltered `UNION ALL` branch, a filter in a CTE the output never reads, a filter in a scalar subquery in the `SELECT` list). See [Time interval](/concepts/time-interval/#sql-placeholders). Each run replaces its selected partitions instead of appending.
+An alias for `time_interval` that defaults to `hour` granularity (the name matches dbt's). The SQL must use both `@start_date` and `@end_date` to bound each partition, as in [Time Interval](#time-interval). A missing placeholder is compile error `E024`. A placeholder counts as missing when it appears only in a comment, a string or the `SELECT` list, when it does not bound a column in an `AND`-joined comparison (`ts >= @start_date OR 1 = 1`, `NOT (ts >= @start_date)`), or when the filter misses emitted rows (an unfiltered `UNION ALL` branch, a filter in a CTE the output never reads, a filter in a scalar subquery in the `SELECT` list). See [Time interval](/concepts/time-interval/#sql-placeholders). A window filter on a column other than the time column is warning `W024` ([Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024)). Each run replaces its selected partitions instead of appending.
 
 ```toml
 [strategy]

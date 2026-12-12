@@ -62,18 +62,227 @@ struct MissingTimestampColumn {
     columns: String,
 }
 
+/// A refused incremental copy: an earlier copy appended rows after the stored
+/// watermark, and its new watermark was not stored (#2902). Appending again
+/// from the old watermark could add the same rows twice.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "an earlier copy of {table} applied, or may have applied, its rows, but its watermark was \
+     not stored; Rocky refuses to append again from the old watermark, because the same rows \
+     could be added twice. Check {table}, then run rocky state reconcile-watermark --pipeline \
+     <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
+     If {table} was dropped, only a full_refresh copy rebuilds it"
+)]
+struct AppendUnconfirmed {
+    table: String,
+}
+
 /// How a failed replication copy is reported, and whether the auto-retry arm
 /// may run it again.
 struct CopyErrorClass {
     failure_kind: FailureKind,
     cooldown_seconds: Option<u64>,
     /// The copy's statement may still run on the warehouse (a connector
-    /// `Timeout` or `Abandoned`). The `table_retries` arm must not resubmit
+    /// `Timeout` or `Abandoned`), or its write was applied with no watermark
+    /// recovery to see it (#2817). The `table_retries` arm must not resubmit
     /// it: the copy could run twice (#2768).
     may_still_run: bool,
+    /// Rocky refused the copy and sent no statement for it
+    /// ([`AppendUnconfirmed`]). The `table_retries` arm skips it, and the run's
+    /// exit message must not say a statement may still run.
+    append_refused: bool,
+}
+
+/// Context on the error of a copy's write statement when the warehouse may
+/// have applied the write ([`crate::output::statement_outcome_unknown`]).
+/// Rocky cannot prove the write did not run, so the `table_retries` arm must
+/// not run the table again: a bare `INSERT` could apply twice (#2800).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the copy of {table} was sent, but Rocky does not know if the warehouse applied it; \
+     it is not retried, because a second copy could apply twice. Check {table} before \
+     you run it again"
+)]
+struct CopyWriteOutcomeUnknown {
+    table: String,
+}
+
+/// Tag `err`, returned by the copy's write statement, with
+/// [`CopyWriteOutcomeUnknown`] when the write's outcome is unknown.
+fn tag_copy_write_error(err: anyhow::Error, table: &TableRef) -> anyhow::Error {
+    if crate::output::statement_outcome_unknown(&err) {
+        err.context(CopyWriteOutcomeUnknown {
+            table: table.full_name(),
+        })
+    } else {
+        err
+    }
+}
+
+/// What to do after a [`ReplaceError::RestoreFailed`] on an incremental
+/// copy's staged rebuild (#2889). `rocky-core`'s message names the states
+/// only: on a copy with no stored watermark (`full_refresh`, `merge`, or an
+/// incremental copy whose watermark is missing) the right step is to drop the
+/// backup, so this advice is added only where a stored watermark exists
+/// (#2930).
+///
+/// [`ReplaceError::RestoreFailed`]: rocky_core::replace::ReplaceError::RestoreFailed
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{target} is an incremental copy. If both {target} and {backup} exist, the watermark of the \
+     new table in {target} was not recorded, so the next run would append rows it already \
+     holds: drop {target}, not {backup}, and the next run restores {backup} and rebuilds it"
+)]
+struct IncrementalRestoreFailedAdvice {
+    target: String,
+    backup: String,
+}
+
+/// Tag an error of a replication copy's staged swap the way
+/// [`tag_copy_write_error`] tags a plain copy's write (#2889).
+/// `has_stored_watermark` is true when the strategy uses a watermark and the
+/// state store holds one for the table (#2930).
+///
+/// - `RestoreFailed`: the final rename may have been applied with its answer
+///   lost. The rollback then fails because the target exists, and the target
+///   holds the new table with no watermark recorded. A retry would append
+///   from the old watermark into it, so the table is never retried.
+/// - `Create`: the plain `CREATE` of a missing target is the copy's write, so
+///   an unknown outcome is tagged as at a plain copy.
+/// - Every other variant leaves the old table under the target name, or under
+///   a backup name the retry's recovery restores first, so a retry is safe.
+///
+/// The match lists every variant, so a new one must be placed here.
+fn tag_swap_error(
+    err: rocky_core::replace::ReplaceError,
+    table: &TableRef,
+    has_stored_watermark: bool,
+) -> anyhow::Error {
+    use rocky_core::replace::ReplaceError;
+    match err {
+        ReplaceError::RestoreFailed {
+            ref target,
+            ref backup,
+            ..
+        } => {
+            let advice = has_stored_watermark.then(|| IncrementalRestoreFailedAdvice {
+                target: target.clone(),
+                backup: backup.clone(),
+            });
+            let err = anyhow::Error::from(err);
+            // The tag stays outermost: `classify_table_error` checks for it.
+            let err = match advice {
+                Some(advice) => err.context(advice),
+                None => err,
+            };
+            err.context(CopyWriteOutcomeUnknown {
+                table: table.full_name(),
+            })
+        }
+        err @ ReplaceError::Create { .. } => tag_copy_write_error(anyhow::Error::from(err), table),
+        err @ (ReplaceError::ReservedName { .. }
+        | ReplaceError::LeftoverStage { .. }
+        | ReplaceError::LeftoverBackup { .. }
+        | ReplaceError::Probe { .. }
+        | ReplaceError::Render { .. }
+        | ReplaceError::Build { .. }
+        | ReplaceError::StageTaken { .. }
+        | ReplaceError::MoveAside { .. }
+        | ReplaceError::SwapIn { .. }
+        | ReplaceError::Recover { .. }) => anyhow::Error::from(err),
+    }
+}
+
+/// Context on an error after an appending copy's write succeeded (for example
+/// the target `MAX` read that follows the `INSERT`). The rows are in the
+/// target. Where watermark recovery covers the table, the retry reads the
+/// target's watermark first, so it is safe. Where it does not, the
+/// `table_retries` arm must not run the table again: it would append the same
+/// rows twice (#2817).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the write to {table} was applied, but a later step of its copy failed; \
+     check {table} before you run it again"
+)]
+struct CopyWriteApplied {
+    table: String,
+}
+
+/// [`classify_table_error`] for a failed copy, with the table's watermark
+/// recovery in view. An error after an applied write (#2817) is not retried
+/// when `recovery_tables` holds no entry for the table: no recovery means a
+/// retry cannot tell the rows are already there.
+fn classify_copy_error(
+    err: &anyhow::Error,
+    task: Option<&TableTask>,
+    recovery_tables: &[WatermarkRecoveryTable],
+) -> CopyErrorClass {
+    if err.is::<CopyWriteApplied>() {
+        let recovered = task.is_some_and(|task| {
+            recovery_tables
+                .iter()
+                .any(|table| table.target.full_name() == table_key(task))
+        });
+        if !recovered {
+            // Same class as an unknown write: a person or scheduler must not
+            // run the copy again, so the kind is not `transient`.
+            return CopyErrorClass {
+                failure_kind: FailureKind::Unknown,
+                cooldown_seconds: None,
+                may_still_run: true,
+                append_refused: false,
+            };
+        }
+    }
+    classify_table_error(err)
+}
+
+/// Class, raw chain and user-facing message of a failed copy. The final drain,
+/// the inline drain and the `table_retries` arm all build a `TableError` from
+/// this one function, so the applied-write rule cannot be dropped from one of
+/// them. `frame_target` is `Some` where auth failures (401/403) are framed;
+/// the retry arm passes `None` and keeps the raw chain.
+fn describe_copy_failure(
+    err: &anyhow::Error,
+    task: Option<&TableTask>,
+    recovery_tables: &[WatermarkRecoveryTable],
+    frame_target: Option<&str>,
+) -> (CopyErrorClass, String, String) {
+    let class = classify_copy_error(err, task, recovery_tables);
+    let raw = format!("{err:#}");
+    let msg = match frame_target {
+        Some(target) => {
+            let framed = crate::output::frame_warehouse_anyhow_error(err, target)
+                .unwrap_or_else(|| raw.clone());
+            with_write_applied_note(err, framed)
+        }
+        None => raw.clone(),
+    };
+    (class, raw, msg)
+}
+
+/// Keep the [`CopyWriteApplied`] note in a framed error message. Auth framing
+/// (401/403) replaces the chain, and would hide that the write was applied.
+fn with_write_applied_note(err: &anyhow::Error, msg: String) -> String {
+    match err.downcast_ref::<CopyWriteApplied>() {
+        Some(applied) if !msg.contains("was applied") => format!("{msg}; {applied}"),
+        _ => msg,
+    }
 }
 
 fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
+    // A refused append (#2902) wrote nothing, but a retry would refuse again,
+    // and a person must check the target first: same failure kind as an unknown
+    // write, but no statement of this run may still run.
+    let append_refused = err.is::<AppendUnconfirmed>();
+    if append_refused || err.is::<CopyWriteOutcomeUnknown>() {
+        return CopyErrorClass {
+            failure_kind: FailureKind::Unknown,
+            cooldown_seconds: None,
+            may_still_run: !append_refused,
+            append_refused,
+        };
+    }
     let (failure_kind, cooldown_seconds) = if err.is::<MissingTimestampColumn>() {
         (FailureKind::CompileError, None)
     } else {
@@ -83,6 +292,7 @@ fn classify_table_error(err: &anyhow::Error) -> CopyErrorClass {
         failure_kind,
         cooldown_seconds,
         may_still_run: crate::output::statement_may_still_run(err),
+        append_refused: false,
     }
 }
 
@@ -101,12 +311,14 @@ fn settle_table_retries(
 }
 
 /// The task indices the `table_retries` arm runs again: every failed copy that
-/// has a task, except one whose statement may still run on the warehouse. A
-/// resubmit of that copy could apply it twice (#2768).
+/// has a task, except one whose statement may still run on the warehouse, or is
+/// known to have applied its write with no watermark recovery to see it. A
+/// resubmit of that copy could apply it twice (#2768, #2817). A refused append
+/// (#2902) is skipped too: it would only be refused again.
 fn auto_retry_indices(table_errors: &[TableError]) -> Vec<usize> {
     table_errors
         .iter()
-        .filter(|e| !e.may_still_run)
+        .filter(|e| !e.may_still_run && !e.append_refused)
         .filter_map(|e| e.task_index)
         .collect()
 }
@@ -346,12 +558,119 @@ pub(crate) const SLOW_HOOK_COMMAND_FOR_TEST: &str = "sleep 120";
 #[cfg(all(test, windows))]
 pub(crate) const SLOW_HOOK_COMMAND_FOR_TEST: &str = "ping -n 121 127.0.0.1 > nul";
 
+/// Record in `owed` the decision rows a run still owes a remote `[state]`
+/// ledger, so a `--watch` drop hands them to its settle (#2985).
+fn owe_rows_if_dropped(
+    owed: &mut rocky_core::state_sync::OwedDecisionRows,
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: &[rocky_core::state::PolicyDecisionRecord],
+) {
+    if super::apply::remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    owed.owe(rocky_core::state_sync::UnpublishedDecisionRows {
+        state: cfg.state.clone(),
+        replicate_schema_cache: cfg.cache.schemas.replicate,
+        state_path: state_path.to_path_buf(),
+        rows: rows.to_vec(),
+    });
+}
+
+/// Append the run's drift custody rows, read from the local ledger, to the
+/// decision rows a run still owes a remote `[state]` backend (#2994). Rows
+/// already in `rows` are skipped.
+fn add_drift_custody_rows(
+    rows: &mut Vec<rocky_core::state::PolicyDecisionRecord>,
+    store: Option<&StateStore>,
+    run_id: &str,
+) {
+    push_unheld_rows(
+        rows,
+        super::drift_governance::drift_custody_rows(store, run_id),
+    );
+}
+
+fn push_unheld_rows(
+    rows: &mut Vec<rocky_core::state::PolicyDecisionRecord>,
+    new: Vec<rocky_core::state::PolicyDecisionRecord>,
+) {
+    for row in new {
+        let held = rows.iter().any(|r| {
+            (r.timestamp, &r.plan_id, &r.model) == (row.timestamp, &row.plan_id, &row.model)
+        });
+        if !held {
+            rows.push(row);
+        }
+    }
+}
+
+/// Append the rows of the in-memory drift log to the decision rows a run
+/// still owes a remote `[state]` backend (#3000). Needs no ledger read. Rows
+/// already in `rows` are skipped.
+fn add_logged_drift_rows(
+    rows: &mut Vec<rocky_core::state::PolicyDecisionRecord>,
+    log: &rocky_core::state_sync::DecisionRowLog,
+) {
+    let logged = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    push_unheld_rows(rows, logged);
+}
+
+/// Publish the decision rows a failed run still owes the remote `[state]`
+/// backend. The usual publish replaces the local state file. When a writer
+/// still holds that file (`ledger_held`), publish from a scratch copy instead,
+/// as the `--watch` settle does (#3000). A suppressed upload publishes nothing.
+async fn publish_failed_run_rows(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<rocky_core::state::PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+    ledger_held: bool,
+) {
+    if ledger_held && suppressed.is_none() {
+        super::apply::publish_gate_rows_from_scratch(cfg, state_path, rows).await;
+    } else {
+        super::apply::publish_gate_rows(cfg, state_path, rows, suppressed).await;
+    }
+}
+
+/// Run ids that never get past the `verify_after` gate (#2985): a
+/// deterministic stall between its custody rows and the terminal upload.
+#[cfg(test)]
+pub(crate) static STALL_AFTER_VERIFY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Run ids that stall after the copy loop and its checks (#2996): a `--watch`
+/// drop before the `verify_after` gate.
+#[cfg(test)]
+pub(crate) static STALL_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Run ids that fail with a hard error after the copy loop (#2994): a stand-in
+/// for any `?` that abandons the session after a drift auto-apply.
+#[cfg(test)]
+pub(crate) static FAIL_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// `run_id/table` keys whose replication copy cancels the run as it starts and
 /// then completes (#2441): a copy that is collected after the cancel.
 #[cfg(test)]
 pub(crate) static CANCEL_AT_COPY_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Run ids whose state store stays open past the copy loop (#3000): a
+/// stand-in for a detached writer. The hook parks its handle in the value.
+#[cfg(test)]
+pub(crate) static HOLD_STORE_AFTER_COPY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<StateStore>>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Persist the watermarks an interrupted replication run has collected (#1606).
 ///
@@ -374,6 +693,7 @@ fn flush_interrupted_watermarks(
         .map(|wm| WatermarkState {
             last_value: wm.timestamp,
             updated_at: wm.timestamp,
+            append_unconfirmed: false,
         })
         .collect();
     let entries: Vec<(&str, &WatermarkState)> = deferred
@@ -494,10 +814,14 @@ struct TableError {
     /// `circuit_breaker_recovery_timeout_secs`). Mirrors the
     /// source-side hint on `FailedSource.cooldown_seconds`.
     cooldown_seconds: Option<u64>,
-    /// The failed statement may still run on the warehouse, so the
-    /// `table_retries` arm skips this entry (see [`auto_retry_indices`]).
-    /// `false` for every entry no copy produced.
+    /// The failed statement may still run on the warehouse, or is known to have
+    /// applied its write (a [`CopyWriteApplied`] error with no watermark
+    /// recovery for the table, #2817). The `table_retries` arm skips this entry
+    /// (see [`auto_retry_indices`]). `false` for every entry no copy produced.
     may_still_run: bool,
+    /// Rocky refused this copy before sending any statement
+    /// ([`AppendUnconfirmed`]). The retry arm skips it too.
+    append_refused: bool,
 }
 
 /// Sentinel error signalling that `rocky run` was cancelled by a shutdown
@@ -678,6 +1002,18 @@ pub(crate) fn take_record_not_persisted(result: Result<()>) -> (Result<()>, Reco
     }
 }
 
+/// Added to the check-gate messages when a failed table's statement may still
+/// run or has applied (#2817): the gate advice says to re-run, and a re-run of
+/// that table can add the same rows twice.
+/// Added to a run's exit message when a table was refused before any statement
+/// was sent (#2902). A resume refuses it again.
+const APPEND_REFUSED_NOTE: &str = "; at least one table was refused because an earlier copy's \
+    watermark was not stored. Rocky sent no statement for it, and it stays refused until you \
+    follow its error";
+
+const GATED_STATEMENT_WARNING: &str = "; at least one failed table's statement may still be \
+     running, or has already applied its write: check that table before you run it again";
+
 #[derive(Debug)]
 pub struct PartialFailure {
     pub count: usize,
@@ -689,6 +1025,10 @@ pub struct PartialFailure {
     /// connector `Timeout` or `Abandoned`), or finished without Rocky reading
     /// its result (a BigQuery `ResultLost`). Changes the resume advice only.
     pub statement_may_still_run: bool,
+    /// Whether at least one table was refused before any statement was sent,
+    /// because an earlier copy's watermark was not stored (#2902). Changes the
+    /// resume advice only.
+    pub append_refused: bool,
     /// Whether this run's record is persisted (#1836). Read by
     /// [`session_disposition`]; never changes the exit code, which stays 2
     /// either way — the run failed the same amount, and downgrading it to the
@@ -705,8 +1045,15 @@ impl std::fmt::Display for PartialFailure {
                 "{} table(s) failed during parallel execution and this run also failed its \
                  check gate (run_id: {}); `--resume {}` re-copies only the failed table(s) and \
                  re-runs none of the checks that gated this run, so a resume cannot clear the \
-                 gate — fix the data and re-run the pipeline",
-                self.count, self.run_id, self.run_id
+                 gate — fix the data and re-run the pipeline{}",
+                self.count,
+                self.run_id,
+                self.run_id,
+                if self.statement_may_still_run {
+                    GATED_STATEMENT_WARNING
+                } else {
+                    ""
+                }
             );
         }
         if self.statement_may_still_run {
@@ -717,6 +1064,14 @@ impl std::fmt::Display for PartialFailure {
                  Rocky reading its result (do not run that one again); confirm on the warehouse that it has \
                  stopped, then check the table, and use --resume {} only if the change is not there",
                 self.count, self.run_id, self.run_id
+            );
+        }
+        if self.append_refused {
+            return write!(
+                f,
+                "{} table(s) failed during parallel execution (run_id: {}){}; \
+                 `--resume {}` retries the rest",
+                self.count, self.run_id, APPEND_REFUSED_NOTE, self.run_id
             );
         }
         write!(
@@ -1002,6 +1357,7 @@ pub(crate) fn run_status_exit_result(
             // never stamp the gate — those messages are unchanged.
             check_gate_failed: output.check_gate_failed,
             statement_may_still_run: false,
+            append_refused: false,
             custody,
         }
         .into()),
@@ -1519,13 +1875,17 @@ fn deferred_externalized_edges(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: Option<&BTreeSet<String>>,
     defer_enabled: bool,
+    warehouse: &dyn WarehouseAdapter,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(selected_set) = selected.filter(|_| defer_enabled) else {
         return BTreeMap::new();
     };
+    let reading = super::containment::TwoPartReading::of(warehouse);
     selected_set
         .iter()
-        .flat_map(|name| deferred_externalized_edges_for(compile_result, name, selected_set))
+        .flat_map(|name| {
+            deferred_externalized_edges_for(compile_result, name, selected_set, &reading)
+        })
         .collect()
 }
 
@@ -1535,6 +1895,7 @@ fn deferred_externalized_edges_for(
     compile_result: &rocky_compiler::compile::CompileResult,
     selected: &str,
     selected_set: &BTreeSet<String>,
+    reading: &super::containment::TwoPartReading,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let Some(model) = compile_result.project.model(selected) else {
         return BTreeMap::new();
@@ -1579,6 +1940,7 @@ fn deferred_externalized_edges_for(
                 model.config.target.table.as_str(),
             )
         }),
+        reading,
     );
     let mut externalized = BTreeSet::new();
     for dependency in node
@@ -1596,12 +1958,13 @@ fn deferred_externalized_edges_for(
         let retained_local_binding = relations
             .iter()
             .filter(|relation| !is_rewritten(relation))
-            .any(|relation| match producers.resolve(&relation.to_string()) {
-                super::containment::ReadResolution::Edges(models) => {
-                    models.iter().any(|model| model == dependency)
-                }
-                super::containment::ReadResolution::Ambiguous => true,
-                super::containment::ReadResolution::External => false,
+            .any(|relation| {
+                let resolution = producers.resolve(&relation.to_string());
+                resolution.is_ambiguous()
+                    || resolution
+                        .candidates()
+                        .into_iter()
+                        .any(|model| model == dependency)
             });
         if was_rewritten && !retained_local_binding {
             externalized.insert(dependency.clone());
@@ -4195,6 +4558,46 @@ pub(crate) async fn run_with_direct_gate(
     // post-body sweep hook can read it.
     let mut skip_end_of_run_sweep = false;
 
+    // Decision rows of the in-run replication gate, whatever its verdict. The
+    // body fills it; an error exit that abandons the session publishes them to
+    // the remote ledger (#2622, #2833).
+    let mut gate_rows = Vec::new();
+    // Set by an exit that took the session but could not confirm its upload:
+    // a failed terminal upload or interrupt checkpoint whose upload was not
+    // suppressed. The error exit then still publishes `gate_rows` (#2885).
+    let mut gate_rows_owed = false;
+    // Drift decision rows the copy loop committed, kept in memory. A settle
+    // takes them from the session (#2996); the error exit reads them here
+    // when it cannot read the ledger (#3000).
+    let drift_row_log = rocky_core::state_sync::DecisionRowLog::default();
+    // The owed rows again, for a `--watch` drop while no session holds them
+    // (#2985). Empty unless an upload was lost or the session abandoned.
+    let mut dropped_rows = rocky_core::state_sync::OwedDecisionRows::default();
+
+    // Built before the run body: it loads the models from disk, and a debug
+    // build's run-body frame is too large to carry that on a 2 MiB thread.
+    //
+    // Every compile in this run judges `consumers/` against the whole project,
+    // not against the models of one pipeline, glob or selection. A `--dag`
+    // sub-run arrives with the context already built, once for the graph.
+    // Likewise each compile types a model's casts for the warehouse that
+    // model's pipelines write to, not for this pipeline's (#2333).
+    let defer_with_project;
+    let defer_opts = if defer_opts.project.is_none() || defer_opts.target_dialects.is_none() {
+        defer_with_project = DeferOptions {
+            project: Some(defer_opts.project.clone().unwrap_or_else(|| {
+                rocky_compiler::consumers::project_context(config_path, &loaded.config)
+            })),
+            target_dialects: Some(defer_opts.target_dialects.clone().unwrap_or_else(|| {
+                super::compile::target_dialects(Some(&loaded.config), config_path)
+            })),
+            ..defer_opts.clone()
+        };
+        &defer_with_project
+    } else {
+        defer_opts
+    };
+
     // FR-004 F1: wrap the entire run body so that any `?` / `bail!` /
     // early error return *after the claim* still releases the idempotency
     // stamp. Without this wrapper, a run that errored before the existing
@@ -4206,7 +4609,8 @@ pub(crate) async fn run_with_direct_gate(
     // partial-failure paths each call `finalize_idempotency` which is
     // one-shot (takes the ctx out of the `Option`); if that already fired,
     // the wrapper's error-path finalize is a no-op.
-    let run_result: Result<()> = async {
+    // Boxed: inline, the body's state also sits in every caller's poll frame.
+    let run_result: Result<()> = Box::pin(async {
 
     // The caller's threaded snapshot (formerly a second disk load — #1120).
     // The fingerprint was captured over the exact bytes THIS config parsed
@@ -4214,27 +4618,6 @@ pub(crate) async fn run_with_direct_gate(
     // (the F10 gate-path fix), never a re-read a swap could redirect.
     let rocky_cfg = &loaded.config;
     let config_hash = loaded.fingerprint.clone();
-
-    // Every compile in this run judges `consumers/` against the whole project,
-    // not against the models of one pipeline, glob or selection. A `--dag`
-    // sub-run arrives with the context already built, once for the graph.
-    // Likewise each compile types a model's casts for the warehouse that
-    // model's pipelines write to, not for this pipeline's (#2333).
-    let defer_with_project;
-    let defer_opts = if defer_opts.project.is_none() || defer_opts.target_dialects.is_none() {
-        defer_with_project = DeferOptions {
-            project: Some(defer_opts.project.clone().unwrap_or_else(|| {
-                rocky_compiler::consumers::project_context(config_path, rocky_cfg)
-            })),
-            target_dialects: Some(defer_opts.target_dialects.clone().unwrap_or_else(|| {
-                super::compile::target_dialects(Some(rocky_cfg), config_path)
-            })),
-            ..defer_opts.clone()
-        };
-        &defer_with_project
-    } else {
-        defer_opts
-    };
 
     // #1095(c): refuse a governed apply that configures `[hook]`/`[hook.webhooks]`
     // BEFORE any hook is built or fired — hooks run outside (and before) the
@@ -5995,6 +6378,7 @@ pub(crate) async fn run_with_direct_gate(
             &state_store,
             rocky_cfg,
             &entry_marker_freezes,
+            &mut gate_rows,
         )?;
     }
     // The direct-run counterpart (#2610): the same post-discovery target set,
@@ -6025,8 +6409,15 @@ pub(crate) async fn run_with_direct_gate(
             &replication_targets,
             &entry_marker_freezes,
             shadow_config.is_some_and(|c| c.branch.is_some()),
+            &mut gate_rows,
         )?;
     }
+    // `--watch` can drop this future from here on. The settle then holds only
+    // the session, so it keeps the rows for a failed upload (#2976). The copy
+    // below files drift rows in the local ledger as it goes; the shared log
+    // keeps them for the settle too (#2996).
+    session.carry_decision_rows(gate_rows.clone());
+    session.carry_decision_log(Arc::clone(&drift_row_log));
 
     // ONE source-table read per connector, taken here and reused by BOTH the
     // collision preflight and the collection loop below.
@@ -6824,7 +7215,8 @@ pub(crate) async fn run_with_direct_gate(
                         // marker-only freeze must refuse auto-apply too.
                         &entry_marker_freezes,
                         actor,
-                    ),
+                    )
+                    .map(|governor| governor.with_row_log(Arc::clone(&drift_row_log))),
                 });
             }
             if skipped_source_missing > 0 {
@@ -7329,6 +7721,7 @@ pub(crate) async fn run_with_direct_gate(
             failure_kind: crate::output::FailureKind::Unknown,
             cooldown_seconds: None,
             may_still_run: false,
+            append_refused: false,
         });
     }
 
@@ -7585,17 +7978,30 @@ pub(crate) async fn run_with_direct_gate(
                 // variant is preserved on `TableError.failure_kind` and
                 // the optional engine-supplied cooldown hint
                 // (warehouse-side breaker trip) is captured.
-                let CopyErrorClass {
-                    failure_kind,
-                    cooldown_seconds,
-                    may_still_run,
-                } = classify_table_error(&e);
+                let target = tables_to_process
+                    .get(idx)
+                    .map(|t| format!("{}.{}.{}", t.target_catalog, t.target_schema, t.target_table_name))
+                    .unwrap_or_default();
+                let (
+                    CopyErrorClass {
+                        failure_kind,
+                        cooldown_seconds,
+                        may_still_run,
+                        append_refused,
+                    },
+                    raw,
+                    msg,
+                ) = describe_copy_failure(
+                    &e,
+                    tables_to_process.get(idx),
+                    &recovery_tables,
+                    Some(&target),
+                );
                 // The copy's own time and attempt, for its run record (#2470).
                 let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                     table: task.target_table_name.clone(),
                     attempts: vec![CopyFailure::attempt(&[], &e, copy_ms)],
                 });
-                let raw = format!("{e:#}");
                 if raw.contains("TABLE_OR_VIEW_NOT_FOUND") {
                     warn!(
                         table_index = idx,
@@ -7616,12 +8022,6 @@ pub(crate) async fn run_with_direct_gate(
                 // The raw status + body stays in the `warn!` below and in
                 // the structured `failure_kind`. Falls back to the raw
                 // chain for anything we don't recognise.
-                let target = tables_to_process
-                    .get(idx)
-                    .map(|t| format!("{}.{}.{}", t.target_catalog, t.target_schema, t.target_table_name))
-                    .unwrap_or_default();
-                let msg = crate::output::frame_warehouse_anyhow_error(&e, &target)
-                    .unwrap_or_else(|| raw.clone());
 
                 // Signal the adaptive throttle: rate limits reduce concurrency,
                 // other errors are treated as successes (they're permanent
@@ -7678,6 +8078,7 @@ pub(crate) async fn run_with_direct_gate(
                     failure_kind,
                     cooldown_seconds,
                     may_still_run,
+                    append_refused,
                 });
                 if fail_fast {
                     crate::statement_cancel::abort_fan_out(
@@ -7719,6 +8120,7 @@ pub(crate) async fn run_with_direct_gate(
                     failure_kind: FailureKind::Unknown,
                     cooldown_seconds: None,
                     may_still_run: false,
+                    append_refused: false,
                 });
                 if fail_fast {
                     crate::statement_cancel::abort_fan_out(
@@ -7920,7 +8322,12 @@ pub(crate) async fn run_with_direct_gate(
         // terminal record failed. Snapshot the live store after joining the
         // periodic uploader; unconfirmed intent travels with its partial rows.
         if let Some(mut session) = session_opt.take() {
-            if let Err(error) = session
+            // The drift custody rows are owed with the gate rows if the
+            // checkpoint is lost, or dropped inside it (#2994).
+            add_drift_custody_rows(&mut gate_rows, Some(&shared_state), &shared_run_id);
+            session.carry_decision_rows(gate_rows.clone());
+            let suppressed = session.suppress_reason().is_some();
+            let published = match session
                 .publish_checkpoint(
                     &shared_state,
                     if governed {
@@ -7931,7 +8338,17 @@ pub(crate) async fn run_with_direct_gate(
                 )
                 .await
             {
-                warn!(error = %error, "interrupted recovery checkpoint upload failed");
+                Ok(published) => published,
+                Err(error) => {
+                    warn!(error = %error, "interrupted recovery checkpoint upload failed");
+                    false
+                }
+            };
+            // A checkpoint that did not land leaves the gate rows owed, unless
+            // the upload is suppressed (#2885).
+            gate_rows_owed = !published && !suppressed;
+            if gate_rows_owed {
+                owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
             }
             session.abandon("interrupted checkpoint publication completed").await;
         }
@@ -8074,12 +8491,16 @@ pub(crate) async fn run_with_direct_gate(
                         info!(table = task.target_table_name.as_str(), "retry succeeded");
                     }
                     Err(e) => {
-                        let CopyErrorClass {
-                            failure_kind,
-                            cooldown_seconds,
-                            may_still_run,
-                        } = classify_table_error(&e);
-                        let msg = format!("{e:#}");
+                        let (
+                            CopyErrorClass {
+                                failure_kind,
+                                cooldown_seconds,
+                                may_still_run,
+                                append_refused,
+                            },
+                            _,
+                            msg,
+                        ) = describe_copy_failure(&e, Some(task), &recovery_tables, None);
                         warn!(
                             table = task.target_table_name.as_str(),
                             error = msg,
@@ -8101,6 +8522,7 @@ pub(crate) async fn run_with_direct_gate(
                             failure_kind,
                             cooldown_seconds,
                             may_still_run,
+                            append_refused,
                         });
                     }
                 }
@@ -8136,6 +8558,7 @@ pub(crate) async fn run_with_direct_gate(
                 WatermarkState {
                     last_value: wm.timestamp,
                     updated_at: wm.timestamp,
+                    append_unconfirmed: false,
                 },
             )
         })
@@ -8210,6 +8633,13 @@ pub(crate) async fn run_with_direct_gate(
     // happy-path watermark flush's blocking closure has dropped its clone, so
     // the refcount is back to 1 and `try_unwrap` recovers the owned store for
     // the serial tail below.
+    #[cfg(test)]
+    if let Ok(mut held) = HOLD_STORE_AFTER_COPY_FOR_TEST.lock()
+        && let Some(slot) = held.get_mut(&run_id)
+    {
+        *slot = Some(Arc::clone(&shared_state));
+    }
+
     let state_store = Some(Arc::try_unwrap(shared_state).map_err(|_| {
         anyhow::anyhow!("cannot persist post-copy check completion: state store is still shared")
     })?);
@@ -8260,6 +8690,24 @@ pub(crate) async fn run_with_direct_gate(
         &mut output.anomaly_evaluated,
     )
     .await?;
+
+    #[cfg(test)]
+    if STALL_AFTER_COPY_FOR_TEST
+        .lock()
+        .ok()
+        .is_some_and(|mut ids| ids.remove(&run_id))
+    {
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(test)]
+    if FAIL_AFTER_COPY_FOR_TEST
+        .lock()
+        .ok()
+        .is_some_and(|mut ids| ids.remove(&run_id))
+    {
+        anyhow::bail!("injected failure after the copy loop");
+    }
 
     let checked_targets: std::collections::HashSet<String> = assertion_targets
         .iter()
@@ -8489,6 +8937,7 @@ pub(crate) async fn run_with_direct_gate(
                         failure_kind,
                         cooldown_seconds,
                         may_still_run: false,
+                        append_refused: false,
                     });
                     None
                 }
@@ -8517,6 +8966,7 @@ pub(crate) async fn run_with_direct_gate(
                     failure_kind: crate::output::FailureKind::Unknown,
                     cooldown_seconds: None,
                     may_still_run: false,
+                    append_refused: false,
                 });
             }
 
@@ -8812,6 +9262,21 @@ pub(crate) async fn run_with_direct_gate(
         rocky_cfg.policy.as_ref(),
         actor,
     );
+    // The gate just wrote its custody rows. Hand them to the session before
+    // the first `.await`: `--watch` can drop this future there, and the settle
+    // holds only what the session carries (#2985).
+    let custody_rows = super::drift_governance::drift_custody_rows(state_store.as_ref(), &run_id);
+    if let Some(session) = session_opt.as_mut() {
+        session.carry_decision_rows([gate_rows.as_slice(), &custody_rows].concat());
+    }
+    #[cfg(test)]
+    if STALL_AFTER_VERIFY_FOR_TEST
+        .lock()
+        .ok()
+        .is_some_and(|mut keys| keys.remove(&run_id))
+    {
+        std::future::pending::<()>().await;
+    }
     if let Err(custody_err) = &verify_after_result {
         output.tables_failed += 1;
         output.errors.push(crate::output::TableErrorOutput {
@@ -8886,7 +9351,11 @@ pub(crate) async fn run_with_direct_gate(
         // traveled. The custody failure stays the primary error: a finalize
         // failure is logged, and the run still exits with `verify_after_result`
         // (nonzero either way, so the Durable fail-closed contract holds).
-        if let Some(session) = session_opt.take() {
+        if let Some(mut session) = session_opt.take() {
+            // A lost custody row hides a failure from autonomy budgets, so
+            // `on_upload_failure = "skip"` must not swallow this upload.
+            session.require_durable_upload();
+            let suppressed = session.suppress_reason().is_some();
             match session.finalize().await {
                 Ok(()) => {
                     // §P2.6 emit: state_synced — fires where the upload
@@ -8900,6 +9369,18 @@ pub(crate) async fn run_with_direct_gate(
                         error = %e,
                         "terminal state upload failed on the verify-after failure path"
                     );
+                    // The error exit publishes the gate rows (#2885) and,
+                    // in the same write, the drift custody rows (#2943).
+                    gate_rows_owed = !suppressed;
+                    gate_rows.extend(custody_rows);
+                    if gate_rows_owed {
+                        owe_rows_if_dropped(
+                            &mut dropped_rows,
+                            &loaded.config,
+                            state_path,
+                            &gate_rows,
+                        );
+                    }
                 }
             }
         }
@@ -8954,10 +9435,40 @@ pub(crate) async fn run_with_direct_gate(
     // `upload_state` (warn + Ok), an explicit `fail` now propagates here (the
     // configured contract, previously swallowed by the old warn-and-continue).
     if let Some(session) = session_opt.take() {
-        session.finalize().await.context(
-            "refusing to exit 0: the state ledger mutation could not be persisted to the \
-             remote [state] backend",
-        )?;
+        let suppressed = session.suppress_reason().is_some();
+        match session.finalize_reporting().await {
+            Ok(rocky_core::state_sync::TerminalUpload::NothingOwed) => {}
+            // An ungoverned run under `on_upload_failure = "skip"` carries on
+            // and exits as it would have. Its gate rows still reach the
+            // remote ledger (#2942). Here, not at the error exit: a run can
+            // succeed from this point. Boxed to keep `run()`'s future small.
+            Ok(rocky_core::state_sync::TerminalUpload::SkippedAfterFailure) => {
+                // The drift custody rows travel with them (#2991). A
+                // `--watch` drop during the publish still owes both (#2985).
+                gate_rows.extend(custody_rows);
+                owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+                Box::pin(super::apply::publish_gate_rows_from_scratch(
+                    &loaded.config,
+                    state_path,
+                    std::mem::take(&mut gate_rows),
+                ))
+                .await;
+                dropped_rows.clear();
+            }
+            Err(e) => {
+                // The error exit publishes the gate rows (#2885) and, in the
+                // same write, the drift custody rows (#2991).
+                gate_rows_owed = !suppressed;
+                gate_rows.extend(custody_rows);
+                if gate_rows_owed {
+                    owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+                }
+                return Err(anyhow::Error::new(e).context(
+                    "refusing to exit 0: the state ledger mutation could not be persisted to \
+                     the remote [state] backend",
+                ));
+            }
+        }
     }
     // §P2.6 emit: state_synced — the terminal upload (or its deliberate
     // suppression) just completed; the hook fires where the upload actually
@@ -9080,6 +9591,7 @@ pub(crate) async fn run_with_direct_gate(
         // failed table and re-runs none of the checks that gated the run.
         let gated = output.check_gate_failed;
         let may_still_run = table_errors.iter().any(|e| e.may_still_run);
+        let append_refused = table_errors.iter().any(|e| e.append_refused);
         if matches!(
             output.derive_run_status(),
             rocky_core::state::RunStatus::PartialFailure
@@ -9089,6 +9601,7 @@ pub(crate) async fn run_with_direct_gate(
                 run_id: run_id.clone(),
                 check_gate_failed: gated,
                 statement_may_still_run: may_still_run,
+                append_refused,
                 custody: record_custody,
             }
             .into());
@@ -9097,7 +9610,8 @@ pub(crate) async fn run_with_direct_gate(
             anyhow::bail!(
                 "{count} table(s) failed during parallel execution and this run also failed \
                  its check gate (run_id: {run_id}); a resume re-runs none of the checks that \
-                 gated this run — fix the data and re-run the pipeline"
+                 gated this run — fix the data and re-run the pipeline{}",
+                if may_still_run { GATED_STATEMENT_WARNING } else { "" }
             );
         }
         if may_still_run {
@@ -9106,6 +9620,12 @@ pub(crate) async fn run_with_direct_gate(
                  statement may still be running on the warehouse, or has already finished without \
                  Rocky reading its result (do not run that one again); confirm on the warehouse that it has \
                  stopped, then check the table, and use --resume {run_id} only if the change is not there"
+            );
+        }
+        if append_refused {
+            anyhow::bail!(
+                "{count} table(s) failed during parallel execution (run_id: {run_id}){APPEND_REFUSED_NOTE}; \
+                 `--resume {run_id}` retries the rest"
             );
         }
         anyhow::bail!(
@@ -9239,7 +9759,7 @@ pub(crate) async fn run_with_direct_gate(
     record_result?;
 
         Ok(())
-    }
+    })
     .await;
 
     // End-of-run retention auto-sweep. Wires `StateStore::sweep_retention`
@@ -9283,6 +9803,28 @@ pub(crate) async fn run_with_direct_gate(
     // the idempotency record of a genuinely-successful run).
     if run_result.is_err() {
         finalize_idempotency_on_error(&mut idempotency_ctx, state_path, &run_id).await;
+        // A run that failed after auto-applying drift owes its custody rows
+        // too (#2994). Read them before a publish replaces the local ledger.
+        let mut ledger_held = false;
+        if (session_opt.is_some() || gate_rows_owed)
+            && super::apply::remote_ledger_config(Some(&loaded.config)).is_some()
+        {
+            match StateStore::open_read_only(state_path) {
+                Ok(store) => add_drift_custody_rows(&mut gate_rows, Some(&store), &run_id),
+                // The run failed before it wrote any state: no rows.
+                Err(rocky_core::state::StateError::NotFound { .. }) => {}
+                Err(error) => {
+                    ledger_held = matches!(error, rocky_core::state::StateError::Busy { .. });
+                    warn!(
+                        target: "rocky::policy",
+                        error = %error,
+                        "could not open the state store to read the run's auto-apply custody rows"
+                    );
+                }
+            }
+            // A writer that still holds the file leaves it unreadable (#3000).
+            add_logged_drift_rows(&mut gate_rows, &drift_row_log);
+        }
         // WP-01 PR-B: the error-path abandon choke-point. Any `?`/`bail!`/
         // interrupted exit inside the run body leaves the session un-finalized
         // here; consume it deliberately WITHOUT uploading — error and
@@ -9293,10 +9835,43 @@ pub(crate) async fn run_with_direct_gate(
         // `Ok` result the happy path already finalized (took the session), so
         // there is nothing here to consume — and a hypothetical Ok-path leak
         // should trip the tripwire, not be silently abandoned.
+        // A run that still HELD its session abandons here and publishes its
+        // gate rows. A run whose exit already took the session publishes them
+        // only when that exit recorded them as owed: its terminal upload or
+        // interrupt checkpoint failed and was not suppressed (#2885). A
+        // suppressed or successful upload owes nothing; publishing after a
+        // suppression would bypass it.
         if let Some(session) = session_opt.take() {
+            let upload_suppressed = session.suppress_reason();
+            if upload_suppressed.is_none() {
+                owe_rows_if_dropped(&mut dropped_rows, &loaded.config, state_path, &gate_rows);
+            }
             session
                 .abandon("run exited before terminal state writes")
                 .await;
+            // The gate's decision rows are the one thing an abandoned session
+            // still owes the remote ledger (#2622, #2833). After the abandon,
+            // so no periodic uploader is live; the body's state store is
+            // already dropped. A session that uploaded earlier (recovery
+            // checkpoint, periodic upload) already carries them: the seam
+            // skips rows the remote holds.
+            Box::pin(publish_failed_run_rows(
+                &loaded.config,
+                state_path,
+                gate_rows,
+                upload_suppressed,
+                ledger_held,
+            ))
+            .await;
+        } else if gate_rows_owed {
+            Box::pin(publish_failed_run_rows(
+                &loaded.config,
+                state_path,
+                gate_rows,
+                None,
+                ledger_held,
+            ))
+            .await;
         }
     }
 
@@ -12012,6 +12587,7 @@ fn augment_physical_read_edges(
     compile_result: &mut rocky_compiler::compile::CompileResult,
     contain_failures: bool,
     default_catalog: Option<&str>,
+    catalog_table_reads: bool,
     not_run: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -12022,7 +12598,8 @@ fn augment_physical_read_edges(
         .iter()
         .map(|m| {
             let mut input = rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
-                .with_effective_catalog(default_catalog);
+                .with_effective_catalog(default_catalog)
+                .with_two_part_reads_catalog_table(catalog_table_reads);
             if not_run.contains(&m.config.name) {
                 // A query that reads no table: a producer, never a reader.
                 input.sql = "SELECT 1";
@@ -12647,6 +13224,7 @@ pub fn resolve_run_selection(
     pipeline_name_arg: Option<&str>,
     models_dir: Option<&Path>,
     selection: &crate::selection::SelectionArgs,
+    unparseable: crate::selection::UnparseableModels,
 ) -> Result<BTreeSet<String>> {
     let (mdir, models_glob) = if let Some(dir) = models_dir {
         (dir.to_path_buf(), None)
@@ -12684,6 +13262,7 @@ pub fn resolve_run_selection(
             state_path,
             cache_ttl_override,
         },
+        unparseable,
     )
 }
 
@@ -12886,6 +13465,28 @@ fn backfill_reuse_gates(cfg: &rocky_core::config::RockyConfig) -> (bool, bool) {
     (cfg.reuse.enabled, false)
 }
 
+/// The adapter a backfill applies on: the first transformation pipeline's
+/// target adapter, else the first replication pipeline's, else the adapter
+/// named `default` (the `--model` path's choice). `rocky backfill` reads its
+/// plan's two-part names for this same adapter (#2824).
+pub(crate) fn backfill_target_adapter(cfg: &rocky_core::config::RockyConfig) -> String {
+    use rocky_core::config::PipelineConfig;
+
+    cfg.pipelines
+        .values()
+        .find_map(|p| match p {
+            PipelineConfig::Transformation(t) => Some(t.target.adapter.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            cfg.pipelines.values().find_map(|p| match p {
+                PipelineConfig::Replication(r) => Some(r.target.adapter.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// Execute a supervised backfill over an explicit set of transformation
 /// models — the two-step `rocky apply <backfill-plan>` execution path.
 ///
@@ -12980,26 +13581,7 @@ pub(crate) async fn execute_backfill_set(
             );
 
             let adapter_registry = AdapterRegistry::from_config(rocky_cfg)?;
-            // Mirror the `--model` path: the first transformation pipeline's target
-            // adapter, falling back to the first replication pipeline's.
-            let target_adapter_name = rocky_cfg
-                .pipelines
-                .values()
-                .find_map(|p| match p {
-                    rocky_core::config::PipelineConfig::Transformation(t) => {
-                        Some(t.target.adapter.clone())
-                    }
-                    _ => None,
-                })
-                .or_else(|| {
-                    rocky_cfg.pipelines.values().find_map(|p| match p {
-                        rocky_core::config::PipelineConfig::Replication(r) => {
-                            Some(r.target.adapter.clone())
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| "default".to_string());
+            let target_adapter_name = backfill_target_adapter(rocky_cfg);
 
             let warehouse = adapter_registry.warehouse_adapter(&target_adapter_name)?;
             let state_store = Some(
@@ -13651,6 +14233,70 @@ pub(crate) async fn describe_sources_for_unchecked_contract_types(
     described
 }
 
+/// [`describe_sources_for_unchecked_contract_types`] on the adapter named
+/// `adapter`, for a plan that has no warehouse open (#2896).
+///
+/// The adapter is opened only when the compile has an `I003` or `E012`, so a
+/// plan with nothing to describe never connects. It is opened read-only: a
+/// DuckDB file is never created or locked for writing. A failure to open it
+/// describes nothing, so the plan keeps the cache-only verdict it had before.
+pub(crate) async fn describe_sources_on_adapter(
+    compile_result: &rocky_compiler::compile::CompileResult,
+    compiler_config: &rocky_compiler::compile::CompilerConfig,
+    cfg: &rocky_core::config::RockyConfig,
+    adapter: &str,
+) -> std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>> {
+    let unchecked = compile_result.diagnostics.iter().any(|d| {
+        d.code.as_ref() == rocky_compiler::diagnostic::I003
+            || d.code.as_ref() == rocky_compiler::diagnostic::E012
+    });
+    if !unchecked {
+        return std::collections::HashMap::new();
+    }
+    let names = BTreeSet::from([adapter.to_string()]);
+    let warehouse = match crate::registry::AdapterRegistry::from_config_read_only(cfg, &names)
+        .and_then(|registry| registry.warehouse_adapter(adapter))
+    {
+        Ok(warehouse) => warehouse,
+        Err(e) => {
+            warn!(
+                adapter,
+                error = %format!("{e:#}"),
+                "cannot open the warehouse to describe sources; contract types on them stay \
+                 unchecked"
+            );
+            return std::collections::HashMap::new();
+        }
+    };
+    describe_sources_for_unchecked_contract_types(
+        compile_result,
+        &compiler_config.source_schemas,
+        &compiler_config.external_dependencies,
+        warehouse.as_ref(),
+    )
+    .await
+}
+
+/// Settle `result`'s contract verdicts with the `described` sources, as
+/// `rocky run` does: a second compile over them, whose `E011` replaces an
+/// `I003` and which drops each `E012` it does not reproduce. Nothing else
+/// crosses over, so the describe cannot raise any other error.
+pub(crate) fn settle_contracts_with_described_sources(
+    result: &mut rocky_compiler::compile::CompileResult,
+    compiler_config: &rocky_compiler::compile::CompilerConfig,
+    described: &std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+) {
+    if described.is_empty() {
+        return;
+    }
+    let mut typed_config = compiler_config.clone();
+    typed_config.source_schemas.extend(described.clone());
+    if let Ok(typed) = rocky_compiler::compile::compile(&typed_config) {
+        drop_nullability_errors_the_describe_resolves(result, &typed);
+        adopt_contract_type_errors(result, typed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_models(
     models_dir: &Path,
@@ -14049,9 +14695,15 @@ async fn execute_models_phase(
         ..Default::default()
     };
 
+    // A model whose SQL does not parse is refused alone (`E074`) and stays the
+    // producer of its target, so every reader of it is held back below like a
+    // reader of any refused model, whether it reads the model by name or by
+    // its target's qualified name (#2618).
     let run_compile = |config: &rocky_compiler::compile::CompilerConfig| match models_glob {
-        Some(glob) => rocky_compiler::compile::compile_matching(config, glob),
-        None => rocky_compiler::compile::compile(config),
+        Some(glob) => {
+            rocky_compiler::compile::compile_matching_keeping_unparseable_producers(config, glob)
+        }
+        None => rocky_compiler::compile::compile_keeping_unparseable_producers(config),
     };
     let mut compile = run_compile(&compile_config);
     // A contract that declares a column type the compile could not infer
@@ -14326,6 +14978,7 @@ async fn execute_models_phase(
         &compile_result,
         defer_selection.as_ref(),
         defer_opts.enabled,
+        warehouse,
     );
     if defer_opts.enabled {
         apply_defer_rewrite(
@@ -14442,10 +15095,16 @@ async fn execute_models_phase(
     // W041 (a source column missing from a possibly-stale cached schema) and
     // W045 (a source table missing from a possibly-incomplete table list) do
     // not block execution — the warehouse may have it — but say so before the
-    // warehouse is touched, so a failure that follows is explained.
+    // warehouse is touched, so a failure that follows is explained. W075 (a
+    // `unique_key` that can be NULL) is logged too when the schema cache gives
+    // this compile the key's type: the run's MERGE inserts NULL-key rows again.
+    // W024 (a time_interval window filter not on time_column) is logged too:
+    // the run's partition delete misses rows the model emits outside it.
     for d in compile_result.diagnostics.iter().filter(|d| {
-        d.code.as_ref() == rocky_compiler::diagnostic::W041
+        d.code.as_ref() == rocky_compiler::diagnostic::W024
+            || d.code.as_ref() == rocky_compiler::diagnostic::W041
             || d.code.as_ref() == rocky_compiler::diagnostic::W045
+            || d.code.as_ref() == rocky_compiler::diagnostic::W075
     }) {
         warn!(
             model = d.model.as_str(),
@@ -14616,6 +15275,7 @@ async fn execute_models_phase(
             &mut compile_result,
             resilience.contain_failures,
             default_catalog.as_deref(),
+            super::containment::TwoPartReading::of(warehouse).reads_catalog_table(),
             &compile_failed_models,
             &mut output.scheduling_warnings,
         )?;
@@ -14694,6 +15354,7 @@ async fn execute_models_phase(
                     m.config.target.table.as_str(),
                 )
             }),
+            &super::containment::TwoPartReading::of(warehouse),
         );
         let dep_by_model: std::collections::HashMap<&str, &[String]> = compile_result
             .project
@@ -14736,11 +15397,11 @@ async fn execute_models_phase(
                             .into_iter()
                             .filter(|read| {
                                 !externalized.is_some_and(|externalized| {
-                                    matches!(
-                                        producers.resolve(read),
-                                        super::containment::ReadResolution::Edges(ref models)
-                                            if models.iter().all(|model| externalized.contains(model))
-                                    )
+                                    let resolution = producers.resolve(read);
+                                    let models = resolution.candidates();
+                                    !resolution.is_ambiguous()
+                                        && !models.is_empty()
+                                        && models.into_iter().all(|m| externalized.contains(m))
                                 })
                             })
                             .collect(),
@@ -15110,7 +15771,8 @@ async fn execute_models_phase(
         product_volumes: Some(&product_volumes),
     };
 
-    // Intra-layer concurrency is strictly opt-in via `--parallel N`.
+    // Intra-layer concurrency is strictly opt-in via `--parallel N`. This
+    // covers the model builds and the `--skip-unchanged` gate probes alike.
     // Kahn's layering guarantees no dependencies within a layer, so every
     // model in a layer can run concurrently; the per-layer barrier (await
     // the whole layer before the next) preserves cross-layer dependency
@@ -15403,20 +16065,24 @@ async fn execute_models_phase(
             Option<crate::output::ModelSkipState>,
         )> = Vec::with_capacity(matched.len());
         if gate.config().is_active() {
-            for &(idx, name, model) in &matched {
+            // Pass 1, in order: set aside the models the gate must not
+            // decide, and build the typed IR of every other one. `None` means
+            // "build without a gate decision".
+            let mut typed_irs: Vec<Option<rocky_ir::ModelIr>> = Vec::with_capacity(matched.len());
+            for &(_, name, model) in &matched {
                 // A source volume refused this output: it must reach its
                 // refusal at dispatch, not be skipped as unchanged, or an
                 // `error` breach would pass silently (T-6 slice 2). The gate
                 // records no verdict for it.
                 if source_refusals.get(name).is_some() {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // An open volume breach holds this output (#2581): build it,
                 // so the volume check fails it, rather than skip it as
                 // unchanged and let its descendants build.
                 if super::run_volume::held_by_marker(&product_volumes, &breach_ledger, name) {
-                    to_build.push((idx, name, model, None));
+                    typed_irs.push(None);
                     continue;
                 }
                 // Build the fully-typed IR (merge the typechecker's columns,
@@ -15429,10 +16095,43 @@ async fn execute_models_phase(
                     exec_ctx.surrogate_keys,
                     dialect,
                 )?;
-                match gate
-                    .evaluate(model, &typed_ir, warehouse, state_store)
-                    .await
-                {
+                typed_irs.push(Some(typed_ir));
+            }
+
+            // Pass 2: evaluate the gate for the whole layer, with bounded
+            // concurrency where the adapter runs statements concurrently
+            // (#2876). The decisions come back in input order.
+            let gated: Vec<(&rocky_core::models::Model, &rocky_ir::ModelIr)> = matched
+                .iter()
+                .zip(&typed_irs)
+                .filter_map(|(&(_, _, model), ir)| ir.as_ref().map(|ir| (model, ir)))
+                .collect();
+            // `--parallel` bounds the probes as it bounds the builds: with
+            // `--parallel 1`, or in a `--dag` sub-run (pinned to 1, #1288),
+            // the probes run one at a time.
+            let probe_concurrency = if adapter_supports_concurrency {
+                super::skip_gate::PROBE_CONCURRENCY.min(requested_parallel)
+            } else {
+                1
+            };
+            let mut decisions = gate
+                .evaluate_layer(&gated, warehouse, state_store, probe_concurrency)
+                .await
+                .into_iter();
+
+            // Pass 3, in order: record each verdict and decision.
+            for (&(idx, name, model), ir) in matched.iter().zip(&typed_irs) {
+                if ir.is_none() {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                }
+                // `evaluate_layer` returns one decision per gated model. If
+                // that ever broke, build: a missing decision never skips.
+                let Some(decision) = decisions.next() else {
+                    to_build.push((idx, name, model, None));
+                    continue;
+                };
+                match decision {
                     super::skip_gate::GateDecision::Skip { reason } => {
                         gate.record(name, super::skip_gate::Verdict::Skipped);
                         output.tables_skipped += 1;
@@ -16165,6 +16864,9 @@ async fn execute_models_phase(
                         // records this run's input-match entry at R's hash. The
                         // back-link to R is surfaced here for the run log.
                         if let Some(reuse) = &summary.reused_from {
+                            output
+                                .reused_models
+                                .insert(model_name.to_string(), reuse.reused_run_id.clone());
                             info!(
                                 model = model_name,
                                 target = target_table_full_name.as_str(),
@@ -16917,6 +17619,7 @@ fn compute_consumer_baseline(
             upstream_key,
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes,
         });
     }
@@ -19898,6 +20601,7 @@ async fn recovered_target_watermark(
     Ok(Some(WatermarkState {
         last_value: timestamp,
         updated_at: Utc::now(),
+        append_unconfirmed: false,
     }))
 }
 
@@ -20120,6 +20824,80 @@ async fn reconcile_prior_watermarks(
     Ok(replaced)
 }
 
+/// Store the prior watermark of `target` again with `append_unconfirmed` set,
+/// after a copy appended, or may have appended, rows past it and the new
+/// watermark was not stored (#2902). The next append refuses the table until
+/// a new watermark is written. Where recovery covers the table, the in-run
+/// retry or the next run's recovery writes that watermark from the target.
+///
+/// Returns `err`, with a note added if the flag could not be stored.
+async fn mark_append_unconfirmed(
+    state: &Arc<StateStore>,
+    target: &TableRef,
+    prior: Option<&WatermarkState>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let Some(prior) = prior else {
+        return err;
+    };
+    let flagged = WatermarkState {
+        append_unconfirmed: true,
+        ..prior.clone()
+    };
+    let store = Arc::clone(state);
+    let key = target.state_key();
+    store_mark(
+        target,
+        move || {
+            store
+                .set_watermark(&key, &flagged)
+                .map_err(|e| e.to_string())
+        },
+        err,
+    )
+    .await
+}
+
+/// Run `write`, the store of the mark, and return `err`, with a note added if
+/// it failed.
+async fn store_mark(
+    target: &TableRef,
+    write: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let failure = match tokio::task::spawn_blocking(write).await {
+        Ok(Ok(())) => return err,
+        Ok(Err(e)) => e,
+        Err(e) => e.to_string(),
+    };
+    warn!(
+        table = %target.full_name(),
+        error = %failure,
+        "could not mark the watermark as unconfirmed; the next run may append the same rows again"
+    );
+    err.context(format!(
+        "Rocky could not record that {} needs a check ({failure}); \
+         do not run it again before you check it",
+        target.full_name()
+    ))
+}
+
+/// [`mark_append_unconfirmed`] for an error of a copy's write statement: only
+/// when the warehouse may have applied it ([`CopyWriteOutcomeUnknown`]). A
+/// write known to have failed left the rows the stored watermark describes.
+async fn mark_unknown_write(
+    state: &Arc<StateStore>,
+    target: &TableRef,
+    prior: Option<&WatermarkState>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.is::<CopyWriteOutcomeUnknown>() {
+        mark_append_unconfirmed(state, target, prior, err).await
+    } else {
+        err
+    }
+}
+
 /// The ordinary retry path repairs only this table. Its run remains
 /// unconfirmed until the final batch accounts for every eligible target.
 #[allow(clippy::too_many_arguments)]
@@ -20300,7 +21078,7 @@ async fn process_table(
         &strategy,
         MaterializationStrategy::Incremental { .. } | MaterializationStrategy::Microbatch { .. }
     );
-    let prior_watermark = if uses_watermark {
+    let prior_state = if uses_watermark {
         let store = Arc::clone(state);
         let key = target_table.state_key();
         let table_name = target_table.full_name();
@@ -20308,10 +21086,18 @@ async fn process_table(
             .await
             .with_context(|| format!("watermark read task panicked for {table_name}"))?
             .with_context(|| format!("could not read prior watermark for {table_name}"))?
-            .map(|watermark| watermark.last_value)
     } else {
         None
     };
+    // #2902: an earlier copy appended rows and its watermark was not stored.
+    // Refuse before the prune check: a pruned table carries its prior
+    // watermark forward as a fresh deferred write, which would clear the flag.
+    if prior_state.as_ref().is_some_and(|wm| wm.append_unconfirmed) {
+        return Err(anyhow::Error::new(AppendUnconfirmed {
+            table: target_table.full_name(),
+        }));
+    }
+    let prior_watermark = prior_state.as_ref().map(|watermark| watermark.last_value);
 
     // --- Skip-unchanged pruning (config `prune_unchanged`, off by default) ---
     //
@@ -20953,15 +21739,38 @@ async fn process_table(
                 statements = ?swap.statements(),
                 "staged replace"
             );
-            let outcome = swap.execute(warehouse).await.map_err(anyhow::Error::from)?;
+            let outcome = match swap.execute(warehouse).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // Only the plain `CREATE` of a missing target is marked
+                    // (#2939): the other unknown outcome, `RestoreFailed`,
+                    // carries its own advice (#2889).
+                    let was_create = matches!(e, rocky_core::replace::ReplaceError::Create { .. });
+                    let err = tag_swap_error(
+                        e,
+                        &target_table,
+                        uses_watermark && prior_watermark.is_some(),
+                    );
+                    return Err(if was_create {
+                        mark_unknown_write(state, &target_table, prior_state.as_ref(), err).await
+                    } else {
+                        err
+                    });
+                }
+            };
             swap_notes.extend(outcome.recovered);
             swap_notes.extend(outcome.warning);
             outcome.stats
         }
-        None => warehouse
-            .execute_statement_with_stats(&sql)
-            .await
-            .map_err(anyhow::Error::from)?,
+        None => match warehouse.execute_statement_with_stats(&sql).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                let err = tag_copy_write_error(anyhow::Error::from(e), &target_table);
+                return Err(
+                    mark_unknown_write(state, &target_table, prior_state.as_ref(), err).await,
+                );
+            }
+        },
     };
 
     // Tagging and watermark updates are deferred to post-run batch phase
@@ -20989,7 +21798,7 @@ async fn process_table(
     // the next strict-`>` run. On the replication path the ts column is an
     // identity-mapped passthrough, so target-MAX is in the same value space as
     // source-MAX for the loaded rows. See `resolve_new_watermark`.
-    let (new_watermark, target_max) = resolve_new_watermark(
+    let (new_watermark, target_max) = match resolve_new_watermark(
         &strategy,
         warehouse,
         dialect,
@@ -20998,7 +21807,23 @@ async fn process_table(
         prior_watermark,
         now,
     )
-    .await?;
+    .await
+    {
+        Ok(resolved) => resolved,
+        // An appending copy's rows are already in the target (#2817). With no
+        // stored watermark the copy is a first copy, and a retry is safe.
+        Err(e) if uses_watermark && prior_watermark.is_some() => {
+            let err = e.context(CopyWriteApplied {
+                table: target_table.full_name(),
+            });
+            // The next run would append the same rows from the old watermark
+            // (#2902). A rebuild also leaves rows past it in the target.
+            return Err(
+                mark_append_unconfirmed(state, &target_table, prior_state.as_ref(), err).await,
+            );
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut notes = swap_notes;
     if let Some(cutoff) = &hold_back {
@@ -21878,17 +22703,30 @@ async fn process_completed_result(
             // Classify before stringification so the typed connector
             // variant is preserved on `TableError.failure_kind` (plus
             // the optional warehouse-breaker cooldown hint).
-            let CopyErrorClass {
-                failure_kind,
-                cooldown_seconds,
-                may_still_run,
-            } = classify_table_error(&e);
+            let table_key = tables_to_process
+                .get(idx)
+                .map(table_key)
+                .unwrap_or_default();
+            let (
+                CopyErrorClass {
+                    failure_kind,
+                    cooldown_seconds,
+                    may_still_run,
+                    append_refused,
+                },
+                raw,
+                msg,
+            ) = describe_copy_failure(
+                &e,
+                tables_to_process.get(idx),
+                interrupt_flush.map_or(&[][..], |flush| flush.recovery_tables),
+                Some(&table_key),
+            );
             // The copy's own time and attempt, for its run record (#2470).
             let copy = tables_to_process.get(idx).map(|task| CopyFailure {
                 table: task.target_table_name.clone(),
                 attempts: vec![CopyFailure::attempt(&[], &e, copy_ms)],
             });
-            let raw = format!("{e:#}");
             if raw.contains("TABLE_OR_VIEW_NOT_FOUND") {
                 warn!(
                     table_index = idx,
@@ -21908,19 +22746,8 @@ async fn process_completed_result(
                 return DrainDecision::Continue;
             }
 
-            let table_key = tables_to_process
-                .get(idx)
-                .map(table_key)
-                .unwrap_or_default();
-
-            // Frame common warehouse auth failures (403/401) into an actionable
-            // message, exactly as the final drain does. Without this, a table
-            // that failed while the spawn loop was still spawning — which under
-            // the default `ConcurrencyMode::Adaptive` is most of them — reported
-            // the raw error chain where the same failure on the other path
-            // reported the framed one (#1724).
-            let msg = crate::output::frame_warehouse_anyhow_error(&e, &table_key)
-                .unwrap_or_else(|| raw.clone());
+            // `msg` is the framed message (401/403) plus the applied-write
+            // note, exactly as the final drain builds it (#1724).
 
             // Signal the adaptive throttle. Detected on the RAW chain, not on
             // `msg`: framing rewrites auth failures, and matching a rate limit
@@ -21982,6 +22809,7 @@ async fn process_completed_result(
                 failure_kind,
                 cooldown_seconds,
                 may_still_run,
+                append_refused,
             });
             failed = true;
         }
@@ -22015,6 +22843,7 @@ async fn process_completed_result(
                 failure_kind: FailureKind::Unknown,
                 cooldown_seconds: None,
                 may_still_run: false,
+                append_refused: false,
             });
             failed = true;
         }
@@ -28433,6 +29262,7 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -31731,6 +32561,7 @@ merge_keys = ["id"]
                 &WatermarkState {
                     last_value: Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap(),
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -34083,6 +34914,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: deferred.timestamp,
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -35354,6 +36186,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: resolved,
                     updated_at: chrono::Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -35753,6 +36586,7 @@ backend = "local"
                 &rocky_ir::WatermarkState {
                     last_value: watermark.timestamp,
                     updated_at: watermark.timestamp,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -36127,6 +36961,7 @@ backend = "local"
                 &rocky_ir::WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -36871,6 +37706,7 @@ backend = "local"
                 run_id: "r".to_string(),
                 check_gate_failed: false,
                 statement_may_still_run: false,
+                append_refused: false,
                 custody,
             })
         };
@@ -36955,6 +37791,7 @@ backend = "local"
             failure_kind: crate::output::FailureKind::QueryRejected,
             cooldown_seconds: None,
             may_still_run: false,
+            append_refused: false,
         }
     }
 
@@ -37756,6 +38593,7 @@ backend = "local"
             run_id: "run-1".to_string(),
             check_gate_failed: false,
             statement_may_still_run: false,
+            append_refused: false,
             custody: super::RecordCustody::Persisted,
         }
         .to_string();
@@ -37770,6 +38608,7 @@ backend = "local"
             run_id: "run-1".to_string(),
             check_gate_failed: false,
             statement_may_still_run: true,
+            append_refused: false,
             custody: super::RecordCustody::Persisted,
         }
         .to_string();
@@ -37787,6 +38626,7 @@ backend = "local"
             run_id: "run-1".to_string(),
             check_gate_failed: true,
             statement_may_still_run: false,
+            append_refused: false,
             custody: super::RecordCustody::Persisted,
         }
         .to_string();
@@ -42377,6 +43217,7 @@ backend = "local"
     /// to another SELECTED model is never externalized or rewritten, an edge
     /// to an unselected model is, and E039 is kept on a model that still reads
     /// a selected (locally built) input.
+    #[cfg(feature = "duckdb")]
     #[test]
     fn multi_model_defer_externalizes_only_unselected_edges() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
@@ -42400,7 +43241,8 @@ backend = "local"
             .expect("compile models");
         let selected: BTreeSet<String> = ["stg", "mart", "wide"].map(String::from).into();
 
-        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true);
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let edges = super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter);
         assert_eq!(
             edges.get("stg"),
             Some(&BTreeSet::from(["orders".to_string()])),
@@ -42415,7 +43257,8 @@ backend = "local"
             "a selected input is never externalized: {edges:?}"
         );
         assert!(
-            super::deferred_externalized_edges(&compiled, Some(&selected), false).is_empty(),
+            super::deferred_externalized_edges(&compiled, Some(&selected), false, &adapter)
+                .is_empty(),
             "inert without --defer"
         );
 
@@ -42693,6 +43536,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -42780,6 +43624,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -42825,6 +43670,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -42921,6 +43767,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             Some("db"),
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -42931,6 +43778,52 @@ auto_create_schemas = true
             "the producer layers strictly before the read that names its catalog"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// #2824: on DuckDB a two-part read `db.orders` is `catalog.table`, so the
+    /// plain-run layering orders the reader after the producer; on any other
+    /// warehouse it is `schema.table` and derives nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_two_part_read_is_layered_as_catalog_table_only_when_the_warehouse_reads_it_so() {
+        let layers = |catalog_table_reads: bool| {
+            let tmp = tempfile::TempDir::new().expect("temp dir");
+            let models_dir = tmp.path().join("models");
+            std::fs::create_dir(&models_dir).expect("mkdir models");
+            write_model_in_catalog(
+                &models_dir,
+                "orders",
+                "SELECT 1 AS id",
+                "db",
+                "main",
+                "orders",
+            );
+            write_model_in_catalog(
+                &models_dir,
+                "mart",
+                "SELECT id FROM db.orders",
+                "db",
+                "main",
+                "mart",
+            );
+            let mut compiled = compile_models(&models_dir);
+            let mut warnings = Vec::new();
+            super::augment_physical_read_edges(
+                &mut compiled,
+                false,
+                None,
+                catalog_table_reads,
+                &BTreeSet::new(),
+                &mut warnings,
+            )
+            .expect("augmentation");
+            compiled.project.layers
+        };
+        assert_eq!(
+            layers(true),
+            vec![vec!["orders".to_string()], vec!["mart".to_string()]]
+        );
+        assert_eq!(layers(false).len(), 1);
     }
 
     /// The same project when the warehouse cannot say which catalog a
@@ -42958,6 +43851,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             None,
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -43059,6 +43953,69 @@ auto_create_schemas = true
         }
     }
 
+    /// #2824 through the plain-run entry point: on DuckDB `db.z_bad` binds as
+    /// `catalog.table`, to the catalogless producer's `db.main.z_bad`. The run
+    /// must order the reader after it, or the reader (first by name) fails.
+    /// Failure containment is off, so only the plain layering orders the pair.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_plain_duckdb_run_orders_a_two_part_catalog_table_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).expect("mkdir models");
+        write_model_with_target(&models, "z_bad", "SELECT 1 AS id", "main", "z_bad");
+        write_model_with_target(
+            &models,
+            "a_mart",
+            "SELECT id FROM db.z_bad",
+            "main",
+            "a_mart",
+        );
+        let adapter =
+            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&dir.path().join("db.duckdb"))
+                .expect("open duckdb");
+        let mut output = RunOutput::new(String::new(), 0, 1);
+        super::execute_models(
+            &models,
+            None,
+            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            None,
+            &PartitionRunOptions::default(),
+            "run-catalog-table",
+            None,
+            None,
+            &mut output,
+            None,
+            None,
+            &rocky_core::config::SchemaCacheConfig::default(),
+            true, // auto_create_schemas
+            None, // shadow_config (test)
+            &DeferOptions::default(),
+            super::SkipGateConfig::off(),
+            false,
+            false,
+            &rocky_core::run_vars::RunVars::new(),
+            rocky_core::config::ResilienceConfig {
+                contain_failures: false,
+                ..Default::default()
+            },
+            false, // strict_scheduling
+            true,
+            None,
+            None, // freeze_fence (test)
+            false,
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the producer must build first: {e:#}"));
+        assert_eq!(output.tables_failed, 0, "{:?}", output.errors);
+        assert!(
+            output.scheduling_warnings.is_empty(),
+            "{:?}",
+            output.scheduling_warnings
+        );
+    }
+
     /// The review's P1 construction, through the plain-run entry point.
     /// `alpha` reads ANOTHER catalog's `beta_table`; `beta` reads alpha's
     /// table by a two-part name. The real edge is beta-after-alpha and a
@@ -43092,6 +44049,7 @@ auto_create_schemas = true
             &mut compiled,
             false,
             Some("prod"),
+            false,
             &BTreeSet::new(),
             &mut warnings,
         )
@@ -45014,6 +45972,74 @@ auto_create_schemas = true
         }
     }
 
+    /// #2824: DuckDB binds `<database>.table`. A reader that names a failed
+    /// model's target that way must not build on the stale table.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn containment_contains_catalog_table_read_of_failed_producer() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        let db = tmp.path().join("twopart.duckdb");
+        {
+            let seed = DuckDbWarehouseAdapter::open(&db).expect("seed open");
+            seed.execute_statement("CREATE TABLE main.bad AS SELECT 1 AS v")
+                .await
+                .unwrap();
+        }
+        write_plain_model(&models_dir, "bad", "SELECT * FROM main.does_not_exist_xyz");
+        write_plain_model(&models_dir, "reader", "SELECT v FROM twopart.bad");
+
+        let (out, result) = run_models_with_containment(&models_dir, &db).await;
+        result.expect("containment returns Ok — the failure is recorded, not thrown");
+
+        let contained = out
+            .contained
+            .iter()
+            .find(|c| c.model == "reader")
+            .unwrap_or_else(|| panic!("reader must be withheld: {:?}", out.contained));
+        assert_eq!(contained.blocked_by, vec!["bad".to_string()]);
+        let verify = DuckDbWarehouseAdapter::open(&db).expect("reopen");
+        assert!(!table_exists(&verify, "reader").await);
+    }
+
+    /// #2824: under `--defer`, a retained `<default catalog>.table` read still
+    /// binds the local table, so the dependency is not externalized. The default
+    /// catalog is the one the run's warehouse reports.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn defer_keeps_a_dependency_read_as_default_catalog_table() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        write_model_with_target(&models_dir, "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            &models_dir,
+            "stg",
+            "SELECT o.id FROM orders o JOIN wh.orders p ON o.id = p.id",
+            "main",
+            "stg",
+        );
+        let compiled = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir,
+            ..Default::default()
+        })
+        .expect("compile models");
+        let selected: BTreeSet<String> = ["stg"].map(String::from).into();
+        // DuckDB names the primary catalog after the database file.
+        let edges = |db: &str| {
+            let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&tmp.path().join(db))
+                .expect("open duckdb");
+            super::deferred_externalized_edges(&compiled, Some(&selected), true, &adapter)
+        };
+
+        assert!(edges("other.duckdb").contains_key("stg"));
+        assert!(edges("wh.duckdb").is_empty(), "{:?}", edges("wh.duckdb"));
+    }
+
     /// Finding 2 / fail-closed belt: a model whose read set is NOT provably
     /// complete (a table function, #2737) cannot be proven
     /// disjoint from a failure, so once any failure has occurred it must be
@@ -45780,19 +46806,94 @@ auto_create_schemas = true
         run_id: &str,
         persist_status: rocky_core::state::RunStatus,
     ) -> RunOutput {
+        run_with_gate_selected(
+            models_dir,
+            db_path,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            None,
+        )
+        .await
+    }
+
+    /// [`run_with_gate`] with a `--model` filter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_selected(
+        models_dir: &std::path::Path,
+        db_path: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
         let adapter = DuckDbWarehouseAdapter::open(db_path).expect("open duckdb");
-        let opts = PartitionRunOptions::default();
+        run_with_gate_on(
+            &adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_selected`] against a given adapter.
+    #[cfg(feature = "duckdb")]
+    async fn run_with_gate_on(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+    ) -> RunOutput {
+        run_with_gate_on_parallel(
+            adapter,
+            models_dir,
+            state_store,
+            gate,
+            run_id,
+            persist_status,
+            model_name_filter,
+            0,
+        )
+        .await
+    }
+
+    /// [`run_with_gate_on`] with a given `--parallel` value.
+    #[cfg(feature = "duckdb")]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_gate_on_parallel(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        models_dir: &std::path::Path,
+        state_store: &StateStore,
+        gate: SkipGateConfig,
+        run_id: &str,
+        persist_status: rocky_core::state::RunStatus,
+        model_name_filter: Option<&str>,
+        parallel: u32,
+    ) -> RunOutput {
+        let opts = PartitionRunOptions {
+            parallel,
+            ..PartitionRunOptions::default()
+        };
         let mut output = RunOutput::new(String::new(), 0, 1);
         super::execute_models(
             models_dir,
             None,
-            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            adapter,
             Some(state_store),
             &opts,
             run_id,
-            None,
+            model_name_filter,
             None, // model_set: no backfill scope in this test
             &mut output,
             None,
@@ -46028,6 +47129,187 @@ auto_create_schemas = true
         );
     }
 
+    /// A DuckDB adapter that claims concurrent execution and makes each
+    /// target describe slow, so the skip gate's target probes can be seen
+    /// overlapping (#2876). It counts the describes in flight at once, and it
+    /// fails the first describe of one named table, to show a failed probe
+    /// still builds.
+    #[cfg(feature = "duckdb")]
+    struct SlowTargetProbes<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        fail_once: std::sync::Mutex<Option<String>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        describes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for SlowTargetProbes<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+        fn supports_concurrent_execution(&self) -> bool {
+            true
+        }
+        fn classify_failure(
+            &self,
+            err: &rocky_core::traits::AdapterError,
+        ) -> rocky_core::failure_class::FailureClass {
+            self.inner.classify_failure(err)
+        }
+        fn is_missing_object_error(&self, err: &rocky_core::traits::AdapterError) -> bool {
+            self.inner.is_missing_object_error(err)
+        }
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            self.inner.execute_statement_with_stats(sql).await
+        }
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            use std::sync::atomic::Ordering;
+            if table.table.starts_with('m') {
+                self.describes.fetch_add(1, Ordering::SeqCst);
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let mut fail = self.fail_once.lock().unwrap();
+                if fail.as_deref() == Some(table.table.as_str()) {
+                    *fail = None;
+                    return Err(rocky_core::traits::AdapterError::msg(
+                        "injected target describe failure",
+                    ));
+                }
+            }
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #2876: on an adapter that runs statements concurrently, the gate probes
+    /// the targets of one layer at once, at most `min(--parallel,
+    /// PROBE_CONCURRENCY)` at a time, and every decision is the one a serial
+    /// run would make. A target probe that fails still builds its model; the
+    /// others skip. Returns the most target probes seen in flight at once.
+    #[cfg(feature = "duckdb")]
+    async fn gate_probes_with_parallel(models: usize, parallel: u32) -> usize {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+
+        seed_src(&db, 3).await;
+        let names: Vec<String> = (1..=models).map(|i| format!("m{i}")).collect();
+        for name in &names {
+            write_model_with_skip(&models_dir, name, "SELECT id FROM main.src", "");
+        }
+
+        // Baseline build, serial (plain DuckDB).
+        let out1 = run_with_gate(
+            &models_dir,
+            &db,
+            &state,
+            active_gate(true, 0),
+            "run-1",
+            rocky_core::state::RunStatus::Success,
+        )
+        .await;
+        for name in &names {
+            assert!(built(&out1, name), "first run builds {name}");
+        }
+
+        // Second run through the slow, concurrent wrapper. Nothing changed,
+        // so every model would skip, except that `m3`'s target probe fails.
+        let inner = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db).expect("open duckdb");
+        let adapter = SlowTargetProbes {
+            inner: &inner,
+            fail_once: std::sync::Mutex::new(Some("m3".to_string())),
+            in_flight: Default::default(),
+            max_in_flight: Default::default(),
+            describes: Default::default(),
+        };
+        let out2 = run_with_gate_on_parallel(
+            &adapter,
+            &models_dir,
+            &state,
+            active_gate(true, 0),
+            "run-2",
+            rocky_core::state::RunStatus::Success,
+            None,
+            parallel,
+        )
+        .await;
+
+        assert!(built(&out2, "m3"), "a failed target probe must build");
+        assert_eq!(
+            decision_for(&out2, "m3"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            ))
+        );
+        for name in names.iter().filter(|n| *n != "m3") {
+            assert!(!built(&out2, name), "{name} is unchanged and must skip");
+            assert_eq!(
+                decision_for(&out2, name).map(|(d, _)| d),
+                Some(crate::output::ModelDecision::Skip)
+            );
+        }
+        assert_eq!(out2.tables_skipped, models - 1);
+
+        // The decisions keep the serial order.
+        let order = |o: &RunOutput| -> Vec<String> {
+            o.model_decisions.iter().map(|d| d.model.clone()).collect()
+        };
+        assert_eq!(order(&out2), order(&out1));
+
+        // Each gated model probed its target once (the rebuilt `m3`
+        // describes it again to build).
+        assert!(adapter.describes.load(Ordering::SeqCst) >= names.len());
+        adapter.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// #2876: with more models than the bound, the probes fill it exactly.
+    /// `--parallel 3` caps them at 3; `--parallel 16` at `PROBE_CONCURRENCY`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_layer_concurrently_and_a_failed_probe_builds() {
+        let cap = super::super::skip_gate::PROBE_CONCURRENCY;
+        let max = gate_probes_with_parallel(12, 3).await;
+        assert_eq!(max, 3, "--parallel 3: 3 probes at once, saw {max}");
+        let max = gate_probes_with_parallel(cap + 4, 16).await;
+        assert_eq!(
+            max, cap,
+            "--parallel 16: PROBE_CONCURRENCY probes at once, saw {max}"
+        );
+    }
+
+    /// #2876: `--parallel 1` (and the default, and a `--dag` sub-run, both 1)
+    /// keeps the gate probes one at a time, even on a concurrent adapter.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_run_one_at_a_time_under_parallel_1() {
+        let max = gate_probes_with_parallel(6, 1).await;
+        assert_eq!(max, 1, "--parallel 1: one probe at a time, saw {max}");
+        let max = gate_probes_with_parallel(6, 0).await;
+        assert_eq!(max, 1, "default parallel: one probe at a time, saw {max}");
+    }
+
     /// Logic changed (a different WHERE predicate) ⇒ BUILD even when upstream
     /// data is unchanged.
     #[cfg(feature = "duckdb")]
@@ -46223,6 +47505,26 @@ auto_create_schemas = true
         gate: SkipGateConfig,
         mutation: &str,
     ) -> (RunOutput, i64, String) {
+        incremental_gate_after_sql(
+            "SELECT id, occurred_at FROM main.events\n",
+            10,
+            strategy_extra,
+            gate,
+            mutation,
+        )
+        .await
+    }
+
+    /// [`incremental_gate_after`] with the model SQL given, and the row
+    /// count the first build must leave in the target.
+    #[cfg(feature = "duckdb")]
+    async fn incremental_gate_after_sql(
+        sql: &str,
+        first_rows: i64,
+        strategy_extra: &str,
+        gate: SkipGateConfig,
+        mutation: &str,
+    ) -> (RunOutput, i64, String) {
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
@@ -46241,11 +47543,7 @@ auto_create_schemas = true
             .await
             .unwrap();
         }
-        std::fs::write(
-            models_dir.join("inc.sql"),
-            "SELECT id, occurred_at FROM main.events\n",
-        )
-        .unwrap();
+        std::fs::write(models_dir.join("inc.sql"), sql).unwrap();
         std::fs::write(
             models_dir.join("inc.toml"),
             format!(
@@ -46265,7 +47563,7 @@ auto_create_schemas = true
         )
         .await;
         assert!(built(&out1, "inc"), "first run must build (no baseline)");
-        assert_eq!(count_rows(&db, "inc").await, 10);
+        assert_eq!(count_rows(&db, "inc").await, first_rows);
 
         {
             let a = DuckDbWarehouseAdapter::open(&db).expect("mutation open");
@@ -46293,16 +47591,119 @@ auto_create_schemas = true
         (out2, rows, max_ts)
     }
 
-    /// Control: a plain `incremental` model's build never reads below the
-    /// target's watermark, so a late row below `MAX(ts)` leaves its output
-    /// unchanged and the `MAX(ts)` signal may skip it.
+    /// #2795: an `incremental` model without a `lookback` that reads a raw
+    /// source always builds, even when its SQL copies every source row. The
+    /// gate does not try to prove that from the SQL.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn gate_incremental_without_lookback_skips_on_unchanged_max() {
+    async fn gate_incremental_without_lookback_builds_on_unchanged_max() {
         let (out2, rows, _) =
             incremental_gate_after("", active_gate(false, 0), LATE_ROW_BELOW_MAX).await;
-        assert!(!built(&out2, "inc"), "unchanged MAX(ts) must skip");
-        assert_eq!(out2.tables_skipped, 1);
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(
+            decision_for(&out2, "inc"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "upstream data may have changed since last build"
+            )),
+        );
+        assert_eq!(rows, 10, "a row below the watermark is not re-read");
+    }
+
+    /// A filtered model: the newest source row (id 10, 00:10) never reaches
+    /// the target, so the target's watermark (00:09) sits below the source
+    /// `MAX(ts)`.
+    #[cfg(feature = "duckdb")]
+    const FILTERED: &str = "SELECT id, occurred_at FROM main.events WHERE id <> 10\n";
+
+    /// A late row between the target's watermark and the source `MAX(ts)`.
+    /// A build loads it, and the source `MAX(ts)` does not move.
+    #[cfg(feature = "duckdb")]
+    const LATE_ROW_IN_GAP: &str =
+        "INSERT INTO main.events VALUES (100, TIMESTAMP '2026-04-01 00:09:30')";
+
+    /// #2795: a filtered `incremental` model without a `lookback` must not
+    /// skip on an unchanged source `MAX(ts)`. It builds, and the late row
+    /// reaches the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_filtered_incremental_builds_on_late_row_below_source_max() {
+        let (out2, rows, _) =
+            incremental_gate_after_sql(FILTERED, 9, "", active_gate(false, 0), LATE_ROW_IN_GAP)
+                .await;
+        assert!(
+            built(&out2, "inc"),
+            "a filtered model must not skip on an unchanged MAX(ts)"
+        );
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(
+            decision_for(&out2, "inc"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "upstream data may have changed since last build"
+            )),
+        );
+        assert_eq!(
+            rows, 10,
+            "the late row above the target watermark must land"
+        );
+    }
+
+    /// #2795: the rowcount fallback does not rescue the skip. An `UPDATE`
+    /// moves a row into the gap and keeps both `COUNT(*)` and the source
+    /// `MAX(ts)`. The model still builds, and the moved row lands.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_filtered_incremental_builds_when_count_and_max_hold() {
+        let (out2, rows, _) = incremental_gate_after_sql(
+            FILTERED,
+            9,
+            "",
+            active_gate(true, 0),
+            "UPDATE main.events SET occurred_at = TIMESTAMP '2026-04-01 00:09:30' WHERE id = 3",
+        )
+        .await;
+        assert!(
+            built(&out2, "inc"),
+            "unchanged COUNT(*) and MAX(ts) must not skip a filtered model"
+        );
+        assert_eq!(
+            rows, 10,
+            "the moved row above the target watermark must land"
+        );
+    }
+
+    /// #2795: `lookback = "0 days"` is no lookback, so it gets the same rule.
+    /// With the rowcount fallback on and nothing changed in the source, the
+    /// model still builds.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_zero_lookback_builds_when_nothing_changed() {
+        let (out2, rows, _) = incremental_gate_after(
+            "lookback = \"0 days\"\n",
+            active_gate(true, 0),
+            "CREATE TABLE main.unrelated AS SELECT 1 AS x",
+        )
+        .await;
+        assert!(built(&out2, "inc"), "a zero lookback must not skip");
+        assert_eq!(out2.tables_skipped, 0);
+        assert_eq!(rows, 10);
+    }
+
+    /// #2795: the `@incremental_filter` placeholder does not change the rule.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_incremental_with_placeholder_builds_on_unchanged_max() {
+        let (out2, rows, _) = incremental_gate_after_sql(
+            "SELECT id, occurred_at FROM main.events WHERE @incremental_filter\n",
+            10,
+            "",
+            active_gate(false, 0),
+            LATE_ROW_BELOW_MAX,
+        )
+        .await;
+        assert!(built(&out2, "inc"), "no raw signal proves it unchanged");
         assert_eq!(rows, 10);
     }
 
@@ -46497,6 +47898,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
                 started_at: now,
@@ -46820,6 +48222,153 @@ auto_create_schemas = true
             built(&out2, "down"),
             "down must rebuild because its upstream up was rebuilt this run (B3 recursion)"
         );
+    }
+
+    /// #2783 case 2: a `--model` run rebuilds `up` alone. The next full run
+    /// skips `up`, but `down` was built before that rebuild, so it must build.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_downstream_builds_after_a_partial_run_rebuilt_its_upstream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "up", "SELECT id FROM main.src", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM up", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: with nothing changed, both skip.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        seed_src(&db, 4).await;
+        let partial =
+            run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up"))
+                .await;
+        assert!(built(&partial, "up"));
+        assert_eq!(count_rows(&db, "down").await, 3);
+
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"), "up is current");
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+        assert_eq!(count_rows(&db, "down").await, 4);
+
+        // Control: down's new baseline is newer than up's build.
+        let settled = run_with_gate(&models_dir, &db, &state, gate, "run-5", success).await;
+        assert_eq!(settled.tables_skipped, 2);
+    }
+
+    /// #2783 case 3: model `events` reads the bare table `events`
+    /// (`main.events`) and writes elsewhere. The read matches the model's own
+    /// name, which is no dependency edge, so the raw table must be probed.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_probes_a_read_that_has_the_models_own_name() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        {
+            let seed = DuckDbWarehouseAdapter::open(&db).expect("seed open");
+            for sql in [
+                "CREATE SCHEMA mart",
+                "CREATE TABLE main.events AS SELECT 1 AS id",
+            ] {
+                seed.execute_statement(sql).await.unwrap();
+            }
+        }
+        std::fs::write(models_dir.join("events.sql"), "SELECT id FROM events\n").unwrap();
+        std::fs::write(
+            models_dir.join("events.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\n\
+             schema = \"mart\"\ntable = \"events\"\n",
+        )
+        .unwrap();
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        // Control: an unchanged raw source still skips.
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 1);
+
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("mutation open")
+            .execute_statement("INSERT INTO main.events VALUES (2)")
+            .await
+            .unwrap();
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-3", success).await;
+        assert!(built(&out, "events"), "the raw table changed");
+    }
+
+    /// A `schema.table` read of a model gets a run-time dependency edge, so it
+    /// follows that model's verdict and build time and is not probed as a raw
+    /// source: with no row-count fallback it still skips.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_treats_a_schema_qualified_model_read_as_a_dependency() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+        let gate = active_gate(false, 0);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 1 AS id", "");
+        write_model_with_skip(&models_dir, "down", "SELECT id FROM main.up", "");
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        let unchanged = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert_eq!(unchanged.tables_skipped, 2);
+
+        write_model_with_skip(&models_dir, "up", "SELECT 2 AS id", "");
+        run_with_gate_selected(&models_dir, &db, &state, gate, "run-3", success, Some("up")).await;
+        let full = run_with_gate(&models_dir, &db, &state, gate, "run-4", success).await;
+        assert!(!built(&full, "up"));
+        assert!(built(&full, "down"), "down is older than up's rebuild");
+    }
+
+    /// #2783 case 4: the target is dropped and the state store is kept.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_builds_a_model_whose_target_was_dropped() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        let success = rocky_core::state::RunStatus::Success;
+
+        seed_src(&db, 3).await;
+        write_model_with_skip(&models_dir, "m", "SELECT id FROM main.src", "");
+        let gate = active_gate(true, 0);
+        run_with_gate(&models_dir, &db, &state, gate, "run-1", success).await;
+        DuckDbWarehouseAdapter::open(&db)
+            .expect("drop open")
+            .execute_statement("DROP TABLE main.m")
+            .await
+            .unwrap();
+
+        let out = run_with_gate(&models_dir, &db, &state, gate, "run-2", success).await;
+        assert!(built(&out, "m"));
+        assert_eq!(
+            decision_for(&out, "m"),
+            Some((
+                crate::output::ModelDecision::Build,
+                "target table missing or not readable"
+            )),
+        );
+        assert_eq!(count_rows(&db, "m").await, 3);
     }
 
     /// E039's production run path refreshes independent models but never lets
@@ -47786,6 +49335,342 @@ auto_create_schemas = true
         }
     }
 
+    /// Runs the unparseable-model project (#2618). `bad`'s SQL does not
+    /// parse. `reads_bare` reads it by its bare target name, `reads_2part` by
+    /// `main.bad`, `reads_3part` by `wh.main.bad`, `declares_bad` by
+    /// `depends_on`, and `deep` reads `main.reads_2part`. `unrelated` reads
+    /// none of them. `main.bad` and `main.reads_2part` hold two stale rows,
+    /// so a rebuild would leave one. `model_filter` is `--model`. Returns the
+    /// run output (with `model_statuses` rolled up) and the database path.
+    #[cfg(feature = "duckdb")]
+    async fn run_unparseable_project(
+        tmp: &tempfile::TempDir,
+        model_filter: Option<&str>,
+        contain_failures: bool,
+    ) -> (RunOutput, std::path::PathBuf) {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("wh.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+        {
+            let s = DuckDbWarehouseAdapter::open(&db).unwrap();
+            for table in ["bad", "reads_2part"] {
+                s.execute_statement(&format!(
+                    "CREATE TABLE main.{table} AS SELECT * FROM (VALUES (98), (99)) AS v(id)"
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        let write = |name: &str, sql: &str, header: &str| {
+            std::fs::write(models_dir.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!(
+                    "{header}[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\n\
+                     schema = \"main\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere\n", "");
+        write("reads_bare", "SELECT id FROM bad\n", "");
+        write("reads_2part", "SELECT id FROM main.bad\n", "");
+        write("reads_3part", "SELECT id FROM wh.main.bad\n", "");
+        write(
+            "declares_bad",
+            "SELECT 7 AS id\n",
+            "depends_on = [\"bad\"]\n\n",
+        );
+        write("deep", "SELECT id FROM main.reads_2part\n", "");
+        write("unrelated", "SELECT 1 AS id\n", "");
+
+        let adapter = DuckDbWarehouseAdapter::open(&db).expect("open duckdb");
+        let mut output = RunOutput::new(String::new(), 0, 1);
+        let gate_off = SkipGateConfig {
+            feature_enabled: false,
+            force_rebuild: false,
+            rowcount_fallback: false,
+            lag_tolerance_seconds: 0,
+            shadow_or_branch: false,
+            full_refresh: false,
+            tests_on_run: Default::default(),
+            test_batching: Default::default(),
+        };
+        let res = super::execute_models(
+            &models_dir,
+            None,
+            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            Some(&state),
+            &PartitionRunOptions::default(),
+            "run-unparseable",
+            model_filter,
+            None,
+            &mut output,
+            None,
+            None,
+            &rocky_core::config::SchemaCacheConfig::default(),
+            false,
+            None,
+            &DeferOptions::default(),
+            gate_off,
+            false,
+            false,
+            &rocky_core::run_vars::RunVars::new(),
+            rocky_core::config::ResilienceConfig {
+                contain_failures,
+                ..Default::default()
+            },
+            false,
+            true,
+            None,
+            None,
+            false,
+            false,
+        )
+        .await;
+        drop(adapter);
+        assert!(
+            res.is_ok(),
+            "contain_failures={contain_failures}: {:?}",
+            res.as_ref().err()
+        );
+        output.roll_up_model_statuses();
+        (output, db)
+    }
+
+    /// `bad`'s SQL does not parse (#2618). The run refuses `bad` alone with
+    /// `E074` and holds back every model that reads it: by its bare target
+    /// name, by `main.bad`, by the catalog-qualified name, by `depends_on`,
+    /// and a reader of a reader. A model that reads none of them still
+    /// builds. Before #2618 the whole project was refused. Containment and
+    /// fail-fast must agree, and `model_statuses` says the same.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unparseable_model_is_refused_alone_and_its_readers_are_withheld() {
+        use crate::output::{ModelRunStatus, ModelRunStatusReason};
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, None, contain_failures).await;
+
+            let refused: Vec<&Vec<String>> = output.errors.iter().map(|e| &e.asset_key).collect();
+            assert_eq!(
+                refused,
+                vec![&vec!["bad".to_string()]],
+                "contain_failures={contain_failures}: only `bad` is an error: {:?}",
+                output.errors
+            );
+            let bad = &output.errors[0];
+            assert!(
+                bad.error.contains("[E074]") && bad.error.contains("does not parse"),
+                "contain_failures={contain_failures}: {bad:?}"
+            );
+            assert!(
+                matches!(bad.failure_kind, crate::output::FailureKind::CompileError),
+                "contain_failures={contain_failures}: {bad:?}"
+            );
+            assert!(output.tables_failed >= 1, "the run is not a success");
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: a run with a refused model is not Success"
+            );
+            for withheld in [
+                "bad",
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                assert!(
+                    !built(&output, withheld),
+                    "contain_failures={contain_failures}: `{withheld}` must not build: {:?}",
+                    output.materializations
+                );
+            }
+            for withheld in [
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                assert!(
+                    output.contained.iter().any(|c| c.model == withheld),
+                    "contain_failures={contain_failures}: `{withheld}` is reported as \
+                     withheld: {:?}",
+                    output.contained
+                );
+            }
+            assert!(
+                built(&output, "unrelated"),
+                "contain_failures={contain_failures}: `unrelated` still builds: {:?}",
+                output.materializations
+            );
+
+            // The per-model roll-up the run record and the UI read.
+            let status = |model: &str| {
+                output
+                    .model_statuses
+                    .iter()
+                    .find(|s| s.model == model)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "contain_failures={contain_failures}: no status for `{model}`: {:?}",
+                            output.model_statuses
+                        )
+                    })
+            };
+            assert!(
+                matches!(status("bad").status, ModelRunStatus::Failed),
+                "contain_failures={contain_failures}: {:?}",
+                status("bad")
+            );
+            for withheld in [
+                "reads_bare",
+                "reads_2part",
+                "reads_3part",
+                "declares_bad",
+                "deep",
+            ] {
+                let s = status(withheld);
+                assert!(
+                    matches!(s.status, ModelRunStatus::Skipped)
+                        && matches!(s.reason, Some(ModelRunStatusReason::UpstreamFailed))
+                        && !s.blocked_by.is_empty(),
+                    "contain_failures={contain_failures}: {s:?}"
+                );
+            }
+            assert!(
+                matches!(status("unrelated").status, ModelRunStatus::Built),
+                "contain_failures={contain_failures}: {:?}",
+                status("unrelated")
+            );
+
+            let verify = DuckDbWarehouseAdapter::open(&db).unwrap();
+            for absent in ["reads_bare", "reads_3part", "declares_bad", "deep"] {
+                assert!(
+                    !table_exists(&verify, absent).await,
+                    "contain_failures={contain_failures}: `{absent}` must not build"
+                );
+            }
+            drop(verify);
+            for stale in ["bad", "reads_2part"] {
+                assert_eq!(
+                    count_rows(&db, stale).await,
+                    2,
+                    "contain_failures={contain_failures}: the stale `main.{stale}` is untouched"
+                );
+            }
+        }
+    }
+
+    /// `rocky run --model deep`, where `deep` reads `main.reads_2part` and
+    /// `reads_2part` reads the unparseable `main.bad`, both out of scope
+    /// (#2618). `deep` is withheld and does not build on the stale
+    /// `main.reads_2part`. The run built nothing it was asked to build, so it
+    /// is not Success. `rocky run --model bad` is refused and not Success too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_scoped_reader_of_an_unparseable_model_fails_the_run() {
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, Some("deep"), contain_failures).await;
+            assert!(
+                !built(&output, "deep"),
+                "contain_failures={contain_failures}: {:?}",
+                output.materializations
+            );
+            assert!(
+                output.contained.iter().any(|c| c.model == "deep"),
+                "contain_failures={contain_failures}: `deep` is reported as withheld: {:?}",
+                output.contained
+            );
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.asset_key == vec!["deep".to_string()]
+                        && matches!(e.failure_kind, crate::output::FailureKind::CompileError)),
+                "contain_failures={contain_failures}: `deep` carries a compile error: {:?}",
+                output.errors
+            );
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: a run that withheld its only model is \
+                 not Success"
+            );
+            let verify = DuckDbWarehouseAdapter::open(&db).unwrap();
+            assert!(
+                !table_exists(&verify, "deep").await,
+                "contain_failures={contain_failures}: `deep` must not build"
+            );
+            drop(verify);
+            assert_eq!(count_rows(&db, "reads_2part").await, 2);
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) = run_unparseable_project(&tmp, Some("bad"), contain_failures).await;
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.asset_key == vec!["bad".to_string()] && e.error.contains("[E074]")),
+                "contain_failures={contain_failures}: {:?}",
+                output.errors
+            );
+            assert!(
+                !matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: `--model bad` is not Success"
+            );
+            assert_eq!(count_rows(&db, "bad").await, 2);
+        }
+    }
+
+    /// `rocky run --model unrelated` (#2618). `unrelated` reads nothing that
+    /// `bad` produces, so it builds and the run succeeds, the same as for an
+    /// out-of-scope model with any other compile error.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_scoped_model_disjoint_from_an_unparseable_model_builds() {
+        for contain_failures in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (output, db) =
+                run_unparseable_project(&tmp, Some("unrelated"), contain_failures).await;
+            assert!(
+                built(&output, "unrelated"),
+                "contain_failures={contain_failures}: {:?} {:?}",
+                output.materializations,
+                output.errors
+            );
+            assert!(
+                matches!(
+                    output.derive_run_status(),
+                    rocky_core::state::RunStatus::Success
+                ),
+                "contain_failures={contain_failures}: {:?}",
+                output.errors
+            );
+            assert_eq!(count_rows(&db, "unrelated").await, 1);
+            assert_eq!(count_rows(&db, "bad").await, 2);
+        }
+    }
+
     /// Runs the scoped blocked-reader project: `f` fails compile (E056), `g`
     /// has `depends_on = ["f"]`, `r` reads `main.g` and `d` reads `main.r`,
     /// both by qualified name. `u` reads only a table function, so its read set
@@ -48022,9 +49907,11 @@ auto_create_schemas = true
     /// withhold names why its reads cannot be proven independent.
     #[test]
     fn withheld_model_error_words_the_message_by_cause() {
-        use crate::commands::containment::{ContainmentDecision, ContainmentLedger, ProducerIndex};
+        use crate::commands::containment::{
+            ContainmentDecision, ContainmentLedger, ProducerIndex, TwoPartReading,
+        };
         let mut ledger = ContainmentLedger::new();
-        let producers = ProducerIndex::build(std::iter::empty());
+        let producers = ProducerIndex::build(std::iter::empty(), &TwoPartReading::SchemaTable);
         ledger.add_model("u", &[], &[], false, &producers);
         let compile_origin: BTreeSet<String> = ["g".to_string()].into_iter().collect();
         let decision = |blocked_by: &[&str], fail_closed| ContainmentDecision {
@@ -49394,6 +51281,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49610,6 +51498,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49756,6 +51645,7 @@ auto_create_schemas = true
             compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
             started_at: now,
@@ -49906,6 +51796,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -50902,6 +52793,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
                 started_at: now,
@@ -51221,6 +53113,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),
                 started_at: now,
@@ -55003,6 +56896,7 @@ timestamp_column = "ts"
                     failure_kind: FailureKind::Unknown,
                     cooldown_seconds: None,
                     may_still_run: false,
+                    append_refused: false,
                 })
                 .collect();
             let mut total_completed = prior_completed;
@@ -56110,6 +58004,7 @@ auto_create_schemas = true
                 &WatermarkState {
                     last_value: prior,
                     updated_at: prior,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -56187,6 +58082,7 @@ timestamp_column = "ts"
                     &WatermarkState {
                         last_value: checkpoint.timestamp,
                         updated_at: checkpoint.timestamp,
+                        append_unconfirmed: false,
                     },
                 )
                 .unwrap();
@@ -56302,6 +58198,1700 @@ timestamp_column = "ts"
     #[tokio::test]
     async fn checkpoint_recovery_fresh_restart_scans_older_unconfirmed_headers() {
         checkpoint_recovery_retry_case(true, true).await;
+    }
+
+    /// What [`LostAnswerDuckDb`] returns after it runs a statement.
+    #[cfg(feature = "duckdb")]
+    #[derive(Clone, Copy)]
+    enum LostAnswer {
+        /// The copy's `INSERT` runs, then answers with an exhausted 503:
+        /// the warehouse applied the write and the answer was lost.
+        OnWrite,
+        /// The source `MAX(ts)` read before the copy answers with the same
+        /// 503 once. Nothing was written.
+        OnPreCopyRead,
+        /// The copy's `INSERT` runs, then answers with a 429 from the
+        /// connector's resend of a submit whose first attempt was unknown.
+        ResentWrite,
+        /// The copy's `INSERT` succeeds. The target `MAX` read after it
+        /// answers with a 503 once (#2817).
+        OnPostWriteRead,
+    }
+
+    /// Runs every statement on DuckDB, and fails one call with a wrapped
+    /// Snowflake 503 as [`LostAnswer`] says. Counts the copy's `INSERT`s.
+    #[cfg(feature = "duckdb")]
+    struct LostAnswerDuckDb<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        mode: LostAnswer,
+        inserts: std::sync::atomic::AtomicU32,
+        failed_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "duckdb")]
+    fn lost_503() -> rocky_core::traits::AdapterError {
+        rocky_core::traits::AdapterError::new(
+            rocky_snowflake::connector::ConnectorError::ApiError {
+                status: 503,
+                body: "Service Unavailable".into(),
+            },
+        )
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for LostAnswerDuckDb<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.inner.execute_statement(sql).await
+        }
+
+        async fn source_change_marker(
+            &self,
+            _: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            Ok(Some("unchanged".into()))
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            use std::sync::atomic::Ordering;
+            let stats = self.inner.execute_statement_with_stats(sql).await?;
+            if sql.trim_start().starts_with("INSERT INTO") {
+                self.inserts.fetch_add(1, Ordering::SeqCst);
+                if matches!(self.mode, LostAnswer::OnWrite | LostAnswer::ResentWrite)
+                    && !self.failed_once.swap(true, Ordering::SeqCst)
+                {
+                    if matches!(self.mode, LostAnswer::ResentWrite) {
+                        use rocky_snowflake::connector::ConnectorError as E;
+                        return Err(rocky_core::traits::AdapterError::new(
+                            E::ResentAfterUnknown {
+                                last: Box::new(E::ApiError {
+                                    status: 429,
+                                    body: "Too Many Requests".into(),
+                                }),
+                            },
+                        ));
+                    }
+                    return Err(lost_503());
+                }
+            }
+            Ok(stats)
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            use std::sync::atomic::Ordering;
+            if matches!(self.mode, LostAnswer::OnPostWriteRead)
+                && sql.trim_start().starts_with("SELECT MAX(")
+                && sql.contains("tgt")
+                && !self.failed_once.swap(true, Ordering::SeqCst)
+            {
+                return Err(lost_503());
+            }
+            if matches!(self.mode, LostAnswer::OnPreCopyRead)
+                && sql.trim_start().starts_with("SELECT MAX(")
+                && sql.contains("src")
+                && !self.failed_once.swap(true, Ordering::SeqCst)
+            {
+                return Err(lost_503());
+            }
+            self.inner.execute_query(sql).await
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// Runs one incremental copy through `LostAnswerDuckDb`, then the
+    /// `table_retries` arm's decision (`classify_table_error`, then
+    /// `auto_retry_indices`), then the retry it allows. No watermark
+    /// recovery, as on an adapter without it or while the first copy still
+    /// runs. With recovery, the retry would read the new target `MAX` and add
+    /// no rows, so the `INSERT` count is the guard that holds either way.
+    /// Returns the first attempt's error entry, the copy's `INSERT` count and
+    /// the target's row count.
+    #[cfg(feature = "duckdb")]
+    async fn lost_answer_case(mode: LostAnswer) -> (TableError, u32, String) {
+        let (entry, inserts, rows, _) = lost_answer_case_from(mode, false).await;
+        (entry, inserts, rows)
+    }
+
+    /// [`lost_answer_case`], or, with `first_copy`, the same copy with no target
+    /// table and no stored watermark. The retry's own result is not checked
+    /// there: the case asserts only what the first failure is classified as.
+    #[cfg(feature = "duckdb")]
+    async fn lost_answer_case_from(
+        mode: LostAnswer,
+        first_copy: bool,
+    ) -> (TableError, u32, String, NextRun) {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            // Row 3 is held back (#2376), so the copy appends row 2 only.
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: String::new(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        if !first_copy {
+            inner
+                .execute_statement(
+                    "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+                )
+                .await
+                .unwrap();
+            let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+            state
+                .set_watermark(
+                    &target.state_key(),
+                    &WatermarkState {
+                        last_value: prior,
+                        updated_at: prior,
+                        append_unconfirmed: false,
+                    },
+                )
+                .unwrap();
+        }
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostAnswerDuckDb {
+            inner: &inner,
+            mode,
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the injected 503 must fail the first copy");
+        };
+        let (class, _, message) = describe_copy_failure(&error, Some(&task), &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        for idx in super::auto_retry_indices(std::slice::from_ref(&entry)) {
+            assert_eq!(idx, 0);
+            let retried = retry_table_after_recovery(
+                &warehouse, &state, &pipeline, &task, None, false, false, false,
+            )
+            .await;
+            if !first_copy {
+                retried.unwrap();
+            }
+        }
+        let count_rows = || async {
+            inner
+                .execute_query("SELECT COUNT(*) FROM tgt.events")
+                .await
+                .map(|rows| rows.rows[0][0].as_str().unwrap_or_default().to_string())
+                .unwrap_or_default()
+        };
+        let inserts = warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst);
+        let rows = count_rows().await;
+
+        // #2902: the next run (or a scheduler `retry.max`) starts from the
+        // stored watermark. The warehouse fails only once, so it now answers.
+        let flagged = state
+            .get_watermark(&target.state_key())
+            .unwrap()
+            .is_some_and(|wm| wm.append_unconfirmed);
+        let refused = process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .err();
+        let refused_class = refused
+            .as_ref()
+            .map(|e| classify_table_error(e).failure_kind);
+        let refused = refused.map(|e| format!("{e:#}"));
+        let rows_after_next_run = count_rows().await;
+        // `rocky state reconcile-watermark` stores the target `MAX` without
+        // the flag; the run after it appends again.
+        let reconciled = query_target_max_timestamp(&inner, inner.dialect(), &target, "ts")
+            .await
+            .unwrap()
+            .map(|last_value| WatermarkState {
+                last_value,
+                updated_at: Utc::now(),
+                append_unconfirmed: false,
+            });
+        state
+            .batch_reconcile_watermarks(&[(target.state_key(), reconciled)])
+            .unwrap();
+        let after_reconcile = process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        let next = NextRun {
+            flagged,
+            refused,
+            refused_class,
+            rows_after_next_run,
+            after_reconcile,
+            rows_after_reconcile: count_rows().await,
+        };
+        (entry, inserts, rows, next)
+    }
+
+    /// What the run after a [`lost_answer_case_from`] failure did (#2902).
+    #[cfg(feature = "duckdb")]
+    struct NextRun {
+        /// The stored watermark carried `append_unconfirmed` after the failure.
+        flagged: bool,
+        /// The next run's error, when it refused the table.
+        refused: Option<String>,
+        refused_class: Option<FailureKind>,
+        rows_after_next_run: String,
+        /// The run after `rocky state reconcile-watermark`.
+        after_reconcile: Result<(), String>,
+        rows_after_reconcile: String,
+    }
+
+    /// Runs every statement on DuckDB under Trino's dialect, so a rebuild of
+    /// an existing table goes through the staged swap. Trino's qualified
+    /// `RENAME TO` target is cut to the bare name DuckDB takes. The final
+    /// rename (stage to target) runs, then answers with a 503: the rename was
+    /// applied and its answer lost (#2889). Counts the copy's `INSERT`s.
+    #[cfg(feature = "duckdb")]
+    struct LostRenameTrino<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        dialect: rocky_trino::dialect::TrinoDialect,
+        inserts: std::sync::atomic::AtomicU32,
+        failed_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for LostRenameTrino<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.execute_statement_with_stats(sql).await.map(|_| ())
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            use std::sync::atomic::Ordering;
+            let final_rename =
+                sql.starts_with("ALTER TABLE \"memory\".\"tgt\".\"events__rocky_stage\"");
+            let local = match sql.split_once(" RENAME TO ") {
+                Some((head, to)) => format!("{head} RENAME TO {}", to.rsplit('.').next().unwrap()),
+                None => sql.to_string(),
+            };
+            let stats = self.inner.execute_statement_with_stats(&local).await?;
+            if sql.trim_start().starts_with("INSERT INTO") {
+                self.inserts.fetch_add(1, Ordering::SeqCst);
+            }
+            if final_rename && !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(rocky_core::traits::AdapterError::new(
+                    rocky_trino::connector::TrinoError::HttpStatus {
+                        status: 503,
+                        message: "Service Unavailable".into(),
+                    },
+                ));
+            }
+            Ok(stats)
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #2889: the plain `CREATE` of a missing target is the copy's write.
+    /// When its answer is lost (a 503), Rocky cannot tell whether the table
+    /// was created and filled, so the table must not run again.
+    ///
+    /// Fails with the `Create` arm of `tag_swap_error` moved to the
+    /// untagged list: the 503 then reads as transient and is retried.
+    #[test]
+    fn a_staged_swap_create_with_an_unknown_outcome_is_not_run_again() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let err = rocky_core::replace::ReplaceError::Create {
+            target: "memory.tgt.events".into(),
+            source: rocky_core::traits::AdapterError::new(
+                rocky_trino::connector::TrinoError::HttpStatus {
+                    status: 503,
+                    message: "Service Unavailable".into(),
+                },
+            ),
+        };
+        let error = tag_swap_error(err, &target, true);
+        let (class, _, message) = describe_copy_failure(&error, None, &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        assert!(entry.may_still_run, "{}", entry.error);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+    }
+
+    /// #2889, #2930: a copy with no stored watermark (`full_refresh`, `merge`,
+    /// or an incremental copy whose watermark is missing) must not carry the
+    /// advice to drop the live target on a `RestoreFailed`.
+    /// It is still tagged, so the table is not run again.
+    #[test]
+    fn a_full_refresh_restore_failed_does_not_say_drop_the_target() {
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let restore_failed = || rocky_core::replace::ReplaceError::RestoreFailed {
+            target: "memory.tgt.events".into(),
+            backup: "memory.tgt.events__rocky_old".into(),
+            restore_sql: "ALTER TABLE memory.tgt.events__rocky_old RENAME TO events".into(),
+            swap_error: "503".into(),
+            restore_error: "table exists".into(),
+        };
+
+        let full = tag_swap_error(restore_failed(), &target, false);
+        let raw = format!("{full:#}");
+        assert!(full.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(!raw.contains("is an incremental copy"), "{raw}");
+        assert!(!raw.contains("drop memory.tgt.events"), "{raw}");
+
+        let incremental = tag_swap_error(restore_failed(), &target, true);
+        let raw = format!("{incremental:#}");
+        assert!(incremental.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(
+            raw.contains("drop memory.tgt.events, not memory.tgt.events__rocky_old"),
+            "{raw}"
+        );
+    }
+
+    /// #2889: a drift forces a staged rebuild of an incremental table with a
+    /// stored watermark. The final rename is applied, but its answer is lost,
+    /// so the rollback rename fails because the target exists
+    /// (`RestoreFailed`). The target now holds the rebuilt table, and its
+    /// watermark was not recorded. A retry would find the target, see no
+    /// drift, and `INSERT` from the old watermark: the same rows twice. The
+    /// table must keep its first error, be reported `unknown` and not run
+    /// again.
+    ///
+    /// Fails before the fix: the retry runs one `INSERT`, and the target holds
+    /// row 2 twice.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_staged_rebuild_whose_final_rename_answer_was_lost_is_not_run_again() {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            // Row 3 is held back (#2376), so the rebuild lands rows 1 and 2.
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            // `id` as text: a drift the target cannot absorb, so it is rebuilt.
+            "CREATE TABLE tgt.events AS \
+                SELECT CAST(id AS VARCHAR) AS id, ts FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: prior,
+                    updated_at: prior,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: "memory".into(),
+            source_schema: "src".into(),
+            target_catalog: "memory".into(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostRenameTrino {
+            inner: &inner,
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the lost rename answer must fail the first copy");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("Rocky does not know which of the two renames were applied"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("is an incremental copy")
+                && raw.contains(r#"drop "memory"."tgt"."events", not"#),
+            "{raw}"
+        );
+        let (class, _, message) = describe_copy_failure(&error, Some(&task), &[], None);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.error = message;
+        entry.failure_kind = class.failure_kind;
+        entry.cooldown_seconds = class.cooldown_seconds;
+        entry.may_still_run = class.may_still_run;
+
+        for idx in super::auto_retry_indices(std::slice::from_ref(&entry)) {
+            assert_eq!(idx, 0);
+            retry_table_after_recovery(
+                &warehouse, &state, &pipeline, &task, None, false, false, false,
+            )
+            .await
+            .unwrap();
+        }
+        let ids = inner
+            .execute_query("SELECT id FROM tgt.events ORDER BY id")
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2"], "the rebuilt rows must land once");
+        assert_eq!(
+            warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the table must not be run again"
+        );
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert_eq!(entry.cooldown_seconds, None);
+    }
+
+    /// #2930: an incremental copy with no stored watermark (a lost or new
+    /// state store) is rebuilt by a staged swap. If the final rename's answer
+    /// is lost, the error must not say "drop the target, not the backup":
+    /// with no watermark, the next run rebuilds the table anyway, so the
+    /// backup is the copy to drop. The error is still tagged, so the table is
+    /// not run again.
+    ///
+    /// Fails before the fix: the advice is added for every strategy but
+    /// `full_refresh`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_restore_failed_with_no_stored_watermark_does_not_say_drop_the_target() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00')",
+            // Same types as the source: no drift. The rebuild comes from the
+            // missing watermark alone.
+            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: "memory".into(),
+            source_schema: "src".into(),
+            target_catalog: "memory".into(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let warehouse = LostRenameTrino {
+            inner: &inner,
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the lost rename answer must fail the copy");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("Rocky does not know which of the two renames were applied"),
+            "{raw}"
+        );
+        assert!(error.is::<CopyWriteOutcomeUnknown>(), "{raw}");
+        assert!(!raw.contains("is an incremental copy"), "{raw}");
+        assert!(
+            !raw.contains(r#"drop "memory"."tgt"."events", not"#),
+            "{raw}"
+        );
+    }
+
+    /// #2800: a copy whose write the warehouse applied, but whose answer was
+    /// lost (an exhausted 503), was run again by `table_retries`. The second
+    /// `INSERT` appended the same rows. The table must keep its first error,
+    /// be reported `unknown` and not run again.
+    ///
+    /// Fails before the fix: two `INSERT`s, and three rows in the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_copy_whose_write_answer_was_lost_is_not_run_again() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::OnWrite).await;
+        assert_eq!(inserts, 1, "the table must not be run twice");
+        assert_eq!(rows, "2", "the delta must be applied once");
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert_eq!(entry.cooldown_seconds, None);
+        assert!(
+            entry
+                .error
+                .contains("does not know if the warehouse applied it")
+                && entry.error.contains("503"),
+            "{}",
+            entry.error
+        );
+    }
+
+    /// #2816: the same lost write, where the connector resent the submit and
+    /// returned the resend's 429. A 429 alone reads as "did not apply", so
+    /// the table was run again.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_copy_resent_after_an_unknown_submit_is_not_run_again() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::ResentWrite).await;
+        assert_eq!(inserts, 1, "the table must not be run twice");
+        assert_eq!(rows, "2", "the delta must be applied once");
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(entry.error.contains("429"), "{}", entry.error);
+    }
+
+    /// #2817: the copy's `INSERT` applied and the target `MAX` read after it
+    /// failed with a 503. With no watermark recovery, the retry could not see
+    /// the rows were there and appended them again. The table must keep its
+    /// first error, say the write applied and not run again.
+    ///
+    /// Fails before the fix: two `INSERT`s, and three rows in the target.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_after_an_applied_write_is_not_retried_without_recovery() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::OnPostWriteRead).await;
+        assert_eq!(inserts, 1, "the table must not be run twice");
+        assert_eq!(rows, "2", "the delta must be applied once");
+        assert!(entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Unknown);
+        assert!(
+            entry.error.contains("write to") && entry.error.contains("was applied"),
+            "{}",
+            entry.error
+        );
+    }
+
+    /// #2902: after the failure above, the stored watermark stayed old, and
+    /// the next run (or a scheduler `retry.max`) appended the same rows again.
+    /// The next run must refuse the table and write nothing, until
+    /// `rocky state reconcile-watermark` stores the target's watermark.
+    ///
+    /// Fails before the fix: the next run succeeds and the target holds three
+    /// rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_next_run_after_an_applied_write_refuses_to_append_again() {
+        let (_, inserts, rows, next) =
+            lost_answer_case_from(LostAnswer::OnPostWriteRead, false).await;
+        assert_eq!((inserts, rows.as_str()), (1, "2"));
+        assert!(next.flagged, "the failure must mark the stored watermark");
+        let refused = next.refused.expect("the next run must refuse the table");
+        assert!(
+            refused.contains("its watermark was not stored")
+                && refused.contains("rocky state reconcile-watermark"),
+            "{refused}"
+        );
+        assert_eq!(next.refused_class, Some(FailureKind::Unknown));
+        assert!(refused.contains("was dropped"), "{refused}");
+        assert_eq!(
+            next.rows_after_next_run, "2",
+            "the rows must not be appended again"
+        );
+        next.after_reconcile.unwrap();
+        assert_eq!(next.rows_after_reconcile, "2");
+    }
+
+    /// #2902: the same for a write whose answer was lost: the warehouse may
+    /// have applied it, so the next run must not append from the old watermark.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_next_run_after_an_unknown_write_refuses_to_append_again() {
+        let (_, _, rows, next) = lost_answer_case_from(LostAnswer::OnWrite, false).await;
+        assert_eq!(rows, "2");
+        assert!(next.flagged);
+        assert!(next.refused.is_some());
+        assert_eq!(next.rows_after_next_run, "2");
+        next.after_reconcile.unwrap();
+        assert_eq!(next.rows_after_reconcile, "2");
+    }
+
+    /// #2902: where recovery covers the table, the in-run retry stores the
+    /// target's watermark first, which clears the flag. The retry must run
+    /// and append nothing twice.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_retry_with_recovery_clears_the_unconfirmed_flag() {
+        use chrono::TimeZone;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        let warehouse = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            // Row 2 was appended; its watermark was not stored.
+            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id <= 2",
+        ] {
+            warehouse.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let recovery = events_recovery().remove(0);
+        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &recovery.target.state_key(),
+                &WatermarkState {
+                    last_value: prior,
+                    updated_at: prior,
+                    append_unconfirmed: true,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline(
+            r#"strategy = "incremental"
+timestamp_column = "ts"
+"#,
+        );
+        let task = TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let refused = process_table(&warehouse, &state, &pipeline, &task, false).await;
+        assert!(refused.is_err_and(|e| e.is::<AppendUnconfirmed>()));
+
+        retry_table_after_recovery(
+            &warehouse,
+            &state,
+            &pipeline,
+            &task,
+            Some(&recovery),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let rows = warehouse
+            .execute_query("SELECT COUNT(*) FROM tgt.events")
+            .await
+            .unwrap();
+        assert_eq!(rows.rows[0][0].as_str(), Some("2"));
+        let stored = state
+            .get_watermark(&recovery.target.state_key())
+            .unwrap()
+            .unwrap();
+        assert!(!stored.append_unconfirmed);
+    }
+
+    /// #2902: a read that failed before the copy wrote nothing. The stored
+    /// watermark is still right, so nothing is flagged and the next run copies.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_before_the_write_does_not_block_the_next_run() {
+        let (_, _, _, next) = lost_answer_case_from(LostAnswer::OnPreCopyRead, false).await;
+        assert!(!next.flagged);
+        assert_eq!(next.refused, None);
+    }
+
+    /// #2939: a refused table sent no statement, so it is not reported as one
+    /// that may still run, and `table_retries` still leaves it alone.
+    #[test]
+    fn a_refused_append_may_not_still_run_and_is_not_retried() {
+        let error = anyhow::Error::new(AppendUnconfirmed {
+            table: "tgt.events".into(),
+        });
+        let class = classify_table_error(&error);
+        assert!(!class.may_still_run);
+        assert!(class.append_refused);
+        let mut entry = copy_table_error("events");
+        entry.task_index = Some(0);
+        entry.append_refused = class.append_refused;
+        assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
+
+        let message = PartialFailure {
+            count: 1,
+            run_id: "run-1".into(),
+            check_gate_failed: false,
+            statement_may_still_run: false,
+            append_refused: true,
+            custody: RecordCustody::Persisted,
+        }
+        .to_string();
+        assert!(!message.contains("may still be running"), "{message}");
+        assert!(message.contains("Rocky sent no statement"), "{message}");
+    }
+
+    /// A flagged watermark for `tgt.events` in a fresh state store.
+    #[cfg(feature = "duckdb")]
+    fn events_state(dir: &std::path::Path, flagged: bool) -> (Arc<StateStore>, TableRef) {
+        use chrono::TimeZone;
+        let state = Arc::new(StateStore::open(&dir.join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: String::new(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let prior = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &rocky_ir::WatermarkState {
+                    last_value: prior,
+                    updated_at: prior,
+                    append_unconfirmed: flagged,
+                },
+            )
+            .unwrap();
+        (state, target)
+    }
+
+    #[cfg(feature = "duckdb")]
+    fn events_task() -> TableTask {
+        TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    async fn events_warehouse(
+        target_select: &str,
+    ) -> rocky_duckdb::adapter::DuckDbWarehouseAdapter {
+        use rocky_core::traits::WarehouseAdapter;
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        let create_target = format!("CREATE TABLE tgt.events AS {target_select}");
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            create_target.as_str(),
+        ] {
+            warehouse.execute_statement(sql).await.unwrap();
+        }
+        warehouse
+    }
+
+    /// #2939: the refusal runs before the prune check. A pruned table writes
+    /// its prior watermark back without the mark.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_marked_table_is_refused_before_prune() {
+        let inner = events_warehouse("SELECT * FROM src.events WHERE id = 1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, target) = events_state(dir.path(), true);
+        state
+            .set_source_marker(&target.state_key(), "unchanged")
+            .unwrap();
+        let warehouse = LostAnswerDuckDb {
+            inner: &inner,
+            mode: LostAnswer::OnPreCopyRead,
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(true),
+        };
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+        let result = process_table(&warehouse, &state, &pipeline, &events_task(), true).await;
+        assert!(result.is_err_and(|e| e.is::<AppendUnconfirmed>()));
+    }
+
+    /// #2939: a mark that cannot be stored is said in the error.
+    #[tokio::test]
+    async fn a_mark_that_cannot_be_stored_is_said_in_the_error() {
+        let target = TableRef {
+            catalog: String::new(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let error = store_mark(
+            &target,
+            || Err("disk full".to_string()),
+            anyhow::anyhow!("boom"),
+        )
+        .await;
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("do not run it again before you check it"),
+            "{raw}"
+        );
+        assert!(raw.contains("disk full") && raw.contains("boom"), "{raw}");
+    }
+
+    /// Fails the first copy of `tgt.events` after its write, and returns
+    /// whether the stored watermark is then marked.
+    #[cfg(feature = "duckdb")]
+    async fn marked_after_a_lost_post_write_read(target_select: &str, strategy: &str) -> bool {
+        let inner = events_warehouse(target_select).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, target) = events_state(dir.path(), false);
+        let warehouse = LostAnswerDuckDb {
+            inner: &inner,
+            mode: LostAnswer::OnPostWriteRead,
+            inserts: std::sync::atomic::AtomicU32::new(0),
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        };
+        let result = process_table(
+            &warehouse,
+            &state,
+            &parse_pipeline(strategy),
+            &events_task(),
+            false,
+        )
+        .await;
+        let error = result.err().expect("the copy must fail");
+        assert!(error.is::<CopyWriteApplied>(), "{error:#}");
+        state
+            .get_watermark(&target.state_key())
+            .unwrap()
+            .unwrap()
+            .append_unconfirmed
+    }
+
+    /// #2939: a drift rebuild of an incremental table leaves rows past the old
+    /// watermark in the target too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_rebuild_whose_max_read_failed_marks_the_watermark() {
+        assert!(
+            marked_after_a_lost_post_write_read(
+                "SELECT CAST(id AS VARCHAR) AS id, ts FROM src.events WHERE id = 1",
+                "strategy = \"incremental\"\ntimestamp_column = \"ts\"\n",
+            )
+            .await
+        );
+    }
+
+    /// A Trino warehouse whose target vanished between the drift check and the
+    /// staged swap's probe: every describe fails, and the plain `CREATE` the
+    /// swap then runs answers with a 503.
+    #[cfg(feature = "duckdb")]
+    struct VanishedTargetTrino {
+        dialect: rocky_trino::dialect::TrinoDialect,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for VanishedTargetTrino {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+            Err(rocky_core::traits::AdapterError::new(
+                rocky_trino::connector::TrinoError::HttpStatus {
+                    status: 503,
+                    message: "Service Unavailable".into(),
+                },
+            ))
+        }
+
+        async fn execute_query(
+            &self,
+            _: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            Ok(rocky_core::traits::QueryResult {
+                columns: vec!["max".into()],
+                rows: vec![vec![serde_json::Value::Null]],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            _: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            Err(rocky_core::traits::AdapterError::msg("table not found"))
+        }
+    }
+
+    /// #2939: the staged swap's plain `CREATE` of a vanished target is the
+    /// copy's write. An unknown outcome marks the watermark.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_staged_swap_create_with_an_unknown_outcome_marks_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut target) = events_state(dir.path(), false);
+        let prior = state.get_watermark(&target.state_key()).unwrap().unwrap();
+        target.catalog = "memory".into();
+        state.set_watermark(&target.state_key(), &prior).unwrap();
+        let column = |name: &str, data_type: &str| ColumnInfo {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+        };
+        let mut task = events_task();
+        task.source_catalog = "memory".into();
+        task.target_catalog = "memory".into();
+        task.prefetched_source_cols =
+            Some(vec![column("id", "INTEGER"), column("ts", "TIMESTAMP")]);
+        // `id` as text: a drift that forces the rebuild.
+        task.prefetched_target_cols =
+            Some(vec![column("id", "VARCHAR"), column("ts", "TIMESTAMP")]);
+        let warehouse = VanishedTargetTrino {
+            dialect: rocky_trino::dialect::TrinoDialect::new(),
+        };
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+        let Err(error) = process_table(&warehouse, &state, &pipeline, &task, false).await else {
+            panic!("the 503 must fail the copy");
+        };
+        let raw = format!("{error:#}");
+        assert!(
+            raw.contains("creating") && error.is::<CopyWriteOutcomeUnknown>(),
+            "{raw}"
+        );
+        assert!(
+            state
+                .get_watermark(&target.state_key())
+                .unwrap()
+                .unwrap()
+                .append_unconfirmed
+        );
+    }
+
+    /// #2817: where recovery covers the table, the retry reads the target's
+    /// watermark first, so the same failure is still retried.
+    #[test]
+    fn a_failure_after_an_applied_write_is_retried_with_recovery() {
+        let target = TableRef {
+            catalog: String::new(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let recovery = [WatermarkRecoveryTable {
+            source: TableRef {
+                catalog: String::new(),
+                schema: "src".into(),
+                table: "events".into(),
+            },
+            target: target.clone(),
+            timestamp_column: "ts".into(),
+            prior_watermark: None,
+        }];
+        let task = TableTask {
+            source_catalog: String::new(),
+            source_schema: "src".into(),
+            target_catalog: String::new(),
+            target_schema: "tgt".into(),
+            source_table_name: "events".into(),
+            target_table_name: "events".into(),
+            asset_key_prefix: vec!["test".into()],
+            tenant: None,
+            column_match: None,
+            check_row_count: false,
+            check_freshness: false,
+            column_match_exclude: vec![],
+            metadata_columns: vec![],
+            governance_tags: BTreeMap::new(),
+            prefetched_source_cols: None,
+            prefetched_target_cols: None,
+            effective_override: ResolvedTableOverride::default(),
+            auto_apply_gate: None,
+        };
+        let err = anyhow::Error::from(lost_503()).context(CopyWriteApplied {
+            table: target.full_name(),
+        });
+        let covered = classify_copy_error(&err, Some(&task), &recovery);
+        assert!(!covered.may_still_run);
+        assert_eq!(covered.failure_kind, FailureKind::Transient);
+        let bare = classify_copy_error(&err, Some(&task), &[]);
+        assert!(bare.may_still_run);
+        assert_eq!(bare.failure_kind, FailureKind::Unknown);
+        assert_eq!(bare.cooldown_seconds, None);
+    }
+
+    /// #2817: a first copy has no stored watermark, so nothing was appended
+    /// twice by a retry. The failure keeps its `transient` kind and is retried.
+    ///
+    /// Fails if the `prior_watermark.is_some()` condition becomes `true`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failure_after_a_first_copy_is_still_retried() {
+        let (entry, _, _, next) = lost_answer_case_from(LostAnswer::OnPostWriteRead, true).await;
+        // #2902: a first copy stores no watermark, so nothing is flagged.
+        assert!(!next.flagged);
+        assert_eq!(next.refused, None);
+        assert!(!entry.may_still_run, "{}", entry.error);
+        assert_eq!(entry.failure_kind, FailureKind::Transient);
+        assert!(!entry.error.contains("was applied"), "{}", entry.error);
+    }
+
+    fn applied_error() -> anyhow::Error {
+        anyhow::Error::from(lost_503()).context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        })
+    }
+
+    fn events_recovery() -> Vec<WatermarkRecoveryTable> {
+        vec![WatermarkRecoveryTable {
+            source: TableRef {
+                catalog: String::new(),
+                schema: "src".into(),
+                table: "events".into(),
+            },
+            target: TableRef {
+                catalog: String::new(),
+                schema: "tgt".into(),
+                table: "events".into(),
+            },
+            timestamp_column: "ts".into(),
+            prior_watermark: None,
+        }]
+    }
+
+    /// #2817: the final drain, the inline drain and the `table_retries` arm all
+    /// build their error through `describe_copy_failure`. It keeps the rule at
+    /// each: unknown and not retried without recovery, retried with it, and the
+    /// applied note kept behind auth framing (401/403).
+    #[test]
+    fn every_copy_failure_site_applies_the_applied_write_rule() {
+        let task = planned_task("events");
+        let mut task = task;
+        task.target_catalog = String::new();
+        task.target_schema = "tgt".into();
+        task.target_table_name = "events".into();
+        for frame in [None, Some("tgt.events")] {
+            let (bare, _, msg) = describe_copy_failure(&applied_error(), Some(&task), &[], frame);
+            assert!(bare.may_still_run, "{frame:?}");
+            assert_eq!(bare.failure_kind, FailureKind::Unknown);
+            assert_eq!(bare.cooldown_seconds, None);
+            assert!(msg.contains("was applied"), "{msg}");
+            let (covered, _, _) =
+                describe_copy_failure(&applied_error(), Some(&task), &events_recovery(), frame);
+            assert!(!covered.may_still_run, "{frame:?}");
+            assert_eq!(covered.failure_kind, FailureKind::Transient);
+        }
+        // A recovery entry for another table does not cover this one.
+        let mut other = events_recovery();
+        other[0].target.table = "orders".into();
+        let (elsewhere, _, _) = describe_copy_failure(&applied_error(), Some(&task), &other, None);
+        assert!(elsewhere.may_still_run);
+        assert_eq!(elsewhere.failure_kind, FailureKind::Unknown);
+        let forbidden = anyhow::anyhow!("403 forbidden").context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        });
+        let (_, _, msg) = describe_copy_failure(&forbidden, Some(&task), &[], Some("tgt.events"));
+        assert!(msg.contains("was applied"), "{msg}");
+    }
+
+    /// #2817: a `CopyWriteApplied` error sent through `process_completed_result`
+    /// (the inline drain). Without a recovery entry it is `unknown` and not
+    /// retried; with one, it keeps the retried class.
+    #[tokio::test]
+    async fn the_inline_drain_does_not_retry_an_applied_write_without_recovery() {
+        for (with_recovery, may_still_run, kind) in [
+            (false, true, FailureKind::Unknown),
+            (true, false, FailureKind::Transient),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+            let mut task = planned_task("events");
+            task.target_catalog = String::new();
+            task.target_schema = "tgt".into();
+            task.target_table_name = "events".into();
+            let tasks = vec![task];
+            state
+                .init_run_progress(
+                    "run-1",
+                    &tasks.iter().map(table_key).collect::<Vec<_>>(),
+                    Some(&test_resume_scope("p1")),
+                )
+                .unwrap();
+            let semaphore = Semaphore::new(1);
+            let mut semaphore_capacity = 1;
+            let mut table_errors = Vec::new();
+            let mut total_completed = 0;
+            let hook_registry = HookRegistry::from_config(&Default::default());
+            let mut collected = CollectedRun::new();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let recovery = if with_recovery {
+                events_recovery()
+            } else {
+                Vec::new()
+            };
+            let flush = InterruptFlush {
+                cancel: &cancel,
+                recovery_tables: &recovery,
+                replacements: &[],
+            };
+
+            process_completed_result(
+                Ok((0, 0, Err(applied_error()))),
+                &tasks,
+                &None,
+                &semaphore,
+                &mut semaphore_capacity,
+                &mut collected.sinks(),
+                &TableHookContext {
+                    registry: &hook_registry,
+                    run_id: "run-1",
+                    pipeline_name: "p1",
+                },
+                &mut table_errors,
+                &state,
+                "run-1",
+                &mut total_completed,
+                &AbortPolicy {
+                    fail_fast: false,
+                    error_rate_abort_pct: 0,
+                },
+                Some(&flush),
+            )
+            .await;
+
+            assert_eq!(table_errors.len(), 1);
+            let entry = &table_errors[0];
+            assert_eq!(
+                entry.may_still_run, may_still_run,
+                "recovery={with_recovery}"
+            );
+            assert_eq!(entry.failure_kind, kind, "recovery={with_recovery}");
+            assert!(entry.error.contains("was applied"), "{}", entry.error);
+            assert_eq!(
+                super::auto_retry_indices(&table_errors).len(),
+                usize::from(with_recovery),
+                "only a recovery-covered table is retried"
+            );
+        }
+    }
+
+    /// #2817: a gated run whose failed table may have applied still tells the
+    /// operator to check the table, not only to re-run.
+    #[test]
+    fn the_check_gate_message_warns_about_an_applied_write() {
+        let failure = |statement_may_still_run| PartialFailure {
+            count: 1,
+            run_id: "r1".into(),
+            check_gate_failed: true,
+            statement_may_still_run,
+            append_refused: false,
+            custody: RecordCustody::Persisted,
+        };
+        assert!(
+            failure(true)
+                .to_string()
+                .contains("check that table before you run it again")
+        );
+        assert!(!failure(false).to_string().contains("check that table"));
+    }
+
+    /// #2817: auth framing replaces the chain, so the applied note is added back.
+    #[test]
+    fn the_applied_note_survives_a_framed_message() {
+        let err = anyhow::anyhow!("403 forbidden").context(CopyWriteApplied {
+            table: "tgt.events".into(),
+        });
+        let msg = with_write_applied_note(&err, "permission denied".into());
+        assert!(msg.contains("was applied"), "{msg}");
+        let plain = anyhow::anyhow!("403 forbidden");
+        assert_eq!(with_write_applied_note(&plain, "x".into()), "x");
+    }
+
+    /// #2800, the known-safe side: the same 503 on a read before the write
+    /// changed nothing, so `table_retries` still runs the table again, and
+    /// the failure keeps its `transient` kind.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_pre_copy_read_failure_is_still_retried() {
+        let (entry, inserts, rows) = lost_answer_case(LostAnswer::OnPreCopyRead).await;
+        assert!(!entry.may_still_run);
+        assert_eq!(entry.failure_kind, FailureKind::Transient);
+        assert_eq!(inserts, 1, "the retry runs the copy once");
+        assert_eq!(rows, "2");
+    }
+
+    /// #2800: which connector errors at a copy's write leave its outcome
+    /// unknown, for each of the four adapters. A rejection, a 4xx (401 and
+    /// 429 among them), a failed connect and an open breaker are known not to
+    /// have applied the write. A 5xx, a spent retry budget, a status that does
+    /// not parse and a result Rocky could not read are not.
+    #[test]
+    fn copy_write_outcome_is_unknown_only_without_a_definite_answer() {
+        use rocky_bigquery::connector::BigQueryError as BqE;
+        use rocky_core::traits::AdapterError;
+        use rocky_databricks::connector::ConnectorError as DbE;
+        use rocky_snowflake::connector::ConnectorError as SnE;
+        use rocky_trino::connector::TrinoError as TrE;
+
+        let table = TableRef {
+            catalog: "c".into(),
+            schema: "s".into(),
+            table: "t".into(),
+        };
+        let at_write = |e: AdapterError| {
+            let tagged = tag_copy_write_error(anyhow::Error::from(e), &table);
+            classify_table_error(&tagged)
+        };
+        let sf_api = |status| SnE::ApiError {
+            status,
+            body: String::new(),
+        };
+        let db_api = |status| DbE::ApiError {
+            status,
+            body: String::new(),
+        };
+        let bq_api = |status: &str| BqE::ApiError {
+            status: status.into(),
+            message: String::new(),
+        };
+        let trino_status = |status| TrE::HttpStatus {
+            status,
+            message: String::new(),
+        };
+
+        let unknown = [
+            ("snowflake 500", AdapterError::new(sf_api(500))),
+            ("snowflake 502", AdapterError::new(sf_api(502))),
+            ("snowflake 503", AdapterError::new(sf_api(503))),
+            ("snowflake 504", AdapterError::new(sf_api(504))),
+            (
+                "snowflake budget",
+                AdapterError::new(SnE::RetryBudgetExhausted { limit: 3 }),
+            ),
+            (
+                "snowflake incomplete result",
+                AdapterError::new(SnE::IncompleteResult {
+                    handle: "h".into(),
+                    expected: 2,
+                    received: 1,
+                }),
+            ),
+            ("databricks 503", AdapterError::new(db_api(503))),
+            (
+                "databricks budget",
+                AdapterError::new(DbE::RetryBudgetExhausted { limit: 3 }),
+            ),
+            (
+                "databricks unexpected state",
+                AdapterError::new(DbE::UnexpectedState {
+                    id: "s".into(),
+                    state: "WEIRD".into(),
+                }),
+            ),
+            (
+                "databricks no arrow chunks",
+                AdapterError::new(DbE::NoArrowChunks { id: "s".into() }),
+            ),
+            (
+                "databricks arrow",
+                AdapterError::new(DbE::Arrow("bad ipc".into())),
+            ),
+            (
+                "bigquery 503",
+                AdapterError::new(bq_api("503 Service Unavailable")),
+            ),
+            (
+                "bigquery unparsed status",
+                AdapterError::new(bq_api("incomplete query result")),
+            ),
+            (
+                "bigquery budget",
+                AdapterError::new(BqE::RetryBudgetExhausted { limit: 3 }),
+            ),
+            ("trino 503", AdapterError::new(trino_status(503))),
+            (
+                "trino malformed",
+                AdapterError::new(TrE::MalformedResponse("no id".into())),
+            ),
+        ];
+        for (name, err) in unknown {
+            let class = at_write(err);
+            assert!(class.may_still_run, "{name}");
+            assert_eq!(class.failure_kind, FailureKind::Unknown, "{name}");
+            assert_eq!(class.cooldown_seconds, None, "{name}");
+        }
+
+        let definite = [
+            (
+                "snowflake 429",
+                AdapterError::new(sf_api(429)),
+                FailureKind::QuotaExceeded,
+            ),
+            (
+                "snowflake 401",
+                AdapterError::new(sf_api(401)),
+                FailureKind::AuthFailed,
+            ),
+            (
+                "snowflake breaker",
+                AdapterError::new(SnE::CircuitBreakerOpen {
+                    consecutive_failures: 5,
+                    cooldown_seconds: Some(30),
+                }),
+                FailureKind::QuotaExceeded,
+            ),
+            (
+                "databricks rejected",
+                AdapterError::new(DbE::StatementFailed {
+                    id: "s".into(),
+                    message: "syntax error".into(),
+                }),
+                FailureKind::QueryRejected,
+            ),
+            (
+                "databricks 404",
+                AdapterError::new(db_api(404)),
+                FailureKind::NotFound,
+            ),
+            (
+                "databricks canceled",
+                AdapterError::new(DbE::Canceled { id: "s".into() }),
+                FailureKind::Unknown,
+            ),
+            (
+                "bigquery 429",
+                AdapterError::new(bq_api("429 Too Many Requests")),
+                FailureKind::QuotaExceeded,
+            ),
+            (
+                "bigquery 404",
+                AdapterError::new(bq_api("404 Not Found")),
+                FailureKind::NotFound,
+            ),
+            (
+                "bigquery job error",
+                AdapterError::new(BqE::JobError {
+                    reason: "invalidQuery".into(),
+                    message: "syntax error".into(),
+                }),
+                FailureKind::QueryRejected,
+            ),
+            (
+                "trino 400",
+                AdapterError::new(trino_status(400)),
+                FailureKind::QueryRejected,
+            ),
+            (
+                "trino query failed",
+                AdapterError::new(TrE::QueryFailed {
+                    state: "FAILED".into(),
+                    error_code: 1,
+                    error_name: "SYNTAX_ERROR".into(),
+                    message: "syntax error".into(),
+                }),
+                FailureKind::QueryRejected,
+            ),
+            (
+                "no connector error",
+                AdapterError::msg("IO Error: Could not set lock on file"),
+                FailureKind::Unknown,
+            ),
+        ];
+        for (name, err, kind) in definite {
+            let class = at_write(err);
+            assert!(!class.may_still_run, "{name}");
+            assert_eq!(class.failure_kind, kind, "{name}");
+        }
+    }
+
+    /// #2800: the same decision for the adapters without a hosted-warehouse
+    /// connector: PostgreSQL and Redshift (`PgError`), ClickHouse, Spark and
+    /// SQL Server. A lost connection or a client timeout may hide an applied
+    /// write; an answer from the server, a failed connect and a rejected
+    /// statement did not apply it.
+    #[test]
+    fn copy_write_outcome_is_unknown_for_the_other_adapters_too() {
+        use rocky_clickhouse::connector::ChError;
+        use rocky_core::traits::AdapterError;
+        use rocky_postgres::connector::PgError;
+        use rocky_spark::connector::SparkError;
+        use rocky_sqlserver::connector::SqlServerError as MsE;
+
+        let table = TableRef {
+            catalog: "c".into(),
+            schema: "s".into(),
+            table: "t".into(),
+        };
+        let at_write = |e: AdapterError| {
+            let tagged = tag_copy_write_error(anyhow::Error::from(e), &table);
+            classify_table_error(&tagged)
+        };
+        let spark = |code, message: &str| SparkError::Status {
+            code,
+            message: message.into(),
+        };
+        let ch_server = |code, status| ChError::Server {
+            code,
+            name: None,
+            status,
+            message: String::new(),
+        };
+
+        let unknown = [
+            (
+                "postgres transport",
+                AdapterError::new(PgError::Transport("connection reset".into())),
+            ),
+            (
+                "postgres timeout",
+                AdapterError::new(PgError::Timeout { secs: 5 }),
+            ),
+            (
+                "sqlserver transport",
+                AdapterError::new(MsE::Transport("connection reset".into())),
+            ),
+            (
+                "sqlserver timeout",
+                AdapterError::new(MsE::Timeout { secs: 5 }),
+            ),
+            (
+                "clickhouse timeout",
+                AdapterError::new(ChError::Timeout { secs: 5 }),
+            ),
+            (
+                "clickhouse decode",
+                AdapterError::new(ChError::Decode("eof".into())),
+            ),
+            (
+                "clickhouse proxy 503",
+                AdapterError::new(ch_server(None, 503)),
+            ),
+            (
+                "clickhouse unknown table (a materialized view may have written)",
+                AdapterError::new(ch_server(Some(60), 404)),
+            ),
+            (
+                "clickhouse proxy 502",
+                AdapterError::new(ch_server(None, 502)),
+            ),
+            (
+                "spark dropped stream",
+                AdapterError::new(spark(tonic::Code::Unavailable, "connection reset")),
+            ),
+            (
+                "spark timeout",
+                AdapterError::new(SparkError::Timeout { secs: 5 }),
+            ),
+            (
+                "spark arrow",
+                AdapterError::new(SparkError::Arrow("bad batch".into())),
+            ),
+        ];
+        for (name, err) in unknown {
+            let class = at_write(err);
+            assert!(class.may_still_run, "{name}");
+            assert_eq!(class.failure_kind, FailureKind::Unknown, "{name}");
+        }
+
+        let definite = [
+            (
+                "postgres query",
+                AdapterError::new(PgError::Query {
+                    sqlstate: "23505".into(),
+                    message: "duplicate key".into(),
+                    detail: None,
+                    hint: None,
+                }),
+            ),
+            (
+                "postgres connect",
+                AdapterError::new(PgError::Connect {
+                    host: "h".into(),
+                    port: 5432,
+                    message: "refused".into(),
+                    sqlstate: None,
+                }),
+            ),
+            (
+                "sqlserver query",
+                AdapterError::new(MsE::Query {
+                    number: 2627,
+                    state: 1,
+                    class: 14,
+                    message: "duplicate key".into(),
+                }),
+            ),
+            (
+                "clickhouse server error",
+                AdapterError::new(ch_server(Some(164), 400)),
+            ),
+            (
+                "spark server answer",
+                AdapterError::new(spark(
+                    tonic::Code::Internal,
+                    "[PARSE_SYNTAX_ERROR] Syntax error",
+                )),
+            ),
+            (
+                "spark connect",
+                AdapterError::new(SparkError::Connect("refused".into())),
+            ),
+        ];
+        for (name, err) in definite {
+            let class = at_write(err);
+            assert!(!class.may_still_run, "{name}");
+        }
     }
 
     #[test]
@@ -56476,6 +60066,7 @@ timestamp_column = "ts"
                 &WatermarkState {
                     last_value: t1,
                     updated_at: t1,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -56671,6 +60262,7 @@ timestamp_column = "ts"
         let durable = WatermarkState {
             last_value: watermark.timestamp,
             updated_at: watermark.timestamp,
+            append_unconfirmed: false,
         };
         state
             .batch_set_watermarks_and_confirm_runs(
@@ -57672,6 +61264,1288 @@ timestamp_column = "ts"
         )
         .await
         .map(|_| ())
+    }
+
+    /// Drive a refused replication `run()` against the harness "S3" and return
+    /// the refusal plus the policy rows another pod then downloads (#2622).
+    /// `governed` picks the governed apply gate, else the direct-run gate.
+    #[cfg(feature = "duckdb")]
+    fn refused_replication_run_on_pod_a(
+        governed: bool,
+        hang_put: Option<u64>,
+    ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>, u64) {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let raw = std::fs::read_to_string(&config).unwrap().replace(
+            "backend = \"local\"",
+            "backend = \"s3\"\ns3_bucket = \"test\"\n\n[state.retry]\nmax_retries = 0\n\n\
+             [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"apply\"\nscope = { any = true }\neffect = \"deny\"\n\n\
+             [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+             scope = { models = [\"t00\"] }\neffect = \"deny\"\n\n\
+             [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+             scope = { models = [\"another_table\"] }\neffect = \"allow\"",
+        );
+        std::fs::write(&config, raw).unwrap();
+
+        let error = if governed {
+            rt.block_on(checkpoint_ordering_run(
+                &config,
+                &harness.pod_a.state_path,
+                "refused-governed",
+                true,
+            ))
+            .expect_err("the governed gate must refuse")
+        } else {
+            let gate = crate::commands::run_policy_gate::DirectRunGate {
+                principal: rocky_core::config::PolicyPrincipal::Agent,
+                actor: rocky_core::config::PrincipalRef::unnamed(),
+                pregated: false,
+            };
+            let partition = PartitionRunOptions::default();
+            let defer = DeferOptions::default();
+            let skip = SkipRunOptions::default();
+            let vars = rocky_core::run_vars::RunVars::new();
+            let principal = rocky_core::config::PrincipalRef::unnamed();
+            let run = super::run_with_direct_gate(
+                &config,
+                std::sync::Arc::new(
+                    rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                ),
+                None,
+                Some("rep"),
+                &harness.pod_a.state_path,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &partition,
+                None,
+                None,
+                None,
+                None,
+                &defer,
+                &skip,
+                &vars,
+                Some("refused-direct"),
+                None,
+                false,
+                None,
+                None,
+                &principal,
+                None,
+                Some(&gate),
+            );
+            if let Some(nth) = hang_put {
+                harness.faults.hang_nth_put(nth);
+                let sink = rocky_core::state_sync::DroppedSessionSink::new();
+                rt.block_on(async {
+                    let mut future = Box::pin(sink.scope(run));
+                    let dropped =
+                        tokio::time::timeout(std::time::Duration::from_secs(15), future.as_mut())
+                            .await;
+                    assert!(dropped.is_err(), "the run must stall in its publish");
+                    sink.arm();
+                    drop(future);
+                    super::super::run_watch::settle_and_publish(&sink)
+                        .await
+                        .expect("the settle must publish");
+                });
+                anyhow::anyhow!("settled")
+            } else {
+                rt.block_on(run)
+                    .map(|_| ())
+                    .expect_err("the direct-run gate must refuse")
+            }
+        };
+
+        let puts = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let rows = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        (format!("{error:#}"), rows, puts)
+    }
+
+    /// #2622: the governed in-run gate's deny row reaches the remote ledger.
+    /// Fails without the publish at `run()`'s error exit: the abandoned
+    /// session uploads nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_refused_governed_replication_run_publishes_its_deny_row() {
+        let (error, rows, _) = refused_replication_run_on_pod_a(true, None);
+        assert!(error.contains("policy DENIES"), "{error}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].effect, rocky_core::config::PolicyEffect::Deny);
+        assert_eq!(rows[0].model, "t00");
+        assert_eq!(rows[0].plan_id, "checkpoint-ordering-legacy-plan");
+    }
+
+    /// #2622: the same for the direct-run gate (an agent's `rocky run`). The
+    /// `allow` rule on another table gets the run past the pre-run gate, which
+    /// publishes its own rows, so the refusal comes from the in-run gate.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_refused_direct_replication_run_publishes_its_deny_row() {
+        let (error, rows, _) = refused_replication_run_on_pod_a(false, None);
+        assert!(error.contains("policy DENIES"), "{error}");
+        assert!(error.contains("model 't00'"), "{error}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].effect, rocky_core::config::PolicyEffect::Deny);
+        assert_eq!(rows[0].model, "t00");
+        assert_eq!(rows[0].plan_id, "run:refused-direct");
+    }
+
+    /// #2833: a direct run the in-run gate ALLOWS, then a later error before
+    /// any state upload (two sources claim one target table, refused by the
+    /// collision preflight), still publishes the gate's `allow` row. Fails
+    /// without the publish at `run()`'s error exit covering allow rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_allowed_replication_run_that_fails_early_publishes_its_allow_row() {
+        use rocky_core::traits::WarehouseAdapter;
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        rt.block_on(async {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                &dir.path().join("warehouse.duckdb"),
+            )
+            .unwrap();
+            warehouse
+                .execute_statement("CREATE SCHEMA raw__other")
+                .await
+                .unwrap();
+            warehouse
+                .execute_statement("CREATE TABLE raw__other.t00 AS SELECT 1 AS id")
+                .await
+                .unwrap();
+        });
+        let raw = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("staging__{source}", "staging")
+            .replace(
+                "backend = \"local\"",
+                "backend = \"s3\"\ns3_bucket = \"test\"\n\n[state.retry]\nmax_retries = 0\n\n\
+                 [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+                 capability = \"run\"\nscope = { any = true }\neffect = \"allow\"",
+            );
+        std::fs::write(&config, raw).unwrap();
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        let error = rt
+            .block_on(super::run_with_direct_gate(
+                &config,
+                std::sync::Arc::new(
+                    rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                ),
+                None,
+                Some("rep"),
+                &harness.pod_a.state_path,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &PartitionRunOptions::default(),
+                None,
+                None,
+                None,
+                None,
+                &DeferOptions::default(),
+                &SkipRunOptions::default(),
+                &rocky_core::run_vars::RunVars::new(),
+                Some("allowed-direct"),
+                None,
+                false,
+                None,
+                None,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                None,
+                Some(&gate),
+            ))
+            .map(|_| ())
+            .expect_err("the target collision must fail the run after the gate allowed it");
+        let message = format!("{error:#}");
+        assert!(!message.contains("DENIES"), "{message}");
+        assert!(
+            message.contains("two sources resolve to the same target table"),
+            "the run must fail on the target collision: {message}"
+        );
+
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let rows = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:allowed-direct"
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "error: {message}; rows: {rows:?}"
+        );
+    }
+
+    /// #2833 (finding 2): a run whose terminal upload was SUPPRESSED finalizes,
+    /// then fails on a table error. `run()`'s error exit must publish nothing:
+    /// it no longer holds the session, so the suppression is not visible there.
+    /// Fails if the publish moves outside the `if let Some(session)` guard.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_suppressed_finalize_then_a_table_error_publishes_no_gate_rows() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let raw = std::fs::read_to_string(&config)
+            .unwrap()
+            // The source has no `ts` column: the table fails after the gate allowed it.
+            .replace(
+                "strategy = \"full_refresh\"",
+                "strategy = \"incremental\"\ntimestamp_column = \"ts\"",
+            )
+            .replace(
+                "backend = \"local\"",
+                "backend = \"s3\"\ns3_bucket = \"test\"\n\n[state.retry]\nmax_retries = 0\n\n\
+             [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"run\"\nscope = { any = true }\neffect = \"allow\"",
+            );
+        std::fs::write(&config, raw).unwrap();
+        // The download fails, so the run continues on local state with its
+        // upload suppressed ("indeterminate download").
+        for op in [
+            rocky_core::fault_store::FaultOp::Get,
+            rocky_core::fault_store::FaultOp::Head,
+        ] {
+            harness
+                .faults
+                .arm(op, rocky_core::fault_store::FaultMode::FailNext(1));
+        }
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        let error = rt
+            .block_on(super::run_with_direct_gate(
+                &config,
+                std::sync::Arc::new(
+                    rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                ),
+                None,
+                Some("rep"),
+                &harness.pod_a.state_path,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &PartitionRunOptions::default(),
+                None,
+                None,
+                None,
+                None,
+                &DeferOptions::default(),
+                &SkipRunOptions::default(),
+                &rocky_core::run_vars::RunVars::new(),
+                Some("suppressed-direct"),
+                None,
+                false,
+                None,
+                None,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                None,
+                Some(&gate),
+            ))
+            .map(|_| ())
+            .expect_err("the table error must fail the run");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("DENIES") && !message.contains("indeterminate"),
+            "{message}"
+        );
+        assert!(
+            message.contains("table(s) failed"),
+            "the run must fail on the table error, after the gate allowed it: {message}"
+        );
+        harness.faults.clear();
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let rows = harness
+            .open_store(&harness.pod_b)
+            .list_policy_decisions()
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "a suppressed run must publish no policy rows: {rows:?}"
+        );
+    }
+
+    /// What [`allowed_replication_run_on_pod_b`] observed.
+    #[cfg(feature = "duckdb")]
+    struct AllowedRun {
+        result: anyhow::Result<()>,
+        /// The policy rows pod B downloads.
+        rows: Vec<rocky_core::state::PolicyDecisionRecord>,
+        /// Whether pod B sees the run's progress checkpoint.
+        has_progress: bool,
+        /// Whether pod A's local state still holds the run's record.
+        local_has_record: bool,
+        /// Puts the run made, counted before pod B reads.
+        puts: u64,
+    }
+
+    #[cfg(feature = "duckdb")]
+    fn assert_allow_row(rows: &[rocky_core::state::PolicyDecisionRecord], run_id: &str) {
+        assert!(
+            rows.iter().any(|r| r.plan_id == format!("run:{run_id}")
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "rows: {rows:?}"
+        );
+    }
+
+    /// Run once without faults to find the terminal upload (the run's last
+    /// put), then run again with that put failing.
+    #[cfg(feature = "duckdb")]
+    fn allowed_run_with_failed_terminal_upload(run_id: &str, over_budget: bool) -> AllowedRun {
+        let clean = allowed_replication_run_on_pod_b(run_id, "", false, over_budget, |_| {});
+        assert_allow_row(&clean.rows, run_id);
+        allowed_replication_run_on_pod_b(run_id, "", false, over_budget, |harness| {
+            harness.faults.arm(
+                rocky_core::fault_store::FaultOp::Put,
+                rocky_core::fault_store::FaultMode::FailNth(clean.puts),
+            );
+        })
+    }
+
+    /// #2942: under the default `on_upload_failure = "skip"` the run still
+    /// succeeds, its allow row reaches the remote, and its local state stays.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_successful_allowed_run_whose_upload_is_swallowed_publishes_its_allow_row() {
+        let run = allowed_run_with_failed_terminal_upload("swallowed-direct", false);
+        run.result.expect("`skip` keeps the run successful");
+        assert_allow_row(&run.rows, "swallowed-direct");
+        assert!(
+            run.local_has_record,
+            "the publish must not replace the local state"
+        );
+    }
+
+    /// #2942: the same for a run that goes on to fail, here on its budget.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_over_budget_run_whose_upload_is_swallowed_publishes_its_allow_row() {
+        let run = allowed_run_with_failed_terminal_upload("swallowed-budget", true);
+        let error = run.result.expect_err("the budget breach must fail the run");
+        assert!(format!("{error:#}").contains("budget"), "{error:#}");
+        assert_allow_row(&run.rows, "swallowed-budget");
+    }
+
+    /// #2942: a suppressed upload is not a swallowed one. The run succeeds and
+    /// publishes nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_successful_run_with_a_suppressed_upload_publishes_no_gate_rows() {
+        let run = allowed_replication_run_on_pod_b("suppressed-ok", "", false, false, |harness| {
+            for op in [
+                rocky_core::fault_store::FaultOp::Get,
+                rocky_core::fault_store::FaultOp::Head,
+            ] {
+                harness
+                    .faults
+                    .arm(op, rocky_core::fault_store::FaultMode::FailNext(1));
+            }
+        });
+        run.result.expect("the run succeeds on local state");
+        assert!(run.rows.is_empty(), "rows: {:?}", run.rows);
+    }
+
+    /// #2976: `rocky run --watch` drops an interrupted run and settles its
+    /// state upload. When that upload fails, the allow row still reaches the
+    /// remote, whether `on_upload_failure` swallows the failure or not.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_dropped_watch_run_whose_settle_upload_fails_publishes_its_allow_row() {
+        for (run_id, mode, settles) in [
+            ("dropped-skip", "skip", true),
+            ("dropped-fail", "fail", false),
+        ] {
+            let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+            let rt = remote_state_test_runtime();
+            let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+            let dir = tempfile::tempdir().unwrap();
+            let config = rt.block_on(write_many_table_project(dir.path(), 2, Some(1)));
+            let raw = std::fs::read_to_string(&config).unwrap().replace(
+                "backend = \"local\"",
+                &format!(
+                    "backend = \"s3\"\ns3_bucket = \"test\"\non_upload_failure = \"{mode}\"\n\n\
+                     [state.retry]\nmax_retries = 0\n\n[policy]\nversion = 1\n\n\
+                     [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                     scope = {{ any = true }}\neffect = \"allow\""
+                ),
+            );
+            std::fs::write(&config, raw).unwrap();
+            super::STALL_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .insert(format!("{run_id}/t01"));
+            let gate = crate::commands::run_policy_gate::DirectRunGate {
+                principal: rocky_core::config::PolicyPrincipal::Agent,
+                actor: rocky_core::config::PrincipalRef::unnamed(),
+                pregated: false,
+            };
+            let loaded = std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+            );
+            let partition = PartitionRunOptions::default();
+            let defer = DeferOptions::default();
+            let skip = SkipRunOptions::default();
+            let vars = rocky_core::run_vars::RunVars::new();
+            let principal = rocky_core::config::PrincipalRef::unnamed();
+            let sink = rocky_core::state_sync::DroppedSessionSink::new();
+            let result = rt.block_on(async {
+                let mut run = Box::pin(sink.scope(super::super::run_cancel::scope(
+                    tokio_util::sync::CancellationToken::new(),
+                    super::run_with_direct_gate(
+                        &config,
+                        loaded,
+                        None,
+                        Some("rep"),
+                        &harness.pod_a.state_path,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        &partition,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &defer,
+                        &skip,
+                        &vars,
+                        Some(run_id),
+                        None,
+                        false,
+                        None,
+                        None,
+                        &principal,
+                        None,
+                        Some(&gate),
+                    ),
+                )));
+                let dropped =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), run.as_mut()).await;
+                assert!(dropped.is_err(), "the stalled copy must hold the run");
+                sink.arm();
+                drop(run);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNext(1),
+                );
+                super::super::run_watch::settle_and_publish(&sink).await
+            });
+            assert_eq!(result.is_ok(), settles, "{mode}: {result:?}");
+            harness.faults.clear();
+            let _authority = rt
+                .block_on(harness.download(&harness.pod_b))
+                .expect("pod B downloads");
+            assert_allow_row(
+                &harness
+                    .open_store(&harness.pod_b)
+                    .list_policy_decisions()
+                    .unwrap(),
+                run_id,
+            );
+        }
+    }
+
+    /// Run an allowed direct replication run on pod A with `state_extra`
+    /// added to its `[state]` block, after `arm` sets up the faults. With
+    /// `over_budget`, a `[budget]` breach fails the run after its terminal
+    /// upload.
+    #[cfg(feature = "duckdb")]
+    fn allowed_replication_run_on_pod_b(
+        run_id: &str,
+        state_extra: &str,
+        cancel: bool,
+        over_budget: bool,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> AllowedRun {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let config = rt.block_on(write_many_table_project(dir.path(), 1, Some(1)));
+        let mut raw = std::fs::read_to_string(&config).unwrap();
+        if over_budget {
+            raw.push_str("\n[budget]\nmax_duration_ms = 0\non_breach = \"error\"\n");
+        }
+        let raw = raw.replace(
+            "backend = \"local\"",
+            &format!(
+                "backend = \"s3\"\ns3_bucket = \"test\"\n{state_extra}\n\n[state.retry]\n\
+                 max_retries = 0\n\n[policy]\nversion = 1\n\n[[policy.rules]]\n\
+                 principal = \"agent\"\ncapability = \"run\"\nscope = {{ any = true }}\n\
+                 effect = \"allow\""
+            ),
+        );
+        std::fs::write(&config, raw).unwrap();
+        arm(&harness);
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        if cancel {
+            token.cancel();
+        }
+        let result = rt
+            .block_on(super::super::run_cancel::scope(
+                token,
+                super::run_with_direct_gate(
+                    &config,
+                    std::sync::Arc::new(
+                        rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+                    ),
+                    None,
+                    Some("rep"),
+                    &harness.pod_a.state_path,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    &PartitionRunOptions::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &DeferOptions::default(),
+                    &SkipRunOptions::default(),
+                    &rocky_core::run_vars::RunVars::new(),
+                    Some(run_id),
+                    None,
+                    false,
+                    None,
+                    None,
+                    &rocky_core::config::PrincipalRef::unnamed(),
+                    None,
+                    Some(&gate),
+                ),
+            ))
+            .map(|_| ());
+        let puts = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+        harness.faults.clear();
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let store = harness.open_store(&harness.pod_b);
+        let rows = store.list_policy_decisions().unwrap();
+        let has_progress = store.get_run_progress(run_id).unwrap().is_some();
+        let local_has_record = harness
+            .open_store(&harness.pod_a)
+            .get_run(run_id)
+            .unwrap()
+            .is_some();
+        AllowedRun {
+            result,
+            rows,
+            has_progress,
+            local_has_record,
+            puts,
+        }
+    }
+
+    /// #2885: an allowed run whose terminal upload loses its compare-and-swap
+    /// still publishes the gate's `allow` row. Fails without the owed publish
+    /// at `run()`'s error exit: `finalize` took the session, so the exit held
+    /// none.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_allowed_replication_run_whose_terminal_upload_conflicts_publishes_its_allow_row() {
+        let key = format!(
+            "v{}/state.redb",
+            rocky_core::state::current_schema_version()
+        );
+        let AllowedRun { result, rows, .. } = allowed_replication_run_on_pod_b(
+            "conflicted-direct",
+            "concurrency_control = \"cas\"",
+            false,
+            false,
+            |harness| harness.faults.arm_precondition_failures(&key, 1),
+        );
+        let error = result.expect_err("the run must fail after the gate allowed it");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("refusing to exit 0"),
+            "the run must fail on its terminal upload: {message}"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:conflicted-direct"
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "error: {message}; rows: {rows:?}"
+        );
+    }
+
+    /// #2885: an allowed run interrupted before its copies, whose interrupt
+    /// checkpoint upload fails, still publishes the gate's `allow` row. Fails
+    /// without the owed flag on the interrupt exit.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn an_interrupted_allowed_replication_run_whose_checkpoint_fails_publishes_its_allow_row() {
+        // The fifth put of this run is the interrupt checkpoint's upload.
+        let AllowedRun {
+            result,
+            rows,
+            has_progress,
+            ..
+        } = allowed_replication_run_on_pod_b("interrupted-direct", "", true, false, |harness| {
+            harness.faults.arm(
+                rocky_core::fault_store::FaultOp::Put,
+                rocky_core::fault_store::FaultMode::FailNth(5),
+            );
+        });
+        let error = result.expect_err("the run must fail after the gate allowed it");
+        assert!(error.is::<super::Interrupted>(), "{error:#}");
+        assert!(
+            !has_progress,
+            "precondition: the failed put must be the interrupt checkpoint, so its \
+             progress row never reaches pod B"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:interrupted-direct"
+                && r.model == "t00"
+                && r.effect == rocky_core::config::PolicyEffect::Allow),
+            "rows: {rows:?}"
+        );
+    }
+
+    /// Run an incremental replication on pod A twice, adding a source column
+    /// between the runs, so the second run auto-applies the drift and then
+    /// fails its `verify_after` gate. `arm` sets up the faults for the second
+    /// run. Returns that run's error, the policy rows pod B downloads, and the
+    /// number of puts the second run made (#2943).
+    #[cfg(feature = "duckdb")]
+    fn failed_verify_after_rows_on_pod_b(
+        state_extra: &str,
+        drop_after_verify: DropAt,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> (String, Vec<rocky_core::state::PolicyDecisionRecord>, u64) {
+        let (error, rows, puts, _) =
+            failed_verify_after_run_on_pod_b(state_extra, drop_after_verify, arm);
+        (error, rows, puts)
+    }
+
+    /// [`failed_verify_after_rows_on_pod_b`], also saying whether pod B holds
+    /// the drifted run's record.
+    #[cfg(feature = "duckdb")]
+    fn failed_verify_after_run_on_pod_b(
+        state_extra: &str,
+        drop_after_verify: DropAt,
+        arm: impl FnOnce(&rocky_core::test_harness::CrossPodHarness),
+    ) -> (
+        String,
+        Vec<rocky_core::state::PolicyDecisionRecord>,
+        u64,
+        bool,
+    ) {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = rocky_core::test_harness::CrossPodHarness::new_s3_like();
+        let dir = tempfile::tempdir().unwrap();
+        let tables = if drop_after_verify == DropAt::MidCopy {
+            2
+        } else {
+            1
+        };
+        // One at a time, so `t00` has drifted before `t01` starts.
+        let config = rt.block_on(write_many_table_project(dir.path(), tables, Some(1)));
+        let verify_after = match drop_after_verify {
+            DropAt::NeverPassing
+            | DropAt::InPassingPublish
+            | DropAt::Cancelled
+            | DropAt::CancelledUngated
+            | DropAt::FailsAfterCopy
+            | DropAt::FailsWithStoreHeld
+            | DropAt::InCancelledPublish => "",
+            _ => "\nverify_after = [\"no_such_check\"]",
+        };
+        let raw = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(
+                "strategy = \"full_refresh\"",
+                "strategy = \"incremental\"\ntimestamp_column = \"ts\"",
+            )
+            .replace(
+                "backend = \"local\"",
+                &format!(
+                    "backend = \"s3\"\ns3_bucket = \"test\"\n{state_extra}\n\n[state.retry]\n\
+                     max_retries = 0\n\n[resilience]\nauto_apply_additive_drift = true\n\n\
+                     [policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+                     capability = \"run\"\nscope = {{ any = true }}\neffect = \"allow\"\n\n\
+                     [[policy.rules]]\nprincipal = \"agent\"\n\
+                     capability = \"schema_change.additive\"\nscope = {{ any = true }}\n\
+                     effect = \"allow\"{verify_after}"
+                ),
+            );
+        std::fs::write(&config, raw).unwrap();
+        let gate = crate::commands::run_policy_gate::DirectRunGate {
+            principal: rocky_core::config::PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            pregated: false,
+        };
+        // An ungated run owes no gate rows, only its drift custody rows.
+        let gate = (!matches!(
+            drop_after_verify,
+            DropAt::CancelledUngated | DropAt::BeforeGateUngated
+        ))
+        .then_some(&gate);
+        let partition = PartitionRunOptions::default();
+        let defer = DeferOptions::default();
+        let skip = SkipRunOptions::default();
+        let vars = rocky_core::run_vars::RunVars::new();
+        let principal = rocky_core::config::PrincipalRef::unnamed();
+        let run = |run_id: &'static str| {
+            let loaded = std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(&config).unwrap(),
+            );
+            let (config, state_path) = (&config, &harness.pod_a.state_path);
+            let (partition, defer, skip) = (&partition, &defer, &skip);
+            let (vars, principal) = (&vars, &principal);
+            async move {
+                super::run_with_direct_gate(
+                    config,
+                    loaded,
+                    None,
+                    Some("rep"),
+                    state_path,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    partition,
+                    None,
+                    None,
+                    None,
+                    None,
+                    defer,
+                    skip,
+                    vars,
+                    Some(run_id),
+                    None,
+                    false,
+                    None,
+                    None,
+                    principal,
+                    None,
+                    gate,
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let source_sql = |sql: &str| {
+            rt.block_on(async {
+                rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                    &dir.path().join("warehouse.duckdb"),
+                )
+                .unwrap()
+                .execute_statement(sql)
+                .await
+                .unwrap();
+            });
+        };
+        source_sql(
+            "CREATE OR REPLACE TABLE raw__acme.t00 AS \
+             SELECT 0 AS id, TIMESTAMP '2026-01-01' AS ts",
+        );
+        if drop_after_verify == DropAt::MidCopy {
+            source_sql(
+                "CREATE OR REPLACE TABLE raw__acme.t01 AS \
+                 SELECT 1 AS id, TIMESTAMP '2026-01-01' AS ts",
+            );
+        }
+        rt.block_on(run("seed"))
+            .expect("the first run must succeed");
+        source_sql("ALTER TABLE raw__acme.t00 ADD COLUMN extra INTEGER");
+        arm(&harness);
+        if matches!(
+            drop_after_verify,
+            DropAt::Cancelled | DropAt::CancelledUngated | DropAt::InCancelledPublish
+        ) {
+            super::CANCEL_AT_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .insert("drifted/t00".to_string());
+        }
+        if drop_after_verify == DropAt::FailsAfterCopy {
+            super::FAIL_AFTER_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .insert("drifted".to_string());
+        }
+        let before = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+        let error = if matches!(
+            drop_after_verify,
+            DropAt::Cancelled | DropAt::CancelledUngated
+        ) {
+            rt.block_on(super::super::run_cancel::scope(
+                tokio_util::sync::CancellationToken::new(),
+                run("drifted"),
+            ))
+            .expect_err("a cancelled run must not succeed")
+        } else if !matches!(
+            drop_after_verify,
+            DropAt::Never
+                | DropAt::NeverPassing
+                | DropAt::FailsAfterCopy
+                | DropAt::FailsWithStoreHeld
+        ) {
+            // As `rocky run --watch` does: drop the stalled run, then settle.
+            // `AfterGate` stalls at the seam; the others hang a put.
+            if drop_after_verify == DropAt::AfterGate {
+                super::STALL_AFTER_VERIFY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string());
+            }
+            if matches!(
+                drop_after_verify,
+                DropAt::BeforeGate | DropAt::BeforeGateUngated
+            ) {
+                super::STALL_AFTER_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string());
+            }
+            if drop_after_verify == DropAt::MidCopy {
+                super::STALL_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted/t01".to_string());
+            }
+            let sink = rocky_core::state_sync::DroppedSessionSink::new();
+            let settled = rt.block_on(async {
+                let mut future = Box::pin(sink.scope(super::super::run_cancel::scope(
+                    tokio_util::sync::CancellationToken::new(),
+                    run("drifted"),
+                )));
+                let dropped =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), future.as_mut()).await;
+                assert!(dropped.is_err(), "the run must stall after the gate");
+                sink.arm();
+                drop(future);
+                if !matches!(
+                    drop_after_verify,
+                    DropAt::InPublish | DropAt::InPassingPublish | DropAt::InCancelledPublish
+                ) {
+                    harness.faults.arm(
+                        rocky_core::fault_store::FaultOp::Put,
+                        rocky_core::fault_store::FaultMode::FailNext(1),
+                    );
+                }
+                super::super::run_watch::settle_and_publish(&sink).await
+            });
+            settled.map_or_else(|e| e, |()| anyhow::anyhow!("settled"))
+        } else if matches!(
+            drop_after_verify,
+            DropAt::NeverPassing | DropAt::FailsAfterCopy | DropAt::FailsWithStoreHeld
+        ) {
+            if drop_after_verify == DropAt::FailsWithStoreHeld {
+                super::HOLD_STORE_AFTER_COPY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert("drifted".to_string(), None);
+            }
+            let error = rt
+                .block_on(run("drifted"))
+                .map_or_else(|e| e, |()| anyhow::anyhow!("succeeded"));
+            super::HOLD_STORE_AFTER_COPY_FOR_TEST
+                .lock()
+                .unwrap()
+                .remove("drifted");
+            error
+        } else {
+            rt.block_on(run("drifted"))
+                .expect_err("the verify_after gate must fail the run")
+        };
+        let puts = harness.faults.count(rocky_core::fault_store::FaultOp::Put) - before;
+        harness.faults.clear();
+        let _authority = rt
+            .block_on(harness.download(&harness.pod_b))
+            .expect("pod B downloads the shared state");
+        let store = harness.open_store(&harness.pod_b);
+        let rows = store.list_policy_decisions().unwrap();
+        let run_landed = store.get_run("drifted").unwrap().is_some();
+        (format!("{error:#}"), rows, puts, run_landed)
+    }
+
+    /// Where `failed_verify_after_rows_on_pod_b` drops the drifted run.
+    #[cfg(feature = "duckdb")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DropAt {
+        Never,
+        /// After the `verify_after` gate, before the terminal upload.
+        AfterGate,
+        /// Inside the terminal upload.
+        InUpload,
+        /// Inside the publish that follows a failed run's lost terminal upload.
+        InPublish,
+        /// No drop, and no `verify_after` check: the run succeeds.
+        NeverPassing,
+        /// With no `verify_after` check, inside the publish that follows an
+        /// upload `on_upload_failure = "skip"` swallowed.
+        InPassingPublish,
+        /// No drop: the run is cancelled at its table copy.
+        Cancelled,
+        /// A cancelled run with no gate rows.
+        CancelledUngated,
+        /// No drop: a hard error after the copy loop abandons the session.
+        FailsAfterCopy,
+        /// No drop: a writer still holds the state file after the copy loop,
+        /// so the run fails and cannot open it.
+        FailsWithStoreHeld,
+        /// A cancelled run, dropped inside the publish that follows its lost
+        /// interrupt checkpoint.
+        InCancelledPublish,
+        /// After the copy loop and checks, before the `verify_after` gate.
+        BeforeGate,
+        /// The same, with no gate rows.
+        BeforeGateUngated,
+        /// Mid-copy: the drifted table is copied and a second one stalls.
+        MidCopy,
+    }
+
+    /// The plain apply row and the failed `verify_after` row of the drifted
+    /// run. A budget burn needs both.
+    #[cfg(feature = "duckdb")]
+    fn assert_budget_pair(rows: &[rocky_core::state::PolicyDecisionRecord]) {
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && r.verify_after.is_empty()
+                && r.auto_apply.as_ref().is_some_and(|a| a.applied)),
+            "no plain apply row: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && !r.verify_after.is_empty()
+                && r.effect == rocky_core::config::PolicyEffect::Deny),
+            "no failed verify_after row: {rows:?}"
+        );
+    }
+
+    /// Fail the terminal upload, and only it, of a failed `verify_after` run
+    /// whose `[state]` block carries `state_extra`.
+    #[cfg(feature = "duckdb")]
+    fn assert_failed_terminal_upload_publishes_the_budget_pair(state_extra: &str) {
+        // The terminal upload is the last put of a run with no fault.
+        let (_, rows, puts) = failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |_| {});
+        assert_budget_pair(&rows);
+        let (error, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+            });
+        assert!(error.contains("verify_after gate FAILED"), "{error}");
+        assert_budget_pair(&rows);
+    }
+
+    /// #2943: a failed `verify_after` run whose terminal upload fails still
+    /// publishes the custody rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_verify_after_run_whose_terminal_upload_fails_publishes_its_custody_rows() {
+        assert_failed_terminal_upload_publishes_the_budget_pair("on_upload_failure = \"fail\"");
+    }
+
+    /// #2943: the default `on_upload_failure = "skip"` must not swallow that
+    /// upload and drop the custody rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_verify_after_run_under_skip_still_publishes_its_custody_rows() {
+        assert_failed_terminal_upload_publishes_the_budget_pair("");
+    }
+
+    /// #2985: a `--watch` drop after the `verify_after` gate wrote its custody
+    /// rows, and before the terminal upload, must not lose them when the
+    /// settle upload fails.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_dropped_watch_run_after_a_failed_verify_after_publishes_its_custody_rows() {
+        for (mode, settles) in [("skip", true), ("fail", false)] {
+            let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
+                &format!("on_upload_failure = \"{mode}\""),
+                DropAt::AfterGate,
+                |_| {},
+            );
+            assert_eq!(settled == "settled", settles, "{mode}: {settled}");
+            assert_budget_pair(&rows);
+        }
+    }
+
+    /// #2996: a `--watch` drop before the `verify_after` gate must not lose the
+    /// drift custody rows the copy already filed when the settle upload fails.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_before_its_gate_publishes_its_apply_row() {
+        for drop_at in [DropAt::BeforeGate, DropAt::BeforeGateUngated] {
+            for (mode, settles) in [("skip", true), ("fail", false)] {
+                let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
+                    &format!("on_upload_failure = \"{mode}\""),
+                    drop_at,
+                    |_| {},
+                );
+                assert_eq!(settled == "settled", settles, "{mode}: {settled}");
+                assert_apply_row(&rows);
+            }
+        }
+    }
+
+    /// #2996: the same for a drop in the middle of the copy loop.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_mid_copy_publishes_its_apply_row() {
+        let (settled, rows, _) = failed_verify_after_rows_on_pod_b(
+            "on_upload_failure = \"skip\"",
+            DropAt::MidCopy,
+            |_| {},
+        );
+        assert_eq!(settled, "settled");
+        assert_apply_row(&rows);
+    }
+
+    /// The plain apply row of the drifted run.
+    #[cfg(feature = "duckdb")]
+    fn assert_apply_row(rows: &[rocky_core::state::PolicyDecisionRecord]) {
+        assert!(
+            rows.iter().any(|r| r.plan_id == "autoapply:drifted"
+                && r.auto_apply.as_ref().is_some_and(|a| a.applied)),
+            "no plain apply row: {rows:?}"
+        );
+    }
+
+    /// #2991: a run that passes publishes its drift custody row too when its
+    /// terminal upload fails, under either `on_upload_failure`.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_passing_run_whose_terminal_upload_fails_publishes_its_apply_row() {
+        for (mode, succeeds) in [("skip", true), ("fail", false)] {
+            let state_extra = format!("on_upload_failure = \"{mode}\"");
+            let (_, _, puts) =
+                failed_verify_after_rows_on_pod_b(&state_extra, DropAt::NeverPassing, |_| {});
+            let (result, rows, _) =
+                failed_verify_after_rows_on_pod_b(&state_extra, DropAt::NeverPassing, |harness| {
+                    let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                    harness.faults.arm(
+                        rocky_core::fault_store::FaultOp::Put,
+                        rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                    );
+                });
+            assert_eq!(result == "succeeded", succeeds, "{mode}: {result}");
+            assert_apply_row(&rows);
+        }
+    }
+
+    /// #2985: a `--watch` drop inside the terminal upload must hand the
+    /// session over, and one inside the publish that follows a lost upload
+    /// must hand the rows over.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_watch_run_dropped_inside_its_upload_or_publish_keeps_its_custody_rows() {
+        let state_extra = "on_upload_failure = \"skip\"";
+        let (_, _, puts) = failed_verify_after_rows_on_pod_b(state_extra, DropAt::Never, |_| {});
+        // The terminal upload is the last put of a run with no fault.
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InUpload, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.hang_nth_put(seeded + puts);
+            });
+        // A failed `verify_after` run uploads durably, whatever the mode.
+        assert!(settled.contains("injected fault"), "{settled}");
+        assert_budget_pair(&rows);
+        // Fail the terminal upload; the publish's put is the next one.
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert_budget_pair(&rows);
+        // The same on a run that carries on after the lost upload.
+        let (_, _, puts) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::NeverPassing, |_| {});
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InPassingPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert_apply_row(&rows);
+        // And inside the error exit's publish, under `fail` (#2991).
+        let state_extra = "on_upload_failure = \"fail\"";
+        let (_, _, puts) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::NeverPassing, |_| {});
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InPassingPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNth(seeded + puts),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert_apply_row(&rows);
+    }
+
+    /// #2985: a cancelled run whose interrupt checkpoint did not land still
+    /// owes its gate rows when `--watch` drops it in the publish after it.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_cancelled_watch_run_dropped_in_its_publish_keeps_its_gate_rows() {
+        let state_extra = "on_upload_failure = \"skip\"";
+        let (_, _, puts) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::Cancelled, |_| {});
+        let (settled, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::InCancelledPublish, |harness| {
+                let seeded = harness.faults.count(rocky_core::fault_store::FaultOp::Put);
+                // The checkpoints before the copy carry the rows too, so fail
+                // every put up to the interrupt checkpoint, the last one of a
+                // cancelled run.
+                harness.faults.arm(
+                    rocky_core::fault_store::FaultOp::Put,
+                    rocky_core::fault_store::FaultMode::FailNext(u32::try_from(puts).unwrap()),
+                );
+                harness.faults.hang_nth_put(seeded + puts + 1);
+            });
+        assert_eq!(settled, "settled");
+        assert_allow_row(&rows, "drifted");
+        assert_apply_row(&rows);
+    }
+
+    /// #2994: a cancelled run whose interrupt checkpoint did not land
+    /// publishes its drift custody row, with or without gate rows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_cancelled_run_whose_checkpoint_fails_publishes_its_apply_row() {
+        let state_extra = "on_upload_failure = \"skip\"";
+        for drop_at in [DropAt::Cancelled, DropAt::CancelledUngated] {
+            let (_, _, puts, landed) =
+                failed_verify_after_run_on_pod_b(state_extra, drop_at, |_| {});
+            assert!(landed, "a checkpoint with no fault lands the run record");
+            let (result, rows, _, landed) =
+                failed_verify_after_run_on_pod_b(state_extra, drop_at, |harness| {
+                    // Every put up to the interrupt checkpoint, the last one.
+                    harness.faults.arm(
+                        rocky_core::fault_store::FaultOp::Put,
+                        rocky_core::fault_store::FaultMode::FailNext(u32::try_from(puts).unwrap()),
+                    );
+                });
+            assert!(
+                result.contains("run was interrupted by a shutdown signal"),
+                "{result}"
+            );
+            assert!(!landed, "the checkpoint must not land");
+            assert_apply_row(&rows);
+        }
+    }
+
+    /// #2994: a run that fails after the drift auto-apply and abandons its
+    /// session publishes its custody row.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_run_that_abandons_after_a_drift_auto_apply_publishes_its_apply_row() {
+        let state_extra = "on_upload_failure = \"skip\"";
+        let (result, rows, _) =
+            failed_verify_after_rows_on_pod_b(state_extra, DropAt::FailsAfterCopy, |_| {});
+        assert!(
+            result.contains("injected failure after the copy loop"),
+            "{result}"
+        );
+        assert_apply_row(&rows);
+    }
+
+    /// #3000: a run that fails while a writer still holds the state file
+    /// publishes its apply row from the in-memory log.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_failed_run_with_a_held_state_file_publishes_its_apply_row() {
+        for mode in ["skip", "fail"] {
+            let (result, rows, _) = failed_verify_after_rows_on_pod_b(
+                &format!("on_upload_failure = \"{mode}\""),
+                DropAt::FailsWithStoreHeld,
+                |_| {},
+            );
+            assert!(
+                result.contains("state store is still shared"),
+                "{mode}: {result}"
+            );
+            assert_apply_row(&rows);
+        }
+    }
+
+    /// #2985: a run that exits holding its session still owes its gate rows
+    /// when `--watch` drops it in the publish that follows.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_refused_watch_run_dropped_in_its_publish_keeps_its_deny_row() {
+        // The publish is the last put of the refused run.
+        let (_, _, puts) = refused_replication_run_on_pod_a(false, None);
+        let (settled, rows, _) = refused_replication_run_on_pod_a(false, Some(puts));
+        assert_eq!(settled, "settled");
+        assert!(
+            rows.iter().any(|r| r.plan_id == "run:refused-direct"
+                && r.effect == rocky_core::config::PolicyEffect::Deny),
+            "rows: {rows:?}"
+        );
     }
 
     #[cfg(feature = "duckdb")]

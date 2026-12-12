@@ -20,13 +20,14 @@ use rocky_compiler::compile::CompileResult;
 use rocky_compiler::semantic::SemanticGraph;
 use rocky_core::ci_diff::{ColumnChangeType, ColumnDiff, DiffResult, DiffSummary};
 
-use super::ci_diff::{CiDiffMode, compute_ci_diff};
+use super::ci_diff::{CiDiffMode, SeedRead, compute_ci_diff_seeded};
 use crate::output::{
     ConsumerImpactStatus, LineageColumnChange, LineageConsumerImpact, LineageDiffOutput,
     LineageDiffResult, LineageQualifiedColumn, print_json,
 };
 
 /// Execute `rocky lineage-diff`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_lineage_diff(
     config_path: &Path,
     state_path: &Path,
@@ -35,8 +36,9 @@ pub fn run_lineage_diff(
     output_json: bool,
     cache_ttl_override: Option<u64>,
     mode: CiDiffMode,
+    seed_read: SeedRead,
 ) -> Result<()> {
-    let data = compute_ci_diff(
+    let data = compute_ci_diff_seeded(
         config_path,
         state_path,
         base_ref,
@@ -44,6 +46,8 @@ pub fn run_lineage_diff(
         cache_ttl_override,
         mode,
         true,
+        seed_read,
+        None,
     )?;
 
     let output = lineage_diff_output(base_ref, data);

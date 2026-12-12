@@ -197,13 +197,15 @@ pub(crate) async fn run_apply_core_in(
     // `Allow` / `NotConfigured` included), so no gate outcome can bypass it.
     enforce_spec_digest_expectation(&plan, plan_id, expect_spec_digest)?;
 
+    // Every arm is boxed. A debug build gives this future's poll a stack slot
+    // for each inline child, which overflows a 2 MiB thread (#2996).
     match plan.kind {
         PlanKind::Compact => {
             // Delegate to the compact apply path. It emits its own output
             // directly; we don't need to re-wrap it for compat. The apply-time
             // principal + state path are threaded so the sink gates under
             // `PolicyCapability::Apply` exactly like the sibling kinds.
-            run_compact_apply_in(
+            Box::pin(run_compact_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -211,7 +213,7 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
@@ -232,7 +234,7 @@ pub(crate) async fn run_apply_core_in(
             }
             // Delegate to the archive apply path (destructive: DELETE + VACUUM),
             // gated at the sink under `PolicyCapability::Apply`.
-            run_archive_apply_in(
+            Box::pin(run_archive_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -240,12 +242,12 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
         PlanKind::Run => {
-            run_apply_run_plan(
+            Box::pin(run_apply_run_plan(
                 root,
                 config_path,
                 plan_id,
@@ -254,11 +256,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Replication => {
-            run_apply_replication_plan(
+            Box::pin(run_apply_replication_plan(
                 root,
                 config_path,
                 plan_id,
@@ -266,10 +268,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Promote => run_apply_promote_plan(
+        PlanKind::Promote => Box::pin(run_apply_promote_plan(
             root,
             config_path,
             plan_id,
@@ -277,11 +279,11 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
         PlanKind::AiAuthored => {
-            run_apply_ai_authored_plan(
+            Box::pin(run_apply_ai_authored_plan(
                 root,
                 config_path,
                 plan_id,
@@ -290,11 +292,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Backfill => {
-            run_apply_backfill_plan(
+            Box::pin(run_apply_backfill_plan(
                 root,
                 config_path,
                 plan_id,
@@ -302,10 +304,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Gc => super::gc::run_gc_apply_in(
+        PlanKind::Gc => Box::pin(super::gc::run_gc_apply_in(
             root,
             config_path,
             plan_id,
@@ -313,10 +315,10 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
-        PlanKind::Restore => super::restore::run_restore_apply_in(
+        PlanKind::Restore => Box::pin(super::restore::run_restore_apply_in(
             root,
             config_path,
             plan_id,
@@ -324,7 +326,7 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
     }
@@ -689,7 +691,7 @@ async fn run_apply_run_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -701,7 +703,7 @@ async fn run_apply_run_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
@@ -1349,7 +1351,7 @@ async fn execute_run_plan(
     // For Phase 2, `run` emits its output directly and we emit the
     // ApplyOutput envelope *after* on a best-effort basis. A future phase
     // can capture run's output to embed it in `ApplyOutput.result`.
-    crate::commands::run::run(
+    Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: `run` executes the SAME snapshot the apply gate
         // verified — no internal re-load a timed swap could redirect (#1120).
@@ -1388,7 +1390,7 @@ async fn execute_run_plan(
         false,
         None, // #1460: not a replication plan
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply run plan '{plan_id}' failed"))
 
@@ -1904,19 +1906,42 @@ where
         ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
         + Send,
 {
-    rocky_core::state_sync::LedgerSeamSession::new(
+    commit_ledger_seam(
         &cfg.state,
-        state_path,
         cfg.cache.schemas.replicate,
+        state_path,
+        context_label,
+        attempt,
     )
-    .execute(attempt)
     .await
-    .with_context(|| {
-        format!(
-            "failed to commit {context_label} to the shared remote `[state]` ledger \
+}
+
+/// [`commit_remote_ledger_seam`] for a caller that holds only the `[state]`
+/// settings, not the whole config.
+async fn commit_ledger_seam<T, F>(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    context_label: &str,
+    attempt: F,
+) -> Result<T>
+where
+    T: Send,
+    F: for<'a> FnMut(
+            &'a StateStore,
+            Option<&'a rocky_core::object_store::Generation>,
+        ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
+        + Send,
+{
+    rocky_core::state_sync::LedgerSeamSession::new(state, state_path, replicate_schema_cache)
+        .execute(attempt)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to commit {context_label} to the shared remote `[state]` ledger \
              (fail-closed)"
-        )
-    })
+            )
+        })
 }
 
 /// Finding 3 (pre-run half), migrated to the ledger seam (#1242): make this
@@ -2116,7 +2141,8 @@ pub async fn evaluate_apply_policy_durable(
                 );
                 // After the verdict, never before: a worker row is published
                 // but cannot feed the decision it rides on.
-                carry_draft_rows(fresh_store, &carried).map_err(|e| seam_transition_error(&e))?;
+                carry_decision_rows(fresh_store, &carried)
+                    .map_err(|e| seam_transition_error(&e))?;
                 Ok(gate)
             })
         },
@@ -2142,6 +2168,158 @@ pub async fn evaluate_apply_policy_durable(
     }
 }
 
+/// Publish the decision rows of an in-run replication gate to the remote
+/// `[state]` ledger (#2622, #2833).
+///
+/// The in-run gate records into the ledger `run` holds, and a run that exits
+/// early (a refusal, or a later error after an allow) abandons its state
+/// session without an upload. The next download would then
+/// drop the rows. This publishes ONLY those rows through the ledger seam, so
+/// nothing else from the run's local file reaches the remote. The rows
+/// are written verbatim: the gate is not re-evaluated, because the run was
+/// already decided on these verdicts.
+///
+/// No-op for the Local backend or an empty `rows`. `suppressed` is the run
+/// session's upload suppression; a suppressed session publishes nothing.
+///
+/// Best effort: the caller's error is the one that surfaces, so every
+/// failure here is logged at `error`. Call it only after the run dropped its
+/// state store and consumed its session: the seam replaces the local file.
+pub(crate) async fn publish_gate_rows(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+) {
+    let Some(cfg) = remote_ledger_config(Some(cfg)) else {
+        return;
+    };
+    publish_rows(
+        &cfg.state,
+        cfg.cache.schemas.replicate,
+        state_path,
+        rows,
+        suppressed,
+    )
+    .await;
+}
+
+/// The body of [`publish_gate_rows`], for a remote `[state]` backend.
+async fn publish_rows(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+) {
+    let Some(plan_id) = rows.first().map(|r| r.plan_id.clone()) else {
+        return;
+    };
+    let count = rows.len();
+    if let Some(reason) = suppressed {
+        tracing::error!(
+            target: "rocky::policy",
+            plan_id,
+            rows = count,
+            reason,
+            "policy decision rows of a run that exited without uploading them were not published to the remote state: this \
+             run's state upload is suppressed. The next state download drops them"
+        );
+        return;
+    }
+    let seam_rows = rows.clone();
+    let result = commit_ledger_seam(
+        state,
+        replicate_schema_cache,
+        state_path,
+        "the run's policy decision",
+        move |fresh_store, _fresh_base| {
+            let rows = seam_rows.clone();
+            Box::pin(async move {
+                carry_decision_rows(fresh_store, &rows).map_err(|e| seam_transition_error(&e))
+            })
+        },
+    )
+    .await;
+    let Err(e) = result else {
+        return;
+    };
+    tracing::error!(
+        target: "rocky::policy",
+        plan_id,
+        rows = count,
+        error = %format!("{e:#}"),
+        "policy decision rows of a run that exited without uploading them were not published to the remote state. The next \
+         state download drops them"
+    );
+    // A failed seam leaves the remote copy in the local file, without these
+    // rows. Write them back so local reads still list the refusal. A missing
+    // file is a quarantine (the restore failed too): do not create one, or the
+    // next run could take an almost empty store for its state.
+    if state_path.exists()
+        && let Err(restore) = restore_carried_draft_rows(state_path, &rows)
+    {
+        tracing::error!(
+            target: "rocky::policy",
+            plan_id,
+            error = %format!("{restore:#}"),
+            "could not write the run's policy decision rows back to the local state file"
+        );
+    }
+}
+
+/// [`publish_gate_rows`] for a run that carries on: one whose terminal upload
+/// failed and was swallowed by `on_upload_failure = "skip"` (#2942).
+///
+/// The seam replaces the file it works on with the remote copy. Here it works
+/// on a scratch file, so the run's local state stays as the run left it.
+pub(crate) async fn publish_gate_rows_from_scratch(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    publish_rows_from_scratch(&cfg.state, cfg.cache.schemas.replicate, state_path, rows).await;
+}
+
+/// The body of [`publish_gate_rows_from_scratch`], for a remote `[state]`
+/// backend. A `--watch` dropped-session settle calls it too (#2976).
+pub(crate) async fn publish_rows_from_scratch(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    // The remote key comes from the file name and from whether the parent is
+    // the namespace directory, so the scratch path keeps both.
+    let scratch = tempfile::tempdir().and_then(|dir| {
+        let namespace_dir = rocky_core::state::STATE_NAMESPACE_DIR;
+        let mut parent = dir.path().to_path_buf();
+        if state_path.parent().and_then(Path::file_name) == Some(namespace_dir.as_ref()) {
+            parent.push(namespace_dir);
+            std::fs::create_dir(&parent)?;
+        }
+        let name = state_path.file_name().unwrap_or("state.redb".as_ref());
+        let path = parent.join(name);
+        Ok((dir, path))
+    });
+    match scratch {
+        Ok((_dir, path)) => publish_rows(state, replicate_schema_cache, &path, rows, None).await,
+        Err(e) => tracing::error!(
+            target: "rocky::policy",
+            rows = rows.len(),
+            error = %e,
+            "policy decision rows were not published to the remote state: no scratch \
+             directory. The next state download drops them"
+        ),
+    }
+}
+
 /// Write the carried draft rows back into the local state file after a
 /// failed seam (#2282).
 ///
@@ -2161,7 +2339,7 @@ fn restore_carried_draft_rows(state_path: &Path, carried: &[PolicyDecisionRecord
             state_path.display()
         )
     })?;
-    carry_draft_rows(&store, carried)
+    carry_decision_rows(&store, carried)
 }
 
 /// The sidecar file beside the local state file that holds the carried draft
@@ -2346,17 +2524,17 @@ pub(crate) fn local_draft_rows_to_carry(
     Ok(carried)
 }
 
-/// Write `carried` draft rows into `store`, skipping any whose ledger key
+/// Write `carried` decision rows into `store`, skipping any whose ledger key
 /// (timestamp, plan id, model) the store already holds: a carried row never
 /// replaces a row that is already there.
-fn carry_draft_rows(store: &StateStore, carried: &[PolicyDecisionRecord]) -> Result<()> {
+fn carry_decision_rows(store: &StateStore, carried: &[PolicyDecisionRecord]) -> Result<()> {
     if carried.is_empty() {
         return Ok(());
     }
     let existing: std::collections::HashSet<(chrono::DateTime<chrono::Utc>, String, String)> =
         store
             .list_policy_decisions()
-            .context("failed to list the fresh ledger before carrying draft rows")?
+            .context("failed to list the fresh ledger before carrying decision rows")?
             .into_iter()
             .map(|d| (d.timestamp, d.plan_id, d.model))
             .collect();
@@ -2366,7 +2544,7 @@ fn carry_draft_rows(store: &StateStore, carried: &[PolicyDecisionRecord]) -> Res
         }
         store
             .record_policy_decision(row)
-            .context("failed to carry a worker draft decision into the shared ledger")?;
+            .context("failed to carry a policy decision into the ledger")?;
     }
     Ok(())
 }
@@ -3042,6 +3220,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
     ledger: &StateStore,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     subjects: GateSubjects<'_>,
+    recorded: &mut Vec<PolicyDecisionRecord>,
 ) -> PolicyGate {
     // Finding 1: takes the SAME `[policy]` snapshot `run` already holds (its L1212
     // `rocky_cfg`), not a reload — the in-run replication gate must evaluate the
@@ -3070,8 +3249,9 @@ pub(crate) fn evaluate_apply_policy_with_store(
         &prior_decisions,
         marker_freezes,
         snapshot_unreadable,
-        |record| {
-            if let Err(e) = ledger.record_policy_decision(record) {
+        |record| match ledger.record_policy_decision(record) {
+            Ok(()) => recorded.push(record.clone()),
+            Err(e) => {
                 write_failed.set(true);
                 warn!(
                     target: "rocky::policy",
@@ -4183,6 +4363,7 @@ impl GovernedRunContext<'_> {
         ledger: &StateStore,
         cfg: &rocky_core::config::RockyConfig,
         marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
+        gate_rows: &mut Vec<PolicyDecisionRecord>,
     ) -> Result<()> {
         if target_names.is_empty() {
             return Ok(());
@@ -4198,6 +4379,7 @@ impl GovernedRunContext<'_> {
         // every target matches by name / the default posture).
         let models_dir = resolve_confined_config_models_dir(self.config_path, Some(cfg))?;
         let models_glob = resolve_config_models_glob(self.config_path, Some(cfg));
+        let mut recorded = Vec::new();
         let gate = evaluate_apply_policy_with_store(
             cfg.policy.as_ref(),
             self.plan_id,
@@ -4211,8 +4393,13 @@ impl GovernedRunContext<'_> {
             ledger,
             marker_freezes,
             GateSubjects::ReplicationTargets,
+            &mut recorded,
         );
-        apply_policy_gate(self.root, self.plan_id, gate)?;
+        // Every verdict hands its rows back (#2833): an allowed run that fails
+        // early owes the ledger them as much as a refused one.
+        let verdict = apply_policy_gate(self.root, self.plan_id, gate);
+        gate_rows.append(&mut recorded);
+        verdict?;
 
         // Replication targets are discovered too late for the outer apply gate
         // to resolve their winning rules. Capture their verify-after names here,
@@ -5231,7 +5418,7 @@ async fn run_apply_ai_authored_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -5243,7 +5430,7 @@ async fn run_apply_ai_authored_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
@@ -6084,7 +6271,7 @@ async fn run_apply_replication_plan(
 
     let replication_shadow_config = replication_shadow_config(&replication_plan, state_path)?;
 
-    let termination = crate::commands::run::run(
+    let termination = Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: the SAME snapshot the drift check read (#1120).
         std::sync::Arc::clone(&loaded),
@@ -6127,7 +6314,7 @@ async fn run_apply_replication_plan(
         false,
         Some((plan_id, replication_plan.source_state_snapshot.as_slice())), // #1460
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply replication plan '{plan_id}' failed"));
     let termination = match termination {
@@ -11280,7 +11467,7 @@ schema = "s"
         let loaded_cfg = rocky_core::config::load_rocky_config(&config)?;
         let targets: BTreeSet<String> = ["orders".to_string()].into_iter().collect();
         // The verdict is the plane's business; this test is about the row.
-        let _ = ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[]);
+        let _ = ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut Vec::new());
 
         let rows = ledger.list_policy_decisions()?;
         let row = rows
@@ -11333,12 +11520,12 @@ effect = "deny"
         let loaded_cfg = rocky_core::config::load_rocky_config(&config)?;
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
         let err = ctx
-            .gate_replication_targets(&targets, &ledger, &loaded_cfg, &[])
+            .gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut Vec::new())
             .expect_err("an agent replication under a deny rule must be refused");
         assert!(err.to_string().contains("DENIES"), "got: {err}");
 
         // An empty target set is a no-op (nothing executes).
-        ctx.gate_replication_targets(&BTreeSet::new(), &ledger, &loaded_cfg, &[])
+        ctx.gate_replication_targets(&BTreeSet::new(), &ledger, &loaded_cfg, &[], &mut Vec::new())
             .expect("no targets ⇒ nothing to gate");
         Ok(())
     }
@@ -11386,7 +11573,7 @@ effect = "allow"
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
 
         // Through the held handle → reads fine → allow (no spurious deny).
-        ctx.gate_replication_targets(&targets, &held, &loaded_cfg, &[])
+        ctx.gate_replication_targets(&targets, &held, &loaded_cfg, &[], &mut Vec::new())
             .expect(
                 "the replication gate must read through the held handle and not spuriously deny \
                  under an `allow` rule",
@@ -11443,7 +11630,7 @@ effect = "allow"
         let loaded_cfg =
             rocky_core::config::load_rocky_config(&dir.path().join("rocky.toml")).unwrap();
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
-        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[])
+        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut Vec::new())
             .expect("no [policy] block ⇒ replication gate is a no-op");
         Ok(())
     }
@@ -11486,8 +11673,12 @@ verify_after = ["row_count"]
             replication_verify_after: Mutex::new(BTreeSet::new()),
         };
         let targets: BTreeSet<String> = ["raw_orders".to_string()].into_iter().collect();
-        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[])
+        // #2833: an allowed gate hands its `allow` row back to publish.
+        let mut recorded = Vec::new();
+        ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut recorded)
             .expect("an allowed replication target should proceed to its configured checks");
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].effect, PolicyEffect::Allow);
         assert_eq!(
             ctx.replication_verify_after()?,
             vec!["row_count".to_string()],
@@ -12680,7 +12871,8 @@ autonomy_budget = { failures = 3, window = "7d" }
             true,
             &rocky_core::config::PrincipalRef::unnamed(),
             true,
-        )?;
+        )
+        .await?;
         let plan_ids: Vec<String> = std::fs::read_dir(root.join(".rocky").join("plans"))?
             .filter_map(Result::ok)
             .filter_map(|e| {
@@ -15385,7 +15577,7 @@ mod ledger_seam_cas_tests {
 
     use chrono::{TimeZone, Utc};
     use rocky_core::config::{PolicyCapability, PolicyEffect, PolicyPrincipal};
-    use rocky_core::fault_store::PutKind;
+    use rocky_core::fault_store::{FaultMode, FaultOp, PutKind};
     use rocky_core::state::{PolicyDecisionRecord, StateStore};
     use rocky_core::test_harness::{CrossPodHarness, Pod};
 
@@ -15474,6 +15666,7 @@ autonomy_budget = { failures = 1, window = "7d" }
                 &rocky_ir::WatermarkState {
                     last_value: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
                     updated_at: Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -15651,6 +15844,171 @@ autonomy_budget = { failures = 1, window = "7d" }
         let remote = published(&harness).await;
         assert!(remote.get_watermark(WINNER_KEY).unwrap().is_some());
         assert!(rule_rows_for(&remote.list_policy_decisions().unwrap(), "plan-x").is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const NOT_PUBLISHED: &str = "were not published to the remote state";
+
+    /// Run the refused-gate publish from pod B, whose local file holds the
+    /// refused run's row and a watermark that never reached the remote.
+    /// Returns what it logged at `error`.
+    async fn publish_refusal(
+        cfg: &rocky_core::config::RockyConfig,
+        state_path: &Path,
+        suppressed: Option<&str>,
+    ) -> String {
+        let refused = row("run:refused", None, &[], PolicyEffect::Deny);
+        {
+            let store = StateStore::open(state_path).unwrap();
+            store.record_policy_decision(&refused).unwrap();
+            store
+                .set_watermark(
+                    "never_published",
+                    &rocky_ir::WatermarkState {
+                        last_value: Utc::now(),
+                        updated_at: Utc::now(),
+                        append_unconfirmed: false,
+                    },
+                )
+                .unwrap();
+        }
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        super::publish_gate_rows(cfg, state_path, vec![refused], suppressed).await;
+        drop(guard);
+        String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+    }
+
+    fn refused_rows_in(store: &StateStore) -> usize {
+        store
+            .list_policy_decisions()
+            .unwrap()
+            .iter()
+            .filter(|d| d.plan_id == "run:refused")
+            .count()
+    }
+
+    /// #2622, without compare-and-swap: only the decision row is published,
+    /// on top of what another pod uploaded since this run started. Uploading
+    /// the refused run's local file instead would erase that watermark.
+    #[tokio::test]
+    async fn refused_rows_are_published_without_undoing_another_pods_upload() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = CrossPodHarness::new_s3_like();
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = cas_config(root.path(), BUDGET_RULE);
+        cfg.state.concurrency_control = Some(rocky_core::config::ConcurrencyControl::Off);
+        publish_winner(&harness.pod_a, winner_watermark).await;
+
+        let log = publish_refusal(&cfg, &harness.pod_b.state_path, None).await;
+
+        assert!(!log.contains(NOT_PUBLISHED), "{log}");
+        let remote = published(&harness).await;
+        assert_eq!(refused_rows_in(&remote), 1);
+        assert!(remote.get_watermark(WINNER_KEY).unwrap().is_some());
+        assert!(remote.get_watermark("never_published").unwrap().is_none());
+    }
+
+    /// Under CAS a conflict replays the row on the new winner: one row.
+    #[tokio::test]
+    async fn refused_rows_replay_through_a_cas_conflict() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = CrossPodHarness::new_s3_like();
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cas_config(root.path(), BUDGET_RULE);
+        publish_winner(&harness.pod_a, winner_watermark).await;
+        harness.faults.arm_precondition_failures(state_key(), 2);
+
+        let log = publish_refusal(&cfg, &harness.pod_b.state_path, None).await;
+
+        assert!(!log.contains(NOT_PUBLISHED), "{log}");
+        let remote = published(&harness).await;
+        assert_eq!(refused_rows_in(&remote), 1);
+        assert!(remote.get_watermark(WINNER_KEY).unwrap().is_some());
+    }
+
+    /// Three conflicts: nothing is forced over the winner, the failure is
+    /// logged, and the row stays readable locally.
+    #[tokio::test]
+    async fn refused_rows_that_exhaust_cas_are_logged_and_stay_local() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = CrossPodHarness::new_s3_like();
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cas_config(root.path(), BUDGET_RULE);
+        publish_winner(&harness.pod_a, winner_watermark).await;
+        harness.faults.arm_precondition_failures(state_key(), 3);
+
+        let log = publish_refusal(&cfg, &harness.pod_b.state_path, None).await;
+
+        assert!(log.contains(NOT_PUBLISHED), "{log}");
+        assert_eq!(
+            refused_rows_in(&StateStore::open(&harness.pod_b.state_path).unwrap()),
+            1
+        );
+        let remote = published(&harness).await;
+        assert_eq!(refused_rows_in(&remote), 0);
+        assert!(remote.get_watermark(WINNER_KEY).unwrap().is_some());
+    }
+
+    /// A failed upload is logged, and the row stays readable locally.
+    #[tokio::test]
+    async fn refused_rows_with_a_failed_upload_are_logged_and_stay_local() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = CrossPodHarness::new_s3_like();
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cas_config(root.path(), BUDGET_RULE);
+        publish_winner(&harness.pod_a, winner_watermark).await;
+        harness.faults.arm(FaultOp::Put, FaultMode::FailAll);
+
+        let log = publish_refusal(&cfg, &harness.pod_b.state_path, None).await;
+
+        assert!(log.contains(NOT_PUBLISHED), "{log}");
+        assert_eq!(
+            refused_rows_in(&StateStore::open(&harness.pod_b.state_path).unwrap()),
+            1
+        );
+        harness.faults.clear();
+        assert_eq!(refused_rows_in(&published(&harness).await), 0);
+    }
+
+    /// A suppressed session publishes nothing, and says so.
+    #[tokio::test]
+    async fn a_suppressed_session_publishes_no_refused_rows_and_logs_it() {
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let harness = CrossPodHarness::new_s3_like();
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cas_config(root.path(), BUDGET_RULE);
+        publish_winner(&harness.pod_a, winner_watermark).await;
+        let puts = harness.faults.count(FaultOp::Put);
+
+        let log = publish_refusal(
+            &cfg,
+            &harness.pod_b.state_path,
+            Some("indeterminate download"),
+        )
+        .await;
+
+        assert!(log.contains(NOT_PUBLISHED), "{log}");
+        assert!(log.contains("indeterminate download"), "{log}");
+        assert_eq!(harness.faults.count(FaultOp::Put), puts);
     }
 
     fn custody_record() -> PolicyDecisionRecord {

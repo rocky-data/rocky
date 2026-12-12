@@ -26,6 +26,11 @@ import {
 import markUrl from "./assets/rocky-logo.svg";
 import { EmptyState, StatusCard } from "./components";
 import { EstateScreen } from "./estate/EstateScreen";
+import { CatalogScreen } from "./data/CatalogScreen";
+import { QualityScreen } from "./data/QualityScreen";
+import { RunsScreen } from "./data/RunsScreen";
+import { SchedulerScreen } from "./scheduler/SchedulerScreen";
+import { SettingsScreen } from "./settings/SettingsScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { ReviewScreen } from "./review/ReviewScreen";
 import { laneFromPath, navigateTo, usePathname, type Lane } from "./router";
@@ -323,11 +328,21 @@ function LaneScreen({
   estate,
   review,
   governor,
+  catalog,
+  runs,
+  quality,
+  settings,
+  scheduler,
 }: {
   lane: Lane;
   estate: ReactNode;
   review: ReactNode;
   governor: ReactNode;
+  catalog: ReactNode;
+  runs: ReactNode;
+  quality: ReactNode;
+  settings: ReactNode;
+  scheduler: ReactNode;
 }) {
   switch (lane) {
     case "estate":
@@ -336,6 +351,16 @@ function LaneScreen({
       return <>{review}</>;
     case "governor":
       return <>{governor}</>;
+    case "catalog":
+      return <>{catalog}</>;
+    case "runs":
+      return <>{runs}</>;
+    case "quality":
+      return <>{quality}</>;
+    case "settings":
+      return <>{settings}</>;
+    case "scheduler":
+      return <>{scheduler}</>;
   }
 }
 
@@ -367,7 +392,7 @@ function Wordmark({ className }: { className: string }) {
 }
 
 /**
- * The eleven areas. A link for an area with a screen; for one without, its
+ * The thirteen areas. A link for an area with a screen; for one without, its
  * name and the reason as plain text — not a link, not in the tab order, and
  * marked disabled for assistive technology.
  */
@@ -451,9 +476,9 @@ function AreaLink({
 }
 
 /**
- * The eleven areas: first the five that open a screen, then the six that do
+ * The thirteen areas: first the nine that open a screen, then the four that do
  * not, folded under one "No page yet" disclosure (`NOT_YET_HEADING`). Six disabled rows with a
- * sentence each filled half the rail and pushed the five real areas into a
+ * sentence each once filled half the rail and pushed the five real areas into a
  * minority of it; folded, they cost one row, and each reason is one click
  * away. A disabled entry is not a link — no tab stop — and says so to
  * assistive technology. The disclosure is a native `<details>`: keyboard and
@@ -609,6 +634,11 @@ export function App({
   estate,
   review,
   governor,
+  catalog,
+  runs,
+  quality,
+  settings,
+  scheduler,
   fetchMeta = fetchMetaFromEngine,
   fetchWaiting = fetchWaitingFromEngine,
   jobClient = defaultJobClient,
@@ -617,6 +647,11 @@ export function App({
   estate?: ReactNode;
   review?: ReactNode;
   governor?: ReactNode;
+  catalog?: ReactNode;
+  runs?: ReactNode;
+  quality?: ReactNode;
+  settings?: ReactNode;
+  scheduler?: ReactNode;
   fetchMeta?: () => Promise<MetaOutput>;
   /** The sidebar's waiting count. Tests hand in a fake. */
   fetchWaiting?: () => Promise<Waiting>;
@@ -729,6 +764,11 @@ export function App({
                 estate={estate ?? <EstateScreen />}
                 review={review ?? <ReviewScreen />}
                 governor={governor ?? <GovernorScreen />}
+                catalog={catalog ?? <CatalogScreen />}
+                runs={runs ?? <RunsScreen />}
+                quality={quality ?? <QualityScreen />}
+                settings={settings ?? <SettingsScreen />}
+                scheduler={scheduler ?? <SchedulerScreen />}
               />
             )}
           </div>

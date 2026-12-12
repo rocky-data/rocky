@@ -13,6 +13,7 @@ import {
   type Waiting,
 } from "./App";
 import { AREAS, NOT_YET_HEADING, areaFromPath } from "./areas";
+import { EstateScreen, defaultLoaders } from "./estate/EstateScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { OPERATOR_MODE_LABEL, READ_ONLY_REASON } from "./operator";
 import type { JobListClient } from "./jobs/store";
@@ -185,6 +186,10 @@ describe("App", () => {
     estate: <span>estate slot</span>,
     review: <span>review slot</span>,
     governor: <span>governor slot</span>,
+    catalog: <span>catalog slot</span>,
+    runs: <span>runs slot</span>,
+    quality: <span>quality slot</span>,
+    scheduler: <span>scheduler slot</span>,
   };
 
   /**
@@ -226,29 +231,35 @@ describe("App", () => {
     }
   });
 
-  it("renders the eleven areas: five links, six disabled with their reasons", () => {
+  it("renders the thirteen areas: ten links, three disabled with their reasons", () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
     const nav = liveAreasNav();
-    // Five that open a screen, then the six that do not, folded under one
+    // Ten that open a screen, then the three that do not, folded under one
     // disclosure. Queried as its own element, not as page text, so the test
     // fails if the summary goes and only a reason still names it.
     const later = within(nav).getByText(NOT_YET_HEADING, { selector: "span" }).closest("summary");
     expect(later).not.toBeNull();
-    // Folded by default: the five real areas own the rail.
+    // Folded by default: the ten real areas own the rail.
     expect(later?.closest("details")).not.toHaveAttribute("open");
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Inbox",
       "Changes",
       "Project",
+      "Catalog",
+      "Runs",
+      "Scheduler",
+      "Quality",
       "Data products",
       "Oversight",
+      "Policies",
+      "Settings",
     ]);
     const disabled = nav.querySelectorAll('[aria-disabled="true"]');
-    expect(disabled).toHaveLength(6);
+    expect(disabled).toHaveLength(2);
     // Not a link, so not in the tab order; its reason is on the page.
     for (const entry of disabled) expect(entry.closest("a")).toBeNull();
-    expect(within(nav).getByText("No page of its own yet. The runs table is on Project.")).toBeInTheDocument();
+    expect(within(nav).getByText("No page yet. Agent activity is on Oversight.")).toBeInTheDocument();
     expect(screen.getByText("engine slot")).toBeInTheDocument();
   });
 
@@ -265,19 +276,18 @@ describe("App", () => {
       });
     }
 
-    it("groups the links as Work, Data and Govern, in that order", () => {
+    it("groups the links as Work, Data, Govern and System, in that order", () => {
       window.history.pushState(null, "", "/ui/estate");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const found = groups();
       expect(found.map(({ heading, links }) => [heading, links])).toEqual([
         ["Work", ["Inbox", "Changes"]],
-        ["Data", ["Project", "Data products"]],
-        ["Govern", ["Oversight"]],
+        ["Data", ["Project", "Catalog", "Runs", "Scheduler", "Quality", "Data products"]],
+        ["Govern", ["Oversight", "Policies"]],
+        ["System", ["Settings"]],
       ]);
       // Each list is named by its own heading.
       for (const group of found) expect(group.list).toBeTruthy();
-      // No Settings group: it has no screen, so no link.
-      expect(within(liveAreasNav()).queryByRole("link", { name: "Settings" })).toBeNull();
     });
 
     it("links only to routes that exist", () => {
@@ -290,8 +300,14 @@ describe("App", () => {
         "/ui/governor/brief",
         "/ui/review",
         "/ui/estate",
+        "/ui/catalog",
+        "/ui/runs",
+        "/ui/scheduler",
+        "/ui/quality",
         "/ui/governor/products",
         "/ui/governor/scorecard",
+        "/ui/governor/policies",
+        "/ui/settings",
       ]);
       for (const href of hrefs) {
         const area = AREAS.find((entry) => entry.kind === "link" && entry.href === href);
@@ -311,6 +327,23 @@ describe("App", () => {
           [...liveAreasNav().querySelectorAll("h2")].find((h) => h.textContent === "Work")?.id ?? "",
         )?.nextElementSibling,
       );
+    });
+
+    it.each([
+      ["/ui/catalog", "Catalog", "catalog slot"],
+      ["/ui/runs", "Runs", "runs slot"],
+    ])("opens %s as the %s area", (path, name, slot) => {
+      window.history.pushState(null, "", path);
+      render(<App fetchMeta={readyMeta} {...slots} />);
+      expect(screen.getByText(slot)).toBeInTheDocument();
+      expect(areas().getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+    });
+
+    it("marks Quality as the current section, not the page: its tab is the page", () => {
+      window.history.pushState(null, "", "/ui/quality/freshness");
+      render(<App fetchMeta={readyMeta} {...slots} />);
+      expect(screen.getByText("quality slot")).toBeInTheDocument();
+      expect(areas().getByRole("link", { name: "Quality" })).toHaveAttribute("aria-current", "true");
     });
 
     it("keeps each badge on its link inside the grouped lists", async () => {
@@ -495,7 +528,7 @@ describe("App", () => {
     ["/ui/governor/audit/revenue%20daily", "Oversight", "true", "governor slot"],
     ["/ui/governor/products/revenue%20daily", "Data products", "page", "governor slot"],
     ["/ui/review/plan-1", "Changes", "page", "review slot"],
-    ["/ui/nope", "Project", "page", "estate slot"],
+    ["/ui/nope", "Project", "true", "estate slot"],
   ])("deep-links %s under %s", (path, area, mark, slot) => {
     window.history.pushState(null, "", path);
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -509,7 +542,6 @@ describe("App", () => {
     ["/ui/governor/custody/freeze%3Aglobal", "Trace"],
     ["/ui/governor/audit", "Audit log"],
     ["/ui/governor/products", "Data products"],
-    ["/ui/estate", "Project"],
   ])("marks exactly one current page on the whole page at %s", (path, page) => {
     // The real governor tab bar, not a slot: the defect this pins was a tab
     // and a sidebar entry both claiming the page, which a slot cannot show.
@@ -528,6 +560,33 @@ describe("App", () => {
     expect([...pages].map((node) => node.textContent)).toEqual([page]);
   });
 
+  it.each([
+    ["/ui/estate", "Overview"],
+    ["/ui/estate/problems", "Problems"],
+    ["/ui/estate/maintenance", "Maintenance"],
+    ["/ui/nope/problems", "Overview"],
+  ])("marks exactly one current page on the real Project screen at %s", (path, page) => {
+    // The real Project screen, not a stub: its own tab bar and the sidebar
+    // entry must not both claim the page.
+    window.history.pushState(null, "", path);
+    const down = () => Promise.reject(new Error("offline"));
+    const estate = (
+      <EstateScreen
+        loaders={{ ...defaultLoaders, project: down, dag: down, models: down, runs: down, spool: down }}
+        refreshMs={0}
+        loadCompile={down}
+        loadLint={down}
+        loadRetention={down}
+        loadRetentionDrift={down}
+        loadGc={down}
+      />
+    );
+    render(<App fetchMeta={readyMeta} {...slots} estate={estate} />);
+    const pages = document.querySelectorAll('[aria-current="page"]');
+    expect([...pages].map((node) => node.textContent)).toEqual([page]);
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
+  });
+
   it("follows Back and Forward", async () => {
     window.history.pushState(null, "", "/ui/estate");
     render(<App fetchMeta={readyMeta} {...slots} />);
@@ -538,7 +597,8 @@ describe("App", () => {
       window.history.back();
     });
     await waitFor(() => expect(screen.getByText("estate slot")).toBeInTheDocument());
-    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "page");
+    // Project has tabs, so its sidebar entry is the current section.
+    expect(areas().getByRole("link", { name: "Project" })).toHaveAttribute("aria-current", "true");
   });
 
   describe("the drawer below the breakpoint", () => {
@@ -564,7 +624,7 @@ describe("App", () => {
     });
 
     it("leaves one set of areas in the reading order while it is open", async () => {
-      window.history.pushState(null, "", "/ui/estate");
+      window.history.pushState(null, "", "/ui/review");
       render(<App fetchMeta={readyMeta} {...slots} />);
       const button = openButton();
       fireEvent.click(button);
@@ -578,7 +638,7 @@ describe("App", () => {
       const announced = [...document.querySelectorAll('[aria-current="page"]')].filter(
         (node) => node.closest('[aria-hidden="true"]') === null,
       );
-      expect(announced.map((node) => node.textContent)).toEqual(["Project"]);
+      expect(announced.map((node) => node.textContent)).toEqual(["Changes"]);
       // And the engine line is drawn twice but read once, from one request.
       expect(screen.getAllByText("engine slot")).toHaveLength(2);
     });

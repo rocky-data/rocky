@@ -271,6 +271,7 @@ fn test_incremental_pipeline_with_watermark() {
             &WatermarkState {
                 last_value: prior_watermark,
                 updated_at: prior_watermark,
+                append_unconfirmed: false,
             },
         )
         .unwrap();
@@ -473,6 +474,7 @@ fn test_run_history_flow() {
         status: RunStatus::Success,
         models_executed: vec![
             ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
                 started_at: now,
@@ -502,6 +504,7 @@ fn test_run_history_flow() {
                 wait_for_upstream_ms: None,
             },
             ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "customers".to_string(),
                 started_at: now,
@@ -841,6 +844,7 @@ fn test_watermark_lifecycle() {
             &WatermarkState {
                 last_value: t1,
                 updated_at: t1,
+                append_unconfirmed: false,
             },
         )
         .unwrap();
@@ -857,6 +861,7 @@ fn test_watermark_lifecycle() {
             &WatermarkState {
                 last_value: t2,
                 updated_at: t2,
+                append_unconfirmed: false,
             },
         )
         .unwrap();
@@ -897,6 +902,7 @@ fn test_multiple_watermarks_isolation() {
                 &WatermarkState {
                     last_value: now,
                     updated_at: now,
+                    append_unconfirmed: false,
                 },
             )
             .unwrap();
@@ -1003,6 +1009,7 @@ fn test_full_pipeline_flow_incremental_to_full_refresh() {
             &WatermarkState {
                 last_value: t1,
                 updated_at: t1,
+                append_unconfirmed: false,
             },
         )
         .unwrap();
@@ -1034,6 +1041,7 @@ fn test_full_pipeline_flow_incremental_to_full_refresh() {
             &WatermarkState {
                 last_value: t2,
                 updated_at: t2,
+                append_unconfirmed: false,
             },
         )
         .unwrap();
@@ -2170,6 +2178,7 @@ mod delivery_timing_e2e {
             finished_at: model_finished,
             status: RunStatus::Success,
             models_executed: vec![ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: "revenue_daily".to_string(),
                 started_at: model_started,

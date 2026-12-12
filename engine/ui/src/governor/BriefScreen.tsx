@@ -247,7 +247,14 @@ function BriefBody({
         availability={autonomy.availability}
         note={autonomy.note}
         emptyLine="no rule is degraded and no change freeze is in force"
-        summary={`${autonomy.degraded_rules.length} degraded rule(s), ${autonomy.active_freezes.length} change freeze(s)`}
+        // With a note the engine may have skipped the budget count (a remote
+        // `[state]` mirror), so an empty list is not "0 degraded"; the note
+        // above the rows says why.
+        summary={
+          autonomy.note
+            ? `${autonomy.active_freezes.length} change freeze(s)`
+            : `${autonomy.degraded_rules.length} degraded rule(s), ${autonomy.active_freezes.length} change freeze(s)`
+        }
       >
         <div className="space-y-2">
           <Rows

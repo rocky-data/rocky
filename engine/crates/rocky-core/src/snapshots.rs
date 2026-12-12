@@ -121,7 +121,9 @@ pub const COL_SNAPSHOT_ID: &str = "snapshot_id";
 /// Creates the target with all source columns plus the four SCD2 columns
 /// (`valid_from`, `valid_to`, `is_current`, `snapshot_id`). Uses `WHERE 1=0`
 /// so no data rows are copied — the subsequent `generate_snapshot_sql` call
-/// handles the actual data load.
+/// handles the actual data load. `snapshot_id` takes the dialect's text type
+/// ([`SqlDialect::string_type_name`]): `STRING` is not a type on Trino or
+/// PostgreSQL (#2929).
 pub fn generate_initial_load_sql(
     config: &SnapshotConfig,
     dialect: &dyn SqlDialect,
@@ -145,8 +147,9 @@ pub fn generate_initial_load_sql(
          CAST(NULL AS TIMESTAMP) AS {vf}, \
          CAST(NULL AS TIMESTAMP) AS {vt}, \
          CAST(NULL AS BOOLEAN) AS {ic}, \
-         CAST(NULL AS STRING) AS {sid} \
+         CAST(NULL AS {text}) AS {sid} \
          FROM {source} WHERE 1=0",
+        text = dialect.string_type_name(),
         vf = COL_VALID_FROM,
         vt = COL_VALID_TO,
         ic = COL_IS_CURRENT,
@@ -628,9 +631,11 @@ mod tests {
             sql.contains("CAST(NULL AS BOOLEAN) AS is_current"),
             "is_current should be BOOLEAN: {sql}"
         );
+        // The dialect's text type (the test dialect keeps the `VARCHAR`
+        // default), not a hard-coded `STRING` that Trino refuses (#2929).
         assert!(
-            sql.contains("CAST(NULL AS STRING) AS snapshot_id"),
-            "snapshot_id should be STRING: {sql}"
+            sql.contains("CAST(NULL AS VARCHAR) AS snapshot_id"),
+            "snapshot_id should be the dialect text type: {sql}"
         );
     }
 

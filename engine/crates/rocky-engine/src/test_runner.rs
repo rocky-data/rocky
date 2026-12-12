@@ -10,10 +10,11 @@ use rocky_compiler::compile::{CompilerConfig, default_type_mapper};
 use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
 use rocky_compiler::source_refs::{SourceProvenance, SourceSchemaOrigin};
 use rocky_compiler::types::TypedColumn;
+use rocky_core::fixture_types::{FixtureDialect, LocalType, typed_fixture_to_sql};
 use rocky_core::models::load_unit_tests_from_tree;
 use rocky_core::unit_test::{
     MismatchKind, RowMismatch, UnitTestDef, UnitTestDialect, UnitTestDialectStatus, UnitTestResult,
-    fixture_to_sql, json_to_sql_literal,
+    json_to_sql_literal,
 };
 use rocky_duckdb::dialect::DuckDbSqlDialect;
 use rocky_duckdb::{DuckDbConnector, ExtensionOptions};
@@ -208,6 +209,10 @@ pub fn source_schemas_from_db(
 
 /// The names, as [`rocky_compiler::function_check::seed_name_key`], of the
 /// functions and macros a seed created in `db` (#2691).
+///
+/// Every schema counts, not only `main` (#2980): before each model,
+/// [`crate::executor`] puts the schemas of the models it reads on the search
+/// path, so a call with no schema may reach a macro in any of them.
 ///
 /// Read from DuckDB's own catalog (`duckdb_functions()`, the entries that are
 /// not internal), so a macro the seed's text hides from a scan, or brings in
@@ -597,12 +602,17 @@ pub fn run_unit_tests(
         );
         for test in &unit_tests[name] {
             match &plan {
-                ModelUnitTestPlan::Run { sql, dialect } => {
+                ModelUnitTestPlan::Run {
+                    sql,
+                    dialect,
+                    typing,
+                } => {
                     let mut reached_model = false;
                     let mut result = run_one_unit_test(
                         name,
                         sql,
                         test,
+                        typing,
                         &compile_result,
                         extensions,
                         &mut reached_model,
@@ -654,6 +664,7 @@ enum ModelUnitTestPlan {
     Run {
         sql: String,
         dialect: Option<UnitTestDialect>,
+        typing: FixtureTyping,
     },
     /// `--strict-dialect` refuses each test without running it.
     Refuse {
@@ -662,6 +673,64 @@ enum ModelUnitTestPlan {
     },
     /// The model did not compile, so no test runs.
     NotCompiled { dialect: Option<UnitTestDialect> },
+}
+
+/// What the `types` a fixture declares mean for one model's target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FixtureTyping {
+    /// DuckDB is the only target: declared types are ignored.
+    Ignore,
+    /// Declared types are read in this warehouse's type names.
+    Declared(FixtureDialect),
+    /// There is no type table to read them with: a test that declares types
+    /// fails with this reason.
+    Unsupported(String),
+}
+
+/// How `target` reads declared fixture types.
+fn fixture_typing(target: &OperandTarget) -> FixtureTyping {
+    let Some((status, names)) = target_notice(target) else {
+        return FixtureTyping::Ignore;
+    };
+    if status == UnitTestDialectStatus::NonDuckdbTarget
+        && let OperandTarget::Targets { dialects, unruled } = target
+        && unruled.is_empty()
+        && let [dialect] = dialects.as_slice()
+    {
+        match dialect {
+            OperandDialect::Databricks => {
+                return FixtureTyping::Declared(FixtureDialect::Databricks);
+            }
+            OperandDialect::Snowflake => {
+                return FixtureTyping::Declared(FixtureDialect::Snowflake);
+            }
+            OperandDialect::BigQuery => {
+                return FixtureTyping::Declared(FixtureDialect::BigQuery);
+            }
+            OperandDialect::DuckDb
+            | OperandDialect::Trino
+            | OperandDialect::SqlServer
+            | OperandDialect::Postgres
+            | OperandDialect::Redshift => {}
+        }
+    }
+    let why = match status {
+        UnitTestDialectStatus::NonDuckdbTarget => format!(
+            "typed fixtures are not supported for {} yet",
+            names.join(", ")
+        ),
+        UnitTestDialectStatus::MultipleTargets => format!(
+            "its model targets more than one warehouse ({}), so there is no single set \
+             of type names to read them with",
+            names.join(", ")
+        ),
+        UnitTestDialectStatus::UnresolvedTarget => {
+            "no target warehouse is resolved for its model, so their type names cannot \
+             be read"
+                .to_string()
+        }
+    };
+    FixtureTyping::Unsupported(format!("this test declares fixture types, but {why}"))
 }
 
 /// Decide what happens to the unit tests of `model`: the SQL they run on
@@ -690,6 +759,7 @@ fn plan_model_unit_tests(
         },
         notice => ModelUnitTestPlan::Run {
             sql: rocky_core::sql_gen::local_test_sql(ir).into_owned(),
+            typing: fixture_typing(target),
             dialect: notice.map(|(status, targets)| UnitTestDialect {
                 status,
                 targets,
@@ -771,6 +841,7 @@ fn run_one_unit_test(
     model: &str,
     compiled_sql: &str,
     test: &UnitTestDef,
+    typing: &FixtureTyping,
     compile_result: &rocky_compiler::compile::CompileResult,
     extensions: &ExtensionOptions,
     reached_model: &mut bool,
@@ -808,6 +879,15 @@ fn run_one_unit_test(
         );
     }
 
+    // A test that declares types is built and compared with those types.
+    let declares_types = test.given.iter().any(|fx| !fx.types.is_empty());
+    let typed_for = match typing {
+        _ if !declares_types => None,
+        FixtureTyping::Ignore => None,
+        FixtureTyping::Declared(dialect) => Some(*dialect),
+        FixtureTyping::Unsupported(why) => return fail(why.clone(), Vec::new()),
+    };
+
     // Seed the mock input fixtures.
     for fx in &test.given {
         if validate_identifier(&fx.model_ref).is_err() {
@@ -816,7 +896,16 @@ fn run_one_unit_test(
                 Vec::new(),
             );
         }
-        if let Some(sql) = fixture_to_sql(fx, &DuckDbSqlDialect::plain())
+        let duckdb = DuckDbSqlDialect::plain();
+        let sql = match typed_for {
+            Some(target) => typed_fixture_to_sql(fx, &duckdb, target),
+            None => Ok(rocky_core::unit_test::fixture_to_sql(fx, &duckdb)),
+        };
+        let sql = match sql {
+            Ok(sql) => sql,
+            Err(e) => return fail(format!("fixture '{}': {e}", fx.model_ref), Vec::new()),
+        };
+        if let Some(sql) = sql
             && let Err(e) = db.execute_statement(&sql)
         {
             return fail(
@@ -861,7 +950,21 @@ fn run_one_unit_test(
             return fail(format!("invalid column name in expect: '{c}'"), Vec::new());
         }
     }
-    if let Err(e) = db.execute_statement(&expected_table_sql(&test.expect.rows, &cols)) {
+    // With typed inputs, each expected value must also round-trip through the
+    // type of the column the model produced.
+    let column_types = if typed_for.is_some() {
+        match actual_column_types(&db) {
+            Ok(types) => types,
+            Err(e) => return fail(format!("failed to read output types: {e}"), Vec::new()),
+        }
+    } else {
+        HashMap::new()
+    };
+    let expected_sql = match expected_table_sql(&test.expect.rows, &cols, &column_types) {
+        Ok(sql) => sql,
+        Err(e) => return fail(format!("expect {e}"), Vec::new()),
+    };
+    if let Err(e) = db.execute_statement(&expected_sql) {
         return fail(format!("failed to build expected table: {e}"), Vec::new());
     }
     let col_list = cols.join(", ");
@@ -928,30 +1031,57 @@ fn run_one_unit_test(
 
 /// Build a `CREATE TABLE __rocky_expected` statement from the expected rows,
 /// carrying a `__rocky_ord` ordinal so ordered comparison can recover the
-/// declaration order. Values are rendered identically to the `given` fixtures.
-fn expected_table_sql(rows: &[serde_json::Value], cols: &[String]) -> String {
-    let selects: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let obj = row.as_object();
-            let vals: Vec<String> = cols
-                .iter()
-                .map(|c| {
-                    let lit = obj.and_then(|o| o.get(c)).map_or_else(
-                        || "NULL".to_string(),
-                        |v| json_to_sql_literal(v, &DuckDbSqlDialect::plain()),
-                    );
-                    format!("{lit} AS {c}")
-                })
-                .collect();
-            format!("SELECT {i} AS __rocky_ord, {}", vals.join(", "))
-        })
-        .collect();
-    format!(
+/// declaration order. A column named in `types` (by lower-case name) is built
+/// with that type, and a value that does not round-trip through it is an
+/// error. Every other value is rendered as an untyped `given` fixture is.
+fn expected_table_sql(
+    rows: &[serde_json::Value],
+    cols: &[String],
+    types: &HashMap<String, LocalType>,
+) -> Result<String, String> {
+    let duckdb = DuckDbSqlDialect::plain();
+    let mut selects = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let obj = row.as_object();
+        let mut vals = Vec::with_capacity(cols.len());
+        for c in cols {
+            let value = obj
+                .and_then(|o| o.get(c))
+                .unwrap_or(&serde_json::Value::Null);
+            let lit = match types.get(&c.to_ascii_lowercase()) {
+                Some(ty) => ty
+                    .literal(value, &duckdb)
+                    .map_err(|e| format!("row {i}, column '{c}': {e}"))?,
+                None => json_to_sql_literal(value, &duckdb),
+            };
+            vals.push(format!("{lit} AS {c}"));
+        }
+        selects.push(format!("SELECT {i} AS __rocky_ord, {}", vals.join(", ")));
+    }
+    Ok(format!(
         "CREATE OR REPLACE TABLE __rocky_expected AS\n{}",
         selects.join("\nUNION ALL\n")
-    )
+    ))
+}
+
+/// The DuckDB type of each `__rocky_actual` column that Rocky can check, by
+/// lower-case column name.
+fn actual_column_types(db: &DuckDbConnector) -> Result<HashMap<String, LocalType>, String> {
+    let described = db
+        .execute_sql(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = '__rocky_actual'",
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(described
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let name = row.first()?.as_str()?.to_ascii_lowercase();
+            let ty = LocalType::from_duckdb(row.get(1)?.as_str()?)?;
+            Some((name, ty))
+        })
+        .collect())
 }
 
 /// Run a single-cell `COUNT(*)`-style query and parse the result as `u64`.
@@ -2073,6 +2203,7 @@ mod tests {
             ModelUnitTestPlan::Run {
                 sql: FLAGGED_SQL.to_string(),
                 dialect: None,
+                typing: FixtureTyping::Ignore,
             }
         );
         let snowflake = plan_model_unit_tests(
@@ -2081,7 +2212,7 @@ mod tests {
             snowflake_target().for_model("flagged"),
             false,
         );
-        let ModelUnitTestPlan::Run { sql, dialect } = snowflake else {
+        let ModelUnitTestPlan::Run { sql, dialect, .. } = snowflake else {
             panic!("a default-mode Snowflake target runs: {snowflake:?}");
         };
         assert_eq!(sql, FLAGGED_SQL);
@@ -2098,6 +2229,163 @@ mod tests {
         assert_eq!(run.passed(), 1, "{:?}", run.results);
         let json = serde_json::to_string(&run.results).unwrap();
         assert!(!json.contains("\"dialect\""), "{json}");
+    }
+
+    /// Run one `[[test]]` block against a model with body `sql` over a mocked
+    /// `orders`, for `target`.
+    fn run_typed_test(sql: &str, test: &str, target: &TargetDialects) -> UnitTestResult {
+        let (_tmp, models) = scaffold_unit_test_project(true);
+        std::fs::write(models.join("flagged.sql"), sql).unwrap();
+        std::fs::write(
+            models.join("flagged.toml"),
+            format!(
+                "[strategy]\ntype = \"full_refresh\"\n\
+                 [target]\ncatalog = \"wh\"\nschema = \"main\"\n\n\
+                 [[test]]\nname = \"typed\"\n\n{test}\n"
+            ),
+        )
+        .unwrap();
+        let mut run =
+            run_unit_tests(&models, None, &ExtensionOptions::default(), target, false).unwrap();
+        run.results.remove(0)
+    }
+
+    const COPY_SQL: &str = "SELECT id, amount FROM orders";
+
+    fn copy_test(types: &str, given: &str, expect: &str) -> String {
+        format!(
+            "[[test.given]]\nref = \"orders\"\n{types}\nrows = [ {given} ]\n\n\
+             [test.expect]\nrows = [ {expect} ]"
+        )
+    }
+
+    const NUMBER_TYPES: &str = "types = { id = \"INT\", amount = \"NUMBER(10,2)\" }";
+
+    #[test]
+    fn typed_fixtures_build_typed_tables() {
+        let result = run_typed_test(
+            COPY_SQL,
+            &copy_test(
+                NUMBER_TYPES,
+                "{ id = 1, amount = \"150.10\" }",
+                "{ id = 1, amount = 150.1 }",
+            ),
+            &snowflake_target(),
+        );
+        assert!(result.passed, "{result:?}");
+        assert!(result.dialect.unwrap().ran_on_duckdb);
+    }
+
+    /// A fixture value the declared type cannot hold fails before the model
+    /// runs.
+    #[test]
+    fn a_lossy_fixture_value_fails_before_the_model_runs() {
+        let result = run_typed_test(
+            COPY_SQL,
+            &copy_test(
+                NUMBER_TYPES,
+                "{ id = 1.5, amount = 1 }",
+                "{ id = 2, amount = 1 }",
+            ),
+            &snowflake_target(),
+        );
+        assert!(!result.passed);
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("fixture 'orders': row 0, column 'id'"),
+            "{error}"
+        );
+        assert!(!result.dialect.unwrap().ran_on_duckdb);
+    }
+
+    /// An `expect` value is checked against the type of the column the model
+    /// produced, so a cast cannot turn a wrong value into a match.
+    #[test]
+    fn a_lossy_expect_value_fails_a_typed_test() {
+        let result = run_typed_test(
+            COPY_SQL,
+            &copy_test(
+                NUMBER_TYPES,
+                "{ id = 1, amount = 2 }",
+                "{ id = 1, amount = 1.999 }",
+            ),
+            &snowflake_target(),
+        );
+        assert!(!result.passed);
+        let error = result.error.unwrap();
+        assert!(error.contains("expect row 0, column 'amount'"), "{error}");
+    }
+
+    /// DuckDB alone ignores declared types, even ones no table would accept.
+    #[test]
+    fn a_duckdb_target_ignores_declared_types() {
+        let result = run_typed_test(
+            COPY_SQL,
+            &copy_test(
+                "types = { id = \"nonsense\", missing = \"FLOAT\" }",
+                "{ id = 1, amount = 2 }",
+                "{ id = 1, amount = 2 }",
+            ),
+            &duckdb_target(),
+        );
+        assert!(result.passed, "{result:?}");
+    }
+
+    /// With no type table to read them with, declared types fail the test
+    /// rather than being dropped.
+    #[test]
+    fn declared_types_fail_where_they_cannot_be_read() {
+        let test = copy_test(
+            NUMBER_TYPES,
+            "{ id = 1, amount = 2 }",
+            "{ id = 1, amount = 2 }",
+        );
+        let targets = [
+            TargetDialects::default(),
+            TargetDialects::uniform(Some(OperandDialect::Trino).into()),
+            TargetDialects::uniform(OperandTarget::Targets {
+                dialects: vec![OperandDialect::Snowflake, OperandDialect::DuckDb],
+                unruled: Vec::new(),
+            }),
+            TargetDialects::uniform(OperandTarget::Targets {
+                dialects: vec![OperandDialect::Snowflake],
+                unruled: vec!["clickhouse".to_string()],
+            }),
+        ];
+        for target in targets {
+            let result = run_typed_test(COPY_SQL, &test, &target);
+            assert!(!result.passed, "{target:?}");
+            let error = result.error.unwrap();
+            assert!(error.contains("declares fixture types"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_empty_typed_fixture_gives_the_model_an_empty_table() {
+        let result = run_typed_test(
+            COPY_SQL,
+            "[[test.given]]\nref = \"orders\"\n\
+             types = { id = \"INT\", amount = \"NUMBER(10,2)\" }\nrows = []\n\n\
+             [test.expect]\nrows = []",
+            &snowflake_target(),
+        );
+        assert!(result.passed, "{result:?}");
+    }
+
+    /// `SUM` widens to `HUGEINT`, which is checked; `AVG` is `DOUBLE`, which
+    /// has no check and compares as an untyped test does.
+    #[test]
+    fn expect_checks_follow_the_output_column_types() {
+        let result = run_typed_test(
+            "SELECT SUM(id) AS total, AVG(amount) AS mean FROM orders",
+            &copy_test(
+                NUMBER_TYPES,
+                "{ id = 1, amount = 1 }, { id = 2, amount = 2 }",
+                "{ total = 3, mean = 1.5 }",
+            ),
+            &snowflake_target(),
+        );
+        assert!(result.passed, "{result:?}");
     }
 
     /// A Snowflake project's unit test still runs on DuckDB by default, and

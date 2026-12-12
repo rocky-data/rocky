@@ -467,10 +467,12 @@ fn open_duckdb_read_only(
             "read-only DuckDB open failed: {}",
             rocky_core::secret_registry::render_placeholders(&e.to_string())
         );
-        unavailable(
+        let why = if matches!(e, rocky_duckdb::DuckDbError::InUseInProcess { .. }) {
+            "the DuckDB database is in use by another call in this process; retry once it finishes"
+        } else {
             "the DuckDB database could not be opened read-only; another process may be writing it"
-                .to_string(),
-        )
+        };
+        unavailable(why.to_string())
     })
 }
 

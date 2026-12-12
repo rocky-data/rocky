@@ -2233,6 +2233,11 @@ enum Command {
         /// `rocky ci-diff --working-tree`).
         #[arg(long)]
         working_tree: bool,
+        /// Read `data/seed.sql` from the `HEAD` commit instead of the working
+        /// tree, so an uncommitted seed never runs. `rocky serve`'s
+        /// lineage-diff job passes it. The default reads the file on disk.
+        #[arg(long)]
+        seed_from_head: bool,
     },
 
     /// Scaffold a new warehouse adapter crate
@@ -2642,12 +2647,13 @@ enum Command {
 
     /// Run health checks and report system status
     Doctor {
-        /// Run only a specific check (config, state, adapters, pipelines, state_sync)
+        /// Run only a specific check (config, state, adapters, pipelines, state_sync, statement_timeout)
         #[arg(long)]
         check: Option<String>,
         /// Run a named set of checks. `local` reads local files only: it skips
-        /// the remote state probes (`state_rw`, `state_concurrency`) and the
-        /// warehouse and discovery logins (`auth`). Cannot be combined with `--check`.
+        /// the remote state probes (`state_rw`, `state_concurrency`), the
+        /// warehouse and discovery logins (`auth`) and the Databricks
+        /// `statement_timeout` read. Cannot be combined with `--check`.
         #[arg(long, value_enum, default_value_t, conflicts_with = "check")]
         check_set: rocky_cli::commands::DoctorCheckSet,
         /// Print extra context for each check (config path, state file size, adapter type, credential type).
@@ -4654,6 +4660,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                             pipeline.as_deref(),
                             models_dir.as_deref(),
                             &selection,
+                            rocky_cli::selection::UnparseableModels::Refuse,
                         )?;
                         match set.len() {
                             0 => anyhow::bail!(
@@ -4855,6 +4862,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                     pipeline.as_deref(),
                     models_dir.as_deref(),
                     &selection,
+                    rocky_cli::selection::UnparseableModels::Keep,
                 )?;
                 if set.is_empty() {
                     // dbt semantics: an empty selection is "nothing to do",
@@ -5836,6 +5844,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             base_ref,
             models,
             working_tree,
+            seed_from_head,
         } => rocky_cli::commands::run_lineage_diff(
             &cli.config,
             &state_path,
@@ -5844,6 +5853,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             json,
             cli.cache_ttl,
             rocky_cli::commands::ci_diff_mode(working_tree),
+            rocky_cli::commands::seed_read(seed_from_head),
         ),
         Command::InitAdapter { name } => rocky_cli::commands::run_init_adapter(&name),
         Command::Connector { subcommand } => match subcommand {

@@ -24,7 +24,8 @@
 //!
 //! Only DuckDB reports `E057`: its list was checked against a running engine
 //! and includes the functions its extensions load on first use, and a macro
-//! created outside Rocky is called schema-qualified. A list built from
+//! created anywhere but the seed or a DuckDB adapter's database file is
+//! called schema-qualified. A list built from
 //! documentation can lag a warehouse release. A live-checked list is still
 //! not closed where the warehouse lets a user add plain-named functions:
 //! PostgreSQL extensions (PostGIS, pgcrypto), Trino connectors, and Spark
@@ -54,6 +55,16 @@
 //!   macro (#2691): the seed runs in DuckDB, so the name exists there. The
 //!   caller passes the names ([`check_unknown_functions_with`]), from the
 //!   DuckDB that ran the seed and from [`seed_function_names_in_text`].
+//! - On DuckDB, a name a DuckDB adapter's persistent database file
+//!   (`[adapter.<name>] path`) holds as a function or macro in its default
+//!   schema, `main` (#2751): a call with no schema reaches only that one. `rocky
+//!   run` runs the models in that file, and a macro there replaces every
+//!   built-in overload of its name. The caller reads the file's catalog only
+//!   when a call would otherwise be refused, and adds its names to the seed
+//!   names. A file that is there but cannot be opened fails the check closed
+//!   (`E073`), as an unreadable seed does. `rocky ci` and `rocky test` do not
+//!   read the file: they run the models in a new in-memory DuckDB, where the
+//!   file's macro does not exist.
 //!
 //! # Argument counts (`E068` / `W068`)
 //!
@@ -61,7 +72,7 @@
 //! of it takes is refused at bind time (`lower(name, 'x')`, #2690). The
 //! counts come from [`crate::duckdb_signatures`], generated from the bundled
 //! engine. The finding is the error `E068` only for a call DuckDB is shown
-//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_calls`]):
+//! to bind, by the rule `E071` uses ([`crate::set_operation::bound_exprs`]):
 //! the select list, `WHERE`, `HAVING` or a join's `ON` of a bound query,
 //! reached only through forms a macro cannot shadow. Anywhere else, a CTE
 //! body, a named `WINDOW`, `ORDER BY`, an argument of another call, it is
@@ -296,7 +307,6 @@ const DUCKDB_WITHIN_GROUP_FORMS: &[&str] = &["percentile_cont", "percentile_disc
 
 /// Whether `lower_name` is a call-position form the parser or the warehouse
 /// rewrites ([`SPECIAL_FORMS`]) or one only DuckDB's grammar has.
-#[cfg(test)]
 pub(crate) fn is_special_form(lower_name: &str) -> bool {
     SPECIAL_FORMS.contains(&lower_name) || DUCKDB_ONLY_FORMS.contains(&lower_name)
 }
@@ -334,6 +344,11 @@ pub struct SeedFunctions {
     /// macros: it is refused with [`E073`] instead, which names the file and
     /// the read failure (#2753).
     pub unreadable: Vec<UnreadableSeed>,
+    /// The first statement in a seed's text that may change the DuckDB
+    /// session ([`seed_session_change_in_text`]). `rocky test` and `rocky ci`
+    /// run the models in the seed's session, so the type checks E069 and E070
+    /// only warn when there is one (#2686).
+    pub session_change: Option<&'static str>,
 }
 
 impl SeedFunctions {
@@ -341,18 +356,50 @@ impl SeedFunctions {
     pub fn from_names(names: HashSet<String>) -> Self {
         Self {
             names,
-            unreadable: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// The first file that could not be read and may create a function or
+    /// macro: a DuckDB call the check would refuse is refused with `E073`
+    /// for it instead.
+    pub fn unreadable_names(&self) -> Option<&UnreadableSeed> {
+        self.unreadable.first()
+    }
+
+    /// The first seed file that could not be read. It may change the DuckDB
+    /// session, so `CASE` or `COALESCE` branches `E070` would refuse are
+    /// refused with `E073` for it instead. A database file does not change
+    /// the session, so it is never this.
+    pub fn unreadable_session(&self) -> Option<&UnreadableSeed> {
+        self.unreadable
+            .iter()
+            .find(|u| u.kind == UnreadableKind::SeedFile)
     }
 }
 
-/// A seed file that is there but could not be read.
+/// A seed file that is there but could not be read, or a DuckDB adapter's
+/// database file that is there but could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableSeed {
-    /// The path of the seed file, as shown to the user.
+    /// The path of the file, as shown to the user.
     pub path: String,
     /// Why the read failed.
     pub error: String,
+    /// Which kind of file it is.
+    pub kind: UnreadableKind,
+}
+
+/// The kind of file an [`UnreadableSeed`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableKind {
+    /// A seed file (`data/seed.sql`). It may create the name, or change the
+    /// DuckDB session (`E070` reads this).
+    SeedFile,
+    /// The persistent database file of a DuckDB adapter (`[adapter.<name>]
+    /// path`, #2751). It may hold a macro of that name. It does not change
+    /// the session a model runs in.
+    Database,
 }
 
 /// The key a seed name and a call name are compared by: Unicode lower case,
@@ -362,8 +409,195 @@ pub fn seed_name_key(name: &str) -> String {
     name.to_lowercase()
 }
 
-/// The names (as [`seed_name_key`]) a seed file's text may create as
-/// functions or macros: every `CREATE [OR REPLACE] [TEMP | TEMPORARY] MACRO |
+/// The names (as [`seed_name_key`]) a seed file's text creates as functions
+/// or macros: every `CREATE [OR REPLACE] [TEMP | TEMPORARY] MACRO | FUNCTION
+/// [IF NOT EXISTS] [schema.]name`, with keywords in any case and Unicode
+/// letters in names.
+///
+/// The text is read once as DuckDB reads it ([`seed_tokens`]): comments and
+/// the bodies of string literals (`'...'`, `E'...'`, `$$...$$`,
+/// `$tag$...$tag$`) are not words, and a `"..."` name is one word. So a
+/// `CREATE MACRO` inside a comment, a string or a quoted name does not count
+/// (#2784): it would turn the check off for a name DuckDB does not have.
+/// When the command ran the seed, the names the DuckDB that ran it reports
+/// are added to these, so a literal this reading takes for something else
+/// can drop a name only from a seed that did not run. A text that ends
+/// inside a comment or a literal is not one DuckDB runs, so it is read the
+/// older, wider way ([`seed_function_names_in_any_reading`]). The reading
+/// takes time linear in the text.
+pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
+    let Some(tokens) = seed_tokens(seed_sql) else {
+        return seed_function_names_in_any_reading(seed_sql);
+    };
+    let word_at = |i: usize, words: &[&str]| match tokens.get(i) {
+        Some(SeedToken::Word(w)) => words.iter().any(|k| k.eq_ignore_ascii_case(w)),
+        _ => false,
+    };
+    let name_at = |i: usize| match tokens.get(i) {
+        Some(SeedToken::Quoted(name)) => Some(name.as_str()),
+        Some(SeedToken::Word(w)) if w.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+            Some(w.as_str())
+        }
+        _ => None,
+    };
+    let mut names = HashSet::new();
+    for start in 0..tokens.len() {
+        if !word_at(start, &["create"]) {
+            continue;
+        }
+        let mut i = start + 1;
+        if word_at(i, &["or"]) && word_at(i + 1, &["replace"]) {
+            i += 2;
+        }
+        if word_at(i, &["temp", "temporary"]) {
+            i += 1;
+        }
+        if !word_at(i, &["macro", "function"]) {
+            continue;
+        }
+        i += 1;
+        if word_at(i, &["if"]) && word_at(i + 1, &["not"]) && word_at(i + 2, &["exists"]) {
+            i += 3;
+        }
+        let Some(mut name) = name_at(i) else {
+            continue;
+        };
+        // `schema.name`, `catalog.schema.name`: the last part is the name.
+        while matches!(tokens.get(i + 1), Some(SeedToken::Dot))
+            && let Some(part) = name_at(i + 2)
+        {
+            name = part;
+            i += 2;
+        }
+        names.insert(seed_name_key(name));
+    }
+    names
+}
+
+/// One token of a seed file's text, as [`seed_tokens`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeedToken {
+    /// A run of [`is_name_char`] characters: a keyword, a bare name or a
+    /// number.
+    Word(String),
+    /// A `"..."` name, with each `""` read as `"`.
+    Quoted(String),
+    /// A `.`.
+    Dot,
+    /// A string literal, or any other character that is not white space.
+    Other,
+}
+
+/// `sql` as DuckDB's lexer splits it into words, names and literals.
+/// Comments (`--` to the end of the line, nested `/* */`) and white space
+/// are dropped; the body of a string literal is never read as words. Forms:
+/// `'...'` with `''` as a quote, `E'...'` where a backslash also escapes the
+/// next character, and dollar-quoted `$$...$$` and `$tag$...$tag$`, where
+/// nothing inside is special. `None` when the text ends inside a `/* */`
+/// comment or a literal. One pass, so linear in the text.
+fn seed_tokens(sql: &str) -> Option<Vec<SeedToken>> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if is_name_char(c) && c != '$' {
+            let start = i;
+            while i < chars.len() && is_name_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if (word == "e" || word == "E") && chars.get(i) == Some(&'\'') {
+                // `E'...'`: a backslash escapes the next character, and
+                // `''` is a quote.
+                i += 1;
+                loop {
+                    match chars.get(i)? {
+                        '\\' => i += 2,
+                        '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+                        '\'' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                tokens.push(SeedToken::Other);
+            } else {
+                tokens.push(SeedToken::Word(word));
+            }
+        } else if c == '$' {
+            // Not after a name character: that `$` is part of the name.
+            match dollar_tag(&chars, i) {
+                Some(tag_len) => {
+                    let tag = &chars[i..i + tag_len];
+                    let body = i + tag_len;
+                    i = (body..chars.len()).find(|&j| chars[j..].starts_with(tag))? + tag_len;
+                    tokens.push(SeedToken::Other);
+                }
+                None => {
+                    tokens.push(SeedToken::Other);
+                    i += 1;
+                }
+            }
+        } else if c == '\'' || c == '"' {
+            let mut body = String::new();
+            i += 1;
+            loop {
+                let d = *chars.get(i)?;
+                i += 1;
+                if d == c {
+                    if chars.get(i) == Some(&c) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                body.push(d);
+            }
+            tokens.push(if c == '"' {
+                SeedToken::Quoted(body)
+            } else {
+                SeedToken::Other
+            });
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            // DuckDB ends a `--` comment at a line feed or a carriage return.
+            while i < chars.len() && !matches!(chars[i], '\n' | '\r') {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 && i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return None;
+            }
+        } else if c == '.' {
+            tokens.push(SeedToken::Dot);
+            i += 1;
+        } else {
+            tokens.push(SeedToken::Other);
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
+/// The fallback of [`seed_function_names_in_text`] for a text that ends
+/// inside a comment or a literal: the names it may create as functions or
+/// macros, every `CREATE [OR REPLACE] [TEMP | TEMPORARY] MACRO |
 /// FUNCTION [IF NOT EXISTS] [schema.]name`, case-insensitive, with Unicode
 /// letters in names.
 ///
@@ -376,9 +610,11 @@ pub fn seed_name_key(name: &str) -> String {
 /// raw one has no literals to misread, and each comment-free one finds a
 /// name with comments between the words (#2691). A name found inside a
 /// comment or literal only turns a check off for that name, while a real one
-/// the scan dropped would be refused, so the scan errs toward finding more.
+/// the scan dropped would be refused, so this reading errs toward finding
+/// more. DuckDB refuses such a text, so this reads only a broken seed or one
+/// whose literals [`seed_tokens`] misreads.
 /// Each reading takes time linear in the text.
-pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
+fn seed_function_names_in_any_reading(seed_sql: &str) -> HashSet<String> {
     static CREATE: LazyLock<regex::Regex> = LazyLock::new(|| {
         let name = r#"(?:"(?:[^"]|"")+"|[\p{L}_][\p{L}\p{N}_$]*)"#;
         regex::Regex::new(&format!(
@@ -399,6 +635,49 @@ pub fn seed_function_names_in_text(seed_sql: &str) -> HashSet<String> {
         .filter_map(|c| c.get(1))
         .filter_map(|m| last_name_part(m.as_str()))
         .collect()
+}
+
+/// The first word of a statement that can change the types or the tables a
+/// later query reads in the same DuckDB session:
+///
+/// - `SET`, `PRAGMA` and `USE` change a setting, such as
+///   `old_implicit_casting` or `search_path`.
+/// - `EXPLAIN ANALYZE SET ...` runs the `SET`.
+/// - `IMPORT DATABASE` runs the statements of another file.
+/// - `ATTACH` adds a catalog, whose name may shadow a schema's.
+const SESSION_STATEMENTS: &[&str] = &["SET", "PRAGMA", "USE", "EXPLAIN", "IMPORT", "ATTACH"];
+
+/// The first of [`SESSION_STATEMENTS`] that may start a statement in a seed
+/// file's text.
+///
+/// The text is read the three ways [`seed_function_names_in_text`] reads it,
+/// and every `;` may end a statement, one in a literal or comment too. So the
+/// scan errs toward finding one: a wrong find only turns an error into a
+/// warning, while a miss may refuse a model that runs.
+pub fn seed_session_change_in_text(seed_sql: &str) -> Option<&'static str> {
+    // A carriage return ends a DuckDB `--` comment; `without_comments` ends
+    // one only at a line feed.
+    let seed_sql = seed_sql.replace('\r', "\n");
+    let plain = without_comments(&seed_sql, Lexing::Plain);
+    let duckdb = without_comments(&seed_sql, Lexing::DuckDb);
+    [seed_sql.as_str(), plain.as_str(), duckdb.as_str()]
+        .into_iter()
+        .flat_map(|text| text.split(';'))
+        .find_map(|statement| {
+            // DuckDB skips more than `char::is_whitespace` (U+200B, U+FEFF). A
+            // comment is not skipped, so its first word is not read as a
+            // statement's.
+            let statement = statement
+                .trim_start_matches(|c| !is_name_char(c) && !matches!(c, '-' | '/' | '\'' | '"'));
+            let end = statement
+                .find(|c| !is_name_char(c))
+                .unwrap_or(statement.len());
+            let word = &statement[..end];
+            SESSION_STATEMENTS
+                .iter()
+                .copied()
+                .find(|lead| lead.eq_ignore_ascii_case(word))
+        })
 }
 
 /// Which literal forms [`without_comments`] reads, so that a comment marker
@@ -631,7 +910,7 @@ fn check_model(
     ) {
         HashSet::new()
     } else {
-        crate::set_operation::bound_calls(query)
+        crate::set_operation::bound_exprs(query)
     };
     let mut visitor = Calls {
         registry,
@@ -678,7 +957,7 @@ fn check_model(
                     let (line, col) = at(call.line, call.col);
                     // A bound call is refused (E068). With an unreadable
                     // seed, it may be a seed macro: refuse it for that.
-                    let diagnostic = match seeds.unreadable.first() {
+                    let diagnostic = match seeds.unreadable_names() {
                         Some(seed) if call.bound => {
                             unreadable_seed_diagnostic(model, name, seed, &file, line, col)
                         }
@@ -695,7 +974,7 @@ fn check_model(
             }
             let (line, col) = at(call.line, call.col);
             if dialect == FunctionDialect::DuckDb
-                && let Some(seed) = seeds.unreadable.first()
+                && let Some(seed) = seeds.unreadable_names()
             {
                 diagnostics.push(unreadable_seed_diagnostic(
                     model, name, seed, &file, line, col,
@@ -733,12 +1012,61 @@ fn check_model(
     diagnostics
 }
 
-/// E073: a DuckDB call the check would refuse (E057, E068), in a project
-/// whose seed file could not be read, so the call may be one of its macros
-/// (#2753). The check fails closed and names the reason.
-fn unreadable_seed_diagnostic(
+/// E073: a DuckDB call the check would refuse (E057, E068, E069), in a
+/// project whose seed file could not be read (#2753) or whose DuckDB
+/// adapter's database file could not be opened (#2751), so the call may be
+/// one of its macros. The check fails closed and names the reason.
+pub(crate) fn unreadable_seed_diagnostic(
     model: &rocky_core::models::Model,
     name: &str,
+    seed: &UnreadableSeed,
+    file: &str,
+    line: usize,
+    col: usize,
+) -> Diagnostic {
+    let (message, suggestion) = match seed.kind {
+        UnreadableKind::SeedFile => (
+            format!(
+                "cannot check the call to `{name}` on DuckDB: the seed file `{}` could not be \
+                 read ({}), so Rocky cannot tell whether it creates `{name}`",
+                seed.path, seed.error
+            ),
+            format!(
+                "make `{}` readable (or remove it), then compile again",
+                seed.path
+            ),
+        ),
+        UnreadableKind::Database => (
+            format!(
+                "cannot check the call to `{name}` on DuckDB: the DuckDB database `{}` could \
+                 not be opened ({}), so Rocky cannot tell whether it holds a macro named \
+                 `{name}`",
+                seed.path, seed.error
+            ),
+            format!(
+                "compile again when `{}` can be opened: another process (a running \
+                 `rocky run`, for example) may hold it. Or call the macro schema-qualified \
+                 (`main.{name}(...)`), which Rocky does not check",
+                seed.path
+            ),
+        ),
+    };
+    Diagnostic::error(E073, &model.config.name, message)
+        .with_suggestion(suggestion)
+        .with_span(SourceSpan {
+            file: file.to_string(),
+            line,
+            col,
+        })
+}
+
+/// E073: `CASE` or `COALESCE` branches E070 would refuse, in a project whose
+/// seed file could not be read (#2906). That seed may change the DuckDB
+/// session (`SET old_implicit_casting = true` makes DuckDB accept the
+/// branches), so the check fails closed and names the reason, as for a call.
+pub(crate) fn unreadable_seed_branches_diagnostic(
+    model: &rocky_core::models::Model,
+    construct: &str,
     seed: &UnreadableSeed,
     file: &str,
     line: usize,
@@ -748,8 +1076,9 @@ fn unreadable_seed_diagnostic(
         E073,
         &model.config.name,
         format!(
-            "cannot check the call to `{name}` on DuckDB: the seed file `{}` could not be \
-             read ({}), so Rocky cannot tell whether it creates `{name}`",
+            "cannot check the `{construct}` branches on DuckDB: the seed file `{}` could not \
+             be read ({}), so Rocky cannot tell whether it changes the DuckDB session in a way \
+             that makes DuckDB accept them",
             seed.path, seed.error
         ),
     )
@@ -766,7 +1095,7 @@ fn unreadable_seed_diagnostic(
 
 /// E068 / W068: DuckDB has no overload of `name` that takes `count`
 /// arguments. `bound` says whether DuckDB is shown to bind the call
-/// ([`crate::set_operation::bound_calls`]): an error then, else a warning.
+/// ([`crate::set_operation::bound_exprs`]): an error then, else a warning.
 #[allow(clippy::too_many_arguments)]
 fn count_diagnostic(
     model: &rocky_core::models::Model,
@@ -806,9 +1135,11 @@ fn count_diagnostic(
     };
     diagnostic
         .with_suggestion(format!(
-            "pass the number of arguments `{name}` takes. If `{name}` is a macro created \
-             outside Rocky, call it schema-qualified (`main.{name}(...)`), which Rocky does not \
-             check"
+            "pass the number of arguments `{name}` takes. A macro named `{name}` in the \
+             project's `data/seed.sql` is not checked. Nor is one in the `main` schema \
+             of a DuckDB adapter's database file, except by `rocky ci` and `rocky test`, which run the models in \
+             memory. If `{name}` is a macro created elsewhere, call it schema-qualified \
+             (`main.{name}(...)`), which Rocky does not check"
         ))
         .with_span(SourceSpan {
             file: file.to_string(),
@@ -866,14 +1197,14 @@ struct Call {
     /// and the call is not a link of a dot-call chain.
     count: Option<usize>,
     /// DuckDB binds the call whenever it binds the model's query
-    /// ([`crate::set_operation::bound_calls`]).
+    /// ([`crate::set_operation::bound_exprs`]).
     bound: bool,
 }
 
 struct Calls<'r> {
     registry: &'r FunctionRegistry,
-    /// The calls DuckDB is shown to bind.
-    bound: HashSet<*const ast::Function>,
+    /// The expressions DuckDB is shown to bind.
+    bound: HashSet<*const Expr>,
     /// Calls that are a link of a dot-call chain (`(x).lower()`).
     chained: HashSet<*const ast::Function>,
     found: Vec<Call>,
@@ -949,7 +1280,7 @@ impl Visitor for Calls<'_> {
                 count: (!self.chained.contains(&this))
                     .then(|| plain_argument_count(function))
                     .flatten(),
-                bound: self.bound.contains(&this),
+                bound: self.bound.contains(&std::ptr::from_ref(expr)),
             });
         }
         std::ops::ControlFlow::Continue(())
@@ -1362,7 +1693,9 @@ mod tests {
             unreadable: vec![UnreadableSeed {
                 path: "proj/data/seed.sql".to_string(),
                 error: "stream did not contain valid UTF-8".to_string(),
+                kind: UnreadableKind::SeedFile,
             }],
+            ..Default::default()
         };
         let judged = |sql: &str, dialect: OperandDialect| {
             let target = OperandTarget::from(Some(dialect));
@@ -1452,19 +1785,136 @@ mod tests {
         }
     }
 
-    /// A name in a comment or a literal is found too: that only turns the
-    /// check off for that name. An unclosed comment or literal does not make
-    /// the scan slow.
+    /// What [`SESSION_STATEMENTS`] covers, as DuckDB reports it.
+    fn duckdb_session(conn: &duckdb::Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT current_setting('old_implicit_casting')::VARCHAR \
+             UNION ALL SELECT current_setting('search_path')::VARCHAR \
+             UNION ALL SELECT current_schema() \
+             UNION ALL SELECT database_name FROM duckdb_databases()",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// Every seed here changes the session in the bundled DuckDB, so a miss
+    /// would be a false E069 or E070 (#2686).
     #[test]
-    fn the_seed_text_scan_errs_toward_more_names_in_linear_time() {
-        let names = seed_function_names_in_text(
-            "-- CREATE MACRO commented(x) AS x\n\
-             SELECT 'CREATE MACRO quoted(x) AS x';",
+    fn a_seed_that_changes_the_duckdb_session_is_found() {
+        let import = tempfile::tempdir().unwrap();
+        std::fs::write(
+            import.path().join("schema.sql"),
+            "SET old_implicit_casting = true;",
+        )
+        .unwrap();
+        std::fs::write(import.path().join("load.sql"), "").unwrap();
+        let import = format!("IMPORT DATABASE '{}';", import.path().display());
+        for (seed, word) in [
+            ("SET old_implicit_casting = true;", "SET"),
+            ("set session old_implicit_casting to true", "SET"),
+            ("Set Global old_implicit_casting = true", "SET"),
+            ("SET search_path = 'raw,main'", "SET"),
+            ("SET SCHEMA 'raw'", "SET"),
+            ("USE raw", "USE"),
+            ("PRAGMA old_implicit_casting = true", "PRAGMA"),
+            ("EXPLAIN ANALYZE SET old_implicit_casting = true", "EXPLAIN"),
+            (&import, "IMPORT"),
+            ("ATTACH ':memory:' AS other_db", "ATTACH"),
+            // After other statements, comments and literals.
+            ("BEGIN; SET old_implicit_casting = true; COMMIT", "SET"),
+            (";;\n\tSET old_implicit_casting = true", "SET"),
+            ("SELECT 1;-- note\nSET old_implicit_casting = true", "SET"),
+            ("SELECT 1;-- note\rSET old_implicit_casting = true", "SET"),
+            ("/* a /* b */ c */SET old_implicit_casting = true", "SET"),
+            ("SET/* c */old_implicit_casting = true", "SET"),
+            ("SELECT '/*';SET old_implicit_casting = true", "SET"),
+            ("SELECT $$it's$$; -- x\nUSE raw", "USE"),
+            ("SELECT E'it\\'s'; /* x */ USE raw", "USE"),
+            ("\u{feff}SET old_implicit_casting = true", "SET"),
+            ("\u{a0}SET old_implicit_casting = true", "SET"),
+            ("\u{200b}SET old_implicit_casting = true", "SET"),
+        ] {
+            let conn = duckdb::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE SCHEMA raw").unwrap();
+            let before = duckdb_session(&conn);
+            conn.execute_batch(seed).unwrap();
+            assert_ne!(before, duckdb_session(&conn), "{seed}");
+            assert_eq!(seed_session_change_in_text(seed), Some(word), "{seed}");
+        }
+        // An ordinary seed keeps the errors.
+        for seed in [
+            "",
+            "CREATE SCHEMA raw; CREATE TABLE raw.t AS SELECT 1 AS \"set\";",
+            "CREATE TABLE t (a INTEGER);\nUPDATE t\nSET a = 1;",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 2;",
+            "ALTER TABLE t ALTER a SET DEFAULT 1; CREATE TABLE settings (used INTEGER);",
+            "-- Set up the schemas\nCREATE SCHEMA raw;",
+            "CREATE SCHEMA raw; -- use raw\n/* set it */ SELECT 'use raw';",
+        ] {
+            assert_eq!(seed_session_change_in_text(seed), None, "{seed}");
+        }
+        // A `;` in a literal counts as the end of a statement.
+        assert_eq!(
+            seed_session_change_in_text("SELECT 'a; use b'"),
+            Some("USE")
         );
-        assert!(
-            names.contains("commented") && names.contains("quoted"),
-            "{names:?}"
-        );
+    }
+
+    /// A name only in a comment, a string or a quoted name is not found
+    /// (#2784): the scan finds exactly the names DuckDB reports for a seed it
+    /// runs, with every comment and literal form next to a real macro.
+    #[test]
+    fn the_seed_text_scan_skips_names_in_comments_and_literals() {
+        for seed in [
+            "-- CREATE MACRO commented(x) AS x\nCREATE MACRO real1(x) AS x;",
+            "SELECT 1; -- CREATE MACRO cr(x) AS x\rCREATE MACRO real2(x) AS x;",
+            "/* CREATE MACRO c1(x) AS x; /* CREATE MACRO c2(x) AS x */ \
+             CREATE MACRO c3(x) AS x */ CREATE MACRO real3(x) AS x;",
+            "SELECT 'CREATE MACRO quoted(x) AS x' AS a; CREATE MACRO real4(x) AS x;",
+            "SELECT 'it''s; CREATE MACRO q2(x) AS x' AS a; CREATE MACRO real5(x) AS x;",
+            "SELECT E'\\' CREATE MACRO esc(x) AS x' AS a; CREATE MACRO real6(x) AS x;",
+            "SELECT $$CREATE MACRO dollar(x) AS x$$ AS a, \
+             $t$ CREATE FUNCTION tagged(x) AS x $t$ AS b; CREATE MACRO real7(x) AS x;",
+            "SELECT 1 AS \"create function ident\"; CREATE MACRO real8(x) AS x;",
+            "CREATE MACRO real9(x) AS 'create macro body';",
+            "PREPARE p AS SELECT $1 AS v, $$CREATE MACRO no(x) AS x$$ AS w; \
+             CREATE MACRO real10(x) AS x;",
+            "CREATE MACRO a$b$c(x) AS x; SELECT $$ CREATE MACRO no2(x) AS x $$;",
+            "SELECT 'a' AS e, e'b' AS f; CREATE MACRO real11(x) AS x;",
+        ] {
+            let from_duckdb = duckdb_seed_names(seed);
+            assert!(!from_duckdb.is_empty(), "{seed}");
+            assert_eq!(seed_function_names_in_text(seed), from_duckdb, "{seed}");
+        }
+    }
+
+    /// A text that ends inside a comment or a literal does not run in DuckDB:
+    /// it falls back to the wider reading, which also finds the names after
+    /// the opener, and in comments and literals. An unclosed comment or
+    /// literal does not make the scan slow.
+    #[test]
+    fn an_unclosed_seed_text_is_read_the_wider_way_in_linear_time() {
+        for (seed, names) in [
+            (
+                "CREATE MACRO a(x) AS x; SELECT 'CREATE MACRO b(x) AS x",
+                &["a", "b"][..],
+            ),
+            (
+                "/* CREATE MACRO c(x) AS x; /* */ CREATE MACRO d(x) AS x",
+                &["c", "d"],
+            ),
+            ("SELECT $q$ -- CREATE MACRO e(x) AS x", &["e"]),
+            ("SELECT E'\\'; CREATE MACRO f(x) AS x", &["f"]),
+            ("SELECT \"x; CREATE MACRO g(x) AS x", &["g"]),
+        ] {
+            let found = seed_function_names_in_text(seed);
+            for name in names {
+                assert!(found.contains(*name), "{seed}: {found:?}");
+            }
+        }
         for seed in [
             "-- CREATE MACRO a /* x\n".repeat(40_000),
             "SELECT $a$ CREATE MACRO a(x) AS x; $".repeat(40_000),

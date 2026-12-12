@@ -86,9 +86,13 @@ export interface ScheduleStatusCounts {
    */
   in_flight: number;
   /**
-   * How many have a `next_fire_at` in the past (overdue).
+   * How many have a `next_fire_at` in the past (overdue). A paused pipeline is not counted: it is held, not late.
    */
   overdue: number;
+  /**
+   * How many are paused at runtime (`paused`).
+   */
+  paused: number;
   /**
    * Pipelines declaring a schedule (the length of `pipelines`).
    */
@@ -167,12 +171,24 @@ export interface SchedulePipelineStatus {
    * When the cron is next expected to fire.
    *
    * **A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.
+   *
+   * A paused pipeline (`paused`) does not fire at this instant. The value is the occurrence that becomes due when it is resumed, subject to `catchup`.
    */
   next_fire_at?: string | null;
+  /**
+   * True when the pipeline is paused at runtime by `rocky state schedule pause`. A paused pipeline does not fire until `rocky state schedule resume`, whatever its triggers say. False when no state store exists yet: no pause was ever recorded.
+   */
+  paused: boolean;
   /**
    * The pipeline name.
    */
   pipeline: string;
+  /**
+   * The cron slots in the next 24 hours after `now`, oldest first.
+   *
+   * A slot is a time the cron expression matches. Slots missed between two ticks follow the pipeline's `catchup` setting: `latest` runs one of them and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet, and for a paused pipeline (it does not fire until resumed). At most 1440 entries, so a cron with a seconds field can list fewer than 24 hours.
+   */
+  planned_fires?: string[];
   /**
    * The active backoff window, when the pipeline is throttled.
    */

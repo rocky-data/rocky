@@ -36,6 +36,7 @@
 //! POST /api/v1/jobs/product_approve             → approve a product spec (= rocky product approve) → 202 {job_id}
 //! POST /api/v1/jobs/compact                     → plan a compaction (= rocky compact) → 202 {job_id}
 //! POST /api/v1/jobs/diff                        → structural model diff (= rocky ci-diff) → 202 {job_id}
+//! POST /api/v1/jobs/lineage_diff                → model diff + downstream impact (= rocky lineage-diff) → 202 {job_id}
 //! GET  /api/v1/jobs                             → jobs in flight + the newest finished, newest first
 //! GET  /api/v1/jobs/:id                          → job status (+ embedded result when done)
 //! POST /api/v1/jobs/:id/cancel                   → stop a job this process started → 202 {job_id, signal, terminates_delivered}
@@ -112,8 +113,9 @@ use crate::commands::{
     policy_show_remote_backend, policy_show_unconsulted_ledger, read_policy_show_ledger,
 };
 use crate::commands::{
-    ScheduleStatusError, column_lineage_output, compile_output, dag_output, history_runs_output,
-    lineage_output, metrics_output, model_history_output, schedule_status_output, schemas_hash,
+    ScheduleStatusError, column_lineage_output, compile_output_scoped, dag_output,
+    history_runs_output, lineage_output, metrics_output, model_history_output,
+    schedule_status_output, schemas_hash,
 };
 use crate::output::{
     AuditForOutput, AuditOutput, AuditScorecardOutput, BranchListOutput, BriefOutput,
@@ -128,12 +130,13 @@ use crate::output::{
     ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
     TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
 };
+use rocky_core::config_error_text::{
+    REASON_NOT_SHOWN, redacted_error_chain, with_config_errors_redacted,
+};
 
 use crate::commands::package::PackageListOutput;
 use crate::output::ConfigStatus;
-use crate::output::{
-    CatalogOutput, GcReportOutput, HooksListOutput, LintOutput, RetentionStatusOutput,
-};
+use crate::output::{CatalogOutput, GcReportOutput, HooksListOutput, LintOutput};
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
 use rocky_server::auth::TokenScope;
@@ -217,6 +220,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/jobs/product_approve", post(submit_product_approve))
         .route("/api/v1/jobs/compact", post(submit_compact))
         .route("/api/v1/jobs/diff", post(submit_diff))
+        .route("/api/v1/jobs/lineage_diff", post(submit_lineage_diff))
         .route("/api/v1/branches", get(list_branches))
         .route("/api/v1/jobs", get(list_jobs))
         .route("/api/v1/jobs/{id}", get(get_job))
@@ -506,14 +510,16 @@ impl ApiError {
     /// `500` — a `rocky.toml` the engine could not read or parse. Deliberately
     /// not the retryable `503`: retrying will not make an invalid config parse.
     ///
-    /// The message loses the TOML source snippet: the quoted line can hold a
-    /// literal token. The line, column and reason stay. The CLI's report is
-    /// unchanged.
+    /// `message` must already be redacted ([`ConfigError::redacted_message`]
+    /// or [`redacted_error_chain`]): it holds no value from the config file.
+    /// The CLI's report is unchanged.
+    ///
+    /// [`ConfigError::redacted_message`]: rocky_core::config::ConfigError::redacted_message
     fn config_invalid(message: &str) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "config_invalid",
-            without_config_values(message),
+            message.to_string(),
             Some("fix the config and retry; `rocky validate` reports the specific error"),
         )
     }
@@ -681,7 +687,7 @@ impl ApiError {
         err
     }
 
-    /// `409` — a `diff` job is already running. Same code and `running_job_id`
+    /// `409` — a `diff` or `lineage_diff` job is already running. Same code and `running_job_id`
     /// as [`Self::mutation_in_progress`], so an embedder handles one refusal.
     fn diff_in_progress(running_job_id: &str) -> Self {
         let mut err = Self::new(
@@ -861,7 +867,9 @@ impl IntoResponse for ApiError {
 /// the existing mapping, including `503` on flock contention.
 fn map_schedule_err(err: ScheduleStatusError, state: &ServerState) -> ApiError {
     match err {
-        ScheduleStatusError::ConfigInvalid(message) => ApiError::config_invalid(&message),
+        ScheduleStatusError::ConfigInvalid(error) => {
+            ApiError::config_invalid(&route_text(&error.redacted_message(), state))
+        }
         ScheduleStatusError::State(e) => map_state_err(e, state),
     }
 }
@@ -1069,6 +1077,7 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "POST /api/v1/jobs/product_approve",
         "POST /api/v1/jobs/compact",
         "POST /api/v1/jobs/diff",
+        "POST /api/v1/jobs/lineage_diff",
         "GET /api/v1/branches",
         "GET /api/v1/jobs",
         "GET /api/v1/jobs/{id}",
@@ -1170,133 +1179,166 @@ async fn project(
     State(state): State<Arc<ServerState>>,
 ) -> Result<PrettyJson<ProjectOutput>, ApiError> {
     let read_failure = state.config_read_failure.read().await.clone();
-    let mut branch_approval_required: Option<bool> = None;
-    let (name, config_path, pipelines, adapters, config_error) = match state.config_path.as_deref()
-    {
-        None => ("rocky".to_string(), None, Vec::new(), Vec::new(), None),
-        Some(path) => {
-            let name = path
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .map(|dir| dir.to_string_lossy().to_string())
-                .unwrap_or_else(|| "rocky".to_string());
-            let shown = Some(path.display().to_string());
-            if let Some(reason) = read_failure {
-                (name, shown, Vec::new(), Vec::new(), Some(reason))
-            } else {
-                match rocky_core::config::load_rocky_config(path) {
-                    Ok(config) => {
-                        let pipelines = config
-                            .pipelines
-                            .iter()
-                            .map(|(pipeline, cfg)| crate::output::ProjectPipelineOutput {
-                                name: pipeline.clone(),
-                                pipeline_type: pipeline_type_label(cfg).to_string(),
-                            })
-                            .collect();
-                        let adapters = config
-                            .adapters
-                            .iter()
-                            .map(|(adapter, cfg)| crate::output::ProjectAdapterOutput {
-                                name: adapter.clone(),
-                                adapter_type: cfg.adapter_type.clone(),
-                            })
-                            .collect();
-                        branch_approval_required = Some(config.branch.approval.required);
-                        (name, shown, pipelines, adapters, None)
-                    }
-                    Err(e) => (name, shown, Vec::new(), Vec::new(), Some(format!("{e:#}"))),
-                }
-            }
-        }
-    };
+    let config = ProjectConfigPart::load(state.config_path.as_deref(), read_failure);
 
     // The failure guard is held across the result read, in the writers'
     // order (failure, then result), so this route sees the pair a single
     // recompile published — never an earlier failure beside a newer result.
-    let failure_guard = state.compile_failure.read().await;
-    let compile_error = failure_guard.clone();
-    let (models_compiled, diagnostics) = if compile_error.is_some() {
-        // The last compile produced no result, and `publish_failure` dropped
-        // the previous one with it, so there are no counts to show. Zero
-        // counts, and `has_errors` true: this is not a clean project.
-        (
-            None,
-            crate::output::ProjectDiagnosticsOutput {
-                total: 0,
-                warnings: 0,
-                has_errors: true,
-            },
-        )
-    } else {
-        let lock = state.compile_result.read().await;
-        match lock.as_ref() {
-            Some(result) => (
-                Some(result.semantic_graph.models.len() as u64),
-                crate::output::ProjectDiagnosticsOutput {
-                    total: result.diagnostics.len() as u64,
-                    warnings: result
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.severity == rocky_compiler::diagnostic::Severity::Warning)
-                        .count() as u64,
-                    has_errors: result.has_errors,
-                },
-            ),
-            None => (
-                None,
-                crate::output::ProjectDiagnosticsOutput {
-                    total: 0,
-                    warnings: 0,
-                    has_errors: false,
-                },
-            ),
-        }
+    let compile = {
+        let failure = state.compile_failure.read().await;
+        let result = state.compile_result.read().await;
+        ProjectCompilePart::of(failure.clone(), result.as_ref())
     };
-    drop(failure_guard);
 
     let state_path = state_path_for(&state);
-    let last_run = store_read(
-        &state,
-        move || -> anyhow::Result<Option<crate::output::ProjectRunOutput>> {
-            if !state_path.exists() {
-                return Ok(None);
-            }
-            let store = rocky_core::state::StateStore::open_read_only_or_empty(&state_path)?;
-            // The project's last PRODUCTION run (#2201); a run recorded
-            // before runs carried a scope is eligible and says so.
-            let latest = store.list_runs_matching(1, |r| {
-                r.counts_as_production(rocky_core::state::UnrecordedScope::Count)
-            })?;
-            Ok(latest
-                .into_iter()
-                .next()
-                .map(|run| crate::output::ProjectRunOutput {
-                    run_scope: crate::output::RunScopeKind::of(&run),
-                    run_id: run.run_id,
-                    started_at: run.started_at.to_rfc3339(),
-                    finished_at: run.finished_at.to_rfc3339(),
-                    status: format!("{:?}", run.status),
-                    models_executed: run.models_executed.len() as u64,
-                    trigger: format!("{:?}", run.trigger),
-                }))
-        },
-    )
+    let output = store_read(&state, move || {
+        compute_project(config, compile, &state_path)
+    })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
+    Ok(PrettyJson(output))
+}
 
-    Ok(PrettyJson(ProjectOutput {
-        name,
-        config_path,
-        config_error,
-        pipelines,
-        adapters,
-        compile_error,
-        models_compiled,
-        diagnostics,
+/// The [`ProjectOutput`] fields that come from the bound config.
+struct ProjectConfigPart {
+    name: String,
+    config_path: Option<String>,
+    config_error: Option<String>,
+    pipelines: Vec<crate::output::ProjectPipelineOutput>,
+    adapters: Vec<crate::output::ProjectAdapterOutput>,
+    branch_approval_required: Option<bool>,
+}
+
+impl ProjectConfigPart {
+    /// Loads the bound config. A recorded `read_failure` is reported as
+    /// `config_error` and the file is not read again.
+    fn load(config_path: Option<&std::path::Path>, read_failure: Option<String>) -> Self {
+        let mut part = Self {
+            name: "rocky".to_string(),
+            config_path: None,
+            config_error: None,
+            pipelines: Vec::new(),
+            adapters: Vec::new(),
+            branch_approval_required: None,
+        };
+        let Some(path) = config_path else {
+            return part;
+        };
+        if let Some(dir) = path.parent().and_then(|dir| dir.file_name()) {
+            part.name = dir.to_string_lossy().to_string();
+        }
+        part.config_path = Some(path.display().to_string());
+        if read_failure.is_some() {
+            part.config_error = read_failure;
+            return part;
+        }
+        match rocky_core::config::load_rocky_config(path) {
+            Ok(config) => {
+                part.pipelines = config
+                    .pipelines
+                    .iter()
+                    .map(|(pipeline, cfg)| crate::output::ProjectPipelineOutput {
+                        name: pipeline.clone(),
+                        pipeline_type: pipeline_type_label(cfg).to_string(),
+                    })
+                    .collect();
+                part.adapters = config
+                    .adapters
+                    .iter()
+                    .map(|(adapter, cfg)| crate::output::ProjectAdapterOutput {
+                        name: adapter.clone(),
+                        adapter_type: cfg.adapter_type.clone(),
+                    })
+                    .collect();
+                part.branch_approval_required = Some(config.branch.approval.required);
+            }
+            Err(e) => part.config_error = Some(e.redacted_message()),
+        }
+        part
+    }
+}
+
+/// The [`ProjectOutput`] fields that come from the last compile.
+struct ProjectCompilePart {
+    compile_error: Option<String>,
+    models_compiled: Option<u64>,
+    diagnostics: crate::output::ProjectDiagnosticsOutput,
+}
+
+impl ProjectCompilePart {
+    fn of(
+        compile_error: Option<String>,
+        result: Option<&rocky_compiler::compile::CompileResult>,
+    ) -> Self {
+        // A failed compile produced no result, and `publish_failure` dropped
+        // the previous one with it, so there are no counts to show. Zero
+        // counts, and `has_errors` true: this is not a clean project.
+        let result = result.filter(|_| compile_error.is_none());
+        let diagnostics = match result {
+            Some(result) => crate::output::ProjectDiagnosticsOutput {
+                total: result.diagnostics.len() as u64,
+                warnings: result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == rocky_compiler::diagnostic::Severity::Warning)
+                    .count() as u64,
+                has_errors: result.has_errors,
+            },
+            None => crate::output::ProjectDiagnosticsOutput {
+                total: 0,
+                warnings: 0,
+                has_errors: compile_error.is_some(),
+            },
+        };
+        Self {
+            models_compiled: result.map(|r| r.semantic_graph.models.len() as u64),
+            compile_error,
+            diagnostics,
+        }
+    }
+}
+
+/// The body of `GET /api/v1/project`: the two parts above plus the last run
+/// read from the state store at `state_path`. A missing store is no run.
+fn compute_project(
+    config: ProjectConfigPart,
+    compile: ProjectCompilePart,
+    state_path: &std::path::Path,
+) -> anyhow::Result<ProjectOutput> {
+    let last_run = if state_path.exists() {
+        let store = rocky_core::state::StateStore::open_read_only_or_empty(state_path)?;
+        // The project's last PRODUCTION run (#2201); a run recorded
+        // before runs carried a scope is eligible and says so.
+        let latest = store.list_runs_matching(1, |r| {
+            r.counts_as_production(rocky_core::state::UnrecordedScope::Count)
+        })?;
+        latest
+            .into_iter()
+            .next()
+            .map(|run| crate::output::ProjectRunOutput {
+                run_scope: crate::output::RunScopeKind::of(&run),
+                run_id: run.run_id,
+                started_at: run.started_at.to_rfc3339(),
+                finished_at: run.finished_at.to_rfc3339(),
+                status: format!("{:?}", run.status),
+                models_executed: run.models_executed.len() as u64,
+                trigger: format!("{:?}", run.trigger),
+            })
+    } else {
+        None
+    };
+    Ok(ProjectOutput {
+        name: config.name,
+        config_path: config.config_path,
+        config_error: config.config_error,
+        pipelines: config.pipelines,
+        adapters: config.adapters,
+        compile_error: compile.compile_error,
+        models_compiled: compile.models_compiled,
+        diagnostics: compile.diagnostics,
         last_run,
-        branch_approval_required,
-    }))
+        branch_approval_required: config.branch_approval_required,
+    })
 }
 
 /// A pipeline's kind by its config variant, without exposing the enum.
@@ -1474,12 +1516,21 @@ async fn compile_status(
     let models_dir = state.models_dir.clone();
     let contracts_dir = state.contracts_dir.clone();
     let state_path = state_path_for(&state);
+    // No `--models`: every transformation pipeline's folder, as the server's
+    // own compile and `GET /api/v1/lint` read them. One folder would let a
+    // clean `models/` hide an error in another pipeline's folder.
+    let scope = if state.models_dir_is_explicit {
+        crate::commands::ModelScope::Dir
+    } else {
+        crate::commands::ModelScope::WholeProject
+    };
 
     let output = store_read(&state, move || {
-        compile_output(
+        compile_output_scoped(
             config_path.as_deref(),
             &state_path,
             &models_dir,
+            scope,
             contracts_dir.as_deref(),
             None,  // model_filter
             false, // do_expand_macros
@@ -1489,9 +1540,30 @@ async fn compile_status(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
+    .map_err(|e| ApiError::internal(read_error_text(&e, &state)))?;
+
+    // Project-relative file paths, as `GET /api/v1/lint` gives them. A config
+    // named by an absolute path makes the compiler's paths absolute.
+    let mut output = output;
+    if let Ok(root) = std::path::absolute(served_project_root(&state)) {
+        for diagnostic in &mut output.diagnostics {
+            if let Some(span) = diagnostic.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+    }
 
     Ok(PrettyJson(output))
+}
+
+/// `file` relative to `root`, with `./` taken off, when it lies under `root`.
+/// A relative `file` is read against the working directory.
+fn project_relative(file: &str, root: &std::path::Path) -> Option<String> {
+    let absolute = std::path::absolute(file).ok()?;
+    let relative = absolute.strip_prefix(root).ok()?;
+    Some(relative.to_string_lossy().into_owned())
 }
 
 /// `POST /api/v1/compile` — recompile in place.
@@ -1570,7 +1642,7 @@ async fn full_dag(
         )
     })
     .await?
-    .map_err(|e| ApiError::internal(route_text(&format!("{e:#}"), &state)))?;
+    .map_err(|e| ApiError::internal(read_error_text(&e, &state)))?;
 
     let compile = state.compile_result.read().await;
     Ok(PrettyJson(mark_compiled_nodes(output, compile.as_ref())))
@@ -1804,6 +1876,14 @@ async fn get_product(
                 &state_path,
                 chrono::Utc::now(),
             );
+            // `cost_month_error` can quote the config load error. A config
+            // that does not load replaces it with the redacted report.
+            if status.cost_month_error.is_some()
+                && let Err(error) =
+                    rocky_core::config::load_optional_project_config(Some(config_path))
+            {
+                status.cost_month_error = Some(error.redacted_message());
+            }
         }
         Ok(Some(status))
     })
@@ -1876,7 +1956,7 @@ async fn cost_month(
         return Err(ApiError::engine_not_ready());
     };
     let state_path = state_path_for(&state);
-    let output = store_read(&state, move || -> anyhow::Result<ProductMonthCostOutput> {
+    let mut output = store_read(&state, move || -> anyhow::Result<ProductMonthCostOutput> {
         let now = chrono::Utc::now();
         let month = match query.month {
             Some(month) => month,
@@ -1886,6 +1966,10 @@ async fn cost_month(
     })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
+    // A warning can carry the reason a model file did not load.
+    for warning in &mut output.warnings {
+        *warning = with_config_errors_redacted(warning);
+    }
     Ok(PrettyJson(output))
 }
 
@@ -2103,7 +2187,7 @@ async fn review_diff(
         Ok(output) => Ok(PrettyJson(output)),
         // The reviewability refusal is already handled above, so anything left
         // here is a genuine failure of this server.
-        Err(e) => Err(ApiError::internal(route_text(&format!("{e:#}"), &state))),
+        Err(e) => Err(ApiError::internal(read_error_text(&e, &state))),
     }
 }
 
@@ -2127,8 +2211,8 @@ async fn review_diff(
 ///   pool, so the deadline is observed while it runs (#1816). Only one sample
 ///   runs at a time — a second is refused at once rather than queued behind
 ///   a call that may take the whole 30 seconds — and the permit rides with
-///   the blocking stage, so a compile the route stopped waiting for keeps the
-///   lane until it returns.
+///   the work, so a compile or a query the route stopped waiting for keeps
+///   the lane until it returns (#2987).
 ///
 /// The response carries `Cache-Control: no-store`: the body is warehouse rows,
 /// and `GET` is the one method a browser, a proxy or a service worker caches
@@ -2173,25 +2257,33 @@ async fn model_rows(
     };
 
     let timeout = state.sample_timeout();
-    let sample = tokio::time::timeout(
-        timeout,
-        crate::commands::compute_preview_rows(
-            &config,
+    let models_dir = state.models_dir.clone();
+    let run_config = config.clone();
+    let runtime = tokio::runtime::Handle::current();
+    // The whole sample runs on the blocking pool and the permit rides with it,
+    // as in `bounded_warehouse_read`: a compile or a query that outlives the
+    // deadline keeps the lane until it ends (#1816). A query left running
+    // still holds its DuckDB lease, so freeing the lane early would let the
+    // next read collide with it (#2987).
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(crate::commands::compute_preview_rows(
+            &run_config,
             &name,
             query.cte.as_deref(),
             limit,
             consented,
             query.pipeline.as_deref(),
-            &state.models_dir,
+            &models_dir,
             // Ad-hoc SQL is never reachable over HTTP.
             None,
-            // The permit goes with the sample, into its blocking stage: a
-            // compile that outlives the deadline keeps the lane until it
-            // returns (#1816).
             Some(permit),
-        ),
-    )
-    .await;
+        ))
+    });
+    let sample = match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(join)) => return Err(map_join_err(&join)),
+        Err(elapsed) => Err(elapsed),
+    };
 
     match sample {
         Ok(Ok(output)) => {
@@ -2201,7 +2293,12 @@ async fn model_rows(
                 .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             Ok(response)
         }
-        Ok(Err(failure)) => Err(sample_failure_to_api_error(failure)),
+        Ok(Err(mut failure)) => {
+            if failure.kind == "config_error" {
+                failure.message = redact_config_load_error(&failure.message, config.clone()).await;
+            }
+            Err(sample_failure_to_api_error(failure))
+        }
         Err(_) => Err(ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "sample_timeout",
@@ -2221,7 +2318,7 @@ fn warehouse_consent(headers: &HeaderMap) -> bool {
 }
 
 /// Run a warehouse read under the bounds of `GET /api/v1/models/{name}/rows`:
-/// one at a time across all three routes, the sample deadline, never a partial
+/// one at a time across all four routes, the sample deadline, never a partial
 /// result, and `Cache-Control: no-store`.
 ///
 /// The whole read runs on the blocking pool and the permit rides with it, so
@@ -2330,14 +2427,97 @@ fn map_warehouse_read_err(
     {
         return map_state_err(error, state);
     }
-    let message = format!("{error:#}");
+    // A chain with no config error in it is not rebuilt. A model or adapter
+    // error can still quote a value from a file, so its quoted spans are
+    // hidden, as before.
+    let message = redacted_error_chain(error.as_ref())
+        .unwrap_or_else(|| with_quoted_spans_hidden(&format!("{error:#}")));
     if error
         .downcast_ref::<rocky_core::config::ConfigError>()
         .is_some()
     {
         return ApiError::config_invalid(&route_text(&message, state));
     }
-    ApiError::internal(route_text(&without_config_values(&message), state))
+    ApiError::internal(route_text(&message, state))
+}
+
+/// For an error of a warehouse read route that is not a config error: every
+/// quoted span becomes `<value>`, except one that names a key, field or table.
+/// It cannot tell a value from a name, so it hides both; a config error goes
+/// through [`redacted_error_chain`] instead.
+///
+/// `serde` and the config loader quote the offending value in the reason
+/// (``invalid type: integer `99887766` ``, ``unknown variant `X` ``,
+/// `unsupported pipeline type: 'X'`). This drops the TOML source snippet, then
+/// replaces every quoted span with `<value>`, except a span that names a key,
+/// field or table (``for key `adapter.default.token` ``).
+fn with_quoted_spans_hidden(message: &str) -> String {
+    let message = without_toml_source_snippet(message);
+    let chars: Vec<char> = message.chars().collect();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts_span = matches!(c, '`' | '\'' | '"')
+            && (i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ':' | '(' | '['));
+        let close = starts_span.then(|| closing_quote(&chars, i)).flatten();
+        let Some(close) = close else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+        let before = out.trim_end().to_ascii_lowercase();
+        let names_a_key = ["key", "field", "table", "section"]
+            .iter()
+            .any(|word| before.ends_with(word));
+        if names_a_key {
+            out.extend(&chars[i..=close]);
+        } else {
+            out.push_str("`<value>`");
+        }
+        i = close + 1;
+    }
+    out
+}
+
+/// The index of the quote that closes the one at `open`.
+///
+/// `serde` prints a string value in its `Debug` form, so a double quote inside
+/// the value arrives as `\"` and does not close the span.
+fn closing_quote(chars: &[char], open: usize) -> Option<usize> {
+    let quote = chars[open];
+    let mut k = open + 1;
+    while k < chars.len() {
+        if quote == '"' && chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == quote {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Drop the source lines a TOML parse error quotes.
+///
+/// `toml` renders `TOML parse error at line L, column C`, then a gutter line
+/// (`  |`), the source line (`L | text`), a caret line (`  |   ^`) and the
+/// reason. Only the source line quotes the file, but the whole snippet goes:
+/// the header already gives the line and column.
+fn without_toml_source_snippet(message: &str) -> String {
+    let is_snippet = |line: &str| {
+        let rest = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.trim_start().starts_with('|')
+    };
+    message
+        .lines()
+        .filter(|line| !is_snippet(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Query string of `GET /api/v1/estimate`.
@@ -2454,7 +2634,8 @@ async fn freshness(
 /// they can act on, rather than a bare "unmaskable column" they will read as a
 /// bug. The refusal itself is unchanged and stays fail-closed: nothing is ever
 /// served unmasked.
-fn sample_failure_to_api_error(failure: crate::commands::PreviewFailure) -> ApiError {
+fn sample_failure_to_api_error(mut failure: crate::commands::PreviewFailure) -> ApiError {
+    failure.message = with_config_errors_redacted(&failure.message);
     let status = match failure.kind.as_str() {
         "model_not_found" => StatusCode::NOT_FOUND,
         "warehouse_gated" => StatusCode::FORBIDDEN,
@@ -2556,10 +2737,41 @@ async fn governor_brief(
     let state_path = state_path_for(&state);
     let output = store_read(&state, move || {
         compute_brief(&root, &state_path, &config, since, chrono::Utc::now())
+            .map(|output| without_brief_config_values(output, &config))
     })
     .await?
     .map_err(|e| map_state_err(e, &state))?;
     Ok(PrettyJson(output))
+}
+
+/// The brief carries a config load error in `config_error` and again as the
+/// note of each section that needs the config. Both are replaced by the
+/// redacted report of the same load `rocky brief` runs; `rocky brief` prints
+/// them unchanged.
+fn without_brief_config_values(
+    mut output: BriefOutput,
+    config_path: &std::path::Path,
+) -> BriefOutput {
+    let Some(raw) = output.config_error.take() else {
+        return output;
+    };
+    // `config_error` is set only when the config did not load. If it loads
+    // now, the old text is still not shown.
+    let clean = match rocky_core::config::load_optional_project_config(Some(config_path)) {
+        Err(error) => config_error_field(&raw, &error),
+        Ok(_) => format!("the config did not load; {REASON_NOT_SHOWN}"),
+    };
+    for note in [
+        &mut output.cost.note,
+        &mut output.autonomy.note,
+        &mut output.scheduler.note,
+    ] {
+        if note.as_deref() == Some(raw.as_str()) {
+            *note = Some(clean.clone());
+        }
+    }
+    output.config_error = Some(clean);
+    output
 }
 
 /// `GET /api/v1/audit/scorecard` — canonical [`AuditScorecardOutput`].
@@ -2769,66 +2981,6 @@ struct ComplianceQuery {
     exceptions_only: bool,
 }
 
-/// Drop the source lines a TOML parse error quotes.
-///
-/// `toml` renders `TOML parse error at line L, column C`, then a gutter line
-/// (`  |`), the source line (`L | text`), a caret line (`  |   ^`) and the
-/// reason. Only the source line can carry a literal secret, but the whole
-/// snippet goes: the header already gives the line and column.
-/// What an HTTP route may say about a config error: the line and column, the
-/// key path and a reason with no value in it.
-///
-/// `serde` and the config loader quote the offending value in the reason
-/// (``invalid type: integer `99887766` ``, ``unknown variant `X` ``,
-/// `unsupported pipeline type: 'X'`). A literal token placed in a typed field
-/// shows up there. This drops the TOML source snippet, then replaces every
-/// quoted span with `<value>`, except a span that names a key, field or table
-/// (``for key `adapter.default.token` ``). The CLI's own report is unchanged.
-fn without_config_values(message: &str) -> String {
-    let message = without_toml_source_snippet(message);
-    let chars: Vec<char> = message.chars().collect();
-    let mut out = String::with_capacity(message.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let starts_span = matches!(c, '`' | '\'' | '"')
-            && (i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ':' | '(' | '['));
-        let close = starts_span
-            .then(|| (i + 1..chars.len()).find(|&k| chars[k] == c))
-            .flatten();
-        let Some(close) = close else {
-            out.push(c);
-            i += 1;
-            continue;
-        };
-        let before = out.trim_end().to_ascii_lowercase();
-        let names_a_key = ["key", "field", "table", "section"]
-            .iter()
-            .any(|word| before.ends_with(word));
-        if names_a_key {
-            out.extend(&chars[i..=close]);
-        } else {
-            out.push_str("`<value>`");
-        }
-        i = close + 1;
-    }
-    out
-}
-
-fn without_toml_source_snippet(message: &str) -> String {
-    let is_snippet = |line: &str| {
-        let rest = line
-            .trim_start()
-            .trim_start_matches(|c: char| c.is_ascii_digit());
-        rest.trim_start().starts_with('|')
-    };
-    message
-        .lines()
-        .filter(|line| !is_snippet(line))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// `GET /api/v1/compliance` — canonical [`ComplianceOutput`].
 ///
 /// The same bytes as `rocky compliance --output json` for the project the
@@ -2856,7 +3008,8 @@ async fn compliance(
     .map_err(|e| map_join_err(&e))?
     .map_err(|e| match e {
         crate::commands::ComplianceRouteError::Config { .. } => {
-            ApiError::config_invalid(&route_text(&e.to_string(), &state))
+            let message = redacted_error_chain(&e).unwrap_or_else(|| e.to_string());
+            ApiError::config_invalid(&route_text(&message, &state))
         }
         crate::commands::ComplianceRouteError::Models(_) => {
             ApiError::internal(route_text(&e.to_string(), &state))
@@ -2961,6 +3114,47 @@ fn served_project_root(state: &ServerState) -> std::path::PathBuf {
     }
 }
 
+/// A field that reports `error`, the config load error the same loader gives
+/// now, with no config value in it.
+///
+/// The raw report is replaced by the redacted one where the field quotes it.
+/// A field that reports it some other way is replaced whole, so its text can
+/// never pass through.
+fn config_error_field(text: &str, error: &rocky_core::config::ConfigError) -> String {
+    let raw = error.to_string();
+    let redacted = error.redacted_message();
+    if text.contains(&raw) {
+        text.replace(&raw, &redacted)
+    } else {
+        redacted
+    }
+}
+
+/// [`config_error_field`] for a field that reports the error of
+/// [`rocky_core::config::load_rocky_config`]. When the config loads now, the
+/// field reports an adapter refusal and is replaced by fixed text.
+async fn redact_config_load_error(text: &str, config_path: std::path::PathBuf) -> String {
+    let error = tokio::task::spawn_blocking(move || {
+        rocky_core::config::load_rocky_config(&config_path).err()
+    })
+    .await
+    .ok()
+    .flatten();
+    match error {
+        Some(error) => config_error_field(text, &error),
+        // The config loads, so the adapters refused it. That reason can quote
+        // what the file sets, such as a path.
+        None => format!("the adapter configuration was refused; {REASON_NOT_SHOWN}"),
+    }
+}
+
+/// [`route_text`] of an error chain. A chain that holds a config error also
+/// loses every value it quotes.
+fn read_error_text(err: &anyhow::Error, state: &ServerState) -> String {
+    let message = redacted_error_chain(err.as_ref()).unwrap_or_else(|| format!("{err:#}"));
+    route_text(&message, state)
+}
+
 /// The message of an error that reached a read route's response, with the
 /// absolute project root, models directory and working directory replaced by
 /// `.`, so the body names no absolute local path.
@@ -2998,20 +3192,25 @@ fn scrubbed_message(message: &str, state: &ServerState) -> String {
             message = message.replace(&root, ".");
         }
     }
-    message
+    with_config_errors_redacted(&message)
 }
 
 /// Map an error from a pure, config-reading route. A `rocky.toml` the engine
 /// cannot read is `500 config_invalid`; anything else is `500 internal_error`.
 /// Both messages are scrubbed of absolute paths.
 fn map_pure_read_err(err: &anyhow::Error, state: &ServerState) -> ApiError {
-    let message = scrubbed_message(&format!("{err:#}"), state);
+    let lint = err.downcast_ref::<crate::commands::LintConfigError>();
+    let message = scrubbed_message(
+        &lint
+            .map(crate::commands::LintConfigError::redacted_message)
+            .or_else(|| redacted_error_chain(err.as_ref()))
+            .unwrap_or_else(|| format!("{err:#}")),
+        state,
+    );
     if err
         .downcast_ref::<rocky_core::config::ConfigError>()
         .is_some()
-        || err
-            .downcast_ref::<crate::commands::LintConfigError>()
-            .is_some()
+        || lint.is_some()
     {
         ApiError::config_invalid(&message)
     } else {
@@ -3113,20 +3312,62 @@ async fn hooks_list(
 struct RetentionQuery {
     /// Report one model only (`rocky retention-status --model`).
     model: Option<String>,
+    /// Read each declared retention back from the warehouse
+    /// (`rocky retention-status --drift`). Needs [`CONSENT_HEADER`] on a remote
+    /// adapter. Absent or `false`: no warehouse is probed.
+    #[serde(default)]
+    drift: bool,
 }
 
-/// `GET /api/v1/retention` — canonical [`RetentionStatusOutput`].
+/// `GET /api/v1/retention` — canonical `RetentionStatusOutput`.
 ///
-/// What `rocky retention-status --output json` prints without `--drift`: each
-/// model's declared retention, from the server's compiled project, through
-/// the function the CLI calls. It probes no warehouse. An unknown `model` is
-/// `404 model_not_found`.
+/// Without `drift`, what `rocky retention-status --output json` prints without
+/// `--drift`: each model's declared retention, from the server's compiled
+/// project, through the function the CLI calls. It probes no warehouse. An
+/// unknown `model` is `404 model_not_found`.
+///
+/// With `drift=true`, what `--drift` prints: only the models that declare a
+/// retention policy, each read back from the warehouse. It runs only on that
+/// request, needs the consent header on a remote adapter, and is bounded by
+/// [`bounded_warehouse_read`] (`retention_timeout`).
 async fn retention(
     State(state): State<Arc<ServerState>>,
     ApiQuery(query): ApiQuery<RetentionQuery>,
-) -> Result<PrettyJson<RetentionStatusOutput>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if state.compile_result.read().await.is_none() {
         return Err(ApiError::engine_not_ready());
+    }
+    if query.drift {
+        let config = state
+            .config_path
+            .clone()
+            .ok_or_else(ApiError::engine_not_ready)?;
+        let targets = {
+            let lock = state.compile_result.read().await;
+            let result = lock.as_ref().ok_or_else(ApiError::engine_not_ready)?;
+            crate::commands::retention_probe_targets(&result.project.models, query.model.as_deref())
+        }
+        .map_err(
+            |e| match e.downcast_ref::<crate::commands::ModelNotFound>() {
+                Some(missing) => ApiError::model_not_found(&missing.0),
+                None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
+            },
+        )?;
+        let access = crate::commands::WarehouseAccess::ReadRoute {
+            allow_warehouse: warehouse_consent(&headers),
+            deadline: Some(std::time::Instant::now() + state.sample_timeout()),
+        };
+        let shared = Arc::clone(&state);
+        let model = query.model.clone();
+        return bounded_warehouse_read(&state, "retention_timeout", move || async move {
+            #[cfg(test)]
+            crate::commands::hold_read_for_test(&config).await;
+            crate::commands::retention_drift_read(access, &config, targets, model.as_deref())
+                .await
+                .map_err(|e| map_warehouse_read_err(e, &shared, "retention_timeout"))
+        })
+        .await;
     }
     let shared = Arc::clone(&state);
     let output = tokio::task::spawn_blocking(move || {
@@ -3146,7 +3387,7 @@ async fn retention(
             None => ApiError::internal(scrubbed_message(&format!("{e:#}"), &state)),
         },
     )?;
-    Ok(PrettyJson(output))
+    Ok(PrettyJson(output).into_response())
 }
 
 /// Query string of `GET /api/v1/gc/derivable`.
@@ -3244,8 +3485,8 @@ async fn lint(State(state): State<Arc<ServerState>>) -> Result<PrettyJson<LintOu
 ///
 /// What `rocky doctor --check-set local --output json` prints: config, state
 /// store, state schema, adapter and pipeline configuration, state backend type,
-/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency` and
-/// `auth`, so it makes no network call, no warehouse call and no write to a
+/// scheduler and webhook spool. It skips `state_rw`, `state_concurrency`,
+/// `auth` and `statement_timeout`, so it makes no network call, no warehouse call and no write to a
 /// remote state backend.
 ///
 /// A plain route, not a job: every check reads a local file, so it answers in
@@ -3267,25 +3508,27 @@ async fn doctor_local(
     // The local checks await nothing that blocks, so the report is built on the
     // store's blocking thread, behind the same gate every store read takes.
     let output = store_read(&state, move || {
-        tokio::runtime::Handle::current().block_on(crate::commands::doctor_output(
+        let output = tokio::runtime::Handle::current().block_on(crate::commands::doctor_output(
             &config_path,
             &state_path,
             None,
             crate::commands::DoctorCheckSet::Local,
             false,
-        ))
+        ));
+        scrub_doctor_output(output, &config_path_for_scrub, &state_path_for_scrub)
     })
     .await?;
-    Ok(PrettyJson(scrub_doctor_output(
-        output,
-        &config_path_for_scrub,
-        &state_path_for_scrub,
-    )))
+    Ok(PrettyJson(output))
 }
 
-/// Make a doctor report safe to serve: the quoted TOML source lines go (the
-/// same scrub `config_invalid` applies), and the config path and the project
-/// root it sits in become relative to the project root.
+/// Make a doctor report safe to serve: the config error the checks quote is
+/// replaced by its redacted report, every other quoted value is hidden, and
+/// the config path and the project root it sits in become relative to the
+/// project root.
+///
+/// The checks print the error of [`rocky_core::config::load_rocky_config`];
+/// this loads the config the same way to find that text. It reads the file,
+/// so it runs on a blocking thread.
 fn scrub_doctor_output(
     mut output: crate::commands::DoctorOutput,
     config_path: &std::path::Path,
@@ -3309,8 +3552,25 @@ fn scrub_doctor_output(
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
     };
+    let config_error = rocky_core::config::load_rocky_config(config_path)
+        .err()
+        .map(|error| (error.to_string(), error.redacted_message()));
+    // Text outside the config error can quote a value too: another check's
+    // reason, or the config error itself when a check prints it in a form
+    // other than its `Display`. That text gets the general scrub: a config
+    // error in it is rebuilt, then every quoted span that does not name a key
+    // is hidden. The redacted report is left as it is, so the scrub cannot
+    // take its key names away.
+    let hide_values = |text: &str| with_quoted_spans_hidden(&with_config_errors_redacted(text));
     let scrub = |text: &str| -> String {
-        let text = without_config_values(text);
+        let text = match &config_error {
+            Some((raw, redacted)) if !raw.is_empty() && text.contains(raw.as_str()) => text
+                .split(raw.as_str())
+                .map(hide_values)
+                .collect::<Vec<_>>()
+                .join(redacted),
+            Some(_) | None => hide_values(text),
+        };
         let text = text.replace(&state.to_string_lossy().into_owned(), &state_shown);
         let text = text.replace(&state_path.to_string_lossy().into_owned(), &state_shown);
         let text = text.replace(&config.to_string_lossy().into_owned(), &config_name);
@@ -3353,11 +3613,16 @@ async fn schedule_status(
     // --scheduler` and a cron `rocky tick` are reported against one tick lock.
     let rocky_dir = crate::commands::scheduler::rocky_dir_for_config(&config_path);
 
-    let output = store_read(&state, move || {
+    let mut output = store_read(&state, move || {
         schedule_status_output(&config_path, &state_path, &rocky_dir, chrono::Utc::now())
     })
     .await?
     .map_err(|e| map_schedule_err(e, &state))?;
+    for pipeline in &mut output.pipelines {
+        if let Some(reason) = &mut pipeline.config_error {
+            *reason = rocky_core::schedule::demand::ScheduleConfigError::redacted_text(reason);
+        }
+    }
     Ok(PrettyJson(output))
 }
 
@@ -3592,8 +3857,10 @@ async fn policy_show(
     let Some(config_path) = state.config_path.clone() else {
         return Err(ApiError::engine_not_ready());
     };
-    let (policy, state_cfg) = policy_show_config(&config_path)
-        .map_err(|e| ApiError::config_invalid(&route_text(&format!("{e:#}"), &state)))?;
+    let (policy, state_cfg) = policy_show_config(&config_path).map_err(|e| {
+        let message = redacted_error_chain(e.as_ref()).unwrap_or_else(|| format!("{e:#}"));
+        ApiError::config_invalid(&route_text(&message, &state))
+    })?;
     // With no `[policy]` block the enforcement gate returns NotConfigured
     // before it reads a freeze source. The route reads neither too, so it
     // cannot list a freeze the engine would not honour. Same branch the CLI
@@ -3706,7 +3973,10 @@ async fn webhook_trigger(
         };
         let config = match rocky_core::config::load_rocky_config(config_path) {
             Ok(c) => c,
-            Err(e) => return WebhookAccept::Failed(format!("config load failed: {e}")),
+            Err(e) => {
+                let reason = e.redacted_message();
+                return WebhookAccept::Failed(format!("config load failed: {reason}"));
+            }
         };
         if !config.pipelines.contains_key(&pipeline_for_task) {
             return WebhookAccept::PipelineNotFound;
@@ -4435,6 +4705,25 @@ async fn submit_diff(
     submit_job(JobKind::Diff, state, &headers, &body).await
 }
 
+/// `POST /api/v1/jobs/lineage_diff` — the model diff with its downstream
+/// impact: `rocky lineage-diff` (read-only; no mutation permit). It takes the
+/// same body as `diff` except `semantic`: `{"base": "<git ref>"}`, optional,
+/// default `main`. Any other field is `400 bad_request`. It compares the
+/// merge base of `base` and `HEAD` with the `HEAD` commit; uncommitted edits
+/// are not compared. The result is the command's `LineageDiffOutput`: each
+/// changed column's downstream consumers on `HEAD`, `consumer_impact` for a
+/// removed column, and both refs (`base_ref`, `head_ref`, `base_commit`). It
+/// shares the diff's single-flight slot: while a `diff` or a `lineage_diff`
+/// runs, a second submission of either is refused `409 mutation_in_progress`
+/// with the running job's id. Seed, git and trace rules are those of `diff`.
+async fn submit_lineage_diff(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    submit_job(JobKind::LineageDiff, state, &headers, &body).await
+}
+
 /// `GET /api/v1/branches` — canonical [`BranchListOutput`].
 ///
 /// The same bytes as `rocky branch list --output json` against the state
@@ -4483,9 +4772,9 @@ async fn submit_job(
     // Layer 1: the app-level single-mutating-job guard. `plan` never takes it.
     // A second `run`/`apply` while one is held returns the holder's id as a
     // `409 mutation_in_progress` rather than colliding on the redb flock.
-    // `diff` is read-only but single-flight: it takes its own slot, never the
-    // mutation permit, so it cannot block a run.
-    let permit = if kind == JobKind::Diff {
+    // `diff` and `lineage_diff` are read-only but single-flight: they share
+    // their own slot, never the mutation permit, so they cannot block a run.
+    let permit = if kind.is_diff() {
         match state.diff_permit.try_acquire(&job_id) {
             Ok(guard) => Some(guard),
             Err(running_job_id) => return Err(ApiError::diff_in_progress(&running_job_id)),
@@ -4599,7 +4888,8 @@ fn validate_job_plan_id(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         | JobKind::Promote
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
         JobKind::Apply | JobKind::Approve => match request.plan_id.as_deref() {
             Some(plan_id) if is_plan_id(plan_id) => Ok(()),
             Some(_) | None => Err(ApiError::invalid_plan_id(kind)),
@@ -4709,12 +4999,13 @@ fn validate_base_field(request: &JobRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Refuse a `diff` body the CLI would not take, before the permit is taken or
-/// an argv is built. `base` is passed to `git` as a revision, so it is held to
-/// the same rule as the `preview` and `promote` base. Other kinds ignore the
-/// diff fields.
+/// Refuse a `diff` or `lineage_diff` body the CLI would not take, before the
+/// permit is taken or an argv is built. `base` is passed to `git` as a
+/// revision, so it is held to the same rule as the `preview` and `promote`
+/// base. `semantic` is a `diff` field only: `rocky lineage-diff` has no
+/// `--semantic`. Other kinds ignore the diff fields.
 fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiError> {
-    if kind != JobKind::Diff {
+    if !kind.is_diff() {
         return Ok(());
     }
     // Destructured without `..`, so a field added to `JobRequest` cannot pass
@@ -4732,8 +5023,14 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         table,
         catalog,
         base: _,
-        semantic: _,
+        semantic,
     } = request;
+    let takes = if kind == JobKind::Diff {
+        "a diff job does not take `{field}`: it takes only `base` and `semantic`"
+    } else {
+        "a lineage_diff job does not take `{field}`: it takes only `base`"
+    };
+    let semantic_refused = kind == JobKind::LineageDiff && semantic.is_some();
     for (field, given) in [
         ("filter", filter.is_some()),
         ("pipeline", pipeline.is_some()),
@@ -4746,11 +5043,10 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         ("name", name.is_some()),
         ("table", table.is_some()),
         ("catalog", catalog.is_some()),
+        ("semantic", semantic_refused),
     ] {
         if given {
-            return Err(ApiError::bad_request(format!(
-                "a diff job does not take `{field}`: it takes only `base` and `semantic`"
-            )));
+            return Err(ApiError::bad_request(takes.replace("{field}", field)));
         }
     }
     validate_base_field(request)
@@ -5037,7 +5333,7 @@ async fn gate_job_against_project(
             let required = tokio::task::spawn_blocking(move || {
                 rocky_core::config::load_rocky_config(&config_path)
                     .map(|config| config.branch.approval.required)
-                    .map_err(|e| format!("{e:#}"))
+                    .map_err(|e| e.redacted_message())
             })
             .await
             .map_err(|e| map_join_err(&e))?
@@ -5057,7 +5353,7 @@ async fn gate_job_against_project(
                 judge_apply(plan.as_ref(), &|| {
                     rocky_core::config::load_rocky_config(&config_path).map_err(Into::into)
                 })
-                .map_err(|e| format!("{e:#}"))
+                .map_err(|e| redacted_error_chain(e.as_ref()).unwrap_or_else(|| format!("{e:#}")))
             })
             .await
             .map_err(|e| map_join_err(&e))?
@@ -5083,7 +5379,8 @@ async fn gate_job_against_project(
         | JobKind::Preview
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
     }
 }
 
@@ -5357,6 +5654,21 @@ fn job_subprocess_args(
                 args.push(base.into());
             }
         }
+        JobKind::LineageDiff => {
+            // `rocky lineage-diff [<base>]`, under the `diff` rules: the seed
+            // comes from `HEAD`, and the ref is its own entry after `--`.
+            // `validate_diff_fields` refused `semantic`, which this command
+            // does not take.
+            if let Some(models) = &dirs.models {
+                args.push("--models".into());
+                args.push(models.into());
+            }
+            args.push("--seed-from-head".into());
+            if let Some(base) = &request.base {
+                args.push("--".into());
+                args.push(base.into());
+            }
+        }
         JobKind::Test | JobKind::Ci => {
             if let Some(models) = &dirs.models {
                 args.push("--models".into());
@@ -5464,10 +5776,46 @@ async fn execute_job_subprocess(
             // Surface the actionable part of stderr as the error: the final
             // `Error:` / `Caused by:` block, never the child's tracing lines.
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = failed_job_error(kind.verb(), &output.status, &stderr);
+            let config_error = job_config_error(config_path).await;
+            let msg = failed_job_message(kind.verb(), &output.status, &stderr, config_error);
             (JobState::Failed, result, Some(msg))
         }
     }
+}
+
+/// The `error` of a failed job. `config_error` is [`job_config_error`]: when
+/// the config does not load, the job reports that, not its stderr.
+fn failed_job_message(
+    verb: &str,
+    status: &impl std::fmt::Display,
+    stderr: &str,
+    config_error: Option<String>,
+) -> String {
+    match config_error {
+        Some(redacted) => {
+            sanitize_job_text(&format!("`rocky {verb}` exited with {status}: {redacted}"))
+        }
+        None => failed_job_error(verb, status, stderr),
+    }
+}
+
+/// The redacted report of the config load error, when the project config
+/// does not load. A failed job's stderr then reports that error, with the
+/// values the file holds, so the job's `error` is this report instead.
+///
+/// The config is loaded when the job fails, with the loader that relaxes only
+/// unset credential variables. An error only the child's loader gives, such
+/// as an unset placeholder, stays in the child's stderr, which
+/// [`sanitize_job_text`] cleans. `None` when the config loads or there is none.
+async fn job_config_error(config_path: Option<std::path::PathBuf>) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        rocky_core::config::load_optional_project_config(config_path.as_deref())
+            .err()
+            .map(|error| error.redacted_message())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The terminal state of a job child that exited.
@@ -5805,7 +6153,7 @@ fn sanitize_job_text(text: &str) -> String {
         .filter(|line| !is_backtrace_line(line))
         .map(strip_panic_location)
         .collect();
-    let text = lines.join("\n");
+    let text = with_config_errors_redacted(&lines.join("\n"));
     let text = redact_absolute_paths(&crate::secret_filter::redact(text.trim()));
     let text = text.trim();
     if text.len() <= JOB_ERROR_MAX_BYTES {
@@ -6074,7 +6422,7 @@ fn job_subprocess_command(
     // from a partial clone's remote, which would write into the repository.
     // `ROCKY_TRACE_DISABLE` stops the child writing `.rocky/traces`. None of
     // these is ever set on this server process.
-    if kind == JobKind::Diff {
+    if kind.is_diff() {
         cmd.env(
             crate::commands::GIT_OPTIONAL_LOCKS_ENV,
             crate::commands::GIT_OPTIONAL_LOCKS_VALUE,
@@ -6082,13 +6430,15 @@ fn job_subprocess_command(
         cmd.env(DIFF_NO_LAZY_FETCH_ENV, "1");
         cmd.env(rocky_observe::traces::TRACE_DISABLE_ENV, "1");
     }
-    // An approval records the approver in the shared policy-decision ledger.
-    // The server's own `ROCKY_PRINCIPAL_ID` / `ROCKY_PRINCIPAL` name the
-    // operator who started `rocky serve`, not the person who clicked approve,
-    // so the child drops them: the row then reads `unnamed` over `http_api`,
-    // which is true, until named tokens can name the browser user.
+    // The server's own `ROCKY_PRINCIPAL_ID` names whoever started
+    // `rocky serve`, not the caller of this request, so no job child inherits
+    // it. Rows the child writes then read `unnamed`, which is true, until
+    // named tokens can name the caller. Scheduled and webhook runs are not
+    // HTTP jobs and still inherit it (`rocky_core::schedule::spawn`).
+    cmd.env_remove("ROCKY_PRINCIPAL_ID");
+    // `ROCKY_PRINCIPAL` is the class that policy evaluates, so removing it
+    // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
-        cmd.env_remove("ROCKY_PRINCIPAL_ID");
         cmd.env_remove("ROCKY_PRINCIPAL");
     }
     // The child runs in the project root: the directory of the bound
@@ -6249,6 +6599,7 @@ async fn list_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::compile_output;
     use std::io::Write;
     use std::path::PathBuf;
     use tower::ServiceExt;
@@ -6470,7 +6821,7 @@ mod tests {
     /// #1897. The filter covers a handler that does not use `PrettyJson`.
     ///
     /// `trigger_compile` hand-builds its body with axum's `Json` and inserts
-    /// `config_error` verbatim — the resolved-value leak path. This is the
+    /// `config_error`, which names the config path. This is the
     /// route a filter installed at the `PrettyJson` responder would have
     /// missed while looking correct, so it is pinned end to end through the
     /// real router rather than by calling `redact` directly.
@@ -6480,14 +6831,12 @@ mod tests {
         rocky_core::secret_registry::register_substitution("ROCKY_OUTERMOST_PROBE", secret);
 
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("rocky.toml");
-        // Valid TOML before substitution, broken after: the parse error then
-        // echoes the line with the RESOLVED value in it.
-        std::fs::write(
-            &config,
-            format!("[adapter]\ntype = \"duckdb\"\npath = {secret}\n"),
-        )
-        .unwrap();
+        // The registered value is a directory name, so `config_error` carries
+        // it in the config path.
+        let project = dir.path().join(secret);
+        std::fs::create_dir(&project).unwrap();
+        let config = project.join("rocky.toml");
+        std::fs::write(&config, "[adapter]\ntype = \"duckdb\"\npath = \n").unwrap();
         let state_path = dir.path().join("state.redb");
         let base = spawn_router(pinned_server(
             dir.path().join("models"),
@@ -8524,6 +8873,46 @@ mod tests {
         assert!(!err.message.contains(&cwd), "{}", err.message);
     }
 
+    /// `GET /api/v1/compile` reads every transformation pipeline's folder
+    /// when no `--models` was named, like the server's own compile and
+    /// `GET /api/v1/lint`. One folder alone would let a clean `models/` hide
+    /// an error in the second pipeline's folder (#2860).
+    #[tokio::test]
+    async fn compile_route_covers_every_pipeline_folder() {
+        let rel = RelativeDir::new();
+        let (config, models, state_path) = pipelines_project(&rel.0, true);
+        let state = pinned_server(models, config, &state_path);
+        wait_compiled(&state).await;
+        let served = state
+            .compile_result
+            .read()
+            .await
+            .as_ref()
+            .map(|r| r.project.models.len())
+            .unwrap();
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let out: serde_json::Value = resp.json().await.unwrap();
+        let models = out["models"].as_u64().unwrap() as usize;
+        assert_eq!(models, served, "{out}");
+        // `other/` holds `extra`; `models/` alone would miss it.
+        let only_models_dir = std::fs::read_dir(state.models_dir.clone())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "sql")
+            })
+            .count();
+        assert!(models > only_models_dir, "{models} vs {only_models_dir}");
+    }
+
     /// With no `rocky.toml` the routes answer as the CLI does: the catalog
     /// has an `unknown` project and config hash, lint reads the models
     /// directory, hooks and packages are empty.
@@ -8822,6 +9211,47 @@ mod tests {
         }
     }
 
+    /// `GET /retention?drift=true`: only models that declare a policy, never
+    /// cached. DuckDB has no probe, so its database is never opened (a missing
+    /// file is not created, not even refused) and `warehouse_days` stays absent.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn retention_drift_lists_declared_models_and_never_opens_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root, config, _state_path) = pure_routes_fixture(dir.path());
+        // The fixture's relative `x.duckdb` resolves against the process
+        // working directory; pin it inside the temp project.
+        let database = root.join("x.duckdb");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace(
+                "path = \"x.duckdb\"",
+                &format!("path = \"{}\"", database.display()),
+            ),
+        )
+        .unwrap();
+        wait_compiled(&state).await;
+        let base = spawn_router(state).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert!(!database.exists(), "a no-probe adapter was opened");
+        let drift: serde_json::Value = resp.json().await.unwrap();
+        let rows = drift["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{drift}");
+        assert_eq!(rows[0]["model"], "raw_orders");
+        assert_eq!(rows[0]["configured_days"], 90);
+        assert!(rows[0].get("warehouse_days").is_none());
+        let resp = reqwest::get(format!("{base}/api/v1/retention?drift=true&model=no_such"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
     /// A project whose pipeline names a REMOTE adapter, so the samples route's
     /// consent gate is the thing under test rather than DuckDB's exemption.
     /// The gate runs before any compile and before the adapter is built, so
@@ -8969,6 +9399,64 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// #2987. A sample the route stopped waiting for leaves its query running,
+    /// and the query holds the DuckDB lease. The permit stays with it, so the
+    /// next read is told the engine is busy instead of colliding with the
+    /// lease as `InUseInProcess`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_timed_out_sample_query_keeps_the_lane_until_it_releases_the_database() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let database = root.join("w.duckdb");
+        rocky_duckdb::DuckDbConnector::open(&database).unwrap();
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.main.target.governance]\nauto_create_schemas = true\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("models/orders.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            root.join("models/orders.toml"),
+            "name = \"orders\"\n[target]\ncatalog = \"w\"\nschema = \"main\"\ntable = \"orders\"\n",
+        )
+        .unwrap();
+
+        let hold = Duration::from_millis(3000);
+        *crate::commands::QUERY_HOLD_FOR_TEST.lock().unwrap() = Some((config.clone(), hold));
+        let state_path = root.join("models/.rocky-state.redb");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.set_sample_timeout(Duration::from_millis(1000));
+        let base = spawn_router(Arc::clone(&state)).await;
+        wait_compiled(&state).await;
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/models/orders/rows")).await;
+        assert_eq!(status, 504, "{body}");
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"engine_busy\""), "{body}");
+
+        // The query ends, the lease goes, and the next read opens the file.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.warehouse_samples.available_permits() == 0 {
+            assert!(Instant::now() < deadline, "the permit never came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state.set_sample_timeout(Duration::from_secs(30));
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 200, "{body}");
     }
 
     /// One sample at a time: the second is refused at once, with `Retry-After`,
@@ -9288,6 +9776,7 @@ mod tests {
                 finished_at: started + chrono::Duration::minutes(1),
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
                     started_at: started,
@@ -10299,7 +10788,7 @@ mod tests {
             store.record_run(&shadow).unwrap();
         }
         // Let the initial compile settle first, so the served body and the
-        // handler's own output below see the same compile result.
+        // expected output below see the same compile result.
         let state = pinned_server(root.join("models"), Some(config.clone()), &state_path);
         wait_for_compile(&state).await;
         let base = spawn_router(Arc::clone(&state)).await;
@@ -10310,8 +10799,8 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let text = resp.text().await.unwrap();
         assert!(text.ends_with("}\n"), "{text}");
-        // The served bytes are the route's own output for the same state.
-        let project = served_project(&state).await;
+        // The served bytes are the core function's output for the same inputs.
+        let project = expected_project(&state, Some(&config), &state_path).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(
             project.name,
@@ -10355,7 +10844,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let project = served_project(&state).await;
+        let project = expected_project(&state, None, &state_path_for(&state)).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(project.name, "rocky");
         assert!(project.config_path.is_none());
@@ -10368,7 +10857,7 @@ mod tests {
         let bad = dir.path().join("broken").join("rocky.toml");
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
         std::fs::write(&bad, "this = [is not toml").unwrap();
-        let state = pinned_server(root.join("models"), Some(bad), &state_path);
+        let state = pinned_server(root.join("models"), Some(bad.clone()), &state_path);
         wait_for_compile(&state).await;
         let base = spawn_router(Arc::clone(&state)).await;
         let text = reqwest::get(format!("{base}/api/v1/project"))
@@ -10377,7 +10866,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let project = served_project(&state).await;
+        let project = expected_project(&state, Some(&bad), &state_path).await;
         assert_eq!(text, reference_bytes(&project));
         assert_eq!(project.name, "broken");
         assert!(project.config_error.is_some(), "{text}");
@@ -10399,14 +10888,19 @@ mod tests {
         .expect("the initial compile settles");
     }
 
-    /// What the `/project` route builds for `state`: the handler's own typed
-    /// output, so a test compares the served text with it.
-    async fn served_project(state: &Arc<ServerState>) -> ProjectOutput {
-        project(State(Arc::clone(state)))
-            .await
-            .ok()
-            .expect("project response")
-            .0
+    /// What `/project` should serve for `state`, built by the core function
+    /// from a config path and a store path the test names itself.
+    async fn expected_project(
+        state: &ServerState,
+        config: Option<&std::path::Path>,
+        state_path: &std::path::Path,
+    ) -> ProjectOutput {
+        let compile = ProjectCompilePart::of(
+            state.compile_failure.read().await.clone(),
+            state.compile_result.read().await.as_ref(),
+        );
+        compute_project(ProjectConfigPart::load(config, None), compile, state_path)
+            .expect("project output")
     }
 
     /// The project route must expose a skipped recompile without replacing
@@ -10911,20 +11405,28 @@ mod tests {
         let api = resp.text().await.unwrap();
 
         let state_path = state_path_for(&state);
-        let reference = reference_bytes(
-            &compile_output(
-                None,
-                &state_path,
-                &simple_project_models(),
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-            )
-            .unwrap(),
-        );
+        let mut reference_output = compile_output(
+            None,
+            &state_path,
+            &simple_project_models(),
+            None,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        // The route gives project-relative file paths; the CLI does not.
+        let root = std::path::absolute(served_project_root(&state)).unwrap();
+        for d in &mut reference_output.diagnostics {
+            if let Some(span) = d.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+        let reference = reference_bytes(&reference_output);
 
         // `compile_timings` is wall-clock and inherently non-deterministic;
         // drop that top-level object from both texts, then require
@@ -11112,6 +11614,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rpt.status(), 404);
+    }
+
+    /// A pipeline whose models folder is missing: `GET /api/v1/compile` gives
+    /// the `W014` warning the server's own compile gives, so the Problems tab
+    /// does not show green for a project `rocky run` refuses (#2860).
+    #[tokio::test]
+    async fn the_compile_route_warns_about_a_missing_pipeline_folder() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w014: Vec<_> = out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "W014")
+            .collect();
+        assert_eq!(w014.len(), 1, "{out}");
+        assert!(
+            w014[0]["message"].as_str().unwrap().contains("reporting"),
+            "{out}"
+        );
+        assert_eq!(out["has_errors"], false, "{out}");
+    }
+
+    /// `allow_empty_models = true` says the empty pipeline is on purpose: no
+    /// warning, so the tab can be green.
+    #[tokio::test]
+    async fn the_compile_route_is_silent_for_an_allowed_empty_pipeline() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let toml = std::fs::read_to_string(&config_path).unwrap().replace(
+            "models = \"reporting/**\"\n",
+            "models = \"reporting/**\"\nallow_empty_models = true\n",
+        );
+        assert!(toml.contains("allow_empty_models"), "{toml}");
+        std::fs::write(&config_path, toml).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    /// With an explicit `--models`, `GET /api/v1/compile` reads only that
+    /// folder, and does not warn about another pipeline's missing folder.
+    #[tokio::test]
+    async fn the_compile_route_reads_only_an_explicit_models_dir() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = ServerState::with_auth_and_webhook(
+            dir.path().join("models"),
+            true, // `serve --models models`
+            None,
+            Some(config_path),
+            None,
+            Vec::new(),
+            Some(state_path),
+            None,
+            None,
+            None,
+            rocky_server::state::SettingsSnapshot::default(),
+        );
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn project_relative_strips_the_project_root() {
+        let root = std::path::Path::new("/p/proj");
+        assert_eq!(
+            project_relative("/p/proj/models/a.sql", root).as_deref(),
+            Some("models/a.sql")
+        );
+        assert_eq!(project_relative("/elsewhere/a.sql", root), None);
     }
 
     /// The union applies each pipeline's `models` glob, as the DAG does: a
@@ -11874,6 +12489,8 @@ mod tests {
         assert!(p.awaiting_first_anchor);
         assert!(p.next_fire_at.is_none());
         assert!(p.last_evaluated_at.is_none());
+        assert!(!p.paused);
+        assert_eq!(body.counts.paused, 0);
     }
 
     /// The bytes the endpoint returns are exactly what the backing function
@@ -15201,7 +15818,7 @@ mod tests {
         std::fs::write(
             root.join("models/m.toml"),
             format!(
-                "{adapter}[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
+                "{adapter}retention = \"90d\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n\n\
                  [freshness]\nwarn_after = \"1d\"\ntime_column = \"a\"\n"
             ),
         )
@@ -15214,18 +15831,25 @@ mod tests {
     #[tokio::test]
     async fn warehouse_reads_gate_a_remote_adapter_before_building_it() {
         for (as_override, paths) in [
-            (false, &["/api/v1/estimate", "/api/v1/freshness"][..]),
-            (true, &["/api/v1/freshness"][..]),
+            (
+                false,
+                &[
+                    "/api/v1/estimate",
+                    "/api/v1/freshness",
+                    "/api/v1/retention?drift=true",
+                ][..],
+            ),
+            (
+                true,
+                &["/api/v1/freshness", "/api/v1/retention?drift=true"][..],
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (root, config) = unbuildable_remote_project(dir.path(), as_override);
             let state_path = dir.path().join("state.redb");
-            let base = spawn_router(pinned_server(
-                root.join("models"),
-                Some(config),
-                &state_path,
-            ))
-            .await;
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            wait_compiled(&state).await;
+            let base = spawn_router(state).await;
             let client = reqwest::Client::new();
             for path in paths {
                 let resp = client.get(format!("{base}{path}")).send().await.unwrap();
@@ -15262,9 +15886,11 @@ mod tests {
         state.set_sample_timeout(Duration::from_millis(100));
         let base = spawn_router(Arc::clone(&state)).await;
 
+        wait_compiled(&state).await;
         for (path, code) in [
             ("/api/v1/estimate", "estimate_timeout"),
             ("/api/v1/freshness", "freshness_timeout"),
+            ("/api/v1/retention?drift=true", "retention_timeout"),
         ] {
             let started = Instant::now();
             let (status, _, body) = get_text(format!("{base}{path}")).await;
@@ -16948,6 +17574,52 @@ adapter = "db"
         }
     }
 
+    /// No HTTP job child inherits the server's `ROCKY_PRINCIPAL_ID`, whatever
+    /// its kind. `ROCKY_PRINCIPAL` is the class policy evaluates: only the
+    /// approve child drops it, and every other kind leaves it alone.
+    #[test]
+    fn no_job_child_inherits_the_server_principal_id() {
+        // The exhaustive match makes a new kind fail to compile here until it
+        // is added to the walk.
+        let kinds = std::iter::successors(Some(JobKind::Run), |kind| match kind {
+            JobKind::Run => Some(JobKind::Plan),
+            JobKind::Plan => Some(JobKind::Apply),
+            JobKind::Apply => Some(JobKind::Approve),
+            JobKind::Approve => Some(JobKind::Test),
+            JobKind::Test => Some(JobKind::Ci),
+            JobKind::Ci => Some(JobKind::Freeze),
+            JobKind::Freeze => Some(JobKind::Unfreeze),
+            JobKind::Unfreeze => Some(JobKind::Preview),
+            JobKind::Preview => Some(JobKind::Promote),
+            JobKind::Promote => Some(JobKind::ProductApprove),
+            JobKind::ProductApprove => Some(JobKind::Compact),
+            JobKind::Compact => Some(JobKind::Diff),
+            JobKind::Diff => Some(JobKind::LineageDiff),
+            JobKind::LineageDiff => None,
+        });
+        for kind in kinds {
+            let command = job_subprocess_command(
+                PathBuf::from("rocky"),
+                kind,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+            );
+            let env_of = |name: &str| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+            };
+            // `Some(None)` is an explicit removal; `None` is "inherited".
+            assert_eq!(env_of("ROCKY_PRINCIPAL_ID"), Some(None), "{kind:?}");
+            let class = (kind == JobKind::Approve).then_some(None);
+            assert_eq!(env_of("ROCKY_PRINCIPAL"), class, "{kind:?}");
+        }
+    }
+
     /// A job child runs in the project root (the bound config's directory),
     /// where the review GET routes read plans and markers, with absolute
     /// `--config` and `--state-path`, whatever the server's own cwd is.
@@ -18416,6 +19088,173 @@ adapter = "db"
         assert_routes_behind_the_write_gate(&["diff"]).await;
     }
 
+    /// `lineage_diff` is read-only and runs `rocky lineage-diff`. Its persisted
+    /// name round-trips through `parse` and serde.
+    #[test]
+    fn lineage_diff_kind_is_read_only_and_named_lineage_diff() {
+        assert!(!JobKind::LineageDiff.mutates());
+        assert!(JobKind::LineageDiff.is_diff());
+        assert!(JobKind::Diff.is_diff());
+        assert!(!JobKind::Ci.is_diff());
+        assert_eq!(JobKind::LineageDiff.verb(), "lineage_diff");
+        assert_eq!(JobKind::LineageDiff.subcommand(), "lineage-diff");
+        assert_eq!(JobKind::parse("lineage_diff"), Some(JobKind::LineageDiff));
+        assert_eq!(
+            serde_json::to_value(JobKind::LineageDiff).unwrap(),
+            serde_json::json!("lineage_diff")
+        );
+        assert_eq!(
+            serde_json::from_value::<JobKind>(serde_json::json!("lineage_diff")).unwrap(),
+            JobKind::LineageDiff
+        );
+    }
+
+    #[tokio::test]
+    async fn lineage_diff_route_is_behind_the_write_gate() {
+        assert_routes_behind_the_write_gate(&["lineage_diff"]).await;
+    }
+
+    /// `diff` and `lineage_diff` share one single-flight slot: each is refused
+    /// while the other holds it, with the holder's id, and neither takes the
+    /// mutation permit.
+    #[tokio::test]
+    async fn diff_and_lineage_diff_share_one_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let held = state
+            .diff_permit
+            .try_acquire("job_incumbent")
+            .expect("the diff slot is free");
+        let base = spawn_router(state.clone()).await;
+        for route in ["diff", "lineage_diff"] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/{route}"))
+                .json(&serde_json::json!({ "base": "main" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 409, "{route}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "mutation_in_progress", "{route}");
+            assert_eq!(
+                envelope.running_job_id.as_deref(),
+                Some("job_incumbent"),
+                "{route}"
+            );
+        }
+        assert_eq!(state.mutation_permit.running_job(), None);
+        drop(held);
+    }
+
+    /// The lineage diff takes only `base`. `semantic` is a `diff` field:
+    /// `rocky lineage-diff` has no `--semantic`, so it is refused, not
+    /// dropped. Any other field and a base git would read as an option are
+    /// refused too, all before the slot is taken.
+    #[tokio::test]
+    async fn lineage_diff_route_refuses_semantic_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let base = spawn_router(state.clone()).await;
+        for (body, named) in [
+            (serde_json::json!({ "semantic": true }), "semantic"),
+            (serde_json::json!({ "semantic": false }), "semantic"),
+            (serde_json::json!({ "model": "orders" }), "model"),
+            (serde_json::json!({ "working_tree": true }), "working_tree"),
+            (serde_json::json!({ "base": "-x" }), "base"),
+        ] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/lineage_diff"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "bad_request", "{body}");
+            assert!(
+                envelope.message.contains(named),
+                "{body}: {}",
+                envelope.message
+            );
+        }
+        assert_eq!(state.diff_permit.running_job(), None);
+    }
+
+    /// The argv a lineage-diff job runs: `lineage-diff`, the server's
+    /// `--models`, `--seed-from-head` always, and the ref after `--`.
+    #[test]
+    fn lineage_diff_job_argv_carries_the_ref_models_and_seed_from_head() {
+        let dirs = JobProjectDirs {
+            models: Some("/p/models".into()),
+            contracts: None,
+        };
+        let argv = |request: &JobRequest| -> Vec<String> {
+            job_subprocess_args(
+                JobKind::LineageDiff,
+                Some(std::path::Path::new("/p/rocky.toml")),
+                &dirs,
+                std::path::Path::new("/p/state.redb"),
+                request,
+            )
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        let head = [
+            "--output",
+            "json",
+            "--config",
+            "/p/rocky.toml",
+            "--state-path",
+            "/p/state.redb",
+            "lineage-diff",
+        ];
+        let with_base: JobRequest =
+            serde_json::from_value(serde_json::json!({ "base": "origin/main" })).unwrap();
+        assert_eq!(
+            argv(&with_base),
+            [
+                &head[..],
+                &[
+                    "--models",
+                    "/p/models",
+                    "--seed-from-head",
+                    "--",
+                    "origin/main"
+                ]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            argv(&JobRequest::default()),
+            [&head[..], &["--models", "/p/models", "--seed-from-head"]].concat()
+        );
+    }
+
+    /// The lineage-diff child gets the diff's read-only environment.
+    #[test]
+    fn lineage_diff_job_child_carries_the_diff_environment() {
+        let cmd = job_subprocess_command(
+            std::path::PathBuf::from("/bin/rocky"),
+            JobKind::LineageDiff,
+            Some(std::path::Path::new("/p/rocky.toml")),
+            &JobProjectDirs::default(),
+            std::path::Path::new("/p/state.redb"),
+            &JobRequest::default(),
+        );
+        let env = |name: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(env("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(env("ROCKY_TRACE_DISABLE").as_deref(), Some("1"));
+    }
+
     /// A second diff submitted while one runs is refused with the same
     /// `409 mutation_in_progress` the mutating kinds answer, carrying the
     /// running job's id. The refusal comes before any argv is built, so no
@@ -18729,20 +19568,51 @@ adapter = "db"
         drop(holder);
     }
 
-    /// `without_config_values` keeps a key path and drops a quoted value.
+    /// Doctor text outside the config error still loses its quoted values,
+    /// and the redacted config error keeps the key path its own backticks
+    /// quote (#2846 review 4).
     #[test]
-    fn config_values_are_dropped_and_key_paths_kept() {
-        let cleaned = without_config_values(
-            "invalid type: integer `99887766`, expected a string for key `adapter.default.token`\n\
-             unknown variant `SECRETV`, expected one of `a`, `b`\n\
-             unsupported pipeline type: 'SECRETT'\n\
-             it doesn't leak",
+    fn doctor_scrub_hides_quoted_values_outside_the_config_error() {
+        use crate::commands::{DoctorOutput, HealthCheck, HealthStatus};
+        const MARK: &str = "DOCVALMARK2846";
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, config, state_path) = promote_gate_project(dir.path(), "");
+        std::fs::write(
+            &config,
+            format!("[adapter]\ntype = \"duckdb\"\n\n[branch.approval]\nrequired = \"{MARK}\"\n"),
+        )
+        .unwrap();
+        let error =
+            rocky_core::config::load_rocky_config(&config).expect_err("a string is not a bool");
+        assert!(error.to_string().contains(MARK), "control: {error}");
+        let check = |name: &str, message: String| HealthCheck {
+            name: name.into(),
+            status: HealthStatus::Critical,
+            message,
+            duration_ms: 0,
+            details: vec![("value".into(), format!("set to '{MARK}'"))],
+        };
+        let output = DoctorOutput {
+            command: "doctor".into(),
+            overall: "critical".into(),
+            checks: vec![
+                check("config", format!("Config invalid: {error} (was '{MARK}')")),
+                check("adapters", format!("adapter refused \"{MARK}\"")),
+            ],
+            suggestions: vec![format!("check `{MARK}`")],
+        };
+        let output = scrub_doctor_output(output, &config, &state_path);
+        let body = serde_json::to_string(&output).unwrap();
+        assert!(!body.contains(MARK), "{body}");
+        let message = &output.checks[0].message;
+        assert!(
+            message.starts_with(&format!("Config invalid: {}", error.redacted_message())),
+            "{message}"
         );
-        assert!(!cleaned.contains("99887766"), "{cleaned}");
-        assert!(!cleaned.contains("SECRETV"), "{cleaned}");
-        assert!(!cleaned.contains("SECRETT"), "{cleaned}");
-        assert!(cleaned.contains("`adapter.default.token`"), "{cleaned}");
-        assert!(cleaned.contains("doesn't leak"), "{cleaned}");
+        assert!(
+            message.contains("in `branch.approval.required`"),
+            "{message}"
+        );
     }
 
     /// Three error shapes that echo a config value (a wrong type, an unknown
@@ -18784,6 +19654,392 @@ adapter = "db"
         }
     }
 
+    const LOAD_MARKER: &str = "MARKERVALUE7731";
+
+    /// A transformation project with one model, `m`, a product spec `m` and a
+    /// state store.
+    fn marker_project(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (root, config, state_path) = promote_gate_project(dir, "");
+        std::fs::create_dir_all(root.join("products")).unwrap();
+        std::fs::write(
+            root.join("products/m.toml"),
+            "[product]\nname = \"m\"\nintent = \"one row\"\ndeliver_by = \"0 6 * * *\"\n\
+             timezone = \"UTC\"\n\n[product.source]\ntables = [\"c.s.src\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("models/m.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            root.join("models/m.toml"),
+            "name = \"m\"\n\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        drop(rocky_core::state::StateStore::open(&state_path).unwrap());
+        (root, config, state_path)
+    }
+
+    /// Every safe route and `POST /api/v1/compile` whose body holds the marker.
+    async fn routes_quoting_the_marker(state: Arc<ServerState>, pipeline: &str) -> Vec<String> {
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        let client = reqwest::Client::new();
+        let mut quoting = Vec::new();
+        for route in api_v1_routes() {
+            let Some(path) = route.strip_prefix("GET ") else {
+                continue;
+            };
+            let path = path
+                .replace("{name}", "m")
+                .replace("{plan_id}", &"a".repeat(64))
+                .replace("{id}", "1")
+                .replace("{subject}", "s1")
+                .replace("{column}", "id")
+                .replace("{pipeline}", pipeline);
+            let body = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if body.contains(LOAD_MARKER) {
+                quoting.push(format!("GET {path}: {body}"));
+            }
+        }
+        let body = client
+            .post(format!("{base}/api/v1/compile"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if body.contains(LOAD_MARKER) {
+            quoting.push(format!("POST /api/v1/compile: {body}"));
+        }
+        quoting
+    }
+
+    /// A config that does not load must not have its values quoted back, on
+    /// any safe route or on `POST /api/v1/compile`. Each shape puts a marker
+    /// where an error message would quote it.
+    #[tokio::test]
+    async fn load_errors_do_not_quote_config_values() {
+        let marker = LOAD_MARKER;
+        let duckdb = "[adapter]\ntype = \"duckdb\"\n\n";
+        let mut quoting = Vec::new();
+        for (shape, text) in [
+            ("syntax", format!("{duckdb}token = \"{marker}\n")),
+            (
+                "invalid type",
+                format!("{duckdb}[branch.approval]\nrequired = \"{marker}\"\n"),
+            ),
+            (
+                "escaped quote",
+                format!("{duckdb}[branch.approval]\nrequired = \"a\\\"{marker}\"\n"),
+            ),
+            (
+                "unknown variant",
+                format!("{duckdb}[state]\nbackend = \"{marker}\"\n"),
+            ),
+            (
+                "unsupported type",
+                format!("{duckdb}[pipeline.p]\ntype = \"{marker}\"\n"),
+            ),
+            (
+                "multi-line value with an expected part",
+                format!("{duckdb}[state]\nbackend = \"\"\"x, expected {marker}\nfoo\"\"\"\n"),
+            ),
+            (
+                "placeholder that is not a name",
+                format!("{duckdb}[state]\nbackend = \"${{{marker} x}}\"\n"),
+            ),
+            (
+                "placeholder with a comma in the hint",
+                format!(
+                    "{duckdb}[branch.approval]\n\
+                     required = \"${{KEYMARK_SET_2846:-qq}}${{PATH, {marker}:-zz}}\"\n"
+                ),
+            ),
+            (
+                "validation, single quote",
+                format!("{duckdb}{}", attach_with(&format!("ab'{marker} host=db"))),
+            ),
+            (
+                "validation, double quote",
+                format!(
+                    "{duckdb}{}",
+                    attach_with(&format!("ab\\\"{marker} host=db"))
+                ),
+            ),
+            (
+                "validation, backtick",
+                format!("{duckdb}{}", attach_with(&format!("ab`{marker} host=db"))),
+            ),
+            (
+                "literal string with a double quote",
+                format!(
+                    "[adapter]\ntype = \"databricks\"\nhost = \"h\"\nhttp_path = \"p\"\n\
+                     token = \"t\"\ntimeout_secs = 'ab\"{marker} tail'\n"
+                ),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config, state_path) = marker_project(dir.path());
+            std::fs::write(&config, &text).unwrap();
+            assert!(
+                rocky_core::config::load_rocky_config(&config).is_err(),
+                "{shape}: the fixture must not load"
+            );
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            // The control: the error is still reported, with its position or
+            // key path.
+            state.recompile().await;
+            let base = spawn_router(Arc::clone(&state)).await;
+            let project: serde_json::Value = reqwest::get(format!("{base}/api/v1/project"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let reason = project["config_error"].as_str().unwrap_or_default();
+            assert!(!reason.is_empty(), "{shape}: {project}");
+            if shape == "invalid type" {
+                assert!(reason.contains("in `branch.approval.required`"), "{reason}");
+                assert!(reason.contains("expected a boolean"), "{reason}");
+            }
+            if shape == "syntax" {
+                assert!(reason.contains("line 4, column"), "{reason}");
+            }
+            if shape.starts_with("multi-line") {
+                assert!(reason.contains("unknown variant"), "{reason}");
+            }
+            if shape.starts_with("validation") {
+                assert!(reason.contains("adapter 'default': attach"), "{reason}");
+            }
+            for found in routes_quoting_the_marker(state, "p").await {
+                quoting.push(format!("[{shape}] {found}"));
+            }
+        }
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A config that loads but that the adapters refuse: the sample route's
+    /// `config_error` names no value from it.
+    #[tokio::test]
+    async fn an_adapter_refusal_does_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let text = std::fs::read_to_string(&config).unwrap().replacen(
+            "type = \"duckdb\"\n",
+            &format!("type = \"duckdb\"\npath = \"/nonexistent-dir/{LOAD_MARKER}/c.duckdb\"\n"),
+            1,
+        );
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(Arc::clone(&state)).await;
+        let rows = reqwest::get(format!("{base}/api/v1/models/m/rows"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(rows.contains("config_error"), "control: {rows}");
+        let quoting = routes_quoting_the_marker(state, "main").await;
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A model error that is not a config error, on a warehouse read route,
+    /// does not quote the value either.
+    #[tokio::test]
+    async fn a_model_error_on_a_read_route_does_not_quote_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(
+            root.join("models/m.toml"),
+            format!(
+                "name = \"m\"\nretention = \"{LOAD_MARKER}\"\n\n\
+                 [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n"
+            ),
+        )
+        .unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        for path in ["estimate?model=m", "freshness"] {
+            let resp = reqwest::get(format!("{base}/api/v1/{path}")).await.unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains(LOAD_MARKER), "{path} [{status}]: {body}");
+        }
+    }
+
+    /// A DuckLake attach block whose `metadata_path` is `value`.
+    fn attach_with(value: &str) -> String {
+        format!(
+            "path = \"c.duckdb\"\n\n[[adapter.attach]]\ntype = \"ducklake\"\nalias = \"lake\"\n\
+             metadata_path = \"postgres:dbname=meta {value}\"\n"
+        )
+    }
+
+    /// The same rule for a model file that does not load, whose reason
+    /// reaches `compile_error`.
+    #[tokio::test]
+    async fn model_load_errors_do_not_quote_config_values() {
+        let marker = LOAD_MARKER;
+        let mut quoting = Vec::new();
+        for (file, text) in [
+            ("m.toml", format!("name = \"{marker}\n")),
+            (
+                "m.toml",
+                format!("name = \"m\"\ndepends_on = \"{marker}\"\n"),
+            ),
+            ("_defaults.toml", format!("name = \"{marker}\n")),
+            (
+                "m.toml",
+                format!("name = \"m\"\ndescription = \"${{{marker} x}}\"\n"),
+            ),
+            (
+                "m.toml",
+                format!("name = \"m\"\n\n[strategy]\ntype = \"\"\"x, expected {marker}\ny\"\"\"\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, config, state_path) = marker_project(dir.path());
+            std::fs::write(root.join("models").join(file), &text).unwrap();
+            let state = pinned_server(root.join("models"), Some(config), &state_path);
+            for found in routes_quoting_the_marker(state, "main").await {
+                quoting.push(format!("[{file}: {text:?}] {found}"));
+            }
+        }
+        assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A schedule that does not resolve names no config value.
+    #[tokio::test]
+    async fn schedule_errors_do_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{text}\n[pipeline.main.schedule]\ncron = \"{LOAD_MARKER}\"\n"),
+        )
+        .unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let base = spawn_router(state).await;
+        let body = get_retrying_on_busy(&format!("{base}/api/v1/schedule"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains("cron"), "{body}");
+        assert!(!body.contains(LOAD_MARKER), "{body}");
+    }
+
+    /// The webhook and the promote gate load the config on a request.
+    #[tokio::test]
+    async fn request_time_config_loads_do_not_quote_config_values() {
+        let broken = format!("[adapter]\ntype = \"duckdb\"\ntoken = \"{LOAD_MARKER}\n");
+
+        let (state, dir) = webhook_state(None, true, 100.0);
+        std::fs::write(dir.path().join("rocky.toml"), &broken).unwrap();
+        let base = spawn_router(state).await;
+        let webhook = reqwest::Client::new()
+            .post(format!("{base}/api/v1/hooks/trigger/raw"))
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(webhook.contains("config load failed"), "{webhook}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(&config, &broken).unwrap();
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let gate = gate_job_against_project(
+            JobKind::Promote,
+            &state,
+            &serde_json::from_value(serde_json::json!({})).unwrap(),
+        )
+        .await
+        .expect_err("the config does not load");
+        assert_eq!(gate.envelope.code, "project_read_failed");
+
+        for body in [webhook, gate.envelope.message] {
+            assert!(!body.contains(LOAD_MARKER), "{body}");
+        }
+    }
+
+    /// A job that fails on a config that does not load reports the redacted
+    /// load error, whatever its child printed. With a config that loads, the
+    /// child's own error stays.
+    #[tokio::test]
+    async fn a_failed_job_error_does_not_quote_config_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, config, _state) = marker_project(dir.path());
+        for text in [
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n\n[branch.approval]\nrequired = \"{LOAD_MARKER}\"\n"
+            ),
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n{}",
+                attach_with(&format!("ab'{LOAD_MARKER}"))
+            ),
+        ] {
+            std::fs::write(&config, &text).unwrap();
+            let raw = rocky_core::config::load_rocky_config(&config)
+                .expect_err("the fixture must not load")
+                .to_string();
+            assert!(raw.contains(LOAD_MARKER), "control: {raw}");
+            let stderr = format!("Error: {raw}\n\nCaused by:\n    {raw}\n");
+            let config_error = job_config_error(Some(config.clone())).await;
+            let error = failed_job_message("run", &"exit status: 1", &stderr, config_error);
+            assert!(!error.contains(LOAD_MARKER), "{error}");
+            assert!(
+                error.contains("`rocky run` exited with exit status: 1"),
+                "{error}"
+            );
+        }
+
+        // The server's loader forgives an unset placeholder and the child's
+        // does not, so the child's stderr is the job's error. A placeholder
+        // that is not a variable name is not shown there either.
+        std::fs::write(
+            &config,
+            format!("[adapter]\ntype = \"duckdb\"\npath = \"${{{LOAD_MARKER} x}}\"\n"),
+        )
+        .unwrap();
+        let raw = rocky_core::config::load_rocky_config(&config)
+            .expect_err("the strict loader refuses an unset placeholder")
+            .to_string();
+        assert!(raw.contains(LOAD_MARKER), "control: {raw}");
+        let stderr = format!("Error: failed to load config\n\nCaused by:\n    {raw}\n");
+        let config_error = job_config_error(Some(config.clone())).await;
+        let error = failed_job_message("run", &"exit status: 1", &stderr, config_error);
+        assert!(!error.contains(LOAD_MARKER), "{error}");
+        assert!(
+            error.contains("an environment variable referenced in config is not set"),
+            "{error}"
+        );
+
+        std::fs::write(&config, "[adapter]\ntype = \"duckdb\"\n").unwrap();
+        assert_eq!(job_config_error(Some(config)).await, None);
+        let stderr = "Error: the warehouse refused the query\n";
+        assert_eq!(
+            failed_job_message("run", &"exit status: 1", stderr, None),
+            failed_job_error("run", &"exit status: 1", stderr)
+        );
+    }
+
     /// `GET /api/v1/doctor` runs the local set only: no `state_rw`,
     /// `state_concurrency` or `auth` check, and the ones it does run are there.
     #[tokio::test]
@@ -18805,7 +20061,7 @@ adapter = "db"
         for expected in ["config", "state", "state_schema", "adapters", "pipelines"] {
             assert!(names.contains(&expected), "{expected} missing: {names:?}");
         }
-        for skipped in ["state_rw", "state_concurrency"] {
+        for skipped in ["state_rw", "state_concurrency", "statement_timeout"] {
             assert!(!names.contains(&skipped), "{skipped} ran: {names:?}");
         }
         assert!(

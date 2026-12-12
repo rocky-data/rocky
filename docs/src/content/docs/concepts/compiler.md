@@ -191,21 +191,90 @@ These calls are never reported:
   check the call: the seed runs only in DuckDB. A macro the seed brings in
   with `IMPORT DATABASE` or `ATTACH` is not in its text, so only the commands
   that run the seed (`rocky compile`, `rocky ci`, `rocky test`) skip it.
+  A macro the seed creates in any schema counts, not only one in `main`.
+  Before each model, `rocky test` and `rocky ci` put the schemas of the
+  models it reads on the search path, so a call with no schema can reach it.
+- On DuckDB, a function or macro in the `main` schema of the database file
+  the model runs in (`[adapter.<name>] path`), except in `rocky ci` and
+  `rocky test`. See
+  [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file).
+
+#### A macro in the DuckDB database file
+
+`rocky run` runs the models in the database file that a DuckDB adapter's
+`path` names. A macro in that file can have the name of a built-in, such as
+`lower`. When the macro is in the file's `main` schema, DuckDB uses it for
+every call to that name with no schema. So `rocky compile`, `rocky emit-sql`,
+`rocky serve` and `rocky lsp` do not judge a call to a function or macro in
+the `main` schema of that file by `E057`, `E068` or `E069`:
+
+```sql
+-- warehouse.duckdb holds: CREATE MACRO lower(a, b) AS a || b;
+SELECT lower(first_name, last_name) AS n FROM customers  -- not E068
+```
+
+Rocky reads only the files of the adapters that the model's pipelines target.
+A macro in the file of a source adapter, an unused adapter or another
+pipeline's adapter does not skip the check. When two pipelines load a model, a
+name is skipped only when both files hold it. A model that no pipeline lists
+by name can run on any pipeline's target, so it needs the macro in each of
+those files.
+
+A macro in another schema of the file is not skipped. `rocky run` sets no
+`search_path`, so a call with no schema does not reach it, and DuckDB
+refuses the call. A call to `clean(x)` still gets `E057` when the file holds
+only `utils.clean`. Call it `utils.clean(x)`, which Rocky does not check.
+
+Rocky reads the names from the file's catalog. It opens the file read-only,
+and only when a DuckDB call would otherwise be refused. A relative `path` is
+tried against the current directory and against the directory of
+`rocky.toml`. A file that does not exist holds no macros.
+
+While Rocky reads the file, a `rocky run` that starts at that moment cannot
+open it to write. `rocky lsp` and `rocky serve` keep the names until the
+file changes, so they do not read it again on each edit. They read the names
+again on the next compile after the file changes.
+
+`rocky ci` and `rocky test` run the models in a new in-memory database, not
+in the file. A macro that only the file holds does not exist there. So they
+do not read the file, and they still refuse such a call with `E057`, `E068`
+or `E069`. To use the macro in `rocky ci` and `rocky test`, create it in
+`data/seed.sql` too.
+
+When the file is there but cannot be opened, Rocky cannot tell which macros
+it holds. The check then fails closed. This happens, for example, when a
+running `rocky run` holds the file. A call that `E057`, `E068` or `E069`
+would refuse is refused with `E073`, which names the file and the reason:
+
+```
+E073: cannot check the call to `lower` on DuckDB: the DuckDB database `warehouse.duckdb` could not be opened (IO Error: Could not set lock on file ...), so Rocky cannot tell whether it holds a macro named `lower`
+```
+
+Compile again when the file is free. Or call the macro schema-qualified
+(`main.lower(...)`), which Rocky does not check.
 
 #### A seed file that cannot be read (`E073`)
 
 When `data/seed.sql` is there but cannot be read (it is not valid UTF-8, it
 is a directory, or Rocky has no permission), Rocky cannot tell which
 functions and macros it creates. The check then fails closed. A DuckDB call
-that `E057` or `E068` would refuse may be one of the seed's macros, so Rocky
+that `E057`, `E068` or `E069` would refuse may be one of the seed's macros, so Rocky
 refuses it with `E073`. The message names the seed file and the read failure:
 
 ```
 E073: cannot check the call to `my_fn` on DuckDB: the seed file `data/seed.sql` could not be read (stream did not contain valid UTF-8), so Rocky cannot tell whether it creates `my_fn`
 ```
 
-A call to a function DuckDB has, with a number of arguments it takes, is
-not affected. A `W068` call stays a warning. Other warehouses check the call
+The seed may also change the DuckDB session (`SET old_implicit_casting =
+true` makes DuckDB accept what `E069` and `E070` refuse). So `CASE` or
+`COALESCE` branches that `E070` would refuse are refused with `E073` too:
+
+```
+E073: cannot check the `COALESCE` branches on DuckDB: the seed file `data/seed.sql` could not be read (stream did not contain valid UTF-8), so Rocky cannot tell whether it changes the DuckDB session in a way that makes DuckDB accept them
+```
+
+A `W069` or `W070` stays a warning. A call to a function DuckDB has, with a
+number of arguments it takes, is not affected. A `W068` call stays a warning. Other warehouses check the call
 as before. This holds for `rocky compile`, `rocky emit-sql`, `rocky serve`
 and `rocky lsp`. The commands that run the seed (`rocky compile --with-seed`,
 `rocky ci`, `rocky test`) refuse the whole run instead when the seed does not
@@ -257,6 +326,58 @@ A DuckDB macro created outside the project that reuses a built-in name is a
 known false refusal: Rocky checks the call against the built-in. Call the
 macro schema-qualified (`main.lower(...)`), which Rocky does not check.
 
+#### Source column types DuckDB refuses (`E069`, `W069`, `E070`, `W070`)
+
+When a model runs on DuckDB, Rocky reports two uses of a source column that
+DuckDB refuses before it reads any data:
+
+```sql
+-- E069: DuckDB has no `lower` that takes a number (`qty` is an integer)
+SELECT lower(qty) AS x FROM raw.orders
+
+-- E070: DuckDB has no common type for an integer and text
+SELECT coalesce(qty, status) AS x FROM raw.orders
+```
+
+Rocky does not guess the types a function takes. A test probes the bundled
+DuckDB and writes them to the same file as the argument counts above.
+
+Rocky checks a column only when it can trace it to a source table with a
+known schema: straight from the table, or through a CTE or derived table that
+passes the column on unchanged. It does not check:
+
+- A column of another model in the project.
+- A literal, a cast or any computed value.
+- A column name with no alias, when the query also reads something whose
+  columns Rocky does not know (such as `read_csv(...)`), or uses `USING`,
+  `NATURAL`, or a join other than an inner, left, right, full or cross join.
+- A name with three or more parts, such as `o.payload.qty`.
+- Anything in `HAVING`, `QUALIFY`, `GROUP BY` or `ORDER BY`.
+- Any expression that holds a lambda, `->` or `COLUMNS(...)`.
+- For `E070`, a list where any branch is not such a column or `NULL`.
+- The same calls `E057` leaves out, such as a macro the seed creates.
+
+It is an error when all of these are true. Otherwise it is the warning
+`W069` or `W070`:
+
+- The expression is in a place where `E068` is an error.
+- The source schema is a seed or was read live. A schema-cache entry always
+  gives the warning, even when it is younger than `[cache.schemas]
+  trusted_max_age_seconds`. The cache does not record which catalog or
+  warehouse an entry came from, so it may describe another table.
+- No statement in `data/seed.sql` starts with `SET`, `PRAGMA`, `USE`,
+  `EXPLAIN`, `IMPORT` or `ATTACH`. `rocky test` and `rocky ci` run the models
+  in the seed's DuckDB session, and these can change the types or the tables
+  DuckDB reads there. `SET old_implicit_casting = true`, for example, makes
+  DuckDB accept both queries above. Rocky looks at the seed's text, and counts
+  every `;` as the end of a statement, so a `;` inside a text value can give
+  the warning too.
+
+When a type comes from the seed file, the message says so. If the real table
+has another type, correct the seed.
+
+To fail on the warnings, run `rocky compile --deny-warnings W069,W070`.
+
 #### Set operations with different column counts (`E071`, `W071`)
 
 `E071` reports a `UNION`, `INTERSECT` or `EXCEPT` whose branches return different numbers of columns, on every warehouse:
@@ -294,13 +415,17 @@ These are not reported:
 - a set of numeric types, even one Rocky has no common type for (a float with a decimal): every warehouse has a numeric type for it;
 - a set with a `VARIANT` branch, or whose branches are all one composite kind (`ARRAY`, `MAP` or `STRUCT`): Rocky does not unify their element types;
 - a quoted string literal branch (`'2024-01-01'`) beside date, timestamp or string branches: every warehouse casts it, so only those branches are judged. Beside any other type it is a string;
-- a set operation inside a CTE or a subquery. Only the model's own query is checked, nested set operations included.
+- a column of an outer query that a correlated subquery reads: Rocky does not resolve its type there.
+
+Every set operation in the model is checked: in the query itself, a CTE, a derived table or a subquery, at any depth. A CTE nothing reads is checked too. The message says where the set operation is.
 
 #### A model whose SQL does not parse (`E074`)
 
-`rocky compile` and the language server refuse a model whose SQL does not parse with `E074`, and compile the rest of the project. Every model that reads it is refused with `E074` too, through a bare read or a declared `depends_on`, to any depth. A refused model is not type-checked, so its readers get no other errors. `rocky compile` still exits non-zero, and reports every `E074` whatever `--model` or `--select` names. A `--select` term that matches nothing is then a warning, not an error, since a term that names a refused model matches nothing.
+`rocky compile` and the language server refuse a model whose SQL does not parse with `E074`, and compile the rest of the project. Every model that reads it is refused with `E074` too, through a bare read or a declared `depends_on`, to any depth. A refused model is not type-checked, so its readers get no other errors. `rocky compile` still exits non-zero, and reports every `E074` whatever `--model` or `--select` names. A `--select` term that matches nothing is then a warning, not an error, since a term that names a refused model matches nothing. So is a `consumer:` term whose consumer reads only refused models. `--model` may name a refused model; with `--exclude`, any other unknown name still fails.
 
-`rocky run`, `rocky plan` and every other command still refuse the whole project when one model does not parse.
+`rocky run` refuses only the model whose SQL does not parse. It reports the model in `errors` with `E074` and `failure_kind: "compile_error"`, and does not build it. Every model that reads it is held back and listed in `contained`: a bare read, a read of its target by `schema.table` or `catalog.schema.table`, a declared `depends_on`, and a reader of a reader. A held-back model's table is not touched. The rest of the project builds. The run is a partial failure and exits non-zero. As for any other compile error, a run scoped with `--model` or `--select` to models that do not read the refused model exits 0. `--select` and `--retry-failed` keep the refused model in the model graph, so `--select bad+` selects `bad` and the models that read it by its bare name or `depends_on`, as for any model.
+
+`rocky plan`, a run with a policy gate, `rocky serve`, MCP, `rocky ci` and `rocky dag` still refuse the whole project when one model does not parse.
 
 ### 5. Validate contracts
 
@@ -373,6 +498,8 @@ Rocky reports the name only when it binds to known sources and nothing else. Eve
 - A 3-part reference, a lambda parameter, or a keyword-like argument such as `day` in `DATEADD(day, 1, ts)`.
 - A quoted name (BigQuery, and Databricks by default, read `"shipped"` as a string).
 - A name that starts with `_` (metadata columns such as BigQuery `_FILE_NAME`).
+
+A table that the cache holds under two catalogs, such as `prod.raw.orders` and `dev.raw.orders`, gets no column check from the cache. `FROM raw.orders` may read either catalog, so neither entry proves a column absent. This holds even after one entry expires, until you remove it with `rocky state clear-schema-cache`. The table still counts as present for the missing-table check.
 
 `rocky run` compiles against the schema cache first. An `E041` model is excluded like any model with an error, before Rocky touches the warehouse. A `W041` is logged and the model runs.
 
@@ -538,9 +665,11 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `E066` | A `WHERE` clause contains a window function, a call with `OVER`. Filter on it with `QUALIFY`, or in a subquery |
 | `E067` | A `GROUP BY` position names no output column (`GROUP BY 3` over two columns, or `GROUP BY 0`) |
 | `E068` / `W068` | A call to a DuckDB built-in passes a number of arguments it does not take, in a place tests show DuckDB checks. Only when the model runs on DuckDB. `W068` in a place DuckDB may skip, such as a CTE body, a named `WINDOW` or an argument of another call. See [Calls with an argument count DuckDB refuses](#calls-with-an-argument-count-duckdb-refuses-e068-w068) |
+| `E069` / `W069` | A source column has a type that a DuckDB function does not take. Only when the model runs on DuckDB. `W069` in a place DuckDB may skip, when the source schema may be out of date, or when the seed file may change the DuckDB session. See [Source column types DuckDB refuses](#source-column-types-duckdb-refuses-e069-w069-e070-w070) |
+| `E070` / `W070` | The branches of a `CASE` or `COALESCE` are source columns with no common DuckDB type. `W070` as for `W069` |
 | `E071` / `W071` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different numbers of columns. `W071` in a place the warehouse may skip. See [Set operations](#set-operations-with-different-column-counts-e071-w071) |
-| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057` or `E068`. The seed may create that name, so the call is refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073) |
-| `E074` | `rocky compile` and the language server only: the model's SQL does not parse, or the model reads one whose SQL does not parse. The rest of the project still compiles. See [A model whose SQL does not parse](#a-model-whose-sql-does-not-parse-e074) |
+| `E073` | The project's `data/seed.sql` is there but cannot be read, and a DuckDB call would get `E057`, `E068` or `E069`, or `CASE` or `COALESCE` branches would get `E070`. The seed may create that name or change the DuckDB session, so the call or the branches are refused. The message names the seed and the read failure. See [A seed file that cannot be read](#a-seed-file-that-cannot-be-read-e073). Also when a DuckDB adapter's database file is there but cannot be opened, and a DuckDB call would get `E057`, `E068` or `E069` (not in `rocky ci` or `rocky test`, which do not read the file). See [A macro in the DuckDB database file](#a-macro-in-the-duckdb-database-file) |
+| `E074` | `rocky compile`, the language server and `rocky run` only: the model's SQL does not parse, or (`rocky compile` and the language server) the model reads one whose SQL does not parse. The rest of the project still compiles; `rocky run` holds back every reader. See [A model whose SQL does not parse](#a-model-whose-sql-does-not-parse-e074) |
 | `W001` | Unused model (no downstream consumers) |
 | `W002` | The output repeats a column name and the strategy rebuilds the relation (`full_refresh`, `view`, `materialized_view`, `dynamic_table`, `ephemeral`, `snapshot`, `content_addressed`): the warehouse may rename the repeat or refuse the table. Also emitted when a `SELECT *` reads an upstream with unknown schema |
 | `W004` | Classification tag with no matching `[mask]` strategy |
@@ -550,6 +679,7 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W012` | An `[imports.<name>]` snapshot could not be loaded; `E030`/`E033` checks skipped |
 | `W013` | `rocky.toml` is present but could not be read, so every project-level check is silent (`rocky lsp` and `rocky serve` only; one-shot commands refuse instead) |
 | `W014` | `rocky serve` could not load the transformation pipelines' models (a shared model name, a malformed sidecar, a dangling models directory). `/api/v1/models` shows only `models/`, `/api/v1/dag` answers the load error, and with no model in `models/` the server reports `engine_not_ready`. Also raised for a pipeline whose models directory is missing, unless it sets `allow_empty_models = true`. Clears at the next recompile or restart |
+| `W024` | A `time_interval` model's window filter, which passes `E024`, is not on its `time_column`. A re-run inserts a row whose `time_column` is outside the window again. See [Filter on the time column](/concepts/time-interval/#filter-on-the-time-column-w024) |
 | `W030` | Imported producer added a column, surfaced only to consumers reading it via `SELECT *` |
 | `W031` | Imported producer widened the type of a column this project reads (cross-team contract) |
 | `W046` | An `incremental` model sets `lookback` without `unique_key`, so the re-read window is appended again each run |
@@ -557,7 +687,8 @@ Every finding carries a code, a severity, a source span and sometimes a suggeste
 | `W051` | A user-defined function call could not be fully verified (an unknown argument type, or an implicit argument conversion) |
 | `W053` | A `[clickhouse]` `order_by` or `partition_by` column is not in the model's output |
 | `W056` | An `incremental` model sets no `lookback`, so a late row whose timestamp equals the target's `MAX` watermark is never loaded. `unique_key` alone does not fix this |
-| `W072` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` give a column types with no common type. Numeric sets and set operations inside a CTE or subquery are not checked. See [Set-operation branch types](#set-operation-branch-types-with-no-common-type-w072) |
+| `W072` | The branches of a `UNION`, `INTERSECT` or `EXCEPT` give a column types with no common type. CTEs and subqueries are checked too. Numeric sets are not reported. See [Set-operation branch types](#set-operation-branch-types-with-no-common-type-w072) |
+| `W075` | A `unique_key` column of a `merge` model, or of an `incremental` model with a `unique_key`, can be NULL. See [NULL values in `unique_key`](/reference/model-format/#null-values-in-unique_key-w075) |
 | `W058` | `rocky validate` only: a freshness block uses a deprecated spelling (`threshold_seconds`, `max_lag_seconds`, `expected_lag_seconds`, `max_lag`, `severity`). It still works; the message names the `warn_after` / `error_after` replacement |
 | `I001` | Model dependency inferred from SQL |
 | `I002` | Some, but not all, output columns have unknown types — provide source schemas for more type checking |

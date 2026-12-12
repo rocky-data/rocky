@@ -372,9 +372,43 @@ impl Project {
     /// satisfied outside the project. See
     /// [`resolve::resolve_dependencies_with_externals`].
     pub fn from_models_with_externals(
-        mut models: Vec<Model>,
+        models: Vec<Model>,
         externals: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ProjectError> {
+        Self::build(models, |models| {
+            resolve::resolve_dependencies_with_externals(models, externals)
+                .map(|output| (output, Vec::new()))
+        })
+        .map(|(project, _)| project)
+    }
+
+    /// [`Self::from_models_with_externals`], but a model whose SQL does not
+    /// parse stays in the project instead of failing the load (#2618). See
+    /// [`resolve::resolve_dependencies_keeping_unparseable`].
+    ///
+    /// Returns each such model with its parse error, sorted by name. The
+    /// caller must refuse those models.
+    pub fn from_models_keeping_unparseable(
+        models: Vec<Model>,
+        externals: &std::collections::BTreeSet<String>,
+    ) -> Result<(Self, Vec<(String, String)>), ProjectError> {
+        Self::build(models, |models| {
+            Ok(resolve::resolve_dependencies_keeping_unparseable(
+                models, externals,
+            ))
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build(
+        mut models: Vec<Model>,
+        resolve: impl FnOnce(
+            &[Model],
+        ) -> Result<
+            (resolve::ResolveOutput, Vec<(String, String)>),
+            resolve::ResolveError,
+        >,
+    ) -> Result<(Self, Vec<(String, String)>), ProjectError> {
         // Programmatic callers must see the same canonical strategy as file loaders.
         for model in &mut models {
             model.config.strategy = models::normalize_transformation_strategy(std::mem::take(
@@ -398,8 +432,7 @@ impl Project {
         // rejected — see the field doc on `Project::target_collisions`.
         let target_collisions = collide_on_target(&models);
 
-        let (dag_nodes, lineage_cache, resolve_diagnostics) =
-            resolve::resolve_dependencies_with_externals(&models, externals)?;
+        let ((dag_nodes, lineage_cache, resolve_diagnostics), parse_failures) = resolve(&models)?;
         let execution_order = match dag::topological_sort(&dag_nodes) {
             Ok(order) => order,
             Err(dag::DagError::CyclicDependency { nodes, cycle }) => {
@@ -415,7 +448,7 @@ impl Project {
         };
         let layers = dag::execution_layers(&dag_nodes)?;
 
-        Ok(Project {
+        let project = Project {
             models,
             dag_nodes,
             execution_order,
@@ -424,7 +457,8 @@ impl Project {
             resolve_diagnostics,
             target_collisions,
             unified_dag: None,
-        })
+        };
+        Ok((project, parse_failures))
     }
 
     /// Get a model by name.

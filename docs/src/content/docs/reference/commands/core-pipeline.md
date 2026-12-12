@@ -329,7 +329,7 @@ On success the output is a `PlanOutput` with `plan_kind: "promote"` and the `pla
 
 #### The failing-tests gate
 
-After the breaking-change gate, Rocky reads the runs of the branch (`rocky run --branch <name>`) since its creation. Each model's newest evidence decides: a run that recorded a test result for the model, or a run in which every execution of the model succeeded. A run that did not touch a model, or failed any part of its build, leaves that evidence as it was.
+After the breaking-change gate, Rocky reads the runs of the branch (`rocky run --branch <name>`) since its creation. Each model's newest evidence decides: a run that recorded a test result for the model, or a run in which every execution of the model succeeded. A run that did not touch a model, or failed any part of its build, leaves that evidence as it was. A `content_addressed` pointer reuse (`[reuse]`) builds nothing: it never replaces a recorded failure and never keeps an older pass, so a pass followed by a reuse counts as no recorded test result. Today `rocky run --branch` refuses a selected `content_addressed` model, so no branch run records a reuse.
 
 Rocky refuses the promote (exit `1`, no plan, a `FailingTestsBlocked` audit event naming each reason) when:
 
@@ -338,7 +338,9 @@ Rocky refuses the promote (exit `1`, no plan, a `FailingTestsBlocked` audit even
 - A model with error-severity tests was last built with no recorded test result (for example `--tests off`).
 - Rocky cannot load the models.
 
-Fix the data and re-run `rocky run --branch <name>`, or pass `--allow-failing-tests` (a `WARNING`, a `FailingTestsAllowed` event and one `TestEvidenceMissing` event per gap). Two cases only warn, with a `TestEvidenceMissing` event: the branch has no run in the local store and `[state]` uses a remote backend (`s3`, `gcs`, `valkey` or `tiered`; a local run is still checked), or a transformation pipeline's models directory does not exist.
+Fix the data and re-run `rocky run --branch <name>`, or pass `--allow-failing-tests` (a `WARNING`, a `FailingTestsAllowed` event and one `TestEvidenceMissing` event per gap). Two cases of missing evidence only warn, with a `TestEvidenceMissing` event: the branch has no run in the local store and `[state]` uses a remote backend (`s3`, `gcs`, `valkey` or `tiered`; a local run is still checked), or a transformation pipeline's models directory does not exist.
+
+`content_addressed` models are not tested: `rocky run --tests` does not run their `[[tests]]`. When one declares error-severity tests and has evidence from a run on the branch (for example, from before it took that strategy), the promote prints a `WARNING` naming it. The warning itself does not refuse. A promote that goes ahead keeps a `TestEvidenceMissing` event for it in the plan's audit. A `content_addressed` model among the promote targets still makes the promote refuse, because branch promotion is undefined for that strategy; that refusal records no such event. A failed test recorded before the model took the strategy also still refuses. No branch run can replace it, so only `--allow-failing-tests` gets past it while the strategy stays.
 
 ### Examples
 
@@ -609,6 +611,8 @@ The run checks each contract in the compile that supplies the model SQL, for `--
 - The run exits non-zero. Under `--dag`, the failed node's `error` names the code.
 
 When the source table has no known schema, the compile reports `I003`: Rocky reads that source's columns from the warehouse and compiles again. If the warehouse cannot describe the source, the type stays unchecked, or is `E059` with `[contracts] strict = true` (the run refuses before it writes). A `nullable = false` contract on such a column is `E012`, because an unknown source column reads as nullable. The run drops it when the warehouse reports NOT NULL.
+
+Plans check contracts the same way before they are saved: `rocky plan`, `rocky backfill`, and an AI-authored plan from `rocky fulfill` or the MCP `propose` tool. Each describes the sources on the warehouse its apply runs on and stores them in the plan. An agent's apply reuses them and does not read the warehouse. `rocky backfill` and an AI-authored plan open the warehouse read-only, and only when a contract needs a source. If it cannot be opened, the plan keeps the `E012`. A `--dag` plan describes each pipeline's sources on that pipeline's target warehouse, as `rocky run --dag` does. It settles a model only with its own pipeline's sources. A model in two pipelines keeps the cache-only answer. An AI-authored plan describes the sources of the whole project, also for one `--model`, and does so before the policy check. So a refusal can name another model, and a propose the policy denies still opens the warehouse. `rocky backfill` reads the schema cache first: a cached type that a contract does not name is `E011`, which refuses the backfill without a describe.
 
 `--contracts <DIR>` replaces the project directory for one run. In the project directory, a contract for a model the compile omits is skipped. In an explicit `--contracts` directory, it is the `W011` warning.
 

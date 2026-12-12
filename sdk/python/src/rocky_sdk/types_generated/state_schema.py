@@ -7,6 +7,10 @@ from pydantic import AwareDatetime, BaseModel, conint
 
 
 class WatermarkEntry(BaseModel):
+    append_unconfirmed: bool | None = None
+    """
+    An earlier copy applied, or may have applied, rows past `last_value` without storing a new watermark. The next incremental run refuses the table. Omitted when false.
+    """
     last_value: AwareDatetime
     table: str
     updated_at: AwareDatetime

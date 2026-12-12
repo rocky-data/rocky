@@ -109,7 +109,11 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// `(code, model)` of every E057 / W057 / E068 / E073: anywhere in the JSON, or,
+const JUDGED: &[&str] = &[
+    "E057", "W057", "E068", "W068", "E069", "W069", "E070", "W070", "E073",
+];
+
+/// `(code, model)` of every E057 / W057 / E068 / E069 / E070 / E073: anywhere in the JSON, or,
 /// for `emit-sql`, which prints SQL, in its `CODE: message (model)` lines.
 fn call_codes(output: &Output) -> Vec<(String, String)> {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -131,7 +135,7 @@ fn call_codes(output: &Output) -> Vec<(String, String)> {
             }
         }
     }
-    out.retain(|(code, _)| ["E057", "W057", "E068", "E073"].contains(&code.as_str()));
+    out.retain(|(code, _)| JUDGED.contains(&code.as_str()));
     out.sort();
     out.dedup();
     out
@@ -191,6 +195,59 @@ fn a_seed_macro_is_not_judged_by_any_command() {
         let output = rocky(tmp.path(), &config, args);
         assert_eq!(call_codes(&output), control_refused(), "{args:?}");
         assert_ne!(output.status.code(), Some(0), "{args:?}");
+    }
+}
+
+/// A seed macro in another schema is a project name too (#2980). `rocky test`
+/// and `rocky ci` set the search path before each model to the schemas of the
+/// models it reads, so `clean(v)` in `mart` reaches `staging.clean` through
+/// `stg`, which lands in `staging`. No command refuses the call.
+#[test]
+fn a_seed_macro_in_a_model_schema_is_not_judged() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("rocky.toml"), CONFIG).expect("write config");
+    fs::create_dir_all(root.join("data")).expect("create data");
+    fs::write(
+        root.join("data/seed.sql"),
+        "CREATE SCHEMA raw;\nCREATE TABLE raw.src AS SELECT 'a' AS v;\n\
+         CREATE SCHEMA staging;\nCREATE MACRO staging.clean(x) AS x || '!';\n",
+    )
+    .expect("write seed");
+    let models = root.join("models");
+    fs::create_dir_all(&models).expect("create models");
+    let model = |name: &str, sql: &str, schema: &str, deps: &str| {
+        fs::write(models.join(format!("{name}.sql")), sql).expect("write model sql");
+        fs::write(
+            models.join(format!("{name}.toml")),
+            format!(
+                "name = \"{name}\"\n{deps}\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"memory\"\nschema = \"{schema}\"\ntable = \"{name}\"\n"
+            ),
+        )
+        .expect("write model sidecar");
+    };
+    model("stg", "SELECT v FROM raw.src", "staging", "");
+    model(
+        "mart",
+        "SELECT clean(v) AS c FROM stg",
+        "main",
+        "depends_on = [\"stg\"]",
+    );
+    let config = root.join("rocky.toml");
+    for args in COMMANDS {
+        let output = rocky(root, &config, args);
+        assert!(
+            call_codes(&output).is_empty(),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            describe(&output)
+        );
     }
 }
 
@@ -365,4 +422,128 @@ fn an_unreadable_seed_refuses_the_call_and_names_the_seed() {
         assert!(text.contains("seed.sql"), "{args:?}: {text}");
         assert!(text.contains("failed to read"), "{args:?}: {text}");
     }
+}
+
+/// A seed table's column types are known, so a call or branch list DuckDB
+/// refuses for them is refused at compile time (#2686). The seed's own macro
+/// of a built-in's name is not judged.
+#[test]
+fn a_seed_column_of_a_refused_type_is_refused() {
+    let tables = "CREATE SCHEMA raw;\n\
+                  CREATE TABLE raw.orders AS SELECT 1::INTEGER AS qty, 'done' AS status;\n";
+    let models = &[
+        ("call", "SELECT lower(qty) AS x FROM raw.orders"),
+        (
+            "branches",
+            "SELECT coalesce(qty, status) AS x FROM raw.orders",
+        ),
+        ("fine", "SELECT lower(status) AS x FROM raw.orders"),
+    ];
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(tmp.path(), tables, models);
+    let config = tmp.path().join("rocky.toml");
+    let code = |code: &str, model: &str| (code.to_string(), model.to_string());
+    for args in [&["compile", "--with-seed"][..], &["ci"], &["test"]] {
+        let output = rocky(tmp.path(), &config, args);
+        assert_eq!(
+            call_codes(&output),
+            [code("E069", "call"), code("E070", "branches")],
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+    }
+    // `emit-sql` never runs the seed, so it knows no column type.
+    let output = rocky(tmp.path(), &config, &["emit-sql"]);
+    assert!(call_codes(&output).is_empty(), "{}", describe(&output));
+
+    let seed = format!("{tables}CREATE MACRO lower(x) AS x;\n");
+    write_project(tmp.path(), &seed, models);
+    for args in [&["compile", "--with-seed"][..], &["ci"], &["test"]] {
+        let output = rocky(tmp.path(), &config, args);
+        assert_eq!(
+            call_codes(&output),
+            [code("E070", "branches")],
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+}
+
+/// `rocky test` and `rocky ci` run the models in the seed's DuckDB session,
+/// and a seed can change how that session reads types. A model DuckDB then
+/// runs is not refused (#2686).
+#[test]
+fn a_seed_that_changes_the_duckdb_session_does_not_refuse_a_model() {
+    let code = |code: &str, model: &str| (code.to_string(), model.to_string());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(
+        tmp.path(),
+        "CREATE SCHEMA raw;\n\
+         CREATE TABLE raw.orders AS SELECT 1::INTEGER AS qty, 'done' AS status;\n\
+         SET old_implicit_casting = true;\n",
+        &[
+            ("call", "SELECT lower(qty) AS x FROM raw.orders"),
+            (
+                "branches",
+                "SELECT coalesce(qty, status) AS x FROM raw.orders",
+            ),
+        ],
+    );
+    let config = tmp.path().join("rocky.toml");
+    for args in [
+        &["compile"][..],
+        &["compile", "--with-seed"],
+        &["ci"],
+        &["test"],
+    ] {
+        let output = rocky(tmp.path(), &config, args);
+        let text = describe(&output);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {text}");
+        let codes = call_codes(&output);
+        assert!(
+            codes.iter().all(|(code, _)| code.starts_with('W')),
+            "{args:?}: {text}"
+        );
+        // `test` lists no warning.
+        if args != ["test"] {
+            assert_eq!(
+                codes,
+                [code("W069", "call"), code("W070", "branches")],
+                "{args:?}: {text}"
+            );
+        }
+    }
+}
+
+/// A seed's `search_path` gives the warning too. `rocky test` and `rocky ci`
+/// set their own path before each model, so there DuckDB reads `main.orders`
+/// and refuses the model itself, as it did before these checks.
+#[test]
+fn a_seed_that_sets_the_search_path_gives_a_warning() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("rocky.toml"), CONFIG).expect("write config");
+    write_project(
+        tmp.path(),
+        "CREATE SCHEMA raw;\n\
+         CREATE TABLE raw.orders AS SELECT 'a' AS qty;\n\
+         CREATE TABLE main.orders AS SELECT 1::INTEGER AS qty;\n\
+         SET search_path = 'raw,main';\n",
+        &[("call", "SELECT lower(qty) AS x FROM orders")],
+    );
+    let config = tmp.path().join("rocky.toml");
+    let warned = [("W069".to_string(), "call".to_string())];
+    for args in [&["compile"][..], &["compile", "--with-seed"]] {
+        let output = rocky(tmp.path(), &config, args);
+        let text = describe(&output);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {text}");
+        assert_eq!(call_codes(&output), warned, "{args:?}: {text}");
+    }
+    let output = rocky(tmp.path(), &config, &["ci"]);
+    let text = describe(&output);
+    assert_eq!(call_codes(&output), warned, "{text}");
+    assert!(text.contains("\"compile_ok\": true"), "{text}");
+    assert!(text.contains("Binder Error"), "{text}");
 }

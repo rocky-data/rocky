@@ -391,6 +391,8 @@ GET /api/v1/schedule/spool     # webhook demands accepted but not yet run
 
 - **`tick_lock.state: free` is the normal state.** The lock is held only during a tick. To confirm a scheduler runs, compare `last_evaluated_at` with the cadence. `held` means a tick is running now. `wedged` means the heartbeat is stale: restart the reconciler.
 - **A `next_fire_at` in the past means overdue.** The projection anchors on the last occurrence that fired, so a stalled timer reports the slot it missed. A pipeline whose schedule cannot be resolved carries a `config_error` and never fires.
+- **`paused: true` means a runtime hold.** `rocky state schedule pause` set it, and the pipeline does not fire until `rocky state schedule resume`. Its `next_fire_at` is the slot that becomes due on resume, subject to `catchup`, so it can be in the past. `counts.paused` counts these pipelines, and `counts.overdue` leaves them out. A cursor that cannot be read fails the request, so `paused: false` is never a guess.
+- **`planned_fires` lists cron slots, not promised runs.** Each cron pipeline lists the slots in the next 24 hours (up to 1440 per pipeline; left out when the pipeline is paused). If several slots pass between two ticks, the pipeline's `catchup` setting decides: `latest` runs one of them and `skip` runs none.
 - **`delivery` answers "will it land in time?".** It appears on a pipeline that builds the output model of a product with a [`deliver_by` deadline](/reference/commands/products/#delivery-deadline). For a transformation pipeline, Rocky reads the `models` glob with the same root, models directory and glob as `rocky run`, so a never-built model still counts. Ephemeral models do not count. Rocky loads but does not compile the models, so it detects no compile error. For any other pipeline type, Rocky reads the newest production run that built a deadlined model, within the newest 500 runs, and names the most urgent product. `on_time` and `late_by_seconds` describe the latest delivery. `at_risk` is `true` when the pipeline's p90 run time (from its last 20 successful production runs) is longer than the time left before `next_due_at`. With fewer than 5 runs, `estimate.state` is `unknown` and `at_risk` is `null`. Cost grows with model files plus pipelines x recorded runs.
 - **`latest_start` answers "does the cron start early enough?".** It appears on each pipeline that feeds a deadline: one with a `delivery`, one marked `models_unreadable`, and every pipeline either runs `after`, directly or through others. `at` is the latest start that still meets every deadline it feeds. `product` and `due_at` name the deadline that sets it. Rocky works back along `after` from each deadline: at each pipeline it takes the earliest start-by time of what that pipeline feeds, then subtracts the pipeline's own p90 run time.
 
@@ -404,7 +406,7 @@ GET /api/v1/schedule/spool     # webhook demands accepted but not yet run
 
   | `cron_check` | When | Text |
   |---|---|---|
-  | `disabled` | The schedule is disabled or cannot be resolved, so it never fires. | `warning` |
+  | `disabled` | The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it. A pause wins over `overdue`, and `cron_too_late` stays `false`. | `warning` |
   | `overdue` | `next_fire_at` is earlier than now. Same test as `counts.overdue`. Checked even when `state` is `unknown`. When `at` is known and already passed, `cron_too_late` is `true`. | `warning` |
   | `not_judged` | `state` is `unknown` (unless the pipeline has no cron and an `after` upstream is known late: then `too_late`). Or the cron has no next fire yet. Or the pipeline has neither cron nor `after`. Or it has no cron, no upstream known late, and some `after` upstream cannot be judged. | none; in the last case, `note` names those upstreams |
   | `on_time` | `next_fire_at` is at or before `at`. | none |
@@ -548,6 +550,8 @@ For timers on several hosts, give each host its own project and state file, or k
 A scheduled run is a plain `rocky run --pipeline <name>` in a child process. The [`[policy]`](/reference/configuration/#policy) plane governs it exactly like the same command typed by hand: the same freeze fence, drift auto-apply rules, cost `[budget]` and [`run` capability](/reference/configuration/#policy).
 
 The child sets only `ROCKY_RUN_TRIGGER`, `ROCKY_SUBMISSION_ID` and the trace context. It never passes `--principal`, but it inherits `ROCKY_PRINCIPAL`. A scheduler started with `ROCKY_PRINCIPAL=agent` runs its children as an agent, and a `deny` that resolves for `run` refuses the scheduled run. Start it without that variable when it runs on a human's authority.
+
+The child also inherits `ROCKY_PRINCIPAL_ID`, so decision rows from a scheduled or webhook run carry that name. It labels whoever started the scheduler, not whoever sent a webhook. Jobs submitted over the [HTTP API](/guides/embedding/) do not inherit it.
 
 A freeze on a scheduled pipeline does not skip the tick. The child starts, the fence withholds its work, and the run records a failure plus a `hold` (`kind`, `freeze_id`, `scope`, `reason`) in the run record and `rocky run --output json`. The scheduler then:
 

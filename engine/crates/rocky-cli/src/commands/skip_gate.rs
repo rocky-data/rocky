@@ -10,7 +10,11 @@
 //! - **B3 — upstream data unchanged:** every upstream is provably stable —
 //!   an upstream Rocky model that was *skipped* (not built) this run, or a
 //!   raw source whose `MAX(ts)` (and, behind an opt-in, `COUNT(*)`) matches
-//!   the signature recorded on the prior build.
+//!   the signature recorded on the prior build. Where the adapter has a
+//!   per-table change marker, a moved or one-sided marker vetoes the skip
+//!   (#2895); an equal marker proves nothing on its own.
+//!   An `incremental` model without a `lookback` that reads a raw source is
+//!   never proven unchanged.
 //!
 //! # The load-bearing safety rule
 //!
@@ -39,7 +43,11 @@
 //! - (D) that prior execution carries a usable `skip_hash`;
 //! - (E) the current IR canonicalises to a `skip_hash`;
 //! - (F) (D) == (E) — **B2**;
-//! - (G) every upstream is provably unchanged — **B3**.
+//! - (G) every upstream is provably unchanged — **B3**. A project-model
+//!   upstream must have been skipped this run, and its latest build must not
+//!   have started after this model's baseline build started. Every table read
+//!   that is not one of the model's dependency edges is probed as a raw source;
+//! - (H) the model's target table exists.
 
 use std::collections::HashMap;
 
@@ -48,6 +56,14 @@ use rocky_core::traits::WarehouseAdapter;
 use rocky_ir::ModelIr;
 
 use crate::output::ModelSkipState;
+
+/// How many gate evaluations of one layer may run at once when the adapter
+/// runs statements concurrently (see
+/// [`WarehouseAdapter::supports_concurrent_execution`]). Each evaluation sends
+/// only small reads (a describe, a `MAX`, a `COUNT`), so a fixed bound keeps
+/// the round trips overlapped without flooding the warehouse (#2876). The
+/// run also caps it at `--parallel`, so `--parallel 1` stays serial.
+pub(crate) const PROBE_CONCURRENCY: usize = 8;
 
 /// This-run outcome for a model, threaded through [`super::run::execute_models`]
 /// so a downstream model can see whether any upstream Rocky model was *built*
@@ -101,6 +117,8 @@ pub(crate) enum GateReason {
     /// Rocky model was rebuilt, or a raw source's freshness signature moved
     /// or could not be proven stable) — **B3** failed.
     UpstreamChanged,
+    /// (H) the target table is missing, or the existence probe failed.
+    TargetNotFound,
 }
 
 impl GateReason {
@@ -116,6 +134,7 @@ impl GateReason {
             GateReason::NoLogicKey => "no_logic_key",
             GateReason::LogicChanged => "logic_changed",
             GateReason::UpstreamChanged => "upstream_changed",
+            GateReason::TargetNotFound => "target_not_found",
         }
     }
 
@@ -136,6 +155,7 @@ impl GateReason {
             GateReason::NoLogicKey => "no comparable logic key",
             GateReason::LogicChanged => "model logic changed since last build",
             GateReason::UpstreamChanged => "upstream data may have changed since last build",
+            GateReason::TargetNotFound => "target table missing or not readable",
         }
     }
 }
@@ -165,11 +185,12 @@ pub(crate) enum GateDecision {
 pub(crate) struct SkipGate<'a> {
     /// Resolved gate configuration (feature flags, tolerances).
     cfg: super::run::SkipGateConfig,
-    /// Lowercased identities that belong to a **project model** — either the
-    /// model's name or its `catalog.schema.table` target. Lets B3 classify a
-    /// referenced table as "produced by a Rocky model" (→ recursion verdict)
-    /// vs "raw source" (→ `MAX(ts)`/`COUNT(*)` freshness probe).
-    model_identities: std::collections::HashSet<String>,
+    /// Lowercased identities that belong to a **project model** (the model's
+    /// name, `schema.table` or `catalog.schema.table` target), each mapped to
+    /// the models that carry it. A read is left to the recursion verdict only
+    /// when every model carrying its identity is a dependency edge of the
+    /// reader; any other read is a raw source (→ freshness probe).
+    model_identities: HashMap<String, std::collections::HashSet<String>>,
     /// `model name` → resolved upstream **model** names (the DAG edges). The
     /// authoritative recursion signal — a name here is always a project model.
     depends_on: HashMap<String, Vec<String>>,
@@ -192,17 +213,24 @@ impl<'a> SkipGate<'a> {
         cfg: super::run::SkipGateConfig,
         project: &'a rocky_compiler::project::Project,
     ) -> Self {
-        let mut model_identities = std::collections::HashSet::new();
+        let mut model_identities: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
         let mut depends_on = HashMap::with_capacity(project.models.len());
         for model in &project.models {
-            model_identities.insert(model.config.name.to_lowercase());
             let t = &model.config.target;
             // Both the fully-qualified `catalog.schema.table` and the
             // schema-qualified `schema.table` form, since a referenced table
             // may be written either way.
-            model_identities
-                .insert(format!("{}.{}.{}", t.catalog, t.schema, t.table).to_lowercase());
-            model_identities.insert(format!("{}.{}", t.schema, t.table).to_lowercase());
+            for identity in [
+                model.config.name.clone(),
+                format!("{}.{}.{}", t.catalog, t.schema, t.table),
+                format!("{}.{}", t.schema, t.table),
+            ] {
+                model_identities
+                    .entry(identity.to_lowercase())
+                    .or_default()
+                    .insert(model.config.name.clone());
+            }
         }
         for node in &project.dag_nodes {
             depends_on.insert(node.name.clone(), node.depends_on.clone());
@@ -237,9 +265,9 @@ impl<'a> SkipGate<'a> {
     /// the freshly-computed signatures to persist on success).
     ///
     /// Always computes the current `skip_hash` + upstream signatures so the
-    /// `Build` path can persist them; the work is cheap (one hash, one
-    /// `SELECT MAX`/`COUNT` per raw source) and only runs when the gate is
-    /// active.
+    /// `Build` path can persist them. The work is one hash, plus per raw
+    /// source a `SELECT MAX`/`COUNT` and one change-marker metadata query
+    /// (no per-run cache). It only runs when the gate is active.
     pub(crate) async fn evaluate(
         &self,
         model: &rocky_core::models::Model,
@@ -317,13 +345,92 @@ impl<'a> SkipGate<'a> {
         }
 
         // (G) — B3. Every upstream provably unchanged.
-        if !self.upstream_unchanged(model, &prior, &upstream_sigs) {
+        if !self.upstream_unchanged(model, &prior, &upstream_sigs)
+            || self.upstream_built_since(model, &prior, store)
+        {
             return build(GateReason::UpstreamChanged);
+        }
+
+        // (H) the target is there. The state store can outlive a dropped
+        // table, and a skip would leave it missing. Any probe error builds.
+        if !target_exists(warehouse, model).await {
+            return build(GateReason::TargetNotFound);
         }
 
         GateDecision::Skip {
             reason: GateReason::Skipped,
         }
+    }
+
+    /// Evaluate the gate for every model of one layer, at most `concurrency`
+    /// at a time, and return the decisions in input order.
+    ///
+    /// The gate's warehouse probes (the raw-source `MAX`/`COUNT` reads and the
+    /// clause (H) target describe) are round trips. Run one model after the
+    /// other, they add up across a large project with few changes (#2876).
+    /// Models in one layer never depend on each other, and [`Self::evaluate`]
+    /// reads only verdicts of earlier layers, so evaluating them at once
+    /// changes no decision. Each decision still comes from [`Self::evaluate`]
+    /// alone: a probe that fails still means build.
+    ///
+    /// A `concurrency` of `0` is treated as `1`.
+    pub(crate) async fn evaluate_layer(
+        &self,
+        models: &[(&rocky_core::models::Model, &ModelIr)],
+        warehouse: &dyn WarehouseAdapter,
+        state_store: Option<&StateStore>,
+        concurrency: usize,
+    ) -> Vec<GateDecision> {
+        use futures::StreamExt;
+        // `FuturesOrdered` yields in push order, so the run output lists the
+        // decisions in the same order as a serial run. A plain loop, not a
+        // stream combinator with a closure: a closure over these borrows
+        // makes the caller's future fail its `Send` bound.
+        let limit = concurrency.max(1);
+        let mut pending = futures::stream::FuturesOrdered::new();
+        let mut decisions = Vec::with_capacity(models.len());
+        for &(model, ir) in models {
+            if pending.len() >= limit
+                && let Some(decision) = pending.next().await
+            {
+                decisions.push(decision);
+            }
+            pending.push_back(self.evaluate(model, ir, warehouse, state_store));
+        }
+        while let Some(decision) = pending.next().await {
+            decisions.push(decision);
+        }
+        decisions
+    }
+
+    /// Whether any upstream model's latest build started after this model's
+    /// baseline build started — for example by a `--model` run that rebuilt
+    /// the upstream alone, which a later run then skips. An upstream with no
+    /// readable successful build is treated as rebuilt.
+    ///
+    /// Runs recorded before runs carried a scope count here: a build is
+    /// always the safe answer.
+    ///
+    /// Start times are compared, not finish times: a recorded `finished_at`
+    /// is the start plus a duration whose clock began earlier, so within one
+    /// run it can read later than the next model's start.
+    fn upstream_built_since(
+        &self,
+        model: &rocky_core::models::Model,
+        prior: &ModelExecution,
+        store: &StateStore,
+    ) -> bool {
+        self.depends_on.get(&model.config.name).is_some_and(|deps| {
+            deps.iter().any(|dep| {
+                let latest = store
+                    .get_model_history_matching(dep, 1, |run| {
+                        run.counts_as_production(rocky_core::state::UnrecordedScope::Count)
+                    })
+                    .ok()
+                    .and_then(|mut history| history.pop());
+                latest.is_none_or(|up| up.status != "success" || up.started_at > prior.started_at)
+            })
+        })
     }
 
     /// Mark the models that call a project user-defined function as never
@@ -389,6 +496,15 @@ impl<'a> SkipGate<'a> {
         prior: &ModelExecution,
         current_sigs: &[UpstreamSig],
     ) -> bool {
+        // An `incremental` model without a `lookback` that reads a raw source
+        // always builds (#2795): its target's watermark can sit below the
+        // source `MAX(ts)`, and a late row in that gap is loaded by a build
+        // while `MAX(ts)` and `COUNT(*)` both hold. A model that reads only
+        // project models still follows their verdicts, in the recursion below.
+        if !current_sigs.is_empty() && reads_above_own_watermark(&model.config.strategy) {
+            return false;
+        }
+
         // A declared dependency on something that is not a model of this
         // project — a seed or load pipeline the `--dag` graph resolved
         // (#2138) — carries no signature the gate can compare, and the
@@ -452,12 +568,18 @@ impl<'a> SkipGate<'a> {
     /// When `max_ts_sufficient` is `false` (see [`max_ts_is_sufficient`]),
     /// both readings must be present and within tolerance, and then the
     /// rowcount fallback decides. A missing reading means changed.
+    ///
+    /// The change marker is checked before both, as a veto only (#2895): see
+    /// [`change_marker_vetoes`].
     fn sig_unchanged(
         &self,
         prev: &UpstreamSig,
         cur: &UpstreamSig,
         max_ts_sufficient: bool,
     ) -> bool {
+        if change_marker_vetoes(prev.change_marker.as_deref(), cur.change_marker.as_deref()) {
+            return false;
+        }
         // Watermark first (the stronger signal).
         if let (Some(prev_ts), Some(cur_ts)) = (prev.max_ts, cur.max_ts) {
             if !watermark_within_tolerance(prev_ts, cur_ts, self.cfg.lag_tolerance_seconds) {
@@ -481,10 +603,22 @@ impl<'a> SkipGate<'a> {
         false
     }
 
+    /// Whether the read `lname` resolves to a dependency edge of `reader`.
+    fn reads_a_dependency(&self, reader: &str, lname: &str) -> bool {
+        let (Some(producers), Some(deps)) = (
+            self.model_identities.get(lname),
+            self.depends_on.get(reader),
+        ) else {
+            return false;
+        };
+        producers.iter().all(|p| deps.contains(p))
+    }
+
     /// Compute the current freshness signature for every **raw-source**
-    /// upstream of `model` — the tables it reads in `FROM`/`JOIN` that are
-    /// NOT produced by a project model (those are covered by the B3 recursion
-    /// verdict, not a freshness query).
+    /// upstream of `model` — the tables it reads in `FROM`/`JOIN` that do not
+    /// resolve to one of its dependency edges (those are covered by the B3
+    /// recursion verdict, not a freshness query). A read of a table with the
+    /// model's own name, or of a project model it has no edge to, is probed.
     ///
     /// Returns `None` when the model's upstreams cannot be fully enumerated —
     /// an unknown / incomplete upstream set is unprovable, so the caller must
@@ -544,9 +678,11 @@ impl<'a> SkipGate<'a> {
                 return None;
             }
             let lname = name.to_lowercase();
-            // Produced by a project model ⇒ governed by the recursion verdict,
-            // not a freshness probe. Match by model name or target identity.
-            if self.model_identities.contains(&lname) {
+            // A dependency edge ⇒ governed by the recursion verdict, not a
+            // freshness probe. Match by model name or target identity. A name
+            // match alone proves nothing: a model never depends on itself, and
+            // a bare read of its own name reads some other table.
+            if self.reads_a_dependency(&model.config.name, &lname) {
                 continue;
             }
 
@@ -563,11 +699,13 @@ impl<'a> SkipGate<'a> {
             } else {
                 None
             };
+            let change_marker = query_change_marker(warehouse, name.as_str()).await;
 
             sigs.push(UpstreamSig {
                 upstream_key: lname,
                 max_ts,
                 row_count,
+                change_marker,
                 // The plain-strategy skip gate captures freshness only; the
                 // consumer-side per-column baseline is content-addressed-path
                 // only (recorded by the content-addressed runner).
@@ -576,6 +714,175 @@ impl<'a> SkipGate<'a> {
         }
         Some(sigs)
     }
+}
+
+/// Whether the upstream's change marker proves it changed (#2895).
+///
+/// `MAX(ts)` and `COUNT(*)` miss a write that keeps both, such as a
+/// same-count `UPDATE`. The adapter's change marker advances on every write,
+/// so a marker that moved is a change. A marker on only one side is a change
+/// too: a failed probe now, or a baseline recorded before the marker (or on
+/// an adapter without one), proves nothing. Only when neither side has a
+/// marker do the other signals decide alone.
+///
+/// The veto only ever tightens. An equal marker does not prove the upstream
+/// unchanged: the other signals must still hold.
+fn change_marker_vetoes(prev: Option<&str>, cur: Option<&str>) -> bool {
+    match (prev, cur) {
+        (None, None) => false,
+        (Some(prev), Some(cur)) => prev != cur,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+/// The adapter's change marker for a raw-source read, or `None`.
+///
+/// Probed only for the names [`marker_table_ref`] accepts for the
+/// warehouse's dialect. Any other name gets no marker, and the veto does not
+/// apply. A probe error is `None` too, logged as a warning: with a marker in
+/// the baseline, that one-sided reading forces a build. A probe that fails on
+/// every run leaves `None` on both sides, so the old rules decide alone; the
+/// warning is the only sign of that.
+async fn query_change_marker(warehouse: &dyn WarehouseAdapter, table_ref: &str) -> Option<String> {
+    let table = marker_table_ref(table_ref, warehouse.dialect().name())?;
+    match warehouse.skip_gate_change_marker(&table).await {
+        Ok(marker) => marker,
+        Err(e) => {
+            tracing::warn!(
+                table = %table_ref,
+                error = %e,
+                "skip_gate_change_marker failed; the skip gate checks this source without a change marker"
+            );
+            None
+        }
+    }
+}
+
+/// The table a source name reads, for the change marker probe, or `None`.
+///
+/// The quoting rules differ per warehouse, so each quoted form is accepted on
+/// its own dialect only. Every part must still be a plain identifier.
+fn marker_table_ref(table_ref: &str, dialect: &str) -> Option<rocky_ir::TableRef> {
+    match dialect {
+        "bigquery" => bigquery_table_ref(table_ref),
+        "snowflake" => snowflake_table_ref(table_ref),
+        _ => plain_three_part_ref(table_ref),
+    }
+}
+
+/// `catalog.schema.table`, each part a plain identifier. A shorter name
+/// resolves against the session's default catalog, and filling one in could
+/// probe a different table.
+fn plain_three_part_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    let parts: Vec<&str> = table_ref.split('.').collect();
+    let [catalog, schema, table] = parts.as_slice() else {
+        return None;
+    };
+    for part in [catalog, schema, table] {
+        rocky_sql::validation::validate_identifier(part).ok()?;
+    }
+    Some(rocky_ir::TableRef {
+        catalog: (*catalog).to_string(),
+        schema: (*schema).to_string(),
+        table: (*table).to_string(),
+    })
+}
+
+/// A BigQuery `project.dataset.table` path, with any of it in backticks:
+/// `` `my-project.raw.orders` ``, `` `my-project`.raw.orders `` and
+/// `` `my-project`.`raw`.`orders` `` name the same table. A dot inside
+/// backticks separates parts, as BigQuery reads it. A hyphenated project must
+/// be quoted to parse, so a quoted project takes the GCP project-ID rule.
+/// BigQuery names are case-sensitive and are kept as written.
+fn bigquery_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    // Each part, with whether it was written inside backticks.
+    let mut parts: Vec<(&str, bool)> = Vec::new();
+    let mut rest = table_ref;
+    loop {
+        let tail = if let Some(quoted) = rest.strip_prefix('`') {
+            let (path, tail) = quoted.split_once('`')?;
+            parts.extend(path.split('.').map(|part| (part, true)));
+            tail
+        } else {
+            let end = rest.find('.').unwrap_or(rest.len());
+            let (part, tail) = rest.split_at(end);
+            parts.push((part, false));
+            tail
+        };
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail.strip_prefix('.')?;
+    }
+    let [(catalog, quoted), (schema, _), (table, _)] = parts.as_slice() else {
+        return None;
+    };
+    if *quoted {
+        rocky_sql::validation::validate_gcp_project_id(catalog).ok()?;
+    } else {
+        rocky_sql::validation::validate_identifier(catalog).ok()?;
+    }
+    for part in [schema, table] {
+        rocky_sql::validation::validate_identifier(part).ok()?;
+    }
+    Some(rocky_ir::TableRef {
+        catalog: (*catalog).to_string(),
+        schema: (*schema).to_string(),
+        table: (*table).to_string(),
+    })
+}
+
+/// A Snowflake `database.schema.table` or `schema.table` name, each part
+/// quoted or not. The parts returned are the stored names: a quoted part as
+/// written, an unquoted part in upper case, as Snowflake resolves it.
+///
+/// A two-part name keeps an empty catalog. The adapter then reads the
+/// session's database, which is the one the model's own read resolves in.
+fn snowflake_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    let parts = table_ref
+        .split('.')
+        .map(|part| {
+            match part
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                Some(name) => rocky_sql::validation::validate_identifier(name)
+                    .ok()
+                    .map(str::to_string),
+                None => rocky_sql::validation::validate_identifier(part)
+                    .ok()
+                    .map(str::to_ascii_uppercase),
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (catalog, schema, table) = match parts.as_slice() {
+        [catalog, schema, table] => (catalog.clone(), schema.clone(), table.clone()),
+        [schema, table] => (String::new(), schema.clone(), table.clone()),
+        _ => return None,
+    };
+    Some(rocky_ir::TableRef {
+        catalog,
+        schema,
+        table,
+    })
+}
+
+/// Whether the model's target table can be described. A missing table, an
+/// empty description or a probe error all answer `false`.
+async fn target_exists(
+    warehouse: &dyn WarehouseAdapter,
+    model: &rocky_core::models::Model,
+) -> bool {
+    let target = &model.config.target;
+    let table = rocky_ir::TableRef {
+        catalog: target.catalog.clone(),
+        schema: target.schema.clone(),
+        table: target.table.clone(),
+    };
+    warehouse
+        .describe_table(&table)
+        .await
+        .is_ok_and(|columns| !columns.is_empty())
 }
 
 /// Decide whether a `MAX(ts)` reading counts as unchanged since the prior one.
@@ -621,6 +928,24 @@ fn max_ts_is_sufficient(strategy: &rocky_core::models::StrategyConfig) -> bool {
             lookback: Some(_),
             ..
         }
+    )
+}
+
+/// Whether this strategy's build reads only the rows above the target's own
+/// `MAX(ts)`: an `incremental` model with no `lookback`. A `lookback` of `0`
+/// re-reads nothing, so it is no lookback here.
+///
+/// No raw-source signal proves such a model unchanged (#2795). Its target's
+/// watermark can sit below the source `MAX(ts)`, for example when the SQL
+/// filters or joins rows away, or when a `unique_key` upsert keeps the older
+/// of two rows for one key. A late row between the two changes the output
+/// while the source `MAX(ts)` and `COUNT(*)` stay put. The gate does not try
+/// to prove from the SQL that a model copies every row.
+fn reads_above_own_watermark(strategy: &rocky_core::models::StrategyConfig) -> bool {
+    matches!(
+        strategy,
+        rocky_core::models::StrategyConfig::Incremental { lookback, .. }
+            if lookback.is_none_or(|lb| lb.amount == 0)
     )
 }
 
@@ -924,6 +1249,85 @@ mod tests {
         assert!(max_ts_is_sufficient(&plain));
     }
 
+    /// #2795: only an `incremental` strategy with no `lookback` (or `0`) is
+    /// under the always-build rule. A real `lookback` keeps its own rule, and
+    /// no other strategy is touched.
+    #[test]
+    fn only_incremental_without_lookback_reads_above_its_own_watermark() {
+        let strategy = |toml_str: &str| -> rocky_core::models::StrategyConfig {
+            toml::from_str(toml_str).unwrap()
+        };
+        let incremental = "type = \"incremental\"\ntimestamp_column = \"ts\"\n";
+        for extra in [
+            "",
+            "lookback = \"0 days\"",
+            "unique_key = [\"id\"]",
+            "filter_column = \"ts\"",
+        ] {
+            assert!(
+                reads_above_own_watermark(&strategy(&format!("{incremental}{extra}"))),
+                "{extra}"
+            );
+        }
+        assert!(!reads_above_own_watermark(&strategy(&format!(
+            "{incremental}lookback = \"1 day\""
+        ))));
+        assert!(!reads_above_own_watermark(&strategy(
+            "type = \"full_refresh\""
+        )));
+    }
+
+    /// #2795, use site: the rule needs a raw source. The model builds when it
+    /// reads one, whatever its SQL, and follows the project-model verdicts
+    /// when it reads none.
+    #[test]
+    fn the_incremental_rule_needs_a_raw_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), "SELECT id, ts FROM raw.events").unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        let model = rocky_core::models::load_models_from_dir(tmp.path(), None)
+            .unwrap()
+            .remove(0);
+        let project = rocky_compiler::project::Project::from_models(vec![model.clone()]).unwrap();
+        let gate = SkipGate::new(
+            super::super::run::SkipGateConfig {
+                feature_enabled: true,
+                force_rebuild: false,
+                rowcount_fallback: true,
+                lag_tolerance_seconds: 0,
+                shadow_or_branch: false,
+                full_refresh: false,
+                tests_on_run: Default::default(),
+                test_batching: Default::default(),
+            },
+            &project,
+        );
+        let sig = serde_json::json!({
+            "upstream_key": "raw.events",
+            "max_ts": "2026-05-01T00:00:00Z",
+            "row_count": 10,
+        });
+        let prior: ModelExecution = serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-05-01T00:00:00Z",
+            "finished_at": "2026-05-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": [sig.clone()],
+        }))
+        .unwrap();
+        let current: UpstreamSig = serde_json::from_value(sig).unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &[]));
+        assert!(!gate.upstream_unchanged(&model, &prior, &[current]));
+    }
+
     #[test]
     fn gate_reason_tables_are_stable_and_distinct() {
         let all = [
@@ -936,6 +1340,7 @@ mod tests {
             GateReason::NoLogicKey,
             GateReason::LogicChanged,
             GateReason::UpstreamChanged,
+            GateReason::TargetNotFound,
         ];
         let mut tokens = std::collections::HashSet::new();
         for r in all {
@@ -957,5 +1362,399 @@ mod tests {
             GateReason::UpstreamChanged.message(),
             "upstream data may have changed since last build"
         );
+    }
+
+    /// A warehouse that answers `COUNT(*)` with a fixed count and the change
+    /// marker with whatever the test set last. `None` is "this adapter has
+    /// no marker"; `Err` is a failed probe. Every marker probe is recorded.
+    struct MarkerWarehouse {
+        dialect: crate::testing::RecordingDialect,
+        row_count: u64,
+        marker: std::sync::Mutex<Result<Option<String>, ()>>,
+        probed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MarkerWarehouse {
+        fn new(row_count: u64, marker: Option<&str>) -> Self {
+            Self {
+                dialect: crate::testing::RecordingDialect,
+                row_count,
+                marker: std::sync::Mutex::new(Ok(marker.map(str::to_string))),
+                probed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_marker(&self, marker: Result<Option<&str>, ()>) {
+            *self.marker.lock().unwrap() = marker.map(|m| m.map(str::to_string));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for MarkerWarehouse {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, _sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            assert!(sql.starts_with("SELECT COUNT(*) FROM "), "{sql}");
+            Ok(rocky_core::traits::QueryResult {
+                columns: vec!["n".to_string()],
+                rows: vec![vec![serde_json::json!(self.row_count)]],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            _table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ir::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn source_change_marker(
+            &self,
+            _table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            panic!("the skip gate must read skip_gate_change_marker, not the prune marker");
+        }
+
+        async fn skip_gate_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            self.probed.lock().unwrap().push(table.full_name());
+            self.marker
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(|()| rocky_core::traits::AdapterError::msg("injected marker failure"))
+        }
+    }
+
+    /// The gate's view of one model over one raw source, with the rowcount
+    /// fallback on (a `full_refresh` model has no timestamp to probe).
+    fn rowcount_gate_and_model(
+        sql: &str,
+    ) -> (rocky_compiler::project::Project, rocky_core::models::Model) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("m.sql"), sql).unwrap();
+        std::fs::write(
+            tmp.path().join("m.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"c\"\n\
+             schema = \"s\"\n",
+        )
+        .unwrap();
+        let models = rocky_core::models::load_models_from_dir(tmp.path(), None).unwrap();
+        let project = rocky_compiler::project::Project::from_models(models).unwrap();
+        let model = project.model("m").unwrap().clone();
+        (project, model)
+    }
+
+    fn rowcount_cfg() -> super::super::run::SkipGateConfig {
+        super::super::run::SkipGateConfig {
+            feature_enabled: true,
+            force_rebuild: false,
+            rowcount_fallback: true,
+            lag_tolerance_seconds: 0,
+            shadow_or_branch: false,
+            full_refresh: false,
+            tests_on_run: Default::default(),
+            test_batching: Default::default(),
+        }
+    }
+
+    fn prior_with(sigs: &[UpstreamSig]) -> ModelExecution {
+        serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "started_at": "2026-12-01T00:00:00Z",
+            "finished_at": "2026-12-01T00:00:00Z",
+            "duration_ms": 1,
+            "rows_affected": null,
+            "status": "success",
+            "sql_hash": "h",
+            "upstream_freshness": sigs,
+        }))
+        .unwrap()
+    }
+
+    /// #2895: a same-count `UPDATE` keeps `COUNT(*)`, so before the marker
+    /// the gate skipped it. The adapter's change marker moves on the write,
+    /// and the gate now builds. Control: the same reading with the marker
+    /// unchanged still skips, so the test is not passing on a broken probe.
+    #[tokio::test]
+    async fn a_same_count_write_with_a_moved_marker_is_a_change() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM c.raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+
+        let baseline = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline[0].row_count, Some(10));
+        assert_eq!(baseline[0].change_marker.as_deref(), Some("v1"));
+        assert_eq!(*wh.probed.lock().unwrap(), vec!["c.raw.orders".to_string()]);
+        let prior = prior_with(&baseline);
+
+        // Untouched: same count, same marker ⇒ unchanged.
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &now));
+
+        // A same-count UPDATE: the count holds, the marker moves ⇒ changed.
+        wh.set_marker(Ok(Some("v2")));
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(now[0].row_count, Some(10));
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+
+        // A failed probe against a marker baseline ⇒ changed.
+        wh.set_marker(Err(()));
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(now[0].change_marker, None);
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+    }
+
+    /// A baseline without a marker (recorded before #2895) against a current
+    /// reading with one proves nothing: the gate builds once. An adapter with
+    /// no marker on either side keeps the old `COUNT(*)` decision, so the
+    /// veto never turns a build into a skip and never changes those adapters.
+    #[tokio::test]
+    async fn a_one_sided_marker_builds_and_no_marker_keeps_the_old_rule() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM c.raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+
+        let no_marker = MarkerWarehouse::new(10, None);
+        let old_baseline = gate
+            .compute_upstream_sigs(&model, &no_marker)
+            .await
+            .unwrap();
+        assert_eq!(old_baseline[0].change_marker, None);
+        let prior = prior_with(&old_baseline);
+
+        let now = gate
+            .compute_upstream_sigs(&model, &no_marker)
+            .await
+            .unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &now));
+
+        let with_marker = MarkerWarehouse::new(10, Some("v1"));
+        let now = gate
+            .compute_upstream_sigs(&model, &with_marker)
+            .await
+            .unwrap();
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+
+        // An equal marker never overrides a moved count.
+        let prior = prior_with(&now);
+        let grown = MarkerWarehouse::new(11, Some("v1"));
+        let now = gate.compute_upstream_sigs(&model, &grown).await.unwrap();
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+    }
+
+    /// Off Snowflake, a two-part name resolves against the session's default
+    /// catalog, so it is never probed and keeps no marker.
+    #[tokio::test]
+    async fn a_two_part_name_is_never_probed_for_a_marker() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+        let sigs = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(sigs[0].change_marker, None);
+        assert!(wh.probed.lock().unwrap().is_empty());
+    }
+
+    fn parts(t: Option<rocky_ir::TableRef>) -> Option<(String, String, String)> {
+        t.map(|t| (t.catalog, t.schema, t.table))
+    }
+
+    fn owned(c: &str, s: &str, t: &str) -> Option<(String, String, String)> {
+        Some((c.to_string(), s.to_string(), t.to_string()))
+    }
+
+    /// The source names the lineage walk produces for `from`, so the tests
+    /// below cover what the gate actually sees.
+    fn source_name(from: &str) -> String {
+        let lineage =
+            rocky_sql::lineage::extract_lineage(&format!("SELECT id FROM {from}")).unwrap();
+        lineage.source_tables[0].name.clone()
+    }
+
+    #[test]
+    fn marker_table_ref_accepts_only_three_plain_identifiers_elsewhere() {
+        for dialect in ["databricks", "duckdb"] {
+            assert_eq!(
+                parts(marker_table_ref("c.raw.orders", dialect)),
+                owned("c", "raw", "orders")
+            );
+            for bad in [
+                "orders",
+                "raw.orders",
+                "a.b.c.d",
+                "`c`.`raw`.`orders`",
+                "`my-project.raw.orders`",
+                "`my-project`.raw.orders",
+                "\"C\".raw.orders",
+                "\"raw\".\"orders\"",
+                "c..orders",
+                "c.raw.or-ders",
+                "my-project.raw.orders",
+            ] {
+                assert!(marker_table_ref(bad, dialect).is_none(), "{bad}");
+            }
+        }
+    }
+
+    /// A BigQuery project with a hyphen must be backtick-quoted to parse, and
+    /// the whole path in one pair of backticks is the usual spelling (#2964).
+    #[test]
+    fn marker_table_ref_reads_a_bigquery_backticked_path() {
+        for from in [
+            "`my-project.raw.orders`",
+            "`my-project`.raw.orders",
+            "`my-project`.`raw`.`orders`",
+            "`my-project`.`raw`.orders",
+            "`my-project.raw`.orders",
+            "`my-project`.`raw.orders`",
+        ] {
+            assert_eq!(
+                parts(marker_table_ref(&source_name(from), "bigquery")),
+                owned("my-project", "raw", "orders"),
+                "{from}"
+            );
+        }
+        // BigQuery names are case-sensitive and stay as written.
+        assert_eq!(
+            parts(marker_table_ref("`Raw_DB.Raw.Orders`", "bigquery")),
+            None,
+            "a quoted project takes the GCP project-ID rule"
+        );
+        assert_eq!(
+            parts(marker_table_ref("proj.Raw.Orders", "bigquery")),
+            owned("proj", "Raw", "Orders")
+        );
+        for bad in [
+            "`raw.orders`",
+            "raw.orders",
+            "`my-project.raw.orders.x`",
+            "`my-project.raw.or-ders`",
+            "`my-project..orders`",
+            "`My-Project`.raw.orders",
+            "`a`.raw.orders",
+            "my-project.raw.orders",
+            "`c.raw.orders",
+            "my-project`.raw.orders",
+            "`my-project`raw.orders",
+            "`my-project.raw.orders`.",
+        ] {
+            assert!(marker_table_ref(bad, "bigquery").is_none(), "{bad}");
+        }
+    }
+
+    /// Snowflake keeps a quoted name's case and upper-cases an unquoted one
+    /// (#2964). A two-part name keeps an empty catalog.
+    #[test]
+    fn marker_table_ref_folds_snowflake_names_to_the_stored_names() {
+        for (from, expected) in [
+            ("\"raw\".\"orders\"", owned("", "raw", "orders")),
+            ("raw.orders", owned("", "RAW", "ORDERS")),
+            (
+                "\"acme\".\"raw\".\"orders\"",
+                owned("acme", "raw", "orders"),
+            ),
+            ("acme.raw.orders", owned("ACME", "RAW", "ORDERS")),
+            ("acme.\"Raw\".orders", owned("ACME", "Raw", "ORDERS")),
+        ] {
+            assert_eq!(
+                parts(marker_table_ref(&source_name(from), "snowflake")),
+                expected,
+                "{from}"
+            );
+        }
+        for bad in [
+            "orders",
+            "\"orders\"",
+            "a.b.c.d",
+            "\"a.b\".orders",
+            "\"raw.orders",
+            "\"ra\"\"w\".orders",
+            "raw.\"or ders\"",
+            "`raw`.orders",
+            "raw..orders",
+        ] {
+            assert!(marker_table_ref(bad, "snowflake").is_none(), "{bad}");
+        }
+    }
+
+    /// The trait default hands the gate the prune marker, so an adapter that
+    /// has only `source_change_marker` (Databricks) keeps its veto.
+    #[tokio::test]
+    async fn skip_gate_change_marker_defaults_to_the_prune_marker() {
+        let wh = PruneOnly(crate::testing::RecordingDialect);
+        let marker = query_change_marker(&wh, "c.raw.orders").await;
+        assert_eq!(marker.as_deref(), Some("m:c.raw.orders"));
+    }
+
+    /// The backtick-quoted project form gets a marker on BigQuery only. On
+    /// Databricks, which also quotes with backticks, a hyphenated catalog
+    /// keeps no marker, as before #2895.
+    #[tokio::test]
+    async fn backtick_project_gets_a_marker_only_on_bigquery() {
+        let quoted = "`prod-analytics`.raw.orders";
+        let databricks = PruneOnly(rocky_databricks::dialect::DatabricksSqlDialect);
+        assert_eq!(query_change_marker(&databricks, quoted).await, None);
+        // A plain name still gets one on Databricks.
+        assert_eq!(
+            query_change_marker(&databricks, "c.raw.orders")
+                .await
+                .as_deref(),
+            Some("m:c.raw.orders")
+        );
+        let bigquery = PruneOnly(rocky_bigquery::dialect::BigQueryDialect);
+        assert_eq!(
+            query_change_marker(&bigquery, quoted).await.as_deref(),
+            Some("m:prod-analytics.raw.orders")
+        );
+    }
+
+    /// An adapter with only `source_change_marker`, under any dialect.
+    struct PruneOnly<D>(D);
+    #[async_trait::async_trait]
+    impl<D: rocky_core::traits::SqlDialect + 'static> WarehouseAdapter for PruneOnly<D> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.0
+        }
+        async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+            Ok(())
+        }
+        async fn execute_query(
+            &self,
+            _: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            unreachable!()
+        }
+        async fn describe_table(
+            &self,
+            _: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ir::ColumnInfo>> {
+            Ok(Vec::new())
+        }
+        async fn source_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            Ok(Some(format!("m:{}", table.full_name())))
+        }
+    }
+
+    #[test]
+    fn change_marker_vetoes_a_moved_or_one_sided_marker() {
+        assert!(!change_marker_vetoes(None, None));
+        assert!(!change_marker_vetoes(Some("a"), Some("a")));
+        assert!(change_marker_vetoes(Some("a"), Some("b")));
+        assert!(change_marker_vetoes(Some("a"), None));
+        assert!(change_marker_vetoes(None, Some("a")));
     }
 }

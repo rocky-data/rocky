@@ -30,6 +30,7 @@ use rocky_core::traits::{
 use rocky_ir::{ColumnInfo, TableRef};
 use rocky_sql::validation;
 
+use crate::batch::kind_enforces_not_null;
 use crate::connector::SnowflakeConnector;
 use crate::dialect::SnowflakeSqlDialect;
 
@@ -41,6 +42,29 @@ pub struct SnowflakeWarehouseAdapter {
 }
 
 impl SnowflakeWarehouseAdapter {
+    /// Whether `table` is a kind whose reported NOT NULL Snowflake enforces.
+    ///
+    /// Fails closed: a failed lookup, no row, or more than one row is `false`.
+    /// It never fails the describe, because callers read a describe error as
+    /// "the table is absent".
+    async fn not_null_is_enforced(&self, table: &TableRef) -> bool {
+        let sql = not_null_kind_sql(&self.dialect, table);
+        match self.connector.execute_sql(&sql).await {
+            Ok(result) => match result.rows.as_slice() {
+                [row] => kind_enforces_not_null(row.first(), row.get(1), row.get(2)),
+                _ => false,
+            },
+            Err(error) => {
+                tracing::warn!(
+                    table = %table.full_name(),
+                    %error,
+                    "could not read the table kind; treating its columns as nullable"
+                );
+                false
+            }
+        }
+    }
+
     pub fn new(connector: SnowflakeConnector) -> Self {
         Self {
             connector,
@@ -79,6 +103,30 @@ fn promotion_queries(
     ))
 }
 
+/// The kind of one table, for [`kind_enforces_not_null`].
+///
+/// The names must already have passed `format_table_ref`. An empty catalog
+/// reads the session database, as the two-part `DESCRIBE` does. The schema and
+/// table match in any case, so both settings of
+/// `QUOTED_IDENTIFIERS_IGNORE_CASE` find the table. Two tables that differ only
+/// by case give two rows, which the caller reads as not enforced.
+fn not_null_kind_sql(dialect: &dyn SqlDialect, table: &TableRef) -> String {
+    let information_schema = if table.catalog.is_empty() {
+        "INFORMATION_SCHEMA".to_string()
+    } else {
+        format!(
+            "{}.INFORMATION_SCHEMA",
+            dialect.quote_identifier(&table.catalog)
+        )
+    };
+    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema);
+    let name = rocky_core::sql_gen::string_literal(dialect, &table.table);
+    format!(
+        "SELECT table_type, is_iceberg, is_dynamic FROM {information_schema}.TABLES \
+         WHERE UPPER(table_schema) = UPPER({schema}) AND UPPER(table_name) = UPPER({name})"
+    )
+}
+
 fn promotion_kind(result: &QueryResult) -> AdapterResult<Option<ObjectKind>> {
     match result.rows.as_slice() {
         [] => Ok(None),
@@ -100,6 +148,58 @@ fn promotion_kind(result: &QueryResult) -> AdapterResult<Option<ObjectKind>> {
     }
 }
 
+/// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2895).
+///
+/// The parts are stored names: the skip gate has already upper-cased the
+/// unquoted ones. So the schema and table match exactly, and the database is
+/// quoted. An empty catalog reads the session database, where a two-part read
+/// resolves. Only a `BASE TABLE` matches, because a view's `LAST_ALTERED`
+/// moves on its DDL, not on its data.
+fn skip_gate_marker_sql(dialect: &dyn SqlDialect, table: &TableRef) -> AdapterResult<String> {
+    for part in [&table.schema, &table.table] {
+        validation::validate_identifier(part).map_err(AdapterError::new)?;
+    }
+    let information_schema = if table.catalog.is_empty() {
+        "INFORMATION_SCHEMA".to_string()
+    } else {
+        validation::validate_identifier(&table.catalog).map_err(AdapterError::new)?;
+        format!(
+            "{}.INFORMATION_SCHEMA",
+            dialect.quote_identifier(&table.catalog)
+        )
+    };
+    let schema = rocky_core::sql_gen::string_literal(dialect, &table.schema);
+    let name = rocky_core::sql_gen::string_literal(dialect, &table.table);
+    Ok(format!(
+        "SELECT last_altered, row_count, bytes FROM {information_schema}.TABLES \
+         WHERE table_schema = {schema} AND table_name = {name} \
+         AND table_type = 'BASE TABLE'"
+    ))
+}
+
+/// `LAST_ALTERED|ROW_COUNT|BYTES` from exactly one row, or `None`.
+///
+/// No row means no base table by that name. A missing `LAST_ALTERED` gives
+/// no marker, so the gate decides on its other signals.
+fn skip_gate_marker_from(result: &QueryResult) -> Option<String> {
+    let [row] = result.rows.as_slice() else {
+        return None;
+    };
+    let cell = |i: usize| -> Option<String> {
+        match row.get(i)? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    };
+    let last_altered = cell(0)?;
+    Some(format!(
+        "{last_altered}|{}|{}",
+        cell(1).unwrap_or_default(),
+        cell(2).unwrap_or_default()
+    ))
+}
+
 #[async_trait]
 impl WarehouseAdapter for SnowflakeWarehouseAdapter {
     fn dialect(&self) -> &dyn SqlDialect {
@@ -113,6 +213,7 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
         match error
             .inner()
             .downcast_ref::<crate::connector::ConnectorError>()
+            .map(crate::connector::ConnectorError::last_attempt)
         {
             Some(crate::connector::ConnectorError::StatementFailed { message, .. }) => {
                 message.starts_with("002003: SQL compilation error:")
@@ -254,7 +355,26 @@ impl WarehouseAdapter for SnowflakeWarehouseAdapter {
             .await
             .map_err(AdapterError::new)?;
 
-        Ok(parse_describe_columns(&result))
+        let mut columns = parse_describe_columns(&result);
+        // `DESCRIBE` does not say what kind of table it described, and
+        // Snowflake does not enforce NOT NULL on every kind (#2635). Ask only
+        // when a column claims NOT NULL.
+        if columns.iter().any(|c| !c.nullable) && !self.not_null_is_enforced(table).await {
+            for column in &mut columns {
+                column.nullable = true;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// `LAST_ALTERED`, `ROW_COUNT` and `BYTES` of a base table, from
+    /// `INFORMATION_SCHEMA.TABLES` (#2895). `LAST_ALTERED` moves on DML and
+    /// DDL, and on background work such as reclustering; each of those only
+    /// costs an extra build. This is a veto-only marker: replication
+    /// `prune_unchanged` does not use it.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        let sql = skip_gate_marker_sql(&self.dialect, table)?;
+        Ok(skip_gate_marker_from(&self.execute_query(&sql).await?))
     }
 
     async fn ping(&self) -> AdapterResult<()> {
@@ -607,6 +727,30 @@ mod tests {
             rocky_core::contracts::warehouse_type_to_rocky(&columns[0].data_type),
             rocky_ir::types::RockyType::Float64
         );
+    }
+
+    /// The kind cells are read by position, and both name predicates must
+    /// hold: either one alone could vouch for another table.
+    #[test]
+    fn not_null_kind_sql_shape() {
+        let table = |catalog: &str| TableRef {
+            catalog: catalog.into(),
+            schema: "raw".into(),
+            table: "orders".into(),
+        };
+        let rest = ".TABLES WHERE UPPER(table_schema) = UPPER('raw') \
+                    AND UPPER(table_name) = UPPER('orders')";
+        for (catalog, information_schema) in [
+            ("db", "\"db\".INFORMATION_SCHEMA"),
+            ("", "INFORMATION_SCHEMA"),
+        ] {
+            assert_eq!(
+                not_null_kind_sql(&SnowflakeSqlDialect, &table(catalog)),
+                format!(
+                    "SELECT table_type, is_iceberg, is_dynamic FROM {information_schema}{rest}"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1057,6 +1201,95 @@ fn case_significance_from_parameter_cell(
     } else {
         CaseSignificance::Significant
     })
+}
+
+#[cfg(test)]
+mod skip_gate_marker_tests {
+    use super::*;
+
+    fn table(c: &str, s: &str, t: &str) -> TableRef {
+        TableRef {
+            catalog: c.into(),
+            schema: s.into(),
+            table: t.into(),
+        }
+    }
+
+    #[test]
+    fn sql_matches_the_stored_names_exactly() {
+        let sql =
+            skip_gate_marker_sql(&SnowflakeSqlDialect, &table("ACME", "raw", "Orders")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_altered, row_count, bytes FROM \"ACME\".INFORMATION_SCHEMA.TABLES \
+             WHERE table_schema = 'raw' AND table_name = 'Orders' \
+             AND table_type = 'BASE TABLE'"
+        );
+    }
+
+    #[test]
+    fn sql_reads_the_session_database_for_an_empty_catalog() {
+        let sql = skip_gate_marker_sql(&SnowflakeSqlDialect, &table("", "RAW", "ORDERS")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_altered, row_count, bytes FROM INFORMATION_SCHEMA.TABLES \
+             WHERE table_schema = 'RAW' AND table_name = 'ORDERS' \
+             AND table_type = 'BASE TABLE'"
+        );
+    }
+
+    #[test]
+    fn sql_refuses_a_part_that_is_not_a_plain_identifier() {
+        for t in [
+            table("acme", "", "orders"),
+            table("acme", "raw'", "orders"),
+            table("acme", "raw", "or ders"),
+            table("ac\"me", "raw", "orders"),
+        ] {
+            assert!(
+                skip_gate_marker_sql(&SnowflakeSqlDialect, &t).is_err(),
+                "{t:?}"
+            );
+        }
+    }
+
+    fn result(rows: Vec<Vec<serde_json::Value>>) -> QueryResult {
+        QueryResult {
+            columns: vec!["last_altered".into(), "row_count".into(), "bytes".into()],
+            rows,
+        }
+    }
+
+    #[test]
+    fn marker_joins_the_three_cells_of_one_row() {
+        use serde_json::json;
+        let r = result(vec![vec![
+            json!("1733700000.123456789"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_eq!(
+            skip_gate_marker_from(&r).as_deref(),
+            Some("1733700000.123456789|10|2048")
+        );
+        // A same-count write moves LAST_ALTERED, so the marker moves.
+        let moved = result(vec![vec![
+            json!("1733700009.5"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_ne!(skip_gate_marker_from(&r), skip_gate_marker_from(&moved));
+    }
+
+    #[test]
+    fn no_row_two_rows_or_no_last_altered_is_no_marker() {
+        use serde_json::json;
+        assert_eq!(skip_gate_marker_from(&result(vec![])), None);
+        let row = vec![json!("1"), json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![row.clone(), row])), None);
+        let null = vec![serde_json::Value::Null, json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![null])), None);
+    }
 }
 
 #[cfg(test)]

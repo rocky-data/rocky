@@ -1,6 +1,6 @@
 ---
 title: The Browser UI
-description: "What rocky serve --ui shows: eleven areas in a sidebar, five of which open a screen today. How to open it, operator mode, and what it can and cannot do."
+description: "What rocky serve --ui shows: thirteen areas in a sidebar, nine of which open a screen today. How to open it, operator mode, and what it can and cannot do."
 sidebar:
   order: 3
 ---
@@ -9,20 +9,27 @@ sidebar:
 
 ![A tour of the Rocky browser UI: the Project screen with its lineage, the changes waiting for approval, an agent's breaking change that needs approval, the Inbox, a model's trace, and a data product's delivery and cost](/demo-ui-tour.gif)
 
-The UI ships inside the release binaries and the container image. A sidebar lists eleven areas in three groups, each under a small uppercase heading. Five open a screen today:
+The UI ships inside the release binaries and the container image. A sidebar lists thirteen areas in four groups, each under a small uppercase heading. Eleven open a screen today:
 
 ```
   WORK
     Inbox            what waits for you now
     Changes          changes that need approval, one change in full
   DATA
-    Project          models, their lineage, runs and schedules
+    Project          models, their lineage and runs
+    Catalog          every model and source, with columns and lineage
+    Runs             the newest 50 runs, one run in full
+    Scheduler        what runs on its own, and what needs you
+    Quality          test results runs recorded, and freshness
     Data products    each data product, and its history
   GOVERN
     Oversight        agent activity, compliance, trace, audit log
+    Policies         the policy rules and what they allow
+  SYSTEM
+    Settings         how the server runs, health checks, packages, hooks
 ```
 
-The other six are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
+The other two are not links. See [Areas without a screen](#areas-without-a-screen). On a screen narrower than 1024 pixels the sidebar folds behind an **Areas** button.
 
 ## Open the UI
 
@@ -75,7 +82,7 @@ Below the tiles is one lane per pipeline, with one cell per run, oldest on the l
 
 The page reads the runs once when it opens, and again when you press **Refresh**. It does not poll them, because the route locks the state file for a moment. If the read fails, each tile shows a grey `-`.
 
-![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a bar over ten agent decisions, five allowed and five that needed approval](/ui-governor-brief.png)
+![The Inbox: a badge of 1 on Inbox and on Changes, a summary line saying one change waits and two runs succeeded, one change for revenue_daily with a Review change button, and a Recent runs card with two succeeded, no partly failed and no failed runs, and the health of the newest run](/ui-governor-brief.png)
 
 A card says so when its data was not available. A signal the engine could not read shows as a grey `-`, and hovering it gives the reason. It is never shown as zero. A part with nothing in the window says so in its own words, such as "no runs in the window".
 
@@ -85,9 +92,41 @@ The printed address opens Project, even though Inbox is first in the sidebar. It
 
 ![The Project screen for the playground project: a project strip with one transformation pipeline, one DuckDB adapter and three compiled models, the newest run, Plan a change (disabled, because the project has no replication pipeline), Run, Test, CI and Refresh buttons, and the lineage of raw_orders, customer_orders and revenue_summary](/ui-estate.png)
 
-Below the strip, the Lineage panel draws every model and the edges between them. Click a model to open its columns (with types, where the compiler inferred them) and its compiled SQL. The server caps the SQL at 256 KiB and says so when it cuts it. Further down are the recent runs and the pipelines that declare a `[schedule]`. The Schedule panel also shows the queued triggers: webhook calls waiting in the spool that the scheduler has not picked up yet. If the server cannot read the spool, the panel shows that error instead of a count.
+Below the strip, the Lineage panel draws every model and the edges between them. Click a model to open its columns (with types, where the compiler inferred them) and its compiled SQL. The server caps the SQL at 256 KiB and says so when it cuts it. Further down are the recent runs and the queued triggers: webhook calls waiting in the spool that the scheduler has not picked up yet. If the server cannot read the spool, the panel shows that error instead of a count. The pipelines that declare a `[schedule]` are on [Scheduler](#scheduler).
 
 An open model also has a **Rebuild check**. It picks the newest run in the runs list that executed the model, reads `GET /api/v1/runs/<run>/replay-check?model=<name>` once, and says whether the recording of that run alone can rebuild the table: a verdict sentence, a Why table (program recorded, program readable by this engine, inputs recorded, same result every time) and an Inputs table. Nothing runs. Rocky writes provenance only when `[reuse] enabled = true`; without it the verdict is "Not recorded" and the other rows are grey dashes, not findings. **Runs of this exact program** reads `GET /api/v1/recipes/<hash>/history` for the recipe hash the runs list holds for that model and run, or shows a grey dash with the reason. The panel shows `rocky replay <run> --check` and `rocky history --recipe <hash>` as copyable code.
+
+Project has three tabs: Overview, the screen above, Problems (`/ui/estate/problems`) and Maintenance (`/ui/estate/maintenance`). Problems lists every compile diagnostic (`GET /api/v1/compile`) and lint finding (`GET /api/v1/lint`) in one table, errors first, with filters for severity and source. A fixable finding shows the command `rocky lint --fix` with the fixable files; the page changes no file. Both routes are read once when the tab opens. If a route is not read, or the style rules skipped a file whose SQL did not parse, the page says so and does not show a green "No errors or warnings."
+
+Maintenance has two sections. Retention lists each model that declares a retention (`GET /api/v1/retention`). Its warehouse value is read only when you press **Read from the warehouse**, which sends `GET /api/v1/retention?drift=true` with the `X-Rocky-Allow-Warehouse: true` consent header. Only Databricks and Snowflake have a retention probe. A row is amber only when the warehouse value is a number that differs from the declared one. An empty warehouse value is a grey dash, marked "not compared". Derivable artifacts reads `GET /api/v1/gc/derivable`: the artifacts in Rocky's artifact ledger with a recorded recipe bound to their bytes. These are ledger artifacts, not warehouse tables. Derivable does not mean safe to delete, and it does not promise that `rocky restore` succeeds. The page deletes nothing: it shows `rocky gc --derivable`, which writes a plan for review. `rocky apply` checks each artifact again and evicts from the ledger only, so it frees no bytes. Both local reads run once when the tab opens.
+
+## Catalog
+
+Catalog reads `GET /api/v1/catalog` once when it opens. That is the snapshot `rocky catalog --output json` prints, built from the project the server compiled. It reads no warehouse. A sentence at the top gives the asset and column-link counts, when the catalog was built, and how many assets use `SELECT *` (their column lineage is inferred, not parsed). Four cards follow: assets (models and sources), columns (and how many have a type), column links (and how many are high confidence), and assets that use `SELECT *`.
+
+The assets table lists each model and source with its kind, column count, upstream and downstream count, owner and last build. A filter box narrows the table on the page; it reads nothing again. A model's name opens it on the Project screen (`/ui/estate?model=<name>`). The Project screen keeps the open model in the address, and says so when the link names no compiled model. A source has no model page, so it is not a link. Build times count production runs only, and the page says how many shadow or branch runs it left out. If the server could not read the run history, the build time is a grey `-` that says so, not "never built".
+
+## Runs
+
+Runs reads `GET /api/v1/runs` once when it opens. The route returns the newest 50 runs, so every count names its window, such as "of the last 50 runs", or "(all that are recorded)" when there are fewer. Older runs are on the command line: `rocky history`. The page does not poll.
+
+The page shows, in order: a sentence with how many runs succeeded, partly failed and failed (the counts include shadow and branch runs); a note when runs started but left no record (still running, crashed, or the record write failed); **Needs a look**, the failed and partly failed runs; four cards (the last counts shadow and branch runs); and the runs table with status, pipeline, trigger, models, duration and start time. A shadow or branch run is tagged `shadow` or `branch <name>`. A run that recorded no scope is tagged `scope not recorded`: where it wrote is not known.
+
+Open a run to see its models, the failed ones first, with each model's duration and row count. The run id links to the run's trace. For a production or a named-branch run, the panel shows the command that runs the pipeline again (`rocky run --pipeline <name>`, with `--branch <name>` for a branch run) as copyable code. A shadow run, a run with no recorded scope and a run with no pipeline get a grey `-` with the reason: the run history does not record a shadow run's schema or suffix, or where an unscoped run wrote. The page has no Run or Re-run button.
+
+## Scheduler
+
+Scheduler (`/ui/scheduler`) reads `GET /api/v1/schedule` and `GET /api/v1/schedule/spool` once when it opens, and again on **Refresh**. It does not poll. It is marked Experimental, as the scheduler is.
+
+The page shows, in order: a sentence that says how many things need you; **To act on** (config errors, a wedged scheduler lock, overdue pipelines, repeated failures, deadlines at risk, paused pipelines, and webhook triggers that could not be read); six tiles (enabled, running, overdue, throttled, config errors, and the scheduler lock with its heartbeat age); the pipeline table sorted by next fire, with each cron in words (for simple expressions) and as written; the planned fires of the next 24 hours; and the webhook triggers that are pending, skipped or corrupt. A pause is a note, not a thing to act on: the count leaves it out. The page writes nothing. Each action is a command to copy, such as `rocky state schedule resume <pipeline>`.
+
+## Quality
+
+Quality has two tabs: **Tests** (`/ui/quality`) and **Freshness** (`/ui/quality/freshness`).
+
+**Tests** shows the `[[tests]]` results that runs recorded, from `test_results` on `GET /api/v1/runs`. A run records them unless `[run] tests_on_run` (or `--tests`) is `off`; the default is `enforce`. To record them without failing a model, run `rocky run --tests report`. The page reads the newest 50 runs once and keeps the latest result of each test (model, test type and column), so a test that ran in ten runs counts once. A result is marked "older" when a newer production run ran the model again (it may have failed) and recorded no result for that test. Shadow and branch runs are left out, and the page says how many. A run with no results says nothing about the tests: it is not "all passed". When no run recorded any result, the page says so and shows `rocky run --tests report`. A `fail` at severity `warning` is amber, a `fail` at severity `error` is red (in `enforce` mode it fails the model), and `error` means the test query could not run. A test that could not run keeps the page from reading as all passed.
+
+**Freshness** reads `GET /api/v1/freshness`, which queries the warehouse: it reads the newest load time of each table with a freshness limit. Nothing is read when the tab opens. Press **Check freshness** to run the check; only that request sends `X-Rocky-Allow-Warehouse: true`. Each press queries again, and the button is disabled while a check runs. The page shows how many tables are fresh, getting old, too old or could not be checked, the tables that need a look first, and every table with its age and limits. A table with no load time at all is "never loaded", not "too old". A refusal is shown as itself and is not retried: `403` (the warehouse read was refused), `503 engine_busy` (another warehouse read is running; press **Check again** in a moment) and `504` (the check passed its time limit).
 
 ## Changes
 
@@ -113,7 +152,7 @@ In operator mode, the change screen can approve and apply the change. With a rea
 rocky review <plan-id> --approve
 ```
 
-An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api` and an `unnamed` actor (the CLI's principal). The approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
+An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api` and an `unnamed` actor (the CLI's principal). Every job drops the server's `ROCKY_PRINCIPAL_ID`, and the approve job also drops `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
 
 A change bound to a data product shows a **Spec digest you approved** box instead. It is always empty when the page opens. Type the digest of the spec you approved: it is `approval.spec_digest` in `rocky product status <name>`, never the change's own digest, or the change would be compared with itself. Apply stays off until the change is approved and the box holds a digest. The page asks you to confirm and sends exactly that digest. The engine refuses the apply if the digests differ, and the page shows the engine's last `Error:` lines (paths and secrets removed) naming both. The terminal form:
 
@@ -179,20 +218,35 @@ Each classified column shows one chip per environment. Green means a strategy (`
 
 ![The Trace tab for the model revenue_daily: a table of twelve policy decisions, agent proposals and breaking-change evaluations and the human approvals that applied them](/ui-governor-custody.png)
 
+## Policies
+
+Policies (`/ui/governor/policies`) shows who may change what. It reads `GET /api/v1/policy` once, when you open it, the same report as `rocky policy show`. It does not poll. The rules are read-only here: to change one, edit the `[policy]` block of `rocky.toml` in a reviewed commit.
+
+The page opens with one sentence: how many rules, what an agent gets when no rule matches, how many change freezes are in force, and how many rules have used up their autonomy budget. The change freezes in force come next, then the rules.
+
+The **Rules** table lists the rules in file order. Each row shows the actor, the action, the scope, the outcome, the `verify_after` checks and the autonomy budget. The order does not decide alone. A matching deny always wins. Otherwise a rule wins over another when it matches every condition the other matches, plus more. When neither rule covers the other, the stricter outcome wins, then the earlier rule. A refined action, such as `schema_change.breaking`, counts as one more condition. An autonomy budget shows how many verify-after failures the rule had in its window, out of how many it allows. A rule that used up its budget has an amber row: its allow needs review until the failures leave the window. When the engine did not count the failures, the count is a grey dash with the reason, never 0. The last row is the default for an agent when no rule matches. A human is never gated when no rule matches.
+
+With no `[policy]` block, the page says there are no rules yet and shows the defaults. The engine then reads no change freeze, so the page says the freezes were not read, not that there are none.
+
+Each change freeze in force shows its actor, scope, reason, when it started and where it was recorded (the decision ledger or a durable marker). On a remote `[state]` backend the list can miss a change freeze that another server recorded, and the page says so. In operator mode, **Lift change freeze** runs the same `unfreeze` job as the Inbox (see [Change freeze](#change-freeze)). The page then reads the policy again. A read-only page shows the `rocky policy unfreeze` command instead.
+
+## Settings
+
+Settings shows how the server runs. It changes nothing: edit `rocky.toml` or the `rocky serve` flags, then restart. Each tab reads its routes once, when you open it, and does not poll. A read that fails affects that part only. A refused read shows the status and the error code, and often a command to run.
+
+- **General** (`/ui/settings`) reads `GET /api/v1/settings`, `/api/v1/meta` and `/api/v1/project`. It starts with the access mode: no token, a full token or a read-only token. Then it shows the bind host, the allowed hosts and origins, the browser UI and the scheduler. It also shows the webhook secret (amber when not set), the state backend, and the project's adapters and pipelines. If `rocky.toml` did not load, the page says so and shows `rocky validate`.
+- **Health check** (`/ui/settings/health`) reads `GET /api/v1/doctor`, which runs the local checks only, as `rocky doctor --check-set local` does. It does not run `state_rw`, `state_concurrency`, `auth` or `statement_timeout`, so passing checks say nothing about a warehouse login. Each check shows its status, name and time. For its message and suggestions, run the command the page shows. **Run checks** reads again. The time shown is when the page got the answer.
+- **Dependencies** (`/ui/settings/dependencies`) reads `GET /api/v1/packages`. A vendored package is a package copied into your project. Each one shows its version, the wanted range and its model count. It also lists files that were changed, are missing, or have a new upstream copy waiting.
+- **Alerts** (`/ui/settings/alerts`) reads `GET /api/v1/hooks`. A hook shows its program name only, never its arguments. A webhook shows its scheme and host only. Variables and headers show by name, never by value. The page cannot send a test: it shows `rocky hooks test <event>`, which runs the hooks for that event.
+
 ## Areas without a screen
 
-Six of the eleven areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
+Two of the thirteen areas open nothing today. The sidebar folds them under **No page yet**. Open the fold to see each name with its reason as plain text. The reasons stay hidden until you open it.
 
 | Area | What the sidebar says |
 |---|---|
 | Projects | One project for now: the one this server runs. |
-| Runs | No page of its own yet. The runs table is on Project. |
-| Scheduler | No page of its own yet. The schedule status is on Project. |
-| Policies | No page yet. The engine serves the rules at `/api/v1/policy`. |
 | Agents & Clusters | No page yet. Agent activity is on Oversight. |
-| Settings | No page yet. The engine serves them at `/api/v1/settings`. |
-
-The two API routes named above answer today. The [Embedding guide](/guides/embedding/) covers them.
 
 ## Operator mode
 
@@ -219,7 +273,7 @@ A change freeze blocks the matching actions until you lift it. The CLI calls it 
 
 A durable freeze marker whose body cannot be read is in force for both actors on every model. It is listed once, as **unreadable marker**. Its lift sends no actor and scope `any`, and lifts every unreadable marker and every change freeze on scope `any`, for both actors. The confirm text says so.
 
-The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. The audit log row names the server's actor id (`ROCKY_PRINCIPAL_ID` in its environment, else `unnamed`), not the person at the page.
+The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. The audit log row reads `unnamed`: the job drops the server's `ROCKY_PRINCIPAL_ID`, and the server cannot yet name the person at the page.
 
 ### Create a branch
 
@@ -312,7 +366,7 @@ A plan file cut part-way is refused at apply. Cancel reaches only jobs this serv
 - **It cannot apply or run an archive plan.** Archive deletes rows and then vacuums with no retention window, so it cannot be undone. The change screen shows no Apply button for an archive change, and the server answers `409 archive_apply_terminal_only` to `POST /api/v1/jobs/apply` for one. `rocky archive` stays in a terminal. Apply the plan there with `rocky apply <plan-id>`.
 - **It cannot sign a branch approval.** Sign it in a terminal with `rocky branch approve <branch>`.
 - **It cannot know the spec digest for you.** A change bound to a data product applies only with a digest you type, and the digest must come from the approval.
-- **It cannot edit policy rules.** The Oversight screens report decisions, and `/api/v1/policy` reads the rules back. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
+- **It cannot edit policy rules.** The Oversight screens report decisions, and the Policies screen reads the rules back from `/api/v1/policy`. The rules live in the `[policy]` block of `rocky.toml`. The only policy writes are `rocky policy freeze` and `rocky policy unfreeze`. In operator mode the page runs them for you (see [Change freeze](#change-freeze)).
 
 ## How the server protects the page
 

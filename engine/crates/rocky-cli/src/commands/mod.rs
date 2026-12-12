@@ -159,8 +159,8 @@ pub(crate) use ci_diff::{GIT_OPTIONAL_LOCKS_ENV, GIT_OPTIONAL_LOCKS_VALUE};
 pub use compact::{run_compact, run_compact_apply, run_compact_catalog, run_measure_dedup};
 pub use compare::compare;
 pub use compile::{
-    ModelScope, apply_model_target_gates, compile_output, run_compile, run_compile_dbt_attach,
-    run_compile_with_options,
+    ModelScope, apply_model_target_gates, compile_output, compile_output_scoped, run_compile,
+    run_compile_dbt_attach, run_compile_with_options,
 };
 pub use completions::run_completions;
 pub use compliance::{
@@ -184,6 +184,8 @@ pub use discover::discover;
 pub use docs::{DocsFormat, run_docs};
 pub use doctor::{DoctorCheckSet, doctor};
 pub(crate) use doctor::{DoctorOutput, doctor_output};
+#[cfg(test)]
+pub(crate) use doctor::{HealthCheck, HealthStatus};
 pub use emit_sql::{run_emit_sql, run_emit_sql_with_selection};
 pub(crate) use estimate::compute_estimate_as;
 pub use estimate::{EstimateReport, compute_estimate, run_estimate};
@@ -248,7 +250,7 @@ pub use preview::{
     PreviewDiffAlgorithmSelector, run_preview_cost, run_preview_create, run_preview_diff,
 };
 #[cfg(test)]
-pub(crate) use preview_rows::PREPARE_HOLD_FOR_TEST;
+pub(crate) use preview_rows::{PREPARE_HOLD_FOR_TEST, QUERY_HOLD_FOR_TEST};
 pub use preview_rows::{PreviewFailure, compute_preview_rows, run_preview_rows};
 pub use product::{
     run_product_approve, run_product_clear_breach, run_product_compile, run_product_journal,
@@ -263,8 +265,10 @@ pub use replay::{
     run_replay_execute_warehouse,
 };
 pub use restore::run_restore_plan;
-pub(crate) use retention_status::retention_declared_output;
 pub use retention_status::run_retention_status;
+pub(crate) use retention_status::{
+    retention_declared_output, retention_drift_read, retention_probe_targets,
+};
 pub use review::{
     ApprovalContext, compute_review, compute_review_queue, compute_review_status,
     compute_review_with_disclosure, compute_review_with_state_path, plan_is_reviewable, run_review,

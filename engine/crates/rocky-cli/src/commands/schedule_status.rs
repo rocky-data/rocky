@@ -39,7 +39,8 @@ use rocky_core::config::{RockyConfig, load_rocky_config};
 use rocky_core::delivery::{ChainNode, DirectDeadline, latest_starts};
 use rocky_core::schedule::{
     Catchup, ClaimState, LOCK_TAKEOVER_AFTER, ResolvedSchedule, ScheduleStateRecord, Throttle,
-    next_projected_fire, parse_claim_key, probe_tick_lock, resolve_schedules_detailed,
+    next_projected_fire, parse_claim_key, planned_fires, probe_tick_lock,
+    resolve_schedules_detailed,
 };
 use rocky_core::state::StateStore;
 
@@ -60,7 +61,7 @@ pub enum ScheduleStatusError {
     /// answering `200` with an empty pipeline list would claim "nothing is
     /// scheduled" when the truth is "we cannot tell".
     #[error("{0}")]
-    ConfigInvalid(String),
+    ConfigInvalid(rocky_core::config::ConfigError),
 
     /// The state store could not be opened or read. Distinct from
     /// `ConfigInvalid` because a locked store is retryable.
@@ -83,8 +84,7 @@ pub fn schedule_status_output(
     rocky_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<ScheduleStatusOutput, ScheduleStatusError> {
-    let config = load_rocky_config(config_path)
-        .map_err(|e| ScheduleStatusError::ConfigInvalid(e.to_string()))?;
+    let config = load_rocky_config(config_path).map_err(ScheduleStatusError::ConfigInvalid)?;
 
     let tick_lock = probe_lock(rocky_dir);
 
@@ -462,15 +462,27 @@ fn build_pipelines(
         std::collections::BTreeMap::new();
 
     let mut out = Vec::new();
+    let mut paused: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // The `after` graph and each pipeline's own deadline, for the latest
     // start derived after the loop.
     let mut chain: std::collections::BTreeMap<String, ChainNode> =
         std::collections::BTreeMap::new();
 
     for (name, resolved) in scheduled {
-        let cursor = store
-            .and_then(|s| s.get_schedule_state(&name).ok().flatten())
-            .unwrap_or_default();
+        // A cursor that cannot be read fails the request. Read as the
+        // default, it would report `paused: false` and zero failures for a
+        // pipeline that may be paused. With no store, no pause was ever
+        // recorded, so the default is the truth.
+        let cursor = match store {
+            Some(s) => s
+                .get_schedule_state(&name)
+                .map_err(anyhow::Error::from)?
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
+        if cursor.paused {
+            paused.insert(name.clone());
+        }
 
         let claims_here = claims.get(&name).cloned().unwrap_or_default();
         let served_here = served.remove(&name).unwrap_or(Served {
@@ -539,10 +551,12 @@ fn build_pipelines(
                       catchup: String,
                       awaiting_first_anchor: bool,
                       next_fire_at: Option<DateTime<Utc>>,
+                      planned: Vec<DateTime<Utc>>,
                       throttle: Option<ScheduleThrottleStatus>| {
             SchedulePipelineStatus {
                 pipeline: name.clone(),
                 enabled,
+                paused: cursor.paused,
                 cron,
                 after,
                 freshness_budget_seconds,
@@ -554,6 +568,7 @@ fn build_pipelines(
                 consecutive_failures: cursor.consecutive_failures,
                 awaiting_first_anchor,
                 next_fire_at,
+                planned_fires: planned.clone(),
                 throttle,
                 claims: claims_here.clone(),
                 config_error,
@@ -584,6 +599,7 @@ fn build_pipelines(
                     catchup_str(schedule.catchup).to_string(),
                     has_cron && cursor.fire_anchor().is_none(),
                     next_projected_fire(&schedule, &cursor, now),
+                    planned_fires(&schedule, &cursor, now, chrono::Duration::hours(24)),
                     throttle,
                 )
             }
@@ -601,11 +617,12 @@ fn build_pipelines(
                 "unknown".to_string(),
                 false,
                 None,
+                Vec::new(),
                 None,
             ),
         });
     }
-    attach_latest_starts(&mut out, chain, unreadable_warnings, store, now)?;
+    attach_latest_starts(&mut out, chain, unreadable_warnings, &paused, store, now)?;
     Ok(out)
 }
 
@@ -620,6 +637,7 @@ fn attach_latest_starts(
     pipelines: &mut [SchedulePipelineStatus],
     mut chain: std::collections::BTreeMap<String, ChainNode>,
     mut unreadable_warnings: std::collections::BTreeMap<String, String>,
+    paused: &std::collections::BTreeSet<String>,
     store: Option<&StateStore>,
     now: DateTime<Utc>,
 ) -> Result<(), ScheduleStatusError> {
@@ -664,6 +682,7 @@ fn attach_latest_starts(
                     has_cron: p.cron.is_some(),
                     next_fire_at: p.next_fire_at,
                     enabled: p.enabled,
+                    paused: paused.contains(&p.pipeline),
                 },
             )
         })
@@ -701,6 +720,8 @@ struct Fire {
     next_fire_at: Option<DateTime<Utc>>,
     /// Whether the schedule is enabled and resolves.
     enabled: bool,
+    /// Whether the pipeline is paused at runtime.
+    paused: bool,
 }
 
 /// Judges each pipeline's cron against its latest start, upstreams first:
@@ -775,6 +796,7 @@ impl Judge<'_> {
             has_cron: false,
             next_fire_at: None,
             enabled: false,
+            paused: false,
         });
         let status = LatestStartStatus::from_latest_start(
             latest,
@@ -783,6 +805,7 @@ impl Judge<'_> {
                 has_cron: fire.has_cron,
                 next_fire_at: fire.next_fire_at,
                 enabled: fire.enabled,
+                paused: fire.paused,
                 after,
             },
         );
@@ -835,9 +858,10 @@ fn count(pipelines: &[SchedulePipelineStatus], now: DateTime<Utc>) -> ScheduleSt
             .iter()
             .filter(|p| p.claims.iter().any(|c| c.state == "submitted"))
             .count(),
+        paused: pipelines.iter().filter(|p| p.paused).count(),
         overdue: pipelines
             .iter()
-            .filter(|p| p.next_fire_at.is_some_and(|at| at < now))
+            .filter(|p| !p.paused && p.next_fire_at.is_some_and(|at| at < now))
             .count(),
         config_errors: pipelines
             .iter()
@@ -1067,6 +1091,65 @@ mod delivery_state_tests {
         assert!(delivery["at_risk"].is_null(), "{delivery}");
     }
 
+    /// The status of pipeline `revenue` with a cursor anchored on day 1 at
+    /// 05:00, read on day 6 at noon: the next cron slot is in the past.
+    fn status_with_anchor(paused: bool) -> serde_json::Value {
+        let (_dir, config_path, state_path, store) = project();
+        store
+            .put_schedule_state(
+                "revenue",
+                &ScheduleStateRecord {
+                    last_fire_logical_ts: Some(at(1, 5, 0).to_rfc3339()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if paused {
+            assert!(store.set_schedule_paused("revenue", true).unwrap());
+        }
+        drop(store);
+        let rocky_dir = config_path.parent().unwrap().join(".rocky");
+        let output = schedule_status_output(&config_path, &state_path, &rocky_dir, at(6, 12, 0))
+            .expect("status");
+        serde_json::to_value(&output).unwrap()
+    }
+
+    /// A paused pipeline says so, keeps its `next_fire_at` (the slot that
+    /// becomes due on resume) and is counted as paused, not overdue.
+    #[test]
+    fn schedule_status_reports_a_paused_pipeline() {
+        let json = status_with_anchor(true);
+        let p = &json["pipelines"][0];
+        assert_eq!(p["paused"], true, "{p}");
+        assert!(p["next_fire_at"].is_string(), "{p}");
+        assert_eq!(json["counts"]["paused"], 1);
+        assert_eq!(json["counts"]["overdue"], 0);
+    }
+
+    /// The same missed slot without a pause is overdue, and `paused` is
+    /// serialized as `false`.
+    #[test]
+    fn schedule_status_counts_an_unpaused_missed_slot_as_overdue() {
+        let json = status_with_anchor(false);
+        let p = &json["pipelines"][0];
+        assert_eq!(p["paused"], false, "{p}");
+        assert_eq!(json["counts"]["paused"], 0);
+        assert_eq!(json["counts"]["overdue"], 1);
+    }
+
+    /// A cursor that cannot be decoded fails the request. Read as the
+    /// default, it would claim the pipeline is not paused.
+    #[test]
+    fn schedule_status_fails_on_an_unreadable_cursor() {
+        let (_dir, config_path, state_path, store) = project();
+        store.insert_corrupt_schedule_state_row("revenue").unwrap();
+        drop(store);
+        let rocky_dir = config_path.parent().unwrap().join(".rocky");
+        let err = schedule_status_output(&config_path, &state_path, &rocky_dir, at(6, 12, 0))
+            .expect_err("a corrupt cursor must fail the request");
+        assert!(matches!(err, ScheduleStatusError::State(_)), "{err}");
+    }
+
     #[test]
     fn a_newer_run_without_the_output_model_keeps_the_delivery() {
         let (dir, config_path, state_path, store) = project();
@@ -1258,6 +1341,13 @@ mod delivery_state_tests {
 
         let raw = &status["raw"];
         assert_eq!(raw["next_fire_at"], "2026-05-06T03:00:00Z", "{raw}");
+        // Read at day 5 noon with a daily 03:00 cron: one fire in 24 hours.
+        assert_eq!(
+            raw["planned_fires"],
+            serde_json::json!(["2026-05-06T03:00:00Z"]),
+            "{raw}"
+        );
+        assert!(status["revenue"].get("planned_fires").is_none());
         let latest = &raw["latest_start"];
         assert_eq!(latest["state"], "known", "{latest}");
         assert_eq!(latest["at"], "2026-05-06T03:10:00Z");
@@ -1737,6 +1827,7 @@ mod delivery_state_tests {
         raw_slot: (u32, u32),
         revenue_anchored: bool,
         raw_extra: &str,
+        raw_paused: bool,
     ) -> std::collections::BTreeMap<String, serde_json::Value> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1793,6 +1884,7 @@ mod delivery_state_tests {
                     pipeline,
                     &ScheduleStateRecord {
                         last_fire_logical_ts: Some(anchor.to_rfc3339()),
+                        paused: raw_paused && pipeline == "raw",
                         ..ScheduleStateRecord::default()
                     },
                 )
@@ -1820,7 +1912,7 @@ mod delivery_state_tests {
     /// Before, `mid` read `not_judged`, so `revenue` read `too_late`.
     #[test]
     fn an_after_only_pipeline_below_an_in_time_root_relies_on_after() {
-        let status = line_status("0 3 * * *", (3, 0), true, "");
+        let status = line_status("0 3 * * *", (3, 0), true, "", false);
         assert_eq!(status["raw"]["latest_start"]["cron_check"], "on_time");
         for name in ["mid", "revenue"] {
             let latest = &status[name]["latest_start"];
@@ -1839,7 +1931,7 @@ mod delivery_state_tests {
     /// on `after`. Each warning names the upstream that is not in time.
     #[test]
     fn an_after_only_pipeline_below_a_late_root_is_too_late() {
-        let status = line_status("30 5 * * *", (5, 30), true, "");
+        let status = line_status("30 5 * * *", (5, 30), true, "", false);
         assert_eq!(status["raw"]["latest_start"]["cron_check"], "too_late");
 
         let mid = &status["mid"]["latest_start"];
@@ -1863,8 +1955,26 @@ mod delivery_state_tests {
     /// is `too_late`, and `revenue` cannot rely on `after` either.
     #[test]
     fn an_after_only_pipeline_below_a_disabled_root_is_too_late() {
-        let status = line_status("0 3 * * *", (3, 0), true, "\nenabled = false");
+        let status = line_status("0 3 * * *", (3, 0), true, "\nenabled = false", false);
         assert_eq!(status["raw"]["latest_start"]["cron_check"], "disabled");
+        let mid = &status["mid"]["latest_start"];
+        assert_eq!(mid["cron_check"], "too_late", "{mid}");
+        let warning = mid["warning"].as_str().expect("a warning");
+        assert!(warning.contains("not in time: `raw`;"), "{warning}");
+        let revenue = &status["revenue"]["latest_start"];
+        assert_eq!(revenue["cron_check"], "too_late", "{revenue}");
+    }
+
+    /// A paused `raw` will not start, though its next slot is ahead of its
+    /// latest start: `mid`, which runs only `after` it, is `too_late`, and
+    /// `revenue` cannot rely on `after` either.
+    #[test]
+    fn an_after_only_pipeline_below_a_paused_root_is_too_late() {
+        let status = line_status("0 3 * * *", (3, 0), true, "", true);
+        let raw = &status["raw"]["latest_start"];
+        assert_eq!(raw["cron_check"], "disabled", "{raw}");
+        let warning = raw["warning"].as_str().expect("a warning");
+        assert!(warning.contains("paused"), "{warning}");
         let mid = &status["mid"]["latest_start"];
         assert_eq!(mid["cron_check"], "too_late", "{mid}");
         let warning = mid["warning"].as_str().expect("a warning");
@@ -1878,7 +1988,7 @@ mod delivery_state_tests {
     /// pipeline with no cron would be, though its upstreams are in time.
     #[test]
     fn a_cron_awaiting_its_first_anchor_is_not_judged() {
-        let status = line_status("0 3 * * *", (3, 0), false, "");
+        let status = line_status("0 3 * * *", (3, 0), false, "", false);
         let revenue = &status["revenue"];
         assert_eq!(revenue["awaiting_first_anchor"], true, "{revenue}");
         assert!(revenue["next_fire_at"].is_null(), "{revenue}");
@@ -1987,6 +2097,7 @@ mod cron_check_tests {
             has_cron: true,
             next_fire_at: fire,
             enabled,
+            paused: false,
             after,
         }
     }
@@ -2002,6 +2113,7 @@ mod cron_check_tests {
                 has_cron: true,
                 next_fire_at: Some(t(3, 0, 0)),
                 enabled: true,
+                paused: false,
                 after: AfterTrigger::Absent,
             },
         );
@@ -2021,6 +2133,7 @@ mod cron_check_tests {
                 has_cron: true,
                 next_fire_at: Some(t(3, 0, 0)),
                 enabled: true,
+                paused: false,
                 after: AfterTrigger::Absent,
             },
         );
@@ -2039,6 +2152,7 @@ mod cron_check_tests {
             has_cron: false,
             next_fire_at: None,
             enabled: true,
+            paused: false,
             after,
         };
         let late = LatestStartStatus::from_latest_start(
@@ -2076,6 +2190,7 @@ mod cron_check_tests {
             has_cron: false,
             next_fire_at: None,
             enabled: true,
+            paused: false,
             after,
         };
         let late = LatestStartStatus::from_latest_start(
@@ -2236,6 +2351,24 @@ mod cron_check_tests {
     }
 
     /// An unknown latest start carries its reasons and judges no cron.
+    /// A paused pipeline does not fire, so a slot still ahead is no reason
+    /// to read `on_time`, and an overdue one reads the pause, not `overdue`.
+    #[test]
+    fn a_paused_pipeline_is_reported_as_disabled() {
+        for (enabled, fire) in [(true, t(4, 0, 0)), (true, t(1, 0, 0)), (false, t(4, 0, 0))] {
+            let mut context = ctx(Some(fire), enabled, AfterTrigger::Absent);
+            context.paused = true;
+            let status = LatestStartStatus::from_latest_start(known(), &context);
+            assert_eq!(status.cron_check, CronCheck::Disabled);
+            assert!(!status.cron_too_late);
+            let warning = status.warning.expect("a warning");
+            assert!(warning.contains("paused"), "{warning}");
+            assert!(warning.contains("rocky state schedule resume"), "{warning}");
+            // Resuming does not start a disabled schedule: say both.
+            assert_eq!(warning.contains("disabled"), !enabled, "{warning}");
+        }
+    }
+
     #[test]
     fn an_unknown_latest_start_carries_its_reasons() {
         let unknown = LatestStart::Unknown {
