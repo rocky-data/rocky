@@ -2982,8 +2982,14 @@ impl LanguageServer for RockyLsp {
                         continue;
                     };
                     let code_str = code.unwrap();
+                    // Edits land in the editor's buffer, which `model.sql`
+                    // is only a processed copy of.
+                    let Some(document) = self.documents.read().await.get(&uri.to_string()).cloned()
+                    else {
+                        continue;
+                    };
                     if let Some((edit, title)) =
-                        build_contract_quickfix(code_str, &diag.message, model, result)
+                        build_contract_quickfix(code_str, &diag.message, model, &document, result)
                     {
                         let mut changes = HashMap::new();
                         changes.insert(uri.clone(), vec![edit]);
@@ -2997,9 +3003,14 @@ impl LanguageServer for RockyLsp {
                             }),
                             ..Default::default()
                         }));
-                    } else if let Some(action) =
-                        build_ai_contract_action(code_str, &diag.message, model, uri, diag)
-                    {
+                    } else if let Some(action) = build_ai_contract_action(
+                        code_str,
+                        &diag.message,
+                        model,
+                        &document,
+                        uri,
+                        diag,
+                    ) {
                         // AI fallback — `edit` is left `None` and computed in
                         // `code_action_resolve` so the LLM call doesn't block
                         // the synchronous `textDocument/codeAction` response.
@@ -3867,7 +3878,11 @@ fn find_compiler_diagnostic<'a>(
 /// Build a deterministic quick-fix `TextEdit` for a contract diagnostic
 /// (`E010` required-column-missing or `E013` protected-column-removed).
 ///
-/// Returns `None` when the fix would not actually clear the diagnostic:
+/// The edit's position is in `document`, the editor's text of the model file.
+///
+/// Returns `None` when the fix cannot be placed or would not clear the
+/// diagnostic:
+/// - `document` does not hold `model.sql` verbatim (see [`authored_sql_start`]).
 /// - `.rocky` DSL files (separate auto-fix path).
 /// - Multi-statement SQL or non-`SELECT` top-level statement.
 /// - `SELECT *` / wildcard projection (would need expansion first).
@@ -3879,6 +3894,7 @@ pub(crate) fn build_contract_quickfix(
     code: &str,
     message: &str,
     model: &rocky_core::models::Model,
+    document: &str,
     result: &CompileResult,
 ) -> Option<(TextEdit, String)> {
     // 1. `.rocky` DSL files use a different syntax — skip.
@@ -3947,7 +3963,8 @@ pub(crate) fn build_contract_quickfix(
     }
 
     // 5. Insert right after the last token of the projection.
-    let (offset, position) = projection_end(&model.sql, dialect)?;
+    let offset = projection_end(&model.sql, dialect)?;
+    let position = position_at(document, authored_sql_start(document, &model.sql)? + offset)?;
     let new_text = format!(", {column}");
 
     // 6. Offer the edit only if the result reads as the same query with one
@@ -3989,13 +4006,42 @@ fn top_level_select(statement: &Statement) -> Option<&ast::Select> {
     }
 }
 
-/// Where the top-level SELECT list of `sql` ends: the byte offset into `sql`
-/// and the LSP position just past its last token. A comment after that token
-/// is not part of the list.
+/// The byte offset in `document` where the compiled `sql` begins, when the
+/// document holds it verbatim: trimmed, or as the body under `---toml`
+/// frontmatter.
+///
+/// `None` when the two texts differ otherwise (a substituted `@var()`, an
+/// inlined ephemeral model, an unsaved change). A position in `sql` then has
+/// no known place in `document`.
+fn authored_sql_start(document: &str, sql: &str) -> Option<usize> {
+    let whole = document.trim();
+    let body = if whole == sql {
+        whole
+    } else {
+        rocky_core::models::split_frontmatter(document)?.1
+    };
+    // `body` is a slice of `document`.
+    (body == sql).then(|| body.as_ptr() as usize - document.as_ptr() as usize)
+}
+
+/// The LSP position of byte `offset` in `text`.
+fn position_at(text: &str, offset: usize) -> Option<Position> {
+    let before = text.get(..offset)?;
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let units = before[line_start..].encode_utf16().count();
+    Some(Position::new(
+        u32::try_from(line).ok()?,
+        u32::try_from(units).ok()?,
+    ))
+}
+
+/// The byte offset into `sql` just past the last token of its top-level
+/// SELECT list. A comment after that token is not part of the list.
 ///
 /// Read from the tokens, because `sqlparser`'s expression spans often stop
 /// short: `COUNT(*)` ends at `COUNT`, `a::INT` at `a`.
-fn projection_end(sql: &str, dialect: ParseDialect) -> Option<(usize, Position)> {
+fn projection_end(sql: &str, dialect: ParseDialect) -> Option<usize> {
     let tokens = dialect.tokenize(sql).ok()?;
     let mut depth = 0usize;
     let mut in_select = false;
@@ -4030,19 +4076,14 @@ fn projection_end(sql: &str, dialect: ParseDialect) -> Option<(usize, Position)>
         last = Some(token);
     }
 
-    // Token spans are 1-based and count `char`s; LSP positions are 0-based
-    // and count UTF-16 units.
+    // Token spans are 1-based and count `char`s.
     let end = last?.span.end;
     let line = usize::try_from(end.line.checked_sub(1)?).ok()?;
     let chars = usize::try_from(end.column.checked_sub(1)?).ok()?;
     let mut lines = sql.split_inclusive('\n');
     let line_start: usize = lines.by_ref().take(line).map(str::len).sum();
-    let before = lines.next()?.chars().take(chars);
-    let (bytes, units) = before.fold((0, 0), |(bytes, units), c| {
-        (bytes + c.len_utf8(), units + c.len_utf16())
-    });
-    let position = Position::new(u32::try_from(line).ok()?, u32::try_from(units).ok()?);
-    Some((line_start + bytes, position))
+    let bytes: usize = lines.next()?.chars().take(chars).map(char::len_utf8).sum();
+    Some(line_start + bytes)
 }
 
 // ── AI fallback action payloads ────────────────────────────────────────────
@@ -4121,7 +4162,10 @@ pub(crate) enum AiResolveOutcome {
 /// pure-data; the LLM call lives in [`resolve_ai_contract_action`] and is
 /// fired only when the user selects the action.
 ///
-/// Returns `None` for `.rocky` DSL files (separate auto-fix path) and when
+/// Returns `None` for `.rocky` DSL files (separate auto-fix path), when
+/// `document` does not begin with `model.sql` (the fix replaces that span with
+/// a rewrite of `model.sql`, which would destroy frontmatter or `@var()`), and
+/// when
 /// the diagnostic message doesn't parse as an E010 / E013 message — those
 /// are bugs in the compiler diagnostic emitter rather than fixable
 /// at-the-edge by an LLM.
@@ -4129,6 +4173,7 @@ pub(crate) fn build_ai_contract_action(
     code: &str,
     message: &str,
     model: &rocky_core::models::Model,
+    document: &str,
     uri: &tower_lsp::lsp_types::Url,
     diag: &Diagnostic,
 ) -> Option<CodeAction> {
@@ -4137,6 +4182,9 @@ pub(crate) fn build_ai_contract_action(
     // `downstream.rocky` and this skip would silently stop firing
     // (#1730). It was a substring check while `file_path` was a String.
     if model.file_path.extension().is_some_and(|e| e == "rocky") {
+        return None;
+    }
+    if authored_sql_start(document, &model.sql) != Some(0) {
         return None;
     }
 
@@ -9654,7 +9702,7 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) = build_contract_quickfix("E010", &msg, model, &result)
+        let (edit, title) = build_contract_quickfix("E010", &msg, model, &(model).sql, &result)
             .expect("E010 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
@@ -9714,11 +9762,96 @@ adapter = "db"
             "SELECT id|",
         ] {
             model.sql = marked.replace('|', "");
-            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &result)
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &(&model).sql, &result)
                 .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
             assert_eq!(
                 apply_edit(&model.sql, &edit),
                 marked.replace('|', ", email")
+            );
+        }
+    }
+
+    /// The edit is placed in the editor's text, which the loader trims and
+    /// strips of frontmatter to get `model.sql` (#3014). `|` marks the place.
+    #[test]
+    fn test_contract_quickfix_position_is_in_the_open_document() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for marked in [
+            "\n\n  SELECT id, name| FROM upstream\n",
+            "\r\n\r\nSELECT id,\r\n    name|\r\nFROM upstream\r\n",
+            "---toml\nname = \"downstream\"\n---\nSELECT id, name| FROM upstream\n",
+            "\n---toml\nname = \"é😀\"\n---\n\nSELECT id,\n    name|\nFROM upstream",
+            "---toml\nname = \"downstream\"\n--- SELECT 'é😀' AS x, name| FROM upstream",
+        ] {
+            let document = marked.replace('|', "");
+            model.sql = match rocky_core::models::split_frontmatter(&document) {
+                Some((_, sql)) => sql.to_string(),
+                None => document.trim().to_string(),
+            };
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &document, &result)
+                .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
+            assert_eq!(apply_edit(&document, &edit), marked.replace('|', ", email"));
+        }
+    }
+
+    /// Where the compiled SQL is not the text in the editor, there is no place
+    /// to put the edit, and no AI rewrite of the compiled text either.
+    #[test]
+    fn test_contract_fixes_skipped_when_document_differs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+        model.sql = "SELECT id, 'eu' AS region FROM upstream".to_string();
+        let uri = Url::from_file_path(&model.file_path).unwrap();
+        let diag = Diagnostic::default();
+
+        // A substituted `@var()`, and a change not yet compiled.
+        for document in [
+            "SELECT id, @var(region, 'eu') AS region FROM upstream",
+            "SELECT id, 'eu' AS region, name FROM upstream",
+        ] {
+            assert!(
+                build_contract_quickfix("E010", &msg, &model, document, &result).is_none(),
+                "{document}"
+            );
+            assert!(
+                build_ai_contract_action("E010", &msg, &model, document, &uri, &diag).is_none(),
+                "{document}"
+            );
+        }
+
+        // The AI rewrite starts at the top of the file, so it also needs the
+        // SQL to start there.
+        for document in [
+            "\nSELECT id, 'eu' AS region FROM upstream",
+            "---toml\nname = \"downstream\"\n---\nSELECT id, 'eu' AS region FROM upstream",
+        ] {
+            assert!(
+                build_ai_contract_action("E010", &msg, &model, document, &uri, &diag).is_none(),
+                "{document}"
+            );
+        }
+    }
+
+    /// The end of the token list is not always the end of the projection. The
+    /// re-parse of the edited SQL is what refuses these.
+    #[test]
+    fn test_contract_quickfix_skipped_when_the_edit_reads_differently() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for sql in ["SELECT 1 AS id WHERE true", "SELECT 1 AS id ORDER BY id"] {
+            model.sql = sql.to_string();
+            assert!(
+                build_contract_quickfix("E010", &msg, &model, sql, &result).is_none(),
+                "{sql}"
             );
         }
     }
@@ -9730,7 +9863,7 @@ adapter = "db"
 
         let msg = diag_message(&result, "E013");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) = build_contract_quickfix("E013", &msg, model, &result)
+        let (edit, title) = build_contract_quickfix("E013", &msg, model, &(model).sql, &result)
             .expect("E013 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
@@ -9760,7 +9893,8 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, _) = build_contract_quickfix("E010", &msg, model, &result).unwrap();
+        let (edit, _) =
+            build_contract_quickfix("E010", &msg, model, &(model).sql, &result).unwrap();
         let before_the_comment = Position::new(0, "SELECT id ".len() as u32);
         assert!(
             edit.range.start <= before_the_comment,
@@ -9778,7 +9912,7 @@ adapter = "db"
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", &msg, model, &result).is_none(),
+            build_contract_quickfix("E010", &msg, model, &(model).sql, &result).is_none(),
             "must not offer a fix when the column does not exist upstream"
         );
     }
@@ -9824,7 +9958,7 @@ adapter = "db"
 
         let msg = "required column 'email' missing from model output";
         assert!(
-            build_contract_quickfix("E010", msg, &model, &result).is_none(),
+            build_contract_quickfix("E010", msg, &model, &(&model).sql, &result).is_none(),
             "must skip `.rocky` DSL files"
         );
     }
@@ -9892,7 +10026,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", msg, model, &result).is_none(),
+            build_contract_quickfix("E010", msg, model, &(model).sql, &result).is_none(),
             "must skip when the projection is a wildcard"
         );
     }
@@ -9964,7 +10098,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let diag = synth_diag("E010", msg);
 
-        let action = build_ai_contract_action("E010", msg, &model, &uri, &diag)
+        let action = build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag)
             .expect("AI fallback must emit an action for an E010 on a `.sql` file");
 
         assert_eq!(
@@ -10005,7 +10139,7 @@ adapter = "db"
         // the only thing that can produce `None` here.
         let model = synth_model(
             "downstream",
-            "SELECT id FROM upstream\n",
+            "SELECT id FROM upstream",
             "/tmp/m/downstream.rocky",
             vec!["upstream".into()],
         );
@@ -10017,6 +10151,7 @@ adapter = "db"
                 "E010",
                 "required column 'email' missing from model output",
                 &model,
+                &model.sql,
                 &result
             )
             .is_none(),
@@ -10028,7 +10163,7 @@ adapter = "db"
         // so the assertion above cannot pass because the inputs were wrong.
         let sql_model = synth_model(
             "downstream",
-            "SELECT id FROM upstream\n",
+            "SELECT id FROM upstream",
             "/tmp/m/downstream.sql",
             vec!["upstream".into()],
         );
@@ -10037,6 +10172,7 @@ adapter = "db"
                 "E010",
                 "required column 'email' missing from model output",
                 &sql_model,
+                &sql_model.sql,
                 &result
             )
             .is_some(),
@@ -10058,7 +10194,7 @@ adapter = "db"
         let diag = synth_diag("E010", msg);
 
         assert!(
-            build_ai_contract_action("E010", msg, &model, &uri, &diag).is_none(),
+            build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag).is_none(),
             "must skip `.rocky` DSL files (separate auto-fix path)"
         );
     }
@@ -10077,7 +10213,7 @@ adapter = "db"
         let diag = synth_diag("E010", msg);
 
         assert!(
-            build_ai_contract_action("E010", msg, &model, &uri, &diag).is_none(),
+            build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag).is_none(),
             "must skip when the diagnostic message doesn't parse"
         );
     }
