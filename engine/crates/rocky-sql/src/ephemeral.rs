@@ -54,7 +54,7 @@ use sqlparser::ast::{
 };
 
 use crate::defer::{CteScopeStack, IdentifierCaseRules, RecursiveCteVisibility};
-use crate::parser::{ParseError, parse_single_statement_with};
+use crate::parser::{ParseError, parse_single_statement_verbatim};
 
 /// Prefix of every CTE name the inliner introduces.
 pub const CTE_PREFIX: &str = "__rocky_ephemeral__";
@@ -271,7 +271,7 @@ pub fn inline_ephemeral_refs(
 }
 
 fn parse_query(model: &str, sql: &str, dialect: ParseDialect) -> Result<Query, InlineError> {
-    match parse_single_statement_with(sql, dialect) {
+    match parse_single_statement_verbatim(sql, dialect) {
         Ok(Statement::Query(query)) => Ok(*query),
         Ok(_) => Err(InlineError::NotAQuery {
             model: model.to_string(),
@@ -777,5 +777,22 @@ mod tests {
         let err = inline_ephemeral_refs("c", "SELECT 1 FROM eph", &e, ParseDialect::UNTARGETED)
             .unwrap_err();
         assert!(matches!(err, InlineError::Parse { ref model, .. } if model == "eph"));
+    }
+
+    /// #3017: both the consumer and the spliced body are printed and run.
+    /// Mutation that must turn this red: parse with `parse_single_statement_with`.
+    #[test]
+    fn inlining_keeps_doubled_quotes() {
+        let e = map(&[("eph", eph("SELECT 'a''''b' AS body FROM t", "eph"))]);
+        let outcome = inline_ephemeral_refs(
+            "c",
+            "SELECT '''''' AS v, body FROM eph",
+            &e,
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
+        let sql = outcome.sql.expect("inlined");
+        assert!(sql.contains("SELECT 'a''''b' AS body"), "{sql}");
+        assert!(sql.contains("SELECT '''''' AS v"), "{sql}");
     }
 }

@@ -250,6 +250,7 @@ pub(crate) struct PlanCostContext<'a> {
 pub(crate) async fn compute_plan_cost_preview(ctx: PlanCostContext<'_>) -> PlanCostPreview {
     let compile_cfg = rocky_compiler::compile::CompilerConfig {
         models_dir: ctx.models_dir.to_path_buf(),
+        target_dialects: super::compile::target_dialects_at(ctx.config_path),
         ..Default::default()
     };
     let dag_nodes = match rocky_compiler::compile::compile(&compile_cfg) {
@@ -562,5 +563,31 @@ mod tests {
         assert_eq!(preview.models_to_rebuild, 0);
         assert_eq!(preview.source, CostEstimateSource::Heuristic);
         assert_eq!(preview.estimated_cost_usd, None);
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compute_plan_cost_preview`.
+    #[tokio::test]
+    async fn the_cost_preview_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let models = vec!["up".to_string(), "down".to_string()];
+        let preview = super::compute_plan_cost_preview(super::PlanCostContext {
+            config_path: &fx.config,
+            models_dir: &fx.models,
+            state_path: &fx.state,
+            pipeline_name: "main",
+            adapter_type: "duckdb",
+            models: &models,
+            mode: super::CostEstimateMode::Heuristic,
+        })
+        .await;
+        let notes = format!("{preview:?}");
+        assert!(!notes.contains("did not compile"), "{notes}");
     }
 }

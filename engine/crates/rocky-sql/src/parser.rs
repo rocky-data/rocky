@@ -224,7 +224,23 @@ pub fn parse_single_statement_with(
     sql: &str,
     dialect: ParseDialect,
 ) -> Result<Statement, ParseError> {
-    let mut statements = parse_sql_with(sql, dialect)?;
+    exactly_one(parse_sql_with(sql, dialect)?)
+}
+
+/// [`parse_single_statement_with`] for a statement that is printed back and
+/// run: every quoted text is kept as written. See
+/// [`ParseDialect::parse_verbatim`].
+pub(crate) fn parse_single_statement_verbatim(
+    sql: &str,
+    dialect: ParseDialect,
+) -> Result<Statement, ParseError> {
+    exactly_one(dialect.parse_verbatim(sql)?)
+}
+
+fn exactly_one(mut statements: Vec<Statement>) -> Result<Statement, ParseError> {
+    if statements.is_empty() {
+        return Err(ParseError::EmptyInput);
+    }
     if statements.len() != 1 {
         return Err(ParseError::MultipleStatements(statements.len()));
     }

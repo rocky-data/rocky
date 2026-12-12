@@ -23,7 +23,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Query, VisitMut, VisitorMut};
 
-use crate::parser::{ParseError, parse_single_statement_with};
+use crate::parser::{ParseError, parse_single_statement_verbatim};
 
 /// A fully resolved target for a deferred upstream reference.
 ///
@@ -141,7 +141,7 @@ pub fn qualify_deferred_refs(
         });
     }
 
-    let mut statement = parse_single_statement_with(sql, dialect)?;
+    let mut statement = parse_single_statement_verbatim(sql, dialect)?;
 
     // Walk the whole AST with a scope-aware visitor. `visit_relations_mut`
     // reaches every relation (including those inside derived-table / scalar /
@@ -484,7 +484,7 @@ pub fn rewrite_upstream_refs(
     recursive_visibility: RecursiveCteVisibility,
     dialect: ParseDialect,
 ) -> Result<UpstreamRewriteOutcome, ParseError> {
-    let mut statement = parse_single_statement_with(sql, dialect)?;
+    let mut statement = parse_single_statement_verbatim(sql, dialect)?;
 
     // The parts come straight off the key — no re-splitting on `.`, which used
     // to mis-handle a component containing one.
@@ -2828,6 +2828,41 @@ mod tests {
                 CollisionIdentity::of_qualified(&format!("{c}.{s}.{t}")),
                 "constructors must agree for {c}.{s}.{t}"
             );
+        }
+    }
+
+    /// #3017: `'a''''b'` is the text `a''b`. Printed from a decoded tree it
+    /// came out as `'a''b'`, the text `a'b`. Mutation that must turn this red:
+    /// parse with `parse_single_statement_with` in either rewrite.
+    #[test]
+    fn a_reprinted_statement_keeps_doubled_quotes() {
+        let backslash = ParseDialect {
+            backslash_escapes: true,
+            ..ParseDialect::UNTARGETED
+        };
+        let deferred = deferred_map(&[("orders", target("", "prod", "orders"))]);
+        let renames = renames_map(&[("cat.raw.orders", target("cat", "ns", "orders"))]);
+        let literals = r#"'a''''b' AS a, '''''' AS b, N'a''''b' AS c, 'it''s' AS "say """"hi""""""#;
+        for dialect in [ParseDialect::UNTARGETED, backslash] {
+            let out = qualify_deferred_refs(
+                &format!("SELECT {literals} FROM orders"),
+                &deferred,
+                IdentifierCaseRules::all_insensitive(),
+                RecursiveCteVisibility::PrecedingAndSelf,
+                dialect,
+            )
+            .unwrap();
+            assert_eq!(out, format!("SELECT {literals} FROM prod.orders"));
+
+            let out = rewrite_upstream_refs(
+                &format!("SELECT {literals} FROM cat.raw.orders"),
+                &renames,
+                IdentifierCaseRules::all_insensitive(),
+                RecursiveCteVisibility::PrecedingAndSelf,
+                dialect,
+            )
+            .unwrap();
+            assert_eq!(out.sql, format!("SELECT {literals} FROM cat.ns.orders"));
         }
     }
 }
