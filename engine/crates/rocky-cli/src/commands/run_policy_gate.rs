@@ -750,3 +750,28 @@ mod tests {
         }
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `selected_models`.
+    #[test]
+    fn the_run_gate_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = super::RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: None,
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (touched, _, _) =
+            super::pre_run_subjects(&fx.config(), &fx.config, &selection, false).expect("subjects");
+        assert!(touched.contains_key("down"), "{touched:?}");
+    }
+}

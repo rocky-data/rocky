@@ -7798,3 +7798,57 @@ mod promote_test_evidence_tests {
         assert!(ev.warnings[0].contains("no recorded run"), "{ev:?}");
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `populate_governance_actions`.
+    #[test]
+    fn plan_governance_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let mut output = crate::output::PlanOutput::new(String::new());
+        super::populate_governance_actions(
+            &fx.config(),
+            &fx.models,
+            None,
+            "duckdb",
+            &mut output,
+            &fx.dialects(),
+        )
+        .expect("compiles");
+    }
+
+    /// Mutation that must turn this red: compile either side with default
+    /// dialects in `compute_semantic_verdict`.
+    #[test]
+    fn plan_semantic_verdict_reads_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        // The base compile runs git from the working directory.
+        let verdict = in_dir(fx.dir.path(), || {
+            super::compute_semantic_verdict(&fx.config, &fx.models, "HEAD", &fx.state)
+        });
+        assert!(verdict.is_some());
+    }
+
+    /// Mutation that must turn this red: build the embedded scope with
+    /// default dialects, or compile the base with them.
+    #[test]
+    fn plan_capabilities_read_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let capabilities = in_dir(fx.dir.path(), || {
+            super::compute_embedded_capabilities(
+                &fx.config,
+                &fx.models,
+                "HEAD",
+                Some(&fx.state),
+                None,
+                false,
+            )
+        })
+        .expect("capabilities");
+        assert!(capabilities.diff_available);
+    }
+}

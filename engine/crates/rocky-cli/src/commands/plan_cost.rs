@@ -565,3 +565,29 @@ mod tests {
         assert_eq!(preview.estimated_cost_usd, None);
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compute_plan_cost_preview`.
+    #[tokio::test]
+    async fn the_cost_preview_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let models = vec!["up".to_string(), "down".to_string()];
+        let preview = super::compute_plan_cost_preview(super::PlanCostContext {
+            config_path: &fx.config,
+            models_dir: &fx.models,
+            state_path: &fx.state,
+            pipeline_name: "main",
+            adapter_type: "duckdb",
+            models: &models,
+            mode: super::CostEstimateMode::Heuristic,
+        })
+        .await;
+        let notes = format!("{preview:?}");
+        assert!(!notes.contains("did not compile"), "{notes}");
+    }
+}

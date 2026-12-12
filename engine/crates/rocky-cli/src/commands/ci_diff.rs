@@ -4856,3 +4856,29 @@ mod tests {
         assert_eq!(new_type.as_deref(), Some("Unknown"));
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile either side of the diff with
+    /// default dialects in `compute_ci_diff_seeded` or `compile_models_at_ref`.
+    #[test]
+    fn ci_diff_reads_both_sides_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let data = super::compute_ci_diff_in(
+            &fx.config,
+            &fx.state,
+            "HEAD",
+            &fx.models,
+            None,
+            super::CiDiffMode::WorkingTree,
+            false,
+            Some(fx.dir.path()),
+        )
+        .expect("diff");
+        let json = format!("{:?}", data.results);
+        assert!(json.contains("extra"), "{json}");
+    }
+}

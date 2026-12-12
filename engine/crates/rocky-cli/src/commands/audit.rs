@@ -3322,3 +3322,21 @@ mod tests {
             .expect("a missing rocky.toml must not refuse the audit compile");
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compile_project`.
+    #[test]
+    fn audit_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let result = super::compile_project(&fx.config, &fx.state, &fx.models).expect("compiles");
+        assert_eq!(
+            super::blast_radius_of(&result, "up").map(|(direct, _)| direct),
+            Some(vec!["down".to_string()])
+        );
+    }
+}

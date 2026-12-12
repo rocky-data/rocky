@@ -643,3 +643,20 @@ mod secret_render_tests {
         );
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile the lineage with default
+    /// dialects in `build_column_lineage_from_models`.
+    #[test]
+    fn dag_column_lineage_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let output =
+            super::dag_output(&fx.config, &fx.state, None, None, None, true, None).expect("dag");
+        assert_eq!(output.column_lineage_unavailable, None);
+        assert!(!output.column_lineage.is_empty());
+    }
+}

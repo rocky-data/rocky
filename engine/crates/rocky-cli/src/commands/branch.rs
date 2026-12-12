@@ -4033,18 +4033,7 @@ mod tests {
         assert!(names.contains(&"label"), "got {names:?}");
     }
 
-    /// Cwd is process-wide; the gate tests call `git rev-parse
-    /// --show-toplevel` from the test dir which means they must run
-    /// serially. The first lock acquisition is fine; the load-bearing
-    /// guarantee is that no two tests overlap their `set_current_dir`
-    /// windows. A poisoned mutex is fine to ignore — the panicked test
-    /// already restored cwd (or failed before changing it).
-    fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    use super::super::warehouse_reading_fixture::cwd_lock;
 
     /// Helper: initialize a git repo in `dir` with a `main` branch containing
     /// `models/` files, then return the path of the models directory.
@@ -8632,5 +8621,32 @@ mod duplicate_target_refusal_tests {
                 .with_timezone(&chrono::Utc),
             description: None,
         }
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `plan_transformation_from_models`.
+    #[test]
+    fn promote_planning_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let models =
+            crate::models_loader::load_project_models(&fx.models, None).expect("models load");
+        let record: rocky_core::state::BranchRecord = serde_json::from_value(serde_json::json!({
+            "name": "fix",
+            "schema_prefix": "branch__fix",
+            "created_by": "t",
+            "created_at": "2026-01-01T00:00:00Z",
+            "description": null,
+        }))
+        .expect("record");
+        let planned =
+            super::plan_transformation_from_models(models, &record, None, &fx.dialects())
+                .expect("plans");
+        assert_eq!(planned.len(), 2);
     }
 }

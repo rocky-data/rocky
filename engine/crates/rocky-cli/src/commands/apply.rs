@@ -16723,3 +16723,56 @@ effect = "allow"
         );
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with no `target_dialects` in
+    /// `model_attributes`, `run_executable_models` or `compile_target_to_name`.
+    #[test]
+    fn the_policy_gate_compiles_read_as_the_warehouse_does() {
+        let fx = fixture();
+        let dialects = fx.dialects();
+        let attrs = super::model_attributes(&fx.models, None, &dialects).expect("attributes");
+        assert_eq!(attrs["up"].reachable_downstreams, Some(1));
+        let plan: crate::output::RunPlan = serde_json::from_value(serde_json::json!({
+            "filter": null,
+        }))
+        .expect("run plan");
+        let executable = super::run_executable_models(&fx.models, None, &plan, &dialects);
+        assert_eq!(executable.expect("compiles").len(), 2);
+        assert_eq!(
+            super::compile_target_to_name(&fx.models, None, &dialects).len(),
+            2
+        );
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `evaluate_apply_policy`.
+    #[test]
+    fn the_config_path_policy_gate_reads_as_the_warehouse_does() {
+        use std::collections::BTreeMap;
+        let fx = fixture_with(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"apply\"\neffect = \"allow\"\nscope = { any = true }\n",
+        );
+        let touched = BTreeMap::from([(
+            "down".to_string(),
+            rocky_core::config::PolicyCapability::Apply,
+        )]);
+        let gate = super::evaluate_apply_policy(
+            &fx.config,
+            "plan",
+            rocky_core::config::PolicyPrincipal::Agent,
+            &rocky_core::config::PrincipalRef::unnamed(),
+            &touched,
+            super::EmptyTouched::Refuse,
+            &fx.models,
+            &fx.state,
+            &[],
+        );
+        assert!(matches!(gate, super::PolicyGate::Allow), "{gate:?}");
+    }
+}

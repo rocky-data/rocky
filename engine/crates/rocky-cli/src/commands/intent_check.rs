@@ -1353,3 +1353,30 @@ mod tests {
         );
     }
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile either side with default
+    /// dialects in `run_intent_check`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_intent_check_reads_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let output = super::run_intent_check(
+            crate::output::PlanIntent::Refactor,
+            "HEAD",
+            &fx.models,
+            None,
+            "duckdb",
+            &adapter,
+            &fx.dialects(),
+        )
+        .await;
+        let output = format!("{:?}", output.expect("the working tree compiles"));
+        assert!(!output.contains("did not compile"), "{output}");
+    }
+}

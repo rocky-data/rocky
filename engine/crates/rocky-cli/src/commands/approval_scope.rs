@@ -676,3 +676,24 @@ pub(crate) fn verify_plan_models_for_apply(
          models classify with changed, or the config those models run under changed",
     ))
 }
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: build the scope with default
+    /// `target_dialects`.
+    #[test]
+    fn the_approval_scope_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let plan: crate::output::RunPlan =
+            serde_json::from_value(serde_json::json!({ "filter": null })).expect("run plan");
+        let scope = super::approval_scope_at(Some(&fx.config()), fx.dir.path(), &fx.config, &plan)
+            .expect("scope");
+        let compiled = scope
+            .compile(&Default::default(), super::NoModels::Error)
+            .expect("compiles");
+        assert_eq!(compiled[0].models().len(), 2);
+    }
+}
