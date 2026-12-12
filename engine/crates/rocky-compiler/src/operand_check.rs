@@ -117,7 +117,7 @@
 //!   gets the least severe verdict across the dialects above, and the
 //!   message says ClickHouse has no rules, not that no dialect is configured.
 
-use rocky_sql::dialect::ParseDialect;
+use rocky_sql::dialect::{ParseDialect, UnicodeEscapes};
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
@@ -216,7 +216,7 @@ impl OperandDialect {
     /// keep the flat reading.
     ///
     /// DuckDB alone keeps the `u` of `\u` and `\U` in `E'…'` as a plain
-    /// letter; the others decode it (`escape_constants_keep_u`, #3009).
+    /// letter; the others decode it ([`UnicodeEscapes`], #3009).
     pub fn parse_dialect(self) -> ParseDialect {
         let (nested_comments, backslash_escapes, escape_string_constants) = match self {
             Self::DuckDb | Self::Postgres => (true, false, true),
@@ -232,7 +232,11 @@ impl OperandDialect {
             escape_string_constants,
             // Run on DuckDB 2.0: `E'\U0001F600'` is `U0001F600`. PostgreSQL
             // documents `\UXXXXXXXX` as one character.
-            escape_constants_keep_u: matches!(self, Self::DuckDb),
+            unicode_escapes: if matches!(self, Self::DuckDb) {
+                UnicodeEscapes::Letters
+            } else {
+                UnicodeEscapes::Decode
+            },
         }
     }
 }
@@ -441,28 +445,29 @@ impl OperandTarget {
     /// is a warehouse this crate has no rules for, or when two targets read
     /// comments or strings differently: no single parse is then right for
     /// every target.
+    ///
+    /// Targets that differ only in what `\u` means still read every comment
+    /// and string alike, so they keep that reading, and a literal they read
+    /// differently stays as written ([`UnicodeEscapes::AsWritten`], #3019).
     pub fn parse_dialect(&self) -> ParseDialect {
-        // Targets that differ only in what `\u` means still read every comment
-        // and string alike, so they keep that reading with the rule off.
-        let without_keep_u = |d: ParseDialect| ParseDialect {
-            escape_constants_keep_u: false,
-            ..d
-        };
         let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
-        match dialects.next() {
-            Some(first) => dialects
-                .try_fold(first, |agreed, d| {
-                    (without_keep_u(agreed) == without_keep_u(d)).then(|| {
-                        if agreed == d {
-                            agreed
-                        } else {
-                            without_keep_u(agreed)
-                        }
-                    })
-                })
-                .unwrap_or(ParseDialect::UNTARGETED),
-            None => ParseDialect::UNTARGETED,
+        let Some(first) = dialects.next() else {
+            return ParseDialect::UNTARGETED;
+        };
+        let mut agreed = first;
+        for dialect in dialects {
+            let same_u = ParseDialect {
+                unicode_escapes: first.unicode_escapes,
+                ..dialect
+            };
+            if same_u != first {
+                return ParseDialect::UNTARGETED;
+            }
+            if dialect.unicode_escapes != first.unicode_escapes {
+                agreed.unicode_escapes = UnicodeEscapes::AsWritten;
+            }
         }
+        agreed
     }
 }
 
