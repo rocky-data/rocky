@@ -145,14 +145,29 @@ impl ParseDialect {
         Ok(tokens)
     }
 
+    /// Parse `sql` for printing back: every quoted text is kept as written.
+    /// Use it wherever the printed tree is SQL that runs.
+    ///
+    /// `sqlparser` decodes `'a''''b'` to `a''b` and prints that without
+    /// escaping it again, which the warehouse reads as `a'b` (#3017). The same
+    /// holds for a quoted name. Kept as written, the value of a literal or a
+    /// quoted identifier still holds its doubled quotes, so do not read it as
+    /// the value the warehouse sees. `E'…'` is decoded either way, and printed
+    /// escaped again.
+    pub(crate) fn parse_verbatim(self, sql: &str) -> Result<Vec<Statement>, ParserError> {
+        parse_tokens(&Grammar(self), self.tokens(sql, false)?)
+    }
+
     /// Parse `sql` into its statements.
+    ///
+    /// Not for SQL that is printed and then run: see
+    /// `ParseDialect::parse_verbatim`.
     ///
     /// With `backslash_escapes` on, a literal that holds a `\` keeps its
     /// source text: `'it\'s'` has the value `it\'s`, and `'\n'` the two
     /// characters `\n`. `sqlparser` would decode them and then print the
-    /// decoded text without escaping it again, so SQL that Rocky re-prints
-    /// (`defer`, ephemeral inlining) would change value: `'a\\b'` would come
-    /// back as `'a\b'`, which the warehouse reads as a backspace.
+    /// decoded text without escaping it again: `'a\\b'` would come back as
+    /// `'a\b'`, which the warehouse reads as a backspace.
     ///
     /// With `escape_constants_keep_u` on, `E'\U0001F600'` has the value
     /// `U0001F600` and `E'\u0041'` the value `u0041`. `sqlparser` would decode
@@ -169,10 +184,29 @@ impl ParseDialect {
                 undouble_quotes(&mut token.token);
             }
         }
-        Parser::new(&Grammar(self))
-            .with_tokens_with_locations(tokens)
-            .parse_statements()
+        parse_tokens(&Grammar(self), tokens)
     }
+}
+
+/// [`ParseDialect::parse_verbatim`] for a caller that brings its own
+/// `sqlparser` dialect.
+pub(crate) fn parse_verbatim_with(
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> Result<Vec<Statement>, ParserError> {
+    let tokens = Tokenizer::new(dialect, sql)
+        .with_unescape(false)
+        .tokenize_with_location()?;
+    parse_tokens(dialect, tokens)
+}
+
+fn parse_tokens(
+    dialect: &dyn Dialect,
+    tokens: Vec<TokenWithSpan>,
+) -> Result<Vec<Statement>, ParserError> {
+    Parser::new(dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
 }
 
 /// `sql` with the letter of every `\u` and `\U` replaced by `w`. No byte
