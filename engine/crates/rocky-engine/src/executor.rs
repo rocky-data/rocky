@@ -32,7 +32,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
-use rocky_compiler::operand_check::OperandDialect;
+use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
 use rocky_compiler::resolve::{BareBinding, BareReadIndex};
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::physical_edges::fold_identifier;
@@ -676,6 +676,8 @@ pub fn compile_and_execute(
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: HashMap::new(),
+        // This function always runs on DuckDB.
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
         ..Default::default()
     };
 

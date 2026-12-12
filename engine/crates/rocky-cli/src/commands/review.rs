@@ -1179,6 +1179,8 @@ fn compute_review_findings(
     // loader this site used before, that unset variable failed the load and
     // silently cooled the cache — the review then classified against `Unknown`
     // leaf types.
+    // Head and base are read alike (#3009).
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let loaded_cfg = rocky_core::config::load_optional_project_config(Some(config_path))
         .with_context(|| format!("failed to load config from {}", config_path.display()))?;
 
@@ -1226,7 +1228,7 @@ fn compute_review_findings(
         None
     } else {
         let config = CompilerConfig {
-            target_dialects: super::compile::target_dialects_at(config_path),
+            target_dialects: target_dialects.clone(),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
@@ -1266,6 +1268,7 @@ fn compute_review_findings(
         source_schemas,
         models_glob,
         repo_dir,
+        &target_dialects,
     ) {
         Ok(r) => r,
         Err(error) => {
@@ -1676,7 +1679,7 @@ fn build_queue(
     // leaves every blast radius unknown (weight-and-staleness-only ranking)
     // rather than failing the whole queue — that degrade is deliberate and
     // unchanged. Only the config leg above refuses, and it already ran.
-    let compiled = compile_project_with_schemas(source_schemas, models_dir).ok();
+    let compiled = compile_project_with_schemas(source_schemas, models_dir, &super::compile::target_dialects_at(config_path)).ok();
 
     // Whether the samples route would get past its own front door for this
     // project: the strict config loader, the adapter registry, and pipeline
@@ -5612,6 +5615,7 @@ mod tests {
                 crate::commands::apply::EmptyTouched::NoOp,
                 &models_dir,
                 None,
+                &Default::default(),
                 &ledger,
                 &[],
                 crate::commands::apply::GateSubjects::ReplicationTargets,
@@ -5719,7 +5723,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let models_dir = tmp.path().join("models");
         write_blast_graph(&models_dir);
-        let compiled = compile_project_with_schemas(Default::default(), &models_dir)
+        let compiled = compile_project_with_schemas(Default::default(), &models_dir, &Default::default())
             .expect("the blast graph compiles");
         assert_eq!(blast_radius_union(&compiled, std::iter::empty()), None);
         assert_eq!(

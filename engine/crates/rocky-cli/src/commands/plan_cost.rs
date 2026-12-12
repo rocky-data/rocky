@@ -250,6 +250,7 @@ pub(crate) struct PlanCostContext<'a> {
 pub(crate) async fn compute_plan_cost_preview(ctx: PlanCostContext<'_>) -> PlanCostPreview {
     let compile_cfg = rocky_compiler::compile::CompilerConfig {
         models_dir: ctx.models_dir.to_path_buf(),
+        target_dialects: super::compile::target_dialects_at(ctx.config_path),
         ..Default::default()
     };
     let dag_nodes = match rocky_compiler::compile::compile(&compile_cfg) {

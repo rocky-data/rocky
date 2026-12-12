@@ -943,7 +943,11 @@ pub(crate) fn compile_project(
     // a cold map.
     let source_schemas =
         crate::source_schemas::load_project_source_schemas(config_path, state_path, None)?;
-    compile_project_with_schemas(source_schemas, models_dir)
+    compile_project_with_schemas(
+        source_schemas,
+        models_dir,
+        &super::compile::target_dialects_at(config_path),
+    )
 }
 
 /// The compiler config [`compile_project`] compiles with, for a caller that
@@ -955,17 +959,23 @@ pub(crate) fn project_compiler_config(
 ) -> Result<CompilerConfig> {
     let source_schemas =
         crate::source_schemas::load_project_source_schemas(config_path, state_path, None)?;
-    Ok(compiler_config_with_schemas(source_schemas, models_dir))
+    Ok(compiler_config_with_schemas(
+        source_schemas,
+        models_dir,
+        &super::compile::target_dialects_at(config_path),
+    ))
 }
 
 fn compiler_config_with_schemas(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> CompilerConfig {
     CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     }
 }
@@ -981,8 +991,9 @@ fn compiler_config_with_schemas(
 pub(crate) fn compile_project_with_schemas(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<compile::CompileResult> {
-    let config = compiler_config_with_schemas(source_schemas, models_dir);
+    let config = compiler_config_with_schemas(source_schemas, models_dir, target_dialects);
     compile::compile(&config).context("failed to compile models for blast-radius analysis")
 }
 

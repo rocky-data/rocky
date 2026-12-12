@@ -1819,6 +1819,7 @@ async fn gc_seam_regate(
     touched: &BTreeMap<String, PolicyCapability>,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     prior_decisions: &[rocky_core::state::PolicyDecisionRecord],
     fresh_store: Option<&StateStore>,
     stage: &str,
@@ -1834,6 +1835,7 @@ async fn gc_seam_regate(
         crate::commands::apply::EmptyTouched::NoOp,
         models_dir,
         models_glob,
+        &target_dialects,
         prior_decisions,
         fresh_store,
         stage,
@@ -1870,6 +1872,7 @@ pub(crate) fn resolve_ledger_seam_regate(
     empty_touched: crate::commands::apply::EmptyTouched,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> ResolvedRegate {
     let resolved = cfg.and_then(|c| c.policy.as_ref()).map(|policy| {
         crate::commands::apply::resolve_policy_and_attrs(
@@ -1878,6 +1881,7 @@ pub(crate) fn resolve_ledger_seam_regate(
             empty_touched,
             models_dir,
             models_glob,
+            &target_dialects,
         )
     });
     ResolvedRegate { resolved }
@@ -1904,11 +1908,19 @@ pub(crate) async fn ledger_seam_regate(
     empty_touched: crate::commands::apply::EmptyTouched,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     prior_decisions: &[rocky_core::state::PolicyDecisionRecord],
     fresh_store: Option<&StateStore>,
     stage: &str,
 ) -> Result<(), rocky_core::state_sync::StateSyncError> {
-    let resolved = resolve_ledger_seam_regate(cfg, touched, empty_touched, models_dir, models_glob);
+    let resolved = resolve_ledger_seam_regate(
+        cfg,
+        touched,
+        empty_touched,
+        models_dir,
+        models_glob,
+        &target_dialects,
+    );
     ledger_seam_regate_resolved(
         verb,
         cfg,
@@ -2165,6 +2177,7 @@ pub(crate) async fn run_gc_apply_in_with(
     // backend + models-dir above, rather than reloading the config inside
     // `evaluate_apply_policy` — a `rocky.toml` swap between the loads must not let
     // the state-backend/download and the policy gate disagree.
+    let target_dialects = crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
     let gate = evaluate_apply_policy_with_policy_matching(
         loaded_cfg.as_ref().and_then(|c| c.policy.as_ref()),
         plan_id,
@@ -2174,6 +2187,7 @@ pub(crate) async fn run_gc_apply_in_with(
         crate::commands::apply::EmptyTouched::NoOp,
         &models_dir,
         models_glob.as_deref(),
+        &target_dialects,
         state_path,
         &marker_freezes,
         crate::commands::apply::GateSubjects::CompiledModels,
@@ -2259,6 +2273,7 @@ pub(crate) async fn run_gc_apply_in_with(
         let seam_touched = touched.clone();
         let seam_models_dir = models_dir.clone();
         let seam_models_glob = models_glob.clone();
+        let seam_target_dialects = target_dialects.clone();
         let seam_principal = plan_record.enforcement_principal(runtime_principal);
         let seam_actor = actor.clone();
         let seam_plan = plan.clone();
@@ -2270,6 +2285,7 @@ pub(crate) async fn run_gc_apply_in_with(
                 let touched = seam_touched.clone();
                 let models_dir = seam_models_dir.clone();
                 let models_glob = seam_models_glob.clone();
+                let target_dialects = seam_target_dialects.clone();
                 let principal = seam_principal;
                 let actor = seam_actor.clone();
                 let plan = seam_plan.clone();
@@ -2292,6 +2308,7 @@ pub(crate) async fn run_gc_apply_in_with(
                         &touched,
                         &models_dir,
                         models_glob.as_deref(),
+                        &target_dialects,
                         &prior_decisions,
                         Some(fresh_store),
                         "during this gc apply",
@@ -2316,6 +2333,7 @@ pub(crate) async fn run_gc_apply_in_with(
                         &touched,
                         &models_dir,
                         models_glob.as_deref(),
+                        &target_dialects,
                         &prior_decisions,
                         None,
                         "after eviction, before publish",
@@ -5334,6 +5352,7 @@ effect = "allow"
             &touched,
             &models_dir,
             None,
+            &Default::default(),
             &[],
             None,
             "unit",
@@ -5369,6 +5388,7 @@ effect = "allow"
             &touched,
             &models_dir,
             None,
+            &Default::default(),
             std::slice::from_ref(&freeze),
             None,
             "unit",
@@ -5397,6 +5417,7 @@ effect = "allow"
             &touched,
             &models_dir,
             None,
+            &Default::default(),
             &[],
             None,
             "unit",
@@ -5423,6 +5444,7 @@ effect = "allow"
             &touched,
             &models_dir,
             None,
+            &Default::default(),
             &[],
             None,
             "unit",
@@ -5441,6 +5463,7 @@ effect = "allow"
             &touched,
             &models_dir,
             None,
+            &Default::default(),
             &[],
             None,
             "unit",

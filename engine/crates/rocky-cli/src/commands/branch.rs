@@ -1943,13 +1943,19 @@ fn discover_transformation_branch_targets(
     let models_glob = crate::models_loader::resolved_models_glob(&pipeline.models, config_path);
     let models =
         crate::models_loader::load_project_models_matching(&models_dir, &models_glob, None)?;
-    plan_transformation_from_models(models, record, filter)
+    plan_transformation_from_models(
+        models,
+        record,
+        filter,
+        &super::compile::target_dialects_at(config_path),
+    )
 }
 
 fn plan_transformation_from_models(
     models: Vec<rocky_core::models::Model>,
     record: &BranchRecord,
     filter: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<Vec<PlannedPromote>> {
     let targets =
         super::transformation_prod_targets_from_models(&models, filter, "branch promote", true)?;
@@ -1957,7 +1963,10 @@ fn plan_transformation_from_models(
     // generation. Promotion must use that same resolved model, not a raw reload.
     let compiled = rocky_compiler::compile::compile_preloaded_models(
         models,
-        &rocky_compiler::compile::CompilerConfig::default(),
+        &rocky_compiler::compile::CompilerConfig {
+            target_dialects: target_dialects.clone(),
+            ..Default::default()
+        },
     )?;
     let upstreams: Vec<TargetRef> = compiled
         .project
@@ -2409,6 +2418,8 @@ fn evaluate_breaking_change_gate(
     //
     // An absent config file is not that case, and still degrades: there is
     // nothing to fail to read.
+    // Head and base are read alike (#3009).
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let source_schemas = match rocky_core::config::load_optional_project_config(Some(config_path)) {
         Ok(Some(cfg)) => {
             let schema_cfg = cfg.cache.schemas.with_ttl_override(None);
@@ -2432,7 +2443,7 @@ fn evaluate_breaking_change_gate(
 
     let head_compile = {
         let config = CompilerConfig {
-            target_dialects: super::compile::target_dialects_at(config_path),
+            target_dialects: target_dialects.clone(),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
@@ -2467,6 +2478,7 @@ fn evaluate_breaking_change_gate(
         source_schemas,
         None,
         None,
+        &target_dialects,
     ) {
         Ok(r) => r,
         Err(error) => match base_compile_gate_action_for(&error, lenient_base) {
@@ -5582,7 +5594,7 @@ adapter = "default"
         )
         .unwrap();
         let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
         assert_eq!(planned.len(), 1, "only the consumer is promoted");
         assert_eq!(planned[0].prod.table, "fct");
     }
@@ -5610,7 +5622,7 @@ adapter = "default"
         .unwrap();
         std::fs::write(&sidecar, "name = \"view\"\n[strategy]\ntype = \"view\"\n[target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"swapped\"\n").unwrap();
         let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].prod.table, "original");
         let ir = planned[0].model_ir.as_ref().unwrap();
@@ -5653,7 +5665,7 @@ adapter = "default"
         )
         .unwrap();
         let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+            plan_transformation_from_models(snapshot, &sample_record("fix"), None, &Default::default()).unwrap();
         let base = planned[0].model_ir.as_ref().unwrap();
         let upstreams = [TargetRef {
             catalog: "WAREHOUSE".to_string(),
@@ -5843,7 +5855,7 @@ adapter = "default"
         )
         .unwrap();
         let planned =
-            plan_transformation_from_models(loaded, &sample_record("fix"), Some("table=Orders"))
+            plan_transformation_from_models(loaded, &sample_record("fix"), Some("table=Orders"), &Default::default())
                 .unwrap();
         assert_eq!(planned.len(), 1);
         let dialect = rocky_snowflake::dialect::SnowflakeSqlDialect;
@@ -5912,7 +5924,7 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned = plan_transformation_from_models(loaded, &sample_record("fix"), None).unwrap();
+        let planned = plan_transformation_from_models(loaded, &sample_record("fix"), None, &Default::default()).unwrap();
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::with_catalogs([(
             "dl",
             rocky_core::traits::CatalogKind::DuckLake,

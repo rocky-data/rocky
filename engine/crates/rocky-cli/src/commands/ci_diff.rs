@@ -987,11 +987,13 @@ fn typed_columns_from_compile(
 fn compile_head(
     models_dir: &Path,
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult> {
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
 
@@ -1019,8 +1021,9 @@ pub fn extract_base_compile(
     base_ref: &str,
     models_dir: &Path,
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, String> {
-    extract_base_compile_matching(base_ref, models_dir, source_schemas, None)
+    extract_base_compile_matching(base_ref, models_dir, source_schemas, None, target_dialects)
 }
 
 pub fn extract_base_compile_matching(
@@ -1028,8 +1031,16 @@ pub fn extract_base_compile_matching(
     models_dir: &Path,
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, String> {
-    extract_base_compile_in(base_ref, models_dir, source_schemas, models_glob, None)
+    extract_base_compile_in(
+        base_ref,
+        models_dir,
+        source_schemas,
+        models_glob,
+        None,
+        target_dialects,
+    )
 }
 
 /// [`extract_base_compile`], with the git invocations optionally rooted at an
@@ -1040,9 +1051,17 @@ pub(crate) fn extract_base_compile_in(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_glob: Option<&str>,
     repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, String> {
-    compile_models_at_ref(base_ref, models_dir, source_schemas, models_glob, repo_dir)
-        .map_err(|e| e.to_string())
+    compile_models_at_ref(
+        base_ref,
+        models_dir,
+        source_schemas,
+        models_glob,
+        repo_dir,
+        target_dialects,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// [`extract_base_compile_in`], with the failure kept typed so a gate can
@@ -1059,13 +1078,21 @@ pub(crate) fn extract_base_compile_typed_in(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_glob: Option<&str>,
     repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, BaseCompileError> {
     let models_repo = match repo_dir {
         Some(_) => None,
         None => models_repository_dir(models_dir),
     };
     let repo_dir = repo_dir.or(models_repo.as_deref());
-    compile_models_at_ref(base_ref, models_dir, source_schemas, models_glob, repo_dir)
+    compile_models_at_ref(
+        base_ref,
+        models_dir,
+        source_schemas,
+        models_glob,
+        repo_dir,
+        target_dialects,
+    )
 }
 
 /// The directory git should run in to read the history of `models_dir`: the
@@ -1167,6 +1194,7 @@ fn compile_models_at_ref(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_glob: Option<&str>,
     repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, BaseCompileError> {
     let models_rel = find_models_relative_path(base_ref, models_dir, repo_dir)?;
     verify_commit_ref(base_ref, repo_dir)?;
@@ -1248,6 +1276,7 @@ fn compile_models_at_ref(
         models_dir: tmp.path().to_path_buf(),
         contracts_dir: None,
         source_schemas,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
 
@@ -1858,6 +1887,10 @@ pub(crate) fn compute_ci_diff_seeded(
         }
     }
 
+    // Both sides are read as the current config's warehouses read them, so a
+    // lexer rule cannot show up as a column change between them.
+    let target_dialects = super::compile::target_dialects_at(config_path);
+
     // Compile the head side: keep the full result so callers can reach into
     // `semantic_graph`. Schema extraction below is a cheap projection. In
     // `head` mode it is read from the HEAD commit, so it describes exactly
@@ -1872,6 +1905,7 @@ pub(crate) fn compute_ci_diff_seeded(
                     source_schemas.clone(),
                     None,
                     repo_dir,
+                    &target_dialects,
                 ) {
                     Err(BaseCompileError::PartialCloneObjectMissing(message)) => {
                         anyhow::bail!(message)
@@ -1879,7 +1913,9 @@ pub(crate) fn compute_ci_diff_seeded(
                     other => other.map_err(anyhow::Error::msg),
                 }
             }
-            CiDiffMode::WorkingTree => compile_head(models_dir, source_schemas.clone()),
+            CiDiffMode::WorkingTree => {
+                compile_head(models_dir, source_schemas.clone(), &target_dialects)
+            }
         };
         match compiled {
             Ok(r) => Some(r),
@@ -1897,7 +1933,14 @@ pub(crate) fn compute_ci_diff_seeded(
         .unwrap_or_default();
 
     let base_compile = if models_dir.is_dir() {
-        match compile_models_at_ref(base_side, models_dir, source_schemas, None, repo_dir) {
+        match compile_models_at_ref(
+            base_side,
+            models_dir,
+            source_schemas,
+            None,
+            repo_dir,
+            &target_dialects,
+        ) {
             Ok(result) => Some(result),
             Err(BaseCompileError::PartialCloneObjectMissing(message)) => anyhow::bail!(message),
             Err(_) => None,
@@ -2155,6 +2198,7 @@ mod tests {
             HashMap::new(),
             Some(&glob.to_string_lossy()),
             Some(&repo_root),
+            &Default::default(),
         )
         .map_err(anyhow::Error::msg)?;
         assert_eq!(base.project.models.len(), 1);
@@ -2613,7 +2657,7 @@ mod tests {
         let models = dir.path().join("models");
         fs::create_dir_all(&models).unwrap();
         write_model(&models, "orders", "SELECT 1 AS id");
-        let head = compile_head(&models, HashMap::new()).expect("head compiles");
+        let head = compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
         let head_models: Vec<Model> = head.project.models.clone();
 
         // HEAD-only: the added row takes HEAD's target.
@@ -2683,7 +2727,7 @@ mod tests {
             "orders_contract",
             "SELECT id FROM src_orders",
         );
-        let compile = compile_head(&models, sources).expect("compile");
+        let compile = compile_head(&models, sources, &Default::default()).expect("compile");
         let head_models: Vec<Model> = compile.project.models.clone();
 
         let changes = classify_model_changes(
@@ -2734,7 +2778,7 @@ mod tests {
             "not-an-identifier",
             "SELECT id FROM src_orders",
         );
-        let compile = compile_head(&models, sources).expect("compile");
+        let compile = compile_head(&models, sources, &Default::default()).expect("compile");
         let head_models: Vec<Model> = compile.project.models.clone();
 
         let changes = classify_model_changes(
@@ -2763,7 +2807,7 @@ mod tests {
         let models = dir.path().join("models");
         fs::create_dir_all(&models).unwrap();
         write_model(&models, "orders", "SELECT 1 AS id");
-        let head = compile_head(&models, HashMap::new()).expect("head compiles");
+        let head = compile_head(&models, HashMap::new(), &Default::default()).expect("head compiles");
         let head_models: Vec<Model> = head.project.models.clone();
 
         let removed = classify_model_changes(
@@ -2834,7 +2878,7 @@ mod tests {
             "reader",
             "SELECT id FROM src_orders UNION ALL SELECT id FROM src_orders",
         );
-        let head_compile = compile_head(head, sources.clone()).expect("head compile");
+        let head_compile = compile_head(head, sources.clone(), &Default::default()).expect("head compile");
 
         let base_dir = TempDir::new().unwrap();
         let base = base_dir.path();
@@ -2845,7 +2889,7 @@ mod tests {
             "reader",
             "SELECT id FROM gone UNION ALL SELECT id FROM src_orders",
         );
-        let base_compile = compile_head(base, sources).expect("base compile");
+        let base_compile = compile_head(base, sources, &Default::default()).expect("base compile");
 
         let results = vec![
             diff_row("a", ModelDiffStatus::Modified),
@@ -3032,8 +3076,8 @@ mod tests {
             "purchases",
             "SELECT id, status FROM src_orders",
         );
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(
             b"R100\tmodels/orders.sql\tmodels/purchases.sql\n\
               R100\tmodels/orders.toml\tmodels/purchases.toml\n\
@@ -3101,8 +3145,8 @@ mod tests {
             "orders",
             "SELECT id FROM src_orders",
         );
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(
             b"R100\tmodels/orders_v1.sql\tmodels/orders_v2.sql\n\
               R100\tmodels/orders_v1.toml\tmodels/orders_v2.toml\n",
@@ -3158,8 +3202,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3218,8 +3262,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3265,8 +3309,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s", "orders");
         write_model_at(head_dir.path(), "b", "b", "s2", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\nM\tmodels/b.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3328,8 +3372,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "orders");
         write_ephemeral(head_dir.path(), "e", "e", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3365,8 +3409,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s", "orders");
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"A\tmodels/b.sql\nA\tmodels/b.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3406,8 +3450,8 @@ mod tests {
         write_model_at(head_dir.path(), "b", "b", "s", "orders");
         write_model_at(head_dir.path(), "c", "c", "s", "orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3447,8 +3491,8 @@ mod tests {
         write_model_at(head_dir.path(), "a", "a", "s2", "a_tbl");
         write_model_at(head_dir.path(), "b", "b", "s", "b_tbl");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
         let files = parse_name_status(b"M\tmodels/a.toml\n").unwrap();
 
         let changes = classify_model_changes(
@@ -3516,7 +3560,7 @@ mod tests {
             "orders_contract",
             "SELECT id FROM src_orders",
         );
-        let compile = compile_head(dir.path(), sources).expect("compile");
+        let compile = compile_head(dir.path(), sources, &Default::default()).expect("compile");
         let contract_stem = compile
             .project
             .models
@@ -3560,7 +3604,7 @@ mod tests {
                 "SELECT id FROM src_orders",
             );
         }
-        let compile = compile_head(dir.path(), sources).expect("compile");
+        let compile = compile_head(dir.path(), sources, &Default::default()).expect("compile");
 
         let changes = classify_model_changes(
             &[changed("models/a.sql", 'M'), changed("models/b.sql", 'M')],
@@ -3671,7 +3715,7 @@ mod tests {
             "orders",
             "SELECT id FROM (SELECT 1 AS id) AS src",
         );
-        let compile = compile_head(dir.path(), HashMap::new()).expect("compile");
+        let compile = compile_head(dir.path(), HashMap::new(), &Default::default()).expect("compile");
 
         for status in ['A', 'D'] {
             let files = vec![changed("models/orders.contract.toml", status)];
@@ -3706,8 +3750,8 @@ mod tests {
             "---toml\nname = \"orders_sql\"\ntarget = { catalog = \"c\", schema = \"s\", table = \"orders_sql\" }\n---\nSELECT id FROM src_orders\n",
         )
         .unwrap();
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
 
         let changes = classify_model_changes(
             &[changed("models/orders.sql", 'A')],
@@ -3784,7 +3828,7 @@ mod tests {
                 ("name", rocky_ir::RockyType::String),
             ],
         );
-        let result = compile_head(models_dir, sources).expect("compile succeeds");
+        let result = compile_head(models_dir, sources, &Default::default()).expect("compile succeeds");
         let ir = project_ir_from_compile(&result);
 
         assert_eq!(ir.models.len(), 1);
@@ -3826,8 +3870,8 @@ mod tests {
         let head_dir = TempDir::new().unwrap();
         write_model(head_dir.path(), "orders", "SELECT id FROM src_orders");
 
-        let base_compile = compile_head(base_dir.path(), sources.clone()).expect("base compile");
-        let head_compile = compile_head(head_dir.path(), sources).expect("head compile");
+        let base_compile = compile_head(base_dir.path(), sources.clone(), &Default::default()).expect("base compile");
+        let head_compile = compile_head(head_dir.path(), sources, &Default::default()).expect("head compile");
 
         let findings = semantic_findings(Some(&base_compile), Some(&head_compile));
         let dropped: Vec<_> = findings
@@ -4535,7 +4579,7 @@ mod tests {
             "not a valid identifier",
             "SELECT id FROM src_orders",
         );
-        let compile = compile_head(dir.path(), sources).expect("compile");
+        let compile = compile_head(dir.path(), sources, &Default::default()).expect("compile");
         let model = &compile.project.models[0];
         assert!(
             publishable_target(model).is_none(),
@@ -4552,7 +4596,7 @@ mod tests {
             "orders",
             "SELECT 1 AS id",
         );
-        let ok = compile_head(ok_dir.path(), HashMap::new()).expect("compile");
+        let ok = compile_head(ok_dir.path(), HashMap::new(), &Default::default()).expect("compile");
         assert_eq!(
             publishable_target(&ok.project.models[0]).as_deref(),
             Some("c.s.orders")

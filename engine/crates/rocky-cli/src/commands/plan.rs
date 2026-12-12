@@ -422,7 +422,14 @@ pub async fn plan(
             .get(&pipeline.target.adapter)
             .map(|a| a.adapter_type.as_str())
             .unwrap_or("");
-        populate_governance_actions(&rocky_cfg, &models_dir, env, adapter_type, &mut output)
+        populate_governance_actions(
+            &rocky_cfg,
+            &models_dir,
+            env,
+            adapter_type,
+            &mut output,
+            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+        )
             .context("failed to compute governance action preview")?;
     }
 
@@ -460,7 +467,13 @@ pub async fn plan(
     // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
     if models_dir.exists() {
         let budget_diagnostics =
-            check_plan_budget(&models_dir, &pipeline.target.adapter, &adapter_registry).await;
+            check_plan_budget(
+            &models_dir,
+            &pipeline.target.adapter,
+            &adapter_registry,
+            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+        )
+        .await;
         let has_errors = budget_diagnostics
             .iter()
             .any(|d| d.severity == rocky_compiler::diagnostic::Severity::Error);
@@ -532,6 +545,7 @@ pub async fn plan(
                 run_options.model.as_deref(),
                 adapter_type,
                 warehouse_adapter.as_ref(),
+                &super::compile::target_dialects(Some(&rocky_cfg), config_path),
             )
             .await?,
         );
@@ -2527,6 +2541,8 @@ fn capabilities_and_fill_previews(
     // the whole plan (fail-closed to breaking); the fingerprint is kept so the
     // TOCTOU gate still binds.
     let mut changed = std::collections::BTreeMap::new();
+    // Both sides of the diff are read alike (#3009).
+    let target_dialects = super::compile::target_dialects_at(config_path);
     for unit in &heads {
         let Some(head) = unit.head.as_ref() else {
             continue;
@@ -2537,6 +2553,7 @@ fn capabilities_and_fill_previews(
             source_schemas.clone(),
             unit.unit.models_glob.as_deref(),
             None,
+            &target_dialects,
         ) else {
             return Ok((
                 EmbeddedCapabilities {
@@ -3029,11 +3046,12 @@ pub fn populate_governance_actions(
     env: Option<&str>,
     adapter_type: &str,
     output: &mut PlanOutput,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
     let tag_to_strategy = cfg.resolve_mask_for_env(env);
 
     let compile = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
-        target_dialects: Default::default(),
+        target_dialects: target_dialects.clone(),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -3127,6 +3145,7 @@ async fn check_plan_budget(
     models_dir: &Path,
     target_adapter_name: &str,
     adapter_registry: &crate::registry::AdapterRegistry,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Vec<rocky_compiler::diagnostic::Diagnostic> {
     use rocky_catalog_core::CatalogClient as _;
     use rocky_compiler::cost_check;
@@ -3141,7 +3160,7 @@ async fn check_plan_budget(
 
     // Compile models offline — no catalog I/O here.
     let compile_cfg = rocky_compiler::compile::CompilerConfig {
-        target_dialects: Default::default(),
+        target_dialects: target_dialects.clone(),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -3535,6 +3554,7 @@ fn compute_semantic_verdict(
     //
     // An absent config file is not that case: there is nothing to fail to
     // read, and the preview proceeds on empty types as before.
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let source_schemas = match rocky_core::config::load_optional_project_config(Some(config_path)) {
         Ok(Some(cfg)) => {
             let schema_cfg = cfg.cache.schemas.with_ttl_override(None);
@@ -3554,7 +3574,7 @@ fn compute_semantic_verdict(
 
     let head_compile = {
         let config = CompilerConfig {
-            target_dialects: super::compile::target_dialects_at(config_path),
+            target_dialects: target_dialects.clone(),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
@@ -3573,7 +3593,12 @@ fn compute_semantic_verdict(
     };
 
     let base_compile =
-        match super::ci_diff::extract_base_compile(base_ref, models_dir, source_schemas) {
+        match super::ci_diff::extract_base_compile(
+            base_ref,
+            models_dir,
+            source_schemas,
+            &target_dialects,
+        ) {
             Ok(r) => r,
             Err(reason) => {
                 tracing::debug!(
@@ -5493,7 +5518,7 @@ email = "pii"
         let mut out = PlanOutput::new(String::new());
 
         // Default env — resolves `pii` to `hash`.
-        populate_governance_actions(&cfg, &models_dir, None, "databricks", &mut out).unwrap();
+        populate_governance_actions(&cfg, &models_dir, None, "databricks", &mut out, &Default::default()).unwrap();
         assert_eq!(out.classification_actions.len(), 1);
         assert_eq!(out.classification_actions[0].model, "users");
         assert_eq!(out.classification_actions[0].column, "email");
@@ -5515,7 +5540,7 @@ email = "pii"
 
         // --env prod — `[mask.prod]` flips pii to redact.
         let mut out_prod = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, Some("prod"), "databricks", &mut out_prod)
+        populate_governance_actions(&cfg, &models_dir, Some("prod"), "databricks", &mut out_prod, &Default::default())
             .unwrap();
         assert_eq!(out_prod.mask_actions[0].resolved_strategy, "redact");
         // Classification + retention are env-invariant.
@@ -5555,7 +5580,7 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out).unwrap();
+        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out, &Default::default()).unwrap();
 
         // Classification tagging still previews — it's env-invariant.
         assert_eq!(out.classification_actions.len(), 1);
@@ -5693,7 +5718,7 @@ ssn = "confidential"
 
         let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
         let mut out = PlanOutput::new(String::new());
-        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out).unwrap();
+        populate_governance_actions(&cfg, &models_dir, None, "duckdb", &mut out, &Default::default()).unwrap();
         assert_eq!(
             out.classification_actions.len(),
             1,

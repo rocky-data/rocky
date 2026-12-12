@@ -2675,11 +2675,20 @@ impl RockyMcpServer {
     /// agent as "no breaking changes" on a gate — fail-open.
     fn compute_breaking_change(&self, base_ref: &str) -> anyhow::Result<BreakingChangeResult> {
         let source_schemas = self.load_source_schemas()?;
+        // Head and base are read alike, as `rocky compile` reads them (#3009).
+        let target_dialects = rocky_compiler::model_targets::target_dialects(
+            rocky_core::config::load_optional_project_config(Some(&self.config_path))
+                .ok()
+                .flatten()
+                .as_ref(),
+            &self.config_path,
+        );
 
         let config = CompilerConfig {
             models_dir: self.models_dir.clone(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
+            target_dialects: target_dialects.clone(),
             ..Default::default()
         };
         let head_compile = match compile::compile(&config) {
@@ -2693,7 +2702,12 @@ impl RockyMcpServer {
         };
 
         let base_compile =
-            match commands::extract_base_compile(base_ref, &self.models_dir, source_schemas) {
+            match commands::extract_base_compile(
+                base_ref,
+                &self.models_dir,
+                source_schemas,
+                &target_dialects,
+            ) {
                 Ok(r) => r,
                 Err(reason) => {
                     return Ok(BreakingChangeResult {
@@ -4013,6 +4027,7 @@ impl RockyMcpServer {
             env.as_deref(),
             &adapter_type,
             &mut output,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
         )
         .map_err(|e| ToolError::compile_failed(format!("governance preview failed: {e:#}")))?;
 
@@ -4642,6 +4657,7 @@ impl RockyMcpServer {
             &touched,
             rocky_cli::commands::EmptyTouched::Refuse,
             &self.models_dir,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
             &state_path,
             marker_freezes,
             prior_classifications,

@@ -559,6 +559,7 @@ pub async fn propose_governed_run_plan(
     // is handed the policy directly and never loads a config, so it can never
     // report `Unloadable` itself. The refusal has to happen HERE, at the read.
     // A genuinely absent config still yields `None` and the pre-policy posture.
+    let target_dialects = &super::compile::target_dialects_at(config_path);
     let cfg =
         super::apply::load_config_for_gate(config_path).map_err(ProposeError::PolicyUnreadable)?;
     // Durable freeze-marker LIST, hoisted beside the gate — a
@@ -589,6 +590,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
             None,
@@ -607,6 +609,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
         ),

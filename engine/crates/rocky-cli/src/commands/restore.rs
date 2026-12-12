@@ -1266,6 +1266,7 @@ pub(crate) async fn restore_apply_output(
         Some(cfg) => crate::commands::apply::marker_freezes_before_gate(cfg, &touched).await?,
         None => Vec::new(),
     };
+    let target_dialects = crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
     let gate = evaluate_apply_policy_with_policy_matching(
         loaded_cfg.as_ref().and_then(|c| c.policy.as_ref()),
         plan_id,
@@ -1275,6 +1276,7 @@ pub(crate) async fn restore_apply_output(
         crate::commands::apply::EmptyTouched::NoOp,
         &models_dir,
         models_glob.as_deref(),
+        &target_dialects,
         state_path,
         &marker_freezes,
         crate::commands::apply::GateSubjects::CompiledModels,
@@ -1339,6 +1341,7 @@ pub(crate) async fn restore_apply_output(
     let seam_touched = touched.clone();
     let seam_models_dir = models_dir.clone();
     let seam_models_glob = models_glob.clone();
+    let seam_target_dialects = target_dialects.clone();
     let seam_actor = actor.clone();
     let seam_written = Arc::clone(&written_paths);
     let exec_result = crate::commands::apply::commit_remote_ledger_seam(
@@ -1352,6 +1355,7 @@ pub(crate) async fn restore_apply_output(
             let touched = seam_touched.clone();
             let models_dir = seam_models_dir.clone();
             let models_glob = seam_models_glob.clone();
+            let target_dialects = seam_target_dialects.clone();
             let actor = seam_actor.clone();
             let stores = Arc::clone(&stores);
             let warehouse = Arc::clone(&warehouse);
@@ -1373,6 +1377,7 @@ pub(crate) async fn restore_apply_output(
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     models_glob.as_deref(),
+                    &target_dialects,
                 ));
                 crate::commands::gc::ledger_seam_regate_resolved(
                     "restore",
@@ -1441,6 +1446,7 @@ pub(crate) async fn restore_apply_output(
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     models_glob.as_deref(),
+                    &target_dialects,
                     &prior_decisions,
                     None,
                     "after restoration, before publish",
@@ -3835,6 +3841,7 @@ mod tests {
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     None,
+                    &Default::default(),
                 ));
                 assert_eq!(
                     model_loads() - before,

@@ -95,6 +95,7 @@ pub(crate) async fn run_intent_check(
     model_filter: Option<&str>,
     adapter_type: &str,
     adapter: &dyn WarehouseAdapter,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<IntentCheckOutput> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
@@ -102,6 +103,7 @@ pub(crate) async fn run_intent_check(
     let head = compile::compile(&CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     })
     .context("--intent: the working tree models failed to compile")?;
@@ -111,7 +113,14 @@ pub(crate) async fn run_intent_check(
         models_dir.display()
     );
     let base =
-        super::ci_diff::extract_base_compile_in(base_ref, models_dir, HashMap::new(), None, None);
+        super::ci_diff::extract_base_compile_in(
+        base_ref,
+        models_dir,
+        HashMap::new(),
+        None,
+        None,
+        target_dialects,
+    );
     let (candidates, base_error) = match &base {
         Ok(base) => (changed_models(base, &head, model_filter), None),
         Err(reason) => (all_head_models(&head, model_filter), Some(reason.clone())),

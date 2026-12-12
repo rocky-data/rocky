@@ -553,6 +553,7 @@ pub fn run_unit_tests(
 
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
+        target_dialects: targets.clone(),
         ..Default::default()
     };
     let compiled = rocky_compiler::compile::compile(&config);
