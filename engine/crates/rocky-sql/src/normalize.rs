@@ -1,9 +1,9 @@
 //! Canonical re-emit of model SQL for cosmetic-invariant comparison.
 //!
 //! [`normalize`] parses a single model `SELECT` with the grammar the rest of
-//! the engine uses, keeping quoted text as written, deterministically renames *internal* table /
-//! CTE / derived-table aliases to positional tokens (`_t0`, `_t1`, ...), and
-//! re-emits the AST via its `Display` impl. The re-emit alone collapses
+//! the engine uses, keeping quoted text as written. It deterministically renames
+//! *internal* table / CTE / derived-table aliases to positional tokens (`_t0`,
+//! `_t1`, ...), and re-emits the AST via its `Display` impl. The re-emit alone collapses
 //! whitespace and strips comments, and the parser's `Display` canonicalises
 //! keyword case (`select` and `SELECT` render identically) — so the returned
 //! string is invariant to those cosmetic edits.
@@ -389,7 +389,6 @@ mod tests {
         }
     }
 
-    /// A backslash or two comments alone must not cost a model its skip.
     /// #3010: `'a''''b'` is `a''b` and `'a''b'` is `a'b`. `sqlparser` prints the
     /// decoded value of the first without escaping it again, as the second.
     /// Mutation that must turn this red: parse with `parse_single_statement`.
@@ -430,6 +429,7 @@ mod tests {
         assert_eq!(normalize(sql).as_deref(), Some(sql));
     }
 
+    /// A backslash or two comments alone must not cost a model its skip.
     #[test]
     fn sql_that_every_warehouse_reads_alike_still_normalizes() {
         for sql in [
