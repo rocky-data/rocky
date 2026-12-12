@@ -43,6 +43,9 @@ pub(crate) struct ApprovalScope {
     /// seed hooks run as DAG nodes). `None` for a plain run plan, which runs
     /// no seeds.
     pub seeds_dir: Option<PathBuf>,
+    /// How each model's warehouse reads its SQL (#3009). Every compile of the
+    /// scope uses it, so plan and review fingerprints read alike.
+    pub target_dialects: rocky_compiler::operand_check::TargetDialects,
 }
 
 /// A unit with its compile. `head` is `None` for a `--dag` unit that runs
@@ -80,6 +83,7 @@ pub(crate) fn approval_scope(
             units: dag_units(cfg, config_path)?,
             // The same directory `run_dag_exec::plan_runtime_dag` discovers.
             seeds_dir: Some(config_path.parent().unwrap_or(Path::new(".")).join("seeds")),
+            target_dialects: super::compile::target_dialects(Some(cfg), config_path),
         });
     }
     let (models_dir, models_glob) = match config {
@@ -97,6 +101,7 @@ pub(crate) fn approval_scope(
             models_glob,
         }],
         seeds_dir: None,
+        target_dialects: super::compile::target_dialects(config, config_path),
     })
 }
 
@@ -209,6 +214,7 @@ impl ApprovalScope {
             let config = CompilerConfig {
                 models_dir: unit.models_dir.clone(),
                 source_schemas: source_schemas.clone(),
+                target_dialects: self.target_dialects.clone(),
                 ..Default::default()
             };
             let result = match unit.models_glob.as_deref() {
@@ -624,6 +630,7 @@ pub(crate) fn verify_plan_models_for_apply(
                 models_glob: None,
             }],
             seeds_dir: None,
+            target_dialects: Default::default(),
         }
     } else {
         // `config_path` is resolved against `root` by the apply entry point,

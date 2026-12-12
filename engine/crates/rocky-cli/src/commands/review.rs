@@ -480,6 +480,7 @@ async fn compute_review_with_disclosure_and_seam(
                 models_glob: None,
             }],
             seeds_dir: None,
+            target_dialects: super::compile::target_dialects_at(&resolved_config_path),
         }
     } else {
         let cfg = rocky_core::config::load_optional_project_config(Some(&resolved_config_path))?;
@@ -2933,6 +2934,7 @@ mod tests {
                 })
                 .collect(),
             seeds_dir: None,
+            target_dialects: Default::default(),
         }
     }
 

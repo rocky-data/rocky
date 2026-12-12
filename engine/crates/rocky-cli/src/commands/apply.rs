@@ -12860,6 +12860,7 @@ autonomy_budget = { failures = 3, window = "7d" }
                 models_glob: None,
             }],
             seeds_dir: None,
+            target_dialects: Default::default(),
         };
         let capabilities = super::super::plan::compute_embedded_capabilities_for_scope(
             &config,

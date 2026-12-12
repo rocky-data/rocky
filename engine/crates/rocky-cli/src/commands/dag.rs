@@ -234,6 +234,7 @@ pub fn dag_output(
         unified_dag::execution_phases(&dag).context("failed to compute execution phases")?;
 
     // Build the enriched output.
+    let target_dialects = super::compile::target_dialects(Some(&cfg), config_path);
     build_dag_output(
         &dag,
         &phases,
@@ -246,6 +247,7 @@ pub fn dag_output(
         state_path,
         &schema_cache_cfg,
         &missing_roots,
+        &target_dialects,
     )
 }
 
@@ -263,6 +265,7 @@ fn build_dag_output(
     state_path: &Path,
     schema_cache_cfg: &rocky_core::config::SchemaCacheConfig,
     missing_roots: &[(String, std::path::PathBuf)],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<DagOutput> {
     // Build lookup maps.
     let model_map: HashMap<&str, &Model> =
@@ -396,6 +399,7 @@ fn build_dag_output(
                 cfg,
                 state_path,
                 schema_cache_cfg,
+                target_dialects,
             )?,
             // Nothing to compile — empty IS the complete answer here.
             (true, LineageSource::NoModels) => (vec![], None),
@@ -474,6 +478,7 @@ fn build_column_lineage_from_models(
     _cfg: &rocky_core::config::RockyConfig,
     state_path: &Path,
     schema_cache_cfg: &rocky_core::config::SchemaCacheConfig,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<(Vec<LineageEdgeRecord>, Option<String>)> {
     let compile_config = rocky_compiler::compile::CompilerConfig {
         models_dir: std::path::PathBuf::new(),
@@ -488,6 +493,7 @@ fn build_column_lineage_from_models(
             schema_cache_cfg,
             state_path,
         ),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
 

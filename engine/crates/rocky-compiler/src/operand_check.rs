@@ -227,6 +227,9 @@ impl OperandDialect {
             nested_comments,
             backslash_escapes,
             escape_string_constants,
+            // Run on DuckDB 2.0: `E'\U0001F600'` is `U0001F600`. PostgreSQL
+            // documents `\UXXXXXXXX` as one character.
+            escape_constants_keep_capital_u: matches!(self, Self::DuckDb),
         }
     }
 }
@@ -436,10 +439,26 @@ impl OperandTarget {
     /// comments or strings differently: no single parse is then right for
     /// every target.
     pub fn parse_dialect(&self) -> ParseDialect {
+        // Targets that differ only in what `\U` means still read every comment
+        // and string alike, so they keep that reading with the rule off.
+        let without_capital_u = |d: ParseDialect| ParseDialect {
+            escape_constants_keep_capital_u: false,
+            ..d
+        };
         let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
         match dialects.next() {
-            Some(first) if dialects.all(|d| d == first) => first,
-            _ => ParseDialect::UNTARGETED,
+            Some(first) => dialects
+                .try_fold(first, |agreed, d| {
+                    (without_capital_u(agreed) == without_capital_u(d)).then(|| {
+                        if agreed == d {
+                            agreed
+                        } else {
+                            without_capital_u(agreed)
+                        }
+                    })
+                })
+                .unwrap_or(ParseDialect::UNTARGETED),
+            None => ParseDialect::UNTARGETED,
         }
     }
 }

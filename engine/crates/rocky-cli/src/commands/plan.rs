@@ -2276,6 +2276,7 @@ pub fn compute_embedded_capabilities(
             models_glob: None,
         }],
         seeds_dir: None,
+        target_dialects: super::compile::target_dialects_at(config_path),
     };
     compute_embedded_capabilities_for_scope(
         config_path,
