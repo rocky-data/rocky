@@ -1,7 +1,7 @@
 //! Canonical re-emit of model SQL for cosmetic-invariant comparison.
 //!
-//! [`normalize`] parses a single model `SELECT` through the same parser the
-//! rest of the engine uses, deterministically renames *internal* table /
+//! [`normalize`] parses a single model `SELECT` with the grammar the rest of
+//! the engine uses, keeping quoted text as written, deterministically renames *internal* table /
 //! CTE / derived-table aliases to positional tokens (`_t0`, `_t1`, ...), and
 //! re-emits the AST via its `Display` impl. The re-emit alone collapses
 //! whitespace and strips comments, and the parser's `Display` canonicalises
@@ -63,7 +63,6 @@ use sqlparser::ast::{
 };
 
 use crate::dialect::ParseDialect;
-use crate::parser::parse_single_statement;
 
 /// Re-emit `sql` in a canonical, cosmetic-invariant form.
 ///
@@ -87,7 +86,13 @@ pub fn normalize(sql: &str) -> Option<String> {
     if !ParseDialect::reads_alike_everywhere(sql) {
         return None;
     }
-    let mut statement = parse_single_statement(sql).ok()?;
+    // Quoted text is kept as written. Decoded and printed again, two different
+    // literals can come out the same (#3010).
+    let mut statements = ParseDialect::parse_verbatim(sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let mut statement = statements.pop()?;
 
     // Pass 1: collect internal table-level alias names in deterministic
     // first-seen traversal order and assign each a positional token.
@@ -385,6 +390,46 @@ mod tests {
     }
 
     /// A backslash or two comments alone must not cost a model its skip.
+    /// #3010: `'a''''b'` is `a''b` and `'a''b'` is `a'b`. `sqlparser` prints the
+    /// decoded value of the first without escaping it again, as the second.
+    /// Mutation that must turn this red: parse with `parse_single_statement`.
+    #[test]
+    fn different_quoted_text_never_shares_a_form() {
+        for (one, other) in [
+            ("SELECT 'a''''b' AS v FROM t", "SELECT 'a''b' AS v FROM t"),
+            ("SELECT '''''' AS v FROM t", "SELECT '''' AS v FROM t"),
+            ("SELECT N'a''''b' AS v FROM t", "SELECT N'a''b' AS v FROM t"),
+            (r#"SELECT "a""""b" FROM t"#, r#"SELECT "a""b" FROM t"#),
+            ("SELECT `a````b` FROM t", "SELECT `a``b` FROM t"),
+        ] {
+            let (one_form, other_form) = (normalize(one), normalize(other));
+            assert!(one_form.is_some() && other_form.is_some(), "{one:?}");
+            assert_ne!(one_form, other_form, "{one:?} vs {other:?}");
+        }
+    }
+
+    /// `sqlparser` decodes an `E'…'` string whatever it is told, so it would
+    /// print `E'A'` as `E'A'`, which DuckDB does not read as the same
+    /// text. Such SQL must have no form at all.
+    #[test]
+    fn an_escape_string_constant_never_normalizes() {
+        for sql in [
+            r"SELECT E'A' AS v FROM t",
+            "SELECT E'A' AS v FROM t",
+            "SELECT a FROM t WHERE a = e'x'",
+        ] {
+            assert_eq!(normalize(sql), None, "{sql:?}");
+        }
+    }
+
+    /// The form of an ordinary quoted text is the text as written, so hashes
+    /// stored before #3010 still match.
+    #[test]
+    fn a_doubled_quote_is_kept_as_written() {
+        let sql = r#"SELECT 'it''s' AS "say ""hi""" FROM t"#;
+        assert_eq!(normalize(sql).as_deref(), Some(sql));
+    }
+
     #[test]
     fn sql_that_every_warehouse_reads_alike_still_normalizes() {
         for sql in [
