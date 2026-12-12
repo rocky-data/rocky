@@ -43,6 +43,9 @@ pub(crate) struct ApprovalScope {
     /// seed hooks run as DAG nodes). `None` for a plain run plan, which runs
     /// no seeds.
     pub seeds_dir: Option<PathBuf>,
+    /// How each model's warehouse reads its SQL (#3009). Every compile of the
+    /// scope uses it, so plan and review fingerprints read alike.
+    pub target_dialects: rocky_compiler::operand_check::TargetDialects,
 }
 
 /// A unit with its compile. `head` is `None` for a `--dag` unit that runs
@@ -80,6 +83,7 @@ pub(crate) fn approval_scope(
             units: dag_units(cfg, config_path)?,
             // The same directory `run_dag_exec::plan_runtime_dag` discovers.
             seeds_dir: Some(config_path.parent().unwrap_or(Path::new(".")).join("seeds")),
+            target_dialects: super::compile::target_dialects(Some(cfg), config_path),
         });
     }
     let (models_dir, models_glob) = match config {
@@ -97,6 +101,7 @@ pub(crate) fn approval_scope(
             models_glob,
         }],
         seeds_dir: None,
+        target_dialects: super::compile::target_dialects(config, config_path),
     })
 }
 
@@ -209,6 +214,7 @@ impl ApprovalScope {
             let config = CompilerConfig {
                 models_dir: unit.models_dir.clone(),
                 source_schemas: source_schemas.clone(),
+                target_dialects: self.target_dialects.clone(),
                 ..Default::default()
             };
             let result = match unit.models_glob.as_deref() {
@@ -624,6 +630,7 @@ pub(crate) fn verify_plan_models_for_apply(
                 models_glob: None,
             }],
             seeds_dir: None,
+            target_dialects: super::compile::target_dialects(cfg, config_path),
         }
     } else {
         // `config_path` is resolved against `root` by the apply entry point,
@@ -668,4 +675,84 @@ pub(crate) fn verify_plan_models_for_apply(
         "A model it runs was added, removed or changed, the `[mask]` strategy of a tag those \
          models classify with changed, or the config those models run under changed",
     ))
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: build the scope with default
+    /// `target_dialects`.
+    #[test]
+    fn the_approval_scope_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let plan: crate::output::RunPlan =
+            serde_json::from_value(serde_json::json!({ "filter": null })).expect("run plan");
+        let scope = super::approval_scope_at(Some(&fx.config()), fx.dir.path(), &fx.config, &plan)
+            .expect("scope");
+        let compiled = scope
+            .compile(&Default::default(), super::NoModels::Error)
+            .expect("compiles");
+        assert_eq!(compiled[0].models().len(), 2);
+    }
+
+    /// Apply rebuilds a backfill's scope from the plan, so it must read the
+    /// models as the plan did. Mutation that must turn this red: give the
+    /// backfill scope in `verify_plan_models_for_apply` default
+    /// `target_dialects`.
+    #[test]
+    fn a_backfill_apply_reads_as_the_warehouse_does() {
+        use crate::plan_store::PlanKind;
+        use rocky_core::config::PolicyPrincipal;
+
+        let fx = fixture();
+        let root = fx.dir.path();
+        let cfg = fx.config();
+        let run_plan: crate::output::RunPlan = serde_json::from_value(serde_json::json!({
+            "filter": null,
+            "models_dir": fx.models.to_string_lossy(),
+        }))
+        .expect("run plan");
+        let scope = super::ApprovalScope {
+            dag: false,
+            units: vec![super::ScopeUnit {
+                pipeline: None,
+                models_dir: fx.models.clone(),
+                models_glob: None,
+            }],
+            seeds_dir: None,
+            target_dialects: crate::commands::target_dialects_at(&fx.config),
+        };
+        let capabilities = crate::commands::plan::compute_embedded_capabilities_for_scope(
+            &fx.config,
+            Some(&scope),
+            "HEAD",
+            Some(&fx.state),
+            None,
+            false,
+        )
+        .expect("capabilities");
+        assert!(capabilities.models_fingerprint.is_some());
+        let plan_id = crate::plan_store::write_plan_governed(
+            root,
+            PlanKind::Backfill,
+            &run_plan,
+            PolicyPrincipal::Agent,
+            capabilities,
+        )
+        .expect("plan");
+        let plan = crate::plan_store::read_plan(root, &plan_id).expect("read plan");
+
+        super::verify_plan_models_for_apply(
+            &plan,
+            &plan_id,
+            Some(&cfg),
+            &fx.config,
+            root,
+            &run_plan,
+            PolicyPrincipal::Agent,
+        )
+        .expect("unchanged models apply");
+    }
 }

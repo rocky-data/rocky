@@ -95,6 +95,7 @@ pub(crate) async fn run_intent_check(
     model_filter: Option<&str>,
     adapter_type: &str,
     adapter: &dyn WarehouseAdapter,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<IntentCheckOutput> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
@@ -102,6 +103,7 @@ pub(crate) async fn run_intent_check(
     let head = compile::compile(&CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     })
     .context("--intent: the working tree models failed to compile")?;
@@ -110,8 +112,14 @@ pub(crate) async fn run_intent_check(
         "--intent needs at least one compiled model in '{}'",
         models_dir.display()
     );
-    let base =
-        super::ci_diff::extract_base_compile_in(base_ref, models_dir, HashMap::new(), None, None);
+    let base = super::ci_diff::extract_base_compile_in(
+        base_ref,
+        models_dir,
+        HashMap::new(),
+        None,
+        None,
+        target_dialects,
+    );
     let (candidates, base_error) = match &base {
         Ok(base) => (changed_models(base, &head, model_filter), None),
         Err(reason) => (all_head_models(&head, model_filter), Some(reason.clone())),
@@ -1119,6 +1127,28 @@ mod tests {
             .expect("the table must survive");
     }
 
+    /// DuckDB nests comments, so the quote below is inside a comment and the
+    /// `;` ends a statement. Read without nesting, the quote hides the `;`.
+    /// Mutation that must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `has_statement_separator` in `static_verdict`.
+    #[tokio::test]
+    async fn a_nested_comment_does_not_hide_a_second_statement() {
+        let adapter = seeded().await;
+        let head = "SELECT id FROM t /* /* */ ' */ ; DROP TABLE t --'";
+        let v = check_one(&adapter, "duckdb", candidate("SELECT id FROM t", head)).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("more than one statement")),
+            "the guard, not a failed build, must refuse it: {v:?}"
+        );
+        adapter
+            .execute_query("SELECT count(*) FROM t")
+            .await
+            .expect("the table must survive");
+    }
+
     /// A quote inside a dollar-quoted string must not hide a second
     /// statement. A `COPY ... TO` outside the transaction would otherwise
     /// write a file that ROLLBACK cannot undo.
@@ -1342,5 +1372,32 @@ mod tests {
                 .unwrap_or("")
                 .contains("not a proof")
         );
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile either side with default
+    /// dialects in `run_intent_check`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_intent_check_reads_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let output = super::run_intent_check(
+            crate::output::PlanIntent::Refactor,
+            "HEAD",
+            &fx.models,
+            None,
+            "duckdb",
+            &adapter,
+            &fx.dialects(),
+        )
+        .await;
+        let output = format!("{:?}", output.expect("the working tree compiles"));
+        assert!(!output.contains("did not compile"), "{output}");
     }
 }
