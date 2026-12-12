@@ -943,6 +943,7 @@ impl From<&rocky_databricks::connector::ConnectorError> for FailureKind {
             // as `QueryRejected` (the closest "warehouse handed back
             // something we can't use" bucket).
             E::NoArrowChunks { .. } | E::Arrow(_) => FailureKind::QueryRejected,
+            E::IncompleteResult { .. } => FailureKind::Unknown,
             E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
