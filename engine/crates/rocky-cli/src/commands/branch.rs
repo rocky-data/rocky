@@ -8673,4 +8673,43 @@ mod warehouse_reading_tests {
             .expect("plans");
         assert_eq!(planned.len(), 2);
     }
+
+    /// #3023: the promote gate types a `CAST` on the base as on HEAD, so the
+    /// narrowing is the only type finding. Mutation that must turn this red:
+    /// compile the base or HEAD with default dialects in
+    /// `evaluate_breaking_change_gate`.
+    #[test]
+    fn promote_gate_types_a_cast_alike_on_both_sides() {
+        let fx = narrowed_cast_fixture();
+        let actor = crate::output::ApproverIdentity {
+            email: "t@example.com".to_string(),
+            name: None,
+            host: "h".to_string(),
+            source: crate::output::ApproverSource::Local,
+        };
+        let record: rocky_core::state::BranchRecord = serde_json::from_value(serde_json::json!({
+            "name": "fix",
+            "schema_prefix": "branch__fix",
+            "created_by": "t",
+            "created_at": "2026-01-01T00:00:00Z",
+            "description": null,
+        }))
+        .expect("record");
+        let mut audit = Vec::new();
+        // The base compile runs git from the working directory.
+        let findings = in_dir(fx.dir.path(), || {
+            super::evaluate_breaking_change_gate(
+                &fx.config,
+                &fx.models,
+                "HEAD",
+                &mut audit,
+                &actor,
+                &record,
+                "hash",
+            )
+        })
+        .expect("the gate must not refuse")
+        .expect("the gate runs");
+        assert_only_the_narrowing(&findings);
+    }
 }

@@ -919,28 +919,37 @@ type = "some-future-warehouse"
 
     /// DuckDB nests comments, so the quote below is inside a comment and the
     /// `;` ends a statement. Read without nesting, the quote hides the `;`.
-    /// Mutation that must turn this red: check with `ParseDialect::UNTARGETED`
-    /// in `compute_estimate_as`.
+    ///
+    /// Mutations that must turn this red, both in `compute_estimate_as`: pass
+    /// `ParseDialect::UNTARGETED` to the second
+    /// `single_explainable_statement` call, on `input_query` (the
+    /// `delete_insert` case, the only check that strategy reaches on DuckDB);
+    /// or to both calls (the `full_refresh` case).
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn the_estimate_gate_reads_nested_comments_as_duckdb_does() {
-        let project = OneModel::new(
-            "SELECT v FROM victim /* /* */ ' */ ; DROP TABLE victim --'",
+        for strategy in [
             "type = \"full_refresh\"",
-        )
-        .await;
-        let report = project.estimate().await;
-        assert!(report.output.explain_failed.is_empty(), "{report:?}");
-        assert_eq!(report.output.skipped.len(), 1, "{report:?}");
-        assert!(
-            report.output.skipped[0].reason.contains("statement"),
-            "{report:?}"
-        );
-        project
-            .adapter()
-            .execute_query("SELECT count(*) FROM victim")
-            .await
-            .expect("the table must survive");
+            "type = \"delete_insert\"\npartition_by = [\"v\"]",
+        ] {
+            let project = OneModel::new(
+                "SELECT v FROM victim /* /* */ ' */ ; DROP TABLE victim --'",
+                strategy,
+            )
+            .await;
+            let report = project.estimate().await;
+            assert!(report.output.explain_failed.is_empty(), "{report:?}");
+            assert_eq!(report.output.skipped.len(), 1, "{strategy}: {report:?}");
+            assert!(
+                report.output.skipped[0].reason.contains("statement"),
+                "{strategy}: {report:?}"
+            );
+            project
+                .adapter()
+                .execute_query("SELECT count(*) FROM victim")
+                .await
+                .expect("the table must survive");
+        }
     }
 
     /// The guard does not turn ordinary models into skips.
