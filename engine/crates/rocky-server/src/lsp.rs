@@ -9702,7 +9702,7 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) = build_contract_quickfix("E010", &msg, model, &(model).sql, &result)
+        let (edit, title) = build_contract_quickfix("E010", &msg, model, &model.sql, &result)
             .expect("E010 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
@@ -9762,7 +9762,7 @@ adapter = "db"
             "SELECT id|",
         ] {
             model.sql = marked.replace('|', "");
-            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &(&model).sql, &result)
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &model.sql, &result)
                 .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
             assert_eq!(
                 apply_edit(&model.sql, &edit),
@@ -9863,7 +9863,7 @@ adapter = "db"
 
         let msg = diag_message(&result, "E013");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) = build_contract_quickfix("E013", &msg, model, &(model).sql, &result)
+        let (edit, title) = build_contract_quickfix("E013", &msg, model, &model.sql, &result)
             .expect("E013 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
@@ -9893,8 +9893,7 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, _) =
-            build_contract_quickfix("E010", &msg, model, &(model).sql, &result).unwrap();
+        let (edit, _) = build_contract_quickfix("E010", &msg, model, &model.sql, &result).unwrap();
         let before_the_comment = Position::new(0, "SELECT id ".len() as u32);
         assert!(
             edit.range.start <= before_the_comment,
@@ -9912,7 +9911,7 @@ adapter = "db"
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", &msg, model, &(model).sql, &result).is_none(),
+            build_contract_quickfix("E010", &msg, model, &model.sql, &result).is_none(),
             "must not offer a fix when the column does not exist upstream"
         );
     }
@@ -9958,7 +9957,7 @@ adapter = "db"
 
         let msg = "required column 'email' missing from model output";
         assert!(
-            build_contract_quickfix("E010", msg, &model, &(&model).sql, &result).is_none(),
+            build_contract_quickfix("E010", msg, &model, &model.sql, &result).is_none(),
             "must skip `.rocky` DSL files"
         );
     }
@@ -10026,7 +10025,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", msg, model, &(model).sql, &result).is_none(),
+            build_contract_quickfix("E010", msg, model, &model.sql, &result).is_none(),
             "must skip when the projection is a wildcard"
         );
     }
