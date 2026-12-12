@@ -13,7 +13,7 @@
 use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// How one warehouse reads comments and string literals.
 ///
@@ -80,6 +80,22 @@ impl ParseDialect {
             };
             print(dialect).as_ref() == Some(&untargeted)
         })
+    }
+
+    /// Split `sql` into tokens, comments and whitespace included, each with
+    /// its source span. Comments and strings end where [`ParseDialect::parse`]
+    /// ends them.
+    ///
+    /// Lines and columns are 1-based, columns count `char`s, and a span's end
+    /// is the position just past the token.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError`] when the text does not tokenize.
+    pub fn tokenize(self, sql: &str) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+        Tokenizer::new(&Grammar(self), sql)
+            .with_unescape(false)
+            .tokenize_with_location()
     }
 
     /// Parse `sql` into its statements.

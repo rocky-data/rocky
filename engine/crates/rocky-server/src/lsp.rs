@@ -17,8 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rocky_sql::dialect::ParseDialect;
 use salsa::Setter;
 use sqlparser::ast::{self, SetExpr, Statement};
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -3922,21 +3925,15 @@ pub(crate) fn build_contract_quickfix(
 
     // 4. Parse the model SQL and locate a single top-level SELECT with a
     //    non-wildcard projection.
-    let stmts = result
+    let dialect = result
         .project
         .target_dialects
-        .parse_dialect(&model.config.name)
-        .parse(&model.sql)
-        .ok()?;
-    if stmts.len() != 1 {
-        return None;
-    }
-    let Statement::Query(query) = &stmts[0] else {
+        .parse_dialect(&model.config.name);
+    let stmts = dialect.parse(&model.sql).ok()?;
+    let [statement] = stmts.as_slice() else {
         return None;
     };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return None;
-    };
+    let select = top_level_select(statement)?;
     if select.projection.is_empty() {
         return None;
     }
@@ -3949,22 +3946,103 @@ pub(crate) fn build_contract_quickfix(
         return None;
     }
 
-    // 5. Compute the insert position from the end of the last projection
-    //    item's span. Spans are 1-based; LSP `Position` is 0-based.
-    use sqlparser::ast::Spanned;
-    let last_span = select.projection.last()?.span();
-    if last_span.end.line == 0 {
+    // 5. Insert right after the last token of the projection.
+    let (offset, position) = projection_end(&model.sql, dialect)?;
+    let new_text = format!(", {column}");
+
+    // 6. Offer the edit only if the result reads as the same query with one
+    //    more projection item.
+    let mut edited = model.sql.clone();
+    edited.insert_str(offset, &new_text);
+    let mut edited_stmts = dialect.parse(&edited).ok()?;
+    let [Statement::Query(edited_query)] = edited_stmts.as_mut_slice() else {
+        return None;
+    };
+    let SetExpr::Select(edited_select) = edited_query.body.as_mut() else {
+        return None;
+    };
+    let added = edited_select.projection.pop()?;
+    let is_column = matches!(
+        &added,
+        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ident)) if ident.value == column
+    );
+    if !is_column || edited_stmts.first() != Some(statement) {
         return None;
     }
-    let position = Position::new((last_span.end.line - 1) as u32, last_span.end.column as u32);
 
     Some((
         TextEdit {
             range: Range::new(position, position),
-            new_text: format!(", {column}"),
+            new_text,
         },
         title,
     ))
+}
+
+fn top_level_select(statement: &Statement) -> Option<&ast::Select> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        _ => None,
+    }
+}
+
+/// Where the top-level SELECT list of `sql` ends: the byte offset into `sql`
+/// and the LSP position just past its last token. A comment after that token
+/// is not part of the list.
+///
+/// Read from the tokens, because `sqlparser`'s expression spans often stop
+/// short: `COUNT(*)` ends at `COUNT`, `a::INT` at `a`.
+fn projection_end(sql: &str, dialect: ParseDialect) -> Option<(usize, Position)> {
+    let tokens = dialect.tokenize(sql).ok()?;
+    let mut depth = 0usize;
+    let mut in_select = false;
+    let mut last: Option<&TokenWithSpan> = None;
+    for token in &tokens {
+        let keyword = match &token.token {
+            Token::Whitespace(_) | Token::EOF => continue,
+            Token::Word(word) => word.keyword,
+            _ => Keyword::NoKeyword,
+        };
+        match token.token {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if !in_select {
+            in_select = depth == 0 && keyword == Keyword::SELECT;
+            continue;
+        }
+        // `a IS DISTINCT FROM b` has a FROM that does not end the list.
+        let after_distinct = matches!(
+            last.map(|t| &t.token),
+            Some(Token::Word(word)) if word.keyword == Keyword::DISTINCT
+        );
+        let ends_list = depth == 0
+            && (token.token == Token::SemiColon
+                || keyword == Keyword::INTO
+                || (keyword == Keyword::FROM && !after_distinct));
+        if ends_list {
+            break;
+        }
+        last = Some(token);
+    }
+
+    // Token spans are 1-based and count `char`s; LSP positions are 0-based
+    // and count UTF-16 units.
+    let end = last?.span.end;
+    let line = usize::try_from(end.line.checked_sub(1)?).ok()?;
+    let chars = usize::try_from(end.column.checked_sub(1)?).ok()?;
+    let mut lines = sql.split_inclusive('\n');
+    let line_start: usize = lines.by_ref().take(line).map(str::len).sum();
+    let before = lines.next()?.chars().take(chars);
+    let (bytes, units) = before.fold((0, 0), |(bytes, units), c| {
+        (bytes + c.len_utf8(), units + c.len_utf16())
+    });
+    let position = Position::new(u32::try_from(line).ok()?, u32::try_from(units).ok()?);
+    Some((line_start + bytes, position))
 }
 
 // ── AI fallback action payloads ────────────────────────────────────────────
@@ -9584,18 +9662,65 @@ adapter = "db"
         // `SELECT id, name FROM upstream` — projection ends at column 14 (1-based)
         // on line 1. Convert to 0-based for the LSP `Position`.
         assert_eq!(edit.range.start, edit.range.end, "edit must be zero-width");
-        assert_eq!(edit.range.start.line, 0);
-        // Projection ends right after `name`; we don't pin the exact column to
-        // avoid tying the test to sqlparser's whitespace handling — just check
-        // the inserted text would land between `name` and ` FROM`.
-        let line = "SELECT id, name FROM upstream";
-        let insert_at = edit.range.start.character as usize;
-        assert!(insert_at <= line.len(), "insert position within line");
-        let prefix = &line[..insert_at];
-        assert!(
-            prefix.trim_end().ends_with("name"),
-            "edit should append after the last projection item, got prefix `{prefix}`"
+        assert_eq!(
+            apply_edit("SELECT id, name FROM upstream", &edit),
+            "SELECT id, name, email FROM upstream"
         );
+    }
+
+    /// Apply a zero-width edit the way an LSP client does: `character` counts
+    /// UTF-16 units.
+    fn apply_edit(text: &str, edit: &TextEdit) -> String {
+        let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+        let line = &mut lines[edit.range.start.line as usize];
+        let mut units = 0;
+        let offset = line
+            .char_indices()
+            .find(|(_, c)| {
+                let here = units >= edit.range.start.character;
+                units += c.len_utf16() as u32;
+                here
+            })
+            .map_or(line.len(), |(i, _)| i);
+        line.insert_str(offset, &edit.new_text);
+        lines.join("\n")
+    }
+
+    /// The column goes after the whole last item, whatever its shape, and
+    /// `|` marks that place.
+    #[test]
+    fn test_contract_quickfix_inserts_after_the_whole_last_item() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for marked in [
+            "SELECT id, name AS n| FROM upstream",
+            "SELECT id, COUNT(*)| FROM upstream",
+            "SELECT id, COUNT(*) OVER (PARTITION BY id)| FROM upstream",
+            "SELECT CAST(id AS INT)| FROM upstream",
+            "SELECT id::INT| FROM upstream",
+            "SELECT id IS NULL| FROM upstream",
+            "SELECT id IN (1, 2)| FROM upstream",
+            "SELECT TRIM(name)| FROM upstream",
+            "SELECT (id + 1)| FROM upstream",
+            "SELECT id IS DISTINCT FROM 1| FROM upstream",
+            "SELECT id,\n    name|\nFROM upstream",
+            "SELECT id, name| -- keep\nFROM upstream",
+            "SELECT id, name| /* FROM */ FROM upstream",
+            "SELECT id, 'é😀'| FROM upstream",
+            "WITH c AS (SELECT id FROM upstream) SELECT id| FROM c",
+            "SELECT id|",
+        ] {
+            model.sql = marked.replace('|', "");
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &result)
+                .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
+            assert_eq!(
+                apply_edit(&model.sql, &edit),
+                marked.replace('|', ", email")
+            );
+        }
     }
 
     #[test]
