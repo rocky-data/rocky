@@ -128,7 +128,7 @@ export type VolumeVerdict = "in_range" | "below_min" | "above_max" | "not_evalua
 /**
  * The per-model build decision the engine made this run — what the skip-gate and content-addressed reuse machinery actually decided.
  *
- * Reporting-only: this never changes build behavior, it surfaces a decision that today only reaches the run log. Populated on [`RunOutput::model_decisions`] only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; a default run (both off) emits an empty list and the field is omitted.
+ * Reporting-only: this never changes build behavior, it surfaces a decision that otherwise only reaches the run log. See [`RunOutput::model_decisions`] for when one is recorded.
  */
 export type ModelDecision = "build" | "skip" | "reused";
 /**
@@ -240,7 +240,7 @@ export interface RunOutput {
   materializations: MaterializationOutput[];
   metrics?: MetricsSnapshot | null;
   /**
-   * Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Populated only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and omitted) for a default run, which stays byte-identical.
+   * Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Recorded by the `--skip-unchanged` gate, by `[reuse]` and by the column-level skip (`[reuse] column_level`, on by default). Omitted when empty.
    */
   model_decisions?: ModelDecisionOutput[];
   /**

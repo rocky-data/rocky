@@ -2299,6 +2299,7 @@ pub(crate) mod tests {
     ) -> RunRecord {
         let finished = started + chrono::Duration::milliseconds(10_000);
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: started,
             finished_at: finished,
