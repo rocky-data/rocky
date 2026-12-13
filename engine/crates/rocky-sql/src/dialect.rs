@@ -12,8 +12,9 @@
 
 use std::ops::Range;
 
-use sqlparser::ast::{Expr, Statement};
+use sqlparser::ast::{Expr, Statement, Value};
 use sqlparser::dialect::Dialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError};
 
@@ -133,7 +134,7 @@ impl ParseDialect {
     /// The tokens of `sql`. `unescape` is [`Tokenizer::with_unescape`]; an
     /// `E'…'` literal is decoded either way.
     fn tokens(self, sql: &str, unescape: bool) -> Result<Vec<TokenWithSpan>, TokenizerError> {
-        let grammar = Grammar(self);
+        let grammar = Grammar::new(self);
         let tokenize = |sql: &str| {
             Tokenizer::new(&grammar, sql)
                 .with_unescape(unescape)
@@ -206,6 +207,7 @@ impl ParseDialect {
     /// Under [`UnicodeEscapes::AsWritten`], an `E'…'` literal whose value
     /// those two readings disagree on is a [`Value::Placeholder`] holding its
     /// source text (see [`is_as_written_literal`]), so it prints unchanged.
+    /// Such a literal is refused after a `.`.
     ///
     /// # Errors
     ///
@@ -228,27 +230,56 @@ impl ParseDialect {
         sql: &str,
         mut tokens: Vec<TokenWithSpan>,
     ) -> Result<Vec<Statement>, ParserError> {
+        let mut grammar = Grammar::new(self);
         if self.unicode_escapes == UnicodeEscapes::AsWritten {
-            keep_as_written(&Grammar(self), sql, &mut tokens)?;
+            keep_as_written(&mut grammar, sql, &mut tokens)?;
         }
-        parse_tokens(&Grammar(self), tokens)
+        parse_tokens(&grammar, tokens)
     }
 }
 
 /// Make a placeholder of every `E'…'` token that reads differently with `\u`
 /// and `\U` as plain letters. A placeholder prints its text unchanged.
+///
+/// Refused after a `.`: `sqlparser` takes a placeholder there as a column
+/// name (`t.$1`), which would accept SQL that each warehouse refuses.
+///
+/// The filler of `ON OVERFLOW TRUNCATE` is the other case: `sqlparser` takes
+/// a string token there and no placeholder. The token stays, and `grammar`
+/// makes the placeholder when it parses the expression.
 fn keep_as_written(
-    grammar: &Grammar,
+    grammar: &mut Grammar,
     sql: &str,
     tokens: &mut [TokenWithSpan],
 ) -> Result<(), TokenizerError> {
-    for token in tokens {
+    for at in 0..tokens.len() {
+        let token = &tokens[at];
         if !matches!(token.token, Token::EscapedStringLiteral(_)) {
             continue;
         }
-        let source = &sql[byte_range(sql, token)?];
-        if keep_u(grammar, source, token.span.start)? != token.token {
-            token.token = Token::Placeholder(source.to_string());
+        let source = sql[byte_range(sql, token)?].to_string();
+        let start = token.span.start;
+        if keep_u(grammar, &source, start)? == token.token {
+            continue;
+        }
+        let mut before = tokens[..at]
+            .iter()
+            .rev()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, Token::Whitespace(_)));
+        match (before.next(), before.next()) {
+            (Some(Token::Period), _) => {
+                return Err(TokenizerError {
+                    message: format!("the literal {source} cannot follow `.`"),
+                    location: start,
+                });
+            }
+            (Some(Token::Word(last)), Some(Token::Word(first)))
+                if first.keyword == Keyword::OVERFLOW && last.keyword == Keyword::TRUNCATE =>
+            {
+                grammar.kept_fillers.push((start, source));
+            }
+            _ => tokens[at].token = Token::Placeholder(source),
         }
     }
     Ok(())
@@ -368,29 +399,51 @@ fn undouble_quotes(token: &mut Token) {
 /// Private, so no caller can hand it to `sqlparser` and skip
 /// [`ParseDialect::parse`].
 #[derive(Debug)]
-struct Grammar(ParseDialect);
+struct Grammar {
+    rules: ParseDialect,
+    /// The `E'…'` tokens to parse as written: where each starts, and its
+    /// source text. See `keep_as_written`.
+    kept_fillers: Vec<(Location, String)>,
+}
+
+impl Grammar {
+    fn new(rules: ParseDialect) -> Self {
+        Self {
+            rules,
+            kept_fillers: Vec::new(),
+        }
+    }
+}
 
 impl Dialect for Grammar {
     fn supports_nested_comments(&self) -> bool {
-        self.0.nested_comments
+        self.rules.nested_comments
     }
 
     fn supports_string_literal_backslash_escape(&self) -> bool {
-        self.0.backslash_escapes
+        self.rules.backslash_escapes
     }
 
     fn supports_string_escape_constant(&self) -> bool {
-        self.0.escape_string_constants
+        self.rules.escape_string_constants
     }
 
     /// `sqlparser` accepts an `E'…'` token as an expression only under its own
     /// PostgreSQL and generic dialects.
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        matches!(
-            parser.peek_token_ref().token,
-            Token::EscapedStringLiteral(_)
-        )
-        .then(|| parser.parse_value().map(Expr::Value))
+        let token = parser.peek_token_ref();
+        if !matches!(token.token, Token::EscapedStringLiteral(_)) {
+            return None;
+        }
+        let start = token.span.start;
+        match self.kept_fillers.iter().find(|(at, _)| *at == start) {
+            Some((_, source)) => {
+                let span = parser.next_token().span;
+                let value = Value::Placeholder(source.clone()).with_span(span);
+                Some(Ok(Expr::Value(value)))
+            }
+            None => Some(parser.parse_value().map(Expr::Value)),
+        }
     }
 
     fn is_identifier_start(&self, ch: char) -> bool {
@@ -532,7 +585,7 @@ mod tests {
 
     #[test]
     fn test_identifier_rules() {
-        let dialect = Grammar(ParseDialect::UNTARGETED);
+        let dialect = Grammar::new(ParseDialect::UNTARGETED);
         assert!(dialect.is_identifier_start('a'));
         assert!(dialect.is_identifier_start('_'));
         assert!(!dialect.is_identifier_start('1'));

@@ -256,15 +256,19 @@ fn a_literal_two_targets_read_differently_prints_as_written() {
 /// Mutation that must turn this red: type every placeholder as nullable.
 #[test]
 fn a_literal_kept_as_written_is_not_nullable() {
-    let nullable = |dialects: &[OperandDialect]| {
-        let sql = r"select coalesce(E'\u0041', E'\u0041') as v";
-        let result = compile_model(sql, targets(dialects)).unwrap();
-        result.type_check.typed_models["m"][0].nullable
-    };
-    assert_eq!(
-        nullable(&[OperandDialect::DuckDb, OperandDialect::Postgres]),
-        nullable(&[OperandDialect::DuckDb])
-    );
+    // Both spellings of the prefix.
+    for literal in [r"E'\u0041'", r"e'\u0041'"] {
+        let nullable = |dialects: &[OperandDialect]| {
+            let sql = format!("select coalesce({literal}, {literal}) as v");
+            let result = compile_model(&sql, targets(dialects)).unwrap();
+            result.type_check.typed_models["m"][0].nullable
+        };
+        assert_eq!(
+            nullable(&[OperandDialect::DuckDb, OperandDialect::Postgres]),
+            nullable(&[OperandDialect::DuckDb]),
+            "{literal}"
+        );
+    }
 }
 
 /// #3019: the SQL of an inlined ephemeral model is printed again, on the
@@ -295,4 +299,79 @@ fn an_inlined_ephemeral_keeps_the_literal_two_targets_read_differently() {
         .find(|m| m.config.name == "m")
         .unwrap();
     assert!(consumer.sql.contains(r"E'\u0041'"), "{}", consumer.sql);
+}
+
+/// #3031: a literal kept as written does not make `t.E'\u0041'` parse. Each
+/// warehouse refuses it alone. Mutation that must turn this red: in
+/// `keep_as_written`, drop the `Token::Period` arm.
+#[test]
+fn a_kept_literal_after_a_dot_is_refused() {
+    use OperandDialect::{DuckDb, Postgres};
+    for sql in [
+        r"SELECT t.E'\u0041' FROM t",
+        r"SELECT t . /* c */ E'\u0041' FROM t",
+        r"SELECT a.b.E'\u0041' FROM t",
+    ] {
+        for dialects in [&[DuckDb][..], &[Postgres], &[DuckDb, Postgres]] {
+            let dialect = targets(dialects).parse_dialect("m");
+            assert!(dialect.parse(sql).is_err(), "{dialects:?}: {sql}");
+        }
+    }
+}
+
+/// #3031: the filler of `LISTAGG … ON OVERFLOW TRUNCATE` takes a kept literal
+/// and prints it as written. Mutation that must turn this red: in
+/// `keep_as_written`, drop the `OVERFLOW TRUNCATE` arm.
+#[test]
+fn a_listagg_filler_two_targets_read_differently_prints_as_written() {
+    use OperandDialect::{DuckDb, Postgres};
+    for literal in [r"E'\u0041'", r"e'\u0041'"] {
+        let sql = format!(
+            "SELECT LISTAGG(a, ',' ON OVERFLOW /* c */ TRUNCATE {literal} WITH COUNT) FROM t"
+        );
+        let dialect = targets(&[DuckDb, Postgres]).parse_dialect("m");
+        let statements = dialect.parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(statements[0].to_string(), sql.replace("/* c */ ", ""));
+    }
+}
+
+/// #3031: a kept literal is a string constant in a time window bound too.
+/// Mutation that must turn this red: in `typecheck::is_constant`, make every
+/// placeholder not constant.
+#[test]
+fn a_kept_literal_is_a_constant_in_a_window_bound() {
+    use OperandDialect::{DuckDb, Postgres};
+    let codes = |dialects: &[OperandDialect]| {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "t", "select cast('2026-01-01' as date) as day");
+        write_model(
+            dir.path(),
+            "m",
+            r"select day from t where coalesce(day, E'\u0041') >= @start_date and day < @end_date",
+        );
+        let sidecar = dir.path().join("m.toml");
+        let config = std::fs::read_to_string(&sidecar).unwrap();
+        std::fs::write(
+            &sidecar,
+            format!(
+                "{config}\n[strategy]\ntype = \"time_interval\"\ntime_column = \"day\"\ngranularity = \"day\"\n"
+            ),
+        )
+        .unwrap();
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            target_dialects: targets(dialects),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut codes: Vec<String> = result
+            .diagnostics
+            .iter()
+            .filter(|d| &*d.model == "m")
+            .map(|d| d.code.to_string())
+            .collect();
+        codes.sort();
+        codes
+    };
+    assert_eq!(codes(&[DuckDb, Postgres]), codes(&[DuckDb]));
 }
