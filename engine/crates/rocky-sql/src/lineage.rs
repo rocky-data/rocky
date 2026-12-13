@@ -4648,8 +4648,14 @@ mod tests {
         #[test]
         fn an_aliased_relation_is_not_named_by_its_name() {
             const CTE: &str = "WITH \"Orders\" AS (SELECT n AS id FROM u) ";
-            // (select list, relations, origin on PostgreSQL, origin on DuckDB)
-            let shapes: [(&str, [&str; 2], Option<&str>, Option<&str>); 7] = [
+            /// (select list, relations, origin on PostgreSQL, origin on DuckDB)
+            type Shape = (
+                &'static str,
+                [&'static str; 2],
+                Option<&'static str>,
+                Option<&'static str>,
+            );
+            let shapes: [Shape; 7] = [
                 (
                     "\"Orders\".id",
                     ["orders AS o", "\"Orders\""],
