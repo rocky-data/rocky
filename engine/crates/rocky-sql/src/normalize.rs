@@ -85,12 +85,12 @@ mod tests {
     }
 
     /// `sqlparser` decodes an `E'…'` string whatever it is told, so it would
-    /// print `E'A'` as `E'A'`, which DuckDB does not read as the same
+    /// print `E'\u0041'` as `E'A'`, which DuckDB does not read as the same
     /// text. Such SQL must have no form at all.
     #[test]
     fn an_escape_string_constant_never_normalizes() {
         for sql in [
-            r"SELECT E'A' AS v FROM t",
+            r"SELECT E'\u0041' AS v FROM t",
             "SELECT E'A' AS v FROM t",
             "SELECT a FROM t WHERE a = e'x'",
         ] {
