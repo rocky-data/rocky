@@ -1500,6 +1500,24 @@ mod tests {
         assert!(codes.is_empty(), "{codes:?}");
     }
 
+    /// #2696: on Snowflake `"orders"` past `WITH orders` is the CTE or model
+    /// `orders`, by a session setting. The model's `status` is STRING and
+    /// the CTE's a number: neither type is claimed, so `SUM` is not refused.
+    /// The read bindings list the read as the `WITH` name, so every walker
+    /// that asks about it gets an answer.
+    #[test]
+    fn an_unsure_read_of_a_model_name_is_not_refused() {
+        let orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
+        let reader = "WITH orders AS (SELECT 1 AS status) \
+                      SELECT SUM(status) AS s FROM \"orders\"";
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::Snowflake).into());
+        assert!(codes.is_empty(), "{codes:?}");
+        // DuckDB: the CTE, also with no diagnostic.
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::DuckDb).into());
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
     /// #2696: the same read on three warehouses. The table's `status` is
     /// STRING and the CTE's is a number, so `SUM` is refused only where the
     /// read is the table. PostgreSQL reads the table. On Snowflake a setting
