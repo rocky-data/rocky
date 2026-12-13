@@ -1,8 +1,8 @@
 {
   "run_id": "golden-run",
   "model_name": "stg_orders",
-  "input_hash": "77aedfd5f8526d137dc96848ab965ab8c8331d40f0e0b99aaf2c98c214331607",
-  "skip_hash": "0673ee2ed63e176def0f219ca59cbc619ee5978ce6bd2e8238bd6fafa8c36a81",
+  "input_hash": "6a4bc9bd0ac9f34cd4626bdafb0c9d7b3e3ee642a0ca20ff08a4bd35cf7c7f9b",
+  "skip_hash": "8387b1b750a66296a63ae3100199c41a5b5d8c095646a96ea3fb18a59b31ed96",
   "model_ir_canonical_json": "{\"governance\":{\"auto_create_catalogs\":false,\"auto_create_schemas\":false,\"permissions_file\":null},\"lineage_edges\":[],\"materialization\":{\"partition_columns\":[],\"storage_prefix\":\"s3://bucket/tgt/raw/stg_orders\",\"strategy\":\"ContentAddressed\"},\"name\":\"stg_orders\",\"sources\":[{\"catalog\":\"tgt\",\"schema\":\"raw\",\"table\":\"raw_orders\"}],\"sql\":\"SELECT order_id, customer_id FROM tgt.raw.raw_orders WHERE order_id > 0\",\"target\":{\"catalog\":\"tgt\",\"schema\":\"raw\",\"table\":\"stg_orders\"},\"typed_columns\":[{\"data_type\":\"Int64\",\"name\":\"order_id\",\"nullable\":false},{\"data_type\":\"Int64\",\"name\":\"customer_id\",\"nullable\":true}]}",
   "upstreams": [
     {

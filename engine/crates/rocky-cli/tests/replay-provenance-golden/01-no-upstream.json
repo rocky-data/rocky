@@ -1,8 +1,8 @@
 {
   "run_id": "golden-run",
   "model_name": "seed_events",
-  "input_hash": "3311e41d0eb343dd7526acdaf41837c6b6fcb9afa9373a3dccbd52801e66d125",
-  "skip_hash": "1fe8c16a02ee240be7398175adc5f3fdd61b77177dd3e76c553a453e447ac8a2",
+  "input_hash": "3e5a9565d4c0500008851f176495230b04f6c403d4234d41e643803274cc3450",
+  "skip_hash": "1f391c8242301c801b1e6837eb36478ee249efad867f0fb5d948f9126e77d86e",
   "model_ir_canonical_json": "{\"governance\":{\"auto_create_catalogs\":false,\"auto_create_schemas\":false,\"permissions_file\":null},\"lineage_edges\":[],\"materialization\":{\"partition_columns\":[],\"storage_prefix\":\"s3://bucket/tgt/raw/seed_events\",\"strategy\":\"ContentAddressed\"},\"name\":\"seed_events\",\"sql\":\"SELECT i AS id, i % 3 AS bucket FROM generate_series(1, 10) AS t(i)\",\"target\":{\"catalog\":\"tgt\",\"schema\":\"raw\",\"table\":\"seed_events\"},\"typed_columns\":[{\"data_type\":\"Int64\",\"name\":\"id\",\"nullable\":false},{\"data_type\":\"Int64\",\"name\":\"bucket\",\"nullable\":false}]}",
   "upstreams": [],
   "output_blake3": [
