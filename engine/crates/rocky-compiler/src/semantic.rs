@@ -1653,6 +1653,44 @@ mod tests {
         assert!(b_col_names.contains(&"email"));
     }
 
+    /// #2696: on Snowflake `orders` past `WITH "Orders"` is the CTE or the
+    /// source table `orders`, by a session setting. A star over it expands
+    /// neither one's columns.
+    #[test]
+    fn a_star_over_an_unsure_read_expands_neither_relation() {
+        use crate::operand_check::{OperandDialect, TargetDialects};
+        let models = vec![make_model(
+            "reader",
+            "WITH \"Orders\" AS (SELECT 1 AS cte_col) SELECT * FROM orders",
+        )];
+        let source_schemas = HashMap::from([(
+            "orders".to_string(),
+            vec![ColumnInfo {
+                name: "source_col".to_string(),
+                data_type: "STRING".to_string(),
+                nullable: true,
+            }],
+        )]);
+        let columns_on = |dialect: OperandDialect| {
+            let project = Project::from_models_for_targets(
+                models.clone(),
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(Some(dialect).into()),
+            )
+            .unwrap();
+            let graph = build_semantic_graph(&project, &source_schemas).unwrap();
+            let schema = graph.model_schema("reader").unwrap();
+            let names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+            (names, schema.star_columns_complete)
+        };
+        assert_eq!(columns_on(OperandDialect::Snowflake), (Vec::new(), false));
+        // DuckDB reads the CTE.
+        assert_eq!(
+            columns_on(OperandDialect::DuckDb).0,
+            vec!["cte_col".to_string()]
+        );
+    }
+
     /// A star does not take a model's columns when no DAG edge reaches it
     /// (#1631), and `source_schemas` answers instead.
     ///
