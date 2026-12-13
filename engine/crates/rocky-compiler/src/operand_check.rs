@@ -474,7 +474,11 @@ impl OperandTarget {
         dialects
             .iter()
             .map(|d| crate::with_names::rules_of(*d))
-            .chain(unruled.iter().map(|a| crate::with_names::rules_of_unruled(a)))
+            .chain(
+                unruled
+                    .iter()
+                    .map(|a| crate::with_names::rules_of_unruled(a)),
+            )
             .reduce(NameRules::union)
             // A target list that names no warehouse says nothing.
             .unwrap_or(NameRules::ANY)
@@ -774,7 +778,8 @@ fn walk_query<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     ctx: &mut Ctx<'_>,
 ) {
-    let mut ctes: WithNames<Vec<TypedColumn>> = WithNames::new(ctx.target.parse_dialect().with_names);
+    let mut ctes: WithNames<Vec<TypedColumn>> =
+        WithNames::new(ctx.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let cte_lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
@@ -1474,7 +1479,10 @@ mod tests {
 
     /// #2696: ClickHouse compares names as spelled, so `orders` is not the
     /// `WITH` name `Orders`, also when a model has that name. The read
-    /// bindings still say `WITH` name there, so the read has no type.
+    /// reaches the table `orders` (model `orders` writes `orders_v2`), whose
+    /// `status` is STRING. Rocky has no cast table for ClickHouse, so `SUM`
+    /// over it is a warning. Before, the read bindings called it the `WITH`
+    /// name, and the read had no type.
     #[test]
     fn a_with_name_in_another_case_is_a_miss_on_clickhouse() {
         let clickhouse = OperandTarget::Targets {
@@ -1484,7 +1492,11 @@ mod tests {
         let mut orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
         orders.config.target.table = "orders_v2".to_string();
         let reader = "WITH Orders AS (SELECT 1 AS status) SELECT SUM(status) AS s FROM orders";
-        let codes = codes_on(vec![orders, model("reader", reader)], "orders", &clickhouse);
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "orders", &clickhouse);
+        assert_eq!(codes, vec!["W042".to_string()]);
+        // On DuckDB the read is the CTE, whose `status` is a number.
+        let codes = codes_on(models(), "orders", &Some(OperandDialect::DuckDb).into());
         assert!(codes.is_empty(), "{codes:?}");
     }
 

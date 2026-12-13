@@ -28,7 +28,8 @@
 //!
 //! Precedence (#1629): candidate edges are decided in passes, strongest
 //! evidence first — every model's exact reads, then the catalog fallback,
-//! then bare-name guesses (`Evidence`). The cycle guard can therefore only
+//! then bare-name guesses, then reads that may be a `WITH` name (`Evidence`).
+//! The cycle guard can therefore only
 //! ever skip a LATER, weaker edge: a guess never displaces an exact edge, and
 //! that does not depend on the order model names sort in.
 
@@ -172,11 +173,24 @@ enum Evidence {
     /// A bare read that matches a producer's table component alone — a
     /// search-path guess.
     Bare,
+    /// A bare read that is a `WITH` name on some of the warehouses the model
+    /// can meet and a table on the others (#2696), matched like [`Self::Bare`].
+    /// Weaker than a bare read: the query may not read the table at all.
+    ///
+    /// The compile-time resolver derives no edge for such a read, so this
+    /// tier alone orders the reader after the table's producer.
+    Unsure,
 }
 
 impl Evidence {
     /// The order the passes run in: strongest first.
-    const STRONGEST_FIRST: [Self; 4] = [Self::Exact3, Self::Exact2, Self::Fallback, Self::Bare];
+    const STRONGEST_FIRST: [Self; 5] = [
+        Self::Exact3,
+        Self::Exact2,
+        Self::Fallback,
+        Self::Bare,
+        Self::Unsure,
+    ];
 }
 
 /// The derivation result. `edges` are `(consumer, producer)` pairs —
@@ -207,6 +221,9 @@ pub struct DerivedPhysicalEdges {
     /// each model reads the other's catalogless table by a catalog-qualified
     /// name. Both are inferences, so neither direction is derived.
     pub ambiguous_fallback_pairs: Vec<(String, String)>,
+    /// The same contradiction between two reads that may each be a `WITH`
+    /// name ([`Evidence::Unsure`], #2696). Neither direction is derived.
+    pub ambiguous_unsure_pairs: Vec<(String, String)>,
     /// Three-part reads whose exact lookup missed and that Rocky could not
     /// bind to one catalogless producer, so no edge was derived for them —
     /// the ordering is exactly what it was before the fallback existed.
@@ -479,14 +496,24 @@ pub fn derive_physical_edges(
     // parser lists twice is reported once.
     let mut reported_unbound: HashSet<(String, String)> = HashSet::new();
     for m in models {
-        let refs = match rocky_sql::lineage::referenced_tables_with(m.sql, m.parse_dialect) {
-            Ok(refs) => refs,
+        let reads = match rocky_sql::lineage::table_reads_with(m.sql, m.parse_dialect) {
+            Ok(reads) => reads,
             Err(_) => {
                 out.unparsed.push(m.name.to_string());
                 continue;
             }
         };
-        for r in refs {
+        // A read that may be a `WITH` name is one name, never split: a dot
+        // inside its quotes is part of it. It may read the table a producer
+        // writes, so it orders like a bare read, one tier below (#2696).
+        for read in &reads.unsure {
+            for p in by_table.get(&fold_identifier(read)).into_iter().flatten() {
+                if *p != m.name {
+                    candidates.insert((Evidence::Unsure, m.name.to_string(), p.to_string()));
+                }
+            }
+        }
+        for r in reads.tables {
             let parts: Vec<String> = r.split('.').map(fold_identifier).collect();
             let (evidence, producers): (Evidence, Vec<&str>) = match parts.as_slice() {
                 [catalog, schema, table] => {
@@ -651,10 +678,16 @@ pub fn derive_physical_edges(
                             out.ambiguous_fallback_pairs.push((consumer, producer));
                             continue 'fixpoint;
                         }
+                        Evidence::Unsure if contradicts => {
+                            ambiguous.insert((consumer.clone(), producer.clone()));
+                            out.ambiguous_unsure_pairs.push((consumer, producer));
+                            continue 'fixpoint;
+                        }
                         Evidence::Exact3
                         | Evidence::Exact2
                         | Evidence::Fallback
-                        | Evidence::Bare => {}
+                        | Evidence::Bare
+                        | Evidence::Unsure => {}
                     }
                     out.skipped_cycle_edges.push((consumer, producer));
                     continue;
@@ -707,6 +740,14 @@ pub fn derivation_warnings(derived: &DerivedPhysicalEdges) -> Vec<String> {
             "models '{a}' and '{b}' each read the other's catalogless table by a \
              catalog-qualified name — both matches are inferences and contradict, so neither \
              ordering was derived; declare depends_on to state the real direction"
+        ));
+    }
+    for (a, b) in &derived.ambiguous_unsure_pairs {
+        w.push(format!(
+            "models '{a}' and '{b}' each read a name that is the other's table on some \
+             warehouses or settings and a WITH name of their own on others — the reads \
+             contradict, so neither ordering was derived; declare depends_on to state the \
+             real direction, or rename the WITH name"
         ));
     }
     for read in &derived.unbound_reads {
@@ -1524,5 +1565,158 @@ mod tests {
             d.skipped_cycle_edges,
             vec![("a_reader".to_string(), "z_exact".to_string())]
         );
+    }
+
+    /// #2696: a read that is a `WITH` name on some warehouses and a table on
+    /// the others.
+    mod unsure_reads {
+        use super::*;
+        use rocky_sql::with_names::{NameRule, NameRules};
+
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+
+        fn on_snowflake<'a>(name: &'a str, table: &'a str, sql: &'a str) -> PhysicalEdgeModel<'a> {
+            m(name, "db", "main", table, sql).with_parse_dialect(SNOWFLAKE)
+        }
+
+        fn pair(a: &str, b: &str) -> (String, String) {
+            (a.to_string(), b.to_string())
+        }
+
+        /// Before #2696 the quoted read never matched the `WITH` name, so it
+        /// ordered the reader after `orders`. It may still read that table:
+        /// the edge stays.
+        #[test]
+        fn an_unsure_read_orders_the_reader_after_the_producer() {
+            let models = [
+                on_snowflake("orders", "orders", "SELECT 1 AS id"),
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("mart", "orders")]);
+            assert!(derivation_warnings(&d).is_empty(), "{d:?}");
+        }
+
+        /// On DuckDB the same read is the CTE: no edge.
+        #[test]
+        fn a_sure_cte_read_derives_no_edge() {
+            let models = [
+                m("orders", "db", "main", "orders", "SELECT 1 AS id"),
+                m(
+                    "mart",
+                    "db",
+                    "main",
+                    "mart",
+                    "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert!(d.edges.is_empty(), "{d:?}");
+        }
+
+        /// Several models write the table: the reader follows each.
+        #[test]
+        fn an_unsure_read_follows_every_producer_of_the_table() {
+            let mut other = on_snowflake("orders_b", "orders", "SELECT 1 AS id");
+            other.schema = "other";
+            let models = [
+                on_snowflake("orders_a", "orders", "SELECT 1 AS id"),
+                other,
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(
+                d.edges,
+                vec![pair("mart", "orders_a"), pair("mart", "orders_b")]
+            );
+        }
+
+        /// Two unsure reads of each other: neither edge, and a warning of
+        /// its own.
+        #[test]
+        fn mutual_unsure_reads_derive_nothing_and_are_surfaced() {
+            let models = [
+                on_snowflake(
+                    "alpha",
+                    "t_alpha",
+                    "WITH t_beta AS (SELECT 1 AS x) SELECT x FROM \"t_beta\"",
+                ),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert!(d.edges.is_empty(), "{d:?}");
+            assert!(d.skipped_cycle_edges.is_empty(), "{d:?}");
+            assert!(d.ambiguous_bare_pairs.is_empty(), "{d:?}");
+            assert_eq!(d.ambiguous_unsure_pairs.len(), 1, "{d:?}");
+            let warnings = derivation_warnings(&d);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("WITH name"), "{warnings:?}");
+        }
+
+        /// A bare read outranks an unsure one: its edge stands and the unsure
+        /// closer is skipped.
+        #[test]
+        fn a_bare_read_outranks_a_contradicting_unsure_read() {
+            let models = [
+                on_snowflake("alpha", "t_alpha", "SELECT x FROM t_beta"),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("alpha", "beta")]);
+            assert_eq!(d.skipped_cycle_edges, vec![pair("beta", "alpha")]);
+            assert!(d.ambiguous_unsure_pairs.is_empty(), "{d:?}");
+        }
+
+        /// A compile edge outranks it too, whatever the names sort like.
+        #[test]
+        fn an_existing_edge_outranks_an_unsure_read() {
+            let models = [
+                on_snowflake("alpha", "t_alpha", "SELECT 1 AS x"),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[pair("alpha", "beta")]);
+            assert!(d.edges.is_empty(), "{d:?}");
+            assert_eq!(d.skipped_cycle_edges, vec![pair("beta", "alpha")]);
+        }
+
+        /// A quoted name with a dot in it is one name: it is not split into
+        /// `schema.table`.
+        #[test]
+        fn an_unsure_read_is_never_split_at_a_dot() {
+            let models = [
+                on_snowflake("dotted", "a.b", "SELECT 1 AS id"),
+                on_snowflake("b", "b", "SELECT 1 AS id"),
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH \"a.B\" AS (SELECT 1 AS id) SELECT id FROM \"a.b\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("mart", "dotted")], "{d:?}");
+        }
     }
 }

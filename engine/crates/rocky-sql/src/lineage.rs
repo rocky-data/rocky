@@ -784,7 +784,27 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
 }
 
 /// [`referenced_tables`], reading comments and strings as `dialect` does.
+///
+/// A read that may be a `WITH` name or a table, depending on the warehouse
+/// ([`TableBinding::Unsure`], #2696), is not listed: see [`table_reads_with`].
 pub fn referenced_tables_with(sql: &str, dialect: ParseDialect) -> Result<Vec<String>, String> {
+    table_reads_with(sql, dialect).map(|reads| reads.tables)
+}
+
+/// The relations one query reads, as [`table_reads_with`] returns them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReads {
+    /// What [`referenced_tables_with`] returns.
+    pub tables: Vec<String>,
+    /// [`LineageResult::unsure_sources`]: one-part names that are a table on
+    /// some of the warehouses the query can meet and a `WITH` name on the
+    /// others. Lower-cased, sorted and without repeats.
+    pub unsure: Vec<String>,
+}
+
+/// [`referenced_tables_with`], and the reads it leaves out because they may
+/// be a `WITH` name (#2696).
+pub fn table_reads_with(sql: &str, dialect: ParseDialect) -> Result<TableReads, String> {
     let result = extract_lineage_with(sql, dialect)?;
     let mut names: Vec<String> = result
         .source_tables
@@ -796,7 +816,10 @@ pub fn referenced_tables_with(sql: &str, dialect: ParseDialect) -> Result<Vec<St
         .collect();
     names.sort();
     names.dedup();
-    Ok(names)
+    Ok(TableReads {
+        tables: names,
+        unsure: result.unsure_sources,
+    })
 }
 
 /// Extracts column-level lineage from a SQL SELECT statement.
@@ -4357,5 +4380,199 @@ mod tests {
             kinds("SELECT CAST(x AS VARCHAR) AS s", "COUNT(s)"),
             vec![TransformKind::Aggregation("COUNT".into())]
         );
+    }
+
+    /// #2696: how each warehouse binds a read to a `WITH` name that differs
+    /// in case or quotes.
+    mod with_name_rules {
+        use super::*;
+        use crate::with_names::{NameRule, NameRules};
+
+        /// DuckDB, and SQL whose warehouse is not known.
+        const DUCKDB: ParseDialect = ParseDialect::UNTARGETED;
+        /// Unquoted names fold to upper case, unless the session ignores
+        /// the case of quoted names (`QUOTED_IDENTIFIERS_IGNORE_CASE`).
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        const POSTGRES: ParseDialect = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedLower),
+            ..ParseDialect::UNTARGETED
+        };
+
+        fn lineage(sql: &str, dialect: ParseDialect) -> LineageResult {
+            extract_lineage_with(sql, dialect).unwrap()
+        }
+
+        fn reads(sql: &str, dialect: ParseDialect) -> TableReads {
+            table_reads_with(sql, dialect).unwrap()
+        }
+
+        fn names(list: &[&str]) -> Vec<String> {
+            list.iter().map(ToString::to_string).collect()
+        }
+
+        /// The quoted and unquoted spellings, both ways round. DuckDB reads
+        /// the CTE in all four (checked against DuckDB 1.x itself).
+        const SPELLINGS: [(&str, &str); 4] = [
+            ("orders", "\"orders\""),
+            ("orders", "\"ORDERS\""),
+            ("\"Orders\"", "orders"),
+            ("\"orders\"", "ORDERS"),
+        ];
+
+        fn query(cte: &str, read: &str) -> String {
+            format!("WITH {cte} AS (SELECT n AS id FROM u) SELECT id FROM {read}")
+        }
+
+        #[test]
+        fn duckdb_reads_the_cte_whatever_the_case_or_quotes() {
+            for (cte, read) in SPELLINGS {
+                let sql = query(cte, read);
+                let r = lineage(&sql, DUCKDB);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Cte, "{sql}");
+                assert_eq!(r.columns[0].source_table.as_deref(), Some("u"), "{sql}");
+                let found = reads(&sql, DUCKDB);
+                assert_eq!(found.tables, names(&["u"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+            }
+        }
+
+        /// Before #2696 a quoted read never matched a `WITH` name. On
+        /// DuckDB `"orders"` is the CTE, so it is no read of a table.
+        #[test]
+        fn a_quoted_read_of_a_cte_resolves() {
+            let sql = query("\"orders\"", "\"orders\"");
+            for dialect in [DUCKDB, SNOWFLAKE, POSTGRES] {
+                let r = lineage(&sql, dialect);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+                assert_eq!(r.columns[0].source_table.as_deref(), Some("u"));
+            }
+        }
+
+        /// On Snowflake each pair is the CTE or the table, depending on a
+        /// session setting: neither one's columns are known.
+        #[test]
+        fn snowflake_cannot_tell_a_case_or_quote_difference() {
+            for (cte, read) in [SPELLINGS[0], SPELLINGS[2]] {
+                let sql = query(cte, read);
+                let r = lineage(&sql, SNOWFLAKE);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Unsure, "{sql}");
+                assert_eq!(r.columns[0].source_table, None, "{sql}");
+                assert!(r.column_origins.iter().all(Option::is_none), "{sql}");
+                let found = reads(&sql, SNOWFLAKE);
+                assert_eq!(found.tables, vec!["u".to_string()], "{sql}");
+                assert_eq!(found.unsure, vec![read.to_lowercase()], "{sql}");
+            }
+            // One name under both readings: an unquoted name folds to the
+            // quoted upper-case one, and unquoted names fold alike.
+            for (cte, read) in [SPELLINGS[1], ("orders", "ORDERS"), ("\"O\"", "o")] {
+                let sql = query(cte, read);
+                assert_eq!(
+                    lineage(&sql, SNOWFLAKE).source_tables[0].binding,
+                    TableBinding::Cte,
+                    "{sql}"
+                );
+            }
+        }
+
+        /// `"orders"` is folded to `ORDERS` unquoted only: under the default
+        /// setting a quoted lower-case CTE and an unquoted read differ.
+        #[test]
+        fn snowflake_unquoted_read_of_a_quoted_lower_case_cte_is_unsure() {
+            let sql = query("\"orders\"", "ORDERS");
+            assert_eq!(
+                lineage(&sql, SNOWFLAKE).source_tables[0].binding,
+                TableBinding::Unsure
+            );
+        }
+
+        /// PostgreSQL keeps a quoted name's case: `"Orders"` is not `orders`.
+        #[test]
+        fn postgres_reads_the_table_past_a_quoted_cte_of_another_case() {
+            let sql = query("\"Orders\"", "orders");
+            let r = lineage(&sql, POSTGRES);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Physical);
+            let found = reads(&sql, POSTGRES);
+            assert_eq!(found.tables, names(&["orders", "u"]));
+            assert!(found.unsure.is_empty());
+            // An unquoted CTE and a quoted lower-case read are one name.
+            let sql = query("orders", "\"orders\"");
+            assert_eq!(
+                lineage(&sql, POSTGRES).source_tables[0].binding,
+                TableBinding::Cte
+            );
+        }
+
+        /// A star over an unsure read claims no column of either relation.
+        #[test]
+        fn a_star_over_an_unsure_read_is_unknown() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) SELECT * FROM orders";
+            let r = lineage(sql, SNOWFLAKE);
+            assert!(r.has_star);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Unsure);
+            assert!(r.source_tables[0].cte_columns.is_empty());
+            assert!(r.source_tables[0].derived_sources.is_empty());
+            // Through a second CTE: its star is not modelled either.
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u), b AS (SELECT * FROM orders) \
+                       SELECT * FROM b";
+            let r = lineage(sql, SNOWFLAKE);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+            assert!(r.source_tables[0].star_modifiers.unmodelled);
+            assert_eq!(reads(sql, SNOWFLAKE).unsure, names(&["orders"]));
+        }
+
+        /// An unsure read is listed at any depth, and never as a table.
+        #[test]
+        fn unsure_reads_are_listed_at_every_depth() {
+            let cases = [
+                // Expression sub-query.
+                "SELECT id FROM t WHERE id IN \
+                 (WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM o)",
+                // Derived table.
+                "SELECT id FROM (WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM o) AS d, t",
+                // Parenthesised join.
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT t.id FROM (t JOIN o ON t.id = o.id)",
+                // Inside another CTE's body.
+                "WITH \"o\" AS (SELECT 1 AS id), b AS (SELECT id FROM o) \
+                 SELECT b.id FROM b, t",
+                // `TABLE o` in a set operation (#2771).
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM t UNION ALL TABLE o",
+                // A second branch of a set operation.
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM t UNION ALL SELECT id FROM o",
+            ];
+            for sql in cases {
+                let found = reads(sql, SNOWFLAKE);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert_eq!(found.unsure, names(&["o"]), "{sql}");
+                // DuckDB: the CTE, read by nobody outside the query.
+                let found = reads(sql, DUCKDB);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+                // PostgreSQL: `o` folds to `"o"`, the CTE.
+                let found = reads(sql, POSTGRES);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+                // PostgreSQL past `"O"`: the table `o`.
+                let sql = sql.replace("\"o\"", "\"O\"");
+                let found = reads(&sql, POSTGRES);
+                assert_eq!(found.tables, names(&["o", "t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+            }
+        }
+
+        /// A qualifier loses its quotes, so with both `"Orders"` (the CTE)
+        /// and `orders` (a table, on PostgreSQL) in `FROM` it names neither
+        /// for sure.
+        #[test]
+        fn a_qualifier_that_can_name_two_relations_is_unknown() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) \
+                       SELECT orders.id FROM \"Orders\" CROSS JOIN orders";
+            let r = lineage(sql, POSTGRES);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+            assert_eq!(r.source_tables[1].binding, TableBinding::Physical);
+            assert_eq!(r.columns[0].source_table, None, "{:?}", r.columns);
+        }
     }
 }

@@ -624,6 +624,11 @@ fn extract_deps_from_lineage(
         // that does not exist (#1892).
         match table_ref.binding {
             lineage::TableBinding::Cte => None,
+            // A `WITH` name on some warehouses, a table on others (#2696).
+            // No compile edge: compile edges are seeded before the physical
+            // ones and outrank an exact read, so a guess here could reverse a
+            // true order. `physical_edges` orders it in its weakest tier.
+            lineage::TableBinding::Unsure => None,
             lineage::TableBinding::Physical => Some(&table_ref.name),
         }
     });
