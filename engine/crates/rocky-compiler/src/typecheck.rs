@@ -7307,6 +7307,33 @@ mod tests {
         result.typed_models[model][0].data_type.clone()
     }
 
+    /// #2696: the read bindings list a read that may be the `WITH` name as
+    /// the `WITH` name, so a walker that asks about it gets an unknown type,
+    /// never `Unlisted` (a `debug_assert`).
+    #[test]
+    fn the_read_bindings_list_an_unsure_read_as_local() {
+        use crate::semantic::NamedRead;
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model(
+                "m",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+        ];
+        let read_on = |dialect: OperandDialect| {
+            let project = Project::from_models_for_targets(
+                models.clone(),
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(Some(dialect).into()),
+            )
+            .unwrap();
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            graph.model_schema("m").unwrap().named_read("orders")
+        };
+        assert_eq!(read_on(OperandDialect::Snowflake), NamedRead::Local);
+        assert_eq!(read_on(OperandDialect::DuckDb), NamedRead::Local);
+    }
+
     /// #2696: a plain column passes its type through lineage, not through
     /// type inference. Through a read that may be the `WITH` name or the
     /// table, it takes neither one's type.
