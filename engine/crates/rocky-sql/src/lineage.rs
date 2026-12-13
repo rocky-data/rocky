@@ -764,6 +764,21 @@ impl TableReference {
             && crate::with_names::unquoted(&self.name)
                 .is_some_and(|own| own.eq_ignore_ascii_case(name))
     }
+
+    /// Whether a column qualifier `qualifier`, which has lost its quotes, may
+    /// name this relation by its name: the whole name, a `WITH` name without
+    /// its quotes, or the last part of a table's name (`main.orders` is
+    /// `orders`). It ignores case, so it can say yes to two relations; the
+    /// caller treats that as unknown.
+    fn may_be_named(&self, qualifier: &str) -> bool {
+        self.name.eq_ignore_ascii_case(qualifier)
+            || self.is_local_named(qualifier)
+            || (self.binding == TableBinding::Physical
+                && self.name.rsplit('.').next().is_some_and(|last| {
+                    crate::with_names::unquoted(last)
+                        .is_some_and(|last| last.eq_ignore_ascii_case(qualifier))
+                }))
+    }
 }
 
 /// Extracts the names of tables referenced in FROM/JOIN clauses.
@@ -1280,22 +1295,41 @@ fn read_through_cte(
     source_tables: &[TableReference],
     ctes: &CteScope,
 ) -> CteRead {
-    let relation = match find_relation(table, source_tables) {
+    // An aliased relation is named by its alias only: in `orders AS o`, the
+    // qualifier `orders` cannot name it.
+    let by_alias = source_tables.iter().find(|t| {
+        t.alias
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(table))
+    });
+    let relation = match by_alias {
         Some(relation) => relation,
-        None => match source_tables.iter().find(|t| t.is_local_named(table)) {
-            Some(relation) => relation,
-            None => return CteRead::NotCte,
-        },
+        None => {
+            let named: Vec<&TableReference> = source_tables
+                .iter()
+                .filter(|t| t.alias.is_none() && t.may_be_named(table))
+                .collect();
+            match named.as_slice() {
+                [only] => only,
+                // `FROM "Orders" JOIN orders`: the qualifier has lost its
+                // quotes, so it cannot say which of the two it names.
+                [_, _, ..] if named.iter().any(|t| t.binding != TableBinding::Physical) => {
+                    return CteRead::Unknown;
+                }
+                [_, _, ..] => return CteRead::NotCte,
+                // Not valid SQL: the only relation of that name has an
+                // alias. Read it as before, so a CTE name never stays on
+                // an entry.
+                [] => match source_tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table))
+                {
+                    Some(relation) => relation,
+                    None => return CteRead::NotCte,
+                },
+            }
+        }
     };
-    // `FROM "Orders" JOIN orders`: the qualifier has lost its quotes, so it
-    // cannot say which of the two it names.
-    if relation.alias.is_none()
-        && source_tables
-            .iter()
-            .any(|t| !std::ptr::eq(t, relation) && t.is_local_named(table))
-    {
-        return CteRead::Unknown;
-    }
     match relation.binding {
         TableBinding::Physical => CteRead::NotCte,
         TableBinding::Unsure => CteRead::Unknown,
@@ -1321,7 +1355,10 @@ fn resolve_row_selection(
         return vec![rs];
     };
     match read_through_cte(&table, &rs.source_column, source_tables, ctes) {
-        CteRead::NotCte => vec![rs],
+        CteRead::NotCte => vec![RowSelectionLineage {
+            source_table: Some(renamed_qualifier(table, source_tables)),
+            ..rs
+        }],
         CteRead::Origins(origins) => origins
             .into_iter()
             .map(|(t, c, _)| RowSelectionLineage {
@@ -1365,8 +1402,13 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
                         col.source_column.clone(),
                         col.transform.clone(),
                     )),
-                    None => Some((table, col.source_column.clone(), col.transform.clone())),
+                    None => Some((
+                        renamed_qualifier(table.clone(), &result.source_tables),
+                        col.source_column.clone(),
+                        col.transform.clone(),
+                    )),
                 };
+                col.source_table = Some(renamed_qualifier(table, &result.source_tables));
                 columns.push(col);
                 origins.push(origin);
             }
@@ -1625,7 +1667,7 @@ fn extract_order_limit(
     if kinds.is_empty() {
         return Vec::new();
     }
-    let alias_map = build_alias_map(source_tables);
+    let alias_map = early_alias_map(source_tables);
     let projection = projection_exprs(&select.projection);
     let mut out: Vec<RowSelectionLineage> = Vec::new();
     for key in keys {
@@ -1678,7 +1720,7 @@ fn extract_set_expr_lineage(
             {
                 nested.push(&t.name, t.binding);
             }
-            let alias_map = build_alias_map(&source_tables);
+            let alias_map = early_alias_map(&source_tables);
             let (columns, has_star, unresolved_projections) =
                 extract_select_columns(&select.projection, &alias_map, &source_tables);
             let row_selection = extract_row_selection(select, &alias_map, &source_tables);
@@ -1917,6 +1959,31 @@ fn extract_table_factor(
         }
         _ => {}
     }
+}
+
+/// The map a column qualifier goes through while one `SELECT`'s columns are
+/// read. With one relation it is the alias map. With several it is empty: the
+/// qualifier keeps its alias until [`resolve_through_ctes`], which still
+/// needs it. Rewritten to the name here, `o` (an aliased `orders`) would look
+/// like a qualifier `orders`, which may name a `WITH` name in the same `FROM`
+/// (#2696). [`renamed_qualifier`] makes the rewrite there.
+fn early_alias_map(tables: &[TableReference]) -> HashMap<String, String> {
+    if tables.len() > 1 {
+        HashMap::new()
+    } else {
+        build_alias_map(tables)
+    }
+}
+
+/// A qualifier that [`early_alias_map`] kept as an alias, rewritten to its
+/// relation's name, as the alias map would have done.
+fn renamed_qualifier(table: String, source_tables: &[TableReference]) -> String {
+    if source_tables.len() <= 1 {
+        return table;
+    }
+    build_alias_map(source_tables)
+        .remove(&table)
+        .unwrap_or(table)
 }
 
 fn build_alias_map(tables: &[TableReference]) -> HashMap<String, String> {
@@ -4573,6 +4640,62 @@ mod tests {
             assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
             assert_eq!(r.source_tables[1].binding, TableBinding::Physical);
             assert_eq!(r.columns[0].source_table, None, "{:?}", r.columns);
+        }
+
+        /// An aliased relation is named by its alias only, in either
+        /// relation order. On PostgreSQL `orders` is the table and `"Orders"`
+        /// the CTE; on DuckDB both are the CTE.
+        #[test]
+        fn an_aliased_relation_is_not_named_by_its_name() {
+            const CTE: &str = "WITH \"Orders\" AS (SELECT n AS id FROM u) ";
+            // (select list, relations, origin on PostgreSQL, origin on DuckDB)
+            let shapes: [(&str, [&str; 2], Option<&str>, Option<&str>); 7] = [
+                (
+                    "\"Orders\".id",
+                    ["orders AS o", "\"Orders\""],
+                    Some("u"),
+                    Some("u"),
+                ),
+                (
+                    "o.id",
+                    ["orders AS o", "\"Orders\""],
+                    Some("orders"),
+                    Some("u"),
+                ),
+                ("c.id", ["orders", "\"Orders\" AS c"], Some("u"), Some("u")),
+                (
+                    "orders.id",
+                    ["orders", "\"Orders\" AS c"],
+                    Some("orders"),
+                    Some("u"),
+                ),
+                // The qualifier has lost its quotes: it may name either one.
+                ("\"Orders\".id", ["orders", "\"Orders\""], None, None),
+                ("orders.id", ["main.orders", "\"Orders\""], None, None),
+                // Two aliases: each names its own relation.
+                (
+                    "c.id",
+                    ["orders AS o", "\"Orders\" AS c"],
+                    Some("u"),
+                    Some("u"),
+                ),
+            ];
+            for (select, relations, on_postgres, on_duckdb) in shapes {
+                for [first, second] in [relations, [relations[1], relations[0]]] {
+                    let sql = format!("{CTE}SELECT {select} FROM {first} CROSS JOIN {second}");
+                    for (dialect, expected) in [(POSTGRES, on_postgres), (DUCKDB, on_duckdb)] {
+                        let r = lineage(&sql, dialect);
+                        assert_eq!(
+                            r.columns[0].source_table.as_deref(),
+                            expected,
+                            "{sql} on {:?}: {:?} {:?}",
+                            dialect.with_names,
+                            r.columns,
+                            r.source_tables
+                        );
+                    }
+                }
+            }
         }
     }
 }
