@@ -1144,7 +1144,10 @@ impl ProjectIr {
 /// deterministically invalidates every previously-stored `skip_hash`, forcing
 /// a rebuild on first encounter rather than risking a silent collision across
 /// normaliser versions. Rebuild-on-upgrade is the safe direction.
-const NORMALIZER_VERSION: u8 = 1;
+///
+/// 2: quoted text is kept as written (#3010). Also drops hashes stored for
+/// SQL read without the warehouse's comment and escape rules (#2693).
+const NORMALIZER_VERSION: u8 = 2;
 
 /// Borrowed projection of [`ModelIr`] hashed by [`ModelIr::skip_hash`].
 ///
@@ -1871,6 +1874,18 @@ mod tests {
         let mut m = sample_transformation_model();
         m.sql = "SELCT FROM nowhere".into();
         assert_eq!(m.skip_hash(), None);
+    }
+
+    /// #3010: `'a''''b'` and `'a''b'` are different literals and different
+    /// cache keys.
+    #[test]
+    fn skip_hash_tells_doubled_quotes_apart() {
+        let mut one = sample_transformation_model();
+        let mut other = one.clone();
+        one.sql = "SELECT 'a''''b' AS v FROM t".into();
+        other.sql = "SELECT 'a''b' AS v FROM t".into();
+        assert!(one.skip_hash().is_some());
+        assert_ne!(one.skip_hash(), other.skip_hash());
     }
 
     #[test]

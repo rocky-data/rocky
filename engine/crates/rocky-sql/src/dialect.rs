@@ -173,7 +173,8 @@ impl ParseDialect {
     }
 
     /// Parse `sql` for printing back: every quoted text is kept as written.
-    /// Use it wherever the printed tree is SQL that runs.
+    /// Use it wherever the printed tree is SQL that runs, or is compared as
+    /// text: decoded, two different literals can print the same (#3010).
     ///
     /// `sqlparser` decodes `'a''''b'` to `a''b` and prints that without
     /// escaping it again, which the warehouse reads as `a'b` (#3017). The same
