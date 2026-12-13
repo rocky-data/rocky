@@ -1646,19 +1646,29 @@ fn infer_label_dependencies(
         let Some(sql) = model_sql_by_name.get(&node.label) else {
             continue;
         };
-        let refs =
-            match rocky_sql::lineage::referenced_tables_with(sql, parse_dialect_of(&node.label)) {
-                Ok(refs) => refs,
-                // A model whose reads cannot be extracted derives no edges here —
-                // it may be co-scheduled with an unordered upstream. Surfaced,
-                // never silent (#1351).
-                Err(_) => {
-                    report.unparsed.push(node.label.clone());
-                    continue;
-                }
-            };
-        for read in refs {
-            let parts: Vec<String> = read.split('.').map(fold_identifier).collect();
+        let reads = match rocky_sql::lineage::table_reads_with(sql, parse_dialect_of(&node.label)) {
+            Ok(reads) => reads,
+            // A model whose reads cannot be extracted derives no edges here —
+            // it may be co-scheduled with an unordered upstream. Surfaced,
+            // never silent (#1351).
+            Err(_) => {
+                report.unparsed.push(node.label.clone());
+                continue;
+            }
+        };
+        // A read that may be a `WITH` name may still read a seed's or load's
+        // table, so it orders the model too (#2696). It is one name, never
+        // split: a dot inside its quotes is part of it.
+        let unsure = reads
+            .unsure
+            .into_iter()
+            .map(|read| (vec![fold_identifier(&read)], read));
+        let named = reads
+            .tables
+            .into_iter()
+            .map(|read| (read.split('.').map(fold_identifier).collect(), read));
+        for (parts, read) in named.chain(unsure) {
+            let parts: Vec<String> = parts;
             // Match by the bare table name (last segment of any qualified ref).
             let Some(label) = parts.last() else { continue };
             let Some(claimants) = producers.get(label) else {
@@ -3871,6 +3881,48 @@ mod tests {
         infer_labels(&mut dag, &sql);
 
         assert!(dag.edges.is_empty(), "{:?}", dag.edges);
+    }
+
+    /// #2696: on Snowflake `"countries"` may be the `WITH` name or the seed's
+    /// table, so the model still runs after the seed, as before #2696. On
+    /// DuckDB it is the `WITH` name: no edge.
+    #[test]
+    fn a_read_that_may_be_a_with_name_orders_the_model_after_the_seed() {
+        use rocky_sql::dialect::ParseDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let sql: HashMap<String, String> = [(
+            "dim_country".to_string(),
+            "WITH countries AS (SELECT 1 AS id) SELECT id FROM \"countries\"".to_string(),
+        )]
+        .into();
+        for (dialect, ordered) in [(SNOWFLAKE, true), (ParseDialect::UNTARGETED, false)] {
+            let mut dag = dag_with_models(&[
+                ("countries", NodeKind::Seed),
+                ("dim_country", NodeKind::Transformation),
+            ]);
+            infer_label_dependencies(&mut dag, &sql, &HashMap::new(), &HashSet::new(), &|_| {
+                dialect
+            })
+            .expect("no label collision");
+            let edges: Vec<(String, String)> = dag
+                .edges
+                .iter()
+                .map(|e| (e.from.0.clone(), e.to.0.clone()))
+                .collect();
+            let expected = if ordered {
+                vec![(
+                    "seed:countries".to_string(),
+                    "transformation:dim_country".to_string(),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(edges, expected, "{:?}", dialect.with_names);
+        }
     }
 
     /// The compiler's edges join the graph as given, between model nodes only.
