@@ -197,6 +197,7 @@ async fn direct_dag_guard_refuses_bad_pipes() {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await,
     );
