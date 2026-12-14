@@ -1662,12 +1662,12 @@ fn infer_label_dependencies(
         let unsure = reads
             .unsure
             .into_iter()
-            .map(|read| (vec![fold_identifier(&read)], read));
+            .map(|read| (vec![fold_identifier(&read)], read, true));
         let named = reads
             .tables
             .into_iter()
-            .map(|read| (read.split('.').map(fold_identifier).collect(), read));
-        for (parts, read) in named.chain(unsure) {
+            .map(|read| (read.split('.').map(fold_identifier).collect(), read, false));
+        for (parts, read, is_unsure) in named.chain(unsure) {
             let parts: Vec<String> = parts;
             // Match by the bare table name (last segment of any qualified ref).
             let Some(label) = parts.last() else { continue };
@@ -1698,6 +1698,23 @@ fn infer_label_dependencies(
                         continue;
                     }
                     let [(named, ReadMatch::Named)] = possible.as_slice() else {
+                        // A read that may be a `WITH` name is no reason to
+                        // refuse the run: it may read no table at all. It
+                        // orders the model after every seed or load it may
+                        // name, as the physical pass does for several
+                        // writers (#2696).
+                        if is_unsure {
+                            for (id, _) in &possible {
+                                let kind = claimants
+                                    .iter()
+                                    .find(|(c, _)| c == *id)
+                                    .map_or(NodeKind::Transformation, |(_, kind)| *kind);
+                                if kind != NodeKind::Transformation && **id != node.id {
+                                    candidates.insert((node.id.0.clone(), id.0.clone()));
+                                }
+                            }
+                            continue;
+                        }
                         let mut described: Vec<String> = claimants
                             .iter()
                             .map(|(id, kind)| {
@@ -3923,6 +3940,63 @@ mod tests {
             };
             assert_eq!(edges, expected, "{:?}", dialect.with_names);
         }
+    }
+
+    /// #2696 review: an unsure read of a label a seed and a load share does
+    /// not refuse the run. It may be the `WITH` name, so it orders the model
+    /// after both. The same read as a plain table read is refused, as before.
+    #[test]
+    fn an_unsure_read_of_a_colliding_label_orders_after_every_claimant() {
+        use rocky_sql::dialect::ParseDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let models = [
+            ("countries", NodeKind::Seed),
+            ("countries", NodeKind::Load),
+            ("dim_country", NodeKind::Transformation),
+        ];
+        let sql_of = |body: &str| -> HashMap<String, String> {
+            [("dim_country".to_string(), body.to_string())].into()
+        };
+        let unsure = sql_of("WITH countries AS (SELECT 1 AS id) SELECT id FROM \"countries\"");
+        let mut dag = dag_with_models(&models);
+        infer_label_dependencies(&mut dag, &unsure, &HashMap::new(), &HashSet::new(), &|_| {
+            SNOWFLAKE
+        })
+        .expect("an unsure read never refuses");
+        let mut edges: Vec<(String, String)> = dag
+            .edges
+            .iter()
+            .map(|e| (e.from.0.clone(), e.to.0.clone()))
+            .collect();
+        edges.sort();
+        assert_eq!(
+            edges,
+            [
+                (
+                    "load:countries".to_string(),
+                    "transformation:dim_country".to_string()
+                ),
+                (
+                    "seed:countries".to_string(),
+                    "transformation:dim_country".to_string()
+                ),
+            ]
+        );
+        let plain = sql_of("SELECT id FROM countries");
+        let mut dag = dag_with_models(&models);
+        let err =
+            infer_label_dependencies(&mut dag, &plain, &HashMap::new(), &HashSet::new(), &|_| {
+                SNOWFLAKE
+            })
+            .expect_err("a plain read of a colliding label is refused");
+        assert!(
+            matches!(err, UnifiedDagError::AmbiguousLabelProducer { .. }),
+            "{err}"
+        );
     }
 
     /// The compiler's edges join the graph as given, between model nodes only.

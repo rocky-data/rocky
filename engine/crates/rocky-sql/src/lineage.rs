@@ -688,7 +688,7 @@ impl LineageResult {
 /// treat a CTE as a read: a CTE named after a model would invent an edge to
 /// it, and two models with mutual local CTE names would close a cycle that
 /// does not exist (#1892).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TableBinding {
     /// A real read of a table, view or other physical relation.
     #[default]
@@ -1438,6 +1438,21 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
             }
         }
     }
+    // Two reads of one item can reach one origin only here, through two
+    // relations (`COALESCE("Orders".id, o.id)` when both are the CTE): keep
+    // the first. An item's entries start at one with `extra_source` unset.
+    let mut seen = HashSet::new();
+    let (columns, origins) = columns
+        .into_iter()
+        .zip(origins)
+        .filter(|(col, _)| {
+            if !col.extra_source {
+                seen.clear();
+            }
+            col.source_table.is_none()
+                || seen.insert((col.source_table.clone(), col.source_column.to_lowercase()))
+        })
+        .unzip();
     result.columns = columns;
     result.column_origins = origins;
     let source_tables = &result.source_tables;
@@ -2169,7 +2184,7 @@ fn extract_expr_lineage(
                     sources.extend(extract_expr_lineage(inner_expr, alias_map, source_tables));
                 }
             }
-            let mut sources = dedup_sources(sources);
+            let mut sources = dedup_sources(sources, source_tables);
             // DuckDB's `max(x, n)` / `min(x, n)` is a top-n aggregate that
             // returns a list: not an aggregate of `x`'s type.
             let top_n = matches!(func_name.as_str(), "MIN" | "MAX")
@@ -2198,6 +2213,7 @@ fn extract_expr_lineage(
                     )
                 })
                 .collect(),
+            source_tables,
         ),
     }
 }
@@ -2233,12 +2249,56 @@ fn column_lineage(
 }
 
 /// Drops repeated reads of one column (`x * x`), keeping the first.
-fn dedup_sources(sources: Vec<ColumnLineage>) -> Vec<ColumnLineage> {
+///
+/// With several relations a qualifier is still an alias here
+/// ([`early_alias_map`]). Two reads are the same column when their qualifiers
+/// name relations of one name and one binding: in `orders o1 JOIN orders o2`,
+/// `o1.amount` and `o2.amount` are one read of `orders.amount`, as they were
+/// before the qualifier kept its alias. The binding keeps a `WITH` name apart
+/// from a table of the same name (#2696).
+fn dedup_sources(
+    sources: Vec<ColumnLineage>,
+    source_tables: &[TableReference],
+) -> Vec<ColumnLineage> {
     let mut seen = HashSet::new();
     sources
         .into_iter()
-        .filter(|s| seen.insert((s.source_table.clone(), s.source_column.to_lowercase())))
+        .filter(|s| {
+            let table = s
+                .source_table
+                .as_deref()
+                .map(|q| dedup_relation_key(q, source_tables));
+            seen.insert((table, s.source_column.to_lowercase()))
+        })
         .collect()
+}
+
+/// The relation a column qualifier names, for [`dedup_sources`]: its name and
+/// binding when one relation matches, else the qualifier as written.
+fn dedup_relation_key(
+    qualifier: &str,
+    source_tables: &[TableReference],
+) -> (String, Option<TableBinding>) {
+    if source_tables.len() > 1 {
+        let by_alias = source_tables.iter().find(|t| {
+            t.alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
+        });
+        let relation = by_alias.or_else(|| {
+            let mut named = source_tables
+                .iter()
+                .filter(|t| t.alias.is_none() && t.may_be_named(qualifier));
+            match (named.next(), named.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
+        });
+        if let Some(t) = relation {
+            return (t.name.to_lowercase(), Some(t.binding));
+        }
+    }
+    (qualifier.to_string(), None)
 }
 
 /// The edge kind of a cast over an edge of kind `inner`.
@@ -3140,6 +3200,38 @@ mod tests {
             result.columns[1].source_table,
             Some("catalog.schema.customers".to_string())
         );
+    }
+
+    /// A self-join reads one column once: `o1.amount` and `o2.amount` are
+    /// both `orders.amount`, one edge of the function's kind (#2696 review).
+    #[test]
+    fn a_self_join_reads_one_column_once() {
+        let cases = [
+            (
+                "SELECT COALESCE(o1.amount, o2.amount) AS amount \
+                 FROM orders o1 LEFT JOIN orders o2 ON o1.id = o2.id",
+                TransformKind::Aggregation("COALESCE".to_string()),
+            ),
+            (
+                "SELECT o1.amount + o2.amount AS amount \
+                 FROM orders o1 LEFT JOIN orders o2 ON o1.id = o2.id",
+                TransformKind::Expression,
+            ),
+            // An alias and the bare name of one table.
+            (
+                "SELECT COALESCE(orders.amount, o.amount) AS amount \
+                 FROM orders JOIN orders o ON orders.id = o.id",
+                TransformKind::Aggregation("COALESCE".to_string()),
+            ),
+        ];
+        for (sql, transform) in cases {
+            let r = extract_lineage(sql).unwrap();
+            assert_eq!(r.columns.len(), 1, "{sql}: {:?}", r.columns);
+            let col = &r.columns[0];
+            assert_eq!(col.source_table.as_deref(), Some("orders"), "{sql}");
+            assert_eq!(col.source_column, "amount", "{sql}");
+            assert_eq!(col.transform, transform, "{sql}");
+        }
     }
 
     #[test]
@@ -4702,6 +4794,30 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A read of the `WITH` name and a read of the table of the same name
+        /// stay two edges: the dedup of one column keeps their bindings
+        /// apart. On DuckDB both are the CTE, one edge.
+        #[test]
+        fn a_with_name_and_a_table_of_its_name_are_two_reads() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) \
+                       SELECT COALESCE(\"Orders\".id, o.id) AS id \
+                       FROM orders AS o CROSS JOIN \"Orders\"";
+            let r = lineage(sql, POSTGRES);
+            let origins: Vec<_> = r
+                .columns
+                .iter()
+                .map(|c| (c.source_table.as_deref(), c.source_column.as_str()))
+                .collect();
+            assert_eq!(origins, [(Some("u"), "n"), (Some("orders"), "id")]);
+            let r = lineage(sql, DUCKDB);
+            let origins: Vec<_> = r
+                .columns
+                .iter()
+                .map(|c| (c.source_table.as_deref(), c.source_column.as_str()))
+                .collect();
+            assert_eq!(origins, [(Some("u"), "n")], "{:?}", r.columns);
         }
     }
 }
