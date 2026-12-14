@@ -4333,7 +4333,10 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<RunHold>,
 
-    /// The skip, build and reuse decisions this run reached, one per model.
+    /// The skip, build and reuse decisions this run reached, at most one per
+    /// model. A model held by a source-volume refusal has none. A failed
+    /// `time_interval` or content-addressed model has none either, but a
+    /// failed plain model keeps the `build` recorded before it ran.
     /// Empty when the run recorded none, and on records from before the field
     /// (#2759). Empty never means that nothing was skipped. Apart from
     /// [`Self::models_executed`]: the skip gate reads that list as its
