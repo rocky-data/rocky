@@ -10,10 +10,18 @@
 # serial chain overlaps the rest of the suite.
 [test-groups]
 serial-api = { max-threads = 1 }
+serial-env = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(rocky-cli) & test(api::tests)'
 test-group = 'serial-api'
+
+# `--idempotency-key` reads its fallback from `ROCKY_IDEMPOTENCY_KEY`, and a
+# `--dag` parse conflicts with it as surely as with the flag. Tests that set
+# or parse against the variable must not run beside one another (#3041).
+[[profile.default.overrides]]
+filter = 'binary(rocky) & test(/idempotency_key|dag_conflicts_with_scope_flags_the_runner_drops|plan_accepts_resume_latest|plan_accepts_shadow_with_suffix|plan_accepts_partition_range|plan_rejects_branch_with_shadow|plan_accepts_all_dag_and_parallel/)'
+test-group = 'serial-env'
 
 # A stuck test must fail, not hang the job. A test running longer than one
 # `period` is flagged SLOW; after `terminate-after` periods nextest kills it

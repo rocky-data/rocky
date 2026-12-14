@@ -7293,6 +7293,8 @@ mod tests {
                   call already runs on an 8 MB spawned thread"
     )]
     fn dag_conflicts_with_scope_flags_the_runner_drops() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
         for conflicting in [
             vec!["rocky", "run", "--dag", "--filter", "client=acme"],
             vec!["rocky", "run", "--dag", "--pipeline", "p1"],
