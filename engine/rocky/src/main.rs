@@ -953,13 +953,14 @@ enum Command {
         /// execution order. Layers run in parallel.
         ///
         /// Incompatible with `--resume` / `--resume-latest`, and with the
-        /// scope flags the DAG runner does not apply (`--filter`,
-        /// `--pipeline`, `--model`, `--idempotency-key`,
-        /// `--governance-override`). Rejected at parse time: a persisted
-        /// `RunPlan` carrying one of those never replays it into its DAG
-        /// sub-runs (see the `run_plan.dag` arm in `apply.rs`), so the plan
-        /// would apply as a fresh run of every pipeline. `--env` is applied
-        /// and is not in this list.
+        /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
+        /// `--model`, `--models`, `--idempotency-key`,
+        /// `--governance-override`, `--env`). Rejected at parse time: a
+        /// persisted `RunPlan` carrying one of those never replays it into
+        /// its DAG sub-runs (see the `run_plan.dag` arm in `apply.rs`), so
+        /// the plan would apply as an unscoped run of every pipeline (#3040).
+        /// `ROCKY_IDEMPOTENCY_KEY` in the environment conflicts too: clap
+        /// counts an env-var value as given.
         /// Applies to the default plan subcommand only.
         #[arg(
             long,
@@ -969,8 +970,10 @@ enum Command {
                 "filter",
                 "pipeline",
                 "model",
+                "models",
                 "idempotency_key",
                 "governance_override",
+                "env",
             ],
             global = false
         )]
@@ -1204,15 +1207,16 @@ enum Command {
         /// execution order. Layers run in parallel.
         ///
         /// Incompatible with `--resume` / `--resume-latest`, and with the
-        /// scope flags the DAG runner does not apply (`--filter`,
-        /// `--pipeline`, `--model`, `--idempotency-key`,
-        /// `--governance-override`). Rejected at parse time. The runner takes
-        /// none of those arguments and its sub-runner passes `None` for each,
-        /// so the combination used to run every pipeline unscoped while
-        /// reporting success — the #1543 fail-open shape, on the
-        /// widest-blast-radius path (#3040). Same reasoning as the `--models`
-        /// bail below. `--env` is threaded into every sub-run and is not in
-        /// this list.
+        /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
+        /// `--model`, `--idempotency-key`, `--governance-override`, `--env`).
+        /// Rejected at parse time. The runner takes none of those arguments
+        /// and its sub-runner passes `None` for each (a DAG sub-run
+        /// reconciles no masks, so `--env` has nothing to scope), so the
+        /// combination used to run every pipeline unscoped while reporting
+        /// success — the #1543 fail-open shape, on the widest-blast-radius
+        /// path (#3040). `ROCKY_IDEMPOTENCY_KEY` in the environment conflicts
+        /// too: clap counts an env-var value as given. Same reasoning as the
+        /// `--models` bail below.
         #[arg(
             long,
             conflicts_with_all = [
@@ -1223,6 +1227,7 @@ enum Command {
                 "model",
                 "idempotency_key",
                 "governance_override",
+                "env",
             ]
         )]
         dag: bool,
@@ -5166,9 +5171,6 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                     contracts.as_deref(),
                     &run_vars,
                     Some(&direct_gate),
-                    // `--env` scopes the post-DAG governance reconcile. Sub-runs
-                    // used to pass `None` and drop it (#3040).
-                    env.as_deref(),
                 )
                 .await
             } else {
@@ -7234,6 +7236,10 @@ mod tests {
                   call already runs on an 8 MB spawned thread"
     )]
     fn dag_conflicts_with_the_resume_flags() {
+        // `ROCKY_IDEMPOTENCY_KEY` set by another test thread would make the
+        // bare `--dag` positive control below a clap conflict (#3040).
+        let _guard = ENV_LOCK.lock().unwrap();
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
         for conflicting in [
             vec!["rocky", "run", "--dag", "--resume-latest"],
             vec!["rocky", "run", "--dag", "--resume", "run-1"],
@@ -7282,10 +7288,11 @@ mod tests {
     }
 
     /// `--dag` drops `--filter`, `--pipeline`, `--model`, `--idempotency-key`,
-    /// and `--governance-override` (#3040): the runner has no slot for them, so
-    /// the combination used to run every pipeline unscoped and exit 0. Both
-    /// `run` and `plan` must fail at parse time. `--env` is threaded through
-    /// and must still parse. Bare `--dag` must still parse.
+    /// `--governance-override` and `--env` (and `plan --dag` drops `--models`)
+    /// (#3040): the runner has no slot for them, so the combination used to
+    /// run every pipeline unscoped and exit 0. Both `run` and `plan` must fail
+    /// at parse time, also when the key comes from `ROCKY_IDEMPOTENCY_KEY`.
+    /// Bare `--dag`, and each flag without `--dag`, must still parse.
     #[test]
     #[allow(
         clippy::disallowed_methods,
@@ -7293,6 +7300,18 @@ mod tests {
                   call already runs on an 8 MB spawned thread"
     )]
     fn dag_conflicts_with_scope_flags_the_runner_drops() {
+        fn parses(args: &[&str]) -> bool {
+            std::thread::scope(|s| {
+                let owned: Vec<String> = args.iter().map(ToString::to_string).collect();
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(s, move || Cli::try_parse_from(&owned).is_ok())
+                    .expect("spawn parser thread")
+                    .join()
+                    .expect("parser thread panicked")
+            })
+        }
+
         let _guard = ENV_LOCK.lock().unwrap();
         remove_env("ROCKY_IDEMPOTENCY_KEY");
         for conflicting in [
@@ -7301,37 +7320,47 @@ mod tests {
             vec!["rocky", "run", "--dag", "--model", "m"],
             vec!["rocky", "run", "--dag", "--idempotency-key", "k1"],
             vec!["rocky", "run", "--dag", "--governance-override", "{}"],
+            vec!["rocky", "run", "--dag", "--env", "prod"],
             vec!["rocky", "plan", "--dag", "--filter", "client=acme"],
             vec!["rocky", "plan", "--dag", "--pipeline", "p1"],
             vec!["rocky", "plan", "--dag", "--model", "m"],
+            vec!["rocky", "plan", "--dag", "--models", "other_models"],
             vec!["rocky", "plan", "--dag", "--idempotency-key", "k1"],
             vec!["rocky", "plan", "--dag", "--governance-override", "{}"],
+            vec!["rocky", "plan", "--dag", "--env", "prod"],
         ] {
-            let parsed = std::thread::scope(|s| {
-                let owned: Vec<String> = conflicting.iter().map(ToString::to_string).collect();
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(s, move || Cli::try_parse_from(&owned).is_ok())
-                    .expect("spawn parser thread")
-                    .join()
-                    .expect("parser thread panicked")
-            });
-            assert!(!parsed, "{conflicting:?} must be a clap conflict");
+            assert!(
+                !parses(&conflicting),
+                "{conflicting:?} must be a clap conflict"
+            );
         }
 
-        let cli = try_parse_with_big_stack(&["rocky", "run", "--dag", "--env", "prod"]);
-        let Command::Run { dag, env, .. } = cli.command else {
-            panic!("expected the run command");
-        };
-        assert!(dag);
-        assert_eq!(env.as_deref(), Some("prod"));
+        // Positive controls: `--dag` alone, and each flag without `--dag`.
+        for ok in [
+            vec!["rocky", "run", "--dag"],
+            vec!["rocky", "plan", "--dag"],
+            vec!["rocky", "run", "--env", "prod"],
+            vec!["rocky", "plan", "--env", "prod"],
+            vec!["rocky", "plan", "--models", "other_models"],
+            vec!["rocky", "plan", "--governance-override", "{}"],
+        ] {
+            assert!(parses(&ok), "{ok:?} must parse");
+        }
 
-        let cli = try_parse_with_big_stack(&["rocky", "plan", "--dag", "--env", "prod"]);
-        let Command::Plan { dag, env, .. } = cli.command else {
-            panic!("expected the plan command");
-        };
-        assert!(dag);
-        assert_eq!(env.as_deref(), Some("prod"));
+        // The key from the environment counts as given: clap treats an
+        // env-var value as explicit when it checks conflicts.
+        set_env("ROCKY_IDEMPOTENCY_KEY", "from-env");
+        let run_dag = parses(&["rocky", "run", "--dag"]);
+        let plan_dag = parses(&["rocky", "plan", "--dag"]);
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
+        assert!(
+            !run_dag,
+            "ROCKY_IDEMPOTENCY_KEY must conflict with run --dag"
+        );
+        assert!(
+            !plan_dag,
+            "ROCKY_IDEMPOTENCY_KEY must conflict with plan --dag"
+        );
     }
 
     fn parse_run_idempotency_key(args: &[&str]) -> Option<String> {
