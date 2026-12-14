@@ -1373,29 +1373,60 @@ mod tests {
         assert!(!gate.upstream_unchanged(&model, &prior, &[current]));
     }
 
+    /// Every reason code a run record stores. A rename leaves old and new
+    /// rows with two names for one cause (#3018), so each is pinned by value.
     #[test]
-    fn gate_reason_tables_are_stable_and_distinct() {
-        let all = [
-            GateReason::Skipped,
-            GateReason::NotEligible,
-            GateReason::UpstreamsNotEnumerable,
-            GateReason::NoStateStore,
-            GateReason::NoPriorBuild,
-            GateReason::LastBuildNotSuccess,
-            GateReason::NoLogicKey,
-            GateReason::LogicChanged,
-            GateReason::UpstreamChanged,
-            GateReason::TargetNotFound,
+    fn stored_reason_codes_are_pinned_and_distinct() {
+        use crate::output::decision_code as code;
+
+        let gate = [
+            (GateReason::Skipped, "skipped_unchanged"),
+            (GateReason::NotEligible, "not_eligible"),
+            (
+                GateReason::UpstreamsNotEnumerable,
+                "upstreams_not_enumerable",
+            ),
+            (GateReason::NoStateStore, "no_state_store"),
+            (GateReason::NoPriorBuild, "no_prior_build"),
+            (GateReason::LastBuildNotSuccess, "last_build_not_success"),
+            (GateReason::NoLogicKey, "no_logic_key"),
+            (GateReason::LogicChanged, "logic_changed"),
+            (GateReason::UpstreamChanged, "upstream_changed"),
+            (GateReason::TargetNotFound, "target_not_found"),
+        ];
+        let outside_gate = [
+            (
+                code::CONSUMED_COLUMNS_UNCHANGED,
+                "consumed_columns_unchanged",
+            ),
+            (code::REUSED_PRIOR_BYTES, "reused_prior_bytes"),
+            (code::NO_REUSABLE_RUN, "no_reusable_run"),
+            (code::CONTENT_ADDRESSED, "content_addressed"),
+            (code::TIME_INTERVAL, "time_interval"),
         ];
         let mut tokens = std::collections::HashSet::new();
-        for r in all {
-            assert!(!r.as_str().is_empty(), "as_str must be non-empty");
-            assert!(!r.message().is_empty(), "message must be non-empty");
-            assert!(
-                tokens.insert(r.as_str()),
-                "as_str token must be unique: {}",
-                r.as_str()
-            );
+        for (reason, pinned) in gate {
+            // No wildcard: a new variant does not compile until it is added
+            // here, and then belongs in the table above.
+            match reason {
+                GateReason::Skipped
+                | GateReason::NotEligible
+                | GateReason::UpstreamsNotEnumerable
+                | GateReason::NoStateStore
+                | GateReason::NoPriorBuild
+                | GateReason::LastBuildNotSuccess
+                | GateReason::NoLogicKey
+                | GateReason::LogicChanged
+                | GateReason::UpstreamChanged
+                | GateReason::TargetNotFound => {}
+            }
+            assert_eq!(reason.as_str(), pinned);
+            assert!(!reason.message().is_empty(), "message must be non-empty");
+            assert!(tokens.insert(pinned), "code used twice: {pinned}");
+        }
+        for (actual, pinned) in outside_gate {
+            assert_eq!(actual, pinned);
+            assert!(tokens.insert(pinned), "code used twice: {pinned}");
         }
         // Spot-check the two load-bearing build reasons so a careless edit
         // that swaps B2/B3 wording trips the test.

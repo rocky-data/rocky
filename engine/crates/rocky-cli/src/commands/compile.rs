@@ -1421,6 +1421,17 @@ pub(crate) fn target_dialects_at(
     target_dialects(config.as_ref(), config_path)
 }
 
+/// [`target_dialects_at`] for a caller that nothing else stops on a
+/// `rocky.toml` that does not load: it refuses one (#3021). A missing file
+/// gives no target for any model.
+pub(crate) fn checked_target_dialects_at(
+    config_path: &Path,
+) -> anyhow::Result<rocky_compiler::operand_check::TargetDialects> {
+    let config = rocky_config::load_optional_project_config(Some(config_path))
+        .with_context(|| format!("failed to load config from {}", config_path.display()))?;
+    Ok(target_dialects(config.as_ref(), config_path))
+}
+
 /// [`operand_target_for`] given the warehouses the model runs on.
 fn operand_target_of(
     target_dialect: Option<Dialect>,

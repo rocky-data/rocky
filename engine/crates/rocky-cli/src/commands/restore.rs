@@ -3553,6 +3553,39 @@ mod tests {
                 StateStore::open(&harness.pod_a.state_path).unwrap()
             }
 
+            /// #3021: the restore gate, the attempt's re-gate, the fences
+            /// and the pre-publish re-gate compile the models with the
+            /// warehouse's rules. Read without them the project has a cycle,
+            /// and each one refuses the plan.
+            ///
+            /// Mutation that must turn this red: pass `Default::default()`
+            /// for the dialects in `restore_apply_output` or at any of its
+            /// gates.
+            #[tokio::test]
+            async fn restore_apply_gates_read_models_as_the_warehouse_does() {
+                let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+                let harness = CrossPodHarness::new_s3_like();
+                let fx = crate::commands::warehouse_reading_fixture::cycle_fixture_with(
+                    "\n[state]\nbackend = \"s3\"\ns3_bucket = \"test\"\n\
+                     concurrency_control = \"cas\"\non_upload_failure = \"skip\"\n\
+                     \n[state.retry]\nmax_retries = 0\n\n[policy]\nversion = 1\n",
+                );
+                let root = fx.dir.path();
+                let cas = Arc::new(InMemory::new());
+                let (_, _, plan_id) = seed_remote_eviction(&harness, root, cas.clone()).await;
+
+                apply(
+                    &harness,
+                    root,
+                    &fx.config,
+                    &plan_id,
+                    cas,
+                    Arc::new(HookedWarehouse::plain()),
+                )
+                .await
+                .expect("a policy with no deny rule over a project DuckDB can read");
+            }
+
             /// #1228's loss scenario for restore, plus "the object already
             /// exists and CAS then conflicts". A run winner commits from pod A
             /// DURING attempt 1 (inside its re-derivation, after its download,

@@ -185,7 +185,7 @@ pub fn list_models_selected(
     let project = crate::selection::project_from_models(
         models.clone(),
         &selection.run_vars,
-        &super::compile::target_dialects_at(ctx.config_path),
+        &super::compile::checked_target_dialects_at(ctx.config_path)?,
     )?;
     let selected = crate::selection::resolve(selection, &project, models_dir, ctx)?;
     let models: Vec<_> = models
@@ -399,12 +399,45 @@ mod tests {
             ..Default::default()
         };
         let ctx = crate::selection::StateContext {
-            config_path: models,
+            config_path: &models.join("rocky.toml"),
             state_path: models,
             cache_ttl_override: None,
         };
         list_models_selected(models, true, &selection, &ctx)
             .expect("@var(k, 2) must not break `list --select`");
+    }
+
+    /// #3021: `list --select` parses each model, so it needs the project's
+    /// warehouses. It refuses a `rocky.toml` that does not load rather than
+    /// read the models with none.
+    #[test]
+    fn list_with_selection_refuses_a_config_that_does_not_load() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("base.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            models.join("base.toml"),
+            "name = \"base\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"base\"\n",
+        )
+        .unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(&config, "not toml ===\n").unwrap();
+        let selection = crate::selection::SelectionArgs {
+            select: vec!["base".into()],
+            ..Default::default()
+        };
+        let ctx = crate::selection::StateContext {
+            config_path: &config,
+            state_path: &dir.path().join("state.redb"),
+            cache_ttl_override: None,
+        };
+        let err =
+            list_models_selected(&models, true, &selection, &ctx).expect_err("a broken rocky.toml");
+        assert!(
+            format!("{err:#}").contains("failed to load config"),
+            "{err:#}"
+        );
     }
 
     /// #1919: `rocky list adapters | sources | models --output json` print a
