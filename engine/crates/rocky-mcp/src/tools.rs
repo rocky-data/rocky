@@ -12023,4 +12023,79 @@ mod warehouse_reading_tests {
         let skipped = result.skipped_reason.unwrap_or_default();
         assert!(!skipped.contains("HEAD compile failed"), "{skipped}");
     }
+
+    /// A DuckDB project that compiles only when `down` is read with DuckDB's
+    /// rules. The second line of `down` is one comment there. Read with no
+    /// warehouse's rules, its `UNION ALL` reads `leaf`, which reads `down`: a
+    /// cycle.
+    fn cycle_server(extra: &str) -> (tempfile::TempDir, RockyMcpServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n\n[pipeline.main]\ntype = \"transformation\"\n\n\
+                 [pipeline.main.target]\nadapter = \"default\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql, sidecar) in [
+            ("up", "SELECT 1 AS id\n", ""),
+            (
+                "down",
+                "SELECT id FROM up\n/* /* */ UNION ALL SELECT id FROM leaf -- */\n",
+                "[classification]\nid = \"pii\"\n",
+            ),
+            ("leaf", "SELECT id FROM down\n", ""),
+        ] {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n{sidecar}"
+                ),
+            )
+            .unwrap();
+        }
+        let server = RockyMcpServer::new(config);
+        (dir, server)
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `governance_preview`.
+    #[tokio::test]
+    async fn the_governance_preview_tool_reads_as_the_warehouse_does() {
+        let (_dir, server) = cycle_server("");
+        let Json(preview) = server
+            .governance_preview(Parameters(GovernancePreviewArgs { env: None }))
+            .await
+            .unwrap_or_else(|_| panic!("a project DuckDB can read must preview"));
+        assert!(
+            preview
+                .classification_actions
+                .iter()
+                .any(|a| a.model == "down")
+        );
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `evaluate_draft_policy`.
+    #[tokio::test]
+    async fn the_propose_gate_reads_as_the_warehouse_does() {
+        let (_dir, server) = cycle_server(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"propose\"\neffect = \"allow\"\nscope = { any = true }\n",
+        );
+        let gate = server
+            .evaluate_draft_policy("down", "draft", &[], None)
+            .await
+            .expect("local ledger");
+        assert!(
+            matches!(gate, rocky_cli::commands::PolicyGate::Allow),
+            "{gate:?}"
+        );
+    }
 }

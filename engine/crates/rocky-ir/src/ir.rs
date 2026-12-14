@@ -992,10 +992,10 @@ impl ModelIr {
     /// Best-effort *cosmetic-invariant* key for this model's logic.
     ///
     /// Unlike [`Self::recipe_hash`] — which hashes the raw `sql` text so a
-    /// whitespace or alias edit changes the value — `skip_hash` hashes a
+    /// whitespace or comment edit changes the value — `skip_hash` hashes a
     /// **normalised** projection: the model's SQL re-emitted through
     /// [`rocky_sql::normalize`] (comments stripped, whitespace collapsed,
-    /// keyword case folded, internal table/CTE aliases positionally renamed)
+    /// keyword case folded, table and CTE alias names kept as written)
     /// plus the already-typed structural facts (output columns,
     /// materialisation, target, sources, masks, governance, lakehouse
     /// format, ...). Two models that differ only in cosmetic SQL edits map to
@@ -1794,19 +1794,14 @@ mod tests {
     }
 
     #[test]
-    fn skip_hash_invariant_to_internal_alias_rename() {
-        // Same output columns, only the internal table alias differs → same
-        // skip_hash. typed_columns is identical, so the output column names are
-        // unaffected by the rename.
+    fn skip_hash_changes_when_table_aliases_swap() {
+        // #3032: the two queries read all columns of different tables.
         let mut a = sample_transformation_model();
         let mut b = sample_transformation_model();
-        a.sql = "SELECT s.customer_id, s.email FROM stg_customers AS s".into();
-        b.sql = "SELECT z.customer_id, z.email FROM stg_customers AS z".into();
-        assert_eq!(
-            a.skip_hash(),
-            b.skip_hash(),
-            "internal alias rename with identical output columns must not change skip_hash"
-        );
+        a.sql = "SELECT x.* FROM a x JOIN b y ON x.k = y.k".into();
+        b.sql = "SELECT x.* FROM a y JOIN b x ON y.k = x.k".into();
+        assert!(a.skip_hash().is_some());
+        assert_ne!(a.skip_hash(), b.skip_hash());
     }
 
     #[test]

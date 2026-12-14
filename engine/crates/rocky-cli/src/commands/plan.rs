@@ -470,7 +470,8 @@ pub async fn plan(
             &models_dir,
             &pipeline.target.adapter,
             &adapter_registry,
-            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+            &rocky_cfg,
+            config_path,
         )
         .await;
         let has_errors = budget_diagnostics
@@ -3145,7 +3146,8 @@ async fn check_plan_budget(
     models_dir: &Path,
     target_adapter_name: &str,
     adapter_registry: &crate::registry::AdapterRegistry,
-    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    cfg: &rocky_core::config::RockyConfig,
+    config_path: &Path,
 ) -> Vec<rocky_compiler::diagnostic::Diagnostic> {
     use rocky_catalog_core::CatalogClient as _;
     use rocky_compiler::cost_check;
@@ -3160,7 +3162,8 @@ async fn check_plan_budget(
 
     // Compile models offline — no catalog I/O here.
     let compile_cfg = rocky_compiler::compile::CompilerConfig {
-        target_dialects: target_dialects.clone(),
+        // Read each model as its warehouse does (#3009).
+        target_dialects: super::compile::target_dialects(Some(cfg), config_path),
         strict_contracts: false,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
@@ -7893,5 +7896,58 @@ mod warehouse_reading_tests {
         })
         .expect("capabilities");
         assert!(capabilities.diff_available);
+    }
+
+    /// #3021: the plan's budget check compiles the models with the warehouse's
+    /// rules. Read without them the project has a cycle, the compile fails,
+    /// and the check reports nothing. It needs catalog stats to report at
+    /// all, so a mock Iceberg REST catalog supplies them.
+    ///
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `check_plan_budget`.
+    #[tokio::test]
+    async fn the_plan_budget_check_reads_as_the_warehouse_does() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/v1/namespaces/s/tables/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "current-schema-id": 0,
+                    "schemas": [{"schema-id": 0, "fields": []}],
+                    "current-snapshot-id": 1,
+                    "snapshots": [{
+                        "snapshot-id": 1,
+                        "summary": {"total-records": "1000", "total-files-size": "1000000"},
+                    }],
+                },
+            })))
+            .mount(&server)
+            .await;
+
+        let fx = cycle_fixture_with("");
+        std::fs::write(
+            &fx.config,
+            format!(
+                "[adapter.default]\ntype = \"duckdb\"\npath = \"w.duckdb\"\n\n\
+                 [adapter.lake]\ntype = \"iceberg\"\nkind = \"discovery\"\n\
+                 host = \"{}\"\n\n\
+                 [pipeline.main]\ntype = \"transformation\"\n\n\
+                 [pipeline.main.target]\nadapter = \"default\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let sidecar = fx.models.join("down.toml");
+        let mut toml = std::fs::read_to_string(&sidecar).unwrap();
+        toml.push_str("\n[budget]\nmax_bytes_scanned = 1\n");
+        std::fs::write(&sidecar, toml).unwrap();
+
+        let cfg = fx.config();
+        let registry = crate::registry::AdapterRegistry::from_config(&cfg).expect("registry");
+        let diags = super::check_plan_budget(&fx.models, "lake", &registry, &cfg, &fx.config).await;
+        assert!(diags.iter().any(|d| d.model == "down"), "{diags:?}");
     }
 }
