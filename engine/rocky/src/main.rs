@@ -952,12 +952,28 @@ enum Command {
         /// Each pipeline is a node; cross-pipeline `depends_on` edges define
         /// execution order. Layers run in parallel.
         ///
-        /// Incompatible with `--resume` / `--resume-latest`, rejected at parse
-        /// time: a persisted `RunPlan` carrying both never replays the resume
-        /// into its DAG sub-runs (see the `run_plan.dag` arm in `apply.rs`), so
-        /// the plan would apply as a fresh run of every pipeline.
+        /// Incompatible with `--resume` / `--resume-latest`, and with the
+        /// scope flags the DAG runner does not apply (`--filter`,
+        /// `--pipeline`, `--model`, `--idempotency-key`,
+        /// `--governance-override`). Rejected at parse time: a persisted
+        /// `RunPlan` carrying one of those never replays it into its DAG
+        /// sub-runs (see the `run_plan.dag` arm in `apply.rs`), so the plan
+        /// would apply as a fresh run of every pipeline. `--env` is applied
+        /// and is not in this list.
         /// Applies to the default plan subcommand only.
-        #[arg(long, conflicts_with_all = ["resume", "resume_latest"], global = false)]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "resume",
+                "resume_latest",
+                "filter",
+                "pipeline",
+                "model",
+                "idempotency_key",
+                "governance_override",
+            ],
+            global = false
+        )]
         dag: bool,
 
         /// Caller-supplied opaque key used to dedup this run against prior
@@ -1187,13 +1203,28 @@ enum Command {
         /// Each pipeline is a node; cross-pipeline `depends_on` edges define
         /// execution order. Layers run in parallel.
         ///
-        /// Incompatible with `--resume` / `--resume-latest`, rejected at parse
-        /// time. `run_with_dag` takes no resume arguments and its sub-runner
-        /// passes `None` for both, so the combination used to run every
-        /// pipeline FRESH while reporting success — the #1543 fail-open shape,
-        /// on the widest-blast-radius path. Same reasoning as the `--models`
-        /// bail below; `--watch` already names both flags.
-        #[arg(long, conflicts_with_all = ["resume", "resume_latest"])]
+        /// Incompatible with `--resume` / `--resume-latest`, and with the
+        /// scope flags the DAG runner does not apply (`--filter`,
+        /// `--pipeline`, `--model`, `--idempotency-key`,
+        /// `--governance-override`). Rejected at parse time. The runner takes
+        /// none of those arguments and its sub-runner passes `None` for each,
+        /// so the combination used to run every pipeline unscoped while
+        /// reporting success — the #1543 fail-open shape, on the
+        /// widest-blast-radius path (#3040). Same reasoning as the `--models`
+        /// bail below. `--env` is threaded into every sub-run and is not in
+        /// this list.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "resume",
+                "resume_latest",
+                "filter",
+                "pipeline",
+                "model",
+                "idempotency_key",
+                "governance_override",
+            ]
+        )]
         dag: bool,
 
         /// Caller-supplied opaque key used to dedup this run against prior
@@ -5135,6 +5166,9 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                     contracts.as_deref(),
                     &run_vars,
                     Some(&direct_gate),
+                    // `--env` scopes the post-DAG governance reconcile. Sub-runs
+                    // used to pass `None` and drop it (#3040).
+                    env.as_deref(),
                 )
                 .await
             } else {
@@ -7245,6 +7279,57 @@ mod tests {
             panic!("expected the run command");
         };
         assert!(resume_latest && !dag);
+    }
+
+    /// `--dag` drops `--filter`, `--pipeline`, `--model`, `--idempotency-key`,
+    /// and `--governance-override` (#3040): the runner has no slot for them, so
+    /// the combination used to run every pipeline unscoped and exit 0. Both
+    /// `run` and `plan` must fail at parse time. `--env` is threaded through
+    /// and must still parse. Bare `--dag` must still parse.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "expects a PARSE FAILURE, which the Cli-returning helper cannot express; the \
+                  call already runs on an 8 MB spawned thread"
+    )]
+    fn dag_conflicts_with_scope_flags_the_runner_drops() {
+        for conflicting in [
+            vec!["rocky", "run", "--dag", "--filter", "client=acme"],
+            vec!["rocky", "run", "--dag", "--pipeline", "p1"],
+            vec!["rocky", "run", "--dag", "--model", "m"],
+            vec!["rocky", "run", "--dag", "--idempotency-key", "k1"],
+            vec!["rocky", "run", "--dag", "--governance-override", "{}"],
+            vec!["rocky", "plan", "--dag", "--filter", "client=acme"],
+            vec!["rocky", "plan", "--dag", "--pipeline", "p1"],
+            vec!["rocky", "plan", "--dag", "--model", "m"],
+            vec!["rocky", "plan", "--dag", "--idempotency-key", "k1"],
+            vec!["rocky", "plan", "--dag", "--governance-override", "{}"],
+        ] {
+            let parsed = std::thread::scope(|s| {
+                let owned: Vec<String> = conflicting.iter().map(ToString::to_string).collect();
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(s, move || Cli::try_parse_from(&owned).is_ok())
+                    .expect("spawn parser thread")
+                    .join()
+                    .expect("parser thread panicked")
+            });
+            assert!(!parsed, "{conflicting:?} must be a clap conflict");
+        }
+
+        let cli = try_parse_with_big_stack(&["rocky", "run", "--dag", "--env", "prod"]);
+        let Command::Run { dag, env, .. } = cli.command else {
+            panic!("expected the run command");
+        };
+        assert!(dag);
+        assert_eq!(env.as_deref(), Some("prod"));
+
+        let cli = try_parse_with_big_stack(&["rocky", "plan", "--dag", "--env", "prod"]);
+        let Command::Plan { dag, env, .. } = cli.command else {
+            panic!("expected the plan command");
+        };
+        assert!(dag);
+        assert_eq!(env.as_deref(), Some("prod"));
     }
 
     fn parse_run_idempotency_key(args: &[&str]) -> Option<String> {

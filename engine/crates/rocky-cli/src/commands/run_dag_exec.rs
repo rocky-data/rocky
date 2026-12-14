@@ -243,6 +243,7 @@ fn default_sub_runner(
         None,
         rocky_core::run_vars::RunVars::new(),
         None,
+        None,
     )
 }
 
@@ -274,6 +275,9 @@ fn sub_runner_with_contracts(
     // models, seeds and model-less writes; a replication sub-run still gates
     // its discovered targets with it.
     direct_gate: Option<super::run_policy_gate::DirectRunGate>,
+    // `--env`. Owned so every sub-run can resolve `[mask.<env>]`. `None`
+    // keeps the pre-#3040 default (workspace `[mask]` only).
+    env: Option<String>,
 ) -> SubRunner {
     Arc::new(
         move |config_path: PathBuf,
@@ -287,6 +291,7 @@ fn sub_runner_with_contracts(
             let actor = actor.clone();
             let contracts_dir = contracts_dir.clone();
             let run_vars = run_vars.clone();
+            let env = env.clone();
             let defer_opts = sub_run_defer_options(&external_dependencies, project.clone());
             let direct_gate = direct_gate.clone();
             Box::pin(async move {
@@ -309,8 +314,8 @@ fn sub_runner_with_contracts(
                     None,
                     // DAG sub-runs do not accept `--idempotency-key`.
                     None,
-                    // DAG sub-runs inherit no `--env`.
-                    None,
+                    // `--env` from the outer `rocky run --dag` / persisted plan.
+                    env.as_deref(),
                     // No `--defer` under `--dag`; this carries only the
                     // graph's seed and load names (#2138).
                     &defer_opts,
@@ -405,6 +410,9 @@ pub async fn run_with_dag(
     node_concurrency: Option<u32>,
     // Who is running (RV4-P1), handed to every sub-run.
     actor: &rocky_core::config::PrincipalRef,
+    // `--env`, replayed into every sub-run so `[mask.<env>]` matches the
+    // plan. `None` resolves the workspace `[mask]` only (#3040).
+    env: Option<&str>,
 ) -> Result<()> {
     run_with_dag_and_contracts(
         config_path,
@@ -421,6 +429,7 @@ pub async fn run_with_dag(
         // A governed `rocky apply` of a `--dag` plan and the tests: no
         // direct-run gate (the apply gates its plan).
         None,
+        env,
     )
     .await
 }
@@ -445,6 +454,8 @@ pub async fn run_with_dag_and_contracts(
     // The direct-run policy gate (#2610): `Some` for a CLI `rocky run --dag`.
     // The whole graph is gated once before any node runs.
     direct_gate: Option<&super::run_policy_gate::DirectRunGate>,
+    // `--env` for every sub-run. See [`run_with_dag`].
+    env: Option<&str>,
 ) -> Result<()> {
     // Seed nodes do not pass through run(), so reject broken Pipes before
     // the DAG can execute any node.
@@ -621,6 +632,7 @@ pub async fn run_with_dag_and_contracts(
             Some(project.clone()),
             run_vars.clone(),
             direct_gate.map(super::run_policy_gate::DirectRunGate::pregated),
+            env.map(str::to_owned),
         ),
         state_turns: StateTurnstile::new(),
         cancel: cancel.clone(),
@@ -2388,6 +2400,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag should succeed");
@@ -2498,6 +2511,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("a depends_on naming a seed must not fail the model's sub-run");
@@ -2557,6 +2571,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect_err("a misspelled depends_on must still fail");
@@ -2687,6 +2702,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag must complete the seed node on a multi-pipeline project");
@@ -2846,6 +2862,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag should complete the seed and its downstream model");
@@ -3169,6 +3186,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag should resolve the replication pipeline's catalog");
@@ -3258,6 +3276,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("the non-shadow DAG seeds production");
@@ -3287,6 +3306,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect_err("a shadow DAG containing a seed must be refused");
@@ -3376,6 +3396,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("the non-shadow DAG builds production");
@@ -3402,6 +3423,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect_err("a shadow DAG must be refused, not silently mis-isolated");
@@ -3497,6 +3519,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("historical DAG partition run should succeed");
@@ -3684,6 +3707,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("a two-transformation-pipeline DAG must build and run");
@@ -3780,6 +3804,7 @@ mod tests {
             // bounding it and do not exercise concurrency (#1288).
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag should succeed");
@@ -4051,6 +4076,7 @@ mod tests {
             None,
             &vars,
             None,
+            None,
         )
         .await
         .expect("run --dag --var should succeed");
@@ -4111,6 +4137,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect_err("the unparseable model's node fails the DAG run");
@@ -4624,6 +4651,7 @@ mod tests {
             None,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect_err("an ambiguous label must refuse the run");
@@ -4682,6 +4710,7 @@ mod tests {
             // `--parallel 1`: one node at a time, in dispatch order.
             Some(1),
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("run --dag should succeed");
@@ -4789,6 +4818,7 @@ mod tests {
             None,
             Some(1),
             &rocky_core::config::PrincipalRef::unnamed(),
+            None,
         )
         .await
         .expect("the read waits for the in-run producer");
