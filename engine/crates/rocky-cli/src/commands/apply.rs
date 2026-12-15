@@ -813,6 +813,49 @@ fn validate_run_plan_execution_shape(plan_id: &str, run_plan: &RunPlan) -> Resul
              --dag to resume a replication run."
         );
     }
+    // Same shape for the flags the DAG runner does not apply (#3040). A plan
+    // written by an older binary can still carry them; refusing here is what
+    // stops apply from widening that plan to every pipeline.
+    let dropped = [
+        (
+            run_plan.filter.is_some(),
+            "--filter",
+            "the DAG runner ignores the filter and would materialize every source",
+        ),
+        (
+            run_plan.pipeline.is_some(),
+            "--pipeline",
+            "the DAG runner ignores the pipeline selector and would run every pipeline",
+        ),
+        (
+            run_plan.idempotency_key.is_some(),
+            "--idempotency-key",
+            "the DAG runner ignores the key, so a retry would not dedup",
+        ),
+        (
+            run_plan.governance_override.is_some(),
+            "--governance-override",
+            "the DAG runner ignores the override",
+        ),
+        (
+            run_plan.models_dir.is_some(),
+            "--models",
+            "the DAG runner reads each pipeline's own models directory, not the one the plan names",
+        ),
+        (
+            run_plan.env.is_some(),
+            "--env",
+            "a DAG sub-run reconciles no masks, so [mask.<env>] would not be applied",
+        ),
+    ];
+    if run_plan.dag
+        && let Some((_, flag, why)) = dropped.iter().find(|(set, _, _)| *set)
+    {
+        bail!(
+            "plan '{plan_id}' sets both {flag} and --dag; {why}. To run the whole DAG, re-plan \
+             with --dag and without {flag}. To keep {flag}, re-plan without --dag."
+        );
+    }
     Ok(())
 }
 
@@ -1235,12 +1278,14 @@ async fn execute_run_plan(
 
     // `--dag` runs every pipeline as a unified DAG. The DAG runner is still
     // flag-light — it reads config + tooling defaults rather than walking the
-    // same flag matrix as `commands::run::run` — so a persisted `filter`, `env`,
-    // `idempotency_key`, `resume` / `resume_latest`, `pipeline`, `models_dir` or
-    // `governance_override`, plus the cache TTL, are all NOT replayed into its
-    // sub-runs: `run_with_dag` takes no such arguments, resolves each model set
-    // from the pipeline config, and `default_sub_runner` passes `None` for the
-    // rest. The future unification lands separately. Partition *selection* is
+    // same flag matrix as `commands::run::run`. A persisted `filter`,
+    // `idempotency_key`, `resume` / `resume_latest`, `pipeline`, `model`,
+    // `models_dir`, `governance_override` or `env`, plus the cache TTL, are
+    // not applied: `validate_run_plan_execution_shape` refuses the
+    // combinations that would silently widen the run (#3040), and
+    // `run_with_dag` resolves each model set from the pipeline config. A DAG
+    // sub-run reconciles no masks, so `env` has nothing to scope. Partition
+    // *selection* is
     // the carve-out, because dropping it
     // is not a missing convenience but a wrong answer: the time-interval runner
     // reads an empty selection as `--latest`, so a reviewed historical
@@ -8001,6 +8046,68 @@ mod tests {
             .execute_sql("SELECT v FROM proj.marts.orders")
             .expect("the gate's snapshot routed the build into warehouse A");
         assert_eq!(rows.rows.len(), 1, "the model materialized in warehouse A");
+    }
+
+    #[test]
+    fn dag_plan_refuses_scope_flags_the_runner_drops() {
+        let mut plan = minimal_run_plan();
+        plan.dag = true;
+        plan.models = vec![];
+        plan.execution_layers = vec![];
+
+        plan.filter = Some("client=acme".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+filter must be refused");
+        assert!(
+            err.to_string().contains("--filter"),
+            "filter refusal should name the flag: {err}"
+        );
+
+        plan.filter = None;
+        plan.pipeline = Some("alpha".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+pipeline must be refused");
+        // The fix that keeps the DAG comes first: re-planning without --dag
+        // runs one pipeline, which changes what the plan does.
+        assert!(
+            err.to_string()
+                .contains("To run the whole DAG, re-plan with --dag and without --pipeline."),
+            "{err}"
+        );
+
+        plan.pipeline = None;
+        plan.idempotency_key = Some("k1".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+idempotency-key must be refused");
+        assert!(err.to_string().contains("--idempotency-key"), "{err}");
+
+        plan.idempotency_key = None;
+        plan.governance_override = Some(rocky_core::config::GovernanceOverride {
+            workspace_ids: None,
+            allow_empty_workspace_ids: false,
+            grants: vec![],
+            schema_grants: vec![],
+        });
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+governance-override must be refused");
+        assert!(err.to_string().contains("--governance-override"), "{err}");
+
+        plan.governance_override = None;
+        plan.models_dir = Some("other_models".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+models must be refused");
+        assert!(err.to_string().contains("--models"), "{err}");
+
+        plan.models_dir = None;
+        plan.env = Some("prod".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+env must be refused");
+        assert!(err.to_string().contains("--env"), "{err}");
+
+        // A plain `rocky plan --dag` plan still passes.
+        plan.env = None;
+        super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect("a plain --dag plan must pass the shape check");
     }
 
     fn minimal_run_plan() -> RunPlan {

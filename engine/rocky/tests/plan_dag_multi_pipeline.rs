@@ -1,0 +1,215 @@
+//! `rocky plan --dag` on a project with two pipelines (#3040 review).
+//!
+//! `--pipeline` conflicts with `--dag`, so the plan must not need one
+//! pipeline. It previews every replication pipeline, stores a DAG run plan,
+//! and `rocky apply` of that plan runs both pipelines.
+//!
+//! Spawns the real `rocky` binary against a DuckDB fixture with a replication
+//! pipeline (`ingest`) and a transformation pipeline (`transform`).
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const ROCKY_TOML: &str = r#"
+[adapter]
+type = "duckdb"
+path = "fixture.duckdb"
+
+[pipeline.ingest]
+strategy = "full_refresh"
+timestamp_column = "_updated_at"
+
+[pipeline.ingest.source.discovery]
+adapter = "default"
+
+[pipeline.ingest.source.schema_pattern]
+prefix = "raw__"
+separator = "__"
+components = ["source"]
+
+[pipeline.ingest.target]
+catalog_template = "fixture"
+schema_template = "staging__{source}"
+
+[pipeline.ingest.target.governance]
+auto_create_schemas = true
+
+[pipeline.ingest.execution]
+concurrency = 1
+
+[pipeline.transform]
+type = "transformation"
+depends_on = ["ingest"]
+
+[pipeline.transform.target]
+adapter = "default"
+"#;
+
+const MODEL_SQL: &str = "SELECT order_id, customer_id, amount FROM raw__orders.orders\n";
+
+const MODEL_TOML: &str = r#"
+[target]
+catalog = "fixture"
+schema = "staging"
+"#;
+
+const SEED_SQL: &str = r#"
+CREATE SCHEMA IF NOT EXISTS raw__orders;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE raw__orders.orders AS
+SELECT
+    i AS order_id,
+    1 + (i % 5) AS customer_id,
+    CAST(i AS DOUBLE) AS amount,
+    TIMESTAMP '2026-01-01' + INTERVAL (i) SECOND AS _updated_at
+FROM generate_series(1, 10) AS t(i);
+"#;
+
+fn rocky(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rocky"))
+        .arg("-c")
+        .arg(dir.join("rocky.toml"))
+        .args(args)
+        .current_dir(dir)
+        .env("RUST_LOG", "error")
+        .env_remove("ROCKY_IDEMPOTENCY_KEY")
+        .output()
+        .expect("spawn rocky")
+}
+
+fn describe(out: &Output) -> String {
+    format!(
+        "exit {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn table_count(db: &Path, schema: &str, table: &str) -> i64 {
+    let conn = duckdb::Connection::open(db).expect("open duckdb");
+    conn.query_row(
+        "SELECT count(*) FROM information_schema.tables \
+         WHERE table_schema = ? AND table_name = ?",
+        duckdb::params![schema, table],
+        |row| row.get(0),
+    )
+    .expect("query information_schema")
+}
+
+#[test]
+fn plan_dag_on_two_pipelines_plans_and_applies_the_whole_dag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let db = dir.join("fixture.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db).expect("open duckdb");
+        conn.execute_batch(SEED_SQL).expect("seed sql");
+    }
+    fs::write(dir.join("rocky.toml"), ROCKY_TOML).expect("write rocky.toml");
+    let models_dir = dir.join("models");
+    fs::create_dir(&models_dir).expect("mkdir models");
+    fs::write(models_dir.join("stg_orders.sql"), MODEL_SQL).expect("write model sql");
+    fs::write(models_dir.join("stg_orders.toml"), MODEL_TOML).expect("write model toml");
+
+    // Before the fix this exited 1: "multiple pipelines defined (ingest,
+    // transform). Use --pipeline <name> to select one."
+    let plan = rocky(dir, &["plan", "--dag", "--output", "json"]);
+    assert!(plan.status.success(), "plan --dag: {}", describe(&plan));
+    let output: serde_json::Value = serde_json::from_slice(&plan.stdout)
+        .unwrap_or_else(|e| panic!("plan stdout is not JSON: {e}\n{}", describe(&plan)));
+    assert_eq!(
+        output["plan_kind"],
+        serde_json::json!("run"),
+        "{}",
+        describe(&plan)
+    );
+    // The replication pipeline is previewed, though the plan names none.
+    let statements = output["statements"].as_array().expect("statements");
+    assert!(
+        statements
+            .iter()
+            .any(|s| s["target"].as_str() == Some("staging__orders.orders")),
+        "the ingest copy is previewed: {}",
+        describe(&plan)
+    );
+    // The transformation model is in the plan.
+    assert_eq!(
+        output["models"],
+        serde_json::json!(["stg_orders"]),
+        "{}",
+        describe(&plan)
+    );
+    let plan_id = output["plan_id"].as_str().expect("plan_id").to_string();
+
+    // Nothing ran yet.
+    assert_eq!(table_count(&db, "staging__orders", "orders"), 0);
+    assert_eq!(table_count(&db, "staging", "stg_orders"), 0);
+
+    let apply = rocky(dir, &["apply", &plan_id, "--output", "json"]);
+    assert!(apply.status.success(), "apply: {}", describe(&apply));
+
+    // Both pipelines ran: the replication copy and the transformation model.
+    assert_eq!(
+        table_count(&db, "staging__orders", "orders"),
+        1,
+        "ingest ran: {}",
+        describe(&apply)
+    );
+    assert_eq!(
+        table_count(&db, "staging", "stg_orders"),
+        1,
+        "transform ran: {}",
+        describe(&apply)
+    );
+}
+
+/// Control: without `--dag`, a two-pipeline project still needs `--pipeline`.
+#[test]
+fn plan_without_dag_on_two_pipelines_still_needs_a_pipeline() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    {
+        let conn = duckdb::Connection::open(dir.join("fixture.duckdb")).expect("open duckdb");
+        conn.execute_batch(SEED_SQL).expect("seed sql");
+    }
+    fs::write(dir.join("rocky.toml"), ROCKY_TOML).expect("write rocky.toml");
+
+    let plan = rocky(dir, &["plan", "--output", "json"]);
+    assert!(!plan.status.success(), "{}", describe(&plan));
+    assert!(
+        String::from_utf8_lossy(&plan.stderr).contains("multiple pipelines defined"),
+        "{}",
+        describe(&plan)
+    );
+}
+
+/// A `--dag` plan with no compiled models cannot be stored as a replication
+/// plan on a project with two pipelines: that plan would run one pipeline.
+#[test]
+fn plan_dag_without_models_on_two_pipelines_stores_no_plan() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    {
+        let conn = duckdb::Connection::open(dir.join("fixture.duckdb")).expect("open duckdb");
+        conn.execute_batch(SEED_SQL).expect("seed sql");
+    }
+    fs::write(dir.join("rocky.toml"), ROCKY_TOML).expect("write rocky.toml");
+
+    let plan = rocky(dir, &["plan", "--dag", "--output", "json"]);
+    assert!(!plan.status.success(), "{}", describe(&plan));
+    assert!(
+        String::from_utf8_lossy(&plan.stderr).contains("rocky plan --dag stores a run plan"),
+        "{}",
+        describe(&plan)
+    );
+    assert!(
+        !dir.join(".rocky").join("plans").exists()
+            || fs::read_dir(dir.join(".rocky").join("plans"))
+                .expect("plans dir")
+                .next()
+                .is_none(),
+        "no plan is stored"
+    );
+}
