@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **run:** the skip, build and reuse decisions of a run are now stored with its run record (#2759). `rocky history --output json` and `GET /api/v1/runs` list them per run in a new `model_decisions` field: the model, `build`, `skip` or `reused`, a stable `reason_code`, and for a reuse the run whose files it points to. The Runs screen shows them in the run panel. The field is left out when a run recorded no decision, and for runs recorded before this release. An absent field does not mean that nothing was skipped. A decision is not an outcome: a model marked `build` may have failed or never started. The state schema version does not change: an older binary ignores the field. `rocky run --output json` does not change.
+- **compile:** `rocky compile` now warns with `W076` when the warehouses a model runs on read its SQL differently, such as a `/*` inside a comment when DuckDB and Snowflake pipelines can both load it (#3028). Before, compile read the model with no warehouse's rules and reported nothing. `rocky ai` already refused such a draft (#3021). A difference in what `\u` means alone does not fire it. Use `--deny-warnings W076` to make it an error.
 
 ### Fixed
 
