@@ -26,9 +26,9 @@ use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
 use crate::types::{
     DecimalOp, InferredType, RockyType, TypedColumn, arithmetic_result_type, common_supertype_of,
 };
-use crate::with_names::WithNames;
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
+use rocky_sql::with_names::WithNames;
 
 /// A reference location: which file and where in the source.
 #[derive(Debug, Clone)]
@@ -5541,7 +5541,8 @@ pub(crate) fn infer_query_types(
 ) -> Result<SelectInference, String> {
     // Each CTE keeps which of its columns are exact, so an outer expression
     // over one is exact only when the CTE's expression is (#2320).
-    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
+    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> =
+        WithNames::new(env.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let inferred = {
@@ -5771,7 +5772,8 @@ impl SetBranchWalk<'_> {
         place: Option<&str>,
         report: bool,
     ) {
-        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new(env.target);
+        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> =
+            WithNames::new(env.target.parse_dialect().with_names);
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 // A recursive CTE reads itself, not a table of the same name:
@@ -7389,6 +7391,127 @@ mod tests {
                 assert_eq!(&columns[0].data_type, expected, "{sql} on {target:?}");
             }
         }
+    }
+
+    /// Typecheck `models` as a project whose every model runs on `target`,
+    /// over `sources`, and return the type of `model`'s first column.
+    fn first_column_type_on(
+        target: OperandTarget,
+        models: Vec<Model>,
+        sources: &HashMap<String, Vec<TypedColumn>>,
+        model: &str,
+    ) -> RockyType {
+        let dialects = TargetDialects::uniform(target);
+        let project =
+            Project::from_models_for_targets(models, &std::collections::BTreeSet::new(), &dialects)
+                .unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let result =
+            typecheck_project_for_targets(&graph, sources, &project.models, None, &dialects);
+        result.typed_models[model][0].data_type.clone()
+    }
+
+    /// #2696: the read bindings list a read that may be the `WITH` name as
+    /// the `WITH` name, so a walker that asks about it gets an unknown type,
+    /// never `Unlisted` (a `debug_assert`).
+    #[test]
+    fn the_read_bindings_list_an_unsure_read_as_local() {
+        use crate::semantic::NamedRead;
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model(
+                "m",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+        ];
+        let read_on = |dialect: OperandDialect| {
+            let project = Project::from_models_for_targets(
+                models.clone(),
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(Some(dialect).into()),
+            )
+            .unwrap();
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            graph.model_schema("m").unwrap().named_read("orders")
+        };
+        assert_eq!(read_on(OperandDialect::Snowflake), NamedRead::Local);
+        assert_eq!(read_on(OperandDialect::DuckDb), NamedRead::Local);
+    }
+
+    /// #2696: a plain column passes its type through lineage, not through
+    /// type inference. Through a read that may be the `WITH` name or the
+    /// table, it takes neither one's type.
+    #[test]
+    fn a_plain_column_through_an_unsure_read_takes_no_type() {
+        use OperandDialect as D;
+        let sources = HashMap::from([
+            (
+                "t".to_string(),
+                source_schema(&[("v", RockyType::String, false)]),
+            ),
+            (
+                "u".to_string(),
+                source_schema(&[("w", RockyType::Float64, false)]),
+            ),
+        ]);
+        let (cte, table) = (RockyType::Float64, RockyType::String);
+        let sql = |with: &str| format!("WITH {with} AS (SELECT w AS v FROM u) SELECT v FROM t");
+        for (with, target, expected) in [
+            ("t", D::DuckDb, &cte),
+            ("\"t\"", D::DuckDb, &cte),
+            ("\"t\"", D::Postgres, &cte),
+            ("\"t\"", D::Snowflake, &RockyType::Unknown),
+            ("\"T\"", D::Postgres, &table),
+            ("\"T\"", D::Snowflake, &cte),
+        ] {
+            let sql = sql(with);
+            let found = first_column_type_on(
+                Some(target).into(),
+                vec![make_model("m", &sql)],
+                &sources,
+                "m",
+            );
+            assert_eq!(&found, expected, "{sql} on {target:?}");
+        }
+    }
+
+    /// #2696: on PostgreSQL `orders` is not `"Orders"`, so the read reaches
+    /// model `orders` and takes its type. On DuckDB it is the CTE.
+    /// Before, lineage called it the `WITH` name on every warehouse.
+    #[test]
+    fn a_model_past_a_with_name_of_another_case_is_typed_from_the_model() {
+        use OperandDialect as D;
+        let models = || {
+            vec![
+                make_model("orders", "SELECT CAST(1 AS BIGINT) AS id"),
+                make_model(
+                    "m",
+                    "WITH \"Orders\" AS (SELECT w AS id FROM u) SELECT id FROM orders",
+                ),
+            ]
+        };
+        let sources_u = HashMap::from([(
+            "u".to_string(),
+            source_schema(&[("w", RockyType::Float64, false)]),
+        )]);
+        for (target, expected) in [
+            (D::Postgres, RockyType::Int64),
+            (D::DuckDb, RockyType::Float64),
+            // The CTE or `ORDERS`, by a session setting.
+            (D::Snowflake, RockyType::Unknown),
+        ] {
+            let found = first_column_type_on(Some(target).into(), models(), &sources_u, "m");
+            assert_eq!(found, expected, "on {target:?}");
+        }
+        // Several targets that read it differently: no type.
+        let both = OperandTarget::Targets {
+            dialects: vec![D::DuckDb, D::Postgres],
+            unruled: Vec::new(),
+        };
+        assert_eq!(
+            first_column_type_on(both, models(), &sources_u, "m"),
+            RockyType::Unknown
+        );
     }
 
     /// #2696: `W072` binds a quoted `WITH` name the same way. The other branch

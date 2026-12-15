@@ -228,7 +228,16 @@ fn unattributed_mention(
     let top_level_reads = lineage.source_tables.iter().any(|t| {
         t.binding == rocky_sql::lineage::TableBinding::Physical && names_upstream(&t.name)
     });
+    // A read that is the upstream table on some of the model's warehouses and
+    // a `WITH` name on the others (#2696). Lineage gives its columns no
+    // origin, so a mention of the column through it cannot be attributed.
+    // Its name keeps the quotes it was written with.
+    let unsure_read = lineage
+        .unsure_sources
+        .iter()
+        .any(|n| names_upstream(&rocky_core::physical_edges::fold_identifier(n)));
     let reads_upstream = top_level_reads
+        || unsure_read
         || lineage.nested_sources.iter().any(|n| names_upstream(n))
         || lineage
             .source_tables
@@ -279,9 +288,30 @@ fn unattributed_mention(
         Some(q) => format!("{q}.{}", ambiguous.column),
         None => ambiguous.column.clone(),
     };
+    if unsure_read {
+        return Some(format!(
+            "HEAD mentions `{spelled}` and reads `{upstream}` through a name that is a `WITH` name on some of its warehouses and the table on others"
+        ));
+    }
     Some(format!(
         "HEAD still mentions `{spelled}` where lineage cannot tell which relation it reads"
     ))
+}
+
+/// Whether `sql` reads `upstream` through a name that is a `WITH` name on
+/// some of the model's warehouses and the table on others (#2696).
+fn reads_upstream_unsure(head: &CompileResult, model: &str, sql: &str, upstream: &str) -> bool {
+    // Most models never spell the name: skip their parse.
+    if !sql.to_lowercase().contains(&upstream.to_lowercase()) {
+        return false;
+    }
+    let dialect = head.project.target_dialects.parse_dialect(model);
+    // An unsure name keeps the quotes it was written with.
+    rocky_sql::lineage::extract_lineage_with(sql, dialect).is_ok_and(|l| {
+        l.unsure_sources
+            .iter()
+            .any(|n| rocky_core::physical_edges::fold_identifier(n).eq_ignore_ascii_case(upstream))
+    })
 }
 
 fn sorted(set: &BTreeSet<String>) -> Vec<String> {
@@ -323,6 +353,16 @@ fn classify_removed_column_consumers(
         for (name, schema) in &h.semantic_graph.models {
             if name != upstream && schema.upstream.iter().any(|u| u == upstream) {
                 consumers.insert(name.clone());
+            }
+        }
+        // A read that may be a `WITH` name derives no compile edge (#2696),
+        // so a model whose only read of the upstream is such a read is found
+        // here. `unattributed_mention` then decides whether it is `unknown`.
+        for model in &h.project.models {
+            if model.config.name != upstream
+                && reads_upstream_unsure(h, &model.config.name, &model.sql, upstream)
+            {
+                consumers.insert(model.config.name.clone());
             }
         }
     }
@@ -726,6 +766,87 @@ mod tests {
             .filter(|c| c.column_name == column)
             .flat_map(|c| c.consumer_impact.clone())
             .collect()
+    }
+
+    /// Compile `models` (name, SQL) for one warehouse.
+    fn compile_on(
+        dir: &Path,
+        models: &[(&str, &str)],
+        dialect: rocky_compiler::operand_check::OperandDialect,
+    ) -> CompileResult {
+        fs::create_dir_all(dir).unwrap();
+        for (name, sql) in models {
+            write_model(dir, name, sql);
+        }
+        rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: dir.to_path_buf(),
+            target_dialects: rocky_compiler::operand_check::TargetDialects::uniform(
+                Some(dialect).into(),
+            ),
+            ..Default::default()
+        })
+        .expect("the project compiles")
+    }
+
+    /// #2696: on Snowflake, `FROM "orders"` after `WITH orders`, and `FROM
+    /// orders` after `WITH "Orders"`, may be the table or the `WITH` name. It has no compile edge and no column edge,
+    /// so a consumer whose only read is that one must be `unknown`, not left
+    /// out. On DuckDB it is the `WITH` name: not a consumer.
+    #[test]
+    fn a_read_that_may_be_a_with_name_is_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let mart = "WITH orders AS (SELECT 1 AS status) SELECT status FROM \"orders\"";
+        let mart_unquoted = "WITH \"Orders\" AS (SELECT 1 AS status) SELECT status FROM orders";
+        let star = "WITH orders AS (SELECT 1 AS status) SELECT * FROM \"orders\"";
+        let other = "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"";
+        for (dialect, expect_unknown) in [
+            (OperandDialect::Snowflake, true),
+            (OperandDialect::DuckDb, false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let base = compile_on(
+                &tmp.path().join("base"),
+                &[
+                    ("orders", "SELECT 1 AS id, 'x' AS status"),
+                    ("mart", mart),
+                    ("mart_unquoted", mart_unquoted),
+                    ("mart_star", star),
+                    ("mart_other", other),
+                ],
+                dialect,
+            );
+            let head = compile_on(
+                &tmp.path().join("head"),
+                &[
+                    ("orders", "SELECT 1 AS id"),
+                    ("mart", mart),
+                    ("mart_unquoted", mart_unquoted),
+                    ("mart_star", star),
+                    ("mart_other", other),
+                ],
+                dialect,
+            );
+            let impacts =
+                classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+            let unknown: Vec<&str> = impacts
+                .iter()
+                .filter(|i| i.status == ConsumerImpactStatus::Unknown)
+                .map(|i| i.model.as_str())
+                .collect();
+            if expect_unknown {
+                assert_eq!(
+                    unknown,
+                    ["mart", "mart_unquoted"],
+                    "{dialect:?}: {impacts:?}"
+                );
+                assert_eq!(impacts.len(), 2, "{impacts:?}");
+                for impact in &impacts {
+                    assert!(impact.reason.contains("`WITH` name"), "{}", impact.reason);
+                }
+            } else {
+                assert!(impacts.is_empty(), "{dialect:?}: {impacts:?}");
+            }
+        }
     }
 
     /// G5: rename `stg_orders.amount` → `order_amount`. One consumer is

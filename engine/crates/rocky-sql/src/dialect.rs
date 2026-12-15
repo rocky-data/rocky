@@ -18,7 +18,9 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError};
 
-/// How one warehouse reads comments and string literals.
+use crate::with_names::NameRules;
+
+/// How one warehouse reads comments, string literals and `WITH` names.
 ///
 /// The default, [`ParseDialect::UNTARGETED`], is for SQL whose warehouse is
 /// not known. The per-warehouse rules live with the warehouse list, in
@@ -37,6 +39,9 @@ pub struct ParseDialect {
     pub escape_string_constants: bool,
     /// What `\u` and `\U` mean inside `E'…'`.
     pub unicode_escapes: UnicodeEscapes,
+    /// When a `FROM` name reads a `WITH` name that differs in case or quotes
+    /// (#2696). It does not change how the SQL parses.
+    pub with_names: NameRules,
 }
 
 /// What `\u` and `\U` mean inside `E'…'`.
@@ -69,6 +74,7 @@ impl ParseDialect {
         backslash_escapes: false,
         escape_string_constants: false,
         unicode_escapes: UnicodeEscapes::Decode,
+        with_names: NameRules::IGNORE_CASE,
     };
 
     /// True when every warehouse reads `sql` the same way: the comments and
@@ -89,6 +95,7 @@ impl ParseDialect {
                 } else {
                     UnicodeEscapes::Decode
                 },
+                with_names: NameRules::IGNORE_CASE,
             })
             .collect();
         Self::read_alike_under(sql, Self::UNTARGETED, &all)

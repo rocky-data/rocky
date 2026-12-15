@@ -624,6 +624,11 @@ fn extract_deps_from_lineage(
         // that does not exist (#1892).
         match table_ref.binding {
             lineage::TableBinding::Cte => None,
+            // A `WITH` name on some warehouses, a table on others (#2696).
+            // No compile edge: compile edges are seeded before the physical
+            // ones and outrank an exact read, so a guess here could reverse a
+            // true order. `physical_edges` orders it in its weakest tier.
+            lineage::TableBinding::Unsure => None,
             lineage::TableBinding::Physical => Some(&table_ref.name),
         }
     });
@@ -1117,6 +1122,51 @@ mod tests {
             "{derived:?}"
         );
         assert!(derived.skipped_cycle_edges.is_empty(), "{derived:?}");
+    }
+
+    /// #2696: on Snowflake `"orders"` past `WITH orders` is the CTE or the
+    /// table, by a session setting. It derives no compile edge and no
+    /// diagnostic. On DuckDB it is the CTE.
+    #[test]
+    fn a_read_that_may_be_a_with_name_derives_no_compile_edge() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model(
+                "mart",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+        ];
+        let deps_on = |dialect: OperandDialect| {
+            let target: OperandTarget = Some(dialect).into();
+            let (nodes, _, diags) = resolve_dependencies_for_targets(
+                &models,
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(target),
+            )
+            .unwrap();
+            assert!(diags.is_empty(), "{diags:?}");
+            nodes
+                .into_iter()
+                .find(|n| n.name == "mart")
+                .unwrap()
+                .depends_on
+        };
+        assert!(deps_on(OperandDialect::Snowflake).is_empty());
+        assert!(deps_on(OperandDialect::DuckDb).is_empty());
+        // With no `WITH` name, `"orders"` reads the table: the edge is there.
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model("mart", "SELECT id FROM \"orders\""),
+        ];
+        let (nodes, _, _) = resolve_dependencies_for_targets(
+            &models,
+            &std::collections::BTreeSet::new(),
+            &TargetDialects::uniform(Some(OperandDialect::Snowflake).into()),
+        )
+        .unwrap();
+        let mart = nodes.into_iter().find(|n| n.name == "mart").unwrap();
+        assert_eq!(mart.depends_on, vec!["orders".to_string()]);
     }
 
     /// #1354 step 2: a bare read binds to the model that WRITES that table,

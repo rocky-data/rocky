@@ -70,6 +70,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 
 use crate::parser::parse_single_statement_with;
+use crate::with_names::{NameRules, WithNames, WithRead};
 
 /// Returns `true` iff the plain FROM/JOIN table walk is *guaranteed* to
 /// enumerate every upstream source of `sql` — i.e. `sql` is a single plain
@@ -157,13 +158,14 @@ impl Visitor for CompletenessVisitor {
 /// arguments) is a read, lowercased as the containment caller reads
 /// `source_tables`.
 ///
-/// A one-part, unquoted name that a `WITH` clause in scope defines is a
-/// reference to that CTE, not a read. The scope follows SQL: a CTE body sees
-/// the CTEs declared before it; the query body, its sub-queries and its
-/// derived tables see every CTE of the clause.
-/// A quoted CTE name, or a quoted reference, is never taken as the CTE, so
-/// the name stays a read. Any doubt keeps the read: an extra read can only
-/// withhold a model, a missing one could let it build on stale output.
+/// A one-part name that reads a `WITH` name in scope, on every warehouse
+/// `dialect` stands for ([`ParseDialect::with_names`], #2696), is a reference
+/// to that CTE, not a read. The scope follows SQL: a CTE body sees the CTEs
+/// declared before it; the query body, its sub-queries and its derived tables
+/// see every CTE of the clause. A name that is the CTE on some warehouses and
+/// a table on others stays a read. Any doubt keeps the read: an extra read
+/// can only withhold a model, a missing one could let it build on stale
+/// output.
 ///
 /// `None` (fail closed) when:
 ///
@@ -188,6 +190,7 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<Stri
         return None;
     }
     let mut visitor = ReadSetVisitor {
+        rules: dialect.with_names,
         frames: Vec::new(),
         reads: Vec::new(),
         unlistable: false,
@@ -205,13 +208,15 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<Stri
 /// One `Query` node on the walk: the CTE names its table factors see, and
 /// its own `WITH` clause, to scope its children.
 struct ReadSetFrame {
-    /// Lowercased unquoted CTE names visible to this query's own body.
-    scope: Vec<String>,
+    /// The CTE names visible to this query's own body.
+    scope: WithNames<()>,
     /// This query's CTE bodies, by address, with the names each body sees.
-    cte_scopes: Vec<(*const Query, Vec<String>)>,
+    cte_scopes: Vec<(*const Query, WithNames<()>)>,
 }
 
 struct ReadSetVisitor {
+    /// How the warehouses compare a read with a `WITH` name.
+    rules: NameRules,
     frames: Vec<ReadSetFrame>,
     reads: Vec<String>,
     unlistable: bool,
@@ -236,15 +241,6 @@ fn body_is_listable(body: &SetExpr) -> bool {
     }
 }
 
-/// A CTE name that a reference can bind to: lowercased, unquoted only.
-fn cte_name(cte: &sqlparser::ast::Cte) -> Option<String> {
-    let ident = &cte.alias.name;
-    ident
-        .quote_style
-        .is_none()
-        .then(|| ident.value.to_lowercase())
-}
-
 impl Visitor for ReadSetVisitor {
     type Break = ();
 
@@ -257,7 +253,7 @@ impl Visitor for ReadSetVisitor {
         // sees all of them.
         let address: *const Query = query;
         let outer = match self.frames.last() {
-            None => Vec::new(),
+            None => WithNames::new(self.rules),
             Some(parent) => parent
                 .cte_scopes
                 .iter()
@@ -274,10 +270,9 @@ impl Visitor for ReadSetVisitor {
             }
             let mut declared = outer;
             for cte in &with.cte_tables {
-                let name = cte_name(cte);
                 let seen = declared.clone();
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
-                declared.extend(name);
+                declared.insert(&cte.alias.name, ());
             }
             scope = declared;
         }
@@ -309,12 +304,9 @@ impl Visitor for ReadSetVisitor {
                     parts.push(ident);
                 }
                 let cte_reference = match parts.as_slice() {
-                    [only] if only.quote_style.is_none() => {
-                        let folded = only.value.to_lowercase();
-                        self.frames
-                            .last()
-                            .is_some_and(|frame| frame.scope.contains(&folded))
-                    }
+                    [_] => self.frames.last().is_some_and(|frame| {
+                        matches!(frame.scope.get(&name.to_string()), WithRead::Cte(_))
+                    }),
                     _ => false,
                 };
                 if !cte_reference {
@@ -552,8 +544,8 @@ mod tests {
     }
 
     /// A CTE name is a CTE only where SQL scopes it: a body sees the CTEs
-    /// before it, not itself; a quoted name is kept as a
-    /// read. A CTE that shadows a produced table never hides a real read.
+    /// before it, not itself. A CTE that shadows a produced table never hides
+    /// a real read.
     #[test]
     fn a_cte_name_hides_a_read_only_in_its_scope() {
         // The CTE shadows `orders`; the model reads only the CTE.
@@ -585,14 +577,14 @@ mod tests {
             reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM main.orders"),
             list(&["main.orders"])
         );
-        // Quoted on either side: kept as a read.
+        // Quoted on either side: DuckDB ignores case and quotes (#2696).
         assert_eq!(
             reads("WITH \"orders\" AS (SELECT 1 AS id) SELECT id FROM orders"),
-            list(&["orders"])
+            list(&[])
         );
         assert_eq!(
-            reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""),
-            list(&["\"orders\""])
+            reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM \"Orders\""),
+            list(&[])
         );
         // A CTE of a sub-query is not in scope outside it.
         assert_eq!(
@@ -641,5 +633,70 @@ mod tests {
         ] {
             assert_eq!(reads(sql), None, "{sql}");
         }
+    }
+
+    /// #2696: a read that is the CTE on only some of the warehouses the model
+    /// can meet stays a read, so a failed producer of that table withholds
+    /// the model.
+    #[test]
+    fn a_read_that_may_be_a_table_stays_a_read() {
+        use crate::with_names::{NameRule, NameRules};
+        let on = |rules: NameRules, sql: &str| {
+            containment_read_set(
+                sql,
+                ParseDialect {
+                    with_names: rules,
+                    ..ParseDialect::UNTARGETED
+                },
+            )
+        };
+        let snowflake = NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper);
+        let clickhouse = NameRules::only(NameRule::AsSpelled);
+        // Snowflake: the CTE or the table, by a session setting.
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""
+            ),
+            list(&["\"orders\""])
+        );
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders"
+            ),
+            list(&["orders"])
+        );
+        // One name under every Snowflake reading.
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"ORDERS\""
+            ),
+            list(&[])
+        );
+        // ClickHouse: case always matters, quoted or not.
+        assert_eq!(
+            on(
+                clickhouse,
+                "WITH Orders AS (SELECT 1 AS id) SELECT id FROM orders"
+            ),
+            list(&["orders"])
+        );
+        assert_eq!(
+            on(
+                clickhouse,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""
+            ),
+            list(&[])
+        );
+        // A rule Rocky does not know: only an exact spelling is the CTE.
+        assert_eq!(
+            on(
+                NameRules::ANY,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM ORDERS"
+            ),
+            list(&["orders"])
+        );
     }
 }

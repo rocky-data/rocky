@@ -1474,6 +1474,35 @@ fn resolved_check_gate(this_run_gated: bool, inherited_gate: Option<&String>) ->
     this_run_gated || inherited_gate.is_some()
 }
 
+/// Whether the physical-read derivation already reported the mutual pair
+/// `a`/`b`, in either order. Containment drops every guess-only pair as
+/// "bare", but the derivation words it by its evidence: bare, a catalog
+/// fallback, or a read that may be a `WITH` name (#2696). Each wording counts,
+/// so the pair is not reported twice.
+fn mutual_pair_already_reported(a: &str, b: &str, reported: &[String]) -> bool {
+    use rocky_core::physical_edges::{DerivedPhysicalEdges, derivation_warnings};
+    [(a, b), (b, a)].into_iter().any(|(x, y)| {
+        let pair = vec![(x.to_string(), y.to_string())];
+        [
+            DerivedPhysicalEdges {
+                ambiguous_bare_pairs: pair.clone(),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_fallback_pairs: pair.clone(),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_unsure_pairs: pair,
+                ..Default::default()
+            },
+        ]
+        .iter()
+        .flat_map(derivation_warnings)
+        .any(|w| reported.contains(&w))
+    })
+}
+
 /// Input for a single table processing task.
 /// The two endpoints of one replication copy.
 ///
@@ -15491,11 +15520,7 @@ async fn execute_models_phase(
             new_warnings.extend(render(std::slice::from_ref(edge), &[]));
         }
         for (a, b) in &plan.mutual_bare_pairs {
-            let reported_reversed = render(&[], &[(b.clone(), a.clone())]);
-            if reported_reversed
-                .iter()
-                .any(|w| output.scheduling_warnings.contains(w))
-            {
+            if mutual_pair_already_reported(a, b, &output.scheduling_warnings) {
                 continue;
             }
             new_warnings.extend(render(&[], &[(a.clone(), b.clone())]));
@@ -43766,6 +43791,41 @@ auto_create_schemas = true
             warnings[0].contains("would close a dependency cycle"),
             "{warnings:?}"
         );
+    }
+
+    /// A mutual pair the derivation reported in any wording, in either
+    /// order, is not reported again by containment (#2696 review).
+    #[test]
+    fn a_mutual_pair_is_reported_once_whatever_its_evidence() {
+        use rocky_core::physical_edges::{DerivedPhysicalEdges, derivation_warnings};
+        let pair = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+        let wordings = [
+            DerivedPhysicalEdges {
+                ambiguous_bare_pairs: pair("b", "a"),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_fallback_pairs: pair("a", "b"),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_unsure_pairs: pair("b", "a"),
+                ..Default::default()
+            },
+        ];
+        for derived in &wordings {
+            let reported = derivation_warnings(derived);
+            assert_eq!(reported.len(), 1, "{reported:?}");
+            assert!(
+                super::mutual_pair_already_reported("a", "b", &reported),
+                "{reported:?}"
+            );
+        }
+        assert!(!super::mutual_pair_already_reported(
+            "a",
+            "c",
+            &derivation_warnings(&wordings[2])
+        ));
     }
 
     /// Like [`write_model_with_target`], but the model's `[target]` names a

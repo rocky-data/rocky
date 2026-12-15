@@ -130,7 +130,7 @@ use crate::typecheck::{
     rename_relation_columns, select_type_scope,
 };
 use crate::types::{RockyType, TypedColumn};
-use crate::with_names::WithNames;
+use rocky_sql::with_names::{NameRules, WithNames};
 
 /// The warehouse dialects this pass has an implicit-cast table for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -174,10 +174,16 @@ impl OperandDialect {
     }
 
     /// [`Self::parse_dialect`] of the warehouse named by an adapter `type` or
-    /// by a SQL dialect's name. [`ParseDialect::UNTARGETED`] for a warehouse
-    /// this crate has no rules for.
+    /// by a SQL dialect's name. For a warehouse this crate has no rules for,
+    /// [`ParseDialect::UNTARGETED`] with that warehouse's `WITH` name rules.
     pub fn parse_dialect_of(warehouse: &str) -> ParseDialect {
-        Self::from_adapter_type(warehouse).map_or(ParseDialect::UNTARGETED, Self::parse_dialect)
+        Self::from_adapter_type(warehouse).map_or_else(
+            || ParseDialect {
+                with_names: crate::with_names::rules_of_unruled(warehouse),
+                ..ParseDialect::UNTARGETED
+            },
+            Self::parse_dialect,
+        )
     }
 
     /// The display name used in diagnostics.
@@ -238,6 +244,7 @@ impl OperandDialect {
             } else {
                 UnicodeEscapes::Decode
             },
+            with_names: crate::with_names::rules_of(self),
         }
     }
 }
@@ -459,8 +466,11 @@ impl OperandTarget {
         if !unruled.is_empty() {
             return !ParseDialect::reads_alike_everywhere(sql);
         }
+        // The `WITH` name rules do not change how the SQL parses (#2696), so
+        // they are set to one value here, as in `agreed_reading`.
         let decode = |d: ParseDialect| ParseDialect {
             unicode_escapes: UnicodeEscapes::Decode,
+            with_names: NameRules::IGNORE_CASE,
             ..d
         };
         let checked = decode(self.parse_dialect());
@@ -480,7 +490,35 @@ impl OperandTarget {
     /// Targets that differ only in what `\u` means still read every comment
     /// and string alike, so they keep that reading, and a literal they read
     /// differently stays as written ([`UnicodeEscapes::AsWritten`], #3019).
+    ///
+    /// The `WITH` name rules are those of every target together, whatever the
+    /// rest does: they do not change how the SQL parses (#2696).
     pub fn parse_dialect(&self) -> ParseDialect {
+        ParseDialect {
+            with_names: self.with_name_rules(),
+            ..self.agreed_reading()
+        }
+    }
+
+    fn with_name_rules(&self) -> NameRules {
+        let Self::Targets { dialects, unruled } = self else {
+            return NameRules::IGNORE_CASE;
+        };
+        dialects
+            .iter()
+            .map(|d| crate::with_names::rules_of(*d))
+            .chain(
+                unruled
+                    .iter()
+                    .map(|a| crate::with_names::rules_of_unruled(a)),
+            )
+            .reduce(NameRules::union)
+            // A target list that names no warehouse says nothing.
+            .unwrap_or(NameRules::ANY)
+    }
+
+    /// How every target reads comments and strings.
+    fn agreed_reading(&self) -> ParseDialect {
         let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
         let Some(first) = dialects.next() else {
             return ParseDialect::UNTARGETED;
@@ -489,6 +527,7 @@ impl OperandTarget {
         for dialect in dialects {
             let same_u = ParseDialect {
                 unicode_escapes: first.unicode_escapes,
+                with_names: first.with_names,
                 ..dialect
             };
             if same_u != first {
@@ -772,7 +811,8 @@ fn walk_query<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     ctx: &mut Ctx<'_>,
 ) {
-    let mut ctes: WithNames<Vec<TypedColumn>> = WithNames::new(&ctx.target);
+    let mut ctes: WithNames<Vec<TypedColumn>> =
+        WithNames::new(ctx.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let cte_lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
@@ -1472,7 +1512,10 @@ mod tests {
 
     /// #2696: ClickHouse compares names as spelled, so `orders` is not the
     /// `WITH` name `Orders`, also when a model has that name. The read
-    /// bindings still say `WITH` name there, so the read has no type.
+    /// reaches the table `orders` (model `orders` writes `orders_v2`), whose
+    /// `status` is STRING. Rocky has no cast table for ClickHouse, so `SUM`
+    /// over it is a warning. Before, the read bindings called it the `WITH`
+    /// name, and the read had no type.
     #[test]
     fn a_with_name_in_another_case_is_a_miss_on_clickhouse() {
         let clickhouse = OperandTarget::Targets {
@@ -1482,7 +1525,29 @@ mod tests {
         let mut orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
         orders.config.target.table = "orders_v2".to_string();
         let reader = "WITH Orders AS (SELECT 1 AS status) SELECT SUM(status) AS s FROM orders";
-        let codes = codes_on(vec![orders, model("reader", reader)], "orders", &clickhouse);
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "orders", &clickhouse);
+        assert_eq!(codes, vec!["W042".to_string()]);
+        // On DuckDB the read is the CTE, whose `status` is a number.
+        let codes = codes_on(models(), "orders", &Some(OperandDialect::DuckDb).into());
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
+    /// #2696: on Snowflake `"orders"` past `WITH orders` is the CTE or model
+    /// `orders`, by a session setting. The model's `status` is STRING and
+    /// the CTE's a number: neither type is claimed, so `SUM` is not refused.
+    /// The read bindings list the read as the `WITH` name, so every walker
+    /// that asks about it gets an answer.
+    #[test]
+    fn an_unsure_read_of_a_model_name_is_not_refused() {
+        let orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
+        let reader = "WITH orders AS (SELECT 1 AS status) \
+                      SELECT SUM(status) AS s FROM \"orders\"";
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::Snowflake).into());
+        assert!(codes.is_empty(), "{codes:?}");
+        // DuckDB: the CTE, also with no diagnostic.
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::DuckDb).into());
         assert!(codes.is_empty(), "{codes:?}");
     }
 
