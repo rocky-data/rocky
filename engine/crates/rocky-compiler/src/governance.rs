@@ -230,7 +230,7 @@ fn reference_version_diagnostics(
                 lineage
                     .source_tables
                     .iter()
-                    .filter(|t| t.binding == TableBinding::Physical && !t.name.contains('.'))
+                    .filter(|t| t.binding != TableBinding::Cte && !t.name.contains('.'))
                     .map(|t| t.name.as_str()),
             );
         }
@@ -571,6 +571,46 @@ mod tests {
             codes(&reference_version_diagnostics(&project, &decls), E048),
             vec!["bad_ref"]
         );
+    }
+
+    /// #2696: on Snowflake, `FROM "orders_v7"` after `WITH orders_v7` may be
+    /// the table or the `WITH` name, so E048 is still checked. On DuckDB it is
+    /// the `WITH` name, and no E048.
+    #[test]
+    fn e048_checks_a_read_that_may_be_a_with_name() {
+        use crate::operand_check::{OperandDialect, TargetDialects};
+        for (dialect, expected) in [
+            (OperandDialect::Snowflake, vec!["maybe_cte"]),
+            (OperandDialect::DuckDb, vec![]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path();
+            versioned(p, "[[versions]]\nv = 1\n[[versions]]\nv = 2\n");
+            write(
+                p,
+                "maybe_cte.sql",
+                "WITH orders_v7 AS (SELECT 1 AS id) SELECT id FROM \"orders_v7\"",
+            );
+            write(p, "maybe_cte.toml", "");
+            write(
+                p,
+                "_defaults.toml",
+                "[target]\ncatalog = \"wh\"\nschema = \"main\"\n",
+            );
+            let models = Project::load_models(p, None).unwrap();
+            let project = Project::from_models_for_targets(
+                models,
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(Some(dialect).into()),
+            )
+            .unwrap();
+            let decls = collect_version_decls(p);
+            assert_eq!(
+                codes(&reference_version_diagnostics(&project, &decls), E048),
+                expected,
+                "{dialect:?}"
+            );
+        }
     }
 
     #[test]
