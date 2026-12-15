@@ -564,7 +564,7 @@ pub fn resolve_in_dir(
         models_glob,
         &args.run_vars,
         UnparseableModels::Refuse,
-        &crate::commands::target_dialects_at(ctx.config_path),
+        &crate::commands::checked_target_dialects_at(ctx.config_path)?,
     )?;
     resolve(args, &project, models_dir, ctx)
 }
@@ -592,7 +592,7 @@ pub fn resolve_buildable_in_dir(
         models_glob,
         &args.run_vars,
         unparseable,
-        &crate::commands::target_dialects_at(ctx.config_path),
+        &crate::commands::checked_target_dialects_at(ctx.config_path)?,
     )?;
     let mut selected = resolve(args, &project, models_dir, ctx)?;
     let had_models = !selected.is_empty();
@@ -675,9 +675,47 @@ mod tests {
 
     fn ctx(dir: &Path) -> StateContext<'_> {
         StateContext {
-            config_path: dir,
+            // A missing `rocky.toml`: no target for any model.
+            config_path: Path::new("no-such-rocky.toml"),
             state_path: dir,
             cache_ttl_override: None,
+        }
+    }
+
+    /// #3033: a `rocky.toml` that is not valid TOML stops `--select` with
+    /// `--models-dir` instead of reading every model with no warehouse rules.
+    #[test]
+    fn selection_refuses_a_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("a.sql"), "SELECT 1 AS id").unwrap();
+        std::fs::write(
+            models.join("a.toml"),
+            "name = \"a\"\n[strategy]\ntype = \"full_refresh\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"a\"\n",
+        )
+        .unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(&config, "this is = = not toml [").unwrap();
+        let args = SelectionArgs {
+            select: vec!["tag:x".into()],
+            ..Default::default()
+        };
+        let ctx = StateContext {
+            config_path: &config,
+            state_path: dir.path(),
+            cache_ttl_override: None,
+        };
+        for result in [
+            resolve_in_dir(&args, &models, None, &ctx),
+            resolve_buildable_in_dir(&args, &models, None, &ctx, UnparseableModels::Keep),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed to load config"),
+                "{err:#}"
+            );
         }
     }
 
