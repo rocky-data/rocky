@@ -19,7 +19,7 @@ use sqlparser::ast::{self, Expr, InTarget, SelectItem, SetExpr, Statement, Table
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
     Diagnostic, E001, E020, E021, E022, E023, E024, E025, E026, E035, E037, E046, I001, I002,
-    SourceSpan, W001, W002, W004, W005, W006, W024, W046, W056, W072, W075,
+    SourceSpan, W001, W002, W004, W005, W006, W024, W046, W056, W072, W075, W076,
 };
 use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
 use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
@@ -1072,6 +1072,25 @@ fn compute_model_typecheck(
         diagnostics.extend(crate::clause_placement::check_clause_placement(
             model_name, &model.sql, dialect,
         ));
+        // W076: the target warehouses read this SQL differently (#3028).
+        if target.reads_sql_ambiguously(&model.sql) {
+            diagnostics.push(
+                Diagnostic::warning(
+                    W076,
+                    model_name,
+                    format!(
+                        "the warehouses model '{model_name}' runs on read its SQL differently, \
+                         so Rocky checks it with no warehouse's rules and a check can pass on \
+                         SQL one of them runs as something else"
+                    ),
+                )
+                .with_suggestion(
+                    "Rewrite the SQL without a `/*` inside a comment, a `\\` inside a string, \
+                     or an `E'...'` string. Or run the model on one warehouse. \
+                     `rocky compile --deny-warnings W076` makes this an error",
+                ),
+            );
+        }
         // E071: set-operation branches with different column counts.
         diagnostics.extend(crate::set_operation::check_set_operation_widths(
             model_name, &model.sql, dialect,
@@ -7240,6 +7259,77 @@ mod tests {
             .iter()
             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
             .collect()
+    }
+
+    /// W076 codes the typecheck of one model `m` on `target` emits.
+    fn w076_count(target: OperandTarget, sql: &str) -> usize {
+        let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        typecheck_project_for_targets(
+            &graph,
+            &HashMap::new(),
+            &project.models,
+            None,
+            &TargetDialects::uniform(target),
+        )
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.code == "W076" && d.model == "m")
+        .count()
+    }
+
+    fn on(dialects: &[OperandDialect]) -> OperandTarget {
+        OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        }
+    }
+
+    /// #3028: two warehouses that end a string differently get W076; one
+    /// warehouse, two that agree, and SQL they read alike stay quiet.
+    ///
+    /// Mutation that must turn this red: drop the `reads_sql_ambiguously`
+    /// call in `compute_model_typecheck`, or make it always `false`.
+    #[test]
+    fn w076_fires_only_when_the_targets_read_the_sql_differently() {
+        use OperandDialect as D;
+        // DuckDB nests the comment, so it never ends; Snowflake ends it at the
+        // first `*/`.
+        let split = "SELECT 1 AS x /* /* */ , 2 AS y FROM t /* */";
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Snowflake]), split), 1);
+        assert_eq!(w076_count(on(&[D::DuckDb]), split), 0);
+        assert_eq!(w076_count(on(&[D::Snowflake]), split), 0);
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Postgres]), split), 0);
+        assert_eq!(w076_count(OperandTarget::default(), split), 0);
+        // The targets differ, the SQL reads the same.
+        let plain = "SELECT 1 AS x FROM t";
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Snowflake]), plain), 0);
+    }
+
+    /// #3030: W076 also fires for a target with no rules (fail closed), and
+    /// for two targets that agree with each other but not with the reading
+    /// Rocky checks with.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` skip
+    /// targets with `unruled` set, or compare the targets only with each other.
+    #[test]
+    fn w076_fires_for_an_unruled_target_and_for_a_reading_rocky_does_not_use() {
+        use OperandDialect as D;
+        let nested = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for ruled in [vec![D::DuckDb], vec![D::Trino], vec![D::Snowflake], vec![]] {
+            let target = OperandTarget::Targets {
+                dialects: ruled,
+                unruled: vec!["clickhouse".to_string()],
+            };
+            assert_eq!(w076_count(target, nested), 1);
+        }
+        let ruled_only = OperandTarget::Targets {
+            dialects: vec![D::DuckDb],
+            unruled: vec!["clickhouse".to_string()],
+        };
+        assert_eq!(w076_count(ruled_only, "SELECT 1 AS id FROM t"), 0);
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Databricks]), nested), 1);
+        assert_eq!(w076_count(on(&[D::Snowflake, D::Trino]), nested), 0);
     }
 
     /// #2696: the CTE's `v` is DOUBLE and the table's is STRING, so the type

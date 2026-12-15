@@ -83,6 +83,30 @@ impl ParseDialect {
     /// For a caller that does not know the warehouse and must not act on a
     /// wrong reading. SQL that does not parse under one of them is `false`.
     pub fn reads_alike_everywhere(sql: &str) -> bool {
+        let all: Vec<Self> = (1..16u8)
+            .map(|rules| Self {
+                nested_comments: rules & 1 != 0,
+                backslash_escapes: rules & 2 != 0,
+                escape_string_constants: rules & 4 != 0,
+                // `AsWritten` changes how a literal prints, not where it
+                // ends.
+                unicode_escapes: if rules & 8 != 0 {
+                    UnicodeEscapes::Letters
+                } else {
+                    UnicodeEscapes::Decode
+                },
+                with_names: NameRules::IGNORE_CASE,
+            })
+            .collect();
+        Self::read_alike_under(sql, Self::UNTARGETED, &all)
+    }
+
+    /// True when `sql` prints the same under each of `others` as under
+    /// `base`: the comments and strings end at the same place.
+    ///
+    /// For a caller that knows which warehouses read the SQL (#3030). SQL
+    /// that does not parse under one of them is `false`.
+    pub fn read_alike_under(sql: &str, base: Self, others: &[Self]) -> bool {
         // Without one of these no rule applies. This keeps the usual model at
         // no extra parse.
         let may_differ = sql.contains('\\')
@@ -103,25 +127,10 @@ impl ParseDialect {
                     .collect::<Vec<_>>(),
             )
         };
-        let Some(untargeted) = print(Self::UNTARGETED) else {
+        let Some(first) = print(base) else {
             return false;
         };
-        (1..16u8).all(|rules| {
-            let dialect = Self {
-                nested_comments: rules & 1 != 0,
-                backslash_escapes: rules & 2 != 0,
-                escape_string_constants: rules & 4 != 0,
-                // `AsWritten` changes how a literal prints, not where it
-                // ends.
-                unicode_escapes: if rules & 8 != 0 {
-                    UnicodeEscapes::Letters
-                } else {
-                    UnicodeEscapes::Decode
-                },
-                with_names: NameRules::IGNORE_CASE,
-            };
-            print(dialect).as_ref() == Some(&untargeted)
-        })
+        others.iter().all(|d| print(*d).as_ref() == Some(&first))
     }
 
     /// Split `sql` into tokens, comments and whitespace included, each with

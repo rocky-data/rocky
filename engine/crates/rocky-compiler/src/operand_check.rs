@@ -447,6 +447,39 @@ impl OperandTarget {
         }
     }
 
+    /// True when the target warehouses may read `sql` differently from the
+    /// way Rocky checks it (#3028).
+    ///
+    /// With one or more targets that have no rules (ClickHouse, Spark) the
+    /// readings are not known, so the check fails closed: the SQL must read
+    /// alike under every rule set ([`ParseDialect::reads_alike_everywhere`],
+    /// #3030). Otherwise each target's reading is compared with the reading
+    /// Rocky checks with ([`OperandTarget::parse_dialect`]). Targets that
+    /// agree with each other but not with that reading count too. A
+    /// difference in what `\u` means alone does not (#3019). SQL that prints
+    /// alike under every reading ([`ParseDialect::read_alike_under`]) is not
+    /// ambiguous.
+    pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
+        let Self::Targets { dialects, unruled } = self else {
+            return false;
+        };
+        if !unruled.is_empty() {
+            return !ParseDialect::reads_alike_everywhere(sql);
+        }
+        // The `WITH` name rules do not change how the SQL parses (#2696), so
+        // they are set to one value here, as in `agreed_reading`.
+        let decode = |d: ParseDialect| ParseDialect {
+            unicode_escapes: UnicodeEscapes::Decode,
+            with_names: NameRules::IGNORE_CASE,
+            ..d
+        };
+        let checked = decode(self.parse_dialect());
+        let readings: Vec<ParseDialect> =
+            dialects.iter().map(|d| decode(d.parse_dialect())).collect();
+        !(readings.iter().all(|r| *r == checked)
+            || ParseDialect::read_alike_under(sql, checked, &readings))
+    }
+
     /// The reading every warehouse this model runs on agrees on.
     ///
     /// [`ParseDialect::UNTARGETED`] when no target is known, when one target
