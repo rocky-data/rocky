@@ -598,25 +598,56 @@ mod tests {
     }
 
     /// #3030: a target with no rules (ClickHouse) must not switch the check
-    /// off for the targets that have them.
+    /// off, whatever the ruled targets read. Its rules are not known, so a draft
+    /// is accepted only when every rule set reads it alike.
     ///
-    /// Mutation that must turn this red: drop the `has_unruled_target` push.
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` return
+    /// `false` when `unruled` is not empty, or compare the unruled target with
+    /// one fixed reading.
     #[test]
     fn an_unruled_target_does_not_skip_the_check() {
-        let targets = TargetDialects::uniform(OperandTarget::Targets {
-            dialects: vec![OperandDialect::DuckDb],
-            unruled: vec!["clickhouse".to_string()],
-        });
+        use OperandDialect::{DuckDb, Snowflake, Trino};
         let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
-        let err = validate_proposed_source(sql, "sql", None, None, None, &targets)
-            .expect_err("DuckDB nests, the unknown target may not");
-        assert!(err.contains("read this SQL differently"), "{err}");
-        validate_proposed_source("SELECT 1 AS id", "sql", None, None, None, &targets)
-            .expect("reads alike");
+        for ruled in [vec![DuckDb], vec![Trino], vec![Snowflake], vec![]] {
+            let targets = TargetDialects::uniform(OperandTarget::Targets {
+                dialects: ruled.clone(),
+                unruled: vec!["clickhouse".to_string()],
+            });
+            let err = validate_proposed_source(sql, "sql", None, None, None, &targets)
+                .expect_err("the unknown target may read it another way");
+            assert!(
+                err.contains("read this SQL differently"),
+                "{ruled:?}: {err}"
+            );
+            validate_proposed_source("SELECT 1 AS id", "sql", None, None, None, &targets)
+                .expect("reads alike");
+        }
     }
 
-    /// #3030: Snowflake and Trino both read comments flat, so a draft they
-    /// read alike is not refused because DuckDB would read it otherwise.
+    /// #3030: two warehouses that agree with each other but not with the
+    /// reading Rocky checks with are still refused. DuckDB and Databricks both
+    /// nest the comment, but differ on `\'`, so Rocky checks with the flat
+    /// reading.
+    ///
+    /// Mutation that must turn this red: compare the targets only with each
+    /// other, not with `parse_dialect()`.
+    #[test]
+    fn two_targets_that_agree_but_not_with_the_checked_reading_are_refused() {
+        use OperandDialect::{Databricks, DuckDb, Postgres, SqlServer};
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for pair in [
+            [DuckDb, Databricks],
+            [DuckDb, SqlServer],
+            [Postgres, Databricks],
+        ] {
+            let err = validate_on(&pair, sql).expect_err("Rocky reads it differently");
+            assert!(err.contains("read this SQL differently"), "{pair:?}: {err}");
+        }
+    }
+
+    /// #3030: Snowflake and Trino both read comments flat, as Rocky checks
+    /// them, so a draft they read alike is not refused because DuckDB would
+    /// read it otherwise.
     #[test]
     fn a_draft_is_judged_on_its_own_warehouses_only() {
         use OperandDialect::{Snowflake, Trino};

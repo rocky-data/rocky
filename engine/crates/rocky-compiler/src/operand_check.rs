@@ -440,34 +440,34 @@ impl OperandTarget {
         }
     }
 
-    /// True when two of the target warehouses read comments or strings
-    /// differently, so [`OperandTarget::parse_dialect`] falls back to
-    /// [`ParseDialect::UNTARGETED`] and `sql` is not read the same way
-    /// everywhere (#3028).
+    /// True when the target warehouses may read `sql` differently from the
+    /// way Rocky checks it (#3028).
     ///
-    /// A target with no rules (ClickHouse, Spark) reads by rules not known
-    /// here; the untargeted reading stands in for it, so it still counts
-    /// against the ruled targets (#3030). A difference in what `\u` means
-    /// alone does not count (#3019). SQL that the targets' own readings print
-    /// alike ([`ParseDialect::read_alike_under`]) is not ambiguous.
+    /// With one or more targets that have no rules (ClickHouse, Spark) the
+    /// readings are not known, so the check fails closed: the SQL must read
+    /// alike under every rule set ([`ParseDialect::reads_alike_everywhere`],
+    /// #3030). Otherwise each target's reading is compared with the reading
+    /// Rocky checks with ([`OperandTarget::parse_dialect`]). Targets that
+    /// agree with each other but not with that reading count too. A
+    /// difference in what `\u` means alone does not (#3019). SQL that prints
+    /// alike under every reading ([`ParseDialect::read_alike_under`]) is not
+    /// ambiguous.
     pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
-        let mut readings: Vec<ParseDialect> = match self {
-            Self::Targets { dialects, .. } => dialects
-                .iter()
-                .map(|d| ParseDialect {
-                    unicode_escapes: UnicodeEscapes::Decode,
-                    ..d.parse_dialect()
-                })
-                .collect(),
-            Self::Unconfigured => Vec::new(),
-        };
-        if matches!(self, Self::Targets { unruled, .. } if !unruled.is_empty()) {
-            readings.push(ParseDialect::UNTARGETED);
-        }
-        let Some((&first, rest)) = readings.split_first() else {
+        let Self::Targets { dialects, unruled } = self else {
             return false;
         };
-        !(rest.iter().all(|r| *r == first) || ParseDialect::read_alike_under(sql, first, rest))
+        if !unruled.is_empty() {
+            return !ParseDialect::reads_alike_everywhere(sql);
+        }
+        let decode = |d: ParseDialect| ParseDialect {
+            unicode_escapes: UnicodeEscapes::Decode,
+            ..d
+        };
+        let checked = decode(self.parse_dialect());
+        let readings: Vec<ParseDialect> =
+            dialects.iter().map(|d| decode(d.parse_dialect())).collect();
+        !(readings.iter().all(|r| *r == checked)
+            || ParseDialect::read_alike_under(sql, checked, &readings))
     }
 
     /// The reading every warehouse this model runs on agrees on.
