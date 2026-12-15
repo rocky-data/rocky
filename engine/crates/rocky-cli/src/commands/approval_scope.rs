@@ -722,7 +722,7 @@ mod warehouse_reading_tests {
                 models_glob: None,
             }],
             seeds_dir: None,
-            target_dialects: crate::commands::target_dialects_at(&fx.config),
+            target_dialects: crate::commands::compile::target_dialects_at(&fx.config),
         };
         let capabilities = crate::commands::plan::compute_embedded_capabilities_for_scope(
             &fx.config,
