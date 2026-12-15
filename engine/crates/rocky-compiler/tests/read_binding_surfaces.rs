@@ -192,10 +192,11 @@ fn the_e059_reason_reads_the_schema_the_read_reaches() {
 /// Model `orders` writes `orders` and sums its own `status`. The cache says
 /// `status` is a string; the model's output says it is an integer. `SUM`
 /// over a string is refused on DuckDB (`E042`), so the refusal shows which
-/// type the self-read took.
+/// type the self-read took. Only a cache entry keyed by the bare name types
+/// it: the DuckDB seed path of `rocky test` and `rocky ci` writes those.
 #[test]
 fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
-    let run = |cached: bool| {
+    let run = |cache_key: Option<&str>| {
         let dir = tempfile::tempdir().unwrap();
         write_model(
             dir.path(),
@@ -204,14 +205,9 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
             "SELECT CAST(SUM(status) AS INTEGER) AS status FROM orders",
             "",
         );
-        let source_schemas = if cached {
-            HashMap::from([(
-                "orders".to_string(),
-                vec![column("status", RockyType::String)],
-            )])
-        } else {
-            HashMap::new()
-        };
+        let source_schemas = cache_key.map_or_else(HashMap::new, |key| {
+            HashMap::from([(key.to_string(), vec![column("status", RockyType::String)])])
+        });
         let result = compile(&CompilerConfig {
             models_dir: dir.path().to_path_buf(),
             source_schemas,
@@ -238,7 +234,96 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
     };
     // Cached as a string: refused. Before, the operand check took the
     // model's own `status INTEGER` and passed it.
-    assert_eq!(run(true), vec!["E042"]);
+    assert_eq!(run(Some("orders")), vec!["E042"]);
     // No cache entry: unknown, not refused.
-    assert!(run(false).is_empty(), "{:?}", run(false));
+    assert!(run(None).is_empty(), "{:?}", run(None));
+    // A warehouse schema cache is keyed `<schema>.<table>`. A bare read
+    // names no schema, and the compiler does not know the connection's
+    // default schema, so the self-read is unknown, as any bare read of a
+    // source table is. The operand check on it does not fire.
+    assert!(
+        run(Some("main.orders")).is_empty(),
+        "{:?}",
+        run(Some("main.orders"))
+    );
+}
+
+/// `E022` asks whether a `time_interval` model's time column is proven
+/// not null, by walking `trace_column` (#2695). Model `ti` reads the source
+/// table `orders`, whose `d` is nullable. Model `orders` writes `orders_v2`
+/// from a table Rocky has no schema for.
+///
+/// The walk stops at the source table, whose `d` is nullable, so `E022`
+/// fires. Before, the walk went on into model `orders`, met an unknown
+/// input and gave up the proof, so `E022` stayed silent though the run reads
+/// a nullable column.
+#[test]
+fn e022_follows_the_table_a_read_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "orders",
+        "orders_v2",
+        "SELECT d FROM raw.nosuch",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "ti",
+        "ti",
+        "SELECT d, 1 AS n FROM orders WHERE e >= @start_date AND e < @end_date",
+        "[strategy]\ntype = \"time_interval\"\ntime_column = \"d\"\ngranularity = \"day\"\n",
+    );
+    let nullable = |name: &str, nullable: bool| TypedColumn {
+        name: name.to_string(),
+        data_type: RockyType::Date,
+        nullable,
+    };
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "orders".to_string(),
+            vec![nullable("d", true), nullable("e", false)],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let ti: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == "ti")
+        .map(|d| &*d.code)
+        .collect();
+    assert!(ti.contains(&"E022"), "{:?}", result.diagnostics);
+}
+
+/// A qualified read of an upstream model's target reaches that model, so
+/// the surfaces that list what a model reads keep it (#2695), even when a
+/// bare read of the model's name reaches the source table.
+#[test]
+fn a_qualified_read_of_a_model_target_keeps_the_model_in_the_read_list() {
+    let dir = tempfile::tempdir().unwrap();
+    compile_orders(dir.path(), true, false);
+    write_model(
+        dir.path(),
+        "mixed",
+        "mixed",
+        "SELECT a.id FROM warehouse.main.orders_v2 AS a JOIN orders AS b ON a.id = b.id",
+        "depends_on = [\"orders\"]",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "orders".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let graph = &result.semantic_graph;
+    assert_eq!(graph.read_model("mixed", "orders"), None);
+    assert!(graph.may_read_model("mixed", "orders"));
+    assert_eq!(graph.read_upstream("mixed"), vec!["orders"]);
 }

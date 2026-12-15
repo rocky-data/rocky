@@ -115,7 +115,9 @@ pub struct ModelSchema {
     /// `resolve.rs` derives the DAG edge with (#1354). A `WITH` name the
     /// query reads is listed too, as [`ReadTarget::Local`], unless a table of
     /// that name is also read. Which of the two a read is follows the model's
-    /// target warehouse (#2696).
+    /// target warehouse (#2696). A qualified read of an upstream model's
+    /// target table is listed too, as [`ReadTarget::Model`] of that model
+    /// (#2695).
     ///
     /// `None` for a schema built without the project's SQL, such as a
     /// hand-built graph: read it through [`Self::named_read`]. Not serialized.
@@ -810,6 +812,28 @@ pub fn build_semantic_graph(
                         slot.insert(target);
                     }
                 }
+            }
+        }
+        // A qualified read of an upstream model's target table binds to that
+        // model, as the type checker types it (`qualified_upstream_model`).
+        // Listed so `may_read_model` keeps the model among what the reader
+        // reads (#2695). No lookup by a read's spelling sees these keys: a
+        // bare name has no dot, and `read_model` resolves a dotted read by
+        // name.
+        let qualified = lineage_result
+            .source_tables
+            .iter()
+            .filter(|t| t.binding == lineage::TableBinding::Physical)
+            .map(|t| &t.name)
+            .chain(lineage_result.nested_sources.iter())
+            .filter(|name| name.contains('.'));
+        for name in qualified {
+            if let Some(m) =
+                crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
+            {
+                reads
+                    .entry(rocky_core::physical_edges::fold_identifier(name))
+                    .or_insert_with(|| ReadTarget::Model(m.to_string()));
             }
         }
         // A read that may be the `WITH` name or a table (#2696) is listed as

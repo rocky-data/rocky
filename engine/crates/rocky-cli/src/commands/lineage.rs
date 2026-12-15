@@ -346,7 +346,9 @@ pub fn run_lineage(
                     let indent = "  ".repeat(i + 1);
                     println!(
                         "{indent}<- {}.{} ({})",
-                        edge.source.model, edge.source.column, edge.transform
+                        result.semantic_graph.edge_source_name(edge),
+                        edge.source.column,
+                        edge.transform
                     );
                 }
             }
@@ -370,7 +372,10 @@ pub fn run_lineage(
                 if let Some(edge) = incoming.first() {
                     println!(
                         "  {} <- {}.{} ({})",
-                        col_def.name, edge.source.model, edge.source.column, edge.transform
+                        col_def.name,
+                        result.semantic_graph.edge_source_name(edge),
+                        edge.source.column,
+                        edge.transform
                     );
                 } else {
                     println!("  {} (no lineage)", col_def.name);
@@ -1015,5 +1020,46 @@ mod tests {
             None,
         )
         .expect("a missing rocky.toml must not refuse `rocky lineage`");
+    }
+
+    /// #2695: the JSON edge of `rocky lineage` names what the read reaches.
+    /// Model `orders` writes `orders_v2`, so `FROM orders_v2` reaches model
+    /// `orders`: the edge's source is `orders`, which joins the `orders`
+    /// node, and the model view of `orders` lists the edge. Before, the
+    /// source was `orders_v2`, a node that is no model.
+    #[test]
+    fn a_lineage_edge_names_the_model_its_read_reaches() {
+        let root = TempDir::new().unwrap();
+        let models_dir = root.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        write_model(&models_dir, "orders", "SELECT id FROM source.raw.ord");
+        fs::write(
+            models_dir.join("orders.toml"),
+            "name = \"orders\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"orders_v2\"\n",
+        )
+        .unwrap();
+        write_model(&models_dir, "model_reader", "SELECT id FROM orders_v2");
+        let result = compile_chain(&models_dir);
+
+        let json = serde_json::to_value(lineage_output(&result, "model_reader").unwrap()).unwrap();
+        assert_eq!(json["edges"][0]["source"]["model"], "orders", "{json:#}");
+        let nodes: Vec<&str> = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["model"].as_str().unwrap())
+            .collect();
+        assert!(nodes.contains(&"orders"), "{json:#}");
+        assert!(!nodes.contains(&"orders_v2"), "{json:#}");
+
+        let view = lineage_output(&result, "orders").unwrap();
+        assert!(
+            view.edges
+                .iter()
+                .any(|e| e.source.model == "orders" && e.target.model == "model_reader"),
+            "{:?}",
+            view.edges
+        );
     }
 }
