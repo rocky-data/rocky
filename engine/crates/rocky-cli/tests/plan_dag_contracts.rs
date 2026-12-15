@@ -132,18 +132,18 @@ adapter = "other"
     config
 }
 
-/// Run `rocky plan --dag --pipeline rep --filter source=orders --models models`
-/// and return the saved plan, or the refusal.
+/// Run `rocky plan --dag`, the shape the CLI accepts (`--pipeline`,
+/// `--filter` and `--models` conflict with `--dag`), and return the saved
+/// plan, or the refusal. The project has three pipelines; the plan names none.
 async fn dag_plan(root: &Path, config: &Path) -> Result<serde_json::Value, String> {
     let options = PlanRunOptions {
         dag: true,
-        models_dir: Some(root.join("models")),
         ..Default::default()
     };
     rocky_cli::commands::plan::plan(
         config,
-        Some("source=orders"),
-        Some("rep"),
+        None,
+        None,
         None,
         &options,
         false,
@@ -181,6 +181,15 @@ async fn a_dag_plan_describes_each_pipelines_sources_on_its_own_warehouse() {
     let plan = dag_plan(&root, &config)
         .await
         .unwrap_or_else(|e| panic!("a NOT NULL source on silver's warehouse is planned: {e}"));
+    // The saved plan is one `rocky apply` accepts: a DAG plan with no
+    // pipeline, filter or models selector.
+    assert_eq!(plan["payload"]["dag"], serde_json::json!(true), "{plan}");
+    for field in ["pipeline", "filter", "models_dir"] {
+        assert!(
+            plan["payload"][field].is_null(),
+            "a --dag plan stores no {field}: {plan}"
+        );
+    }
     let capabilities = &plan["payload"]["policy_capabilities"];
     assert_eq!(
         capabilities["described_source_schemas"]["ext.customers"][0]["nullable"],
