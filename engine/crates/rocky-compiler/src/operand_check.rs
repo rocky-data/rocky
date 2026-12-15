@@ -440,6 +440,25 @@ impl OperandTarget {
         }
     }
 
+    /// True when two of the known target warehouses read comments or strings
+    /// differently, so [`OperandTarget::parse_dialect`] falls back to
+    /// [`ParseDialect::UNTARGETED`] and `sql` is not read the same way
+    /// everywhere (#3028).
+    ///
+    /// A difference in what `\u` means alone does not count (#3019). A model
+    /// whose SQL every combination of the rules reads alike
+    /// ([`ParseDialect::reads_alike_everywhere`]) is also not ambiguous.
+    pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
+        let mut readings = self.known_dialects().iter().map(|d| ParseDialect {
+            unicode_escapes: UnicodeEscapes::Decode,
+            ..d.parse_dialect()
+        });
+        let Some(first) = readings.next() else {
+            return false;
+        };
+        !(readings.all(|r| r == first) || ParseDialect::reads_alike_everywhere(sql))
+    }
+
     /// The reading every warehouse this model runs on agrees on.
     ///
     /// [`ParseDialect::UNTARGETED`] when no target is known, when one target

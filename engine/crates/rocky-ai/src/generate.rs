@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::Model;
-use rocky_sql::dialect::{ParseDialect, UnicodeEscapes};
+use rocky_sql::dialect::ParseDialect;
 
 use crate::client::{AiError, LlmClient, LlmResponse};
 use crate::prompt;
@@ -384,14 +384,7 @@ fn validate_generated_code(
 /// them runs as something else. `\u` alone does not count, as in
 /// [`OperandTarget::parse_dialect`].
 fn refuse_ambiguous_reading(sql: &str, target: &OperandTarget) -> Result<(), String> {
-    let mut readings = target.known_dialects().iter().map(|d| ParseDialect {
-        unicode_escapes: UnicodeEscapes::Decode,
-        ..d.parse_dialect()
-    });
-    let Some(first) = readings.next() else {
-        return Ok(());
-    };
-    if readings.all(|r| r == first) || ParseDialect::reads_alike_everywhere(sql) {
+    if !target.reads_sql_ambiguously(sql) {
         return Ok(());
     }
     Err(
