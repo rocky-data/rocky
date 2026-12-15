@@ -597,6 +597,33 @@ mod tests {
         assert!(err.contains("read this SQL differently"), "{err}");
     }
 
+    /// #3030: a target with no rules (ClickHouse) must not switch the check
+    /// off for the targets that have them.
+    ///
+    /// Mutation that must turn this red: drop the `has_unruled_target` push.
+    #[test]
+    fn an_unruled_target_does_not_skip_the_check() {
+        let targets = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: vec![OperandDialect::DuckDb],
+            unruled: vec!["clickhouse".to_string()],
+        });
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        let err = validate_proposed_source(sql, "sql", None, None, None, &targets)
+            .expect_err("DuckDB nests, the unknown target may not");
+        assert!(err.contains("read this SQL differently"), "{err}");
+        validate_proposed_source("SELECT 1 AS id", "sql", None, None, None, &targets)
+            .expect("reads alike");
+    }
+
+    /// #3030: Snowflake and Trino both read comments flat, so a draft they
+    /// read alike is not refused because DuckDB would read it otherwise.
+    #[test]
+    fn a_draft_is_judged_on_its_own_warehouses_only() {
+        use OperandDialect::{Snowflake, Trino};
+        validate_on(&[Snowflake, Trino], "SELECT 1 AS id /* /* */ -- */")
+            .expect("both read it alike");
+    }
+
     #[test]
     fn a_draft_with_one_reading_is_not_refused_for_it() {
         use OperandDialect::{DuckDb, Postgres, Snowflake, Trino};

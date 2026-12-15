@@ -440,23 +440,34 @@ impl OperandTarget {
         }
     }
 
-    /// True when two of the known target warehouses read comments or strings
+    /// True when two of the target warehouses read comments or strings
     /// differently, so [`OperandTarget::parse_dialect`] falls back to
     /// [`ParseDialect::UNTARGETED`] and `sql` is not read the same way
     /// everywhere (#3028).
     ///
-    /// A difference in what `\u` means alone does not count (#3019). A model
-    /// whose SQL every combination of the rules reads alike
-    /// ([`ParseDialect::reads_alike_everywhere`]) is also not ambiguous.
+    /// A target with no rules (ClickHouse, Spark) reads by rules not known
+    /// here; the untargeted reading stands in for it, so it still counts
+    /// against the ruled targets (#3030). A difference in what `\u` means
+    /// alone does not count (#3019). SQL that the targets' own readings print
+    /// alike ([`ParseDialect::read_alike_under`]) is not ambiguous.
     pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
-        let mut readings = self.known_dialects().iter().map(|d| ParseDialect {
-            unicode_escapes: UnicodeEscapes::Decode,
-            ..d.parse_dialect()
-        });
-        let Some(first) = readings.next() else {
+        let mut readings: Vec<ParseDialect> = match self {
+            Self::Targets { dialects, .. } => dialects
+                .iter()
+                .map(|d| ParseDialect {
+                    unicode_escapes: UnicodeEscapes::Decode,
+                    ..d.parse_dialect()
+                })
+                .collect(),
+            Self::Unconfigured => Vec::new(),
+        };
+        if matches!(self, Self::Targets { unruled, .. } if !unruled.is_empty()) {
+            readings.push(ParseDialect::UNTARGETED);
+        }
+        let Some((&first, rest)) = readings.split_first() else {
             return false;
         };
-        !(readings.all(|r| r == first) || ParseDialect::reads_alike_everywhere(sql))
+        !(rest.iter().all(|r| *r == first) || ParseDialect::read_alike_under(sql, first, rest))
     }
 
     /// The reading every warehouse this model runs on agrees on.
