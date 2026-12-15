@@ -7304,6 +7304,32 @@ mod tests {
         assert_eq!(w076_count(on(&[D::DuckDb, D::Snowflake]), plain), 0);
     }
 
+    /// #3030: W076 also fires for a target with no rules (fail closed), and
+    /// for two targets that agree with each other but not with the reading
+    /// Rocky checks with.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` skip
+    /// targets with `unruled` set, or compare the targets only with each other.
+    #[test]
+    fn w076_fires_for_an_unruled_target_and_for_a_reading_rocky_does_not_use() {
+        use OperandDialect as D;
+        let nested = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for ruled in [vec![D::DuckDb], vec![D::Trino], vec![D::Snowflake], vec![]] {
+            let target = OperandTarget::Targets {
+                dialects: ruled,
+                unruled: vec!["clickhouse".to_string()],
+            };
+            assert_eq!(w076_count(target, nested), 1);
+        }
+        let ruled_only = OperandTarget::Targets {
+            dialects: vec![D::DuckDb],
+            unruled: vec!["clickhouse".to_string()],
+        };
+        assert_eq!(w076_count(ruled_only, "SELECT 1 AS id FROM t"), 0);
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Databricks]), nested), 1);
+        assert_eq!(w076_count(on(&[D::Snowflake, D::Trino]), nested), 0);
+    }
+
     /// #2696: the CTE's `v` is DOUBLE and the table's is STRING, so the type
     /// says which one the read reached. Unsure is `Unknown`: never the
     /// table's type, and never an outer query's CTE.
