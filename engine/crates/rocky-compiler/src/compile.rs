@@ -756,6 +756,7 @@ pub fn compile_project(
                 &type_check.typed_models,
                 ContractScope {
                     graph: &semantic_graph,
+                    shadowed: &type_check.shadowed_sources,
                     targets: &config.target_dialects,
                     models: &project.models,
                     strict: config.strict_contracts,
@@ -1146,6 +1147,7 @@ pub fn compile_incremental(
                 &type_check.typed_models,
                 ContractScope {
                     graph: &semantic_graph,
+                    shadowed: &type_check.shadowed_sources,
                     targets: &config.target_dialects,
                     models: &project.models,
                     strict: config.strict_contracts,
@@ -1459,7 +1461,7 @@ fn cast_target_reason(target: &crate::operand_check::OperandTarget) -> String {
 /// Why `column` of `model` has no known type, for the `E059` message.
 fn unknown_type_reason(
     graph: &SemanticGraph,
-    typed_models: &IndexMap<String, Vec<TypedColumn>>,
+    relations: crate::typecheck::Relations<'_>,
     model: &str,
     column: &str,
     target: &crate::operand_check::OperandTarget,
@@ -1472,10 +1474,10 @@ fn unknown_type_reason(
     };
     let source = &*edge.source.model;
     let source_column = &*edge.source.column;
-    let input_type = typed_models
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(source))
-        .and_then(|(_, columns)| columns.iter().find(|c| &*c.name == source_column))
+    // What the read reaches when the SQL runs, as the type checker typed
+    // it (#2695): not the model the read's spelling names.
+    let input_type = relations
+        .column(model, source, source_column)
         .map(|c| &c.data_type);
     match (input_type, &edge.transform) {
         (None, _) => {
@@ -1515,6 +1517,9 @@ fn names_outside_the_compile(config: &CompilerConfig) -> std::collections::BTree
 #[derive(Clone, Copy)]
 struct ContractScope<'a> {
     graph: &'a SemanticGraph,
+    /// The source schemas a model's name shadows, to type a read of that
+    /// name that does not reach the model (#2674).
+    shadowed: &'a HashMap<String, Vec<TypedColumn>>,
     targets: &'a crate::operand_check::TargetDialects,
     /// The project's models, for the repeated-name check (`E062`).
     models: &'a [rocky_core::models::Model],
@@ -1596,6 +1601,7 @@ fn validate_all_contracts(
 ) -> Vec<Diagnostic> {
     let ContractScope {
         graph,
+        shadowed,
         targets,
         models,
         strict,
@@ -1616,7 +1622,9 @@ fn validate_all_contracts(
             let target = targets.for_model(model_name);
             let diags = if strict {
                 let reason = |column: &str| {
-                    unknown_type_reason(graph, typed_models, model_name, column, target)
+                    let relations =
+                        crate::typecheck::Relations::new(graph, typed_models, None, shadowed, None);
+                    unknown_type_reason(graph, relations, model_name, column, target)
                 };
                 contracts::validate_contract_with(model_name, schema, contract, Some(&reason))
             } else {
@@ -2331,8 +2339,10 @@ mod tests {
         let project = crate::project::Project::from_models(Vec::new()).unwrap();
         let graph = crate::semantic::build_semantic_graph(&project, &HashMap::new()).unwrap();
         let targets = crate::operand_check::TargetDialects::default();
+        let shadowed = HashMap::new();
         let scope = ContractScope {
             graph: &graph,
+            shadowed: &shadowed,
             targets: &targets,
             models: &[],
             strict: false,

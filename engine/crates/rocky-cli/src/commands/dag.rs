@@ -521,7 +521,8 @@ fn build_column_lineage_from_models(
         .iter()
         .map(|e| LineageEdgeRecord {
             source: LineageQualifiedColumn {
-                model: e.source.model.to_string(),
+                // What the read reaches, not its spelling (#2695).
+                model: graph.edge_source_name(e).to_string(),
                 column: e.source.column.to_string(),
             },
             target: LineageQualifiedColumn {

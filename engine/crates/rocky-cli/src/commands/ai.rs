@@ -718,23 +718,22 @@ struct UpstreamDiff {
 
 /// The typed schemas of `model`'s direct upstreams in this compile. An
 /// upstream with no known schema (e.g. a cold source-schema cache) is left
-/// out rather than recorded as empty.
+/// out rather than recorded as empty, and so is a declared upstream whose
+/// name the model's SQL reads as another table (#2695).
 fn current_upstream_schemas(
     result: &CompileResult,
     model: &str,
 ) -> std::collections::BTreeMap<String, Vec<TypedColumn>> {
-    let Some(schema) = result.semantic_graph.model_schema(model) else {
-        return std::collections::BTreeMap::new();
-    };
-    schema
-        .upstream
-        .iter()
+    result
+        .semantic_graph
+        .read_upstream(model)
+        .into_iter()
         .filter_map(|up| {
             result
                 .type_check
                 .typed_models
                 .get(up)
-                .map(|cols| (up.clone(), cols.clone()))
+                .map(|cols| (up.to_string(), cols.clone()))
         })
         .collect()
 }

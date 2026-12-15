@@ -148,12 +148,28 @@ impl<'a> Relations<'a> {
                 .and_then(|(s, by_name)| qualified_upstream_model(read, &s.upstream, by_name));
             return Reach::Typed(model.unwrap_or(read).to_string());
         }
-        // A model's read of its own name (the table its last run built, as
-        // the schema cache has it) is typed as before #2674.
-        if read == reader || !self.graph.models.contains_key(read) {
+        let named = reader_schema.map_or(NamedRead::NotComputed, |s| s.named_read(read));
+        // A model's read of its own name (an incremental self-read) reads the
+        // table as it is before the run writes it: typed from the source
+        // schema cache of that name, or unknown when the cache has none
+        // (#2695). Never from the model's own output: that is what the run is
+        // computing, and it is the table only when the model writes the
+        // connection's default schema. `resolve.rs` never binds a read to its
+        // reader, so a self-read binds to no model, or to a sibling that
+        // writes a table of that name.
+        if read == reader {
+            return match named {
+                NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+                NamedRead::ThatModel
+                | NamedRead::Source
+                | NamedRead::Unlisted
+                | NamedRead::NotComputed => Reach::Shadowed,
+            };
+        }
+        if !self.graph.models.contains_key(read) {
             return Reach::Typed(read.to_string());
         }
-        match reader_schema.map_or(NamedRead::NotComputed, |s| s.named_read(read)) {
+        match named {
             NamedRead::ThatModel | NamedRead::NotComputed => Reach::Typed(read.to_string()),
             NamedRead::Source => Reach::Shadowed,
             NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
@@ -178,7 +194,7 @@ impl<'a> Relations<'a> {
     }
 
     /// The column `column` of what `reader`'s read spelled `read` reaches.
-    fn column(&self, reader: &str, read: &str, column: &str) -> Option<&'a TypedColumn> {
+    pub(crate) fn column(&self, reader: &str, read: &str, column: &str) -> Option<&'a TypedColumn> {
         match self.reach(reader, read) {
             Reach::Typed(key) => {
                 let columns = self.typed.get(&key)?;

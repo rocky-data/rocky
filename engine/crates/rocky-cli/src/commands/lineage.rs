@@ -14,11 +14,16 @@ use crate::output::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Convert a borrowed `LineageEdge` into a serializable record.
-fn to_edge_record(edge: &rocky_compiler::semantic::LineageEdge) -> LineageEdgeRecord {
+/// Convert a borrowed `LineageEdge` into a serializable record. The source
+/// names what the read reaches (#2695): the model it binds to, else the
+/// table as spelled.
+fn to_edge_record(
+    graph: &rocky_compiler::semantic::SemanticGraph,
+    edge: &rocky_compiler::semantic::LineageEdge,
+) -> LineageEdgeRecord {
     LineageEdgeRecord {
         source: LineageQualifiedColumn {
-            model: edge.source.model.to_string(),
+            model: graph.edge_source_name(edge).to_string(),
             column: edge.source.column.to_string(),
         },
         target: LineageQualifiedColumn {
@@ -50,11 +55,12 @@ pub(crate) fn row_selection_for_trace(
             ));
         }
     } else {
+        // The model each read reaches (#2695). A table outside the project
+        // has no row-selection edges into it.
         for edge in graph.trace_column(model_name, column) {
-            points.push((
-                edge.source.model.to_string(),
-                edge.source.column.to_string(),
-            ));
+            if let Some(model) = graph.edge_source_model(edge) {
+                points.push((model.to_string(), edge.source.column.to_string()));
+            }
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -69,7 +75,10 @@ pub(crate) fn row_selection_for_trace(
                 edge.target_model.to_string(),
                 edge.target_column.as_deref().map(str::to_string),
                 edge.kind.to_string(),
-                edge.source.model.to_string(),
+                graph
+                    .read_model(&edge.target_model, &edge.source.model)
+                    .unwrap_or(&edge.source.model)
+                    .to_string(),
                 edge.source.column.to_string(),
             ));
         }
@@ -270,7 +279,7 @@ pub fn run_lineage(
                 .semantic_graph
                 .edges
                 .iter()
-                .filter(|e| &*e.source.model == model_name)
+                .filter(|e| result.semantic_graph.edge_source_is(e, model_name))
                 .collect()
         } else {
             result
@@ -284,7 +293,10 @@ pub fn run_lineage(
         for edge in &edges {
             println!(
                 "  \"{}.{}\" -> \"{}.{}\";",
-                edge.source.model, edge.source.column, edge.target.model, edge.target.column
+                result.semantic_graph.edge_source_name(edge),
+                edge.source.column,
+                edge.target.model,
+                edge.target.column
             );
         }
         println!("}}");
@@ -399,8 +411,10 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
         .semantic_graph
         .edges
         .iter()
-        .filter(|e| &*e.target.model == model_name || &*e.source.model == model_name)
-        .map(to_edge_record)
+        .filter(|e| {
+            &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
+        })
+        .map(|e| to_edge_record(&result.semantic_graph, e))
         .collect();
     // Look up typed columns for this model from the typecheck pass so each
     // `LineageColumnDef` can carry its inferred `data_type`. The typed schema
@@ -432,13 +446,13 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
     if seen_nodes.insert(model_name.to_string()) {
         node_ids.push(model_name.to_string());
     }
-    for edge in result
-        .semantic_graph
-        .edges
-        .iter()
-        .filter(|e| &*e.target.model == model_name || &*e.source.model == model_name)
-    {
-        for endpoint in [&edge.source.model, &edge.target.model] {
+    for edge in result.semantic_graph.edges.iter().filter(|e| {
+        &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
+    }) {
+        for endpoint in [
+            result.semantic_graph.edge_source_name(edge),
+            &edge.target.model,
+        ] {
             let name = endpoint.to_string();
             if seen_nodes.insert(name.clone()) {
                 node_ids.push(name);
@@ -555,7 +569,10 @@ pub fn column_lineage_output(
     } else {
         result.semantic_graph.trace_column(model_name, column)
     };
-    let trace: Vec<LineageEdgeRecord> = trace_edges.iter().map(|e| to_edge_record(e)).collect();
+    let trace: Vec<LineageEdgeRecord> = trace_edges
+        .iter()
+        .map(|e| to_edge_record(&result.semantic_graph, e))
+        .collect();
 
     // Author-time downstream-impact preview: every column that transitively
     // consumes `(model_name, column)`. Always computed (independent of

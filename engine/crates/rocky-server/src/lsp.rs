@@ -2167,22 +2167,16 @@ impl LanguageServer for RockyLsp {
                 }
                 items
             }
-            CompletionContext::ColumnReference(ref model_name) => {
-                let mut items = Vec::new();
-                if let Some(result) = compile_result
-                    && let Some(schema) = result.semantic_graph.model_schema(model_name)
-                {
-                    for col in &schema.columns {
-                        items.push(CompletionItem {
-                            label: col.name.clone(),
-                            kind: Some(CompletionItemKind::FIELD),
-                            detail: Some(format!("column from {model_name}")),
-                            ..Default::default()
-                        });
-                    }
+            CompletionContext::ColumnReference(ref qualifier) => match compile_result {
+                Some(result) => {
+                    let reader = Url::parse(&uri)
+                        .ok()
+                        .and_then(|url| self.model_for_uri(result, &url))
+                        .map(|m| m.config.name.as_str());
+                    column_reference_items(result, reader, qualifier)
                 }
-                items
-            }
+                None => Vec::new(),
+            },
             CompletionContext::Function => SQL_FUNCTIONS
                 .iter()
                 .map(|(name, doc)| CompletionItem {
@@ -2403,9 +2397,12 @@ impl LanguageServer for RockyLsp {
                     }));
                 }
 
-                // Also check upstream model columns (for qualified refs like model.col)
-                if let Some(schema) = result.semantic_graph.model_schema(model_name) {
-                    for upstream_name in &schema.upstream {
+                // Also check the columns of the upstream models the SQL reads
+                // (for qualified refs like model.col). A model the reader lists
+                // but whose name its read reaches another table is skipped
+                // (#2695).
+                {
+                    for upstream_name in result.semantic_graph.read_upstream(model_name) {
                         if let Some(up_cols) = result.type_check.typed_models.get(upstream_name)
                             && let Some(col) = up_cols.iter().find(|c| c.name == *w)
                         {
@@ -2491,8 +2488,13 @@ impl LanguageServer for RockyLsp {
 
             // Find the deepest source (leaf of the lineage trace)
             if let Some(source_edge) = edges.last() {
-                let source_model_name = &source_edge.source.model;
-                if let Some(source_model) = result.project.model(source_model_name) {
+                // The model the read reaches, not the one its spelling names
+                // (#2695): a source table ends the trace.
+                if let Some(source_model) = result
+                    .semantic_graph
+                    .edge_source_model(source_edge)
+                    .and_then(|name| result.project.model(name))
+                {
                     let target_path = std::path::Path::new(&source_model.file_path);
                     if let Ok(target_uri) = Url::from_file_path(target_path) {
                         // Try to find the column's position in the source model's SQL
@@ -2509,9 +2511,10 @@ impl LanguageServer for RockyLsp {
                 }
             }
 
-            // 3. Fallback: if the column exists in an upstream model, go there
-            if let Some(schema) = result.semantic_graph.model_schema(model_name) {
-                for upstream_name in &schema.upstream {
+            // 3. Fallback: if the column exists in an upstream model the SQL
+            //    reads, go there
+            {
+                for upstream_name in result.semantic_graph.read_upstream(model_name) {
                     if let Some(up_cols) = result.type_check.typed_models.get(upstream_name)
                         && up_cols.iter().any(|c| c.name == word)
                         && let Some(upstream_model) = result.project.model(upstream_name)
@@ -3213,6 +3216,21 @@ impl LanguageServer for RockyLsp {
                 // The prompt carries the model's upstream schemas: a project
                 // model has its pipeline's region, any other table the
                 // regions of the replication, snapshot or load that writes it.
+                // The prompt shows only the declared upstreams the SQL may
+                // read: one whose name the SQL reads as another table would
+                // show the AI the wrong schema (#2695). Residency still
+                // covers every declared upstream.
+                let prompt_upstreams: Vec<String> = resolved_data
+                    .upstream_models
+                    .iter()
+                    .filter(|name| {
+                        lock.as_ref().is_none_or(|r| {
+                            r.semantic_graph
+                                .may_read_model(&resolved_data.model_name, name)
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 let (up_models, up_tables): (Vec<&str>, Vec<&str>) = resolved_data
                     .upstream_models
                     .iter()
@@ -3236,6 +3254,10 @@ impl LanguageServer for RockyLsp {
                 let usage = self
                     .ai_usage_recorder("lsp_ai_contract_fix", Some(&resolved_data.model_name))
                     .await;
+                let resolved_data = AiContractActionData {
+                    upstream_models: prompt_upstreams,
+                    ..resolved_data
+                };
                 let outcome = resolve_ai_contract_action(
                     &resolved_data,
                     &typed_models,
@@ -3492,6 +3514,55 @@ impl LanguageServer for RockyLsp {
             ),
             new_text: formatted,
         }]))
+    }
+}
+
+/// The columns to offer after `qualifier.` in `reader`'s file (#2695). In a
+/// model's file `qualifier` is a read of that model: the columns are those of
+/// what the read reaches, not of the model its spelling names. `FROM orders`,
+/// when model `orders` writes `orders_v2`, reads the table `orders`, so its
+/// columns come from that table's cached schema. Outside a model's file the
+/// qualifier is looked up by name.
+fn column_reference_items(
+    result: &CompileResult,
+    reader: Option<&str>,
+    qualifier: &str,
+) -> Vec<CompletionItem> {
+    let graph = &result.semantic_graph;
+    let reached = match reader {
+        Some(reader) => graph.read_model(reader, qualifier),
+        None => graph
+            .models
+            .get_key_value(qualifier)
+            .map(|(name, _)| name.as_str()),
+    };
+    let field = |name: &str, detail: String| CompletionItem {
+        label: name.to_string(),
+        kind: Some(CompletionItemKind::FIELD),
+        detail: Some(detail),
+        ..Default::default()
+    };
+    match reached {
+        Some(model) => graph
+            .model_schema(model)
+            .map(|schema| {
+                schema
+                    .columns
+                    .iter()
+                    .map(|col| field(&col.name, format!("column from {model}")))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => result
+            .type_check
+            .shadowed_sources
+            .get(qualifier)
+            .map(|cols| {
+                cols.iter()
+                    .map(|col| field(&col.name, format!("column from table {qualifier}")))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -3926,15 +3997,21 @@ pub(crate) fn build_contract_quickfix(
     // 3. Structural validation: at least one direct upstream must expose the
     //    column under its typed schema. Otherwise the fix would just trade
     //    E010/E013 for a fresh resolution error.
-    let upstream_has_column =
-        model
-            .config
-            .depends_on
-            .iter()
-            .any(|dep| match result.type_check.typed_models.get(dep) {
-                Some(cols) => cols.iter().any(|c| c.name == column),
-                None => false,
-            });
+    //    A declared upstream whose name the SQL reads as another table does
+    //    not count (#2695).
+    let upstream_has_column = model
+        .config
+        .depends_on
+        .iter()
+        .filter(|dep| {
+            result
+                .semantic_graph
+                .may_read_model(&model.config.name, dep)
+        })
+        .any(|dep| match result.type_check.typed_models.get(dep) {
+            Some(cols) => cols.iter().any(|c| c.name == column),
+            None => false,
+        });
     if !upstream_has_column {
         return None;
     }
@@ -9233,6 +9310,80 @@ adapter = "db"
         assert_eq!(uri_extension("file:///path/to/file.sql"), "sql");
         assert_eq!(uri_extension("file:///path/to/file.toml"), "toml");
         assert_eq!(uri_extension("file:///no-extension"), "");
+    }
+
+    /// #2695: model `orders` writes `orders_v2` from `raw.ord_src`; the
+    /// warehouse also has a source table `orders`. `src_reader` reads
+    /// `orders` (the source) and declares the model; `model_reader` reads
+    /// `orders_v2` (the model).
+    fn compile_orders_beside_a_source(dir: &std::path::Path) -> CompileResult {
+        let write = |name: &str, table: &str, sql: &str, extra: &str| {
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{extra}\n[target]\ncatalog = \"warehouse\"\n\
+                     schema = \"main\"\ntable = \"{table}\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("{name}.sql")), sql).unwrap();
+        };
+        write(
+            "orders",
+            "orders_v2",
+            "SELECT CAST(id AS VARCHAR) AS id FROM raw.ord_src",
+            "",
+        );
+        write(
+            "src_reader",
+            "src_reader",
+            "SELECT id FROM orders",
+            "depends_on = [\"orders\"]",
+        );
+        write(
+            "model_reader",
+            "model_reader",
+            "SELECT id FROM orders_v2",
+            "",
+        );
+        rocky_compiler::compile::compile(&CompilerConfig {
+            models_dir: dir.to_path_buf(),
+            source_schemas: std::collections::HashMap::from([(
+                "orders".to_string(),
+                vec![rocky_compiler::types::TypedColumn {
+                    name: "source_id".to_string(),
+                    data_type: rocky_compiler::types::RockyType::Int64,
+                    nullable: false,
+                }],
+            )]),
+            ..Default::default()
+        })
+        .expect("compile")
+    }
+
+    /// #2695: `orders.` in `src_reader` completes the source table's columns,
+    /// not model `orders`'s; `orders_v2.` in `model_reader` completes the
+    /// model's. Outside a model's file the name is looked up as before.
+    #[test]
+    fn a_qualified_column_completion_offers_what_the_read_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = compile_orders_beside_a_source(dir.path());
+        let items = |reader: Option<&str>, qualifier: &str| -> Vec<(String, String)> {
+            column_reference_items(&result, reader, qualifier)
+                .into_iter()
+                .map(|i| (i.label, i.detail.unwrap_or_default()))
+                .collect()
+        };
+        let pair = |label: &str, detail: &str| vec![(label.to_string(), detail.to_string())];
+        assert_eq!(
+            items(Some("src_reader"), "orders"),
+            pair("source_id", "column from table orders")
+        );
+        assert_eq!(
+            items(Some("model_reader"), "orders_v2"),
+            pair("id", "column from orders")
+        );
+        assert_eq!(items(None, "orders"), pair("id", "column from orders"));
     }
 
     // ── Completion: pipeline step keywords (#1800) ───────────────────────
