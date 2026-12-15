@@ -7330,6 +7330,20 @@ mod tests {
         assert_eq!(w076_count(on(&[D::Snowflake, D::Trino]), nested), 0);
     }
 
+    /// #3051: Snowflake and Redshift differ only on `E'`, which this SQL never
+    /// uses, so every target reads it the same way and W076 stays quiet. The
+    /// same SQL with an `E'` string still fires.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` compare
+    /// the whole rule sets and skip `ParseDialect::read_alike_under`.
+    #[test]
+    fn w076_stays_quiet_when_every_target_reads_the_sql_alike() {
+        use OperandDialect as D;
+        let sql = "SELECT 1 AS x /* /* */ , 2 AS y FROM t /* */";
+        assert_eq!(w076_count(on(&[D::Snowflake, D::Redshift]), sql), 0);
+        assert_eq!(w076_count(on(&[D::Redshift, D::Snowflake]), sql), 0);
+    }
+
     /// #2696: the CTE's `v` is DOUBLE and the table's is STRING, so the type
     /// says which one the read reached. Unsure is `Unknown`: never the
     /// table's type, and never an outer query's CTE.
