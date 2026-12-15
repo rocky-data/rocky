@@ -829,13 +829,24 @@ pub const W058: &str = "W058";
 /// the code when its own compile knows the key's type from the schema cache.
 pub const W075: &str = "W075";
 
+/// The warehouses a model runs on read its SQL differently (#3028): one ends a
+/// comment or string where another does not (a nested `/*`, a `\\` in a
+/// string, an `E'...'` string). No single reading is right for every target, so
+/// the compile reads the model with no warehouse's rules and its other checks
+/// can pass on SQL that one warehouse runs as something else.
+///
+/// Emitted by `rocky compile` (`typecheck.rs`). A difference in what `\u`
+/// means alone does not fire it. A warning, because the checks still run on
+/// the neutral reading. Escalate with `rocky compile --deny-warnings W076`.
+pub const W076: &str = "W076";
+
 /// Every warning code the compile pipeline can emit: the `W###` codes above
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
     W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W024, W030, W031, W041, W042, W043,
     W044, W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072,
-    W075, P002,
+    W075, W076, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so
