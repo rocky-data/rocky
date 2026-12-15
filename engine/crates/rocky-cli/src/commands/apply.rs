@@ -816,40 +816,44 @@ fn validate_run_plan_execution_shape(plan_id: &str, run_plan: &RunPlan) -> Resul
     // Same shape for the flags the DAG runner does not apply (#3040). A plan
     // written by an older binary can still carry them; refusing here is what
     // stops apply from widening that plan to every pipeline.
-    if run_plan.dag && run_plan.filter.is_some() {
+    let dropped = [
+        (
+            run_plan.filter.is_some(),
+            "--filter",
+            "the DAG runner ignores the filter and would materialize every source",
+        ),
+        (
+            run_plan.pipeline.is_some(),
+            "--pipeline",
+            "the DAG runner ignores the pipeline selector and would run every pipeline",
+        ),
+        (
+            run_plan.idempotency_key.is_some(),
+            "--idempotency-key",
+            "the DAG runner ignores the key, so a retry would not dedup",
+        ),
+        (
+            run_plan.governance_override.is_some(),
+            "--governance-override",
+            "the DAG runner ignores the override",
+        ),
+        (
+            run_plan.models_dir.is_some(),
+            "--models",
+            "the DAG runner reads each pipeline's own models directory, not the one the plan names",
+        ),
+        (
+            run_plan.env.is_some(),
+            "--env",
+            "a DAG sub-run reconciles no masks, so [mask.<env>] would not be applied",
+        ),
+    ];
+    if run_plan.dag
+        && let Some((_, flag, why)) = dropped.iter().find(|(set, _, _)| *set)
+    {
         bail!(
-            "plan '{plan_id}' sets both --filter and --dag; the DAG runner ignores the filter \
-             and would materialize every source. Re-plan without --dag."
-        );
-    }
-    if run_plan.dag && run_plan.pipeline.is_some() {
-        bail!(
-            "plan '{plan_id}' sets both --pipeline and --dag; the DAG runner ignores the pipeline \
-             selector and would run every pipeline. Re-plan without --dag."
-        );
-    }
-    if run_plan.dag && run_plan.idempotency_key.is_some() {
-        bail!(
-            "plan '{plan_id}' sets both --idempotency-key and --dag; the DAG runner ignores the \
-             key, so a retry would not dedup. Re-plan without --dag."
-        );
-    }
-    if run_plan.dag && run_plan.governance_override.is_some() {
-        bail!(
-            "plan '{plan_id}' sets both --governance-override and --dag; the DAG runner ignores \
-             the override. Re-plan without --dag."
-        );
-    }
-    if run_plan.dag && run_plan.models_dir.is_some() {
-        bail!(
-            "plan '{plan_id}' sets both --models and --dag; the DAG runner reads each pipeline's \
-             own models directory, not the one the plan names. Re-plan without --dag."
-        );
-    }
-    if run_plan.dag && run_plan.env.is_some() {
-        bail!(
-            "plan '{plan_id}' sets both --env and --dag; a DAG sub-run reconciles no masks, so \
-             [mask.<env>] would not be applied. Re-plan without --dag."
+            "plan '{plan_id}' sets both {flag} and --dag; {why}. To run the whole DAG, re-plan \
+             with --dag and without {flag}. To keep {flag}, re-plan without --dag."
         );
     }
     Ok(())
@@ -8063,7 +8067,13 @@ mod tests {
         plan.pipeline = Some("alpha".to_string());
         let err = super::validate_run_plan_execution_shape("plan-1", &plan)
             .expect_err("dag+pipeline must be refused");
-        assert!(err.to_string().contains("--pipeline"), "{err}");
+        // The fix that keeps the DAG comes first: re-planning without --dag
+        // runs one pipeline, which changes what the plan does.
+        assert!(
+            err.to_string()
+                .contains("To run the whole DAG, re-plan with --dag and without --pipeline."),
+            "{err}"
+        );
 
         plan.pipeline = None;
         plan.idempotency_key = Some("k1".to_string());

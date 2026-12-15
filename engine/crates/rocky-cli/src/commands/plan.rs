@@ -33,6 +33,11 @@ use super::{filter_table_matches, matches_filter, parse_filter};
 #[error("model '{0}' not found (no transformation model with that name)")]
 pub struct ModelNotFound(pub String);
 
+/// Why `rocky plan --dag` stores no plan when it builds no run plan.
+const DAG_NEEDS_RUN_PLAN: &str = "rocky plan --dag stores a run plan, and none was built \
+     (no compiled models, or the build failed). A replication plan would run one pipeline, not \
+     the DAG, so no plan is stored. Use `rocky run --dag`, or plan each pipeline without --dag.";
+
 /// Bundle of `rocky plan` execution flags persisted into `RunPlan` so
 /// `rocky apply <plan-id>` can honour them. Mirrors the flag surface of
 /// `rocky run`; `model` also scopes the SQL preview and model metadata.
@@ -119,13 +124,538 @@ pub async fn plan(
         "failed to load config from {}",
         config_path.display()
     ))?;
-    let (name, pipeline) = registry::resolve_replication_pipeline(&rocky_cfg, pipeline_name)?;
-    let pattern = pipeline.schema_pattern()?;
+    // A `--dag` plan describes what `rocky apply` runs: every pipeline of the
+    // DAG. So it previews every replication pipeline and needs none named
+    // (`--pipeline` conflicts with `--dag`). A plain plan resolves one.
+    let replication_pipelines: Vec<(&str, &rocky_core::config::ReplicationPipelineConfig)> =
+        if run_options.dag {
+            rocky_cfg
+                .pipelines
+                .iter()
+                .filter_map(|(name, p)| p.as_replication().map(|r| (name.as_str(), r)))
+                .collect()
+        } else {
+            vec![registry::resolve_replication_pipeline(
+                &rocky_cfg,
+                pipeline_name,
+            )?]
+        };
+    // The pipeline whose target adapter the single-adapter previews use
+    // (governance, budget, intent, cost). For a `--dag` plan with no
+    // replication pipeline, that is the first pipeline the config declares.
+    let (name, primary_adapter): (&str, &str) = match replication_pipelines.first() {
+        Some((name, pipeline)) => (name, pipeline.target.adapter.as_str()),
+        None => {
+            let (name, pipeline) = rocky_cfg
+                .pipelines
+                .iter()
+                .next()
+                .context("no pipelines defined in config")?;
+            (name.as_str(), pipeline.target_adapter())
+        }
+    };
     let parsed_filter = filter.map(parse_filter).transpose()?;
 
     let adapter_registry = registry::AdapterRegistry::from_config(&rocky_cfg)?;
+    let warehouse_adapter = adapter_registry.warehouse_adapter(primary_adapter)?;
+
+    let mut output = PlanOutput::new(filter.unwrap_or("").to_string());
+    output.env = env.map(str::to_string);
+    let mut connectors = Vec::new();
+    for (pipeline_name, pipeline) in &replication_pipelines {
+        connectors.extend(
+            preview_replication_pipeline(
+                &rocky_cfg,
+                config_path,
+                pipeline_name,
+                pipeline,
+                parsed_filter.as_ref(),
+                run_options,
+                &adapter_registry,
+                &mut output,
+            )
+            .await?,
+        );
+    }
+
+    // --- Governance preview (Wave A + C-1 + C-2) -------------------------
+    //
+    // The post-DAG reconcile loop at `rocky run` (see commands/run.rs) walks
+    // compiled models and fires classification / masking / retention via the
+    // `GovernanceAdapter`. Preview the same work here without calling the
+    // adapter — the action rows parallel `statements` but represent
+    // control-plane operations rather than warehouse SQL. Models are loaded
+    // from the conventional `models/` directory next to the config; a
+    // missing directory is not an error, and neither is an existing but
+    // empty one (a replication-only project that keeps `models/.gitkeep`
+    // in git — the dagster scaffold does this on purpose, #1991). Both
+    // produce empty action arrays and the three fields omit themselves
+    // from JSON (#1997).
+    let models_dir = config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("models");
+    tracing::debug!(
+        models_dir = %models_dir.display(),
+        models_dir_exists = models_dir.exists(),
+        "plan: models_dir check"
+    );
+    if models_dir.exists() && models_dir_has_model_source(&models_dir) {
+        let adapter_type = rocky_cfg
+            .adapters
+            .get(primary_adapter)
+            .map(|a| a.adapter_type.as_str())
+            .unwrap_or("");
+        populate_governance_actions(
+            &rocky_cfg,
+            &models_dir,
+            env,
+            adapter_type,
+            &mut output,
+            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+        )
+        .context("failed to compute governance action preview")?;
+    }
+
+    // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
+    //
+    // When models exist and the target adapter is Databricks or Iceberg, fetch
+    // per-table byte statistics from the warehouse, propagate costs through the
+    // DAG, and emit E027 diagnostics for any model whose projected cost exceeds
+    // its declared `[budget]` ceiling.
+    //
+    // This replaces the stub stats used at compile time with real catalog data.
+    // Compile stays offline; plan is the natural budget-enforcement surface.
+    //
+    // A/B/C decision: **B (rocky plan)** — plan already performs live
+    // warehouse I/O (discovery, governance) and is the pre-run validation
+    // surface.  Compile stays CI/pre-commit/LSP-safe (offline); run is too
+    // late (partial execution possible).  If catalog stats are unavailable
+    // (adapter not Databricks/Iceberg, table not found, network error) the
+    // check degrades gracefully — no diagnostic is emitted rather than
+    // blocking on missing data.
+    //
+    // Leaf-table decision: the model's own TARGET table is used as the stat
+    // source (option A in advisor review).  This proxies "current run ≈
+    // current table size," maps 1:1 to `DESCRIBE DETAIL`, and avoids the
+    // N-source aggregation problem for joins. Databricks-Unity returns only
+    // `sizeInBytes` (no row count without ANALYZE); the stat is stored as
+    // row_count=1 / avg_row_bytes=sizeInBytes so `estimated_bytes` equals
+    // the real table size.  `max_bytes_scanned` is therefore the correct
+    // ceiling lever for Databricks; `max_usd` estimates are unreliable
+    // without per-row cost data.  The live-verify sandbox schema tests the
+    // `max_bytes_scanned` path end-to-end.
+    //
+    // on_breach policy: per-model `on_breach` is honoured — "warn" → Warning
+    // diagnostic (does not set has_budget_errors), "error" → Error diagnostic
+    // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
+    if models_dir.exists() {
+        let budget_diagnostics = check_plan_budget(
+            &models_dir,
+            primary_adapter,
+            &adapter_registry,
+            &rocky_cfg,
+            config_path,
+        )
+        .await;
+        let has_errors = budget_diagnostics
+            .iter()
+            .any(|d| d.severity == rocky_compiler::diagnostic::Severity::Error);
+        output.budget_diagnostics = budget_diagnostics;
+        output.has_budget_errors = has_errors;
+    }
+
+    // --- Semantic breaking-change verdict (capability-embed — decision-support) --------
+    //
+    // REPORTING ONLY. Computed AFTER the budget check and BEFORE plan
+    // persistence so the classifier's findings live on `output` but never
+    // enter the persisted `RunPlan` / `ReplicationPlan` payloads (those are
+    // content-hashed into `plan_id`; including findings would shift the id).
+    // The verdict never gates: planned statements and the exit code are
+    // unchanged regardless of severity. The hard gate is `rocky plan
+    // promote`. Skipped (verdict omitted) unless `--semantic` is set; on
+    // `--semantic` with no usable baseline the verdict is omitted rather
+    // than fabricated.
+    if semantic {
+        output.breaking_verdict =
+            compute_semantic_verdict(config_path, &models_dir, base_ref, state_path);
+    }
+
+    // --- Plan-spine persistence (Cluster 3 B, Phase 2 + Phase 5b) ---------
+    //
+    // Persist a `RunPlan` when the project has compiled models, or a
+    // `ReplicationPlan` for replication-only projects (no `models/`
+    // directory, or `models/` exists but compile returns zero models).
+    // In both cases `output.plan_id` ends up populated so `rocky apply`
+    // can re-execute the same intent. Plan write is best-effort —
+    // failure is logged as a warning, not an error, so CLI invocations
+    // in CI environments without `.rocky/` write access still emit the
+    // statement preview.
+    //
+    // The run-plan compile honours `--models` when set; otherwise the
+    // conventional `models/` directory next to the config is used.
+    let blueprint_models_dir = run_options
+        .models_dir
+        .clone()
+        .unwrap_or_else(|| models_dir.clone());
+
+    // --- Intent check (RV2-P1, experimental — report-only) ---------------
+    //
+    // REPORT-ONLY, like `--semantic`: the verdict goes on `output`, never
+    // into the persisted payload (plan files are a trusted input, #1943, so
+    // an unsigned verdict there would be forgeable). It relaxes no gate and
+    // never changes the exit code (#1459). The INTENT itself is persisted
+    // via `run_options.intent` in `build_and_persist_run_plan`.
+    if let Some(intent) = run_options.intent {
+        anyhow::ensure!(
+            !run_options.dag,
+            "--intent checks the models of one pipeline and cannot be combined with --dag"
+        );
+        anyhow::ensure!(
+            blueprint_models_dir.is_dir(),
+            "--intent needs a models directory; '{}' not found",
+            blueprint_models_dir.display()
+        );
+        let adapter_type = rocky_cfg
+            .adapters
+            .get(primary_adapter)
+            .map(|a| a.adapter_type.as_str())
+            .unwrap_or("");
+        output.intent_check = Some(
+            super::intent_check::run_intent_check(
+                intent,
+                base_ref,
+                &blueprint_models_dir,
+                run_options.model.as_deref(),
+                adapter_type,
+                warehouse_adapter.as_ref(),
+                &super::compile::target_dialects(Some(&rocky_cfg), config_path),
+            )
+            .await?,
+        );
+    }
+    if let Some(model) = run_options.model.as_deref() {
+        // `--model` runs a single compiled model and skips replication;
+        // `--dag` runs every pipeline as a unified DAG (including
+        // replication). The two are contradictory, and the apply-time DAG
+        // runner is flag-light — it ignores the persisted model selector — so
+        // a `--model --dag` plan would apply the whole DAG rather than the
+        // named model (#1171). Reject the combination at plan time instead of
+        // persisting a plan that apply would over-execute.
+        anyhow::ensure!(
+            !run_options.dag,
+            "--model and --dag are mutually exclusive: --model runs a single model and skips \
+             replication, while --dag runs every pipeline as a unified DAG"
+        );
+        anyhow::ensure!(
+            blueprint_models_dir.exists(),
+            "models directory '{}' not found (required for --model)",
+            blueprint_models_dir.display()
+        );
+        // Both halves of the preview, not just the statements: a model the
+        // preview could not render is named in `skipped`, and dropping it
+        // here left `rocky plan --model <refused>` reporting an empty plan
+        // with nothing to say why (#1996).
+        let preview = plan_preview_output_for_pipeline(
+            Some(config_path),
+            &blueprint_models_dir,
+            Some(model),
+            env,
+            pipeline_name,
+            None,
+        )?;
+        output.statements = preview.statements;
+        output.skipped = preview.skipped;
+    }
+    let dag_may_store_replication_plan =
+        !run_options.dag || (rocky_cfg.pipelines.len() == 1 && replication_pipelines.len() == 1);
+    let mut run_plan_persisted = false;
+    let mut compile_refused = false;
+    let mut refusal_details = Vec::new();
+    if blueprint_models_dir.exists() {
+        let built = build_and_persist_run_plan(
+            config_path,
+            &blueprint_models_dir,
+            filter,
+            pipeline_name,
+            env,
+            run_options,
+            base_ref,
+            state_path,
+            &adapter_registry,
+            warehouse_adapter.as_ref(),
+        )
+        .await;
+        // The adapter cost estimate below opens the warehouse read-only. This
+        // process may hold a DuckDB file in one mode only, so the read-write
+        // adapters close first (#2979).
+        drop(warehouse_adapter);
+        drop(adapter_registry);
+        match built {
+            Ok(Some(RunPlanBuild::Persisted(PersistedRunPlan {
+                run_plan,
+                plan_id,
+                persisted_at,
+                first_run_fills,
+                first_run_fills_unknown,
+            }))) => {
+                if let Some(model) = run_plan.model.as_deref()
+                    && let Some(shadow) = shadow_config_for_run_plan(state_path, &run_plan)?
+                {
+                    let preview = plan_preview_output_for_pipeline(
+                        Some(config_path),
+                        &blueprint_models_dir,
+                        Some(model),
+                        env,
+                        run_plan.pipeline.as_deref(),
+                        Some(&shadow),
+                    )?;
+                    output.statements = preview.statements;
+                }
+                output
+                    .statements
+                    .retain(|stmt| stmt.purpose != "conditional_drop");
+                let drops = if run_plan.dag {
+                    // #2239: a `--dag` plan discloses every pipeline's DROPs.
+                    conditional_drops_for_dag_plan(config_path, state_path, &run_plan)?
+                } else {
+                    conditional_drops_for_run_plan(
+                        config_path,
+                        &blueprint_models_dir,
+                        None,
+                        state_path,
+                        &run_plan,
+                    )?
+                };
+                for drop in drops {
+                    output.statements.push(PlannedStatement {
+                        purpose: "conditional_drop".to_string(),
+                        target: drop.target.clone(),
+                        sql: format!(
+                            "-- {} (only if the existing object is a {})",
+                            drop.drop_sql, drop.existing_kind,
+                        ),
+                    });
+                }
+                output.models = run_plan.models.clone();
+                output.execution_layers = run_plan.execution_layers.clone();
+                output.first_run_fills = first_run_fills;
+                output.plan_id = Some(plan_id);
+                output.plan_kind = Some("run".to_string());
+                output.created_at = Some(persisted_at);
+                run_plan_persisted = true;
+                // Report-only, computed after the plan is persisted so it
+                // can never enter `plan_id`.
+                let adapter_type = rocky_cfg
+                    .adapters
+                    .get(primary_adapter)
+                    .map_or("", |a| a.adapter_type.as_str());
+                let mut cost_preview = super::plan_cost::compute_plan_cost_preview(
+                    super::plan_cost::PlanCostContext {
+                        config_path,
+                        models_dir: &blueprint_models_dir,
+                        state_path,
+                        pipeline_name: name,
+                        adapter_type,
+                        models: &output.models,
+                        mode: cost_estimate,
+                    },
+                )
+                .await;
+                cost_preview
+                    .notes
+                    .extend(first_run_fill_notes(&output.first_run_fills));
+                if first_run_fills_unknown {
+                    cost_preview
+                        .notes
+                        .push(FIRST_RUN_FILLS_UNKNOWN_NOTE.to_string());
+                }
+                output.cost_preview = Some(cost_preview);
+            }
+            Ok(Some(RunPlanBuild::Refused(refused))) => {
+                compile_refused = true;
+                refusal_details = refused
+                    .iter()
+                    .map(|item| {
+                        let code = item.reason.split_whitespace().next().unwrap_or("unknown");
+                        format!("{}: {code}", item.model)
+                    })
+                    .collect();
+                if run_options.model.is_some() {
+                    output.statements.clear();
+                }
+                let refused_names: BTreeSet<&str> =
+                    refused.iter().map(|item| item.model.as_str()).collect();
+                output
+                    .skipped
+                    .retain(|item| !refused_names.contains(item.model.as_str()));
+                output.skipped.extend(refused);
+            }
+            Ok(None) => {
+                // `models/` exists but compile produced zero models.
+                if let Some(model) = run_options.model.as_deref() {
+                    // `--model` names a transformation model, but the models
+                    // directory compiled to zero models — the requested model
+                    // does not exist. A model-scoped plan must never silently
+                    // degrade to a replication plan (#1171).
+                    anyhow::bail!(
+                        "model '{model}' not found (no transformation model with that name)"
+                    );
+                }
+                // fall through to the replication-plan branch below.
+                tracing::debug!(
+                    "`models/` directory has no compiled models — building replication plan instead"
+                );
+            }
+            Err(e) => {
+                if run_options.model.is_some() {
+                    // A model-scoped plan must never silently degrade to a
+                    // replication plan (#1171): surface the run-plan
+                    // build/persist failure instead of falling through to the
+                    // replication-plan branch below.
+                    return Err(e).context(
+                        "failed to build a model-scoped run plan for --model; \
+                         refusing to fall back to a replication plan",
+                    );
+                }
+                if !dag_may_store_replication_plan {
+                    return Err(e).context(DAG_NEEDS_RUN_PLAN);
+                }
+                tracing::warn!(
+                    error = %e,
+                    "failed to build/persist run plan; `rocky apply` will not be available for this invocation"
+                );
+            }
+        }
+    }
+
+    // Structural guard (#1171): a model-scoped plan must never reach the
+    // replication branch. The match arms above already fail on the reachable
+    // zero-model / persist-failure cases with specific messages; this closes
+    // any residual path — e.g. a models-directory TOCTOU that flips the
+    // `exists()` check between the preview and persistence — so replication is
+    // provably unreachable whenever `--model` is set.
+    if run_options.model.is_some() && !run_plan_persisted && !compile_refused {
+        anyhow::bail!(
+            "failed to build a model-scoped run plan for --model; \
+             refusing to fall back to a replication plan"
+        );
+    }
+
+    // A replication plan has no `--dag` mode: `rocky apply` runs it as one
+    // pipeline. That is the same work as the DAG only when the config holds
+    // one pipeline and it is a replication pipeline. Otherwise a `--dag` plan
+    // must be a run plan, or nothing is stored.
+    if !dag_may_store_replication_plan && !run_plan_persisted && !compile_refused {
+        anyhow::bail!("{DAG_NEEDS_RUN_PLAN}");
+    }
+
+    // Replication-plan branch — fires when there is no `models/`
+    // directory or the directory exists but contains zero compiled
+    // models. Never fires when `--model` is set: that path either
+    // persists a model-scoped run plan or errors above (#1171), so a
+    // model-scoped intent can never resolve to replication. The plan_id
+    // is content-addressed by the canonical `RockyConfig` snapshot + the
+    // discovered source state (sorted connectors + tables), so identical
+    // inputs produce an identical plan_id across machines.
+    if !run_plan_persisted && !compile_refused {
+        match build_and_persist_replication_plan(
+            &rocky_cfg,
+            &connectors,
+            filter,
+            pipeline_name,
+            env,
+            run_options,
+            state_path,
+        ) {
+            Ok((_replication_plan, plan_id, persisted_at)) => {
+                output.plan_id = Some(plan_id);
+                output.plan_kind = Some("replication".to_string());
+                output.created_at = Some(persisted_at);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to build/persist replication plan; `rocky apply` will not be available for this invocation"
+                );
+            }
+        }
+    }
+
+    if output_json {
+        print_json(&output)?;
+    } else {
+        for stmt in &output.statements {
+            if stmt.purpose == "conditional_drop" {
+                println!("{}", stmt.sql);
+                continue;
+            }
+            println!("-- {} ({})", stmt.purpose, stmt.target);
+            println!("{};", stmt.sql);
+            println!();
+        }
+        render_governance_preview_text(&output);
+        render_budget_diagnostics_text(&output);
+        render_first_run_fills_text(&output);
+        render_cost_preview_text(&output);
+        render_semantic_verdict_text(&output);
+        if let Some(check) = &output.intent_check {
+            super::intent_check::render_text(check);
+        }
+        for skipped in &output.skipped {
+            eprintln!("Skipped model '{}': {}", skipped.model, skipped.reason);
+        }
+        if let Some(ref plan_id) = output.plan_id {
+            println!();
+            match output.plan_kind.as_deref() {
+                Some("replication") => {
+                    println!(
+                        "Replication plan persisted — {} statement(s) across {} connector(s)",
+                        output.statements.len(),
+                        connectors.len(),
+                    );
+                }
+                _ => {
+                    println!(
+                        "Run plan persisted — {} model(s) across {} layer(s)",
+                        output.models.len(),
+                        output.execution_layers.len()
+                    );
+                }
+            }
+            println!("Plan ID:   {plan_id}");
+            println!("Apply with: rocky apply {plan_id}");
+        }
+    }
+    anyhow::ensure!(
+        !compile_refused,
+        "compiler refused the following models:\n{}",
+        refusal_details.join("\n")
+    );
+    Ok(())
+}
+
+/// Preview one replication pipeline's copy statements into `output`, and
+/// return the connectors its discovery found.
+///
+/// `rocky plan` calls this once for the pipeline it resolves. A `--dag` plan
+/// calls it once per replication pipeline, because `rocky apply` of that plan
+/// runs every pipeline of the DAG.
+#[allow(clippy::too_many_arguments)]
+async fn preview_replication_pipeline(
+    rocky_cfg: &rocky_core::config::RockyConfig,
+    config_path: &Path,
+    name: &str,
+    pipeline: &rocky_core::config::ReplicationPipelineConfig,
+    parsed_filter: Option<&(String, String)>,
+    run_options: &PlanRunOptions,
+    adapter_registry: &registry::AdapterRegistry,
+    output: &mut PlanOutput,
+) -> Result<Vec<DiscoveredConnector>> {
+    let parsed_filter = parsed_filter.cloned();
     let warehouse_adapter = adapter_registry.warehouse_adapter(&pipeline.target.adapter)?;
     let dialect = warehouse_adapter.dialect();
+    let pattern = pipeline.schema_pattern()?;
 
     let connectors = if let Some(ref disc) = pipeline.source.discovery {
         let discovery_adapter = adapter_registry.discovery_adapter(&disc.adapter)?;
@@ -137,22 +667,22 @@ pub async fn plan(
     } else {
         anyhow::bail!(
             "{}",
-            registry::missing_discovery_config_message(&rocky_cfg, config_path, name)
+            registry::missing_discovery_config_message(rocky_cfg, config_path, name)
         )
     };
 
-    let mut output = PlanOutput::new(filter.unwrap_or("").to_string());
-    output.env = env.map(str::to_string);
     // R8: the same count `rocky run` reports, from the same function.
-    output.override_match_counts = crate::output::OverrideMatchCountOutput::rows(
-        &pipeline.table_overrides,
-        &super::count_override_rule_matches(
+    output
+        .override_match_counts
+        .extend(crate::output::OverrideMatchCountOutput::rows(
             &pipeline.table_overrides,
-            &connectors,
-            &pattern,
-            parsed_filter.as_ref(),
-        ),
-    );
+            &super::count_override_rule_matches(
+                &pipeline.table_overrides,
+                &connectors,
+                &pattern,
+                parsed_filter.as_ref(),
+            ),
+        ));
 
     // #1941: one (target table name, source_type) pair per table that
     // survives this loop's own skip conditions (filter, disabled override),
@@ -393,449 +923,7 @@ pub async fn plan(
                 .map(|(t, s)| (t.as_str(), s.as_str())),
         )?;
     }
-
-    // --- Governance preview (Wave A + C-1 + C-2) -------------------------
-    //
-    // The post-DAG reconcile loop at `rocky run` (see commands/run.rs) walks
-    // compiled models and fires classification / masking / retention via the
-    // `GovernanceAdapter`. Preview the same work here without calling the
-    // adapter — the action rows parallel `statements` but represent
-    // control-plane operations rather than warehouse SQL. Models are loaded
-    // from the conventional `models/` directory next to the config; a
-    // missing directory is not an error, and neither is an existing but
-    // empty one (a replication-only project that keeps `models/.gitkeep`
-    // in git — the dagster scaffold does this on purpose, #1991). Both
-    // produce empty action arrays and the three fields omit themselves
-    // from JSON (#1997).
-    let models_dir = config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("models");
-    tracing::debug!(
-        models_dir = %models_dir.display(),
-        models_dir_exists = models_dir.exists(),
-        "plan: models_dir check"
-    );
-    if models_dir.exists() && models_dir_has_model_source(&models_dir) {
-        let adapter_type = rocky_cfg
-            .adapters
-            .get(&pipeline.target.adapter)
-            .map(|a| a.adapter_type.as_str())
-            .unwrap_or("");
-        populate_governance_actions(
-            &rocky_cfg,
-            &models_dir,
-            env,
-            adapter_type,
-            &mut output,
-            &super::compile::target_dialects(Some(&rocky_cfg), config_path),
-        )
-        .context("failed to compute governance action preview")?;
-    }
-
-    // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
-    //
-    // When models exist and the target adapter is Databricks or Iceberg, fetch
-    // per-table byte statistics from the warehouse, propagate costs through the
-    // DAG, and emit E027 diagnostics for any model whose projected cost exceeds
-    // its declared `[budget]` ceiling.
-    //
-    // This replaces the stub stats used at compile time with real catalog data.
-    // Compile stays offline; plan is the natural budget-enforcement surface.
-    //
-    // A/B/C decision: **B (rocky plan)** — plan already performs live
-    // warehouse I/O (discovery, governance) and is the pre-run validation
-    // surface.  Compile stays CI/pre-commit/LSP-safe (offline); run is too
-    // late (partial execution possible).  If catalog stats are unavailable
-    // (adapter not Databricks/Iceberg, table not found, network error) the
-    // check degrades gracefully — no diagnostic is emitted rather than
-    // blocking on missing data.
-    //
-    // Leaf-table decision: the model's own TARGET table is used as the stat
-    // source (option A in advisor review).  This proxies "current run ≈
-    // current table size," maps 1:1 to `DESCRIBE DETAIL`, and avoids the
-    // N-source aggregation problem for joins. Databricks-Unity returns only
-    // `sizeInBytes` (no row count without ANALYZE); the stat is stored as
-    // row_count=1 / avg_row_bytes=sizeInBytes so `estimated_bytes` equals
-    // the real table size.  `max_bytes_scanned` is therefore the correct
-    // ceiling lever for Databricks; `max_usd` estimates are unreliable
-    // without per-row cost data.  The live-verify sandbox schema tests the
-    // `max_bytes_scanned` path end-to-end.
-    //
-    // on_breach policy: per-model `on_breach` is honoured — "warn" → Warning
-    // diagnostic (does not set has_budget_errors), "error" → Error diagnostic
-    // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
-    if models_dir.exists() {
-        let budget_diagnostics = check_plan_budget(
-            &models_dir,
-            &pipeline.target.adapter,
-            &adapter_registry,
-            &rocky_cfg,
-            config_path,
-        )
-        .await;
-        let has_errors = budget_diagnostics
-            .iter()
-            .any(|d| d.severity == rocky_compiler::diagnostic::Severity::Error);
-        output.budget_diagnostics = budget_diagnostics;
-        output.has_budget_errors = has_errors;
-    }
-
-    // --- Semantic breaking-change verdict (capability-embed — decision-support) --------
-    //
-    // REPORTING ONLY. Computed AFTER the budget check and BEFORE plan
-    // persistence so the classifier's findings live on `output` but never
-    // enter the persisted `RunPlan` / `ReplicationPlan` payloads (those are
-    // content-hashed into `plan_id`; including findings would shift the id).
-    // The verdict never gates: planned statements and the exit code are
-    // unchanged regardless of severity. The hard gate is `rocky plan
-    // promote`. Skipped (verdict omitted) unless `--semantic` is set; on
-    // `--semantic` with no usable baseline the verdict is omitted rather
-    // than fabricated.
-    if semantic {
-        output.breaking_verdict =
-            compute_semantic_verdict(config_path, &models_dir, base_ref, state_path);
-    }
-
-    // --- Plan-spine persistence (Cluster 3 B, Phase 2 + Phase 5b) ---------
-    //
-    // Persist a `RunPlan` when the project has compiled models, or a
-    // `ReplicationPlan` for replication-only projects (no `models/`
-    // directory, or `models/` exists but compile returns zero models).
-    // In both cases `output.plan_id` ends up populated so `rocky apply`
-    // can re-execute the same intent. Plan write is best-effort —
-    // failure is logged as a warning, not an error, so CLI invocations
-    // in CI environments without `.rocky/` write access still emit the
-    // statement preview.
-    //
-    // The run-plan compile honours `--models` when set; otherwise the
-    // conventional `models/` directory next to the config is used.
-    let blueprint_models_dir = run_options
-        .models_dir
-        .clone()
-        .unwrap_or_else(|| models_dir.clone());
-
-    // --- Intent check (RV2-P1, experimental — report-only) ---------------
-    //
-    // REPORT-ONLY, like `--semantic`: the verdict goes on `output`, never
-    // into the persisted payload (plan files are a trusted input, #1943, so
-    // an unsigned verdict there would be forgeable). It relaxes no gate and
-    // never changes the exit code (#1459). The INTENT itself is persisted
-    // via `run_options.intent` in `build_and_persist_run_plan`.
-    if let Some(intent) = run_options.intent {
-        anyhow::ensure!(
-            !run_options.dag,
-            "--intent checks the models of one pipeline and cannot be combined with --dag"
-        );
-        anyhow::ensure!(
-            blueprint_models_dir.is_dir(),
-            "--intent needs a models directory; '{}' not found",
-            blueprint_models_dir.display()
-        );
-        let adapter_type = rocky_cfg
-            .adapters
-            .get(&pipeline.target.adapter)
-            .map(|a| a.adapter_type.as_str())
-            .unwrap_or("");
-        output.intent_check = Some(
-            super::intent_check::run_intent_check(
-                intent,
-                base_ref,
-                &blueprint_models_dir,
-                run_options.model.as_deref(),
-                adapter_type,
-                warehouse_adapter.as_ref(),
-                &super::compile::target_dialects(Some(&rocky_cfg), config_path),
-            )
-            .await?,
-        );
-    }
-    if let Some(model) = run_options.model.as_deref() {
-        // `--model` runs a single compiled model and skips replication;
-        // `--dag` runs every pipeline as a unified DAG (including
-        // replication). The two are contradictory, and the apply-time DAG
-        // runner is flag-light — it ignores the persisted model selector — so
-        // a `--model --dag` plan would apply the whole DAG rather than the
-        // named model (#1171). Reject the combination at plan time instead of
-        // persisting a plan that apply would over-execute.
-        anyhow::ensure!(
-            !run_options.dag,
-            "--model and --dag are mutually exclusive: --model runs a single model and skips \
-             replication, while --dag runs every pipeline as a unified DAG"
-        );
-        anyhow::ensure!(
-            blueprint_models_dir.exists(),
-            "models directory '{}' not found (required for --model)",
-            blueprint_models_dir.display()
-        );
-        // Both halves of the preview, not just the statements: a model the
-        // preview could not render is named in `skipped`, and dropping it
-        // here left `rocky plan --model <refused>` reporting an empty plan
-        // with nothing to say why (#1996).
-        let preview = plan_preview_output_for_pipeline(
-            Some(config_path),
-            &blueprint_models_dir,
-            Some(model),
-            env,
-            pipeline_name,
-            None,
-        )?;
-        output.statements = preview.statements;
-        output.skipped = preview.skipped;
-    }
-    let mut run_plan_persisted = false;
-    let mut compile_refused = false;
-    let mut refusal_details = Vec::new();
-    if blueprint_models_dir.exists() {
-        let built = build_and_persist_run_plan(
-            config_path,
-            &blueprint_models_dir,
-            filter,
-            pipeline_name,
-            env,
-            run_options,
-            base_ref,
-            state_path,
-            &adapter_registry,
-            warehouse_adapter.as_ref(),
-        )
-        .await;
-        // The adapter cost estimate below opens the warehouse read-only. This
-        // process may hold a DuckDB file in one mode only, so the read-write
-        // adapters close first (#2979).
-        drop(warehouse_adapter);
-        drop(adapter_registry);
-        match built {
-            Ok(Some(RunPlanBuild::Persisted(PersistedRunPlan {
-                run_plan,
-                plan_id,
-                persisted_at,
-                first_run_fills,
-                first_run_fills_unknown,
-            }))) => {
-                if let Some(model) = run_plan.model.as_deref()
-                    && let Some(shadow) = shadow_config_for_run_plan(state_path, &run_plan)?
-                {
-                    let preview = plan_preview_output_for_pipeline(
-                        Some(config_path),
-                        &blueprint_models_dir,
-                        Some(model),
-                        env,
-                        run_plan.pipeline.as_deref(),
-                        Some(&shadow),
-                    )?;
-                    output.statements = preview.statements;
-                }
-                output
-                    .statements
-                    .retain(|stmt| stmt.purpose != "conditional_drop");
-                let drops = if run_plan.dag {
-                    // #2239: a `--dag` plan discloses every pipeline's DROPs.
-                    conditional_drops_for_dag_plan(config_path, state_path, &run_plan)?
-                } else {
-                    conditional_drops_for_run_plan(
-                        config_path,
-                        &blueprint_models_dir,
-                        None,
-                        state_path,
-                        &run_plan,
-                    )?
-                };
-                for drop in drops {
-                    output.statements.push(PlannedStatement {
-                        purpose: "conditional_drop".to_string(),
-                        target: drop.target.clone(),
-                        sql: format!(
-                            "-- {} (only if the existing object is a {})",
-                            drop.drop_sql, drop.existing_kind,
-                        ),
-                    });
-                }
-                output.models = run_plan.models.clone();
-                output.execution_layers = run_plan.execution_layers.clone();
-                output.first_run_fills = first_run_fills;
-                output.plan_id = Some(plan_id);
-                output.plan_kind = Some("run".to_string());
-                output.created_at = Some(persisted_at);
-                run_plan_persisted = true;
-                // Report-only, computed after the plan is persisted so it
-                // can never enter `plan_id`.
-                let adapter_type = rocky_cfg
-                    .adapters
-                    .get(&pipeline.target.adapter)
-                    .map_or("", |a| a.adapter_type.as_str());
-                let mut cost_preview = super::plan_cost::compute_plan_cost_preview(
-                    super::plan_cost::PlanCostContext {
-                        config_path,
-                        models_dir: &blueprint_models_dir,
-                        state_path,
-                        pipeline_name: name,
-                        adapter_type,
-                        models: &output.models,
-                        mode: cost_estimate,
-                    },
-                )
-                .await;
-                cost_preview
-                    .notes
-                    .extend(first_run_fill_notes(&output.first_run_fills));
-                if first_run_fills_unknown {
-                    cost_preview
-                        .notes
-                        .push(FIRST_RUN_FILLS_UNKNOWN_NOTE.to_string());
-                }
-                output.cost_preview = Some(cost_preview);
-            }
-            Ok(Some(RunPlanBuild::Refused(refused))) => {
-                compile_refused = true;
-                refusal_details = refused
-                    .iter()
-                    .map(|item| {
-                        let code = item.reason.split_whitespace().next().unwrap_or("unknown");
-                        format!("{}: {code}", item.model)
-                    })
-                    .collect();
-                if run_options.model.is_some() {
-                    output.statements.clear();
-                }
-                let refused_names: BTreeSet<&str> =
-                    refused.iter().map(|item| item.model.as_str()).collect();
-                output
-                    .skipped
-                    .retain(|item| !refused_names.contains(item.model.as_str()));
-                output.skipped.extend(refused);
-            }
-            Ok(None) => {
-                // `models/` exists but compile produced zero models.
-                if let Some(model) = run_options.model.as_deref() {
-                    // `--model` names a transformation model, but the models
-                    // directory compiled to zero models — the requested model
-                    // does not exist. A model-scoped plan must never silently
-                    // degrade to a replication plan (#1171).
-                    anyhow::bail!(
-                        "model '{model}' not found (no transformation model with that name)"
-                    );
-                }
-                // fall through to the replication-plan branch below.
-                tracing::debug!(
-                    "`models/` directory has no compiled models — building replication plan instead"
-                );
-            }
-            Err(e) => {
-                if run_options.model.is_some() {
-                    // A model-scoped plan must never silently degrade to a
-                    // replication plan (#1171): surface the run-plan
-                    // build/persist failure instead of falling through to the
-                    // replication-plan branch below.
-                    return Err(e).context(
-                        "failed to build a model-scoped run plan for --model; \
-                         refusing to fall back to a replication plan",
-                    );
-                }
-                tracing::warn!(
-                    error = %e,
-                    "failed to build/persist run plan; `rocky apply` will not be available for this invocation"
-                );
-            }
-        }
-    }
-
-    // Structural guard (#1171): a model-scoped plan must never reach the
-    // replication branch. The match arms above already fail on the reachable
-    // zero-model / persist-failure cases with specific messages; this closes
-    // any residual path — e.g. a models-directory TOCTOU that flips the
-    // `exists()` check between the preview and persistence — so replication is
-    // provably unreachable whenever `--model` is set.
-    if run_options.model.is_some() && !run_plan_persisted && !compile_refused {
-        anyhow::bail!(
-            "failed to build a model-scoped run plan for --model; \
-             refusing to fall back to a replication plan"
-        );
-    }
-
-    // Replication-plan branch — fires when there is no `models/`
-    // directory or the directory exists but contains zero compiled
-    // models. Never fires when `--model` is set: that path either
-    // persists a model-scoped run plan or errors above (#1171), so a
-    // model-scoped intent can never resolve to replication. The plan_id
-    // is content-addressed by the canonical `RockyConfig` snapshot + the
-    // discovered source state (sorted connectors + tables), so identical
-    // inputs produce an identical plan_id across machines.
-    if !run_plan_persisted && !compile_refused {
-        match build_and_persist_replication_plan(
-            &rocky_cfg,
-            &connectors,
-            filter,
-            pipeline_name,
-            env,
-            run_options,
-            state_path,
-        ) {
-            Ok((_replication_plan, plan_id, persisted_at)) => {
-                output.plan_id = Some(plan_id);
-                output.plan_kind = Some("replication".to_string());
-                output.created_at = Some(persisted_at);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "failed to build/persist replication plan; `rocky apply` will not be available for this invocation"
-                );
-            }
-        }
-    }
-
-    if output_json {
-        print_json(&output)?;
-    } else {
-        for stmt in &output.statements {
-            if stmt.purpose == "conditional_drop" {
-                println!("{}", stmt.sql);
-                continue;
-            }
-            println!("-- {} ({})", stmt.purpose, stmt.target);
-            println!("{};", stmt.sql);
-            println!();
-        }
-        render_governance_preview_text(&output);
-        render_budget_diagnostics_text(&output);
-        render_first_run_fills_text(&output);
-        render_cost_preview_text(&output);
-        render_semantic_verdict_text(&output);
-        if let Some(check) = &output.intent_check {
-            super::intent_check::render_text(check);
-        }
-        for skipped in &output.skipped {
-            eprintln!("Skipped model '{}': {}", skipped.model, skipped.reason);
-        }
-        if let Some(ref plan_id) = output.plan_id {
-            println!();
-            match output.plan_kind.as_deref() {
-                Some("replication") => {
-                    println!(
-                        "Replication plan persisted — {} statement(s) across {} connector(s)",
-                        output.statements.len(),
-                        connectors.len(),
-                    );
-                }
-                _ => {
-                    println!(
-                        "Run plan persisted — {} model(s) across {} layer(s)",
-                        output.models.len(),
-                        output.execution_layers.len()
-                    );
-                }
-            }
-            println!("Plan ID:   {plan_id}");
-            println!("Apply with: rocky apply {plan_id}");
-        }
-    }
-    anyhow::ensure!(
-        !compile_refused,
-        "compiler refused the following models:\n{}",
-        refusal_details.join("\n")
-    );
-    Ok(())
+    Ok(connectors)
 }
 
 /// Resolve a standalone [`SqlDialect`](rocky_core::traits::SqlDialect) for the
