@@ -231,7 +231,11 @@ fn unattributed_mention(
     // A read that is the upstream table on some of the model's warehouses and
     // a `WITH` name on the others (#2696). Lineage gives its columns no
     // origin, so a mention of the column through it cannot be attributed.
-    let unsure_read = lineage.unsure_sources.iter().any(|n| names_upstream(n));
+    // Its name keeps the quotes it was written with.
+    let unsure_read = lineage
+        .unsure_sources
+        .iter()
+        .any(|n| names_upstream(&rocky_core::physical_edges::fold_identifier(n)));
     let reads_upstream = top_level_reads
         || unsure_read
         || lineage.nested_sources.iter().any(|n| names_upstream(n))
@@ -302,10 +306,11 @@ fn reads_upstream_unsure(head: &CompileResult, model: &str, sql: &str, upstream:
         return false;
     }
     let dialect = head.project.target_dialects.parse_dialect(model);
+    // An unsure name keeps the quotes it was written with.
     rocky_sql::lineage::extract_lineage_with(sql, dialect).is_ok_and(|l| {
         l.unsure_sources
             .iter()
-            .any(|n| n.eq_ignore_ascii_case(upstream))
+            .any(|n| rocky_core::physical_edges::fold_identifier(n).eq_ignore_ascii_case(upstream))
     })
 }
 
@@ -783,14 +788,15 @@ mod tests {
         .expect("the project compiles")
     }
 
-    /// #2696: on Snowflake, `FROM "orders"` after `WITH orders` may be the
-    /// table or the `WITH` name. It has no compile edge and no column edge,
+    /// #2696: on Snowflake, `FROM "orders"` after `WITH orders`, and `FROM
+    /// orders` after `WITH "Orders"`, may be the table or the `WITH` name. It has no compile edge and no column edge,
     /// so a consumer whose only read is that one must be `unknown`, not left
     /// out. On DuckDB it is the `WITH` name: not a consumer.
     #[test]
     fn a_read_that_may_be_a_with_name_is_an_unknown_consumer() {
         use rocky_compiler::operand_check::OperandDialect;
         let mart = "WITH orders AS (SELECT 1 AS status) SELECT status FROM \"orders\"";
+        let mart_unquoted = "WITH \"Orders\" AS (SELECT 1 AS status) SELECT status FROM orders";
         let star = "WITH orders AS (SELECT 1 AS status) SELECT * FROM \"orders\"";
         let other = "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"";
         for (dialect, expect_unknown) in [
@@ -803,6 +809,7 @@ mod tests {
                 &[
                     ("orders", "SELECT 1 AS id, 'x' AS status"),
                     ("mart", mart),
+                    ("mart_unquoted", mart_unquoted),
                     ("mart_star", star),
                     ("mart_other", other),
                 ],
@@ -813,6 +820,7 @@ mod tests {
                 &[
                     ("orders", "SELECT 1 AS id"),
                     ("mart", mart),
+                    ("mart_unquoted", mart_unquoted),
                     ("mart_star", star),
                     ("mart_other", other),
                 ],
@@ -826,12 +834,15 @@ mod tests {
                 .map(|i| i.model.as_str())
                 .collect();
             if expect_unknown {
-                assert_eq!(unknown, ["mart"], "{dialect:?}: {impacts:?}");
-                assert!(
-                    impacts[0].reason.contains("`WITH` name"),
-                    "{}",
-                    impacts[0].reason
+                assert_eq!(
+                    unknown,
+                    ["mart", "mart_unquoted"],
+                    "{dialect:?}: {impacts:?}"
                 );
+                assert_eq!(impacts.len(), 2, "{impacts:?}");
+                for impact in &impacts {
+                    assert!(impact.reason.contains("`WITH` name"), "{}", impact.reason);
+                }
             } else {
                 assert!(impacts.is_empty(), "{dialect:?}: {impacts:?}");
             }

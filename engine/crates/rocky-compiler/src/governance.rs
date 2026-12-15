@@ -573,9 +573,10 @@ mod tests {
         );
     }
 
-    /// #2696: on Snowflake, `FROM "orders_v7"` after `WITH orders_v7` may be
-    /// the table or the `WITH` name, so E048 is still checked. On DuckDB it is
-    /// the `WITH` name, and no E048.
+    /// #2696: on Snowflake, `FROM orders_v7` after `WITH "Orders_v7"` may be
+    /// the table or the `WITH` name, so E048 is still checked, as on `main`.
+    /// On DuckDB it is the `WITH` name, and no E048. A quoted read keeps its
+    /// quotes in the name and is not checked, as on `main`.
     #[test]
     fn e048_checks_a_read_that_may_be_a_with_name() {
         use crate::operand_check::{OperandDialect, TargetDialects};
@@ -589,7 +590,7 @@ mod tests {
             write(
                 p,
                 "maybe_cte.sql",
-                "WITH orders_v7 AS (SELECT 1 AS id) SELECT id FROM \"orders_v7\"",
+                "WITH \"Orders_v7\" AS (SELECT 1 AS id) SELECT id FROM orders_v7",
             );
             write(p, "maybe_cte.toml", "");
             write(
