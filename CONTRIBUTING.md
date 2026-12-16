@@ -203,7 +203,7 @@ Prefer the tag-driven flow. The `rocky-release` skill (`.agents/skills/rocky-rel
 - Branch from `main`.
 - One logical change per PR. Cross-project PRs are welcome when they ship a coordinated schema or DSL change; otherwise keep a PR inside one subproject.
 - Conventional commits required: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`. Scope by subproject or crate where it helps: `feat(engine/rocky-databricks): add OAuth M2M auth`, `fix(dagster): handle partial-success exit codes`, `docs(vscode): update README screenshots`.
-- **Never** include `Co-Authored-By` trailers in commit messages.
+- **Never** include `Co-Authored-By` trailers in commit messages. The one exception is added at merge, not by you: the maintainer's squash merge adds a `Co-authored-by:` line for each outside contributor whose commits it carries.
 
 On a first pull request from a fork, GitHub holds the CI runs until a maintainer approves them. Required checks may be missing meanwhile. Each new push needs approval again. You do nothing.
 
