@@ -270,14 +270,14 @@ Budgets warn by default, because cost is a signal until you calibrate against re
 |---|---|
 | Permission grant rejected | rejection text in `rocky apply` stderr / `errors[]`; `RunOutput.permissions` (`PermissionSummary`) summarises what applied |
 | Unresolved classification | `W004` warning at compile time per `(model, column, tag)` |
-| Mask resolution mismatch | `rocky plan --env <name>` `mask_actions` shows strategy `None` for a column that should be masked |
+| Mask resolution mismatch | `rocky plan --all --env <name>` lists no `mask_actions` row for a column that should be masked (a tag with no strategy gets no row) |
 | Retention drift / sweep failure | `rocky retention-status --output json` shows per-model `in_sync: false`; `rocky state retention sweep` sweeps the state store's history tables |
 
 **Recovery playbook.**
 
 1. **Permission rejected.** Usually a principal the warehouse does not know, or a missing parent grant (`USE CATALOG` before `USE SCHEMA`). The warehouse's error text is verbatim in the diff entry.
 2. **Unresolved classification (`W004`).** Add the tag to a `[mask]` or `[mask.<env>]` block, or list it in `[classifications] allow_unmasked` to opt out on the record. Rocky denies the implicit-allow path by design.
-3. **Mask mismatch.** Re-run `rocky plan --env <env>`. The active env's `[mask.<env>]` overrides the workspace `[mask]`. If it does not take effect, check the env name and the inheritance order in the [governance guide](/guides/governance/).
+3. **Mask mismatch.** Re-run `rocky plan --all --env <env>`. Without `--all` or `--models`, the plan lists no governance rows. The active env's `[mask.<env>]` overrides the workspace `[mask]`. If it does not take effect, check the env name and the inheritance order in the [governance guide](/guides/governance/).
 4. **Retention sweep failure.** Usually a missing partition column or a permissions problem on the target. Run `rocky doctor --output json` to check the grants.
 
 Permissions and masking apply after a successful materialisation, so a governance failure means the data landed but is not fully wired into your access model.
