@@ -2191,9 +2191,10 @@ fn check_time_interval_placeholders(
                         model_name,
                         format!(
                             "time_interval model's window filter reaches its time_column \
-                             '{time_column}' only through a shift or a truncation coarser \
-                             than the granularity '{grain}', so the emitted '{time_column}' \
-                             can be outside the window. A run deletes only the \
+                             '{time_column}' only through a shift, a truncation coarser \
+                             than the granularity '{grain}', or a function Rocky does not \
+                             know to keep the value in the window, so the emitted \
+                             '{time_column}' can be outside the window. A run deletes only the \
                              target rows whose '{time_column}' is in the window, so such a row \
                              is inserted again on each re-run of that partition",
                             grain = grain_name(grain),
@@ -2563,6 +2564,17 @@ fn emitted_rows_window_bound_on(
 }
 
 fn query_window_bound(query: &ast::Query, scope: &mut CteScope<'_>) -> WindowBound {
+    query_window_bound_as(query, &[], scope)
+}
+
+/// [`query_window_bound`] for a query whose output columns a column list
+/// renames by position (`WITH w(order_date) AS (...)`, `(...) AS
+/// w(order_date)`). `list` holds the lowercased names, or is empty.
+fn query_window_bound_as(
+    query: &ast::Query,
+    list: &[String],
+    scope: &mut CteScope<'_>,
+) -> WindowBound {
     let outer = scope.ctes.len();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
@@ -2570,26 +2582,27 @@ fn query_window_bound(query: &ast::Query, scope: &mut CteScope<'_>) -> WindowBou
             // reference to itself resolves to whatever was in scope before
             // it (usually a base table), so its recursive branch is
             // unbounded unless filtered.
-            let bound = query_window_bound(&cte.query, scope);
+            let list = lowercase_column_list(&cte.alias);
+            let bound = query_window_bound_as(&cte.query, &list, scope);
             scope
                 .ctes
                 .push((cte.alias.name.value.to_lowercase(), bound));
         }
     }
-    let bound = set_expr_window_bound(&query.body, scope);
+    let bound = set_expr_window_bound(&query.body, list, scope);
     scope.ctes.truncate(outer);
     bound
 }
 
-fn set_expr_window_bound(body: &SetExpr, scope: &mut CteScope<'_>) -> WindowBound {
+fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'_>) -> WindowBound {
     match body {
-        SetExpr::Select(select) => select_window_bound(select, scope),
-        SetExpr::Query(query) => query_window_bound(query, scope),
+        SetExpr::Select(select) => select_window_bound(select, list, scope),
+        SetExpr::Query(query) => query_window_bound_as(query, list, scope),
         SetExpr::SetOperation {
             op, left, right, ..
         } => {
-            let left = set_expr_window_bound(left, scope);
-            let right = set_expr_window_bound(right, scope);
+            let left = set_expr_window_bound(left, list, scope);
+            let right = set_expr_window_bound(right, list, scope);
             match op {
                 ast::SetOperator::Union => left.and(right),
                 ast::SetOperator::Intersect => left.or(right),
@@ -2601,7 +2614,19 @@ fn set_expr_window_bound(body: &SetExpr, scope: &mut CteScope<'_>) -> WindowBoun
     }
 }
 
-fn select_window_bound(select: &ast::Select, scope: &mut CteScope<'_>) -> WindowBound {
+fn select_window_bound(
+    select: &ast::Select,
+    list: &[String],
+    scope: &mut CteScope<'_>,
+) -> WindowBound {
+    // W024 (#2907): a SELECT that emits a linked name through a term that
+    // moves the value off the window emits rows its own filters and its
+    // `FROM` bounded only before the move. Only a filter above it counts.
+    if let (Some(columns), Some(grain)) = (scope.columns, scope.grain)
+        && select_moves_window(select, list, columns, grain)
+    {
+        return WindowBound::default();
+    }
     let mut bound = WindowBound::default();
     for filter in [
         &select.selection,
@@ -2620,6 +2645,72 @@ fn select_window_bound(select: &ast::Select, scope: &mut CteScope<'_>) -> Window
         bound = bound.or(table_with_joins_window_bound(table, scope));
     }
     bound
+}
+
+/// The lowercased column list of a CTE or derived-table alias
+/// (`w(order_date)`), empty when there is none.
+fn lowercase_column_list(alias: &ast::TableAlias) -> Vec<String> {
+    alias
+        .columns
+        .iter()
+        .map(|column| column.name.value.to_lowercase())
+        .collect()
+}
+
+/// Whether `select` emits a column named in `columns` through a term that
+/// does not keep the value inside the window of `grain` ([`keeps_window`],
+/// #2907). The emitted name is the column list entry at the item's position
+/// (`list`), else the item's alias, else the replaced column of a
+/// `* REPLACE (<term> AS <name>)`. A same-name rename counts too:
+/// `DATE_TRUNC('month', order_date) AS order_date` emits a moved
+/// `order_date`, while the `WHERE` of that SELECT reads the source column.
+///
+/// Names are not scoped, so a moving term into a linked name that the
+/// output does not carry on to `time_column` also counts: [`W024`] can then
+/// fire on a correct model. So does a filter in the same SELECT that reads
+/// the moved alias (`QUALIFY order_date >= @start_date`).
+fn select_moves_window(
+    select: &ast::Select,
+    list: &[String],
+    columns: &HashSet<String>,
+    grain: rocky_ir::TimeGrain,
+) -> bool {
+    let moves = |name: &str, expr: &Expr| columns.contains(name) && !keeps_window(expr, grain);
+    // A wildcard hides the positions after it.
+    let mut positions_known = true;
+    for (index, item) in select.projection.iter().enumerate() {
+        let listed = positions_known.then(|| list.get(index)).flatten();
+        match item {
+            SelectItem::UnnamedExpr(expr) => {
+                if let Some(name) = listed
+                    && moves(name, expr)
+                {
+                    return true;
+                }
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let name = match listed {
+                    Some(name) => name.clone(),
+                    None => alias.value.to_lowercase(),
+                };
+                if moves(&name, expr) {
+                    return true;
+                }
+            }
+            SelectItem::ExprWithAliases { .. } => {}
+            SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                positions_known = false;
+                if let Some(replace) = &options.opt_replace
+                    && replace.items.iter().any(|element| {
+                        moves(&element.column_name.value.to_lowercase(), &element.expr)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn table_with_joins_window_bound(
@@ -2685,7 +2776,15 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -
             }
             _ => WindowBound::default(),
         },
-        TableFactor::Derived { subquery, .. } => query_window_bound(subquery, scope),
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let list = alias
+                .as_ref()
+                .map(lowercase_column_list)
+                .unwrap_or_default();
+            query_window_bound_as(subquery, &list, scope)
+        }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => table_with_joins_window_bound(table_with_joins, scope),
@@ -3054,11 +3153,14 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
 /// the term bounds the window, and the emitted `time_column` must stay in it.
 ///
 /// Kept: a column, a cast (one to `DATE` truncates to the day), `DATE(x)`,
-/// `TIMESTAMP(x)` or `DATETIME(x)` with one argument, `TO_DATE(x[, fmt])` or
-/// `TO_TIMESTAMP(x[, fmt])`, and a truncation (`DATE_TRUNC`,
-/// `TIMESTAMP_TRUNC`, `DATETIME_TRUNC`, `TRUNC`) to a unit no coarser than
-/// the grain. Units nest: hour, day, month, quarter, year. A week does not
-/// nest in a month or a year, so a truncation to it is never kept.
+/// `toDate(x)`, `TIMESTAMP(x)`, `DATETIME(x)` or `toDateTime(x)` with one
+/// argument, `TO_DATE(x[, fmt])`, `TRY_TO_DATE(x[, fmt])`,
+/// `TO_TIMESTAMP(x[, fmt])` or `TO_TIMESTAMP_NTZ(x[, fmt])`, `MIN(x)` and
+/// `MAX(x)`, `LAST_DAY(x)` at a month or year grain, and a truncation
+/// (`DATE_TRUNC`, `TIMESTAMP_TRUNC`, `DATETIME_TRUNC`, `DATETRUNC`, `TRUNC`,
+/// ClickHouse `toStartOf<Unit>`) to a unit no coarser than the grain. Units
+/// nest: hour, day, month, quarter, year. A week does not nest in a month or
+/// a year, so a truncation to it is never kept.
 ///
 /// Not kept: a shift (`x - INTERVAL 1 DAY`, `DATEADD(...)`), a coarser
 /// truncation, and any other function. A value-keeping function missing
@@ -3088,16 +3190,41 @@ fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
                 .map(|ident| ident.value.to_lowercase())
                 .unwrap_or_default();
             match (name.as_str(), args.as_slice()) {
-                ("date", [value]) => day_fits && keeps_window(value, grain),
-                ("timestamp" | "datetime", [value]) => keeps_window(value, grain),
-                ("to_date", [value, rest @ ..]) if rest.len() <= 1 => {
+                ("date" | "todate", [value]) => day_fits && keeps_window(value, grain),
+                ("timestamp" | "datetime" | "todatetime", [value]) => keeps_window(value, grain),
+                // The aggregate of values in one window is in that window.
+                ("min" | "max", [value]) => keeps_window(value, grain),
+                ("to_date" | "try_to_date", [value, rest @ ..]) if rest.len() <= 1 => {
                     day_fits && rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
                 }
-                ("to_timestamp", [value, rest @ ..]) if rest.len() <= 1 => {
+                ("to_timestamp" | "to_timestamp_ntz", [value, rest @ ..]) if rest.len() <= 1 => {
                     rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
                 }
+                // The last day of the month stays in the month.
+                ("last_day", [value]) => {
+                    matches!(
+                        grain,
+                        rocky_ir::TimeGrain::Month | rocky_ir::TimeGrain::Year
+                    ) && keeps_window(value, grain)
+                }
+                // ClickHouse truncations.
                 (
-                    "date_trunc" | "timestamp_trunc" | "datetime_trunc" | "trunc",
+                    "tostartofhour" | "tostartofday" | "tostartofweek" | "tostartofmonth"
+                    | "tostartofquarter" | "tostartofyear",
+                    [value],
+                ) => {
+                    let unit = match name.as_str() {
+                        "tostartofhour" => TruncUnit::Hour,
+                        "tostartofday" => TruncUnit::Day,
+                        "tostartofweek" => TruncUnit::Week,
+                        "tostartofmonth" => TruncUnit::Month,
+                        "tostartofquarter" => TruncUnit::Quarter,
+                        _ => TruncUnit::Year,
+                    };
+                    unit.fits(grain) && keeps_window(value, grain)
+                }
+                (
+                    "date_trunc" | "timestamp_trunc" | "datetime_trunc" | "datetrunc" | "trunc",
                     [first, second],
                 ) => {
                     // `DATE_TRUNC('month', x)` and `DATE_TRUNC(month, x)` put
@@ -3149,8 +3276,29 @@ impl TruncUnit {
 /// `'MM'`) or a bare date-part keyword (`MONTH`). `None` for anything else,
 /// a column included.
 fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
+    // A bare word counts only in its long form, so a column named `mm` or
+    // `d` is not read as a unit.
+    const BARE: &[&str] = &[
+        "microsecond",
+        "millisecond",
+        "second",
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "isoweek",
+        "month",
+        "quarter",
+        "year",
+    ];
     let word = match expr {
-        Expr::Identifier(ident) if is_date_part(expr) => ident.value.to_lowercase(),
+        Expr::Identifier(ident)
+            if BARE
+                .iter()
+                .any(|unit| ident.value.to_lowercase().trim_end_matches('s') == *unit) =>
+        {
+            ident.value.to_lowercase()
+        }
         Expr::Value(v) => match &v.value {
             ast::Value::SingleQuotedString(s) => s.to_lowercase(),
             _ => return None,
@@ -3160,12 +3308,12 @@ fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
     Some(match word.as_str() {
         "microsecond" | "microseconds" | "millisecond" | "milliseconds" | "second" | "seconds"
         | "minute" | "minutes" => TruncUnit::SubHour,
-        "hour" | "hours" | "hh" => TruncUnit::Hour,
-        "day" | "days" | "dd" => TruncUnit::Day,
-        "week" | "weeks" | "isoweek" => TruncUnit::Week,
-        "month" | "months" | "mon" | "mm" => TruncUnit::Month,
-        "quarter" | "quarters" | "q" => TruncUnit::Quarter,
-        "year" | "years" | "yyyy" | "yy" => TruncUnit::Year,
+        "hour" | "hours" | "hh" | "h" | "hr" | "hrs" => TruncUnit::Hour,
+        "day" | "days" | "dd" | "d" => TruncUnit::Day,
+        "week" | "weeks" | "isoweek" | "w" | "wk" => TruncUnit::Week,
+        "month" | "months" | "mon" | "mons" | "mm" => TruncUnit::Month,
+        "quarter" | "quarters" | "q" | "qtr" | "qtrs" => TruncUnit::Quarter,
+        "year" | "years" | "yyyy" | "yy" | "y" | "yr" | "yrs" => TruncUnit::Year,
         _ => return None,
     })
 }
@@ -13688,9 +13836,43 @@ mod tests {
             (TimeGrain::Day, "DATE_ADD(order_at, INTERVAL 1 DAY)"),
             // A function that may move the value: not on the keep list.
             (TimeGrain::Day, "LAST_DAY(order_at)"),
+            (TimeGrain::Day, "COALESCE(order_at, DATE '1970-01-01')"),
         ] {
+            // The same term over the time_column itself, and over `d`.
+            let same = term.replace("order_at", "order_date");
+            let same_filter = "WHERE order_date >= @start_date AND order_date < @end_date";
+            let on_d = term.replace("order_at", "d");
             for sql in [
                 format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                // A same-name rename: the WHERE reads the source column,
+                // the output carries the moved value.
+                format!("SELECT {same} AS order_date FROM upstream {same_filter}"),
+                format!(
+                    "SELECT {same} AS order_date, SUM(amount) AS amount \
+                     FROM upstream {same_filter} GROUP BY 1"
+                ),
+                format!(
+                    "SELECT {} AS order_date FROM upstream AS o {same_filter}",
+                    term.replace("order_at", "o.order_date")
+                ),
+                format!(
+                    "WITH m AS (SELECT {same} AS order_date FROM upstream {same_filter}) \
+                     SELECT order_date FROM m"
+                ),
+                format!(
+                    "SELECT * FROM (SELECT {same} AS order_date FROM upstream {same_filter}) AS s"
+                ),
+                // One UNION branch keeps the value, the other moves it.
+                format!(
+                    "SELECT order_at AS order_date FROM a {filter} \
+                     UNION ALL SELECT {term} AS order_date FROM b {filter}"
+                ),
+                // A CTE chain that reuses an alias.
+                format!(
+                    "WITH a AS (SELECT order_at AS d FROM upstream {filter}), \
+                     b AS (SELECT {on_d} AS d FROM a) \
+                     SELECT d AS order_date FROM b"
+                ),
                 // A CTE column list.
                 format!(
                     "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
@@ -13743,8 +13925,23 @@ mod tests {
             .expect("W024 must fire");
         assert!(
             w024.message.contains(
-                "only through a shift or a truncation coarser than the granularity 'day'"
+                "only through a shift, a truncation coarser than the granularity 'day', \
+                 or a function Rocky does not know to keep the value in the window"
             ),
+            "{}",
+            w024.message
+        );
+        // A same-name rename gets the same message.
+        model.sql = "SELECT DATE_TRUNC('month', order_date) AS order_date FROM upstream \
+                     WHERE order_date >= @start_date AND order_date < @end_date"
+            .into();
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message.contains("only through a shift"),
             "{}",
             w024.message
         );
@@ -13797,9 +13994,28 @@ mod tests {
                 TimeGrain::Year,
                 "CAST(DATE_TRUNC('month', order_at) AS DATE)",
             ),
+            // Other dialects' spellings.
+            (TimeGrain::Day, "DATETRUNC(day, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('d', order_at)"),
+            (TimeGrain::Hour, "TIMESTAMP_TRUNC(order_at, MILLISECOND)"),
+            (TimeGrain::Day, "toDate(order_at)"),
+            (TimeGrain::Hour, "toDateTime(order_at)"),
+            (TimeGrain::Day, "toStartOfDay(order_at)"),
+            (TimeGrain::Month, "toStartOfMonth(order_at)"),
+            (TimeGrain::Day, "TRY_TO_DATE(order_at)"),
+            (TimeGrain::Hour, "TO_TIMESTAMP_NTZ(order_at)"),
+            (TimeGrain::Month, "LAST_DAY(order_at)"),
         ] {
+            let same = term.replace("order_at", "order_date");
+            let same_filter = "WHERE order_date >= @start_date AND order_date < @end_date";
             for sql in [
                 format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                // A same-name rename that keeps the value.
+                format!("SELECT {same} AS order_date FROM upstream {same_filter}"),
+                format!(
+                    "SELECT order_at AS order_date FROM a {filter} \
+                     UNION ALL SELECT {term} AS order_date FROM b {filter}"
+                ),
                 format!(
                     "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
                      SELECT order_date FROM w"
@@ -13821,6 +14037,27 @@ mod tests {
                    FROM upstream) \
                    SELECT order_date FROM a \
                    WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
+        // The latest value in the window is in the window.
+        let sql = "SELECT MAX(order_at) AS order_date, k FROM upstream \
+                   WHERE order_at >= @start_date AND order_at < @end_date GROUP BY k";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
+    }
+
+    /// #2907: `* REPLACE (<term> AS time_column)` emits the moved value.
+    #[test]
+    fn test_w024_wildcard_replace_off_the_window_fires() {
+        let sql = "SELECT * REPLACE (DATE_TRUNC('month', order_date) AS order_date) \
+                   FROM upstream WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+        let sql = "SELECT * REPLACE (CAST(order_date AS DATE) AS order_date) \
+                   FROM upstream WHERE order_date >= @start_date AND order_date < @end_date";
         assert!(
             !w024_fires("order_date", sql),
             "W024 must not fire for: {sql}"
