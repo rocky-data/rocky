@@ -1,13 +1,24 @@
 -- Fact table: per-customer order summary
-from raw_orders
-join stg_customers as c on customer_id {
-    keep full_name, country
-}
+-- Aggregate the orders first, then join the customer columns,
+-- so the grouped SELECT reads only one relation.
+let order_totals = from raw_orders
 where status != "cancelled"
-group customer_id, full_name, country {
+group customer_id {
     total_orders: count(),
     total_spent: sum(amount),
     first_order_date: min(order_date),
     last_order_date: max(order_date)
+}
+
+from order_totals as o
+join stg_customers as c on customer_id
+select {
+    o.customer_id,
+    c.full_name,
+    c.country,
+    o.total_orders,
+    o.total_spent,
+    o.first_order_date,
+    o.last_order_date
 }
 sort total_spent desc

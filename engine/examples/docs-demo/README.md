@@ -19,7 +19,10 @@ raw_orders ───────────────────────
   sidecar.
 - `stg_customers` is a `.rocky` file. It keeps active customers and derives a
   full name and a tenure.
-- `fct_customer_orders` is a `.rocky` file. It aggregates orders per customer.
+- `fct_customer_orders` is a `.rocky` file. A `let` binding aggregates the
+  orders per customer first. The model then joins `stg_customers` for the
+  name and country. Grouping before the join keeps `customer_id` from being
+  ambiguous (`E029`).
 
 ## Generate the site
 

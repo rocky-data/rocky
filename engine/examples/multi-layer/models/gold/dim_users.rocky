@@ -1,0 +1,8 @@
+-- Gold: one row per user, with the profile columns analysts read
+from stg_users
+select {
+    user_id,
+    full_name,
+    email,
+    country
+}
