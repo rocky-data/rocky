@@ -119,7 +119,23 @@ A column named like a date part (`day`, `hour`, `month`) is a column. Only the u
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
 
-`W024` does not catch a rename that moves the value off the window. Two examples: a truncation coarser than the grain (`DATE_TRUNC('month', order_at) AS order_date` at `granularity = "day"`) and a shift (`order_at - INTERVAL 1 DAY AS order_date`). The filter is on the renamed column, so `W024` stays quiet, but the emitted `order_date` can be outside the window.
+A rename, or a function around the column in the filter, counts only when it keeps the value inside the window:
+
+| Counts | Does not count |
+|---|---|
+| A cast, as `CAST(order_at AS DATE)` or `order_at::DATE` | A shift, as `order_at - INTERVAL 1 DAY` or `DATEADD(day, -1, order_at)` |
+| `DATE(order_at)`, `TO_DATE(order_at)`, `TIMESTAMP(order_at)`, `TO_TIMESTAMP(order_at)` | A truncation coarser than the granularity, as `DATE_TRUNC('month', order_at)` at `granularity = "day"` |
+| A truncation no coarser than the granularity, as `DATE_TRUNC('day', order_at)` or `TIMESTAMP_TRUNC(order_at, DAY)` at `granularity = "day"` | A truncation to `week`, which does not fit inside a month or a year |
+| | Any other function |
+
+A cast to `DATE` and `DATE()` truncate to the day, so they do not count at `granularity = "hour"`.
+
+```sql
+-- W024 at granularity = "day": the filter keeps one day, but order_date is the first of the month
+SELECT DATE_TRUNC('month', order_at) AS order_date, amount
+FROM raw.orders
+WHERE order_at >= @start_date AND order_at < @end_date
+```
 
 ## Partition key format
 

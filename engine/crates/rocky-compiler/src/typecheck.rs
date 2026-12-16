@@ -1560,6 +1560,7 @@ fn check_time_interval_strategy(
             model_name,
             &model.sql,
             time_column,
+            granularity,
             dialect,
         ));
         if let Some(fp) = first_partition {
@@ -1655,6 +1656,7 @@ fn check_time_interval_strategy(
         model_name,
         &model.sql,
         time_column,
+        granularity,
         dialect,
     ));
 
@@ -2139,15 +2141,18 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDia
 /// ([`time_column_names`]). It is a warning: Rocky cannot see through every
 /// rename, and two columns can hold the same value.
 ///
-/// W024 does not catch a rename that moves the value off the window: a
-/// truncation coarser than the grain (`DATE_TRUNC('month', ts) AS d` at
-/// `granularity = "day"`) or a shift (`ts - INTERVAL 1 DAY AS d`). The
-/// filter is on the renamed column, so W024 stays quiet, but the emitted
-/// `time_column` can still fall outside the window.
+/// A rename counts only when it keeps the value inside the partition window
+/// of `grain` (#2907, [`keeps_window`]). A truncation coarser than the grain
+/// (`DATE_TRUNC('month', ts) AS d` at `granularity = "day"`) or a shift
+/// (`ts - INTERVAL 1 DAY AS d`) moves the emitted `time_column` off the
+/// window the filter bounds. The same holds for the column side of the
+/// filter (`d - INTERVAL 1 DAY >= @start_date`). W024 then fires with a
+/// message that names the shift or truncation.
 fn check_time_interval_placeholders(
     model_name: &str,
     sql: &str,
     time_column: &str,
+    grain: rocky_ir::TimeGrain,
     dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     let Ok(statements) = dialect.parse(sql) else {
@@ -2168,9 +2173,40 @@ fn check_time_interval_placeholders(
     let mut diags = Vec::new();
     match (bound.start, bound.end) {
         (true, true) => {
-            let names = time_column_names(&statements, time_column);
-            let on_time_column = emitted_rows_window_bound_on(&statements, &names);
-            if !(on_time_column.start && on_time_column.end) {
+            let names = time_column_names(&statements, time_column, Some(grain));
+            let on_time_column = emitted_rows_window_bound_on(&statements, &names, Some(grain));
+            let bounds = |b: WindowBound| b.start && b.end;
+            if bounds(on_time_column) {
+                // The window bounds time_column.
+            } else if bounds(emitted_rows_window_bound_on(
+                &statements,
+                &time_column_names(&statements, time_column, None),
+                None,
+            )) {
+                // The filter reaches time_column only through a rename or a
+                // filter term that moves the value off the window.
+                diags.push(
+                    Diagnostic::warning(
+                        W024,
+                        model_name,
+                        format!(
+                            "time_interval model's window filter reaches its time_column \
+                             '{time_column}' only through a shift or a truncation coarser \
+                             than the granularity '{grain}', so the emitted '{time_column}' \
+                             can be outside the window. A run deletes only the \
+                             target rows whose '{time_column}' is in the window, so such a row \
+                             is inserted again on each re-run of that partition",
+                            grain = grain_name(grain),
+                        ),
+                    )
+                    .with_suggestion(format!(
+                        "Filter on '{time_column}' itself, as in `WHERE {time_column} >= \
+                         @start_date AND {time_column} < @end_date` in an outer query. A \
+                         cast, `DATE()` or a truncation no coarser than the granularity keeps \
+                         the value inside the window"
+                    )),
+                );
+            } else {
                 diags.push(
                     Diagnostic::warning(
                         W024,
@@ -2246,25 +2282,40 @@ fn check_time_interval_placeholders(
 ///   adds the columns of `<term2>`.
 ///
 /// A term is a column term ([`is_column_term`]), as in
-/// `CAST(event_ts AS DATE)`. Qualifiers are ignored. The links are taken
+/// `CAST(event_ts AS DATE)`. With `grain` set, a rename or `IN` link counts
+/// only when each of its terms keeps the value inside the partition window
+/// ([`keeps_window`], #2907): a shift or a coarser truncation does not. With
+/// `grain` unset, every column term counts; [`W024`] uses that set only to
+/// word its message. Qualifiers are ignored. The links are taken
 /// wherever they appear (under `OR`, in an outer join), so the set can be too
 /// large: W024 then stays quiet. A link missing from this list (a column
 /// list after a wildcard, for one) makes the set too small, and W024 can
 /// then fire on a correct model.
-fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<String> {
+fn time_column_names(
+    statements: &[Statement],
+    time_column: &str,
+    grain: Option<rocky_ir::TimeGrain>,
+) -> HashSet<String> {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
 
-    /// Each link: when any name in `.0` is in the set, add every name in
-    /// `.1`.
-    struct Renames(Vec<(Vec<String>, Vec<String>)>);
+    /// Each link in `.0`: when any name in the first list is in the set, add
+    /// every name in the second. `.1` is the grain a renaming term must keep
+    /// the value inside, if any.
+    struct Renames(Vec<(Vec<String>, Vec<String>)>, Option<rocky_ir::TimeGrain>);
     impl Renames {
+        /// Whether `expr` can carry a rename link: a column term that, when
+        /// a grain is set, keeps the value inside its window.
+        fn renames(&self, expr: &Expr) -> bool {
+            is_column_term(expr) && self.1.is_none_or(|grain| keeps_window(expr, grain))
+        }
+
         fn add_set_expr(&mut self, body: &SetExpr) {
             match body {
                 SetExpr::Select(select) => {
                     for item in &select.projection {
                         if let SelectItem::ExprWithAlias { expr, alias } = item
-                            && is_column_term(expr)
+                            && self.renames(expr)
                         {
                             let mut names = Vec::new();
                             column_term_names(expr, &mut names);
@@ -2304,7 +2355,7 @@ fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<Str
                         else {
                             continue;
                         };
-                        if is_column_term(expr) {
+                        if self.renames(expr) {
                             let mut names = Vec::new();
                             column_term_names(expr, &mut names);
                             self.0.push((vec![column.name.value.to_lowercase()], names));
@@ -2360,13 +2411,13 @@ fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<Str
                     expr,
                     target: InTarget::Subquery(subquery),
                     ..
-                } if is_column_term(expr) => {
+                } if self.renames(expr) => {
                     if let SetExpr::Select(select) = subquery.body.as_ref()
                         && let [
                             SelectItem::UnnamedExpr(inner)
                             | SelectItem::ExprWithAlias { expr: inner, .. },
                         ] = select.projection.as_slice()
-                        && is_column_term(inner)
+                        && self.renames(inner)
                     {
                         let (mut outer, mut inner_names) = (Vec::new(), Vec::new());
                         column_term_names(expr, &mut outer);
@@ -2380,7 +2431,7 @@ fn time_column_names(statements: &[Statement], time_column: &str) -> HashSet<Str
         }
     }
 
-    let mut renames = Renames(Vec::new());
+    let mut renames = Renames(Vec::new(), grain);
     for statement in statements {
         let _ = statement.visit(&mut renames);
     }
@@ -2437,12 +2488,18 @@ struct CteScope<'c> {
     /// names one of these lowercased columns ([`W024`]). `None` counts a
     /// comparison on any column ([`E024`]).
     columns: Option<&'c HashSet<String>>,
+    /// When set with [`Self::columns`], the column side must also keep the
+    /// value inside the window of this grain ([`keeps_window`], #2907):
+    /// `order_date - INTERVAL 1 DAY >= @start_date` does not bound
+    /// `order_date`.
+    grain: Option<rocky_ir::TimeGrain>,
 }
 
 impl CteScope<'_> {
     /// Whether a column term (see [`is_column_term`]) may carry a window
     /// bound under this walk: always for [`E024`], and for [`W024`] only when
-    /// one of its columns is in [`Self::columns`].
+    /// one of its columns is in [`Self::columns`] and, with [`Self::grain`]
+    /// set, the term keeps the value inside the window.
     fn counts_column(&self, expr: &Expr) -> bool {
         match self.columns {
             None => true,
@@ -2450,6 +2507,7 @@ impl CteScope<'_> {
                 let mut names = Vec::new();
                 column_term_names(expr, &mut names);
                 names.iter().any(|name| columns.contains(name))
+                    && self.grain.is_none_or(|grain| keeps_window(expr, grain))
             }
         }
     }
@@ -2484,10 +2542,12 @@ fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
 }
 
 /// [`emitted_rows_window_bound`], counting only comparisons on a column in
-/// `columns` (lowercased).
+/// `columns` (lowercased) and, with `grain` set, only through a term that
+/// keeps the value inside the window ([`keeps_window`]).
 fn emitted_rows_window_bound_on(
     statements: &[Statement],
     columns: &HashSet<String>,
+    grain: Option<rocky_ir::TimeGrain>,
 ) -> WindowBound {
     match statements {
         [Statement::Query(query)] => query_window_bound(
@@ -2495,6 +2555,7 @@ fn emitted_rows_window_bound_on(
             &mut CteScope {
                 ctes: Vec::new(),
                 columns: Some(columns),
+                grain,
             },
         ),
         _ => WindowBound::default(),
@@ -2984,6 +3045,139 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether a column term (see [`is_column_term`]) keeps a value inside the
+/// partition window of `grain` that holds it (#2907). [`W024`] counts a
+/// rename `<term> AS time_column` only then: a filter on the column inside
+/// the term bounds the window, and the emitted `time_column` must stay in it.
+///
+/// Kept: a column, a cast (one to `DATE` truncates to the day), `DATE(x)`,
+/// `TIMESTAMP(x)` or `DATETIME(x)` with one argument, `TO_DATE(x[, fmt])` or
+/// `TO_TIMESTAMP(x[, fmt])`, and a truncation (`DATE_TRUNC`,
+/// `TIMESTAMP_TRUNC`, `DATETIME_TRUNC`, `TRUNC`) to a unit no coarser than
+/// the grain. Units nest: hour, day, month, quarter, year. A week does not
+/// nest in a month or a year, so a truncation to it is never kept.
+///
+/// Not kept: a shift (`x - INTERVAL 1 DAY`, `DATEADD(...)`), a coarser
+/// truncation, and any other function. A value-keeping function missing
+/// from this list makes [`W024`] fire on a correct model; it is a warning.
+fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
+    let day_fits = grain != rocky_ir::TimeGrain::Hour;
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(inner) => keeps_window(inner, grain),
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let to_date = matches!(data_type, ast::DataType::Date | ast::DataType::Date32);
+            (day_fits || !to_date) && keeps_window(inner, grain)
+        }
+        Expr::Function(function) => {
+            let Some(args) = plain_function_args(function) else {
+                return false;
+            };
+            let name = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.to_lowercase())
+                .unwrap_or_default();
+            match (name.as_str(), args.as_slice()) {
+                ("date", [value]) => day_fits && keeps_window(value, grain),
+                ("timestamp" | "datetime", [value]) => keeps_window(value, grain),
+                ("to_date", [value, rest @ ..]) if rest.len() <= 1 => {
+                    day_fits && rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
+                }
+                ("to_timestamp", [value, rest @ ..]) if rest.len() <= 1 => {
+                    rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
+                }
+                (
+                    "date_trunc" | "timestamp_trunc" | "datetime_trunc" | "trunc",
+                    [first, second],
+                ) => {
+                    // `DATE_TRUNC('month', x)` and `DATE_TRUNC(month, x)` put
+                    // the unit first; `DATE_TRUNC(x, MONTH)` and
+                    // `TRUNC(x, 'MM')` put it second.
+                    let (unit, value) = match (trunc_unit(first), trunc_unit(second)) {
+                        (Some(unit), _) => (unit, second),
+                        (None, Some(unit)) => (unit, first),
+                        (None, None) => return false,
+                    };
+                    unit.fits(grain) && keeps_window(value, grain)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The unit of a truncation, finest first. `Week` does not nest in a month
+/// or a year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TruncUnit {
+    SubHour,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl TruncUnit {
+    /// Whether every value truncated to this unit stays in the window of
+    /// `grain` that held it.
+    fn fits(self, grain: rocky_ir::TimeGrain) -> bool {
+        use rocky_ir::TimeGrain;
+        let coarsest = match grain {
+            TimeGrain::Hour => Self::Hour,
+            TimeGrain::Day => Self::Day,
+            TimeGrain::Month => Self::Month,
+            TimeGrain::Year => Self::Year,
+        };
+        self != Self::Week && self <= coarsest
+    }
+}
+
+/// The unit a truncation argument names: a string literal (`'month'`,
+/// `'MM'`) or a bare date-part keyword (`MONTH`). `None` for anything else,
+/// a column included.
+fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
+    let word = match expr {
+        Expr::Identifier(ident) if is_date_part(expr) => ident.value.to_lowercase(),
+        Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => s.to_lowercase(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(match word.as_str() {
+        "microsecond" | "microseconds" | "millisecond" | "milliseconds" | "second" | "seconds"
+        | "minute" | "minutes" => TruncUnit::SubHour,
+        "hour" | "hours" | "hh" => TruncUnit::Hour,
+        "day" | "days" | "dd" => TruncUnit::Day,
+        "week" | "weeks" | "isoweek" => TruncUnit::Week,
+        "month" | "months" | "mon" | "mm" => TruncUnit::Month,
+        "quarter" | "quarters" | "q" => TruncUnit::Quarter,
+        "year" | "years" | "yyyy" | "yy" => TruncUnit::Year,
+        _ => return None,
+    })
+}
+
+/// The lowercase name of a grain, as written in `granularity`.
+fn grain_name(grain: rocky_ir::TimeGrain) -> &'static str {
+    use rocky_ir::TimeGrain;
+    match grain {
+        TimeGrain::Hour => "hour",
+        TimeGrain::Day => "day",
+        TimeGrain::Month => "month",
+        TimeGrain::Year => "year",
     }
 }
 
@@ -13271,9 +13465,20 @@ mod tests {
     /// when W024 fires. Asserts it is a warning and that E024 stays quiet
     /// beside it.
     fn w024_fires(time_column: &str, sql: &str) -> bool {
-        let mut model = make_time_interval_model("m", time_column, TimeGrain::Day, None);
+        w024_fires_at(TimeGrain::Day, time_column, sql)
+    }
+
+    /// [`w024_fires`] at a given grain. The time_column is a TIMESTAMP at
+    /// `hour` (E025 refuses a DATE there) and a DATE otherwise.
+    fn w024_fires_at(grain: TimeGrain, time_column: &str, sql: &str) -> bool {
+        let mut model = make_time_interval_model("m", time_column, grain, None);
         model.sql = sql.into();
-        let cols = vec![typed_col(time_column, RockyType::Date, false)];
+        let ty = if grain == TimeGrain::Hour {
+            RockyType::Timestamp
+        } else {
+            RockyType::Date
+        };
+        let cols = vec![typed_col(time_column, ty, false)];
         let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let w024: Vec<_> = diags.iter().filter(|d| &*d.code == "W024").collect();
         assert!(w024.len() <= 1, "at most one W024, got: {diags:?}");
@@ -13362,8 +13567,8 @@ mod tests {
             (
                 "day",
                 "SELECT day FROM upstream \
-                 WHERE DATEADD(day, 0, day) >= @start_date \
-                 AND DATEADD(day, 0, day) < @end_date",
+                 WHERE DATE_TRUNC(day, day) >= @start_date \
+                 AND DATE_TRUNC(day, day) < @end_date",
             ),
             // A one-argument call of the column.
             (
@@ -13446,6 +13651,180 @@ mod tests {
                 "W024 must not fire for: {sql}"
             );
         }
+    }
+
+    /// #2907: a rename that moves the value off the window does not link the
+    /// filtered column to the time_column. The filter bounds `order_at`, but
+    /// the emitted `order_date` can be in another partition.
+    #[test]
+    fn test_w024_rename_off_the_window_fires() {
+        let filter = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for (grain, term) in [
+            // A truncation coarser than the grain, in each dialect's form.
+            (TimeGrain::Day, "DATE_TRUNC('month', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(month, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(order_at, MONTH)"),
+            (TimeGrain::Day, "TIMESTAMP_TRUNC(order_at, YEAR)"),
+            (TimeGrain::Day, "TRUNC(order_at, 'MM')"),
+            (
+                TimeGrain::Day,
+                "CAST(DATE_TRUNC('month', order_at) AS DATE)",
+            ),
+            (TimeGrain::Month, "DATE_TRUNC('quarter', order_at)"),
+            (TimeGrain::Hour, "DATE_TRUNC('day', order_at)"),
+            // A week does not nest in a month or a year.
+            (TimeGrain::Day, "DATE_TRUNC('week', order_at)"),
+            (TimeGrain::Month, "DATE_TRUNC('week', order_at)"),
+            (TimeGrain::Year, "DATE_TRUNC('week', order_at)"),
+            // A cast to DATE truncates to the day.
+            (TimeGrain::Hour, "CAST(order_at AS DATE)"),
+            (TimeGrain::Hour, "order_at::DATE"),
+            (TimeGrain::Hour, "DATE(order_at)"),
+            // A shift.
+            (TimeGrain::Day, "order_at - INTERVAL 1 DAY"),
+            (TimeGrain::Day, "order_at + INTERVAL '1' DAY"),
+            (TimeGrain::Day, "CAST(order_at - INTERVAL 1 DAY AS DATE)"),
+            (TimeGrain::Day, "DATEADD(day, -1, order_at)"),
+            (TimeGrain::Day, "DATE_ADD(order_at, INTERVAL 1 DAY)"),
+            // A function that may move the value: not on the keep list.
+            (TimeGrain::Day, "LAST_DAY(order_at)"),
+        ] {
+            for sql in [
+                format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                // A CTE column list.
+                format!(
+                    "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
+                     SELECT order_date FROM w"
+                ),
+                // A chain: the moving rename sits in an inner CTE.
+                format!(
+                    "WITH a AS (SELECT {term} AS d FROM upstream {filter}) \
+                     SELECT d AS order_date FROM a"
+                ),
+                // The window filter itself wraps the time_column.
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} BETWEEN @start_date AND @end_date"
+                ),
+            ] {
+                assert!(
+                    w024_fires_at(grain, "order_date", &sql),
+                    "W024 must fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        // An IN link through a coarser truncation of the time_column.
+        let sql = "SELECT order_date FROM upstream \
+                   WHERE DATE_TRUNC('month', order_date) IN (SELECT d FROM spine \
+                   WHERE d >= @start_date AND d < @end_date)";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+        let sql = "SELECT order_date FROM upstream \
+                   WHERE order_date IN (SELECT d - INTERVAL 1 DAY FROM spine \
+                   WHERE d >= @start_date AND d < @end_date)";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+    }
+
+    /// The W024 message names the moving rename, not "another column".
+    #[test]
+    fn test_w024_rename_off_the_window_message() {
+        let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+        model.sql = "SELECT DATE_TRUNC('month', order_at) AS order_date FROM upstream \
+                     WHERE order_at >= @start_date AND order_at < @end_date"
+            .into();
+        let cols = vec![typed_col("order_date", RockyType::Date, false)];
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message.contains(
+                "only through a shift or a truncation coarser than the granularity 'day'"
+            ),
+            "{}",
+            w024.message
+        );
+        // A filter on an unrelated column keeps the original message.
+        model.sql = "SELECT order_date FROM upstream \
+                     WHERE created_at >= @start_date AND created_at < @end_date"
+            .into();
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message
+                .contains("on a column other than its time_column"),
+            "{}",
+            w024.message
+        );
+    }
+
+    /// #2907: a rename that keeps the value inside the window still links
+    /// the filtered column to the time_column.
+    #[test]
+    fn test_w024_rename_inside_the_window_passes() {
+        let filter = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for (grain, term) in [
+            (TimeGrain::Day, "order_at"),
+            (TimeGrain::Day, "CAST(order_at AS DATE)"),
+            (TimeGrain::Day, "order_at::DATE"),
+            (TimeGrain::Day, "DATE(order_at)"),
+            (TimeGrain::Day, "TO_DATE(order_at)"),
+            (TimeGrain::Day, "TO_DATE(order_at, 'YYYY-MM-DD')"),
+            (TimeGrain::Hour, "TIMESTAMP(order_at)"),
+            (TimeGrain::Hour, "TO_TIMESTAMP(order_at)"),
+            (TimeGrain::Hour, "CAST(order_at AS TIMESTAMP)"),
+            (TimeGrain::Hour, "DATE_TRUNC('hour', order_at)"),
+            (TimeGrain::Hour, "DATE_TRUNC('minute', order_at)"),
+            // A truncation no coarser than the grain, in each form.
+            (TimeGrain::Day, "DATE_TRUNC('day', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(day, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(order_at, DAY)"),
+            (TimeGrain::Day, "TIMESTAMP_TRUNC(order_at, DAY)"),
+            (TimeGrain::Day, "DATE_TRUNC('HOUR', order_at)"),
+            (TimeGrain::Month, "DATE_TRUNC('month', order_at)"),
+            (TimeGrain::Month, "TRUNC(order_at, 'MM')"),
+            (TimeGrain::Month, "CAST(order_at AS DATE)"),
+            (TimeGrain::Year, "DATE_TRUNC('quarter', order_at)"),
+            (TimeGrain::Year, "DATE_TRUNC('year', order_at)"),
+            (
+                TimeGrain::Year,
+                "CAST(DATE_TRUNC('month', order_at) AS DATE)",
+            ),
+        ] {
+            for sql in [
+                format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                format!(
+                    "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
+                     SELECT order_date FROM w"
+                ),
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    !w024_fires_at(grain, "order_date", &sql),
+                    "W024 must not fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        // A filter on the time_column itself is never in question, whatever
+        // the projection does upstream of it.
+        let sql = "WITH a AS (SELECT DATE_TRUNC('month', order_at) AS order_date \
+                   FROM upstream) \
+                   SELECT order_date FROM a \
+                   WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
     }
 
     /// W024 is judged only when E024 passes: a model E024 refuses gets E024
