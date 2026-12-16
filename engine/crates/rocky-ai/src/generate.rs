@@ -387,6 +387,15 @@ fn refuse_ambiguous_reading(sql: &str, target: &OperandTarget) -> Result<(), Str
     if !target.reads_sql_ambiguously(sql) {
         return Ok(());
     }
+    let unruled = target.only_unruled();
+    if !unruled.is_empty() {
+        return Err(format!(
+            "Rocky has no rules for the target warehouse ({}), so it cannot tell how it reads \
+             this SQL. Rewrite it without a `/*` inside a comment, a `\\` inside a string, or \
+             an `E'...'` string.",
+            unruled.join(", ")
+        ));
+    }
     Err(
         "the warehouses this model can run on read this SQL differently. Rewrite it without a \
          `/*` inside a comment, a `\\` inside a string, or an `E'...'` string."
@@ -615,10 +624,12 @@ mod tests {
             });
             let err = validate_proposed_source(sql, "sql", None, None, None, &targets)
                 .expect_err("the unknown target may read it another way");
-            assert!(
-                err.contains("read this SQL differently"),
-                "{ruled:?}: {err}"
-            );
+            let want = if ruled.is_empty() {
+                "has no rules for the target warehouse (clickhouse)"
+            } else {
+                "read this SQL differently"
+            };
+            assert!(err.contains(want), "{ruled:?}: {err}");
             validate_proposed_source("SELECT 1 AS id", "sql", None, None, None, &targets)
                 .expect("reads alike");
         }
