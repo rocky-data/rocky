@@ -39,7 +39,11 @@ fn copy_dir(from: &Path, to: &Path) {
 /// exit 0, `has_errors` false, and no diagnostic above info severity.
 fn assert_compiles_clean(example: &str, args: &[&str]) {
     let src = example_dir(example);
-    assert!(src.join("rocky.toml").is_file(), "{} has no rocky.toml", src.display());
+    assert!(
+        src.join("rocky.toml").is_file(),
+        "{} has no rocky.toml",
+        src.display()
+    );
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join(example);
     copy_dir(&src, &root);
@@ -71,7 +75,10 @@ fn assert_compiles_clean(example: &str, args: &[&str]) {
         "{example} {args:?}: expected no error or warning, got:\n{}",
         loud.join("\n")
     );
-    assert_eq!(report["has_errors"], false, "{example} {args:?}: has_errors");
+    assert_eq!(
+        report["has_errors"], false,
+        "{example} {args:?}: has_errors"
+    );
     assert!(
         output.status.success(),
         "{example} {args:?}: exit {:?}\nstderr: {}",
