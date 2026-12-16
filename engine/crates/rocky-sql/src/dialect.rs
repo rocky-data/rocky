@@ -83,6 +83,9 @@ impl ParseDialect {
     /// For a caller that does not know the warehouse and must not act on a
     /// wrong reading. SQL that does not parse under one of them is `false`.
     pub fn reads_alike_everywhere(sql: &str) -> bool {
+        if !Self::may_read_differently(sql) {
+            return true;
+        }
         let all: Vec<Self> = (1..16u8)
             .map(|rules| Self {
                 nested_comments: rules & 1 != 0,
@@ -101,6 +104,15 @@ impl ParseDialect {
         Self::read_alike_under(sql, Self::UNTARGETED, &all)
     }
 
+    /// True when a rule could change how `sql` reads: it has a `\`, a second
+    /// `/*` or an `E'` string. A cheap test that spares the usual model a parse.
+    fn may_read_differently(sql: &str) -> bool {
+        sql.contains('\\')
+            || sql.matches("/*").nth(1).is_some()
+            || sql.contains("e'")
+            || sql.contains("E'")
+    }
+
     /// True when `sql` prints the same under each of `others` as under
     /// `base`: the comments and strings end at the same place.
     ///
@@ -109,11 +121,7 @@ impl ParseDialect {
     pub fn read_alike_under(sql: &str, base: Self, others: &[Self]) -> bool {
         // Without one of these no rule applies. This keeps the usual model at
         // no extra parse.
-        let may_differ = sql.contains('\\')
-            || sql.matches("/*").nth(1).is_some()
-            || sql.contains("e'")
-            || sql.contains("E'");
-        if !may_differ {
+        if !Self::may_read_differently(sql) {
             return true;
         }
         // Printed, because a literal that holds a `\` keeps its source text in
