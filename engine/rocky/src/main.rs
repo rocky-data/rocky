@@ -955,7 +955,7 @@ enum Command {
         /// Incompatible with `--resume` / `--resume-latest`, and with the
         /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
         /// `--model`, `--models`, `--idempotency-key`,
-        /// `--governance-override`, `--env`). Rejected at parse time: a
+        /// `--governance-override`, `--env`, `--all`). Rejected at parse time: a
         /// persisted `RunPlan` carrying one of those never replays it into
         /// its DAG sub-runs (see the `run_plan.dag` arm in `apply.rs`), so
         /// the plan would apply as an unscoped run of every pipeline (#3040).
@@ -974,6 +974,7 @@ enum Command {
                 "idempotency_key",
                 "governance_override",
                 "env",
+                "all",
             ],
             global = false
         )]
@@ -1208,8 +1209,8 @@ enum Command {
         ///
         /// Incompatible with `--resume` / `--resume-latest`, and with the
         /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
-        /// `--model`, `--idempotency-key`, `--governance-override`, `--env`).
-        /// Rejected at parse time. The runner takes none of those arguments
+        /// `--model`, `--idempotency-key`, `--governance-override`, `--env`,
+        /// `--all`). Rejected at parse time. The runner takes none of those arguments
         /// and its sub-runner passes `None` for each (a DAG sub-run
         /// reconciles no masks, so `--env` has nothing to scope), so the
         /// combination used to run every pipeline unscoped while reporting
@@ -1228,6 +1229,7 @@ enum Command {
                 "idempotency_key",
                 "governance_override",
                 "env",
+                "all",
             ]
         )]
         dag: bool,
@@ -7321,6 +7323,8 @@ mod tests {
             vec!["rocky", "run", "--dag", "--idempotency-key", "k1"],
             vec!["rocky", "run", "--dag", "--governance-override", "{}"],
             vec!["rocky", "run", "--dag", "--env", "prod"],
+            vec!["rocky", "run", "--dag", "--all"],
+            vec!["rocky", "plan", "--dag", "--all"],
             vec!["rocky", "plan", "--dag", "--filter", "client=acme"],
             vec!["rocky", "plan", "--dag", "--pipeline", "p1"],
             vec!["rocky", "plan", "--dag", "--model", "m"],
@@ -7341,6 +7345,8 @@ mod tests {
             vec!["rocky", "plan", "--dag"],
             vec!["rocky", "run", "--env", "prod"],
             vec!["rocky", "plan", "--env", "prod"],
+            vec!["rocky", "run", "--all"],
+            vec!["rocky", "plan", "--all"],
             vec!["rocky", "plan", "--models", "other_models"],
             vec!["rocky", "plan", "--governance-override", "{}"],
         ] {
@@ -7894,16 +7900,25 @@ mod tests {
     }
 
     #[test]
-    fn plan_accepts_all_dag_and_parallel() {
+    fn plan_accepts_dag_and_parallel_but_not_all_with_dag() {
         let _guard = ENV_LOCK.lock().unwrap();
         remove_env("ROCKY_IDEMPOTENCY_KEY");
         let (all, dag, parallel) = parse_plan_flags(
-            &["rocky", "plan", "--all", "--dag", "--parallel", "4"],
+            &["rocky", "plan", "--all", "--parallel", "4"],
             |_, _, _, _, _, all, _, _, _, _, _, _, _, _, _, _, _, _, parallel, dag, _, _| {
                 (all, dag, parallel)
             },
         );
         assert!(all);
+        assert!(!dag);
+        assert_eq!(parallel, 4);
+        // `--all` with `--dag` is a clap conflict (#3056).
+        let (_, dag, parallel) = parse_plan_flags(
+            &["rocky", "plan", "--dag", "--parallel", "4"],
+            |_, _, _, _, _, all, _, _, _, _, _, _, _, _, _, _, _, _, parallel, dag, _, _| {
+                (all, dag, parallel)
+            },
+        );
         assert!(dag);
         assert_eq!(parallel, 4);
     }

@@ -847,6 +847,11 @@ fn validate_run_plan_execution_shape(plan_id: &str, run_plan: &RunPlan) -> Resul
             "--env",
             "a DAG sub-run reconciles no masks, so [mask.<env>] would not be applied",
         ),
+        (
+            run_plan.run_all,
+            "--all",
+            "every DAG sub-run sets run_all to false, so the model leg would not run",
+        ),
     ];
     if run_plan.dag
         && let Some((_, flag, why)) = dropped.iter().find(|(set, _, _)| *set)
@@ -8106,6 +8111,12 @@ mod tests {
 
         // A plain `rocky plan --dag` plan still passes.
         plan.env = None;
+        plan.run_all = true;
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+all must be refused");
+        assert!(err.to_string().contains("--all"), "{err}");
+
+        plan.run_all = false;
         super::validate_run_plan_execution_shape("plan-1", &plan)
             .expect("a plain --dag plan must pass the shape check");
     }
