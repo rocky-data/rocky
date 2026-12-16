@@ -447,6 +447,17 @@ impl OperandTarget {
         }
     }
 
+    /// The target adapter types Rocky has no rules for, when they are the only
+    /// targets (a project that loads into ClickHouse or Spark alone). Empty
+    /// otherwise: with a ruled target beside them, the targets may read the SQL
+    /// differently, and that is the wording to use.
+    pub fn only_unruled(&self) -> &[String] {
+        match self {
+            Self::Targets { dialects, unruled } if dialects.is_empty() => unruled,
+            Self::Targets { .. } | Self::Unconfigured => &[],
+        }
+    }
+
     /// True when the target warehouses may read `sql` differently from the
     /// way Rocky checks it (#3028).
     ///
@@ -460,8 +471,9 @@ impl OperandTarget {
     /// alike under every reading ([`ParseDialect::read_alike_under`]) is not
     /// ambiguous.
     pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
-        let Self::Targets { dialects, unruled } = self else {
-            return false;
+        let (dialects, unruled) = match self {
+            Self::Targets { dialects, unruled } => (dialects, unruled),
+            Self::Unconfigured => return false,
         };
         if !unruled.is_empty() {
             return !ParseDialect::reads_alike_everywhere(sql);
