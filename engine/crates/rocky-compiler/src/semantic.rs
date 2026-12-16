@@ -115,7 +115,9 @@ pub struct ModelSchema {
     /// `resolve.rs` derives the DAG edge with (#1354). A `WITH` name the
     /// query reads is listed too, as [`ReadTarget::Local`], unless a table of
     /// that name is also read. Which of the two a read is follows the model's
-    /// target warehouse (#2696).
+    /// target warehouse (#2696). A qualified read of an upstream model's
+    /// target table is listed too, as [`ReadTarget::Model`] of that model
+    /// (#2695).
     ///
     /// `None` for a schema built without the project's SQL, such as a
     /// hand-built graph: read it through [`Self::named_read`]. Not serialized.
@@ -255,11 +257,19 @@ pub struct SemanticGraph {
     /// `(target.model, target.column)` → index into `edges`. Built from `edges`; not serialized.
     #[serde(skip, default)]
     edge_by_target_column: HashMap<(String, String), usize>,
-    /// `source.model` → indices into `edges`. Built from `edges`; not serialized.
-    /// Symmetric counterpart to `edges_by_target_model` used by the downstream
-    /// walk in [`SemanticGraph::trace_column_downstream`].
+    /// The project model each edge's source read reaches
+    /// ([`SemanticGraph::read_model`]) → indices into `edges`. Built from
+    /// `edges`; not serialized. Symmetric counterpart to
+    /// `edges_by_target_model` used by the downstream walk in
+    /// [`SemanticGraph::trace_column_downstream`].
     #[serde(skip, default)]
     edges_by_source_model: HashMap<String, Vec<usize>>,
+    /// `source.model` → indices into `edges`, for the edges whose source read
+    /// reaches no project model: a table outside the project (#2695). Kept
+    /// apart from `edges_by_source_model`, so a source table that has a
+    /// model's name never lists as that model's consumers.
+    #[serde(skip, default)]
+    edges_by_source_table: HashMap<String, Vec<usize>>,
     /// The project's user-defined functions (`functions/`). Carried on the
     /// graph so the type checker, which already receives the graph, can type
     /// UDF calls. Empty unless set via [`SemanticGraph::set_functions`];
@@ -282,6 +292,7 @@ impl SemanticGraph {
             edges_by_target_model: HashMap::new(),
             edge_by_target_column: HashMap::new(),
             edges_by_source_model: HashMap::new(),
+            edges_by_source_table: HashMap::new(),
             functions: Arc::default(),
             row_selection_edges: Vec::new(),
         };
@@ -312,7 +323,9 @@ impl SemanticGraph {
     pub fn row_selection_consumers(&self, model: &str, column: &str) -> Vec<&RowSelectionEdge> {
         self.row_selection_edges
             .iter()
-            .filter(|e| &*e.source.model == model && &*e.source.column == column)
+            .filter(|e| {
+                &*e.source.column == column && self.read_is(&e.target_model, &e.source.model, model)
+            })
             .collect()
     }
 
@@ -333,6 +346,7 @@ impl SemanticGraph {
             HashMap::with_capacity(self.models.len());
         let mut by_source_model: HashMap<String, Vec<usize>> =
             HashMap::with_capacity(self.models.len());
+        let mut by_source_table: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_column: HashMap<(String, String), usize> =
             HashMap::with_capacity(self.edges.len());
         for (idx, edge) in self.edges.iter().enumerate() {
@@ -340,10 +354,12 @@ impl SemanticGraph {
                 .entry(edge.target.model.to_string())
                 .or_default()
                 .push(idx);
-            by_source_model
-                .entry(edge.source.model.to_string())
-                .or_default()
-                .push(idx);
+            match self.read_model(&edge.target.model, &edge.source.model) {
+                Some(model) => by_source_model.entry(model.to_string()),
+                None => by_source_table.entry(edge.source.model.to_string()),
+            }
+            .or_default()
+            .push(idx);
             // First-writer-wins: matches the semantics of the prior `iter().find(...)`
             // call site at typecheck.rs:172. Multiple edges may target the same
             // (model, column) when SELECT * expansion overlaps with explicit projections;
@@ -357,7 +373,124 @@ impl SemanticGraph {
         }
         self.edges_by_target_model = by_target_model;
         self.edges_by_source_model = by_source_model;
+        self.edges_by_source_table = by_source_table;
         self.edge_by_target_column = by_column;
+    }
+
+    /// The project model that `reader`'s table read spelled `read` reaches
+    /// when the SQL runs (#2695): the model [`ModelSchema::reads`] binds it
+    /// to, the binding `resolve.rs` derives the DAG edge from (#1354). `None`
+    /// for a table outside the project and for a `WITH` name. A model's read
+    /// of its own name or target table binds to no model: it reads the table
+    /// as it is before the run (see `Relations::reach` in the type checker).
+    ///
+    /// A bare read binds to the model that writes a table of that name, not
+    /// to a model of that name. So when model `orders` writes `orders_v2`,
+    /// `FROM orders` reaches the table `orders` and `FROM orders_v2` reaches
+    /// model `orders`. Lineage, the LSP and the AI prompts ask this, never
+    /// the read's spelling: [`LineageEdge::source`] names the read as spelled.
+    ///
+    /// The binding ignores the schema the writer writes: a run reads the
+    /// connection's default schema. The type checker therefore types a read
+    /// bound to a model of another name as unknown; lineage follows the
+    /// binding, as the DAG does.
+    ///
+    /// Looked up by name, as before #2674, where the bindings do not decide:
+    /// a qualified read, a mixed-case model name ([`binding_decides`]), a read
+    /// the bindings do not list, or a schema built without them (a graph read
+    /// back from JSON).
+    #[must_use]
+    pub fn read_model(&self, reader: &str, read: &str) -> Option<&str> {
+        let by_name = || {
+            self.models
+                .get_key_value(read)
+                .map(|(name, _)| name.as_str())
+        };
+        if read.contains('.') || (self.models.contains_key(read) && !binding_decides(read)) {
+            return by_name();
+        }
+        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+            return by_name();
+        };
+        match reads.get(&rocky_core::physical_edges::fold_identifier(read)) {
+            Some(ReadTarget::Model(model)) => self
+                .models
+                .get_key_value(model.as_str())
+                .map(|(name, _)| name.as_str()),
+            Some(ReadTarget::Table | ReadTarget::Local) => None,
+            None => by_name(),
+        }
+    }
+
+    /// Whether `reader` may read the output of project model `model` (#2695).
+    /// `false` only when the read bindings prove it does not: no read of the
+    /// reader binds to `model`, and its read spelled with `model`'s name
+    /// reaches another table (a source, or a model that writes a table of
+    /// that name). A `depends_on` entry orders the run but rewrites no read,
+    /// so a model the reader lists there may still be one it never reads.
+    ///
+    /// Surfaces that list what a model reads (LSP hover, quick fixes, AI
+    /// prompts) filter the reader's upstream models with this.
+    #[must_use]
+    pub fn may_read_model(&self, reader: &str, model: &str) -> bool {
+        if !binding_decides(model) {
+            return true;
+        }
+        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+            return true;
+        };
+        reads
+            .values()
+            .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
+            || !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model))
+    }
+
+    /// The upstream models of `reader` whose output it may read
+    /// ([`Self::may_read_model`]), in [`ModelSchema::upstream`] order.
+    #[must_use]
+    pub fn read_upstream(&self, reader: &str) -> Vec<&str> {
+        self.models
+            .get(reader)
+            .map(|schema| {
+                schema
+                    .upstream
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|up| self.may_read_model(reader, up))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The project model the source of `edge` reaches: [`Self::read_model`]
+    /// of the edge's reader and read.
+    #[must_use]
+    pub fn edge_source_model(&self, edge: &LineageEdge) -> Option<&str> {
+        self.read_model(&edge.target.model, &edge.source.model)
+    }
+
+    /// The name of what the source of `edge` reaches, for output that joins
+    /// edges to nodes by name: the project model the read binds to, else the
+    /// read as spelled (a table outside the project).
+    #[must_use]
+    pub fn edge_source_name<'a>(&'a self, edge: &'a LineageEdge) -> &'a str {
+        self.edge_source_model(edge).unwrap_or(&edge.source.model)
+    }
+
+    /// Whether the source of `edge` reaches `name`: the project model `name`
+    /// when one has that name, else the table `name` (#2695).
+    #[must_use]
+    pub fn edge_source_is(&self, edge: &LineageEdge, name: &str) -> bool {
+        self.read_is(&edge.target.model, &edge.source.model, name)
+    }
+
+    /// Whether `reader`'s read spelled `read` reaches `name`: the project
+    /// model `name` when one has that name, else the table `name`.
+    fn read_is(&self, reader: &str, read: &str, name: &str) -> bool {
+        match self.read_model(reader, read) {
+            Some(model) => model == name,
+            None => read == name && !self.models.contains_key(name),
+        }
     }
 
     /// Get the schema for a model.
@@ -401,7 +534,15 @@ impl SemanticGraph {
             for edge in self.edges_targeting(&current.model) {
                 if edge.target.column == current.column {
                     result.push(edge);
-                    stack.push(edge.source.clone()); // cheap: atomic ref-count inc
+                    // Walk on into the model the read reaches, not the model
+                    // the read's spelling names (#2695). A table outside the
+                    // project ends the trace.
+                    if let Some(model) = self.edge_source_model(edge) {
+                        stack.push(QualifiedColumn {
+                            model: Arc::from(model),
+                            column: edge.source.column.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -409,9 +550,16 @@ impl SemanticGraph {
         result
     }
 
-    /// Iterate edges whose `source.model` equals `model`. O(fan-out) lookup.
+    /// Iterate edges whose source read reaches `model` (#2695): the project
+    /// model of that name, or, when no model has that name, the table of that
+    /// name. O(fan-out) lookup.
     pub fn edges_sourced_from<'a>(&'a self, model: &str) -> impl Iterator<Item = &'a LineageEdge> {
-        self.edges_by_source_model
+        let index = if self.models.contains_key(model) {
+            &self.edges_by_source_model
+        } else {
+            &self.edges_by_source_table
+        };
+        index
             .get(model)
             .map(std::vec::Vec::as_slice)
             .unwrap_or(&[])
@@ -664,6 +812,28 @@ pub fn build_semantic_graph(
                         slot.insert(target);
                     }
                 }
+            }
+        }
+        // A qualified read of an upstream model's target table binds to that
+        // model, as the type checker types it (`qualified_upstream_model`).
+        // Listed so `may_read_model` keeps the model among what the reader
+        // reads (#2695). No lookup by a read's spelling sees these keys: a
+        // bare name has no dot, and `read_model` resolves a dotted read by
+        // name.
+        let qualified = lineage_result
+            .source_tables
+            .iter()
+            .filter(|t| t.binding == lineage::TableBinding::Physical)
+            .map(|t| &t.name)
+            .chain(lineage_result.nested_sources.iter())
+            .filter(|name| name.contains('.'));
+        for name in qualified {
+            if let Some(m) =
+                crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
+            {
+                reads
+                    .entry(rocky_core::physical_edges::fold_identifier(name))
+                    .or_insert_with(|| ReadTarget::Model(m.to_string()));
             }
         }
         // A read that may be the `WITH` name or a table (#2696) is listed as

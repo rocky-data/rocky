@@ -3303,7 +3303,9 @@ impl RockyMcpServer {
                     .semantic_graph
                     .edges
                     .iter()
-                    .filter(|e| *e.source.model == *model && *e.target.model == **dep)
+                    .filter(|e| {
+                        *e.target.model == **dep && result.semantic_graph.edge_source_is(e, &model)
+                    })
                     .map(|e| e.source.column.to_string())
                     .collect();
                 via_columns.sort();

@@ -354,11 +354,18 @@ fn lineage_edges_of(
         .edges
         .iter()
         .filter(|e| {
+            // What the read reaches, not its spelling (#2695).
+            let source = result.semantic_graph.edge_source_name(e);
             selected.contains(&*e.target.model)
-                && (selected.contains(&*e.source.model) || !all_models.contains(&*e.source.model))
+                && match result.semantic_graph.edge_source_model(e) {
+                    Some(model) => selected.contains(model),
+                    // A table outside the project. One that has a model's
+                    // name would join that model's node, so it is left out.
+                    None => !all_models.contains(source),
+                }
         })
         .map(|e| DocColumnEdge {
-            source_model: e.source.model.to_string(),
+            source_model: result.semantic_graph.edge_source_name(e).to_string(),
             source_column: e.source.column.to_string(),
             target_model: e.target.model.to_string(),
             target_column: e.target.column.to_string(),

@@ -14,11 +14,16 @@ use crate::output::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Convert a borrowed `LineageEdge` into a serializable record.
-fn to_edge_record(edge: &rocky_compiler::semantic::LineageEdge) -> LineageEdgeRecord {
+/// Convert a borrowed `LineageEdge` into a serializable record. The source
+/// names what the read reaches (#2695): the model it binds to, else the
+/// table as spelled.
+fn to_edge_record(
+    graph: &rocky_compiler::semantic::SemanticGraph,
+    edge: &rocky_compiler::semantic::LineageEdge,
+) -> LineageEdgeRecord {
     LineageEdgeRecord {
         source: LineageQualifiedColumn {
-            model: edge.source.model.to_string(),
+            model: graph.edge_source_name(edge).to_string(),
             column: edge.source.column.to_string(),
         },
         target: LineageQualifiedColumn {
@@ -50,11 +55,12 @@ pub(crate) fn row_selection_for_trace(
             ));
         }
     } else {
+        // The model each read reaches (#2695). A table outside the project
+        // has no row-selection edges into it.
         for edge in graph.trace_column(model_name, column) {
-            points.push((
-                edge.source.model.to_string(),
-                edge.source.column.to_string(),
-            ));
+            if let Some(model) = graph.edge_source_model(edge) {
+                points.push((model.to_string(), edge.source.column.to_string()));
+            }
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -69,7 +75,10 @@ pub(crate) fn row_selection_for_trace(
                 edge.target_model.to_string(),
                 edge.target_column.as_deref().map(str::to_string),
                 edge.kind.to_string(),
-                edge.source.model.to_string(),
+                graph
+                    .read_model(&edge.target_model, &edge.source.model)
+                    .unwrap_or(&edge.source.model)
+                    .to_string(),
                 edge.source.column.to_string(),
             ));
         }
@@ -270,7 +279,7 @@ pub fn run_lineage(
                 .semantic_graph
                 .edges
                 .iter()
-                .filter(|e| &*e.source.model == model_name)
+                .filter(|e| result.semantic_graph.edge_source_is(e, model_name))
                 .collect()
         } else {
             result
@@ -284,7 +293,10 @@ pub fn run_lineage(
         for edge in &edges {
             println!(
                 "  \"{}.{}\" -> \"{}.{}\";",
-                edge.source.model, edge.source.column, edge.target.model, edge.target.column
+                result.semantic_graph.edge_source_name(edge),
+                edge.source.column,
+                edge.target.model,
+                edge.target.column
             );
         }
         println!("}}");
@@ -334,7 +346,9 @@ pub fn run_lineage(
                     let indent = "  ".repeat(i + 1);
                     println!(
                         "{indent}<- {}.{} ({})",
-                        edge.source.model, edge.source.column, edge.transform
+                        result.semantic_graph.edge_source_name(edge),
+                        edge.source.column,
+                        edge.transform
                     );
                 }
             }
@@ -358,7 +372,10 @@ pub fn run_lineage(
                 if let Some(edge) = incoming.first() {
                     println!(
                         "  {} <- {}.{} ({})",
-                        col_def.name, edge.source.model, edge.source.column, edge.transform
+                        col_def.name,
+                        result.semantic_graph.edge_source_name(edge),
+                        edge.source.column,
+                        edge.transform
                     );
                 } else {
                     println!("  {} (no lineage)", col_def.name);
@@ -399,8 +416,10 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
         .semantic_graph
         .edges
         .iter()
-        .filter(|e| &*e.target.model == model_name || &*e.source.model == model_name)
-        .map(to_edge_record)
+        .filter(|e| {
+            &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
+        })
+        .map(|e| to_edge_record(&result.semantic_graph, e))
         .collect();
     // Look up typed columns for this model from the typecheck pass so each
     // `LineageColumnDef` can carry its inferred `data_type`. The typed schema
@@ -432,13 +451,13 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
     if seen_nodes.insert(model_name.to_string()) {
         node_ids.push(model_name.to_string());
     }
-    for edge in result
-        .semantic_graph
-        .edges
-        .iter()
-        .filter(|e| &*e.target.model == model_name || &*e.source.model == model_name)
-    {
-        for endpoint in [&edge.source.model, &edge.target.model] {
+    for edge in result.semantic_graph.edges.iter().filter(|e| {
+        &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
+    }) {
+        for endpoint in [
+            result.semantic_graph.edge_source_name(edge),
+            &edge.target.model,
+        ] {
             let name = endpoint.to_string();
             if seen_nodes.insert(name.clone()) {
                 node_ids.push(name);
@@ -555,7 +574,10 @@ pub fn column_lineage_output(
     } else {
         result.semantic_graph.trace_column(model_name, column)
     };
-    let trace: Vec<LineageEdgeRecord> = trace_edges.iter().map(|e| to_edge_record(e)).collect();
+    let trace: Vec<LineageEdgeRecord> = trace_edges
+        .iter()
+        .map(|e| to_edge_record(&result.semantic_graph, e))
+        .collect();
 
     // Author-time downstream-impact preview: every column that transitively
     // consumes `(model_name, column)`. Always computed (independent of
@@ -998,5 +1020,46 @@ mod tests {
             None,
         )
         .expect("a missing rocky.toml must not refuse `rocky lineage`");
+    }
+
+    /// #2695: the JSON edge of `rocky lineage` names what the read reaches.
+    /// Model `orders` writes `orders_v2`, so `FROM orders_v2` reaches model
+    /// `orders`: the edge's source is `orders`, which joins the `orders`
+    /// node, and the model view of `orders` lists the edge. Before, the
+    /// source was `orders_v2`, a node that is no model.
+    #[test]
+    fn a_lineage_edge_names_the_model_its_read_reaches() {
+        let root = TempDir::new().unwrap();
+        let models_dir = root.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        write_model(&models_dir, "orders", "SELECT id FROM source.raw.ord");
+        fs::write(
+            models_dir.join("orders.toml"),
+            "name = \"orders\"\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"orders_v2\"\n",
+        )
+        .unwrap();
+        write_model(&models_dir, "model_reader", "SELECT id FROM orders_v2");
+        let result = compile_chain(&models_dir);
+
+        let json = serde_json::to_value(lineage_output(&result, "model_reader").unwrap()).unwrap();
+        assert_eq!(json["edges"][0]["source"]["model"], "orders", "{json:#}");
+        let nodes: Vec<&str> = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["model"].as_str().unwrap())
+            .collect();
+        assert!(nodes.contains(&"orders"), "{json:#}");
+        assert!(!nodes.contains(&"orders_v2"), "{json:#}");
+
+        let view = lineage_output(&result, "orders").unwrap();
+        assert!(
+            view.edges
+                .iter()
+                .any(|e| e.source.model == "orders" && e.target.model == "model_reader"),
+            "{:?}",
+            view.edges
+        );
     }
 }
