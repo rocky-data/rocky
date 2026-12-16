@@ -126,10 +126,13 @@ A rename, or a function around the column in the filter, counts only when it kee
 | A cast, as `CAST(order_at AS DATE)` or `order_at::DATE` | A shift, as `order_at - INTERVAL 1 DAY` or `DATEADD(day, -1, order_at)` |
 | `DATE(order_at)`, `TO_DATE(order_at)`, `TRY_TO_DATE(order_at)`, `toDate(order_at)` | A truncation coarser than the granularity, as `DATE_TRUNC('month', order_at)` at `granularity = "day"` |
 | `TIMESTAMP(order_at)`, `TO_TIMESTAMP(order_at)`, `TO_TIMESTAMP_NTZ(order_at)`, `toDateTime(order_at)` | A truncation to `week`, which does not fit inside a month or a year |
-| A truncation no coarser than the granularity, as `DATE_TRUNC('day', order_at)`, `TIMESTAMP_TRUNC(order_at, DAY)`, `DATETRUNC(day, order_at)` or `toStartOfDay(order_at)` at `granularity = "day"` | Any other function |
-| `MIN(order_at)`, `MAX(order_at)`, and `LAST_DAY(order_at)` at `granularity = "month"` or `"year"` | |
+| A truncation no coarser than the granularity, as `DATE_TRUNC('day', order_at)`, `TIMESTAMP_TRUNC(order_at, DAY)`, `DATETRUNC(day, order_at)` or `toStartOfDay(order_at)` at `granularity = "day"` | Any other function, as `COALESCE(order_at, ...)` or `CONVERT(DATE, order_at)` |
+| `MIN(order_at)` and `MAX(order_at)` | |
+| `LAST_DAY(order_at)`, at `granularity = "month"` or `"year"` only | |
 
-A cast to `DATE` and `DATE()` truncate to the day, so they do not count at `granularity = "hour"`.
+A cast to `DATE`, `DATE()`, `TO_DATE()`, `TRY_TO_DATE()` and `toDate()` truncate to the day, so they do not count at `granularity = "hour"`.
+
+In a truncation, a string is the unit: `TRUNC(day, 'MM')` truncates the column `day` to the month. With two bare words, as `DATE_TRUNC(day, MONTH)`, either one can be the column, so both must be no coarser than the granularity.
 
 ```sql
 -- W024 at granularity = "day": the filter keeps one day, but order_date is the first of the month
@@ -143,6 +146,7 @@ A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRU
 `W024` matches columns by name, not by scope, so it can be wrong in both directions:
 
 - It can fire on a correct model. A `SELECT` that moves the value of any column the filter links to counts as moving `time_column`, even when that column does not reach the output. A filter in the same `SELECT` on the moved alias (`QUALIFY order_date >= @start_date`) does not count.
+- It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
 - It does not catch a shift on the placeholder side that widens the window, as `order_date >= @start_date - INTERVAL 1 DAY` ([#3065](https://github.com/rocky-data/rocky/issues/3065)).
 
 ## Partition key format

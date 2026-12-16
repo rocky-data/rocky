@@ -3122,7 +3122,8 @@ fn is_column_term(expr: &Expr) -> bool {
 /// [`is_column_term`]): `DATE(e.ts)` gives `ts`. A bare date-part keyword
 /// as the first of several function arguments (`DATEADD(day, 1, ts)`) parses
 /// as a column; it is left out, so a `time_column` named `day` is not matched
-/// by it. A bare column named `day` anywhere else is a column.
+/// by it, unless a later argument is a string unit (`TRUNC(day, 'MM')`). A
+/// bare column named `day` anywhere else is a column.
 fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Identifier(ident) => out.push(ident.value.to_lowercase()),
@@ -3138,7 +3139,13 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::Function(function) => {
             let args = plain_function_args(function).unwrap_or_default();
-            let skip = usize::from(args.len() > 1 && is_date_part(args[0]));
+            // A string unit after it (`TRUNC(day, 'MM')`) makes the first
+            // argument the column.
+            let string_unit =
+                |arg: &&Expr| matches!(arg, Expr::Value(_)) && trunc_unit(arg).is_some();
+            let skip = usize::from(
+                args.len() > 1 && is_date_part(args[0]) && !args[1..].iter().any(string_unit),
+            );
             for arg in &args[skip..] {
                 column_term_names(arg, out);
             }
@@ -3160,7 +3167,13 @@ fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
 /// (`DATE_TRUNC`, `TIMESTAMP_TRUNC`, `DATETIME_TRUNC`, `DATETRUNC`, `TRUNC`,
 /// ClickHouse `toStartOf<Unit>`) to a unit no coarser than the grain. Units
 /// nest: hour, day, month, quarter, year. A week does not nest in a month or
-/// a year, so a truncation to it is never kept.
+/// a year, so a truncation to it is never kept. A string is the unit
+/// (`TRUNC(day, 'MM')`); with two bare words (`DATE_TRUNC(day, MONTH)`)
+/// either can be the column, so both must fit.
+///
+/// `MIN` and `MAX` are kept on the filter side too, so `HAVING MAX(x)` in
+/// the window bounds `MIN(x) AS time_column`, which can fall before it: a
+/// known miss, stated on the docs page.
 ///
 /// Not kept: a shift (`x - INTERVAL 1 DAY`, `DATEADD(...)`), a coarser
 /// truncation, and any other function. A value-keeping function missing
@@ -3209,8 +3222,20 @@ fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
                 }
                 // ClickHouse truncations.
                 (
-                    "tostartofhour" | "tostartofday" | "tostartofweek" | "tostartofmonth"
-                    | "tostartofquarter" | "tostartofyear",
+                    "tostartofmicrosecond"
+                    | "tostartofmillisecond"
+                    | "tostartofsecond"
+                    | "tostartofminute"
+                    | "tostartoffiveminute"
+                    | "tostartoffiveminutes"
+                    | "tostartoftenminutes"
+                    | "tostartoffifteenminutes"
+                    | "tostartofhour"
+                    | "tostartofday"
+                    | "tostartofweek"
+                    | "tostartofmonth"
+                    | "tostartofquarter"
+                    | "tostartofyear",
                     [value],
                 ) => {
                     let unit = match name.as_str() {
@@ -3219,7 +3244,8 @@ fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
                         "tostartofweek" => TruncUnit::Week,
                         "tostartofmonth" => TruncUnit::Month,
                         "tostartofquarter" => TruncUnit::Quarter,
-                        _ => TruncUnit::Year,
+                        "tostartofyear" => TruncUnit::Year,
+                        _ => TruncUnit::SubHour,
                     };
                     unit.fits(grain) && keeps_window(value, grain)
                 }
@@ -3230,8 +3256,25 @@ fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
                     // `DATE_TRUNC('month', x)` and `DATE_TRUNC(month, x)` put
                     // the unit first; `DATE_TRUNC(x, MONTH)` and
                     // `TRUNC(x, 'MM')` put it second.
+                    let is_string = |e: &Expr| matches!(e, Expr::Value(_));
                     let (unit, value) = match (trunc_unit(first), trunc_unit(second)) {
-                        (Some(unit), _) => (unit, second),
+                        // Both read as a unit: one is a column named like a
+                        // unit. A string is the unit (`TRUNC(day, 'MM')`).
+                        (Some(unit), Some(_)) if is_string(first) && !is_string(second) => {
+                            (unit, second)
+                        }
+                        (Some(_), Some(unit)) if is_string(second) && !is_string(first) => {
+                            (unit, first)
+                        }
+                        // Two bare words (`DATE_TRUNC(day, MONTH)`): either
+                        // can be the unit, so both must fit.
+                        (Some(a), Some(b)) => {
+                            return a.fits(grain)
+                                && b.fits(grain)
+                                && keeps_window(first, grain)
+                                && keeps_window(second, grain);
+                        }
+                        (Some(unit), None) => (unit, second),
                         (None, Some(unit)) => (unit, first),
                         (None, None) => return false,
                     };
@@ -13910,6 +13953,54 @@ mod tests {
         assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
     }
 
+    /// A column named like a unit is not read as the unit when the other
+    /// argument is one: `DATE_TRUNC(day, MONTH)` truncates the column `day`
+    /// to the month.
+    #[test]
+    fn test_w024_column_named_like_a_unit() {
+        for (grain, column, term) in [
+            (TimeGrain::Day, "day", "DATE_TRUNC(day, MONTH)"),
+            (TimeGrain::Day, "day", "TRUNC(day, 'MM')"),
+            (TimeGrain::Day, "day", "DATE_TRUNC(MONTH, day)"),
+            (TimeGrain::Hour, "hour", "TIMESTAMP_TRUNC(hour, DAY)"),
+            (TimeGrain::Hour, "hour", "DATE_TRUNC('day', hour)"),
+        ] {
+            let filter = format!("WHERE {column} >= @start_date AND {column} < @end_date");
+            for sql in [
+                format!("SELECT {term} AS {column} FROM upstream {filter}"),
+                format!(
+                    "SELECT {column} FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    w024_fires_at(grain, column, &sql),
+                    "W024 must fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        for (grain, column, term) in [
+            (TimeGrain::Day, "day", "DATE_TRUNC(day, day)"),
+            (TimeGrain::Day, "day", "TRUNC(day, 'DD')"),
+            (TimeGrain::Day, "day", "DATE_TRUNC('day', day)"),
+            (TimeGrain::Hour, "hour", "TIMESTAMP_TRUNC(hour, HOUR)"),
+        ] {
+            let filter = format!("WHERE {column} >= @start_date AND {column} < @end_date");
+            for sql in [
+                format!("SELECT {term} AS {column} FROM upstream {filter}"),
+                format!(
+                    "SELECT {column} FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    !w024_fires_at(grain, column, &sql),
+                    "W024 must not fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+    }
+
     /// The W024 message names the moving rename, not "another column".
     #[test]
     fn test_w024_rename_off_the_window_message() {
@@ -14002,6 +14093,9 @@ mod tests {
             (TimeGrain::Hour, "toDateTime(order_at)"),
             (TimeGrain::Day, "toStartOfDay(order_at)"),
             (TimeGrain::Month, "toStartOfMonth(order_at)"),
+            (TimeGrain::Hour, "toStartOfMinute(order_at)"),
+            (TimeGrain::Hour, "toStartOfFifteenMinutes(order_at)"),
+            (TimeGrain::Day, "toStartOfSecond(order_at)"),
             (TimeGrain::Day, "TRY_TO_DATE(order_at)"),
             (TimeGrain::Hour, "TO_TIMESTAMP_NTZ(order_at)"),
             (TimeGrain::Month, "LAST_DAY(order_at)"),
