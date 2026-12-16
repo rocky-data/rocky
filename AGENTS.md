@@ -25,6 +25,7 @@ How to pick and brief the red team:
 
 Write for a person who is busy. These rules apply to chat replies, PR descriptions, and reports. For public documentation pages, [`docs/STYLE.md`](docs/STYLE.md) is the full contract.
 
+- Rocky has one maintainer, and agents post from that account. Public text never speaks as a team: no "we", "our", "us" or "the team". This covers PR titles and bodies, comments, review records, issues, squash messages and `CHANGELOG.md` entries. Prefer neutral wording ("the CLI refuses the flag"). Use "I" only where the maintainer speaks to a person, such as a thank-you to a contributor. Review records stay impersonal. Quoted text is exempt.
 - Lead with the outcome in one to three short lines. Put supporting detail afterward. Include detail needed to understand, verify, or act on the outcome.
 - Short sentences. One idea per sentence. Aim for under 25 words.
 - No jargon. If a technical term must appear, explain it in plain words the first time.
