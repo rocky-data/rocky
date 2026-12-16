@@ -1841,9 +1841,18 @@ async fn list_products(
     Ok(PrettyJson(output))
 }
 
+/// Fixed text for a monthly cost that cannot be computed, when the config loads.
+const COST_MONTH_ERROR_TEXT: &str = "the monthly cost could not be computed; \
+run `rocky product status` for the reason";
+
+/// Fixed text for a `[schedule].timezone` that is not an IANA name.
+const SCHEDULE_TIMEZONE_ERROR_TEXT: &str =
+    "[schedule].timezone is not an IANA time zone name; check it in rocky.toml";
+
 /// `GET /api/v1/products/:name` — canonical [`ProductStatusOutput`].
 ///
-/// The same bytes as `rocky product status <name> --output json`. A name
+/// The same bytes as `rocky product status <name> --output json`, except that a
+/// `cost_month_error` is fixed text (the CLI prints the full error). A name
 /// with neither a spec file nor a state record is `404 product_not_found`;
 /// a spec that exists but does not parse is `200` with `spec_error` set,
 /// exactly as the CLI reports it.
@@ -1876,13 +1885,18 @@ async fn get_product(
                 &state_path,
                 chrono::Utc::now(),
             );
-            // `cost_month_error` can quote the config load error. A config
-            // that does not load replaces it with the redacted report.
-            if status.cost_month_error.is_some()
-                && let Err(error) =
-                    rocky_core::config::load_optional_project_config(Some(config_path))
-            {
-                status.cost_month_error = Some(error.redacted_message());
+            // `cost_month_error` can quote a config value: the load error, or
+            // a `[schedule].timezone` that is not an IANA name (the loader
+            // accepts it). A config that does not load gets the redacted
+            // report. Any other error gets fixed text, as
+            // `GET /api/v1/schedule` does.
+            if status.cost_month_error.is_some() {
+                status.cost_month_error = Some(
+                    match rocky_core::config::load_optional_project_config(Some(config_path)) {
+                        Err(error) => error.redacted_message(),
+                        Ok(_) => COST_MONTH_ERROR_TEXT.to_string(),
+                    },
+                );
             }
         }
         Ok(Some(status))
@@ -1965,7 +1979,17 @@ async fn cost_month(
         crate::commands::compute_month_cost(&state_path, &config_path, &month, now)
     })
     .await?
-    .map_err(|e| map_state_err(e, &state))?;
+    .map_err(|e| {
+        // The error quotes `[schedule].timezone`, which the loader accepts as
+        // any string: serve fixed text, as `GET /api/v1/schedule` does.
+        if e.downcast_ref::<crate::commands::cost::ScheduleTimeZoneError>()
+            .is_some()
+        {
+            ApiError::internal(SCHEDULE_TIMEZONE_ERROR_TEXT.to_string())
+        } else {
+            map_state_err(e, &state)
+        }
+    })?;
     // A warning can carry the reason a model file did not load.
     for warning in &mut output.warnings {
         *warning = with_config_errors_redacted(warning);
@@ -19695,6 +19719,13 @@ adapter = "db"
                 .replace("{subject}", "s1")
                 .replace("{column}", "id")
                 .replace("{pipeline}", pipeline);
+            // A route that needs a query value answers `400` before it loads
+            // the config unless the sweep fills it in.
+            let path = match path.as_str() {
+                "/api/v1/estimate" => format!("{path}?model=m&pipeline={pipeline}"),
+                "/api/v1/freshness" => format!("{path}?pipeline={pipeline}"),
+                _ => path,
+            };
             let body = client
                 .get(format!("{base}{path}"))
                 .send()
@@ -19823,6 +19854,76 @@ adapter = "db"
             }
         }
         assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A product budget with a `[schedule].timezone` that is no IANA name: the
+    /// config loads, and the cost error served for the product does not quote
+    /// the value.
+    #[tokio::test]
+    async fn a_bad_timezone_is_not_quoted_in_the_product_cost_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(
+            root.join("products/m.toml"),
+            "[product]\nname = \"m\"\nintent = \"one row\"\ndeliver_by = \"0 6 * * *\"\n\
+             timezone = \"UTC\"\n\n[product.source]\ntables = [\"c.s.src\"]\n\n\
+             [product.output]\nmodel = \"m\"\ngrain = [\"id\"]\n\
+             columns = [ { name = \"id\", type = \"Int64\", nullable = false } ]\n\n\
+             [product.trust]\nagent = \"propose_only\"\n",
+        )
+        .unwrap();
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[schedule]\ntimezone = \"{LOAD_MARKER}\"\n\n\
+             [product_budget.m]\nmax_usd = 1\n"
+        ));
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        let body = reqwest::get(format!("{base}/api/v1/products/m"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains(COST_MONTH_ERROR_TEXT), "control: {body}");
+        assert!(!body.contains(LOAD_MARKER), "{body}");
+    }
+
+    /// The same bad timezone on `GET /api/v1/cost/month`, with and without
+    /// `?month`: the `500` body does not quote it.
+    #[tokio::test]
+    async fn a_bad_timezone_is_not_quoted_by_the_cost_month_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("\n[schedule]\ntimezone = \"{LOAD_MARKER}\"\n"));
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        for query in ["", "?month=2026-10"] {
+            let resp = reqwest::get(format!("{base}/api/v1/cost/month{query}"))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, 500, "control {query}: {body}");
+            assert!(
+                body.contains("not an IANA time zone name"),
+                "{query}: {body}"
+            );
+            assert!(!body.contains(LOAD_MARKER), "{query}: {body}");
+        }
     }
 
     /// A config that loads but that the adapters refuse: the sample route's
