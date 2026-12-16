@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Tell us what you tried. Successful attempts and abandoned attempts both help.
+        Describe what you tried. Successful attempts and abandoned attempts both help.
         This is a public issue. Remove credentials, private data, and internal addresses.
         Report vulnerabilities through [private security reporting](https://github.com/rocky-data/rocky/security/advisories/new) or security@rocky-data.dev.
   - type: textarea
