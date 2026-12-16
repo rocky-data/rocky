@@ -84,7 +84,8 @@ impl PlanRunOptions {
 /// [`rocky_core::config::RockyConfig::resolve_mask_for_env`]) so a
 /// `[mask.<env>]` override surfaces in the preview on top of the
 /// workspace `[mask]` defaults. Classification tags and retention
-/// policies are env-invariant and are previewed regardless.
+/// policies are env-invariant. All three governance previews appear only
+/// where `rocky run` reconciles them (see `leg_reconciles_masks`).
 ///
 /// ## Run-plan blueprint (Phase 2)
 ///
@@ -218,22 +219,16 @@ pub async fn plan(
             .get(primary_adapter)
             .map(|a| a.adapter_type.as_str())
             .unwrap_or("");
-        populate_governance_actions(
+        preview_run_governance(
             &rocky_cfg,
             &models_dir,
             env,
             adapter_type,
+            run_options,
             &mut output,
             &super::compile::target_dialects(Some(&rocky_cfg), config_path),
         )
         .context("failed to compute governance action preview")?;
-        // `rocky run` reconciles masks only on a replication pipeline's model
-        // leg (#3057). Preview mask rows only where it does, so `rocky apply`
-        // never lacks a row the plan showed. Classification and retention
-        // rows are unchanged.
-        if !run_options.leg_reconciles_masks() {
-            output.mask_actions.clear();
-        }
     }
 
     // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
@@ -3125,6 +3120,31 @@ fn models_dir_has_model_source(models_dir: &Path) -> bool {
     false
 }
 
+/// Governance preview scoped to what `rocky run` reconciles for `run_options`.
+///
+/// `rocky run` reconciles classification tags, masks and retention in one
+/// post-run pass (`reconcile_model_governance`), and only on a replication
+/// pipeline's model leg (#3057, #3071). Where the run reaches no such leg,
+/// every governance row is cleared, so `rocky apply` never lacks a row the
+/// plan showed and the plan never shows a row `apply` will not issue.
+fn preview_run_governance(
+    cfg: &rocky_core::config::RockyConfig,
+    models_dir: &Path,
+    env: Option<&str>,
+    adapter_type: &str,
+    run_options: &PlanRunOptions,
+    output: &mut PlanOutput,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Result<()> {
+    populate_governance_actions(cfg, models_dir, env, adapter_type, output, target_dialects)?;
+    if !run_options.leg_reconciles_masks() {
+        output.classification_actions.clear();
+        output.mask_actions.clear();
+        output.retention_actions.clear();
+    }
+    Ok(())
+}
+
 /// Compile the project and populate `classification_actions`,
 /// `mask_actions`, and `retention_actions` on `output`.
 ///
@@ -4759,6 +4779,79 @@ pub(crate) async fn build_promote_plan_inner(
 
 #[cfg(test)]
 mod tests {
+    /// #3071: classification, mask and retention rows are all cleared where
+    /// `rocky run` reconciles no governance (a plain plan, `--model`, `--dag`)
+    /// and all kept on a full `--all` run.
+    #[test]
+    fn governance_preview_follows_the_run_reconcile_scope() {
+        let tmp = TempDir::new().unwrap();
+        let (cfg_path, models_dir) = write_project(
+            &tmp,
+            r#"
+[adapter.default]
+type = "duckdb"
+database = ":memory:"
+
+[mask]
+pii = "hash"
+"#,
+            &[(
+                "users",
+                r#"name = "users"
+retention = "90d"
+
+[target]
+catalog = "c"
+schema = "s"
+table = "users"
+
+[classification]
+email = "pii"
+"#,
+            )],
+        );
+        let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
+        let preview = |opts: &PlanRunOptions| {
+            let mut out = PlanOutput::new(String::new());
+            preview_run_governance(
+                &cfg,
+                &models_dir,
+                None,
+                "databricks",
+                opts,
+                &mut out,
+                &Default::default(),
+            )
+            .unwrap();
+            out
+        };
+        let all = PlanRunOptions {
+            all: true,
+            ..PlanRunOptions::default()
+        };
+        let out = preview(&all);
+        assert_eq!(out.classification_actions.len(), 1);
+        assert_eq!(out.mask_actions.len(), 1);
+        assert_eq!(out.retention_actions.len(), 1);
+
+        for opts in [
+            PlanRunOptions::default(),
+            PlanRunOptions {
+                model: Some("users".into()),
+                ..all.clone()
+            },
+            PlanRunOptions {
+                dag: true,
+                ..all.clone()
+            },
+        ] {
+            let out = preview(&opts);
+            assert!(out.classification_actions.is_empty());
+            assert!(out.mask_actions.is_empty());
+            assert!(out.retention_actions.is_empty());
+        }
+    }
+
     #[test]
     fn mask_rows_are_previewed_only_where_run_reconciles_them() {
         use super::PlanRunOptions;

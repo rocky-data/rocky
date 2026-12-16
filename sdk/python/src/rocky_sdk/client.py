@@ -1008,9 +1008,10 @@ class RockyClient:
                     result = client.apply(plan.plan_id)
 
             Governance previews (``classification_actions``, ``mask_actions``,
-            ``retention_actions``) are empty on projects without the
-            corresponding config, so an empty list means "not configured", not
-            "nothing to do".
+            ``retention_actions``) list rows only where ``rocky run``
+            reconciles governance: a replication plan with ``all`` or
+            ``models``, without ``model`` or ``dag``. Elsewhere they are
+            empty, so an empty list does not mean "not configured".
         """
         args = ["plan"]
         if filter is not None:
