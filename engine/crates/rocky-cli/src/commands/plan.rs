@@ -65,6 +65,18 @@ pub struct PlanRunOptions {
     pub intent: Option<PlanIntent>,
 }
 
+impl PlanRunOptions {
+    /// Whether the run this plan describes reaches the mask-reconciling model
+    /// leg of a replication pipeline: a full (`--model`-less) run with `--all`
+    /// or `--models`, and not `--dag` (a DAG run's model-only sub-runs
+    /// reconcile no masks). The same `run_all || models_dir` predicate
+    /// `commands/run.rs` gates that leg with. The caller still checks that the
+    /// pipeline is a replication pipeline.
+    pub(crate) fn leg_reconciles_masks(&self) -> bool {
+        !self.dag && (self.all || self.models_dir.is_some()) && self.model.is_none()
+    }
+}
+
 /// Execute `rocky plan` — dry-run SQL generation plus optional run-plan blueprint.
 ///
 /// The `env` parameter, when `Some`, selects the active environment
@@ -215,6 +227,13 @@ pub async fn plan(
             &super::compile::target_dialects(Some(&rocky_cfg), config_path),
         )
         .context("failed to compute governance action preview")?;
+        // `rocky run` reconciles masks only on a replication pipeline's model
+        // leg (#3057). Preview mask rows only where it does, so `rocky apply`
+        // never lacks a row the plan showed. Classification and retention
+        // rows are unchanged.
+        if !run_options.leg_reconciles_masks() {
+            output.mask_actions.clear();
+        }
     }
 
     // --- D-3 stage 2: per-model budget ceiling check (real catalog stats) --
@@ -2224,14 +2243,10 @@ async fn build_and_persist_run_plan(
         // failure ⇒ `false` (fail-safe: apply that doesn't reach the leg never checks
         // the gate, so a wrong-`true` is harmless; a wrong-`false` would false-refuse).
         // A `--dag` run's model-only sub-runs reconcile no masks.
-        let bind_masks = !run_options.dag
+        let bind_masks = run_options.leg_reconciles_masks()
             && rocky_core::config::load_rocky_config(config_path)
                 .ok()
-                .map(|cfg| {
-                    crate::commands::apply::pipeline_is_replication(&cfg, pipeline)
-                        && (run_options.all || run_options.models_dir.is_some())
-                        && run_options.model.is_none()
-                })
+                .map(|cfg| crate::commands::apply::pipeline_is_replication(&cfg, pipeline))
                 .unwrap_or(false);
         // #2239: fingerprint the scope apply executes, resolved by the same
         // functions review and apply use: the pipeline's directory and glob,
@@ -4744,6 +4759,32 @@ pub(crate) async fn build_promote_plan_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mask_rows_are_previewed_only_where_run_reconciles_them() {
+        use super::PlanRunOptions;
+        let base = PlanRunOptions::default();
+        // A plain plan runs no model leg: `rocky run` reconciles no masks.
+        assert!(!base.leg_reconciles_masks());
+        let all = PlanRunOptions {
+            all: true,
+            ..base.clone()
+        };
+        assert!(all.leg_reconciles_masks());
+        let models = PlanRunOptions {
+            models_dir: Some("models".into()),
+            ..base.clone()
+        };
+        assert!(models.leg_reconciles_masks());
+        // `--model` scopes the run: no full-pipeline reconcile.
+        let scoped = PlanRunOptions {
+            model: Some("m".into()),
+            ..all.clone()
+        };
+        assert!(!scoped.leg_reconciles_masks());
+        // A `--dag` run's sub-runs reconcile no masks.
+        let dag = PlanRunOptions { dag: true, ..all };
+        assert!(!dag.leg_reconciles_masks());
+    }
 
     /// A run record of `branch` with the given status and no test results.
     fn branch_run(branch: &str, status: &str) -> rocky_core::state::RunRecord {
