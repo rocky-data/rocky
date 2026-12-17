@@ -65,6 +65,19 @@ pub struct PlanRunOptions {
     pub intent: Option<PlanIntent>,
 }
 
+impl PlanRunOptions {
+    /// Whether the run this plan describes reaches the governance-reconciling
+    /// model leg of a replication pipeline (classification tags, masks and
+    /// retention come from one reconcile pass): a full (`--model`-less) run with `--all`
+    /// or `--models`, and not `--dag` (a DAG run's model-only sub-runs
+    /// reconcile no governance). The same `run_all || models_dir` predicate
+    /// `commands/run.rs` gates that leg with. The caller still checks that the
+    /// pipeline is a replication pipeline.
+    pub(crate) fn leg_reconciles_governance(&self) -> bool {
+        !self.dag && (self.all || self.models_dir.is_some()) && self.model.is_none()
+    }
+}
+
 /// Execute `rocky plan` — dry-run SQL generation plus optional run-plan blueprint.
 ///
 /// The `env` parameter, when `Some`, selects the active environment
@@ -72,7 +85,8 @@ pub struct PlanRunOptions {
 /// [`rocky_core::config::RockyConfig::resolve_mask_for_env`]) so a
 /// `[mask.<env>]` override surfaces in the preview on top of the
 /// workspace `[mask]` defaults. Classification tags and retention
-/// policies are env-invariant and are previewed regardless.
+/// policies are env-invariant. All three governance previews appear only
+/// where `rocky run` reconciles them (see `leg_reconciles_governance`).
 ///
 /// ## Run-plan blueprint (Phase 2)
 ///
@@ -206,11 +220,12 @@ pub async fn plan(
             .get(primary_adapter)
             .map(|a| a.adapter_type.as_str())
             .unwrap_or("");
-        populate_governance_actions(
+        preview_run_governance(
             &rocky_cfg,
             &models_dir,
             env,
             adapter_type,
+            run_options,
             &mut output,
             &super::compile::target_dialects(Some(&rocky_cfg), config_path),
         )
@@ -2224,14 +2239,10 @@ async fn build_and_persist_run_plan(
         // failure ⇒ `false` (fail-safe: apply that doesn't reach the leg never checks
         // the gate, so a wrong-`true` is harmless; a wrong-`false` would false-refuse).
         // A `--dag` run's model-only sub-runs reconcile no masks.
-        let bind_masks = !run_options.dag
+        let bind_masks = run_options.leg_reconciles_governance()
             && rocky_core::config::load_rocky_config(config_path)
                 .ok()
-                .map(|cfg| {
-                    crate::commands::apply::pipeline_is_replication(&cfg, pipeline)
-                        && (run_options.all || run_options.models_dir.is_some())
-                        && run_options.model.is_none()
-                })
+                .map(|cfg| crate::commands::apply::pipeline_is_replication(&cfg, pipeline))
                 .unwrap_or(false);
         // #2239: fingerprint the scope apply executes, resolved by the same
         // functions review and apply use: the pipeline's directory and glob,
@@ -3108,6 +3119,31 @@ fn models_dir_has_model_source(models_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Governance preview scoped to what `rocky run` reconciles for `run_options`.
+///
+/// `rocky run` reconciles classification tags, masks and retention in one
+/// post-run pass (`reconcile_model_governance`), and only on a replication
+/// pipeline's model leg (#3057, #3071). Where the run reaches no such leg,
+/// every governance row is cleared, so `rocky apply` never lacks a row the
+/// plan showed and the plan never shows a row `apply` will not issue.
+fn preview_run_governance(
+    cfg: &rocky_core::config::RockyConfig,
+    models_dir: &Path,
+    env: Option<&str>,
+    adapter_type: &str,
+    run_options: &PlanRunOptions,
+    output: &mut PlanOutput,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Result<()> {
+    populate_governance_actions(cfg, models_dir, env, adapter_type, output, target_dialects)?;
+    if !run_options.leg_reconciles_governance() {
+        output.classification_actions.clear();
+        output.mask_actions.clear();
+        output.retention_actions.clear();
+    }
+    Ok(())
 }
 
 /// Compile the project and populate `classification_actions`,
@@ -4744,6 +4780,124 @@ pub(crate) async fn build_promote_plan_inner(
 
 #[cfg(test)]
 mod tests {
+    /// #3071: `plan()` prints and returns nothing, so its governance call
+    /// cannot be observed from a test. Pin the call site by source instead:
+    /// `plan()` must go through `preview_run_governance` and never call
+    /// `populate_governance_actions` directly, which would list rows that
+    /// `rocky run` does not reconcile.
+    #[test]
+    fn plan_previews_governance_only_through_the_run_scoped_helper() {
+        let src = include_str!("plan.rs");
+        let start = src.find("pub async fn plan(\n").expect("plan() exists");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("plan() ends");
+        let body = &body[..end];
+        assert!(body.contains("preview_run_governance("));
+        assert!(
+            !body.contains("populate_governance_actions("),
+            "plan() must not call populate_governance_actions directly"
+        );
+    }
+
+    /// #3071: classification, mask and retention rows are all cleared where
+    /// `rocky run` reconciles no governance (a plain plan, `--model`, `--dag`)
+    /// and all kept on a full `--all` run.
+    #[test]
+    fn governance_preview_follows_the_run_reconcile_scope() {
+        let tmp = TempDir::new().unwrap();
+        let (cfg_path, models_dir) = write_project(
+            &tmp,
+            r#"
+[adapter.default]
+type = "duckdb"
+database = ":memory:"
+
+[mask]
+pii = "hash"
+"#,
+            &[(
+                "users",
+                r#"name = "users"
+retention = "90d"
+
+[target]
+catalog = "c"
+schema = "s"
+table = "users"
+
+[classification]
+email = "pii"
+"#,
+            )],
+        );
+        let cfg = rocky_core::config::load_rocky_config(&cfg_path).unwrap();
+        let preview = |opts: &PlanRunOptions| {
+            let mut out = PlanOutput::new(String::new());
+            preview_run_governance(
+                &cfg,
+                &models_dir,
+                None,
+                "databricks",
+                opts,
+                &mut out,
+                &Default::default(),
+            )
+            .unwrap();
+            out
+        };
+        let all = PlanRunOptions {
+            all: true,
+            ..PlanRunOptions::default()
+        };
+        let out = preview(&all);
+        assert_eq!(out.classification_actions.len(), 1);
+        assert_eq!(out.mask_actions.len(), 1);
+        assert_eq!(out.retention_actions.len(), 1);
+
+        for opts in [
+            PlanRunOptions::default(),
+            PlanRunOptions {
+                model: Some("users".into()),
+                ..all.clone()
+            },
+            PlanRunOptions {
+                dag: true,
+                ..all.clone()
+            },
+        ] {
+            let out = preview(&opts);
+            assert!(out.classification_actions.is_empty());
+            assert!(out.mask_actions.is_empty());
+            assert!(out.retention_actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn mask_rows_are_previewed_only_where_run_reconciles_them() {
+        use super::PlanRunOptions;
+        let base = PlanRunOptions::default();
+        // A plain plan runs no model leg: `rocky run` reconciles no masks.
+        assert!(!base.leg_reconciles_governance());
+        let all = PlanRunOptions {
+            all: true,
+            ..base.clone()
+        };
+        assert!(all.leg_reconciles_governance());
+        let models = PlanRunOptions {
+            models_dir: Some("models".into()),
+            ..base.clone()
+        };
+        assert!(models.leg_reconciles_governance());
+        // `--model` scopes the run: no full-pipeline reconcile.
+        let scoped = PlanRunOptions {
+            model: Some("m".into()),
+            ..all.clone()
+        };
+        assert!(!scoped.leg_reconciles_governance());
+        // A `--dag` run's sub-runs reconcile no masks.
+        let dag = PlanRunOptions { dag: true, ..all };
+        assert!(!dag.leg_reconciles_governance());
+    }
 
     /// A run record of `branch` with the given status and no test results.
     fn branch_run(branch: &str, status: &str) -> rocky_core::state::RunRecord {

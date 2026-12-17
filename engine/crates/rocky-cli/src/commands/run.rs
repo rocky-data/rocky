@@ -47379,6 +47379,14 @@ auto_create_schemas = true
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
             self.inner.execute_query(sql).await
         }
+        // The baseline run reads DuckDB's marker (#2962); a wrapper without
+        // it would read none, and the one-sided marker would build.
+        async fn skip_gate_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            self.inner.skip_gate_change_marker(table).await
+        }
         async fn describe_table(
             &self,
             table: &rocky_ir::TableRef,

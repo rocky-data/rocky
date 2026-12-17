@@ -771,8 +771,27 @@ fn marker_table_ref(table_ref: &str, dialect: &str) -> Option<rocky_ir::TableRef
     match dialect {
         "bigquery" => bigquery_table_ref(table_ref),
         "snowflake" => snowflake_table_ref(table_ref),
+        "duckdb" => duckdb_table_ref(table_ref),
         _ => plain_three_part_ref(table_ref),
     }
+}
+
+/// A DuckDB `catalog.schema.table` or `schema.table`, each part a plain
+/// identifier (#2962). The adapter formats a `schema.table` back to the same
+/// text, so DuckDB resolves it to the table the model reads.
+fn duckdb_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
+    let parts: Vec<&str> = table_ref.split('.').collect();
+    let [schema, table] = parts.as_slice() else {
+        return plain_three_part_ref(table_ref);
+    };
+    for part in [schema, table] {
+        rocky_sql::validation::validate_identifier(part).ok()?;
+    }
+    Some(rocky_ir::TableRef {
+        catalog: String::new(),
+        schema: (*schema).to_string(),
+        table: (*table).to_string(),
+    })
 }
 
 /// `catalog.schema.table`, each part a plain identifier. A shorter name
@@ -1593,6 +1612,38 @@ mod tests {
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
     }
 
+    /// #2962: the same-count write against a real DuckDB database. Before
+    /// the DuckDB marker, `COUNT(*)` held and the gate skipped. Control: the
+    /// untouched source still skips.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_same_count_write_on_duckdb_is_a_change() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        wh.execute_statement(
+            "CREATE SCHEMA raw; CREATE TABLE raw.orders (id INTEGER, amount INTEGER); \
+             INSERT INTO raw.orders VALUES (1, 10), (2, 20)",
+        )
+        .await
+        .unwrap();
+
+        let baseline = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(baseline[0].row_count, Some(2));
+        assert!(baseline[0].change_marker.is_some());
+        let prior = prior_with(&baseline);
+
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert!(gate.upstream_unchanged(&model, &prior, &now));
+
+        wh.execute_statement("UPDATE raw.orders SET amount = 11 WHERE id = 1")
+            .await
+            .unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        assert_eq!(now[0].row_count, Some(2));
+        assert!(!gate.upstream_unchanged(&model, &prior, &now));
+    }
+
     /// A baseline without a marker (recorded before #2895) against a current
     /// reading with one proves nothing: the gate builds once. An adapter with
     /// no marker on either side keeps the old `COUNT(*)` decision, so the
@@ -1660,7 +1711,7 @@ mod tests {
 
     #[test]
     fn marker_table_ref_accepts_only_three_plain_identifiers_elsewhere() {
-        for dialect in ["databricks", "duckdb"] {
+        for dialect in ["databricks", "postgres"] {
             assert_eq!(
                 parts(marker_table_ref("c.raw.orders", dialect)),
                 owned("c", "raw", "orders")
@@ -1680,6 +1731,33 @@ mod tests {
             ] {
                 assert!(marker_table_ref(bad, dialect).is_none(), "{bad}");
             }
+        }
+    }
+
+    /// DuckDB reads `schema.table` too, with an empty catalog, so the
+    /// adapter formats it back to the text the model reads (#2962).
+    #[test]
+    fn marker_table_ref_reads_a_duckdb_two_part_name() {
+        for (from, expected) in [
+            ("raw.orders", owned("", "raw", "orders")),
+            ("c.raw.orders", owned("c", "raw", "orders")),
+        ] {
+            assert_eq!(
+                parts(marker_table_ref(&source_name(from), "duckdb")),
+                expected,
+                "{from}"
+            );
+        }
+        for bad in [
+            "orders",
+            "a.b.c.d",
+            "\"raw\".\"orders\"",
+            "\"C\".raw.orders",
+            "raw..orders",
+            "raw.or-ders",
+            "`raw`.orders",
+        ] {
+            assert!(marker_table_ref(bad, "duckdb").is_none(), "{bad}");
         }
     }
 
