@@ -2208,7 +2208,8 @@ fn check_time_interval_placeholders(
                             "time_interval model's window filter reaches its time_column \
                              '{time_column}' only through a shift, a truncation coarser \
                              than the granularity '{grain}', or a function Rocky does not \
-                             know to keep the value in the window, so the emitted \
+                             know to keep the value in the window, or it moves `@start_date` \
+                             earlier or `@end_date` later. Either way the emitted \
                              '{time_column}' can be outside the window. A run deletes only the \
                              target rows whose '{time_column}' is in the window, so such a row \
                              is inserted again on each re-run of that partition",
@@ -2219,7 +2220,8 @@ fn check_time_interval_placeholders(
                         "Filter on '{time_column}' itself, as in `WHERE {time_column} >= \
                          @start_date AND {time_column} < @end_date` in an outer query. A \
                          cast, `DATE()` or a truncation no coarser than the granularity keeps \
-                         the value inside the window"
+                         the value inside the window. Compare it to `@start_date` and \
+                         `@end_date` with no shift that widens the window"
                     )),
                 );
             } else {
@@ -2514,14 +2516,17 @@ struct CteScope<'c> {
 impl CteScope<'_> {
     /// Whether a shift on the placeholder side widens the window past the
     /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
-    /// later. Only the [`W024`] walk judges direction; [`E024`] accepts any
-    /// shift. A shift of unknown direction does not widen.
+    /// later. Only the [`W024`] walk with [`Self::grain`] set judges
+    /// direction, so the grain-free walk still passes and W024 names the
+    /// shift. [`E024`] accepts any shift. A shift of unknown direction does
+    /// not widen.
     fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
         self.columns.is_some()
-            && match edge {
-                WindowEdge::Start => placeholder_shift(placeholder) < 0,
-                WindowEdge::End => placeholder_shift(placeholder) > 0,
-            }
+            && self.grain.is_some()
+            && matches!(
+                (edge, placeholder_shift(placeholder)),
+                (WindowEdge::Start, Shift::Earlier) | (WindowEdge::End, Shift::Later)
+            )
     }
 
     /// Whether a column term (see [`is_column_term`]) may carry a window
@@ -3196,38 +3201,76 @@ fn placeholder_term(expr: &Expr) -> Option<WindowEdge> {
     }
 }
 
-/// The direction of a constant shift on a placeholder term: negative when
-/// the term is earlier than the placeholder (`@start_date - INTERVAL 1 DAY`),
-/// positive when later, zero when it is not shifted, the shifts cancel or the
-/// direction is not known (a function such as `DATEADD`).
-fn placeholder_shift(expr: &Expr) -> i32 {
-    fn combine(a: i32, b: i32) -> i32 {
-        if a == 0 || a == b {
-            b
-        } else if b == 0 {
-            a
-        } else {
-            0
+/// The direction of a shift on a placeholder term ([`placeholder_shift`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shift {
+    /// Not shifted, or shifted by zero.
+    None,
+    /// Earlier than the placeholder (`@start_date - INTERVAL 1 DAY`).
+    Earlier,
+    /// Later than the placeholder (`@end_date + INTERVAL 1 DAY`).
+    Later,
+    /// Not known: a function of the placeholder (`DATEADD`), or constant
+    /// shifts in both directions, whose sizes Rocky does not compare.
+    Unknown,
+}
+
+impl Shift {
+    fn of_sign(sign: i32) -> Self {
+        match sign {
+            0 => Self::None,
+            s if s < 0 => Self::Earlier,
+            _ => Self::Later,
         }
     }
+
+    /// Two shifts applied one after the other.
+    fn then(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, s) | (s, Self::None) => s,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The direction of a constant shift on a placeholder term (#3065). A cast
+/// or a one-argument function (`DATE(@start_date - INTERVAL 1 DAY)`) keeps
+/// the direction of its argument. A function with another argument
+/// (`DATEADD(day, -1, @start_date)`) has no known direction, and neither
+/// does a mix of shifts in both directions.
+fn placeholder_shift(expr: &Expr) -> Shift {
     match expr {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => placeholder_shift(inner),
         Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Plus,
             right,
-        } if is_constant(right) => combine(placeholder_shift(left), constant_sign(right)),
+        } if is_constant(right) => {
+            placeholder_shift(left).then(Shift::of_sign(constant_sign(right)))
+        }
         Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Minus,
             right,
-        } if is_constant(right) => combine(placeholder_shift(left), -constant_sign(right)),
+        } if is_constant(right) => {
+            placeholder_shift(left).then(Shift::of_sign(-constant_sign(right)))
+        }
         Expr::BinaryOp {
             left,
             op: ast::BinaryOperator::Plus,
             right,
-        } if is_constant(left) => combine(placeholder_shift(right), constant_sign(left)),
-        _ => 0,
+        } if is_constant(left) => {
+            placeholder_shift(right).then(Shift::of_sign(constant_sign(left)))
+        }
+        // A function of the placeholder term alone (`DATE(...)`) keeps its
+        // direction; one with another argument (`DATEADD(day, -1, ...)`)
+        // can move it either way.
+        Expr::Function(function) => match plain_function_args(function).as_deref() {
+            Some([arg]) => placeholder_shift(arg),
+            _ => Shift::Unknown,
+        },
+        _ => Shift::None,
     }
 }
 
@@ -13917,6 +13960,20 @@ mod tests {
         !w024.is_empty()
     }
 
+    /// The W024 message for one SQL body at `granularity = "day"`.
+    fn w024_message(time_column: &str, sql: &str) -> String {
+        let mut model = make_time_interval_model("m", time_column, TimeGrain::Day, None);
+        model.sql = sql.into();
+        let cols = vec![typed_col(time_column, RockyType::Date, false)];
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        diags
+            .into_iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire")
+            .message
+            .to_string()
+    }
+
     /// #3077: a set operation's output names come from the first branch by
     /// position, so a later branch that moves the time column under no
     /// alias, or another alias, still fires.
@@ -14067,9 +14124,26 @@ mod tests {
              WHERE order_date BETWEEN @start_date - INTERVAL 1 DAY AND @end_date",
             "SELECT order_date FROM raw.orders \
              WHERE order_date >= @start_date AND order_date < CAST(@end_date AS DATE) + INTERVAL 2 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATE(@start_date - INTERVAL 1 DAY) AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATE(@start_date) - INTERVAL 1 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 1 DAY - INTERVAL 1 DAY \
+             AND order_date < @end_date",
         ] {
             assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
             assert!(!e024_fires(sql), "E024 must stay quiet for: {sql}");
+            // The message names the placeholder shift, not another column.
+            let message = w024_message("order_date", sql);
+            assert!(
+                message.contains("or it moves `@start_date` earlier or `@end_date` later"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("on a column other than its time_column"),
+                "{message}"
+            );
         }
         for sql in [
             "SELECT order_date FROM raw.orders \
@@ -14080,6 +14154,16 @@ mod tests {
              WHERE order_date >= @start_date + INTERVAL 0 DAY AND order_date < @end_date",
             "SELECT order_date FROM raw.orders \
              WHERE order_date >= @start_date - INTERVAL '-1' DAY AND order_date < @end_date",
+            // Unknown direction stays quiet: a function with another
+            // argument, a shift applied to one, and shifts both ways.
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATEADD(day, -1, @start_date) AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATEADD(day, 5, @start_date) - INTERVAL 1 DAY \
+             AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 2 DAY + INTERVAL 1 DAY \
+             AND order_date < @end_date",
         ] {
             assert!(
                 !w024_fires("order_date", sql),
