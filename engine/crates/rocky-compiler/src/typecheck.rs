@@ -2213,19 +2213,30 @@ fn check_time_interval_placeholders(
                         judge,
                     ))
                 };
-                let (cause, suggestion) = if !passes(Judge {
+                let shift_cause = !passes(Judge {
                     shift: true,
                     inclusive: false,
-                }) {
+                });
+                let inclusive_cause = !passes(Judge {
+                    shift: false,
+                    inclusive: true,
+                });
+                let (cause, suggestion) = if shift_cause && inclusive_cause {
+                    (
+                        "it moves `@start_date` earlier or `@end_date` later, and ends the \
+                         window with `<= @end_date` or `BETWEEN ... AND @end_date`, which \
+                         also reads the first instant of the next partition"
+                            .to_string(),
+                        "Compare it to `@start_date` and `@end_date` with no shift that \
+                         widens the window, and end the window with `< @end_date`",
+                    )
+                } else if shift_cause {
                     (
                         "it moves `@start_date` earlier or `@end_date` later".to_string(),
                         "Compare it to `@start_date` and `@end_date` with no shift that \
                          widens the window",
                     )
-                } else if !passes(Judge {
-                    shift: false,
-                    inclusive: true,
-                }) {
+                } else if inclusive_cause {
                     (
                         "it ends the window with `<= @end_date` or `BETWEEN ... AND \
                          @end_date`, which also reads the first instant of the next \
@@ -2559,12 +2570,17 @@ struct CteScope<'c> {
 }
 
 impl CteScope<'_> {
-    /// Whether `<= @end_date` and `BETWEEN ... AND @end_date` fail to bound
-    /// the end: `@end_date` is the first instant of the next partition, so
-    /// the comparison reads it (on a `DATE` column, its whole first day).
-    /// Only the [`W024`] walk judges this; [`E024`] accepts them.
-    fn inclusive_end_reads_next(&self) -> bool {
-        self.columns.is_some() && (self.grain.is_some() || self.judge_inclusive)
+    /// Whether `<= end` and `BETWEEN ... AND end` fail to bound the end:
+    /// `@end_date` is the first instant of the next partition, so the
+    /// comparison reads it (on a `DATE` column, its whole first day). An end
+    /// that carries a shift, such as `@end_date - INTERVAL 1 DAY`, or a
+    /// function of unknown direction (`DATEADD`), does not count: the
+    /// comparison may stop inside the partition. Only the [`W024`] walk
+    /// judges this; [`E024`] accepts them.
+    fn inclusive_end_reads_next(&self, end: &Expr) -> bool {
+        self.columns.is_some()
+            && (self.grain.is_some() || self.judge_inclusive)
+            && placeholder_shift(end) == Shift::None
     }
 
     /// Whether a shift on the placeholder side widens the window past the
@@ -2627,9 +2643,6 @@ fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
     }
 }
 
-/// [`emitted_rows_window_bound`], counting only comparisons on a column in
-/// `columns` (lowercased) and, with `grain` set, only through a term that
-/// keeps the value inside the window ([`keeps_window`]).
 /// Which placeholder-side checks a [`W024`] walk makes beyond the ones a
 /// grain implies.
 #[derive(Clone, Copy, Default)]
@@ -2638,6 +2651,9 @@ struct Judge {
     inclusive: bool,
 }
 
+/// [`emitted_rows_window_bound`], counting only comparisons on a column in
+/// `columns` (lowercased) and, with `grain` set, only through a term that
+/// keeps the value inside the window ([`keeps_window`]).
 fn emitted_rows_window_bound_on(
     statements: &[Statement],
     columns: &HashSet<String>,
@@ -3198,7 +3214,7 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
                     bound.start = !scope.widens(edge, placeholder)
                 }
                 (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => {
-                    let inclusive = op == B::LtEq && scope.inclusive_end_reads_next();
+                    let inclusive = op == B::LtEq && scope.inclusive_end_reads_next(placeholder);
                     bound.end = !scope.widens(edge, placeholder) && !inclusive
                 }
                 _ => {}
@@ -3214,7 +3230,7 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
                 && !scope.widens(WindowEdge::Start, low);
             bound.end = placeholder_term(high) == Some(WindowEdge::End)
                 && !scope.widens(WindowEdge::End, high)
-                && !scope.inclusive_end_reads_next();
+                && !scope.inclusive_end_reads_next(high);
         }
         Expr::In {
             expr,
@@ -14311,6 +14327,37 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// An inclusive end that is moved earlier, or whose shift has no known
+    /// direction, may stop inside the partition: W024 stays quiet.
+    #[test]
+    fn w024_quiet_for_an_inclusive_end_that_is_shifted_earlier() {
+        for sql in [
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date AND @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= DATEADD(day, -1, @end_date)",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must stay quiet: {sql}"
+            );
+        }
+    }
+
+    /// A model with a widening shift and an inclusive end gets one message
+    /// that names both causes.
+    #[test]
+    fn w024_names_both_a_widening_shift_and_an_inclusive_end() {
+        let sql = "SELECT order_date FROM raw.orders \
+                   WHERE order_date >= @start_date - INTERVAL 1 DAY \
+                   AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("moves `@start_date` earlier"), "{message}");
+        assert!(message.contains("`<= @end_date`"), "{message}");
     }
 
     /// #3089: a zero interval written as a time is no shift, and the
