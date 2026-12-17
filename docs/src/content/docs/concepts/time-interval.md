@@ -149,6 +149,8 @@ A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRU
 - It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
 - It does not catch a later `UNION` branch that moves the value at a position the first branch hides behind `SELECT *`. In `SELECT * FROM a ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, the positions of `a`'s columns are not known, and `W024` does not fire.
 - It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
+- It judges a shift on the placeholder side only when it is a `+` or `-` with a constant, as `order_date >= @start_date - INTERVAL 1 DAY`, which widens the window and fires `W024`. A shift inside a function, such as `DATEADD(day, -1, @start_date)`, `DATE_SUB(@start_date, INTERVAL 1 DAY)` or `DATE(@start_date - INTERVAL 1 DAY)`, has no known direction, and `W024` does not fire. A function shift followed by a constant, as `DATEADD(day, 5, @start_date) - INTERVAL 1 DAY`, counts only the constant, so `W024` can fire when the window narrows.
+- It does not know the column type. On a `DATE` column, `order_date > @start_date - INTERVAL 1 DAY` selects the same rows as `>= @start_date`, but `W024` fires.
 
 ## Partition key format
 
