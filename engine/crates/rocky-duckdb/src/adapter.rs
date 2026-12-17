@@ -714,15 +714,19 @@ impl WarehouseAdapter for DuckDbWarehouseAdapter {
     /// veto-only: a DuckDB upgrade that changes `hash` costs one extra
     /// build. Replication `prune_unchanged` does not use it.
     async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
-        // A bare name (no catalog, no schema) resolves on this connection
-        // as the model's own read does (#3073).
-        let table_ref = if table.catalog.is_empty() && table.schema.is_empty() {
-            validation::validate_identifier(&table.table).map_err(AdapterError::new)?;
-            table.table.clone()
-        } else {
-            self.dialect()
-                .format_table_ref(&table.catalog, &table.schema, &table.table)?
-        };
+        // Each part is validated, then double-quoted, so a reserved word
+        // (`"order"`) or a digit-leading name (`"2024_orders"`) parses.
+        // DuckDB ignores case in quoted names, so this is the same table the
+        // model reads. A bare name (no catalog, no schema) resolves on this
+        // connection as the model's own read does (#3073).
+        let mut parts = Vec::new();
+        for part in [&table.catalog, &table.schema, &table.table] {
+            if !part.is_empty() {
+                validation::validate_identifier(part).map_err(AdapterError::new)?;
+                parts.push(format!("\"{part}\""));
+            }
+        }
+        let table_ref = parts.join(".");
         let sql = skip_gate_marker_sql(&table_ref);
         let result = self.execute_query(&sql).await?;
         Ok(skip_gate_marker_from(&result))
