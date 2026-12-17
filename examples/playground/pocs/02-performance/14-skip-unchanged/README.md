@@ -11,7 +11,8 @@ The opt-in model-skip gate, `rocky run --skip-unchanged`, over a transformation 
 
 1. **Clean state** → BUILD and record the baseline.
 2. **Byte-identical upstream** → SKIP (`tables_skipped: 1`, nothing materialized).
-3. **20 rows appended upstream** → BUILD.
+3. **One row updated upstream, same row count** → BUILD. The DuckDB change marker, a hash of every row, moves.
+4. **20 rows appended upstream** → BUILD.
 
 ## The honest contract
 
@@ -24,9 +25,9 @@ A model is skipped only when **both** hold:
 
 On any doubt the gate **builds**. A model is **never** skip-eligible when its SQL uses a CTE, a subquery, `PIVOT`/`UNNEST`, a set operation, or any non-deterministic construct (`CURRENT_TIMESTAMP`, `NOW()`, `RANDOM()`, `UUID`, `CURRENT_USER`, `ANY_VALUE`/`ARRAY_AGG`, an unordered `LIMIT`, …). `--force-rebuild` bypasses the gate; per-model `[skip]` sidecar blocks (`eligible` / `deterministic`) override the static scan.
 
-This model is a full_refresh over a raw source with no tracked timestamp column, so it opts into `skip_rowcount_fallback`. Rowcount is weaker than a watermark: it can miss a same-size in-place `UPDATE`.
+This model is a full_refresh over a raw source with no tracked timestamp column, so it opts into `skip_rowcount_fallback`. Rowcount alone misses a same-size in-place `UPDATE`. On DuckDB the gate also reads a change marker for the source: the row count and a sum of one hash per row. A same-count `UPDATE` moves it, so the model builds. This reads every row of the source on each run.
 
-The three runs share one pinned `--state-path`, so runs 2 and 3 read the baseline run 1 recorded. Both `--skip-unchanged` and `[run] skip_unchanged = true` (no flag) skip on the full-DAG path.
+The four runs share one pinned `--state-path`, so each later run reads the baseline that the last build recorded. Both `--skip-unchanged` and `[run] skip_unchanged = true` (no flag) skip on the full-DAG path.
 
 ## Run
 
@@ -45,10 +46,13 @@ The script uses `engine/target/release/rocky` if it exists, else `rocky` on PATH
 === run #2 (identical data, --skip-unchanged) — expect SKIP ===
     tables_skipped=1  materializations=0
 
-=== run #3 (data changed, --skip-unchanged) — expect BUILD ===
+=== run #3 (same count, data changed, --skip-unchanged) — expect BUILD ===
     tables_skipped=0  materializations=1
 
-POC complete: unchanged ⇒ skipped (#2), data changed ⇒ rebuilt (#3).
+=== run #4 (data changed, --skip-unchanged) — expect BUILD ===
+    tables_skipped=0  materializations=1
+
+POC complete: unchanged ⇒ skipped (#2), same-count update and data changed ⇒ rebuilt (#3, #4).
 ```
 
 Source: `engine/crates/rocky-cli/src/commands/skip_gate.rs`.
