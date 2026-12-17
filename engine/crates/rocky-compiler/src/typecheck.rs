@@ -2647,10 +2647,21 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
                     | ast::SetQuantifier::AllByName
                     | ast::SetQuantifier::DistinctByName
             );
+            // A column list shorter than the output renames only the
+            // first positions. Later positions keep the first branch's
+            // names (#3086).
             let first;
-            let list = if list.is_empty() && !by_name {
-                first = first_branch_output_names(body);
-                &first[..]
+            let list = if !by_name {
+                let mut names = first_branch_output_names(body);
+                if names.len() > list.len() {
+                    for (slot, given) in names.iter_mut().zip(list) {
+                        slot.clone_from(given);
+                    }
+                    first = names;
+                    &first[..]
+                } else {
+                    list
+                }
             } else {
                 list
             };
@@ -14040,6 +14051,45 @@ mod tests {
             "WITH u(order_date, m) AS (SELECT order_at AS t, id AS x FROM a {w} \
              UNION ALL BY NAME SELECT DATE_TRUNC('month', order_at) AS x, order_at AS t \
              FROM b {w}) SELECT order_date, m FROM u"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3086: a column list shorter than the output renames only the first
+    /// positions. Later positions keep the first branch's names.
+    #[test]
+    fn test_w024_short_column_list_keeps_first_branch_names() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "WITH u(a) AS (SELECT id, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT id, DATE_TRUNC('month', order_at) FROM b {w}) \
+             SELECT a, order_date FROM u"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+        // The list names position 0, so a moving term there is not `order_date`.
+        let sql = format!(
+            "WITH u(a) AS (SELECT order_at AS order_date, id FROM a {w} \
+             UNION ALL SELECT DATE_TRUNC('month', order_at), id FROM b {w}) \
+             SELECT a, id FROM u"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3086: the first branch's names come from a qualified column's last
+    /// part, and stop at a wildcard, which hides the positions after it.
+    #[test]
+    fn test_w024_first_branch_names_qualified_column_and_wildcard_stop() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT a.id, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT id, DATE_TRUNC('month', order_at) FROM b {w}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+        // After `*` the positions are unknown, so the right branch's unnamed
+        // moving term takes no name from the left.
+        let sql = format!(
+            "SELECT *, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT DATE_TRUNC('month', order_at), x FROM b {w}"
         );
         assert!(!w024_fires("order_date", &sql), "{sql}");
     }
