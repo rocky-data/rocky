@@ -2347,7 +2347,9 @@ fn check_time_interval_placeholders(
 
 /// The lowercased names a [`W024`] window comparison may use for
 /// `time_column`. The set starts with the column itself and grows, to a fixed
-/// point, by four links found anywhere in the model's SQL:
+/// point, by the links below, found anywhere in the model's SQL. The first
+/// four links and the positional link feed each other, so the whole set is
+/// repeated until it stops growing:
 ///
 /// - a rename `<term> AS <name in the set>` in a projection
 ///   (`SELECT event_ts AS ts`) adds the columns of the term;
@@ -2357,7 +2359,11 @@ fn check_time_interval_placeholders(
 /// - an equality of two plain columns (`ON e.ts = s.d`), one in the set,
 ///   adds the other;
 /// - `<term> IN (SELECT <term2> ...)`, with a column of `<term>` in the set,
-///   adds the columns of `<term2>`.
+///   adds the columns of `<term2>`;
+/// - a later branch of a set operation (`UNION`, `INTERSECT`, `EXCEPT`),
+///   with a column of the first branch at the same position in the set, adds
+///   the columns of the branch's term at that position (#3083). A branch's
+///   own column names are not chained by name, only by position.
 ///
 /// A term is a column term ([`is_column_term`]), as in
 /// `CAST(event_ts AS DATE)`. With `grain` set, a rename or `IN` link counts
@@ -2381,15 +2387,18 @@ fn time_column_names(
     /// every name in the second. `.1` is the grain a renaming term must keep
     /// the value inside, if any.
     ///
-    /// `.2` holds the positional links of a set operation (#3083). They
-    /// apply once, after the other links reach their fixed point, and a key
-    /// must be in that set already: a position names a column of its own
-    /// branch, so chaining by name would let one branch's column reach
-    /// another's.
+    /// `.2` holds the positional links of a set operation (#3083), each with
+    /// the id of its set operation (`.3` counts them). They
+    /// apply after the other links reach their fixed point, and a key must
+    /// be in the set already: a position names a column of its own branch,
+    /// so chaining by name would let one branch's column reach another's.
+    /// The two steps repeat until the set stops growing, so a name that a
+    /// positional link adds can feed a rename in a later hop.
     struct Renames(
         Vec<(Vec<String>, Vec<String>)>,
         Option<rocky_ir::TimeGrain>,
-        Vec<(String, Vec<String>)>,
+        Vec<(String, Vec<String>, usize)>,
+        usize,
     );
     impl Renames {
         /// Whether `expr` can carry a rename link: a column term that, when
@@ -2399,7 +2408,7 @@ fn time_column_names(
         }
 
         fn add_set_expr(&mut self, body: &SetExpr) {
-            self.add_branch(body, &[]);
+            self.add_branch(body, &[], 0);
         }
 
         /// `names` are the output names a set operation above gives this
@@ -2407,7 +2416,7 @@ fn time_column_names(
         /// position with a name links to it, so a later branch that filters
         /// its own unaliased column still reaches the name. `BY NAME`
         /// matches by name, so it passes no list.
-        fn add_branch(&mut self, body: &SetExpr, names: &[String]) {
+        fn add_branch(&mut self, body: &SetExpr, names: &[String], id: usize) {
             match body {
                 SetExpr::Select(select) => {
                     // A wildcard hides the positions after it.
@@ -2438,7 +2447,7 @@ fn time_column_names(
                         {
                             let mut terms = Vec::new();
                             column_term_names(expr, &mut terms);
-                            self.2.push((name.clone(), terms));
+                            self.2.push((name.clone(), terms, id));
                         }
                     }
                 }
@@ -2455,19 +2464,20 @@ fn time_column_names(
                             | ast::SetQuantifier::DistinctByName
                     );
                     let own;
-                    let names = if by_name {
-                        &[]
+                    let (names, id) = if by_name {
+                        (&[][..], id)
                     } else if names.is_empty() {
                         own = first_branch_output_names(body);
-                        &own[..]
+                        self.3 += 1;
+                        (&own[..], self.3)
                     } else {
-                        names
+                        (names, id)
                     };
-                    self.add_branch(left, names);
-                    self.add_branch(right, names);
+                    self.add_branch(left, names, id);
+                    self.add_branch(right, names, id);
                 }
                 // A parenthesised branch takes the same positions.
-                SetExpr::Query(query) => self.add_branch(&query.body, names),
+                SetExpr::Query(query) => self.add_branch(&query.body, names, id),
                 _ => {}
             }
         }
@@ -2571,7 +2581,7 @@ fn time_column_names(
         }
     }
 
-    let mut renames = Renames(Vec::new(), grain, Vec::new());
+    let mut renames = Renames(Vec::new(), grain, Vec::new(), 0);
     for statement in statements {
         let _ = statement.visit(&mut renames);
     }
@@ -2589,18 +2599,38 @@ fn time_column_names(
             }
         }
     };
-    close(&mut names);
-    let linked: Vec<&Vec<String>> = renames
-        .2
-        .iter()
-        .filter(|(key, _)| names.contains(key))
-        .map(|(_, columns)| columns)
-        .collect();
-    for columns in linked {
-        names.extend(columns.iter().cloned());
+    // A name that only set operation `n`'s positional links added cannot key
+    // another link of `n`: that would chain one branch's column to another's
+    // by name. A link of a different (inner or outer) set operation may use it.
+    let mut positional_only: std::collections::HashMap<String, HashSet<usize>> =
+        std::collections::HashMap::new();
+    loop {
+        close(&mut names);
+        let before = names.len();
+        let linked: Vec<(&Vec<String>, usize)> = renames
+            .2
+            .iter()
+            .filter(|(key, _, id)| {
+                names.contains(key) && positional_only.get(key).is_none_or(|ids| !ids.contains(id))
+            })
+            .map(|(_, columns, id)| (columns, *id))
+            .collect();
+        for (columns, id) in linked {
+            for column in columns {
+                if names.insert(column.clone()) {
+                    positional_only
+                        .entry(column.clone())
+                        .or_default()
+                        .insert(id);
+                } else if let Some(ids) = positional_only.get_mut(column) {
+                    ids.insert(id);
+                }
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
     }
-    close(&mut names);
-    names
 }
 
 /// Which window placeholders bound a row set. `start` is set when every row
@@ -14180,6 +14210,18 @@ mod tests {
                 "W024 must not fire for: {sql}"
             );
         }
+    }
+
+    /// #3104: a name that a positional link adds feeds a rename in a later
+    /// hop, so the two-hop case stays quiet.
+    #[test]
+    fn test_w024_two_hop_positional_link_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
     }
 
     /// #3083: positional links do not chain by name. Branch `b` emits its

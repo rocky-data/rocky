@@ -106,6 +106,7 @@ The compiler warns `W024` when a model passes `E024` but its window filter does 
 | A column list on a CTE or derived table | `WITH w(order_date) AS (SELECT order_at FROM raw.orders WHERE order_at >= @start_date AND order_at < @end_date)` |
 | An equality of two columns | `... JOIN spine s ON e.order_date = s.d WHERE s.d >= @start_date AND s.d < @end_date` |
 | An `IN` subquery | `WHERE order_date IN (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date)` |
+| A later branch of a set operation | `SELECT order_date FROM a UNION ALL SELECT d FROM spine WHERE d >= @start_date AND d < @end_date`: the column at the same position links to `order_date` |
 
 ```sql
 -- W024: time_column is order_date, but the window is on created_at
