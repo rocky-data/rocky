@@ -224,7 +224,7 @@ pub async fn plan(
         &rocky_cfg,
         config_path,
         pipeline_name,
-    );
+    )?;
     // Governance rows are shown only where `rocky run` reconciles them; on the
     // other paths the rows are cleared, so the config-adjacent directory stays.
     let governance_models_dir = if run_options.leg_reconciles_governance() {
@@ -3083,36 +3083,36 @@ fn effective_models_dir(
     cfg: &rocky_core::config::RockyConfig,
     config_path: &Path,
     pipeline_name: Option<&str>,
-) -> PathBuf {
-    match (&run_options.models_dir, run_options.all) {
+) -> Result<PathBuf> {
+    Ok(match (&run_options.models_dir, run_options.all) {
         (Some(dir), _) => dir.clone(),
         (None, true) => PathBuf::from("models"),
         (None, false) if run_options.model.is_some() => {
-            model_run_models_dir(cfg, config_path, pipeline_name)
+            model_run_models_dir(cfg, config_path, pipeline_name)?
         }
         (None, false) => config_models.to_path_buf(),
-    }
+    })
 }
 
 /// The directory `rocky run --model` reads without `--models`: the base of
-/// the owning transformation pipeline's glob, else `models`. A config that
-/// names no unique pipeline falls back to `models`; the plan then refuses it
-/// where it resolves the pipeline.
+/// the owning transformation pipeline's glob, else `models`. Both refusals
+/// `rocky run --model` raises surface here too, so a plan is never stored for
+/// a directory the run would not read: a config that names no unique
+/// pipeline, and a glob `locate_models_dir` rejects (a base outside the
+/// project root, a dangling link, an unreadable directory).
 fn model_run_models_dir(
     cfg: &rocky_core::config::RockyConfig,
     config_path: &Path,
     pipeline_name: Option<&str>,
-) -> PathBuf {
-    let glob = super::run::resolve_model_run_target(cfg, pipeline_name)
-        .ok()
-        .and_then(|(_, _, glob)| glob);
-    match glob.map(|g| crate::models_loader::locate_models_dir(&g, config_path)) {
-        Some(Ok(
+) -> Result<PathBuf> {
+    let (_, _, glob) = super::run::resolve_model_run_target(cfg, pipeline_name)?;
+    Ok(match glob {
+        Some(g) => match crate::models_loader::locate_models_dir(&g, config_path)? {
             crate::models_loader::ModelsDir::Present(dir)
-            | crate::models_loader::ModelsDir::Absent(dir),
-        )) => dir,
-        _ => PathBuf::from("models"),
-    }
+            | crate::models_loader::ModelsDir::Absent(dir) => dir,
+        },
+        None => PathBuf::from("models"),
+    })
 }
 
 /// True when `models_dir` (or a subdirectory) holds at least one `.sql` or
@@ -4977,8 +4977,9 @@ email = "pii"
         .unwrap();
         let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
         let config_models = Path::new("sub/models");
-        let dir =
-            |o: &PlanRunOptions| effective_models_dir(o, config_models, &cfg, &config_path, None);
+        let dir = |o: &PlanRunOptions| {
+            effective_models_dir(o, config_models, &cfg, &config_path, None).unwrap()
+        };
         let base = PlanRunOptions::default();
         // A plain plan keeps the directory next to the config.
         assert_eq!(dir(&base), PathBuf::from("sub/models"));
@@ -5002,6 +5003,56 @@ email = "pii"
             ..base
         };
         assert_eq!(dir(&models), PathBuf::from("other"));
+    }
+
+    /// `plan --model` stops on the `locate_models_dir` refusal `run --model`
+    /// stops on, and on the pipeline-selection refusal, instead of falling
+    /// back to `./models` (#3097).
+    ///
+    /// Mutation that must turn this red: `.ok()` or `unwrap_or` on the
+    /// `locate_models_dir` or `resolve_model_run_target` result in
+    /// `model_run_models_dir`.
+    #[test]
+    fn effective_models_dir_refuses_what_run_model_refuses() {
+        use super::{PlanRunOptions, effective_models_dir};
+        use std::path::Path;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        // The refusal needs a directory that exists outside the root.
+        std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+        let config_path = root.join("rocky.toml");
+        let write = |models: &[&str]| {
+            let mut toml = String::from("[adapter]\ntype = \"duckdb\"\npath = \"w.duckdb\"\n\n");
+            for (i, m) in models.iter().enumerate() {
+                toml.push_str(&format!(
+                    "[pipeline.t{i}]\ntype = \"transformation\"\nmodels = \"{m}\"\n\n\
+                     [pipeline.t{i}.target]\nadapter = \"default\"\n\n"
+                ));
+            }
+            std::fs::write(&config_path, toml).unwrap();
+            rocky_core::config::load_rocky_config(&config_path).unwrap()
+        };
+        let opts = PlanRunOptions {
+            model: Some("m".into()),
+            ..PlanRunOptions::default()
+        };
+        let dir = |cfg: &rocky_core::config::RockyConfig, pipeline: Option<&str>| {
+            effective_models_dir(&opts, Path::new("models"), cfg, &config_path, pipeline)
+        };
+        // A glob base outside the project root.
+        let err = dir(&write(&["../outside/**"]), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("outside the project root"),
+            "{err:#}"
+        );
+        // Several transformation pipelines and no `--pipeline`: the
+        // pipeline-selection cause, not a missing `models` directory.
+        let err = dir(&write(&["a/**", "b/**"]), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("multiple transformation pipelines"),
+            "{err:#}"
+        );
     }
 
     /// A run record of `branch` with the given status and no test results.
