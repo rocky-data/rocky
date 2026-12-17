@@ -139,7 +139,7 @@ ssn = "confidential"
 
 ### Map tags to masking strategies
 
-The `[mask]` block in `rocky.toml` binds each tag to a strategy: `hash`, `redact`, `partial` or `none`. A `[mask.<env>]` table overrides it for one environment (`rocky plan --env <env>`). Strategy definitions and precedence: [`[mask]`](/reference/configuration/#mask).
+The `[mask]` block in `rocky.toml` binds each tag to a strategy: `hash`, `redact`, `partial` or `none`. A `[mask.<env>]` table overrides it for one environment (`rocky plan --all --env <env>` previews it, `rocky run --env <env>` applies it). Strategy definitions and precedence: [`[mask]`](/reference/configuration/#mask).
 
 ```toml
 [mask]
