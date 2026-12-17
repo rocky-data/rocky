@@ -2215,46 +2215,56 @@ fn check_time_interval_placeholders(
                 };
                 let shift_cause = !passes(Judge {
                     shift: true,
-                    inclusive: false,
+                    ..Judge::default()
                 });
                 let inclusive_cause = !passes(Judge {
-                    shift: false,
                     inclusive: true,
+                    ..Judge::default()
                 });
-                let (cause, suggestion) = if shift_cause && inclusive_cause {
-                    (
-                        "it moves `@start_date` earlier or `@end_date` later, and ends the \
-                         window with `<= @end_date` or `BETWEEN ... AND @end_date`, which \
-                         also reads the first instant of the next partition"
-                            .to_string(),
-                        "Compare it to `@start_date` and `@end_date` with no shift that \
-                         widens the window, and end the window with `< @end_date`",
-                    )
-                } else if shift_cause {
-                    (
-                        "it moves `@start_date` earlier or `@end_date` later".to_string(),
-                        "Compare it to `@start_date` and `@end_date` with no shift that \
-                         widens the window",
-                    )
-                } else if inclusive_cause {
-                    (
+                let truncation_cause = !bounds(emitted_rows_window_bound_on(
+                    &statements,
+                    &free_names,
+                    Some(grain),
+                    Judge {
+                        grain_only: true,
+                        ..Judge::default()
+                    },
+                ));
+                let mut causes: Vec<String> = Vec::new();
+                let mut fixes: Vec<&str> = Vec::new();
+                if shift_cause {
+                    causes.push("it moves `@start_date` earlier or `@end_date` later".to_string());
+                    fixes.push("compare it to `@start_date` and `@end_date` with no shift that widens the window");
+                }
+                if inclusive_cause {
+                    causes.push(
                         "it ends the window with `<= @end_date` or `BETWEEN ... AND \
                          @end_date`, which also reads the first instant of the next \
                          partition (on a DATE column, its whole first day)"
                             .to_string(),
-                        "End the window with `< @end_date`",
-                    )
-                } else {
-                    (
-                        format!(
-                            "it reaches it only through a shift, a truncation coarser than \
-                             the granularity '{grain}', or a function Rocky does not know to \
-                             keep the value in the window",
-                            grain = grain_name(grain),
-                        ),
-                        "A cast, `DATE()` or a truncation no coarser than the granularity \
-                         keeps the value inside the window",
-                    )
+                    );
+                    fixes.push("end the window with `< @end_date`");
+                }
+                if truncation_cause || (!shift_cause && !inclusive_cause) {
+                    causes.push(format!(
+                        "it reaches it only through a shift, a truncation coarser than \
+                         the granularity '{grain}', or a function Rocky does not know to \
+                         keep the value in the window",
+                        grain = grain_name(grain),
+                    ));
+                    fixes.push(
+                        "use a cast, `DATE()` or a truncation no coarser than the granularity, \
+                         which keeps the value inside the window",
+                    );
+                }
+                let cause = causes.join(", and ");
+                let suggestion = {
+                    let joined = fixes.join(", and ");
+                    let mut chars = joined.chars();
+                    chars
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                        .unwrap_or_default()
                 };
                 diags.push(
                     Diagnostic::warning(
@@ -2654,20 +2664,18 @@ impl CteScope<'_> {
     /// comparison may stop inside the partition. Only the [`W024`] walk
     /// judges this; [`E024`] accepts them.
     fn inclusive_end_reads_next(&self, end: &Expr) -> bool {
-        self.columns.is_some()
-            && (self.grain.is_some() || self.judge_inclusive)
-            && placeholder_shift(end) == Shift::None
+        self.columns.is_some() && self.judge_inclusive && placeholder_shift(end) == Shift::None
     }
 
     /// Whether a shift on the placeholder side widens the window past the
     /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
-    /// later. Only the [`W024`] walk with [`Self::grain`] set judges
-    /// direction, so the grain-free walk still passes and W024 names the
-    /// shift. [`E024`] accepts any shift. A shift of unknown direction does
+    /// later. Only the [`W024`] walk judges direction: with [`Self::grain`]
+    /// set, or with the cause-finding walk's `judge_shift`. The plain
+    /// grain-free walk still passes, so W024 can name the shift. [`E024`] accepts any shift. A shift of unknown direction does
     /// not widen.
     fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
         self.columns.is_some()
-            && (self.grain.is_some() || self.judge_shift)
+            && self.judge_shift
             && matches!(
                 (edge, placeholder_shift(placeholder)),
                 (WindowEdge::Start, Shift::Earlier) | (WindowEdge::End, Shift::Later)
@@ -2725,6 +2733,9 @@ fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
 struct Judge {
     shift: bool,
     inclusive: bool,
+    /// With a grain, judge only the column-side truncation: the grain does
+    /// not imply the shift and inclusive-end checks (W024 cause finding).
+    grain_only: bool,
 }
 
 /// [`emitted_rows_window_bound`], counting only comparisons on a column in
@@ -2743,8 +2754,8 @@ fn emitted_rows_window_bound_on(
                 ctes: Vec::new(),
                 columns: Some(columns),
                 grain,
-                judge_shift: judge.shift,
-                judge_inclusive: judge.inclusive,
+                judge_shift: judge.shift || (grain.is_some() && !judge.grain_only),
+                judge_inclusive: judge.inclusive || (grain.is_some() && !judge.grain_only),
             },
         ),
         _ => WindowBound::default(),
@@ -14481,6 +14492,16 @@ mod tests {
         let message = w024_message("order_date", sql);
         assert!(message.contains("moves `@start_date` earlier"), "{message}");
         assert!(message.contains("`<= @end_date`"), "{message}");
+    }
+
+    /// A truncation plus an inclusive end gets one message that names both.
+    #[test]
+    fn w024_names_both_a_truncation_and_an_inclusive_end() {
+        let sql = "SELECT DATE_TRUNC('month', order_date) AS order_date FROM raw.orders \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(message.contains("a truncation coarser"), "{message}");
     }
 
     /// #3089: a zero interval written as a time is no shift, and the
