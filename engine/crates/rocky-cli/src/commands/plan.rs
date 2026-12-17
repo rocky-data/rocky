@@ -214,7 +214,18 @@ pub async fn plan(
         models_dir_exists = models_dir.exists(),
         "plan: models_dir check"
     );
-    if models_dir.exists() && models_dir_has_model_source(&models_dir) {
+    // The governance rows are shown only where `rocky run` reconciles them, so
+    // they must read the directory `rocky run` reads: the `--models` path, or
+    // `models` relative to the working directory for `--all`.
+    let governance_models_dir = if run_options.leg_reconciles_governance() {
+        run_options
+            .models_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("models"))
+    } else {
+        models_dir.clone()
+    };
+    if governance_models_dir.exists() && models_dir_has_model_source(&governance_models_dir) {
         let adapter_type = rocky_cfg
             .adapters
             .get(primary_adapter)
@@ -222,7 +233,7 @@ pub async fn plan(
             .unwrap_or("");
         preview_run_governance(
             &rocky_cfg,
-            &models_dir,
+            &governance_models_dir,
             env,
             adapter_type,
             run_options,
@@ -4873,7 +4884,7 @@ email = "pii"
     }
 
     #[test]
-    fn mask_rows_are_previewed_only_where_run_reconciles_them() {
+    fn governance_rows_are_previewed_only_where_run_reconciles_them() {
         use super::PlanRunOptions;
         let base = PlanRunOptions::default();
         // A plain plan runs no model leg: `rocky run` reconciles no masks.

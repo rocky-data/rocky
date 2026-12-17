@@ -831,7 +831,7 @@ pii = "none"            # unmask pii in prod (e.g. service principal reads)
 confidential = "partial"
 ```
 
-Precedence: the `[mask.<env>]` entry (when `rocky plan --env <env>` supplies the env), then `[mask]`. An unmatched tag raises `W004` unless it is listed in [`[classifications] allow_unmasked`](#classifications).
+Precedence: the `[mask.<env>]` entry (when `rocky run --env <env>` or `rocky plan --all --env <env>` supplies the env), then `[mask]`. An unmatched tag raises `W004` unless it is listed in [`[classifications] allow_unmasked`](#classifications).
 
 ---
 
