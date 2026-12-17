@@ -1880,6 +1880,7 @@ mod tests {
     /// A reserved word or a digit-leading name needs its quotes in DuckDB.
     /// The probe writes them, so the marker exists and a same-count write
     /// is a change.
+    #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_same_count_write_to_a_reserved_or_digit_name_on_duckdb_is_a_change() {
         for table in ["order", "2024_orders"] {
@@ -1896,10 +1897,19 @@ mod tests {
             let baseline = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
             assert!(baseline[0].change_marker.is_some(), "{table}");
             let prior = prior_with(&baseline);
+            // Control: an untouched source reads as unchanged, so the
+            // count and marker queries both worked.
+            let untouched = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert_eq!(untouched[0].row_count, Some(2), "{table}");
+            assert!(
+                gate.upstream_unchanged(&model, &prior, &untouched),
+                "{table}"
+            );
             wh.execute_statement(&format!("UPDATE \"{table}\" SET amount = 11 WHERE id = 1"))
                 .await
                 .unwrap();
             let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert_eq!(now[0].row_count, Some(2), "{table}");
             assert!(!gate.upstream_unchanged(&model, &prior, &now), "{table}");
         }
     }
