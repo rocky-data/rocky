@@ -3456,7 +3456,7 @@ fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
     };
     Some(match word.as_str() {
         "microsecond" | "microseconds" | "millisecond" | "milliseconds" | "second" | "seconds"
-        | "minute" | "minutes" => TruncUnit::SubHour,
+        | "minute" | "minutes" | "min" | "mi" | "ms" | "us" => TruncUnit::SubHour,
         "hour" | "hours" | "hh" | "h" | "hr" | "hrs" => TruncUnit::Hour,
         "day" | "days" | "dd" | "d" => TruncUnit::Day,
         "week" | "weeks" | "isoweek" | "w" | "wk" => TruncUnit::Week,
@@ -14303,6 +14303,11 @@ mod tests {
             (TimeGrain::Day, "DATE_TRUNC(order_at, DAY)"),
             (TimeGrain::Day, "TIMESTAMP_TRUNC(order_at, DAY)"),
             (TimeGrain::Day, "DATE_TRUNC('HOUR', order_at)"),
+            // Short sub-hour names (Snowflake, DuckDB).
+            (TimeGrain::Day, "DATE_TRUNC('min', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('mi', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('ms', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('us', order_at)"),
             (TimeGrain::Month, "DATE_TRUNC('month', order_at)"),
             (TimeGrain::Month, "TRUNC(order_at, 'MM')"),
             (TimeGrain::Month, "CAST(order_at AS DATE)"),
