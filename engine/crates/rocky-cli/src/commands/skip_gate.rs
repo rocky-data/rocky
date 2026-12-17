@@ -1918,6 +1918,23 @@ mod tests {
         gate.evaluate(&model, &ir_for(sql), &wh, None).await;
         assert!(wh.probed.lock().unwrap().is_empty());
 
+        // An incremental model with a lookback and the fallback off: an
+        // unchanged `MAX(ts)` alone cannot prove it unchanged (#3085).
+        let (lb_project, lb_model) = gate_and_model_with(
+            sql,
+            "type = \"incremental\"\ntimestamp_column = \"ts\"\nlookback = \"1 day\"\n",
+            "",
+        );
+        let mut lb_cfg = rowcount_cfg();
+        lb_cfg.rowcount_fallback = false;
+        let gate = SkipGate::new(lb_cfg, &lb_project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+        gate.evaluate(&lb_model, &ir_for(sql), &wh, None).await;
+        assert!(
+            wh.probed.lock().unwrap().is_empty(),
+            "lookback, fallback off"
+        );
+
         // Control: the same model with the fallback on is probed and the
         // marker lands in the persisted state.
         let gate = SkipGate::new(rowcount_cfg(), &project);
