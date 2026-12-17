@@ -199,7 +199,7 @@ pub async fn plan(
     // `GovernanceAdapter`. Preview the same work here without calling the
     // adapter — the action rows parallel `statements` but represent
     // control-plane operations rather than warehouse SQL. Models are loaded
-    // from the conventional `models/` directory next to the config; a
+    // from the directory `rocky run` reads (see `effective_models_dir`); a
     // missing directory is not an error, and neither is an existing but
     // empty one (a replication-only project that keeps `models/.gitkeep`
     // in git — the dagster scaffold does this on purpose, #1991). Both
@@ -214,7 +214,18 @@ pub async fn plan(
         models_dir_exists = models_dir.exists(),
         "plan: models_dir check"
     );
-    if models_dir.exists() && models_dir_has_model_source(&models_dir) {
+    // One directory for every model-reading preview below: the one `rocky run`
+    // reads (the `--models` path, or `models` relative to the working directory
+    // for `--all`), else the conventional directory next to the config.
+    let effective_models_dir = effective_models_dir(run_options, &models_dir);
+    // Governance rows are shown only where `rocky run` reconciles them; on the
+    // other paths the rows are cleared, so the config-adjacent directory stays.
+    let governance_models_dir = if run_options.leg_reconciles_governance() {
+        effective_models_dir.clone()
+    } else {
+        models_dir.clone()
+    };
+    if governance_models_dir.exists() && models_dir_has_model_source(&governance_models_dir) {
         let adapter_type = rocky_cfg
             .adapters
             .get(primary_adapter)
@@ -222,7 +233,7 @@ pub async fn plan(
             .unwrap_or("");
         preview_run_governance(
             &rocky_cfg,
-            &models_dir,
+            &governance_models_dir,
             env,
             adapter_type,
             run_options,
@@ -264,9 +275,9 @@ pub async fn plan(
     // on_breach policy: per-model `on_breach` is honoured — "warn" → Warning
     // diagnostic (does not set has_budget_errors), "error" → Error diagnostic
     // (sets has_budget_errors).  Default is "warn" per `BudgetBreachAction`.
-    if models_dir.exists() {
+    if effective_models_dir.exists() {
         let budget_diagnostics = check_plan_budget(
-            &models_dir,
+            &effective_models_dir,
             primary_adapter,
             &adapter_registry,
             &rocky_cfg,
@@ -293,7 +304,7 @@ pub async fn plan(
     // than fabricated.
     if semantic {
         output.breaking_verdict =
-            compute_semantic_verdict(config_path, &models_dir, base_ref, state_path);
+            compute_semantic_verdict(config_path, &effective_models_dir, base_ref, state_path);
     }
 
     // --- Plan-spine persistence (Cluster 3 B, Phase 2 + Phase 5b) ---------
@@ -309,10 +320,7 @@ pub async fn plan(
     //
     // The run-plan compile honours `--models` when set; otherwise the
     // conventional `models/` directory next to the config is used.
-    let blueprint_models_dir = run_options
-        .models_dir
-        .clone()
-        .unwrap_or_else(|| models_dir.clone());
+    let blueprint_models_dir = effective_models_dir.clone();
 
     // --- Intent check (RV2-P1, experimental — report-only) ---------------
     //
@@ -3056,6 +3064,17 @@ fn build_and_persist_replication_plan(
     Ok((replication_plan, plan_id, persisted_at))
 }
 
+/// The models directory every `rocky plan` preview reads. It matches
+/// `rocky run`: `--models` when set, else `models` relative to the working
+/// directory for `--all`, else the directory next to the config (`config_models`).
+fn effective_models_dir(run_options: &PlanRunOptions, config_models: &Path) -> PathBuf {
+    match (&run_options.models_dir, run_options.all) {
+        (Some(dir), _) => dir.clone(),
+        (None, true) => PathBuf::from("models"),
+        (None, false) => config_models.to_path_buf(),
+    }
+}
+
 /// True when `models_dir` (or a subdirectory) holds at least one `.sql` or
 /// `.rocky` model source file, checked recursively through the one shared
 /// models-tree walk (`rocky_core::model_walk::walk_model_dirs`, #1262) — the
@@ -4873,7 +4892,7 @@ email = "pii"
     }
 
     #[test]
-    fn mask_rows_are_previewed_only_where_run_reconciles_them() {
+    fn governance_rows_are_previewed_only_where_run_reconciles_them() {
         use super::PlanRunOptions;
         let base = PlanRunOptions::default();
         // A plain plan runs no model leg: `rocky run` reconciles no masks.
@@ -4897,6 +4916,40 @@ email = "pii"
         // A `--dag` run's sub-runs reconcile no masks.
         let dag = PlanRunOptions { dag: true, ..all };
         assert!(!dag.leg_reconciles_governance());
+    }
+
+    /// Every model-reading preview must read the directory `rocky run` reads,
+    /// not the one next to the config (#3075).
+    #[test]
+    fn effective_models_dir_matches_what_run_reads() {
+        use super::{PlanRunOptions, effective_models_dir};
+        use std::path::{Path, PathBuf};
+        let config_models = Path::new("sub/models");
+        let base = PlanRunOptions::default();
+        // A plain plan keeps the directory next to the config.
+        assert_eq!(
+            effective_models_dir(&base, config_models),
+            PathBuf::from("sub/models")
+        );
+        // `--all` reads `models` relative to the working directory.
+        let all = PlanRunOptions {
+            all: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            effective_models_dir(&all, config_models),
+            PathBuf::from("models")
+        );
+        // `--models` wins over both.
+        let models = PlanRunOptions {
+            all: true,
+            models_dir: Some("other".into()),
+            ..base
+        };
+        assert_eq!(
+            effective_models_dir(&models, config_models),
+            PathBuf::from("other")
+        );
     }
 
     /// A run record of `branch` with the given status and no test results.
