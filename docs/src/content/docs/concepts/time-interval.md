@@ -149,7 +149,6 @@ A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRU
 - It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
 - It does not catch a later `UNION` branch that moves the value at a position the first branch hides behind `SELECT *`. In `SELECT * FROM a ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, the positions of `a`'s columns are not known, and `W024` does not fire.
 - It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
-- It does not catch a shift on the placeholder side that widens the window, as `order_date >= @start_date - INTERVAL 1 DAY` ([#3065](https://github.com/rocky-data/rocky/issues/3065)).
 
 ## Partition key format
 

@@ -2512,6 +2512,18 @@ struct CteScope<'c> {
 }
 
 impl CteScope<'_> {
+    /// Whether a shift on the placeholder side widens the window past the
+    /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
+    /// later. Only the [`W024`] walk judges direction; [`E024`] accepts any
+    /// shift. A shift of unknown direction does not widen.
+    fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
+        self.columns.is_some()
+            && match edge {
+                WindowEdge::Start => placeholder_shift(placeholder) < 0,
+                WindowEdge::End => placeholder_shift(placeholder) > 0,
+            }
+    }
+
     /// Whether a column term (see [`is_column_term`]) may carry a window
     /// bound under this walk: always for [`E024`], and for [`W024`] only when
     /// one of its columns is in [`Self::columns`] and, with [`Self::grain`]
@@ -2916,7 +2928,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -
 ///
 /// The column side may wrap the column in a cast or a function
 /// (`DATE(ts)`); the placeholder side may cast it or shift it by a constant
-/// (`@start_date - INTERVAL 1 DAY`). The bare placeholder and the
+/// (`@start_date - INTERVAL 1 DAY`; W024 also judges its direction, #3065). The bare placeholder and the
 /// whole-literal quoted form `'@start_date'` count alike, because the runtime
 /// substitutes both.
 ///
@@ -3087,14 +3099,14 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
         } => bound = filter_window_bound(left, scope).and(filter_window_bound(right, scope)),
         Expr::BinaryOp { left, op, right } => {
             // Normalise to `<column> <op> <placeholder>`.
-            let (op, edge) = if is_column_term(left) {
+            let (op, edge, placeholder) = if is_column_term(left) {
                 match placeholder_term(right) {
-                    Some(edge) if scope.counts_column(left) => (op.clone(), edge),
+                    Some(edge) if scope.counts_column(left) => (op.clone(), edge, &**right),
                     _ => return bound,
                 }
             } else if is_column_term(right) {
                 match (placeholder_term(left), flip_comparison(op)) {
-                    (Some(edge), Some(op)) if scope.counts_column(right) => (op, edge),
+                    (Some(edge), Some(op)) if scope.counts_column(right) => (op, edge, &**left),
                     _ => return bound,
                 }
             } else {
@@ -3102,8 +3114,12 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
             };
             use ast::BinaryOperator as B;
             match (edge, op) {
-                (WindowEdge::Start, B::GtEq | B::Gt | B::Eq) => bound.start = true,
-                (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => bound.end = true,
+                (WindowEdge::Start, B::GtEq | B::Gt | B::Eq) => {
+                    bound.start = !scope.widens(edge, placeholder)
+                }
+                (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => {
+                    bound.end = !scope.widens(edge, placeholder)
+                }
                 _ => {}
             }
         }
@@ -3113,8 +3129,10 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
             low,
             high,
         } if is_column_term(expr) && scope.counts_column(expr) => {
-            bound.start = placeholder_term(low) == Some(WindowEdge::Start);
-            bound.end = placeholder_term(high) == Some(WindowEdge::End);
+            bound.start = placeholder_term(low) == Some(WindowEdge::Start)
+                && !scope.widens(WindowEdge::Start, low);
+            bound.end = placeholder_term(high) == Some(WindowEdge::End)
+                && !scope.widens(WindowEdge::End, high);
         }
         Expr::In {
             expr,
@@ -3175,6 +3193,76 @@ fn placeholder_term(expr: &Expr) -> Option<WindowEdge> {
             edge
         }
         _ => None,
+    }
+}
+
+/// The direction of a constant shift on a placeholder term: negative when
+/// the term is earlier than the placeholder (`@start_date - INTERVAL 1 DAY`),
+/// positive when later, zero when it is not shifted, the shifts cancel or the
+/// direction is not known (a function such as `DATEADD`).
+fn placeholder_shift(expr: &Expr) -> i32 {
+    fn combine(a: i32, b: i32) -> i32 {
+        if a == 0 || a == b {
+            b
+        } else if b == 0 {
+            a
+        } else {
+            0
+        }
+    }
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => placeholder_shift(inner),
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Plus,
+            right,
+        } if is_constant(right) => combine(placeholder_shift(left), constant_sign(right)),
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Minus,
+            right,
+        } if is_constant(right) => combine(placeholder_shift(left), -constant_sign(right)),
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Plus,
+            right,
+        } if is_constant(left) => combine(placeholder_shift(right), constant_sign(left)),
+        _ => 0,
+    }
+}
+
+/// The sign of a constant (see [`is_constant`]): `-1` when it is written
+/// negative (`-1`, `INTERVAL '-1' DAY`), `0` for a zero literal, else `1`.
+fn constant_sign(expr: &Expr) -> i32 {
+    match expr {
+        Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => -constant_sign(expr),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            constant_sign(expr)
+        }
+        Expr::Interval(interval) => constant_sign(&interval.value),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(text, _) => number_sign(text),
+            ast::Value::SingleQuotedString(text) => {
+                number_sign(text.split_whitespace().next().unwrap_or(""))
+            }
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
+fn number_sign(text: &str) -> i32 {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('-') {
+        -number_sign(rest)
+    } else if text.chars().any(|c| c.is_ascii_digit()) && text.chars().all(|c| c == '0' || c == '.')
+    {
+        0
+    } else {
+        1
     }
 }
 
@@ -13960,6 +14048,44 @@ mod tests {
                    WHERE created_at >= @start_date AND created_at < @end_date) \
                    SELECT order_date FROM w";
         assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+    }
+
+    /// A placeholder shift that widens the window fires W024 (#3065); one
+    /// that narrows it stays quiet. E024 accepts every shift.
+    #[test]
+    fn w024_judges_the_direction_of_a_placeholder_shift() {
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 1 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < @end_date + INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL '-1' DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE @start_date - INTERVAL 1 DAY <= order_date AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date - INTERVAL 1 DAY AND @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < CAST(@end_date AS DATE) + INTERVAL 2 DAY",
+        ] {
+            assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+            assert!(!e024_fires(sql), "E024 must stay quiet for: {sql}");
+        }
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL 1 HOUR AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < @end_date - INTERVAL 1 HOUR",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL 0 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL '-1' DAY AND order_date < @end_date",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must not fire for: {sql}"
+            );
+        }
     }
 
     /// A time_column whose name is a date-part word (`day`, `hour`, `month`)
