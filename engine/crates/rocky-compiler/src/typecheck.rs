@@ -2189,7 +2189,8 @@ fn check_time_interval_placeholders(
     match (bound.start, bound.end) {
         (true, true) => {
             let names = time_column_names(&statements, time_column, Some(grain));
-            let on_time_column = emitted_rows_window_bound_on(&statements, &names, Some(grain));
+            let on_time_column =
+                emitted_rows_window_bound_on(&statements, &names, Some(grain), Judge::default());
             let bounds = |b: WindowBound| b.start && b.end;
             if bounds(on_time_column) {
                 // The window bounds time_column.
@@ -2197,31 +2198,80 @@ fn check_time_interval_placeholders(
                 &statements,
                 &time_column_names(&statements, time_column, None),
                 None,
+                Judge::default(),
             )) {
                 // The filter reaches time_column only through a rename or a
-                // filter term that moves the value off the window.
+                // filter term that moves the value off the window, or its
+                // placeholder side widens the window. Name the cause the
+                // model has.
+                let free_names = time_column_names(&statements, time_column, None);
+                let passes = |judge: Judge| {
+                    bounds(emitted_rows_window_bound_on(
+                        &statements,
+                        &free_names,
+                        None,
+                        judge,
+                    ))
+                };
+                let shift_cause = !passes(Judge {
+                    shift: true,
+                    inclusive: false,
+                });
+                let inclusive_cause = !passes(Judge {
+                    shift: false,
+                    inclusive: true,
+                });
+                let (cause, suggestion) = if shift_cause && inclusive_cause {
+                    (
+                        "it moves `@start_date` earlier or `@end_date` later, and ends the \
+                         window with `<= @end_date` or `BETWEEN ... AND @end_date`, which \
+                         also reads the first instant of the next partition"
+                            .to_string(),
+                        "Compare it to `@start_date` and `@end_date` with no shift that \
+                         widens the window, and end the window with `< @end_date`",
+                    )
+                } else if shift_cause {
+                    (
+                        "it moves `@start_date` earlier or `@end_date` later".to_string(),
+                        "Compare it to `@start_date` and `@end_date` with no shift that \
+                         widens the window",
+                    )
+                } else if inclusive_cause {
+                    (
+                        "it ends the window with `<= @end_date` or `BETWEEN ... AND \
+                         @end_date`, which also reads the first instant of the next \
+                         partition (on a DATE column, its whole first day)"
+                            .to_string(),
+                        "End the window with `< @end_date`",
+                    )
+                } else {
+                    (
+                        format!(
+                            "it reaches it only through a shift, a truncation coarser than \
+                             the granularity '{grain}', or a function Rocky does not know to \
+                             keep the value in the window",
+                            grain = grain_name(grain),
+                        ),
+                        "A cast, `DATE()` or a truncation no coarser than the granularity \
+                         keeps the value inside the window",
+                    )
+                };
                 diags.push(
                     Diagnostic::warning(
                         W024,
                         model_name,
                         format!(
-                            "time_interval model's window filter reaches its time_column \
-                             '{time_column}' only through a shift, a truncation coarser \
-                             than the granularity '{grain}', or a function Rocky does not \
-                             know to keep the value in the window, or it moves `@start_date` \
-                             earlier or `@end_date` later. Either way the emitted \
+                            "time_interval model's window filter does not bound its \
+                             time_column '{time_column}' on a partition: {cause}. The emitted \
                              '{time_column}' can be outside the window. A run deletes only the \
                              target rows whose '{time_column}' is in the window, so such a row \
                              is inserted again on each re-run of that partition",
-                            grain = grain_name(grain),
                         ),
                     )
                     .with_suggestion(format!(
                         "Filter on '{time_column}' itself, as in `WHERE {time_column} >= \
-                         @start_date AND {time_column} < @end_date` in an outer query. A \
-                         cast, `DATE()` or a truncation no coarser than the granularity keeps \
-                         the value inside the window. Compare it to `@start_date` and \
-                         `@end_date` with no shift that widens the window"
+                         @start_date AND {time_column} < @end_date` in an outer query. \
+                         {suggestion}"
                     )),
                 );
             } else {
@@ -2511,9 +2561,28 @@ struct CteScope<'c> {
     /// `order_date - INTERVAL 1 DAY >= @start_date` does not bound
     /// `order_date`.
     grain: Option<rocky_ir::TimeGrain>,
+    /// Judge the direction of a placeholder shift without [`Self::grain`]
+    /// (W024 cause finding). Implied by `grain`.
+    judge_shift: bool,
+    /// Judge an inclusive end (`<= @end_date`, `BETWEEN ... AND @end_date`)
+    /// without [`Self::grain`] (W024 cause finding). Implied by `grain`.
+    judge_inclusive: bool,
 }
 
 impl CteScope<'_> {
+    /// Whether `<= end` and `BETWEEN ... AND end` fail to bound the end:
+    /// `@end_date` is the first instant of the next partition, so the
+    /// comparison reads it (on a `DATE` column, its whole first day). An end
+    /// that carries a shift, such as `@end_date - INTERVAL 1 DAY`, or a
+    /// function of unknown direction (`DATEADD`), does not count: the
+    /// comparison may stop inside the partition. Only the [`W024`] walk
+    /// judges this; [`E024`] accepts them.
+    fn inclusive_end_reads_next(&self, end: &Expr) -> bool {
+        self.columns.is_some()
+            && (self.grain.is_some() || self.judge_inclusive)
+            && placeholder_shift(end) == Shift::None
+    }
+
     /// Whether a shift on the placeholder side widens the window past the
     /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
     /// later. Only the [`W024`] walk with [`Self::grain`] set judges
@@ -2522,7 +2591,7 @@ impl CteScope<'_> {
     /// not widen.
     fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
         self.columns.is_some()
-            && self.grain.is_some()
+            && (self.grain.is_some() || self.judge_shift)
             && matches!(
                 (edge, placeholder_shift(placeholder)),
                 (WindowEdge::Start, Shift::Earlier) | (WindowEdge::End, Shift::Later)
@@ -2574,6 +2643,14 @@ fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
     }
 }
 
+/// Which placeholder-side checks a [`W024`] walk makes beyond the ones a
+/// grain implies.
+#[derive(Clone, Copy, Default)]
+struct Judge {
+    shift: bool,
+    inclusive: bool,
+}
+
 /// [`emitted_rows_window_bound`], counting only comparisons on a column in
 /// `columns` (lowercased) and, with `grain` set, only through a term that
 /// keeps the value inside the window ([`keeps_window`]).
@@ -2581,6 +2658,7 @@ fn emitted_rows_window_bound_on(
     statements: &[Statement],
     columns: &HashSet<String>,
     grain: Option<rocky_ir::TimeGrain>,
+    judge: Judge,
 ) -> WindowBound {
     match statements {
         [Statement::Query(query)] => query_window_bound(
@@ -2589,6 +2667,8 @@ fn emitted_rows_window_bound_on(
                 ctes: Vec::new(),
                 columns: Some(columns),
                 grain,
+                judge_shift: judge.shift,
+                judge_inclusive: judge.inclusive,
             },
         ),
         _ => WindowBound::default(),
@@ -3129,12 +3209,13 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
                 return bound;
             };
             use ast::BinaryOperator as B;
-            match (edge, op) {
+            match (edge, op.clone()) {
                 (WindowEdge::Start, B::GtEq | B::Gt | B::Eq) => {
                     bound.start = !scope.widens(edge, placeholder)
                 }
                 (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => {
-                    bound.end = !scope.widens(edge, placeholder)
+                    let inclusive = op == B::LtEq && scope.inclusive_end_reads_next(placeholder);
+                    bound.end = !scope.widens(edge, placeholder) && !inclusive
                 }
                 _ => {}
             }
@@ -3148,7 +3229,8 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBou
             bound.start = placeholder_term(low) == Some(WindowEdge::Start)
                 && !scope.widens(WindowEdge::Start, low);
             bound.end = placeholder_term(high) == Some(WindowEdge::End)
-                && !scope.widens(WindowEdge::End, high);
+                && !scope.widens(WindowEdge::End, high)
+                && !scope.inclusive_end_reads_next(high);
         }
         Expr::In {
             expr,
@@ -3312,7 +3394,8 @@ fn number_sign(text: &str) -> i32 {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix('-') {
         -number_sign(rest)
-    } else if text.chars().any(|c| c.is_ascii_digit()) && text.chars().all(|c| c == '0' || c == '.')
+    } else if text.chars().any(|c| c.is_ascii_digit())
+        && text.chars().all(|c| matches!(c, '0' | '.' | ':'))
     {
         0
     } else {
@@ -3598,7 +3681,8 @@ fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
     };
     Some(match word.as_str() {
         "microsecond" | "microseconds" | "millisecond" | "milliseconds" | "second" | "seconds"
-        | "minute" | "minutes" | "min" | "mi" | "ms" | "us" => TruncUnit::SubHour,
+        | "minute" | "minutes" | "min" | "mins" | "mi" | "ms" | "us" | "sec" | "secs" | "s"
+        | "msec" | "usec" => TruncUnit::SubHour,
         "hour" | "hours" | "hh" | "h" | "hr" | "hrs" => TruncUnit::Hour,
         "day" | "days" | "dd" | "d" => TruncUnit::Day,
         "week" | "weeks" | "isoweek" | "w" | "wk" => TruncUnit::Week,
@@ -14187,7 +14271,7 @@ mod tests {
             // The message names the placeholder shift, not another column.
             let message = w024_message("order_date", sql);
             assert!(
-                message.contains("or it moves `@start_date` earlier or `@end_date` later"),
+                message.contains("it moves `@start_date` earlier or `@end_date` later"),
                 "{message}"
             );
             assert!(
@@ -14222,6 +14306,76 @@ mod tests {
         }
     }
 
+    /// #3089: `<= @end_date` and `BETWEEN ... AND @end_date` read the first
+    /// instant of the next partition, so W024 fires and names that cause.
+    #[test]
+    fn w024_fires_for_an_inclusive_end() {
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date <= @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date AND @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE @end_date >= order_date AND order_date >= @start_date",
+        ] {
+            assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+            assert!(!e024_fires(sql), "E024 must stay quiet for: {sql}");
+            let message = w024_message("order_date", sql);
+            assert!(message.contains("`<= @end_date`"), "{message}");
+            assert!(
+                !message.contains("moves `@start_date` earlier"),
+                "{message}"
+            );
+        }
+    }
+
+    /// An inclusive end that is moved earlier, or whose shift has no known
+    /// direction, may stop inside the partition: W024 stays quiet.
+    #[test]
+    fn w024_quiet_for_an_inclusive_end_that_is_shifted_earlier() {
+        for sql in [
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date AND @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= DATEADD(day, -1, @end_date)",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must stay quiet: {sql}"
+            );
+        }
+    }
+
+    /// A model with a widening shift and an inclusive end gets one message
+    /// that names both causes.
+    #[test]
+    fn w024_names_both_a_widening_shift_and_an_inclusive_end() {
+        let sql = "SELECT order_date FROM raw.orders \
+                   WHERE order_date >= @start_date - INTERVAL 1 DAY \
+                   AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("moves `@start_date` earlier"), "{message}");
+        assert!(message.contains("`<= @end_date`"), "{message}");
+    }
+
+    /// #3089: a zero interval written as a time is no shift, and the
+    /// sub-hour unit names of Snowflake and DuckDB keep the value in range.
+    #[test]
+    fn w024_zero_time_interval_and_subhour_unit_names() {
+        let sql = "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+                   AND order_date < @end_date + INTERVAL '00:00:00'";
+        assert!(!w024_fires("order_date", sql), "{sql}");
+        for unit in ["mins", "sec", "secs", "s", "msec", "usec"] {
+            let sql = format!(
+                "SELECT DATE_TRUNC('{unit}', order_at) AS order_at FROM raw.orders \
+                 WHERE order_at >= @start_date AND order_at < @end_date"
+            );
+            assert!(!w024_fires_at(TimeGrain::Hour, "order_at", &sql), "{sql}");
+        }
+    }
+
     /// A time_column whose name is a date-part word (`day`, `hour`, `month`)
     /// is a column wherever it is not the unit argument of a function.
     #[test]
@@ -14239,7 +14393,7 @@ mod tests {
             ),
             (
                 "month",
-                "SELECT month FROM upstream WHERE month BETWEEN @start_date AND @end_date",
+                "SELECT month FROM upstream WHERE month >= @start_date AND month < @end_date",
             ),
             // The column is the value argument, after the unit.
             (
@@ -14281,7 +14435,7 @@ mod tests {
             "SELECT order_date FROM upstream \
              WHERE order_date >= @start_date AND order_date < @end_date",
             "SELECT order_date FROM upstream \
-             WHERE order_date BETWEEN @start_date AND @end_date",
+             WHERE order_date >= @start_date AND order_date < @end_date + INTERVAL 0 DAY",
             // Case and qualifiers are ignored; a cast or function is allowed.
             "SELECT u.ORDER_DATE FROM upstream u \
              WHERE u.order_date >= @start_date AND DATE(u.Order_Date) < @end_date",
