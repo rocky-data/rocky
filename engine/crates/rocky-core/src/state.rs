@@ -3207,7 +3207,8 @@ pub struct UpstreamSig {
     /// An equal marker alone never proves the upstream unchanged. `None` when
     /// the adapter has no marker, the probe failed, or the upstream name is
     /// not `catalog.schema.table` with plain parts (on BigQuery, a
-    /// backtick-quoted GCP project ID is accepted as the catalog). Omitted when `None`, so a record
+    /// backtick-quoted GCP project ID is accepted as the catalog; Snowflake
+    /// and DuckDB also accept `schema.table`). Omitted when `None`, so a record
     /// without it is byte-identical to an older one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_marker: Option<String>,

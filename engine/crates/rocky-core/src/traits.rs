@@ -794,8 +794,10 @@ pub trait WarehouseAdapter: Send + Sync {
     ///   `INFORMATION_SCHEMA.TABLES`, for a base table only.
     /// - **BigQuery:** `last_modified_time`, `row_count` and `size_bytes`
     ///   from the dataset's `__TABLES__`, for a table only.
-    /// - **DuckDB and the rest:** `Ok(None)`. They have no per-table change
-    ///   signal, so the gate decides on `MAX(ts)` and `COUNT(*)` alone.
+    /// - **DuckDB:** the row count and a sum of row hashes, read over the
+    ///   whole table (#2962). DuckDB has no per-table change signal.
+    /// - **The rest:** `Ok(None)`, so the gate decides on `MAX(ts)` and
+    ///   `COUNT(*)` alone.
     ///
     /// On Snowflake the gate passes stored names: a quoted part as written
     /// and an unquoted part in upper case. `catalog` is empty for a two-part
