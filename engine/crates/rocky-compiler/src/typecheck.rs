@@ -2370,7 +2370,17 @@ fn time_column_names(
     /// Each link in `.0`: when any name in the first list is in the set, add
     /// every name in the second. `.1` is the grain a renaming term must keep
     /// the value inside, if any.
-    struct Renames(Vec<(Vec<String>, Vec<String>)>, Option<rocky_ir::TimeGrain>);
+    ///
+    /// `.2` holds the positional links of a set operation (#3083). They
+    /// apply once, after the other links reach their fixed point, and a key
+    /// must be in that set already: a position names a column of its own
+    /// branch, so chaining by name would let one branch's column reach
+    /// another's.
+    struct Renames(
+        Vec<(Vec<String>, Vec<String>)>,
+        Option<rocky_ir::TimeGrain>,
+        Vec<(String, Vec<String>)>,
+    );
     impl Renames {
         /// Whether `expr` can carry a rename link: a column term that, when
         /// a grain is set, keeps the value inside its window.
@@ -2379,23 +2389,75 @@ fn time_column_names(
         }
 
         fn add_set_expr(&mut self, body: &SetExpr) {
+            self.add_branch(body, &[]);
+        }
+
+        /// `names` are the output names a set operation above gives this
+        /// branch by position (the first branch's, #3083). A term at a
+        /// position with a name links to it, so a later branch that filters
+        /// its own unaliased column still reaches the name. `BY NAME`
+        /// matches by name, so it passes no list.
+        fn add_branch(&mut self, body: &SetExpr, names: &[String]) {
             match body {
                 SetExpr::Select(select) => {
-                    for item in &select.projection {
+                    // A wildcard hides the positions after it.
+                    let mut positional = true;
+                    for (index, item) in select.projection.iter().enumerate() {
+                        if matches!(
+                            item,
+                            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                        ) {
+                            positional = false;
+                        }
                         if let SelectItem::ExprWithAlias { expr, alias } = item
                             && self.renames(expr)
                         {
-                            let mut names = Vec::new();
-                            column_term_names(expr, &mut names);
-                            self.0.push((vec![alias.value.to_lowercase()], names));
+                            let mut terms = Vec::new();
+                            column_term_names(expr, &mut terms);
+                            self.0.push((vec![alias.value.to_lowercase()], terms));
+                        }
+                        let (SelectItem::UnnamedExpr(expr)
+                        | SelectItem::ExprWithAlias { expr, .. }) = item
+                        else {
+                            continue;
+                        };
+                        if positional
+                            && let Some(name) = names.get(index)
+                            && !name.is_empty()
+                            && self.renames(expr)
+                        {
+                            let mut terms = Vec::new();
+                            column_term_names(expr, &mut terms);
+                            self.2.push((name.clone(), terms));
                         }
                     }
                 }
-                SetExpr::SetOperation { left, right, .. } => {
-                    self.add_set_expr(left);
-                    self.add_set_expr(right);
+                SetExpr::SetOperation {
+                    left,
+                    right,
+                    set_quantifier,
+                    ..
+                } => {
+                    let by_name = matches!(
+                        set_quantifier,
+                        ast::SetQuantifier::ByName
+                            | ast::SetQuantifier::AllByName
+                            | ast::SetQuantifier::DistinctByName
+                    );
+                    let own;
+                    let names = if by_name {
+                        &[]
+                    } else if names.is_empty() {
+                        own = first_branch_output_names(body);
+                        &own[..]
+                    } else {
+                        names
+                    };
+                    self.add_branch(left, names);
+                    self.add_branch(right, names);
                 }
-                // A nested query is visited on its own.
+                // A parenthesised branch takes the same positions.
+                SetExpr::Query(query) => self.add_branch(&query.body, names),
                 _ => {}
             }
         }
@@ -2499,22 +2561,36 @@ fn time_column_names(
         }
     }
 
-    let mut renames = Renames(Vec::new(), grain);
+    let mut renames = Renames(Vec::new(), grain, Vec::new());
     for statement in statements {
         let _ = statement.visit(&mut renames);
     }
     let mut names = HashSet::from([time_column.to_lowercase()]);
-    loop {
-        let before = names.len();
-        for (keys, columns) in &renames.0 {
-            if keys.iter().any(|key| names.contains(key)) {
-                names.extend(columns.iter().cloned());
+    let close = |names: &mut HashSet<String>| {
+        loop {
+            let before = names.len();
+            for (keys, columns) in &renames.0 {
+                if keys.iter().any(|key| names.contains(key)) {
+                    names.extend(columns.iter().cloned());
+                }
+            }
+            if names.len() == before {
+                return;
             }
         }
-        if names.len() == before {
-            return names;
-        }
+    };
+    close(&mut names);
+    let linked: Vec<&Vec<String>> = renames
+        .2
+        .iter()
+        .filter(|(key, _)| names.contains(key))
+        .map(|(_, columns)| columns)
+        .collect();
+    for columns in linked {
+        names.extend(columns.iter().cloned());
     }
+    close(&mut names);
+    names
 }
 
 /// Which window placeholders bound a row set. `start` is set when every row
@@ -14067,6 +14143,44 @@ mod tests {
             .expect("W024 must fire")
             .message
             .to_string()
+    }
+
+    /// #3083: a later branch that filters its own unaliased column links to
+    /// the first branch's name by position, so W024 stays quiet.
+    #[test]
+    fn test_w024_later_union_branch_filters_own_column_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        for sql in [
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts FROM b {v}"),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts FROM b {v} \
+                 UNION ALL SELECT ts FROM c {v}"
+            ),
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts AS t FROM b {v}"),
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL (SELECT ts FROM b {v})"),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 (SELECT ts FROM b {v} UNION ALL SELECT ts FROM c {v})"
+            ),
+        ] {
+            assert!(
+                !w024_fires("order_date", &sql),
+                "W024 must not fire for: {sql}"
+            );
+        }
+    }
+
+    /// #3083: positional links do not chain by name. Branch `b` emits its
+    /// unfiltered `id` as `order_date`, so W024 fires.
+    #[test]
+    fn test_w024_later_union_branch_swapped_columns_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let sql = format!(
+            "SELECT id, order_at AS order_date FROM a {w} UNION ALL SELECT ts, id FROM b {v}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
     }
 
     /// #3077: a set operation's output names come from the first branch by
