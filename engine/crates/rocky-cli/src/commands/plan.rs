@@ -90,7 +90,8 @@ impl PlanRunOptions {
 ///
 /// ## Run-plan blueprint (Phase 2)
 ///
-/// When a `models/` directory exists next to the config, `rocky plan` also
+/// When the models directory `rocky run` would read exists (see
+/// `effective_models_dir`), `rocky plan` also
 /// compiles the project, builds a `RunPlan` payload (operational metadata
 /// only — no full IR), and persists it to `.rocky/plans/<plan_id>.json`.
 /// `rocky apply <plan_id>` then calls `rocky run` with the same flags,
@@ -217,7 +218,13 @@ pub async fn plan(
     // One directory for every model-reading preview below: the one `rocky run`
     // reads (the `--models` path, or `models` relative to the working directory
     // for `--all`), else the conventional directory next to the config.
-    let effective_models_dir = effective_models_dir(run_options, &models_dir);
+    let effective_models_dir = effective_models_dir(
+        run_options,
+        &models_dir,
+        &rocky_cfg,
+        config_path,
+        pipeline_name,
+    );
     // Governance rows are shown only where `rocky run` reconciles them; on the
     // other paths the rows are cleared, so the config-adjacent directory stays.
     let governance_models_dir = if run_options.leg_reconciles_governance() {
@@ -318,8 +325,8 @@ pub async fn plan(
     // in CI environments without `.rocky/` write access still emit the
     // statement preview.
     //
-    // The run-plan compile honours `--models` when set; otherwise the
-    // conventional `models/` directory next to the config is used.
+    // The run-plan compile reads the directory `rocky run` reads (see
+    // `effective_models_dir`).
     let blueprint_models_dir = effective_models_dir.clone();
 
     // --- Intent check (RV2-P1, experimental — report-only) ---------------
@@ -3066,12 +3073,45 @@ fn build_and_persist_replication_plan(
 
 /// The models directory every `rocky plan` preview reads. It matches
 /// `rocky run`: `--models` when set, else `models` relative to the working
-/// directory for `--all`, else the directory next to the config (`config_models`).
-fn effective_models_dir(run_options: &PlanRunOptions, config_models: &Path) -> PathBuf {
+/// directory for `--all`, else for `--model` the directory of the owning
+/// transformation pipeline's `models` glob (`models` relative to the working
+/// directory when no pipeline supplies one), else the directory next to the
+/// config (`config_models`).
+fn effective_models_dir(
+    run_options: &PlanRunOptions,
+    config_models: &Path,
+    cfg: &rocky_core::config::RockyConfig,
+    config_path: &Path,
+    pipeline_name: Option<&str>,
+) -> PathBuf {
     match (&run_options.models_dir, run_options.all) {
         (Some(dir), _) => dir.clone(),
         (None, true) => PathBuf::from("models"),
+        (None, false) if run_options.model.is_some() => {
+            model_run_models_dir(cfg, config_path, pipeline_name)
+        }
         (None, false) => config_models.to_path_buf(),
+    }
+}
+
+/// The directory `rocky run --model` reads without `--models`: the base of
+/// the owning transformation pipeline's glob, else `models`. A config that
+/// names no unique pipeline falls back to `models`; the plan then refuses it
+/// where it resolves the pipeline.
+fn model_run_models_dir(
+    cfg: &rocky_core::config::RockyConfig,
+    config_path: &Path,
+    pipeline_name: Option<&str>,
+) -> PathBuf {
+    let glob = super::run::resolve_model_run_target(cfg, pipeline_name)
+        .ok()
+        .and_then(|(_, _, glob)| glob);
+    match glob.map(|g| crate::models_loader::locate_models_dir(&g, config_path)) {
+        Some(Ok(
+            crate::models_loader::ModelsDir::Present(dir)
+            | crate::models_loader::ModelsDir::Absent(dir),
+        )) => dir,
+        _ => PathBuf::from("models"),
     }
 }
 
@@ -4924,32 +4964,44 @@ email = "pii"
     fn effective_models_dir_matches_what_run_reads() {
         use super::{PlanRunOptions, effective_models_dir};
         use std::path::{Path, PathBuf};
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("sub").join("rocky.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("sub/custom")).unwrap();
+        std::fs::write(
+            &config_path,
+            "[adapter]\ntype = \"duckdb\"\npath = \"w.duckdb\"\n\n\
+             [pipeline.t]\ntype = \"transformation\"\nmodels = \"custom/**\"\n\n\
+             [pipeline.t.target]\nadapter = \"default\"\n",
+        )
+        .unwrap();
+        let cfg = rocky_core::config::load_rocky_config(&config_path).unwrap();
         let config_models = Path::new("sub/models");
+        let dir =
+            |o: &PlanRunOptions| effective_models_dir(o, config_models, &cfg, &config_path, None);
         let base = PlanRunOptions::default();
         // A plain plan keeps the directory next to the config.
-        assert_eq!(
-            effective_models_dir(&base, config_models),
-            PathBuf::from("sub/models")
-        );
+        assert_eq!(dir(&base), PathBuf::from("sub/models"));
         // `--all` reads `models` relative to the working directory.
         let all = PlanRunOptions {
             all: true,
             ..base.clone()
         };
-        assert_eq!(
-            effective_models_dir(&all, config_models),
-            PathBuf::from("models")
-        );
+        assert_eq!(dir(&all), PathBuf::from("models"));
+        // `--model` reads the owning pipeline's glob directory, as `rocky run`
+        // does (#3084).
+        let model = PlanRunOptions {
+            model: Some("m".into()),
+            ..base.clone()
+        };
+        assert_eq!(dir(&model), tmp.path().join("sub/custom"));
         // `--models` wins over both.
         let models = PlanRunOptions {
             all: true,
             models_dir: Some("other".into()),
             ..base
         };
-        assert_eq!(
-            effective_models_dir(&models, config_models),
-            PathBuf::from("other")
-        );
+        assert_eq!(dir(&models), PathBuf::from("other"));
     }
 
     /// A run record of `branch` with the given status and no test results.
