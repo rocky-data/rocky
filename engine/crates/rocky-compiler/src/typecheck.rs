@@ -2614,10 +2614,43 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
         SetExpr::Select(select) => select_window_bound(select, list, scope),
         SetExpr::Query(query) => query_window_bound_as(query, list, scope),
         SetExpr::SetOperation {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            set_quantifier,
         } => {
+            // The output of a set operation takes its names from the first
+            // branch, by position (#3077). With no column list above, every
+            // branch gets those names, so a later branch's moving term is
+            // seen as emitting the linked name whatever it is aliased to.
+            // `BY NAME` matches by name instead, so it keeps the list.
+            let by_name = matches!(
+                set_quantifier,
+                ast::SetQuantifier::ByName
+                    | ast::SetQuantifier::AllByName
+                    | ast::SetQuantifier::DistinctByName
+            );
+            let first;
+            let list = if list.is_empty() && !by_name {
+                first = first_branch_output_names(body);
+                &first[..]
+            } else {
+                list
+            };
+            // A `BY NAME` right branch is matched by name, so the list does
+            // not apply to it by position: each right column takes the list
+            // entry at the position of the left column with its name.
+            let by_name_list;
+            let right_list: &[String] = if by_name && !list.is_empty() {
+                by_name_list = by_name_right_list(left, right, list);
+                &by_name_list[..]
+            } else if by_name {
+                &[]
+            } else {
+                list
+            };
             let left = set_expr_window_bound(left, list, scope);
-            let right = set_expr_window_bound(right, list, scope);
+            let right = set_expr_window_bound(right, right_list, scope);
             match op {
                 ast::SetOperator::Union => left.and(right),
                 ast::SetOperator::Intersect => left.or(right),
@@ -2626,6 +2659,64 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
         }
         // VALUES, TABLE and DML bodies carry no row filter.
         _ => WindowBound::default(),
+    }
+}
+
+/// The positional list for the right branch of a `BY NAME` set operation
+/// whose output a column list `list` renames. A right column with the name
+/// of a left column takes the list entry at that left column's position.
+/// Any other right column keeps its own name: it has no left match, or its
+/// match lies past the list or behind a left wildcard.
+fn by_name_right_list(left: &SetExpr, right: &SetExpr, list: &[String]) -> Vec<String> {
+    let left_names = first_branch_output_names(left);
+    first_branch_output_names(right)
+        .into_iter()
+        .map(|name| {
+            left_names
+                .iter()
+                .position(|left_name| !name.is_empty() && *left_name == name)
+                .and_then(|index| list.get(index))
+                .cloned()
+                .unwrap_or(name)
+        })
+        .collect()
+}
+
+/// The lowercased output names of the first (leftmost) SELECT of `body`:
+/// the alias, else the last part of a bare column. A term with no name
+/// holds an empty string, so positions stay aligned. The list stops at a
+/// wildcard, which hides the positions after it.
+fn first_branch_output_names(body: &SetExpr) -> Vec<String> {
+    match body {
+        SetExpr::Select(select) => {
+            let mut names = Vec::new();
+            for item in &select.projection {
+                match item {
+                    SelectItem::ExprWithAlias { alias, .. } => {
+                        names.push(alias.value.to_lowercase());
+                    }
+                    SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
+                        names.push(ident.value.to_lowercase());
+                    }
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                        names.push(
+                            parts
+                                .last()
+                                .map(|part| part.value.to_lowercase())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAliases { .. } => {
+                        names.push(String::new());
+                    }
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => break,
+                }
+            }
+            names
+        }
+        SetExpr::Query(query) => first_branch_output_names(&query.body),
+        SetExpr::SetOperation { left, .. } => first_branch_output_names(left),
+        _ => Vec::new(),
     }
 }
 
@@ -13736,6 +13827,87 @@ mod tests {
             );
         }
         !w024.is_empty()
+    }
+
+    /// #3077: a set operation's output names come from the first branch by
+    /// position, so a later branch that moves the time column under no
+    /// alias, or another alias, still fires.
+    #[test]
+    fn test_w024_later_union_branch_moves_under_other_name_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for sql in [
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) FROM b {w}"
+            ),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) AS m FROM b {w}"
+            ),
+            format!(
+                "SELECT order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_date) FROM b {w}"
+            ),
+            format!(
+                "WITH u AS (SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) FROM b {w}) SELECT order_date FROM u"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3077: a `BY NAME` operation nested under a positional one judges its
+    /// right branch by its own aliases.
+    #[test]
+    fn test_w024_by_name_nested_under_positional_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date, id FROM a {w} UNION ALL BY NAME \
+             SELECT id, DATE_TRUNC('month', order_at) AS order_date FROM b {w} \
+             UNION ALL SELECT order_at, id FROM c {w}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3077: under a column list, a `BY NAME` right column takes the list
+    /// entry at the position of the left column with its name.
+    #[test]
+    fn test_w024_by_name_under_column_list_maps_by_name() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for sql in [
+            format!(
+                "WITH u(order_date) AS (SELECT order_at AS x FROM a {w} UNION ALL BY NAME \
+                 SELECT DATE_TRUNC('month', order_at) AS x FROM b {w}) \
+                 SELECT order_date FROM u"
+            ),
+            format!(
+                "WITH u(order_date, id) AS (SELECT order_at AS t, id FROM a {w} \
+                 UNION ALL BY NAME SELECT id, DATE_TRUNC('month', order_at) AS t FROM b {w}) \
+                 SELECT order_date, id FROM u"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+        // The moving right column matches the second left column, which the
+        // list names `m`, not the first position's `order_date`.
+        let sql = format!(
+            "WITH u(order_date, m) AS (SELECT order_at AS t, id AS x FROM a {w} \
+             UNION ALL BY NAME SELECT DATE_TRUNC('month', order_at) AS x, order_at AS t \
+             FROM b {w}) SELECT order_date, m FROM u"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3077: a later branch that keeps the value in the window stays quiet.
+    #[test]
+    fn test_w024_later_union_branch_keeping_window_is_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL \
+             SELECT order_at FROM b {w}"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
     }
 
     /// #2770: a window filter that does not bound `time_column` lets a row
