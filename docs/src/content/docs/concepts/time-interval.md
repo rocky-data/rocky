@@ -147,7 +147,6 @@ A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRU
 
 - It can fire on a correct model. A `SELECT` that moves the value of any column the filter links to counts as moving `time_column`, even when that column does not reach the output. A filter in the same `SELECT` on the moved alias (`QUALIFY order_date >= @start_date`) does not count.
 - It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
-- It does not catch a later `UNION` branch that moves the value under no alias or another alias. The output of a `UNION` takes its column names from the first branch, by position. In `SELECT order_at AS order_date ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, with the window filter on `order_at` in both branches, the second branch emits month starts and `W024` does not fire. The same holds for a `UNION` in a CTE or subquery with no column list ([#3077](https://github.com/rocky-data/rocky/issues/3077)).
 - It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
 - It does not catch a shift on the placeholder side that widens the window, as `order_date >= @start_date - INTERVAL 1 DAY` ([#3065](https://github.com/rocky-data/rocky/issues/3065)).
 

@@ -2637,8 +2637,11 @@ fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'
             } else {
                 list
             };
+            // A `BY NAME` right branch is matched by name, so the positional
+            // list does not apply to it: it keeps its own aliases.
+            let right_list: &[String] = if by_name { &[] } else { list };
             let left = set_expr_window_bound(left, list, scope);
-            let right = set_expr_window_bound(right, list, scope);
+            let right = set_expr_window_bound(right, right_list, scope);
             match op {
                 ast::SetOperator::Union => left.and(right),
                 ast::SetOperator::Intersect => left.or(right),
@@ -13823,6 +13826,19 @@ mod tests {
         ] {
             assert!(w024_fires("order_date", &sql), "{sql}");
         }
+    }
+
+    /// #3077: a `BY NAME` operation nested under a positional one judges its
+    /// right branch by its own aliases.
+    #[test]
+    fn test_w024_by_name_nested_under_positional_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date, id FROM a {w} UNION ALL BY NAME \
+             SELECT id, DATE_TRUNC('month', order_at) AS order_date FROM b {w} \
+             UNION ALL SELECT order_at, id FROM c {w}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
     }
 
     /// #3077: a later branch that keeps the value in the window stays quiet.
