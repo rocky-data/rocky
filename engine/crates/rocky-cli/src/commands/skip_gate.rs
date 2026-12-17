@@ -267,8 +267,9 @@ impl<'a> SkipGate<'a> {
     ///
     /// Always computes the current `skip_hash` + upstream signatures so the
     /// `Build` path can persist them. The work is one hash, plus per raw
-    /// source a `SELECT MAX`/`COUNT` and one change-marker metadata query
-    /// (no per-run cache). It only runs when the gate is active.
+    /// source a `SELECT MAX`/`COUNT`, plus one change-marker query when the
+    /// model can skip (no per-run cache). It only runs when the gate is
+    /// active.
     pub(crate) async fn evaluate(
         &self,
         model: &rocky_core::models::Model,
@@ -281,7 +282,13 @@ impl<'a> SkipGate<'a> {
         // enumerate this model's raw-source upstreams (SQL won't parse) ⇒ B3
         // is unprovable ⇒ the model must build.
         let current_skip_hash = typed_ir.skip_hash().map(|h| h.to_hex().to_string());
-        let upstream_sigs = self.compute_upstream_sigs(model, warehouse).await;
+        // The change marker can only veto a skip, so a model that can never
+        // skip does not pay for the probe (#3073). DuckDB's marker reads the
+        // whole table.
+        let eligible = self.is_eligible(model, typed_ir);
+        let upstream_sigs = self
+            .compute_upstream_sigs(model, warehouse, self.can_skip(model, eligible))
+            .await;
         let skip_state = ModelSkipState {
             skip_hash: current_skip_hash.clone(),
             upstream_freshness: upstream_sigs.clone().unwrap_or_default(),
@@ -295,7 +302,7 @@ impl<'a> SkipGate<'a> {
         };
 
         // (B) eligibility.
-        if !self.is_eligible(model, typed_ir) {
+        if !eligible {
             return build(GateReason::NotEligible);
         }
 
@@ -483,6 +490,17 @@ impl<'a> SkipGate<'a> {
         }
     }
 
+    /// Whether the gate could ever skip this model, so a change marker could
+    /// matter. `eligible` is clause (B). Beyond it, an `incremental` model
+    /// with no lookback always builds (#2795), and with no timestamp column
+    /// and no rowcount fallback no signal proves a source unchanged.
+    fn can_skip(&self, model: &rocky_core::models::Model, eligible: bool) -> bool {
+        eligible
+            && !reads_above_own_watermark(&model.config.strategy)
+            && (strategy_timestamp_column(&model.config.strategy).is_some()
+                || self.cfg.rowcount_fallback)
+    }
+
     /// Clause (G): every upstream of `model` is provably unchanged.
     ///
     /// Two upstream kinds:
@@ -649,6 +667,7 @@ impl<'a> SkipGate<'a> {
         &self,
         model: &rocky_core::models::Model,
         warehouse: &dyn WarehouseAdapter,
+        probe_marker: bool,
     ) -> Option<Vec<UpstreamSig>> {
         let ts_column = strategy_timestamp_column(&model.config.strategy);
 
@@ -704,7 +723,11 @@ impl<'a> SkipGate<'a> {
             } else {
                 None
             };
-            let change_marker = query_change_marker(warehouse, name.as_str()).await;
+            let change_marker = if probe_marker {
+                query_change_marker(warehouse, name.as_str()).await
+            } else {
+                None
+            };
 
             sigs.push(UpstreamSig {
                 upstream_key: lname,
@@ -776,21 +799,37 @@ fn marker_table_ref(table_ref: &str, dialect: &str) -> Option<rocky_ir::TableRef
     }
 }
 
-/// A DuckDB `catalog.schema.table` or `schema.table`, each part a plain
-/// identifier (#2962). The adapter formats a `schema.table` back to the same
-/// text, so DuckDB resolves it to the table the model reads.
+/// A DuckDB `catalog.schema.table`, `schema.table` or bare `table` name, each
+/// part a plain identifier, written plain or in double quotes (#2962, #3073).
+/// DuckDB matches names without regard to case, so a quoted part probes the
+/// same table as its plain spelling. A part that needs its quotes (a space, a
+/// dot, a quote) gets no marker. A bare name has empty catalog and schema: the
+/// adapter formats it back to the bare name, and the probe runs on the
+/// adapter's one connection, so DuckDB resolves it as the model's own read
+/// does.
 fn duckdb_table_ref(table_ref: &str) -> Option<rocky_ir::TableRef> {
-    let parts: Vec<&str> = table_ref.split('.').collect();
-    let [schema, table] = parts.as_slice() else {
-        return plain_three_part_ref(table_ref);
+    let parts = table_ref
+        .split('.')
+        .map(|part| {
+            let name = part
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(part);
+            rocky_sql::validation::validate_identifier(name)
+                .ok()
+                .map(str::to_string)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (catalog, schema, table) = match parts.as_slice() {
+        [catalog, schema, table] => (catalog.clone(), schema.clone(), table.clone()),
+        [schema, table] => (String::new(), schema.clone(), table.clone()),
+        [table] => (String::new(), String::new(), table.clone()),
+        _ => return None,
     };
-    for part in [schema, table] {
-        rocky_sql::validation::validate_identifier(part).ok()?;
-    }
     Some(rocky_ir::TableRef {
-        catalog: String::new(),
-        schema: (*schema).to_string(),
-        table: (*table).to_string(),
+        catalog,
+        schema,
+        table,
     })
 }
 
@@ -1498,6 +1537,12 @@ mod tests {
             &self,
             sql: &str,
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            if sql.starts_with("SELECT MAX(") {
+                return Ok(rocky_core::traits::QueryResult {
+                    columns: vec!["m".to_string()],
+                    rows: vec![vec![serde_json::Value::Null]],
+                });
+            }
             assert!(sql.starts_with("SELECT COUNT(*) FROM "), "{sql}");
             Ok(rocky_core::traits::QueryResult {
                 columns: vec!["n".to_string()],
@@ -1537,18 +1582,48 @@ mod tests {
     fn rowcount_gate_and_model(
         sql: &str,
     ) -> (rocky_compiler::project::Project, rocky_core::models::Model) {
+        gate_and_model_with(sql, "type = \"full_refresh\"\n", "")
+    }
+
+    /// Like [`rowcount_gate_and_model`], with the `[strategy]` body and any
+    /// extra TOML (placed after `[target]`) set by the caller.
+    fn gate_and_model_with(
+        sql: &str,
+        strategy: &str,
+        extra: &str,
+    ) -> (rocky_compiler::project::Project, rocky_core::models::Model) {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("m.sql"), sql).unwrap();
         std::fs::write(
             tmp.path().join("m.toml"),
-            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"c\"\n\
-             schema = \"s\"\n",
+            format!("[strategy]\n{strategy}[target]\ncatalog = \"c\"\nschema = \"s\"\n{extra}"),
         )
         .unwrap();
         let models = rocky_core::models::load_models_from_dir(tmp.path(), None).unwrap();
         let project = rocky_compiler::project::Project::from_models(models).unwrap();
         let model = project.model("m").unwrap().clone();
         (project, model)
+    }
+
+    /// A minimal `ModelIr` for `evaluate`: the gate reads its SQL and hash.
+    fn ir_for(sql: &str) -> ModelIr {
+        ModelIr::transformation(
+            rocky_ir::TargetRef {
+                catalog: "c".into(),
+                schema: "s".into(),
+                table: "m".into(),
+            },
+            rocky_ir::MaterializationStrategy::FullRefresh,
+            vec![],
+            sql.to_string(),
+            rocky_ir::GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+            None,
+            None,
+        )
     }
 
     fn rowcount_cfg() -> super::super::run::SkipGateConfig {
@@ -1588,7 +1663,7 @@ mod tests {
         let gate = SkipGate::new(rowcount_cfg(), &project);
         let wh = MarkerWarehouse::new(10, Some("v1"));
 
-        let baseline = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let baseline = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(baseline.len(), 1);
         assert_eq!(baseline[0].row_count, Some(10));
         assert_eq!(baseline[0].change_marker.as_deref(), Some("v1"));
@@ -1596,18 +1671,18 @@ mod tests {
         let prior = prior_with(&baseline);
 
         // Untouched: same count, same marker ⇒ unchanged.
-        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert!(gate.upstream_unchanged(&model, &prior, &now));
 
         // A same-count UPDATE: the count holds, the marker moves ⇒ changed.
         wh.set_marker(Ok(Some("v2")));
-        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(now[0].row_count, Some(10));
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
 
         // A failed probe against a marker baseline ⇒ changed.
         wh.set_marker(Err(()));
-        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(now[0].change_marker, None);
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
     }
@@ -1628,18 +1703,18 @@ mod tests {
         .await
         .unwrap();
 
-        let baseline = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let baseline = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(baseline[0].row_count, Some(2));
         assert!(baseline[0].change_marker.is_some());
         let prior = prior_with(&baseline);
 
-        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert!(gate.upstream_unchanged(&model, &prior, &now));
 
         wh.execute_statement("UPDATE raw.orders SET amount = 11 WHERE id = 1")
             .await
             .unwrap();
-        let now = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(now[0].row_count, Some(2));
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
     }
@@ -1655,21 +1730,21 @@ mod tests {
 
         let no_marker = MarkerWarehouse::new(10, None);
         let old_baseline = gate
-            .compute_upstream_sigs(&model, &no_marker)
+            .compute_upstream_sigs(&model, &no_marker, true)
             .await
             .unwrap();
         assert_eq!(old_baseline[0].change_marker, None);
         let prior = prior_with(&old_baseline);
 
         let now = gate
-            .compute_upstream_sigs(&model, &no_marker)
+            .compute_upstream_sigs(&model, &no_marker, true)
             .await
             .unwrap();
         assert!(gate.upstream_unchanged(&model, &prior, &now));
 
         let with_marker = MarkerWarehouse::new(10, Some("v1"));
         let now = gate
-            .compute_upstream_sigs(&model, &with_marker)
+            .compute_upstream_sigs(&model, &with_marker, true)
             .await
             .unwrap();
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
@@ -1677,7 +1752,10 @@ mod tests {
         // An equal marker never overrides a moved count.
         let prior = prior_with(&now);
         let grown = MarkerWarehouse::new(11, Some("v1"));
-        let now = gate.compute_upstream_sigs(&model, &grown).await.unwrap();
+        let now = gate
+            .compute_upstream_sigs(&model, &grown, true)
+            .await
+            .unwrap();
         assert!(!gate.upstream_unchanged(&model, &prior, &now));
     }
 
@@ -1688,9 +1766,142 @@ mod tests {
         let (project, model) = rowcount_gate_and_model("SELECT id FROM raw.orders");
         let gate = SkipGate::new(rowcount_cfg(), &project);
         let wh = MarkerWarehouse::new(10, Some("v1"));
-        let sigs = gate.compute_upstream_sigs(&model, &wh).await.unwrap();
+        let sigs = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
         assert_eq!(sigs[0].change_marker, None);
         assert!(wh.probed.lock().unwrap().is_empty());
+    }
+
+    /// #3073: a bare name and quoted names get a marker on DuckDB, so a
+    /// same-count write to them is a change.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_same_count_write_to_a_bare_or_quoted_name_on_duckdb_is_a_change() {
+        for from in ["orders", "\"orders\"", "main.\"orders\"", "\"main\".orders"] {
+            let (project, model) = rowcount_gate_and_model(&format!("SELECT id FROM {from}"));
+            let gate = SkipGate::new(rowcount_cfg(), &project);
+            let wh = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+            wh.execute_statement(
+                "CREATE TABLE orders (id INTEGER, amount INTEGER); \
+                 INSERT INTO orders VALUES (1, 10), (2, 20)",
+            )
+            .await
+            .unwrap();
+
+            let baseline = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert!(baseline[0].change_marker.is_some(), "{from}");
+            let prior = prior_with(&baseline);
+            let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert!(gate.upstream_unchanged(&model, &prior, &now), "{from}");
+
+            wh.execute_statement("UPDATE orders SET amount = 11 WHERE id = 1")
+                .await
+                .unwrap();
+            let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert_eq!(now[0].row_count, Some(2), "{from}");
+            assert!(!gate.upstream_unchanged(&model, &prior, &now), "{from}");
+        }
+    }
+
+    /// #3073: `evaluate` does not read the marker for a model that can never
+    /// skip: one that opts out, an incremental model with no lookback, and
+    /// the default config with no timestamp column and no rowcount fallback.
+    #[test]
+    fn can_skip_is_false_for_a_model_that_can_never_skip() {
+        let (project, model) = rowcount_gate_and_model("SELECT id FROM c.raw.orders");
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        assert!(gate.can_skip(&model, true));
+        assert!(!gate.can_skip(&model, false));
+
+        let mut no_signal = rowcount_cfg();
+        no_signal.rowcount_fallback = false;
+        let gate = SkipGate::new(no_signal, &project);
+        assert!(!gate.can_skip(&model, true));
+    }
+
+    /// #3073: `evaluate` itself reads no marker for a model that can never
+    /// skip, and records none in the state it persists. A control model that
+    /// can skip is probed, so the test is not passing on a dead probe.
+    #[tokio::test]
+    async fn evaluate_reads_no_marker_for_a_model_that_cannot_skip() {
+        let sql = "SELECT id FROM c.raw.orders";
+        let incremental = "type = \"incremental\"\ntimestamp_column = \"ts\"\n";
+        let cases = [
+            (
+                "opt-out",
+                "type = \"full_refresh\"\n",
+                "[skip]\neligible = false\n",
+            ),
+            ("incremental, no lookback", incremental, ""),
+        ];
+        for (label, strategy, extra) in cases {
+            let (project, model) = gate_and_model_with(sql, strategy, extra);
+            let gate = SkipGate::new(rowcount_cfg(), &project);
+            let wh = MarkerWarehouse::new(10, Some("v1"));
+            let decision = gate.evaluate(&model, &ir_for(sql), &wh, None).await;
+            assert!(wh.probed.lock().unwrap().is_empty(), "{label}");
+            let GateDecision::Build { skip_state, .. } = decision else {
+                panic!("{label}: expected a build");
+            };
+            assert!(
+                skip_state
+                    .upstream_freshness
+                    .iter()
+                    .all(|u| u.change_marker.is_none()),
+                "{label}"
+            );
+        }
+
+        // No timestamp column and no rowcount fallback: no signal can prove
+        // a source unchanged.
+        let (project, model) = rowcount_gate_and_model(sql);
+        let mut no_signal = rowcount_cfg();
+        no_signal.rowcount_fallback = false;
+        let gate = SkipGate::new(no_signal, &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+        gate.evaluate(&model, &ir_for(sql), &wh, None).await;
+        assert!(wh.probed.lock().unwrap().is_empty());
+
+        // Control: the same model with the fallback on is probed and the
+        // marker lands in the persisted state.
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        let wh = MarkerWarehouse::new(10, Some("v1"));
+        let GateDecision::Build { skip_state, .. } =
+            gate.evaluate(&model, &ir_for(sql), &wh, None).await
+        else {
+            panic!("expected a build with no state store");
+        };
+        assert_eq!(*wh.probed.lock().unwrap(), vec!["c.raw.orders".to_string()]);
+        assert_eq!(
+            skip_state.upstream_freshness[0].change_marker.as_deref(),
+            Some("v1")
+        );
+    }
+
+    /// A reserved word or a digit-leading name needs its quotes in DuckDB.
+    /// The probe writes them, so the marker exists and a same-count write
+    /// is a change.
+    #[tokio::test]
+    async fn a_same_count_write_to_a_reserved_or_digit_name_on_duckdb_is_a_change() {
+        for table in ["order", "2024_orders"] {
+            let (project, model) = rowcount_gate_and_model(&format!("SELECT id FROM \"{table}\""));
+            let gate = SkipGate::new(rowcount_cfg(), &project);
+            let wh = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+            wh.execute_statement(&format!(
+                "CREATE TABLE \"{table}\" (id INTEGER, amount INTEGER); \
+                 INSERT INTO \"{table}\" VALUES (1, 10), (2, 20)"
+            ))
+            .await
+            .unwrap();
+
+            let baseline = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert!(baseline[0].change_marker.is_some(), "{table}");
+            let prior = prior_with(&baseline);
+            wh.execute_statement(&format!("UPDATE \"{table}\" SET amount = 11 WHERE id = 1"))
+                .await
+                .unwrap();
+            let now = gate.compute_upstream_sigs(&model, &wh, true).await.unwrap();
+            assert!(!gate.upstream_unchanged(&model, &prior, &now), "{table}");
+        }
     }
 
     fn parts(t: Option<rocky_ir::TableRef>) -> Option<(String, String, String)> {
@@ -1741,6 +1952,10 @@ mod tests {
         for (from, expected) in [
             ("raw.orders", owned("", "raw", "orders")),
             ("c.raw.orders", owned("c", "raw", "orders")),
+            ("orders", owned("", "", "orders")),
+            ("\"orders\"", owned("", "", "orders")),
+            ("\"raw\".\"orders\"", owned("", "raw", "orders")),
+            ("\"C\".raw.orders", owned("C", "raw", "orders")),
         ] {
             assert_eq!(
                 parts(marker_table_ref(&source_name(from), "duckdb")),
@@ -1749,10 +1964,10 @@ mod tests {
             );
         }
         for bad in [
-            "orders",
             "a.b.c.d",
-            "\"raw\".\"orders\"",
-            "\"C\".raw.orders",
+            "\"my table\"",
+            "\"raw.orders\"",
+            "raw.\"or\"\"ders\"",
             "raw..orders",
             "raw.or-ders",
             "`raw`.orders",
