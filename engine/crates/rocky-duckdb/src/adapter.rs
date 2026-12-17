@@ -714,9 +714,15 @@ impl WarehouseAdapter for DuckDbWarehouseAdapter {
     /// veto-only: a DuckDB upgrade that changes `hash` costs one extra
     /// build. Replication `prune_unchanged` does not use it.
     async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
-        let table_ref =
+        // A bare name (no catalog, no schema) resolves on this connection
+        // as the model's own read does (#3073).
+        let table_ref = if table.catalog.is_empty() && table.schema.is_empty() {
+            validation::validate_identifier(&table.table).map_err(AdapterError::new)?;
+            table.table.clone()
+        } else {
             self.dialect()
-                .format_table_ref(&table.catalog, &table.schema, &table.table)?;
+                .format_table_ref(&table.catalog, &table.schema, &table.table)?
+        };
         let sql = skip_gate_marker_sql(&table_ref);
         let result = self.execute_query(&sql).await?;
         Ok(skip_gate_marker_from(&result))
