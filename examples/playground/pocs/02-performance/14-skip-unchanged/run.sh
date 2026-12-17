@@ -63,7 +63,22 @@ echo "    tables_skipped=$(skipped expected/run2.json)  materializations=$(built
 [ "$(built expected/run2.json)" = "0" ] || { echo "FAIL: run #2 should not materialize anything" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-# Run #3 — MUTATE the upstream (append 20 rows). The rowcount moves, so the
+# Run #3 — a same-count UPDATE. COUNT(*) holds, but the DuckDB change marker
+# (a hash of every row) moves ⇒ the gate BUILDS (#2962).
+# ---------------------------------------------------------------------------
+echo
+echo "=== mutate upstream: UPDATE one row, same row count ==="
+duckdb poc.duckdb "UPDATE raw__events.events SET event_type = 'purchase'
+    WHERE event_id = (SELECT MIN(event_id) FROM raw__events.events);"
+echo
+echo "=== run #3 (same count, data changed, --skip-unchanged) — expect BUILD ==="
+run --skip-unchanged > expected/run3.json
+echo "    tables_skipped=$(skipped expected/run3.json)  materializations=$(built expected/run3.json)"
+[ "$(built expected/run3.json)" = "1" ] || { echo "FAIL: run #3 should rebuild (same-count UPDATE)" >&2; exit 1; }
+[ "$(skipped expected/run3.json)" = "0" ] || { echo "FAIL: run #3 should not skip" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Run #4 — MUTATE the upstream (append 20 rows). The rowcount moves, so the
 # upstream is provably changed ⇒ the gate BUILDS.
 # ---------------------------------------------------------------------------
 echo
@@ -74,11 +89,11 @@ duckdb poc.duckdb "INSERT INTO raw__events.events
 echo "    source rows: $(duckdb poc.duckdb 'SELECT COUNT(*) FROM raw__events.events' -noheader -list)"
 
 echo
-echo "=== run #3 (data changed, --skip-unchanged) — expect BUILD ==="
-run --skip-unchanged > expected/run3.json
-echo "    tables_skipped=$(skipped expected/run3.json)  materializations=$(built expected/run3.json)"
-[ "$(built expected/run3.json)" = "1" ] || { echo "FAIL: run #3 should rebuild (upstream data changed)" >&2; exit 1; }
-[ "$(skipped expected/run3.json)" = "0" ] || { echo "FAIL: run #3 should not skip" >&2; exit 1; }
+echo "=== run #4 (data changed, --skip-unchanged) — expect BUILD ==="
+run --skip-unchanged > expected/run4.json
+echo "    tables_skipped=$(skipped expected/run4.json)  materializations=$(built expected/run4.json)"
+[ "$(built expected/run4.json)" = "1" ] || { echo "FAIL: run #4 should rebuild (upstream data changed)" >&2; exit 1; }
+[ "$(skipped expected/run4.json)" = "0" ] || { echo "FAIL: run #4 should not skip" >&2; exit 1; }
 
 echo
-echo "POC complete: unchanged ⇒ skipped (#2), data changed ⇒ rebuilt (#3)."
+echo "POC complete: unchanged ⇒ skipped (#2), same-count update and data changed ⇒ rebuilt (#3, #4)."

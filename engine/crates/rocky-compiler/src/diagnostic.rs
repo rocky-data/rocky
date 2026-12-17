@@ -52,7 +52,9 @@ pub const E023: &str = "E023";
 /// model emits (absent, or only in a comment, string or the SELECT list).
 pub const E024: &str = "E024";
 /// A `time_interval` model's window filter, which passes [`E024`], does not
-/// bound `time_column` or a column the SQL renames to it (#2770). The run
+/// bound `time_column` or a column the SQL renames to it (#2770). A rename
+/// or a filter term that shifts the value, or truncates it coarser than the
+/// granularity, does not count (#2907). The run
 /// deletes only the target rows whose `time_column` is in the window, so a
 /// row outside it is inserted again on each re-run. A warning, because Rocky
 /// cannot see through every rename. Escalate with

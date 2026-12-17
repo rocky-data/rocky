@@ -119,7 +119,37 @@ A column named like a date part (`day`, `hour`, `month`) is a column. Only the u
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
 
-`W024` does not catch a rename that moves the value off the window. Two examples: a truncation coarser than the grain (`DATE_TRUNC('month', order_at) AS order_date` at `granularity = "day"`) and a shift (`order_at - INTERVAL 1 DAY AS order_date`). The filter is on the renamed column, so `W024` stays quiet, but the emitted `order_date` can be outside the window.
+A rename, or a function around the column in the filter, counts only when it keeps the value inside the window:
+
+| Counts | Does not count |
+|---|---|
+| A cast, as `CAST(order_at AS DATE)` or `order_at::DATE` | A shift, as `order_at - INTERVAL 1 DAY` or `DATEADD(day, -1, order_at)` |
+| `DATE(order_at)`, `TO_DATE(order_at)`, `TRY_TO_DATE(order_at)`, `toDate(order_at)` | A truncation coarser than the granularity, as `DATE_TRUNC('month', order_at)` at `granularity = "day"` |
+| `TIMESTAMP(order_at)`, `TO_TIMESTAMP(order_at)`, `TO_TIMESTAMP_NTZ(order_at)`, `toDateTime(order_at)` | A truncation to `week`, which does not fit inside a month or a year |
+| A truncation no coarser than the granularity, as `DATE_TRUNC('day', order_at)`, `TIMESTAMP_TRUNC(order_at, DAY)`, `DATETRUNC(day, order_at)` or `toStartOfDay(order_at)` at `granularity = "day"` | Any other function, as `COALESCE(order_at, ...)` or `CONVERT(DATE, order_at)` |
+| `MIN(order_at)` and `MAX(order_at)` | |
+| `LAST_DAY(order_at)`, at `granularity = "month"` or `"year"` only | |
+
+A cast to `DATE`, `DATE()`, `TO_DATE()`, `TRY_TO_DATE()` and `toDate()` truncate to the day, so they do not count at `granularity = "hour"`.
+
+In a truncation, a string is the unit: `TRUNC(day, 'MM')` truncates the column `day` to the month. With two bare words, as `DATE_TRUNC(day, MONTH)`, either one can be the column, so both must be no coarser than the granularity.
+
+```sql
+-- W024 at granularity = "day": the filter keeps one day, but order_date is the first of the month
+SELECT DATE_TRUNC('month', order_at) AS order_date, amount
+FROM raw.orders
+WHERE order_at >= @start_date AND order_at < @end_date
+```
+
+A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRUNC('month', order_date) AS order_date ... WHERE order_date >= @start_date AND order_date < @end_date`, the `WHERE` reads the source column, and the output carries the truncated value. So does a CTE or a subquery that moves the value: a filter counts only above the `SELECT` that moves it. A `UNION` branch counts when it gives the moving term the linked name, as `DATE_TRUNC('month', order_at) AS order_date`, or when a column list names the outputs, as `WITH w(order_date) AS (...)`.
+
+`W024` matches columns by name, not by scope or position, so it can be wrong in both directions:
+
+- It can fire on a correct model. A `SELECT` that moves the value of any column the filter links to counts as moving `time_column`, even when that column does not reach the output. A filter in the same `SELECT` on the moved alias (`QUALIFY order_date >= @start_date`) does not count.
+- It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
+- It does not catch a later `UNION` branch that moves the value under no alias or another alias. The output of a `UNION` takes its column names from the first branch, by position. In `SELECT order_at AS order_date ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, with the window filter on `order_at` in both branches, the second branch emits month starts and `W024` does not fire. The same holds for a `UNION` in a CTE or subquery with no column list ([#3077](https://github.com/rocky-data/rocky/issues/3077)).
+- It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
+- It does not catch a shift on the placeholder side that widens the window, as `order_date >= @start_date - INTERVAL 1 DAY` ([#3065](https://github.com/rocky-data/rocky/issues/3065)).
 
 ## Partition key format
 
