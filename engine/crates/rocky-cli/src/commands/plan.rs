@@ -6341,8 +6341,12 @@ threshold = 0
                 }
             }
         }
+        let mut options = options;
         if options.model.is_some() {
             let models = dir.path().join("models");
+            // `--model` reads the directory `rocky run` reads, not the one next
+            // to the config (#3084), so name the fixture's directory.
+            options.models_dir = Some(models.clone());
             std::fs::create_dir(&models)?;
             std::fs::write(models.join("m.sql"), "-- model: m\nSELECT 1 AS id")?;
             std::fs::write(
