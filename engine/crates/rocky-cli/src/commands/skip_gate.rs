@@ -492,13 +492,18 @@ impl<'a> SkipGate<'a> {
 
     /// Whether the gate could ever skip this model, so a change marker could
     /// matter. `eligible` is clause (B). Beyond it, an `incremental` model
-    /// with no lookback always builds (#2795), and with no timestamp column
-    /// and no rowcount fallback no signal proves a source unchanged.
+    /// with no lookback always builds (#2795). Without the rowcount fallback,
+    /// only an unchanged `MAX(ts)` can prove a source unchanged, so the model
+    /// needs a timestamp column and a strategy where `MAX(ts)` is enough. An
+    /// `incremental` model with a lookback is not one (#3085): see
+    /// [`max_ts_is_sufficient`].
     fn can_skip(&self, model: &rocky_core::models::Model, eligible: bool) -> bool {
+        let strategy = &model.config.strategy;
         eligible
-            && !reads_above_own_watermark(&model.config.strategy)
-            && (strategy_timestamp_column(&model.config.strategy).is_some()
-                || self.cfg.rowcount_fallback)
+            && !reads_above_own_watermark(strategy)
+            && (self.cfg.rowcount_fallback
+                || (strategy_timestamp_column(strategy).is_some()
+                    && max_ts_is_sufficient(strategy)))
     }
 
     /// Clause (G): every upstream of `model` is provably unchanged.
@@ -1816,6 +1821,58 @@ mod tests {
         no_signal.rowcount_fallback = false;
         let gate = SkipGate::new(no_signal, &project);
         assert!(!gate.can_skip(&model, true));
+    }
+
+    /// #3085: an `incremental` model with a lookback needs the rowcount
+    /// fallback to skip, because an unchanged `MAX(ts)` alone proves nothing
+    /// for it. Without the fallback it can never skip. Controls: the same
+    /// model with the fallback on, and a strategy where `MAX(ts)` is enough
+    /// with the fallback off, can both skip.
+    #[test]
+    fn can_skip_needs_the_rowcount_fallback_for_a_lookback_model() {
+        let sql = "SELECT id FROM c.raw.orders";
+        let lookback = "type = \"incremental\"\ntimestamp_column = \"ts\"\nlookback = \"1 day\"\n";
+        let mut no_fallback = rowcount_cfg();
+        no_fallback.rowcount_fallback = false;
+
+        let (project, model) = gate_and_model_with(sql, lookback, "");
+        assert!(!SkipGate::new(no_fallback, &project).can_skip(&model, true));
+        assert!(SkipGate::new(rowcount_cfg(), &project).can_skip(&model, true));
+
+        // Control: a timestamp alone is enough where `MAX(ts)` is sufficient.
+        // No loaded plain strategy has one today (`microbatch` loads as
+        // `time_interval`), so the strategy is set by hand to reach the branch.
+        let mut model = model;
+        model.config.strategy = rocky_core::models::StrategyConfig::Microbatch {
+            timestamp_column: "ts".into(),
+            granularity: rocky_ir::TimeGrain::Hour,
+        };
+        assert!(max_ts_is_sufficient(&model.config.strategy));
+        assert!(SkipGate::new(no_fallback, &project).can_skip(&model, true));
+    }
+
+    /// #3085: `can_skip` agrees with the comparison. With the fallback off,
+    /// a lookback model's raw source never reads as unchanged, even when
+    /// `MAX(ts)` holds, so reading its marker would be wasted.
+    #[test]
+    fn a_lookback_model_without_the_fallback_never_proves_a_source_unchanged() {
+        let sql = "SELECT id FROM c.raw.orders";
+        let lookback = "type = \"incremental\"\ntimestamp_column = \"ts\"\nlookback = \"1 day\"\n";
+        let (project, model) = gate_and_model_with(sql, lookback, "");
+        let mut no_fallback = rowcount_cfg();
+        no_fallback.rowcount_fallback = false;
+        let sig: UpstreamSig = serde_json::from_value(serde_json::json!({
+            "upstream_key": "c.raw.orders",
+            "max_ts": "2026-11-15T12:00:00Z",
+            "row_count": 10,
+        }))
+        .unwrap();
+        let prior = prior_with(std::slice::from_ref(&sig));
+        let gate = SkipGate::new(no_fallback, &project);
+        assert!(!gate.upstream_unchanged(&model, &prior, std::slice::from_ref(&sig)));
+        // Control: the fallback on proves the same reading unchanged.
+        let gate = SkipGate::new(rowcount_cfg(), &project);
+        assert!(gate.upstream_unchanged(&model, &prior, std::slice::from_ref(&sig)));
     }
 
     /// #3073: `evaluate` itself reads no marker for a model that can never
