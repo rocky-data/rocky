@@ -1090,22 +1090,37 @@ fn compute_model_typecheck(
         ));
         // W076: the target warehouses read this SQL differently (#3028).
         if target.reads_sql_ambiguously(&model.sql) {
-            diagnostics.push(
-                Diagnostic::warning(
-                    W076,
-                    model_name,
+            let unruled = target.only_unruled();
+            let (message, suggestion) = if unruled.is_empty() {
+                (
                     format!(
                         "the warehouses model '{model_name}' runs on read its SQL differently, \
                          so Rocky checks it with no warehouse's rules and a check can pass on \
                          SQL one of them runs as something else"
                     ),
-                )
-                .with_suggestion(
                     "Rewrite the SQL without a `/*` inside a comment, a `\\` inside a string, \
                      or an `E'...'` string. Or run the model on one warehouse. \
-                     `rocky compile --deny-warnings W076` makes this an error",
-                ),
-            );
+                     `rocky compile --deny-warnings W076` makes this an error"
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "Rocky has no rules for the target warehouse ({}), so it cannot tell \
+                         how it reads the SQL of model '{model_name}'. Rocky checks it with no \
+                         warehouse's rules and a check can pass on SQL the warehouse runs as \
+                         something else",
+                        unruled.join(", ")
+                    ),
+                    "Rewrite the SQL without a `/*` inside a comment, a `\\` inside a string, \
+                     or an `E'...'` string. Running the model on one warehouse does not help \
+                     while Rocky has no rules for it. \
+                     `rocky compile --deny-warnings W076` makes this an error"
+                        .to_string(),
+                )
+            };
+            diagnostics
+                .push(Diagnostic::warning(W076, model_name, message).with_suggestion(suggestion));
         }
         // E071: set-operation branches with different column counts.
         diagnostics.extend(crate::set_operation::check_set_operation_widths(
@@ -7731,6 +7746,46 @@ mod tests {
         assert_eq!(w076_count(ruled_only, "SELECT 1 AS id FROM t"), 0);
         assert_eq!(w076_count(on(&[D::DuckDb, D::Databricks]), nested), 1);
         assert_eq!(w076_count(on(&[D::Snowflake, D::Trino]), nested), 0);
+    }
+
+    /// #3054: when the only target has no rules, W076 says so and does not
+    /// blame the warehouses or suggest one warehouse.
+    ///
+    /// Mutation that must turn this red: drop the `only_unruled` branch.
+    #[test]
+    fn w076_for_a_target_with_no_rules_names_the_missing_rules() {
+        let target = OperandTarget::Targets {
+            dialects: vec![],
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let project = Project::from_models(vec![make_model(
+            "m",
+            "SELECT 1 AS id /* /* */ -- */ FROM t",
+        )])
+        .unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let result = typecheck_project_for_targets(
+            &graph,
+            &HashMap::new(),
+            &project.models,
+            None,
+            &TargetDialects::uniform(target),
+        );
+        let d = result
+            .diagnostics
+            .iter()
+            .find(|d| &*d.code == "W076")
+            .expect("W076");
+        assert!(
+            d.message
+                .contains("no rules for the target warehouse (clickhouse)")
+        );
+        assert!(!d.message.contains("read its SQL differently"));
+        let hint = d.suggestion.clone().unwrap_or_default();
+        assert!(
+            !hint.contains("Or run the model on one warehouse"),
+            "{hint}"
+        );
     }
 
     /// #3051: Snowflake and Redshift differ only on `E'`, which this SQL never
