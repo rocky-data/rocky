@@ -14283,6 +14283,15 @@ mod tests {
              UNION ALL SELECT id, DATE_TRUNC('month', order_at) FROM b {w}"
         );
         assert!(w024_fires("order_date", &sql), "{sql}");
+        // #3094: the linked name is the qualified column's last part. An
+        // empty name there would stop W024 firing.
+        let wq = "WHERE a.order_date >= @start_date AND a.order_date < @end_date";
+        let wr = "WHERE order_date >= @start_date AND order_date < @end_date";
+        let sql = format!(
+            "SELECT a.order_date FROM a {wq} \
+             UNION ALL SELECT DATE_TRUNC('month', order_date) FROM b {wr}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
         // After `*` the positions are unknown, so the right branch's unnamed
         // moving term takes no name from the left.
         let sql = format!(
