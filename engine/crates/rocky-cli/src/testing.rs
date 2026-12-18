@@ -184,7 +184,7 @@ impl WarehouseAdapter for RecordingWarehouseAdapter {
 /// catalog-bearing warehouse issues a catalog statement *before* the schema
 /// statement, so a guard that lands between the two is observable here and is
 /// not observable on DuckDB.
-struct RecordingDialect;
+pub(crate) struct RecordingDialect;
 
 impl SqlDialect for RecordingDialect {
     fn watermark_hold_back(

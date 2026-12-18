@@ -2670,7 +2670,10 @@ pub fn apply_surrogate_keys(
     Ok(())
 }
 
-fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
+/// Splits a `.sql` model with inline `---toml` frontmatter into its trimmed
+/// frontmatter and SQL, both slices of `content`.
+#[must_use]
+pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     let content = content.trim_start();
 
     // `strip_prefix` / `split_once` return &str slices on char boundaries, so

@@ -93,6 +93,8 @@ struct FaultState {
     /// conditional-write failure its retry would see: a write whose reply was
     /// lost, re-sent by the store client, and refused because it had landed.
     land_then_conflict_nth_put: Option<u64>,
+    /// The `n`-th put never returns and never reaches the inner store.
+    hang_nth_put: Option<u64>,
 }
 
 fn lock(state: &Mutex<FaultState>) -> std::sync::MutexGuard<'_, FaultState> {
@@ -192,6 +194,12 @@ impl FaultHandle {
         lock(&self.0).land_then_conflict_nth_put = Some(n);
     }
 
+    /// Make the `n`-th put (1-based, counted from the store's creation) hang
+    /// without landing, so a test can drop the caller inside that write.
+    pub fn hang_nth_put(&self, n: u64) {
+        lock(&self.0).hang_nth_put = Some(n);
+    }
+
     /// `put_opts` calls observed on paths that do NOT start with `prefix`,
     /// across every write condition. Lets a test count state writes while
     /// ignoring the startup conditional-write probe's throwaway object
@@ -288,6 +296,10 @@ impl ObjectStore for FaultingStore {
         self.check(FaultOp::Put)?;
         let call_number = self.count_of(FaultOp::Put);
         self.record_put(location, &opts.mode)?;
+        let hang = lock(&self.state).hang_nth_put == Some(call_number);
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let (opts, land_then_fail, land_then_conflict) = {
             let guard = lock(&self.state);
             let land_then_fail = guard.land_then_fail_nth_put == Some(call_number);

@@ -1,21 +1,6 @@
 [[columns]]
 name = "user_id"
 type = "Int64"
-nullable = false
-
-[[columns]]
-name = "full_name"
-type = "String"
-nullable = true
-
-[[columns]]
-name = "email"
-type = "String"
-nullable = true
-
-[[columns]]
-name = "country"
-type = "String"
 nullable = true
 
 [[columns]]
@@ -36,12 +21,12 @@ nullable = true
 [[columns]]
 name = "first_event_date"
 type = "Date"
-nullable = false
+nullable = true
 
 [[columns]]
 name = "last_event_date"
 type = "Date"
-nullable = false
+nullable = true
 
 [rules]
 required = ["user_id", "total_events", "first_event_date", "last_event_date"]

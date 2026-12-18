@@ -25,20 +25,24 @@
 //! unknown width is never a mismatch. `UNION BY NAME` matches columns by
 //! name, not position, and is not checked.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashSet;
 
 use sqlparser::ast::{
     Expr, InTarget, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, SetQuantifier,
     Statement, TableFactor, TableWithJoins, Visit, Visitor,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E071, W071};
 
 /// Report every set operation in `sql` whose two sides have different known
 /// column counts.
-pub fn check_set_operation_widths(model_name: &str, sql: &str) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+pub fn check_set_operation_widths(
+    model_name: &str,
+    sql: &str,
+    dialect: ParseDialect,
+) -> Vec<Diagnostic> {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -483,7 +487,7 @@ mod tests {
     use super::*;
 
     fn codes(sql: &str) -> usize {
-        check_set_operation_widths("m", sql).len()
+        check_set_operation_widths("m", sql, ParseDialect::UNTARGETED).len()
     }
 
     #[test]
@@ -608,7 +612,7 @@ mod tests {
     }
 
     fn severities(sql: &str) -> Vec<&'static str> {
-        check_set_operation_widths("m", sql)
+        check_set_operation_widths("m", sql, ParseDialect::UNTARGETED)
             .iter()
             .map(|d| match &*d.code {
                 "E071" => "E071",

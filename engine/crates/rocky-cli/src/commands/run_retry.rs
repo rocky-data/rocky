@@ -209,6 +209,8 @@ pub fn resolve_retry_failed(
                 state_path,
                 cache_ttl_override: None,
             },
+            // `rocky run --retry-failed` refuses an unparseable model alone (#2618).
+            crate::selection::UnparseableModels::Keep,
         )?
     };
     anyhow::ensure!(

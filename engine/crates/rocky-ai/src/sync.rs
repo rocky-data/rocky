@@ -239,13 +239,15 @@ pub fn sync_prompts(
         .as_deref()
         .unwrap_or("No intent specified");
 
-    // Build upstream schema context
+    // Build upstream schema context: the upstream models the SQL reads. A
+    // model listed in `depends_on` whose name the SQL reads as another table
+    // is left out (#2695).
     let mut upstream_context = String::new();
-    if let Some(schema) = compile_result
-        .semantic_graph
-        .model_schema(&model.config.name)
     {
-        for up_name in &schema.upstream {
+        for up_name in compile_result
+            .semantic_graph
+            .read_upstream(&model.config.name)
+        {
             if let Some(cols) = compile_result.type_check.typed_models.get(up_name) {
                 upstream_context.push_str(&format!("\nModel '{up_name}' columns:\n"));
                 for col in cols {
@@ -313,6 +315,80 @@ fn generate_diff(old: &str, new: &str) -> String {
 mod tests {
     use super::*;
     use rocky_compiler::types::{RockyType, TypedColumn};
+
+    /// #2695: model `orders` writes `orders_v2` from `raw.ord_src`; the
+    /// warehouse also has a source table `orders`. `src_reader` reads
+    /// `orders` (the source) and declares the model; `model_reader` reads
+    /// `orders_v2` (the model).
+    fn compile_orders_beside_a_source(
+        dir: &std::path::Path,
+    ) -> rocky_compiler::compile::CompileResult {
+        let write = |name: &str, table: &str, sql: &str, extra: &str| {
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{extra}\n[target]\ncatalog = \"warehouse\"\n\
+                     schema = \"main\"\ntable = \"{table}\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("{name}.sql")), sql).unwrap();
+        };
+        write(
+            "orders",
+            "orders_v2",
+            "SELECT CAST(id AS VARCHAR) AS id FROM raw.ord_src",
+            "",
+        );
+        write(
+            "src_reader",
+            "src_reader",
+            "SELECT id FROM orders",
+            "depends_on = [\"orders\"]",
+        );
+        write(
+            "model_reader",
+            "model_reader",
+            "SELECT id FROM orders_v2",
+            "",
+        );
+        rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: dir.to_path_buf(),
+            source_schemas: std::collections::HashMap::from([(
+                "orders".to_string(),
+                vec![rocky_compiler::types::TypedColumn {
+                    name: "source_id".to_string(),
+                    data_type: rocky_compiler::types::RockyType::Int64,
+                    nullable: false,
+                }],
+            )]),
+            ..Default::default()
+        })
+        .expect("compile")
+    }
+
+    /// #2695: the sync prompt lists the upstream models the SQL reads.
+    /// `src_reader` declares model `orders` but reads the source table
+    /// `orders`, so the model's columns stay out of its prompt.
+    #[test]
+    fn the_sync_prompt_lists_only_the_models_the_sql_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = compile_orders_beside_a_source(dir.path());
+        let prompt = |name: &str| {
+            let model = result.project.model(name).expect("model");
+            sync_prompts(model, &[], &result).0
+        };
+        assert!(
+            !prompt("src_reader").contains("Model 'orders'"),
+            "{}",
+            prompt("src_reader")
+        );
+        assert!(
+            prompt("model_reader").contains("Model 'orders' columns"),
+            "{}",
+            prompt("model_reader")
+        );
+    }
 
     fn make_cols(names_types: &[(&str, RockyType)]) -> Vec<TypedColumn> {
         names_types
@@ -417,6 +493,7 @@ mod tests {
                 resolve_diagnostics: vec![],
                 target_collisions: vec![],
                 unified_dag: None,
+                target_dialects: Default::default(),
             },
             semantic_graph: SemanticGraph::new(IndexMap::new(), vec![]),
             type_check: rocky_compiler::typecheck::TypeCheckResult {

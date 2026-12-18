@@ -29,6 +29,7 @@ import { EstateScreen } from "./estate/EstateScreen";
 import { CatalogScreen } from "./data/CatalogScreen";
 import { QualityScreen } from "./data/QualityScreen";
 import { RunsScreen } from "./data/RunsScreen";
+import { SchedulerScreen } from "./scheduler/SchedulerScreen";
 import { SettingsScreen } from "./settings/SettingsScreen";
 import { GovernorScreen } from "./governor/GovernorScreen";
 import { ReviewScreen } from "./review/ReviewScreen";
@@ -331,6 +332,7 @@ function LaneScreen({
   runs,
   quality,
   settings,
+  scheduler,
 }: {
   lane: Lane;
   estate: ReactNode;
@@ -340,6 +342,7 @@ function LaneScreen({
   runs: ReactNode;
   quality: ReactNode;
   settings: ReactNode;
+  scheduler: ReactNode;
 }) {
   switch (lane) {
     case "estate":
@@ -356,6 +359,8 @@ function LaneScreen({
       return <>{quality}</>;
     case "settings":
       return <>{settings}</>;
+    case "scheduler":
+      return <>{scheduler}</>;
   }
 }
 
@@ -633,6 +638,7 @@ export function App({
   runs,
   quality,
   settings,
+  scheduler,
   fetchMeta = fetchMetaFromEngine,
   fetchWaiting = fetchWaitingFromEngine,
   jobClient = defaultJobClient,
@@ -645,6 +651,7 @@ export function App({
   runs?: ReactNode;
   quality?: ReactNode;
   settings?: ReactNode;
+  scheduler?: ReactNode;
   fetchMeta?: () => Promise<MetaOutput>;
   /** The sidebar's waiting count. Tests hand in a fake. */
   fetchWaiting?: () => Promise<Waiting>;
@@ -761,6 +768,7 @@ export function App({
                 runs={runs ?? <RunsScreen />}
                 quality={quality ?? <QualityScreen />}
                 settings={settings ?? <SettingsScreen />}
+                scheduler={scheduler ?? <SchedulerScreen />}
               />
             )}
           </div>

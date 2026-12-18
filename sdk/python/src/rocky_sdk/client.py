@@ -1007,10 +1007,13 @@ class RockyClient:
                 if plan.plan_id is not None:
                     result = client.apply(plan.plan_id)
 
-            Governance previews (``classification_actions``, ``mask_actions``,
-            ``retention_actions``) are empty on projects without the
-            corresponding config, so an empty list means "not configured", not
-            "nothing to do".
+            Governance previews (``classification_actions``,
+            ``mask_actions``, ``retention_actions``) are always empty from
+            this method. ``rocky plan`` lists them only where ``rocky run``
+            reconciles governance, which needs ``--all`` or ``--models``, and
+            this method passes neither. Run the CLI with ``--all`` or
+            ``--models`` to see them. An empty list does not mean "not
+            configured". ``env`` therefore changes no governance row here.
         """
         args = ["plan"]
         if filter is not None:

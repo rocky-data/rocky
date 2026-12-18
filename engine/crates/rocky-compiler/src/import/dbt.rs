@@ -861,6 +861,7 @@ fn convert_unit_test_given(g: &DbtUnitTestGiven) -> TestFixture {
     TestFixture {
         model_ref: strip_ref_wrapper(&g.input),
         rows: g.rows.clone(),
+        types: Default::default(),
     }
 }
 

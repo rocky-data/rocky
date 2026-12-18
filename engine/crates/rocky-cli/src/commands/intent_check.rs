@@ -95,6 +95,7 @@ pub(crate) async fn run_intent_check(
     model_filter: Option<&str>,
     adapter_type: &str,
     adapter: &dyn WarehouseAdapter,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<IntentCheckOutput> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
@@ -102,6 +103,7 @@ pub(crate) async fn run_intent_check(
     let head = compile::compile(&CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     })
     .context("--intent: the working tree models failed to compile")?;
@@ -110,8 +112,14 @@ pub(crate) async fn run_intent_check(
         "--intent needs at least one compiled model in '{}'",
         models_dir.display()
     );
-    let base =
-        super::ci_diff::extract_base_compile_in(base_ref, models_dir, HashMap::new(), None, None);
+    let base = super::ci_diff::extract_base_compile_in(
+        base_ref,
+        models_dir,
+        HashMap::new(),
+        None,
+        None,
+        target_dialects,
+    );
     let (candidates, base_error) = match &base {
         Ok(base) => (changed_models(base, &head, model_filter), None),
         Err(reason) => (all_head_models(&head, model_filter), Some(reason.clone())),
@@ -358,6 +366,8 @@ fn static_verdict<'a>(
     adapter_type: &str,
     base_error: Option<&str>,
 ) -> Decision<'a> {
+    let parse_dialect =
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter_type);
     let name = &candidate.name;
     let upstream = candidate.upstream_changed.clone();
     let verdict = |verdict, reason, detail: Option<String>| {
@@ -407,7 +417,7 @@ fn static_verdict<'a>(
     for (side, model) in [("base", base), ("head", head)] {
         // The DuckDB driver runs every statement before the last one when it
         // prepares a batch, so a second statement must never reach it.
-        if has_statement_separator(ctas_body(&model.sql)) {
+        if has_statement_separator(ctas_body(&model.sql), parse_dialect) {
             return verdict(
                 IntentVerdict::Unverified,
                 IntentCheckReason::BuildFailed,
@@ -416,7 +426,7 @@ fn static_verdict<'a>(
         }
     }
     for (side, model) in [("base", base), ("head", head)] {
-        if rocky_sql::determinism::contains_volatile_builtin(&model.sql) {
+        if rocky_sql::determinism::contains_volatile_builtin(&model.sql, parse_dialect) {
             return verdict(
                 IntentVerdict::Unverified,
                 IntentCheckReason::Nondeterministic,
@@ -426,7 +436,7 @@ fn static_verdict<'a>(
                 )),
             );
         }
-        if rocky_sql::determinism::contains_unordered_limit(&model.sql) {
+        if rocky_sql::determinism::contains_unordered_limit(&model.sql, parse_dialect) {
             return verdict(
                 IntentVerdict::Unverified,
                 IntentCheckReason::Nondeterministic,
@@ -470,10 +480,10 @@ fn ctas_body(sql: &str) -> &str {
 
 /// `true` when `sql` has a `;` outside string literals, quoted identifiers
 /// and comments.
-fn has_statement_separator(sql: &str) -> bool {
+fn has_statement_separator(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> bool {
     // Two independent guards. The parser counts statements where it can read
     // the SQL. The lexical scan covers DuckDB syntax the parser refuses.
-    if rocky_sql::parser::parse_sql(sql).is_ok_and(|stmts| stmts.len() > 1) {
+    if rocky_sql::parser::parse_sql_with(sql, dialect).is_ok_and(|stmts| stmts.len() > 1) {
         return true;
     }
     let chars: Vec<char> = sql.chars().collect();
@@ -1057,7 +1067,10 @@ mod tests {
         // `USING SAMPLE` calls no listed builtin, so only the probes see it.
         let adapter = seeded().await;
         let sql = "SELECT x FROM range(100000) AS r(x) USING SAMPLE 10 ROWS";
-        assert!(!rocky_sql::determinism::contains_volatile_builtin(sql));
+        assert!(!rocky_sql::determinism::contains_volatile_builtin(
+            sql,
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
         let v = check_one(&adapter, "duckdb", candidate(sql, sql)).await;
         assert_eq!(v.verdict, IntentVerdict::Unverified, "{v:?}");
         assert_eq!(v.reason, Some(IntentCheckReason::Nondeterministic));
@@ -1108,6 +1121,28 @@ mod tests {
             "the guard, not a failed build, must refuse it: {v:?}"
         );
         assert_eq!(v.rows_base, None, "no build may run");
+        adapter
+            .execute_query("SELECT count(*) FROM t")
+            .await
+            .expect("the table must survive");
+    }
+
+    /// DuckDB nests comments, so the quote below is inside a comment and the
+    /// `;` ends a statement. Read without nesting, the quote hides the `;`.
+    /// Mutation that must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `has_statement_separator` in `static_verdict`.
+    #[tokio::test]
+    async fn a_nested_comment_does_not_hide_a_second_statement() {
+        let adapter = seeded().await;
+        let head = "SELECT id FROM t /* /* */ ' */ ; DROP TABLE t --'";
+        let v = check_one(&adapter, "duckdb", candidate("SELECT id FROM t", head)).await;
+        assert_eq!(v.reason, Some(IntentCheckReason::BuildFailed), "{v:?}");
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("more than one statement")),
+            "the guard, not a failed build, must refuse it: {v:?}"
+        );
         adapter
             .execute_query("SELECT count(*) FROM t")
             .await
@@ -1181,11 +1216,26 @@ mod tests {
 
     #[test]
     fn statement_separator_scan_reads_dollar_quotes() {
-        assert!(has_statement_separator("SELECT $$ ' $$; SELECT 1"));
-        assert!(has_statement_separator("SELECT $q$ ; $q$ AS a; SELECT 1"));
-        assert!(!has_statement_separator("SELECT $q$ ; ' $q$ AS a"));
-        assert!(!has_statement_separator("SELECT $1 AS a"));
-        assert!(!has_statement_separator("SELECT ';' AS a -- ;"));
+        assert!(has_statement_separator(
+            "SELECT $$ ' $$; SELECT 1",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(has_statement_separator(
+            "SELECT $q$ ; $q$ AS a; SELECT 1",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            "SELECT $q$ ; ' $q$ AS a",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            "SELECT $1 AS a",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            "SELECT ';' AS a -- ;",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
     }
 
     #[tokio::test]
@@ -1272,10 +1322,22 @@ mod tests {
 
     #[test]
     fn statement_separator_ignores_literals_and_comments() {
-        assert!(has_statement_separator("SELECT 1; DROP TABLE t"));
-        assert!(!has_statement_separator("SELECT ';' AS s -- a; b\n FROM t"));
-        assert!(!has_statement_separator("SELECT \"a;b\" FROM t /* ; */"));
-        assert!(!has_statement_separator(ctas_body("SELECT 1;\n")));
+        assert!(has_statement_separator(
+            "SELECT 1; DROP TABLE t",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            "SELECT ';' AS s -- a; b\n FROM t",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            "SELECT \"a;b\" FROM t /* ; */",
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
+        assert!(!has_statement_separator(
+            ctas_body("SELECT 1;\n"),
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
@@ -1310,5 +1372,32 @@ mod tests {
                 .unwrap_or("")
                 .contains("not a proof")
         );
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile either side with default
+    /// dialects in `run_intent_check`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_intent_check_reads_as_the_warehouse_does() {
+        let fx = committed_fixture();
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        let output = super::run_intent_check(
+            crate::output::PlanIntent::Refactor,
+            "HEAD",
+            &fx.models,
+            None,
+            "duckdb",
+            &adapter,
+            &fx.dialects(),
+        )
+        .await;
+        let output = format!("{:?}", output.expect("the working tree compiles"));
+        assert!(!output.contains("did not compile"), "{output}");
     }
 }

@@ -92,7 +92,7 @@ This sets `core.hooksPath` to `.git-hooks/`. The pre-commit hook runs `just code
 ## Key invariants
 
 - **Never** commit a Rust `*Output` change without the regenerated bindings — `codegen-drift.yml` will fail the PR.
-- **Never** include `Co-Authored-By` trailers in commit messages. Use conventional commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`), scoped by crate or subproject.
+- **Never** include `Co-Authored-By` trailers in commit messages (the squash merge adds a `Co-authored-by:` line for each outside contributor). Use conventional commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`), scoped by crate or subproject.
 - **Every PR that touches `engine/`** needs an `engine/CHANGELOG.md` entry under `[Unreleased]`, or a PR-body line `Changelog: none - <reason of 10+ characters>`. `changelog-gate.yml` fails the PR otherwise.
 - **Never** `format!()` untrusted input into SQL — use `rocky-sql/validation.rs` to validate identifiers first.
 - **Never** hand-edit files under `*/types_generated/` or `*/types/generated/` except the curated `__init__.py` / `index.ts` barrels (those are protected by `git checkout` in the codegen recipes).

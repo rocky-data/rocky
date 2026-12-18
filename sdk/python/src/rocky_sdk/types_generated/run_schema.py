@@ -1640,7 +1640,7 @@ class RunOutput(BaseModel):
     metrics: MetricsSnapshot | None = None
     model_decisions: list[ModelDecisionOutput] | None = None
     """
-    Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Populated only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and omitted) for a default run, which stays byte-identical.
+    Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Recorded by the `--skip-unchanged` gate, by `[reuse]` and by the column-level skip (`[reuse] column_level`, on by default). Omitted when empty.
     """
     model_statuses: list[ModelRunStatusOutput] | None = None
     """

@@ -39,20 +39,24 @@
 //! - Spark's `spark.sql.groupByOrdinal = false` reads `GROUP BY 3` as the
 //!   constant 3. It is `true` by default, and Rocky does not model it.
 
+use rocky_sql::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     self, Expr, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
     TableWithJoins, Visit, Visitor,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E065, E066, E067};
 use crate::group_by::immediate_subqueries;
 
 /// Check every query scope in `sql` for `E065`, `E066` and `E067`.
-pub(crate) fn check_clause_placement(model_name: &str, sql: &str) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+pub(crate) fn check_clause_placement(
+    model_name: &str,
+    sql: &str,
+    dialect: ParseDialect,
+) -> Vec<Diagnostic> {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -313,7 +317,7 @@ mod tests {
     use super::*;
 
     fn codes(sql: &str) -> Vec<String> {
-        check_clause_placement("m", sql)
+        check_clause_placement("m", sql, ParseDialect::UNTARGETED)
             .into_iter()
             .map(|d| d.code.to_string())
             .collect()

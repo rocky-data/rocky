@@ -596,10 +596,14 @@ fn physical_reader_edges(compiled: &CompileResult, reading: &TwoPartReading) -> 
         .models
         .iter()
         .filter_map(|m| {
-            if !rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql) {
+            let dialect = compiled
+                .project
+                .target_dialects
+                .parse_dialect(&m.config.name);
+            if !rocky_sql::lineage_complete::lineage_is_provably_complete(&m.sql, dialect) {
                 return None;
             }
-            let lineage = rocky_sql::lineage::extract_lineage(&m.sql).ok()?;
+            let lineage = rocky_sql::lineage::extract_lineage_with(&m.sql, dialect).ok()?;
             let mut firm: Vec<String> = Vec::new();
             let mut catalog_table: Vec<String> = Vec::new();
             for read in lineage.source_tables {

@@ -79,7 +79,7 @@ const STATUS = {
 const SCHEDULE: ScheduleStatusOutput = {
   now: "2026-11-08T12:00:00Z",
   timezone: "UTC",
-  counts: { config_errors: 0, enabled: 1, in_flight: 0, overdue: 0, scheduled: 2, throttled: 0 },
+  counts: { config_errors: 0, enabled: 1, in_flight: 0, paused: 0, overdue: 0, scheduled: 2, throttled: 0 },
   tick_lock: { state: "free" } as ScheduleStatusOutput["tick_lock"],
   pipelines: [
     {
@@ -88,6 +88,7 @@ const SCHEDULE: ScheduleStatusOutput = {
       catchup: "latest",
       consecutive_failures: 0,
       enabled: true,
+      paused: false,
       cron: "0 2 * * *",
       latest_start: {
         state: "known",
@@ -103,6 +104,7 @@ const SCHEDULE: ScheduleStatusOutput = {
       catchup: "latest",
       consecutive_failures: 0,
       enabled: true,
+      paused: false,
     },
   ],
 };

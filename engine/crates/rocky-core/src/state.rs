@@ -1296,6 +1296,30 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   `None`, which means "not recorded". Guarded by
 ///   `test_pre_delivery_timing_model_execution_forward_deserializes_to_none`
 ///   and `test_pre_queued_ms_run_record_forward_deserializes_to_none`.
+///
+/// - **[`RunRecord::model_decisions`]** (#2759, at v36). The skip, build and
+///   reuse decisions a run reached. Only history readers report it
+///   (`rocky history`, `GET /api/v1/runs`, the UI); no gate or write decision
+///   reads it, so a binary that ignores it acts the same. It is a run-level
+///   list, apart from `models_executed`, which the skip gate reads as its
+///   baseline. It is omitted when empty, so a row without it is
+///   byte-identical to an older row. A row from an older binary reads back
+///   empty, which means "not recorded", never "nothing was skipped". Every
+///   value is a plain string, so a newer code never fails the decode of a row.
+///   **A change that makes a gate read it MUST bump.** Guarded by
+///   `test_pre_model_decisions_run_record_forward_deserializes_empty` and
+///   `test_model_decisions_round_trip_keeps_an_unknown_code`.
+///
+/// - **[`UpstreamSig::change_marker`]** (#2895, at v36). The upstream's
+///   per-table change marker, read by the `--skip-unchanged` gate as a veto
+///   only: it can turn a skip into a build, never a build into a skip. A
+///   binary that ignores it decides on `MAX(ts)` and `COUNT(*)` exactly as
+///   before, so it loses only the extra rebuild, never safety. It is omitted
+///   when `None`, so a row without it is byte-identical to an older row. A
+///   row from an older binary reads back `None`. The gate then rebuilds once
+///   if the adapter now has a marker, because there is no baseline to
+///   compare. Guarded by
+///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
 const CURRENT_SCHEMA_VERSION: u32 = 36;
 
 /// Errors from the embedded redb state store.
@@ -3176,6 +3200,18 @@ pub struct UpstreamSig {
     /// the rowcount fallback is enabled. `None` otherwise.
     #[serde(default)]
     pub row_count: Option<u64>,
+    /// The adapter's opaque per-table change marker
+    /// ([`crate::traits::WarehouseAdapter::skip_gate_change_marker`]) for the
+    /// upstream, compared only for equality. The skip gate uses it as a veto:
+    /// a marker that moved, or one present on only one side, means changed.
+    /// An equal marker alone never proves the upstream unchanged. `None` when
+    /// the adapter has no marker, the probe failed, or the upstream name is
+    /// not `catalog.schema.table` with plain parts (on BigQuery, a
+    /// backtick-quoted GCP project ID is accepted as the catalog; Snowflake
+    /// and DuckDB also accept `schema.table`). Omitted when `None`, so a record
+    /// without it is byte-identical to an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_marker: Option<String>,
 
     // --- Consumer-side column baseline (schema v13) ----------------------
     /// The per-column content hashes this downstream **consumed** from this
@@ -4019,6 +4055,23 @@ impl RunTestRecord {
     }
 }
 
+/// One skip, build or reuse decision a run reached for a model.
+///
+/// Reporting-only. Every value is a string, not an enum: a row written by a
+/// newer binary with a new code must still decode on this one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelDecisionRecord {
+    /// The model's name.
+    pub model_name: String,
+    /// `build`, `skip` or `reused`.
+    pub decision: String,
+    /// Stable token naming why, such as `logic_changed`.
+    pub reason_code: String,
+    /// The prior run whose bytes a `reused` model points to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
+}
+
 /// A complete pipeline run record.
 ///
 /// # Governance audit trail (schema v6)
@@ -4280,6 +4333,17 @@ pub struct RunRecord {
     /// `ledger_record_serialization_pinned` golden stays byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<RunHold>,
+
+    /// The skip, build and reuse decisions this run reached, at most one per
+    /// model. A model held by a source-volume refusal has none. A failed
+    /// `time_interval` or content-addressed model has none either, but a
+    /// failed plain model keeps the `build` recorded before it ran.
+    /// Empty when the run recorded none, and on records from before the field
+    /// (#2759). Empty never means that nothing was skipped. Apart from
+    /// [`Self::models_executed`]: the skip gate reads that list as its
+    /// baseline, and a skipped model did not execute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_decisions: Vec<ModelDecisionRecord>,
 }
 
 /// What kind of governance hold stopped a run.
@@ -8448,6 +8512,20 @@ impl StateStore {
         Ok(())
     }
 
+    /// Test-only: write a byte blob under a `schedule_state` key that is not
+    /// valid cursor JSON, so [`Self::get_schedule_state`] fails for that
+    /// pipeline.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_corrupt_schedule_state_row(&self, pipeline: &str) -> Result<(), StateError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(SCHEDULE_STATE)?;
+            table.insert(pipeline, b"{not valid cursor json".as_slice())?;
+        }
+        self.commit_write(txn)?;
+        Ok(())
+    }
+
     /// Test-only: write a byte blob under an `input_provenance` key that is
     /// not valid `ProvenanceRecord` JSON, so [`Self::get_provenance`] fails
     /// for that model.
@@ -12057,6 +12135,7 @@ pub fn run_with_output_versions(
 ) -> RunRecord {
     let now = chrono::Utc::now();
     RunRecord {
+        model_decisions: Vec::new(),
         run_id: run_id.to_string(),
         started_at: now,
         finished_at: now,
@@ -13524,6 +13603,7 @@ mod tests {
     /// field doesn't churn every existing test in this file.
     fn minimal_run_record(run_id: &str, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
             finished_at: Utc::now(),
@@ -15668,6 +15748,36 @@ mod tests {
         assert_eq!(back.late_by_seconds(), Some(2));
     }
 
+    /// A record from before #2759 reads back with no decisions, and a record
+    /// with none adds no key.
+    #[test]
+    fn test_pre_model_decisions_run_record_forward_deserializes_empty() {
+        let value = serde_json::to_value(minimal_run_record("run-pre-decisions", vec![]))
+            .expect("serialize run record");
+        assert!(
+            !value.as_object().unwrap().contains_key("model_decisions"),
+            "an empty list adds no key"
+        );
+        let record: RunRecord = serde_json::from_value(value)
+            .expect("a pre-model_decisions RunRecord must forward-deserialize");
+        assert!(record.model_decisions.is_empty());
+    }
+
+    /// A code this binary has never heard of must not fail the decode: every
+    /// history reader decodes every row it returns, and one bad row fails all.
+    #[test]
+    fn test_model_decisions_round_trip_keeps_an_unknown_code() {
+        let mut run = minimal_run_record("run-decisions", vec![]);
+        run.model_decisions = vec![ModelDecisionRecord {
+            model_name: "orders".to_string(),
+            decision: "a_later_decision".to_string(),
+            reason_code: "a_later_code".to_string(),
+            reused_from_run_id: None,
+        }];
+        let round: RunRecord = serde_json::from_slice(&serde_json::to_vec(&run).unwrap()).unwrap();
+        assert_eq!(round.model_decisions, run.model_decisions);
+    }
+
     /// A `RunRecord` written before `queued_ms` existed reads with it `None`;
     /// `None` is omitted on write, and a value round-trips.
     #[test]
@@ -15991,6 +16101,7 @@ mod tests {
             upstream_key: "cat.sch.orders".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![ColumnHash {
                 column: "id".to_string(),
                 hash: "col-hash".to_string(),
@@ -15999,6 +16110,26 @@ mod tests {
         let json = serde_json::to_string(&v13).unwrap();
         let back: UpstreamSig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, v13);
+    }
+
+    /// An `UpstreamSig` written before `change_marker` existed reads back
+    /// `None`, and a `None` marker is not written, so such a row stays
+    /// byte-identical. A present marker round-trips.
+    #[test]
+    fn test_pre_change_marker_upstream_sig_forward_deserializes_to_none() {
+        let old_blob = br#"{"upstream_key":"cat.sch.orders","max_ts":null,"row_count":42}"#;
+        let sig: UpstreamSig = serde_json::from_slice(old_blob).unwrap();
+        assert_eq!(sig.change_marker, None);
+        let json = serde_json::to_string(&sig).unwrap();
+        assert!(!json.contains("change_marker"), "{json}");
+
+        let with_marker = UpstreamSig {
+            change_marker: Some("2026-12-07T10:00:00Z|3|4096".to_string()),
+            ..sig
+        };
+        let json = serde_json::to_string(&with_marker).unwrap();
+        let back: UpstreamSig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, with_marker);
     }
 
     /// A v11 `ModelExecution` blob (carrying the triple) must back-read on a

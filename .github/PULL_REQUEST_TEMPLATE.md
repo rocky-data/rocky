@@ -33,7 +33,7 @@ If this is your first pull request from a fork, CI waits for a maintainer to app
 ## Checklist
 
 - [ ] Commit messages follow [conventional commits](https://www.conventionalcommits.org/), scoped by subproject when relevant (e.g. `feat(engine/rocky-databricks): ...`, `fix(dagster): ...`)
-- [ ] No `Co-Authored-By` trailers
+- [ ] No `Co-Authored-By` trailers (the squash merge credits outside contributors)
 - [ ] If this is a CLI JSON schema or DSL syntax change, all consumers (`sdk/python/`, `integrations/dagster/`, `engine/ui/`, `editors/vscode/`) are updated in this same PR
 
 ### Engine (`engine/`)

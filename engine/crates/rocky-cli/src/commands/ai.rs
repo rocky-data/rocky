@@ -10,6 +10,7 @@ use rocky_ai::residency::AiResidency;
 use rocky_ai::sidecar::{SidecarMaterialization, SidecarTarget, write_model_files};
 use rocky_ai::usage::UsageRecorder;
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
+use rocky_compiler::operand_check::TargetDialects;
 use rocky_compiler::types::TypedColumn;
 use rocky_core::redacted::RedactedString;
 
@@ -306,6 +307,7 @@ pub async fn run_ai(
     // c.s.shared` could therefore report a clean compile-verify while writing
     // a model that duplicates an existing model's physical target (#1302).
     // `generate_model` falls back to the same default when this is `None`.
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let result = generate::generate_model(
         intent,
         &model_schemas,
@@ -314,6 +316,7 @@ pub async fn run_ai(
         &client,
         3,
         generate::Verification {
+            target_dialects: Some(&target_dialects),
             context: validation_context.as_ref(),
             target: parsed_target_override.as_ref(),
             materialization: Some(&parsed_materialization),
@@ -479,6 +482,18 @@ async fn run_ai_sync_with(
     }
 
     if output_json {
+        let applied = if apply {
+            apply_ai_sync_proposals(
+                &proposals,
+                &result,
+                &diffs,
+                &mut snapshot,
+                &snapshot_path,
+                false,
+            )?
+        } else {
+            Vec::new()
+        };
         let typed_proposals: Vec<AiSyncProposal> = proposals
             .iter()
             .zip(&diffs)
@@ -493,6 +508,7 @@ async fn run_ai_sync_with(
                     .iter()
                     .map(|c| c.details.clone())
                     .collect(),
+                applied: applied.contains(&p.model),
             })
             .collect();
         let output = AiSyncOutput {
@@ -530,48 +546,14 @@ async fn run_ai_sync_with(
         }
 
         if apply {
-            for proposal in &proposals {
-                if let Some(model) = result.project.model(&proposal.model) {
-                    // Validate the LLM-proposed source through the same
-                    // parse + typecheck path used to compile-verify generated
-                    // models BEFORE writing it. An unvalidated proposal that
-                    // does not parse or typecheck must never land on disk.
-                    let format = proposed_source_format(&model.file_path);
-                    // `None` everywhere: this validates the proposed SQL in
-                    // isolation, under a synthetic name, target and
-                    // `full_refresh` strategy — NOT under the existing
-                    // model's own config. That is weaker than it looks: a
-                    // proposal that drops the partition column of a
-                    // `time_interval` model passes here and fails the next
-                    // real compile. Pre-existing, and out of scope for #1302,
-                    // which is about `rocky ai`; tracked separately.
-                    if let Err(diagnostics) = rocky_ai::generate::validate_proposed_source(
-                        &proposal.proposed_source,
-                        format,
-                        None,
-                        None,
-                        None,
-                    ) {
-                        anyhow::bail!(
-                            "refusing to apply proposal for model '{}': the proposed source \
-                             does not compile.\n{}",
-                            proposal.model,
-                            diagnostics
-                        );
-                    }
-                    std::fs::write(&model.file_path, &proposal.proposed_source)?;
-                    println!("Updated: {}", model.file_path.display());
-                    // The model is now synced against today's upstreams:
-                    // advance its baseline. Saved per model so a later
-                    // refusal in this loop keeps the ones already written.
-                    if let Some(diff) = diffs.iter().find(|d| d.model == proposal.model) {
-                        snapshot
-                            .models
-                            .insert(proposal.model.clone(), diff.current.clone());
-                        save_ai_sync_snapshot(&snapshot_path, &snapshot)?;
-                    }
-                }
-            }
+            apply_ai_sync_proposals(
+                &proposals,
+                &result,
+                &diffs,
+                &mut snapshot,
+                &snapshot_path,
+                true,
+            )?;
         } else if !proposals.is_empty() {
             println!(
                 "Run with --apply to update models. A model's upstream baseline advances \
@@ -581,6 +563,76 @@ async fn run_ai_sync_with(
     }
 
     Ok(())
+}
+
+/// Write each validated proposal to its model file and advance that model's
+/// upstream baseline. Returns the names of the models written, in order.
+///
+/// Runs the same in text and JSON mode (#2881). `print` controls only the
+/// `Updated: <path>` lines, which would corrupt JSON on stdout.
+fn apply_ai_sync_proposals(
+    proposals: &[rocky_ai::sync::SyncProposal],
+    result: &CompileResult,
+    diffs: &[UpstreamDiff],
+    snapshot: &mut AiSyncSnapshot,
+    snapshot_path: &Path,
+    print: bool,
+) -> Result<Vec<String>> {
+    let mut applied = Vec::new();
+    for proposal in proposals {
+        if let Some(model) = result.project.model(&proposal.model) {
+            // Validate the LLM-proposed source through the same
+            // parse + typecheck path used to compile-verify generated
+            // models BEFORE writing it. An unvalidated proposal that
+            // does not parse or typecheck must never land on disk.
+            let format = proposed_source_format(&model.file_path);
+            // `None` everywhere: this validates the proposed SQL in
+            // isolation, under a synthetic name, target and
+            // `full_refresh` strategy — NOT under the existing
+            // model's own config. That is weaker than it looks: a
+            // proposal that drops the partition column of a
+            // `time_interval` model passes here and fails the next
+            // real compile. Pre-existing, and out of scope for #1302,
+            // which is about `rocky ai`; tracked separately.
+            if let Err(diagnostics) = rocky_ai::generate::validate_proposed_source(
+                &proposal.proposed_source,
+                format,
+                None,
+                None,
+                None,
+                // Read as this model's warehouse reads it (#3009).
+                &TargetDialects::uniform(
+                    result
+                        .project
+                        .target_dialects
+                        .for_model(&proposal.model)
+                        .clone(),
+                ),
+            ) {
+                anyhow::bail!(
+                    "refusing to apply proposal for model '{}': the proposed source \
+                     does not compile.\n{}",
+                    proposal.model,
+                    diagnostics
+                );
+            }
+            std::fs::write(&model.file_path, &proposal.proposed_source)?;
+            if print {
+                println!("Updated: {}", model.file_path.display());
+            }
+            applied.push(proposal.model.clone());
+            // The model is now synced against today's upstreams:
+            // advance its baseline. Saved per model so a later
+            // refusal in this loop keeps the ones already written.
+            if let Some(diff) = diffs.iter().find(|d| d.model == proposal.model) {
+                snapshot
+                    .models
+                    .insert(proposal.model.clone(), diff.current.clone());
+                save_ai_sync_snapshot(snapshot_path, snapshot)?;
+            }
+        }
+    }
+    Ok(applied)
 }
 
 /// Stored upstream schemas `rocky ai-sync` diffs against, per synced model.
@@ -666,23 +718,22 @@ struct UpstreamDiff {
 
 /// The typed schemas of `model`'s direct upstreams in this compile. An
 /// upstream with no known schema (e.g. a cold source-schema cache) is left
-/// out rather than recorded as empty.
+/// out rather than recorded as empty, and so is a declared upstream whose
+/// name the model's SQL reads as another table (#2695).
 fn current_upstream_schemas(
     result: &CompileResult,
     model: &str,
 ) -> std::collections::BTreeMap<String, Vec<TypedColumn>> {
-    let Some(schema) = result.semantic_graph.model_schema(model) else {
-        return std::collections::BTreeMap::new();
-    };
-    schema
-        .upstream
-        .iter()
+    result
+        .semantic_graph
+        .read_upstream(model)
+        .into_iter()
         .filter_map(|up| {
             result
                 .type_check
                 .typed_models
                 .get(up)
-                .map(|cols| (up.clone(), cols.clone()))
+                .map(|cols| (up.to_string(), cols.clone()))
         })
         .collect()
 }
@@ -1050,8 +1101,14 @@ mod tests {
         let format = proposed_source_format(&model_path);
 
         // Mirror the apply gate: validate first, only write on success.
-        let validation =
-            rocky_ai::generate::validate_proposed_source(bad_proposal, format, None, None, None);
+        let validation = rocky_ai::generate::validate_proposed_source(
+            bad_proposal,
+            format,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(validation.is_err(), "bad proposal must fail validation");
 
         // The gate bails before writing — confirm the file is unchanged.
@@ -1135,6 +1192,101 @@ mod tests {
             "a refused ai-sync must not write its baseline"
         );
         server.verify().await;
+    }
+
+    /// Run `ai-sync` in JSON mode against a mocked LLM that proposes
+    /// `SELECT id, name FROM stg` for `report`.
+    async fn ai_sync_json(dir: &Path, apply: bool) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content": [{"type": "text", "text": "```sql\nSELECT id, name FROM stg\n```"}],
+                    "model": "test-model",
+                    "usage": {"input_tokens": 3, "output_tokens": 5},
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let models = ai_sync_project(dir, "SELECT 1 AS id, 'a' AS name");
+        let setup = residency_setup(dir, "us", "", server.uri());
+        run_ai_sync_with(
+            &setup,
+            &dir.join("state.redb"),
+            models.to_str().unwrap(),
+            apply,
+            None,
+            false,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+    }
+
+    /// #2881: `--apply` with `--output json` writes the proposal, as the
+    /// text mode does. It used to print the proposals and write nothing.
+    #[tokio::test]
+    async fn ai_sync_apply_writes_in_json_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        ai_sync_json(tmp.path(), true).await;
+        let written = std::fs::read_to_string(tmp.path().join("models/report.sql")).unwrap();
+        assert_eq!(written.trim(), "SELECT id, name FROM stg");
+    }
+
+    /// Without `--apply`, JSON mode leaves the model file as it was.
+    #[tokio::test]
+    async fn ai_sync_json_without_apply_writes_no_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        ai_sync_json(tmp.path(), false).await;
+        let source = std::fs::read_to_string(tmp.path().join("models/report.sql")).unwrap();
+        assert_eq!(source, "SELECT id FROM stg");
+    }
+
+    /// The helper both modes share reports each written model, writes its
+    /// file and advances its baseline past the first-run one.
+    #[test]
+    fn apply_ai_sync_proposals_writes_reports_and_advances_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let result = ai_sync_compile(tmp.path());
+        let diff = upstream_diff(&AiSyncSnapshot::default(), &result, "report");
+        let snapshot_path = ai_sync_snapshot_path(&tmp.path().join("state.redb"));
+        let mut snapshot = AiSyncSnapshot::default();
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        let applied = apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[diff],
+            &mut snapshot,
+            &snapshot_path,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(applied, vec!["report".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            "SELECT id, name FROM stg"
+        );
+        let saved = load_ai_sync_snapshot(&snapshot_path)
+            .unwrap()
+            .expect("saved");
+        assert!(
+            saved.models["report"].contains_key("stg"),
+            "{:?}",
+            saved.models
+        );
     }
 
     #[test]

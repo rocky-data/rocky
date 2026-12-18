@@ -14,12 +14,17 @@ import {
   type JobClient,
 } from "../operator";
 import { describeFinding } from "./findings";
+import { Readers, lineageResultOf, newlyBroken, readersCommand } from "./Readers";
+import type { LineageDiffOutput } from "@rocky-types/lineage_diff";
 
 /** The base ref the diff compares with when the reader types none. */
 export const DEFAULT_BASE = "main";
 
 /** What the diff job is called on its tray card. */
 export const DIFF_JOB_LABEL = "Compare with base";
+
+/** What the lineage-diff job is called on its tray card. */
+export const READERS_JOB_LABEL = "Trace column readers";
 
 /**
  * The terminal command that gives the same report: the flags the diff job
@@ -112,18 +117,34 @@ function headWords(diff: CiDiffOutput): string {
  * The diff compares the project's last commit with a base ref. It does not
  * read this change's plan, so the page prints both refs and says so.
  *
- * Who reads each changed column (`consumer_impact`) is not shown: no route
- * returns `lineage-diff` yet (#2858).
+ * Who reads each changed column is a second job, `rocky lineage-diff`, run on
+ * its own click after the diff. The two share one slot on the server, so
+ * neither starts while the other runs.
  */
 export function ImpactTab({ jobs = defaultJobClient }: { jobs?: JobClient }) {
   const access = useWriteAccess();
   const diff = useJob("diff", jobs, undefined, { label: DIFF_JOB_LABEL });
   const sentBase = typeof diff.body?.base === "string" ? diff.body.base : null;
   const [base, setBase] = useState(sentBase ?? DEFAULT_BASE);
-  const busy = jobBusy(diff.view);
+  const trace = useJob("lineage_diff", jobs, undefined, { label: READERS_JOB_LABEL });
+  const diffBusy = jobBusy(diff.view);
+  const traceBusy = jobBusy(trace.view);
+  const busy = diffBusy || traceBusy;
   const succeeded = diff.view.kind === "done" && diff.view.job.state === "succeeded" ? diff.view.job : null;
   const result = succeeded === null ? null : diffResultOf(succeeded);
   const trimmed = base.trim();
+  const traced = trace.view.kind === "done" && trace.view.job.state === "succeeded" ? trace.view.job : null;
+  const report = traced === null ? null : lineageResultOf(traced);
+  // A report from before this diff, or from another base, is not its readers.
+  const current =
+    report !== null &&
+    result !== null &&
+    succeeded !== null &&
+    traced !== null &&
+    Date.parse(traced.submitted_at) >= Date.parse(succeeded.submitted_at) &&
+    report.base_ref === result.base_ref &&
+    (report.base_commit ?? null) === (result.base_commit ?? null);
+  const stale = report !== null && result !== null && !current;
 
   return (
     <div className="space-y-4">
@@ -138,6 +159,8 @@ export function ImpactTab({ jobs = defaultJobClient }: { jobs?: JobClient }) {
           <div className="space-y-2">
             <p className="text-xs text-muted">This page is read-only. Run the diff in a terminal:</p>
             <CommandBlock command={diffCommand(trimmed)} />
+            <p className="text-xs text-muted">To see who reads each changed column:</p>
+            <CommandBlock command={readersCommand(trimmed)} />
           </div>
         ) : (
           <div className="flex flex-wrap items-end gap-3">
@@ -153,8 +176,10 @@ export function ImpactTab({ jobs = defaultJobClient }: { jobs?: JobClient }) {
             </label>
             <WriteButton
               label={DIFF_JOB_LABEL}
-              busy={busy}
-              disabledReason={trimmed === "" ? "Type a base ref." : undefined}
+              busy={diffBusy}
+              disabledReason={
+                trimmed === "" ? "Type a base ref." : traceBusy ? "Wait for the reader trace to end." : undefined
+              }
               onClick={() => diff.start({ base: trimmed, semantic: true })}
             />
           </div>
@@ -167,7 +192,34 @@ export function ImpactTab({ jobs = defaultJobClient }: { jobs?: JobClient }) {
         )}
       </section>
 
-      {result !== null && <DiffReport diff={result} />}
+      {result !== null && <DiffReport diff={result} readers={current ? report : null} />}
+
+      {result !== null && (
+        <section aria-label="Trace readers" className="space-y-3 rounded-lg border border-line bg-surface p-5">
+          <p className="text-sm text-ink-2">
+            Find the models that read each changed column, against the same base. This runs a second job.
+          </p>
+          <WriteButton
+            label={READERS_JOB_LABEL}
+            busy={traceBusy}
+            disabledReason={diffBusy ? "Wait for the diff to end." : undefined}
+            onClick={() => trace.start({ base: result.base_ref })}
+          />
+          <JobLine label={READERS_JOB_LABEL} view={trace.view} cancel={trace.cancel} />
+          {traced !== null && report === null && (
+            <p role="alert" className="text-xs text-fail-ink">
+              The trace job ended without a report the page can read.
+            </p>
+          )}
+          {stale && (
+            <p className="text-xs text-warn-ink">
+              The last reader trace is from an earlier run or another base, so it is not shown. Run it again.
+            </p>
+          )}
+        </section>
+      )}
+
+      {current && report !== null && <Readers report={report} />}
     </div>
   );
 }
@@ -196,15 +248,16 @@ function StatusSentence({ result, ran }: { result: CiDiffOutput | null; ran: boo
   );
 }
 
-function DiffReport({ diff }: { diff: CiDiffOutput }) {
+function DiffReport({ diff, readers }: { diff: CiDiffOutput; readers: LineageDiffOutput | null }) {
   const findings = diff.breaking_findings ?? [];
   const toAct = actionable(diff);
   const gaps = diff.incomplete_lineage;
   const changed = changedModels(diff);
   const columns = columnRead(diff);
+  const broken = readers === null ? [] : newlyBroken(readers);
   return (
     <>
-      {(toAct.length > 0 || (gaps !== null && gaps !== undefined && gaps.length > 0)) && (
+      {(toAct.length > 0 || broken.length > 0 || (gaps !== null && gaps !== undefined && gaps.length > 0)) && (
         <section aria-label="To act on" className="space-y-3 rounded-lg border border-line bg-surface p-5">
           <h3 className="text-base font-semibold text-ink">To act on</h3>
           {toAct.length > 0 && (
@@ -222,6 +275,22 @@ function DiffReport({ diff }: { diff: CiDiffOutput }) {
                     {finding.severity}
                   </span>
                   <span className="text-ink">{describeFinding(finding)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {broken.length > 0 && (
+            <ul aria-label="Newly broken readers" className="space-y-1">
+              {broken.map((entry, index) => (
+                // Two result rows can share a name, so the position is part of the key.
+                <li key={`${index}:${entry.column}>${entry.reader}`} className="flex items-baseline gap-3 text-sm">
+                  <span className="shrink-0 rounded-md bg-fail-soft px-1.5 py-0.5 text-xs font-semibold text-fail-ink">
+                    Newly broken
+                  </span>
+                  <span className="text-ink">
+                    <span className="font-mono">{entry.reader}</span> still reads the removed column{" "}
+                    <span className="font-mono">{entry.column}</span>
+                  </span>
                 </li>
               ))}
             </ul>

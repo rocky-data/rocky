@@ -399,8 +399,8 @@ fn route_table() -> Vec<Route> {
     };
     const DIFF_IN_PROGRESS: Resp = Resp {
         status: "409",
-        description: "Another diff job is already running (`mutation_in_progress`). Its id is \
-             carried in `running_job_id`.",
+        description: "Another diff or lineage diff job is already running \
+             (`mutation_in_progress`). Its id is carried in `running_job_id`.",
         body: Body::Component("ErrorEnvelope"),
     };
     const APPLY_REFUSED: Resp = Resp {
@@ -1030,6 +1030,32 @@ fn route_table() -> Vec<Route> {
                  validated before the job starts) and `semantic` (also run the \
                  breaking-change classifier). Any other field is `400 bad_request`. It diffs the \
                  `HEAD` commit: uncommitted edits are not compared.",
+            path_params: &[],
+            query_params: &[],
+            header_params: &["X-Rocky-Principal"],
+            request_body: Some("JobRequest"),
+            responses: &[JOB_ACCEPTED, BAD_REQUEST, DIFF_IN_PROGRESS],
+            auth_exempt: false,
+        },
+        Route {
+            method: "post",
+            path: "/api/v1/jobs/lineage_diff",
+            operation_id: "submitLineageDiffJob",
+            tag: "jobs",
+            summary: "Submit a lineage diff job",
+            description: "Submit a `lineage_diff` job: `rocky lineage-diff`, the same model \
+                 diff as `diff` with each changed column's downstream consumers on `HEAD` and, \
+                 for a removed column, `consumer_impact` (what happened to each model that \
+                 read it). The result is the `lineage-diff` output, which names both refs \
+                 (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It runs \
+                 under the rules of `diff`: read-only, `data/seed.sql` read from `HEAD`, the \
+                 same git environment, no mutation permit. It shares the diff's \
+                 single-flight slot: while a `diff` or a `lineage_diff` runs, a second \
+                 submission of either answers `409 mutation_in_progress` with the running \
+                 job's id. Body field, optional: `base` (a git ref, default `main`, \
+                 validated before the job starts). Any other field, `semantic` included, is \
+                 `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not \
+                 compared.",
             path_params: &[],
             query_params: &[],
             header_params: &["X-Rocky-Principal"],
@@ -2106,7 +2132,7 @@ fn route_table() -> Vec<Route> {
             tag: "schedule",
             summary: "Scheduler status",
             description: "A read-only scheduler snapshot: what is scheduled, each pipeline's \
-                 cursors, throttle and in-flight claims, the projected next fire, and the \
+                 cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the \
                  tick-lock state. Reports stored state rather than evaluating demand, so it \
                  is side-effect free. A `next_fire_at` in the past means overdue, and a \
                  `tick_lock.state` of `free` is the normal state between ticks.",
@@ -2230,8 +2256,8 @@ fn route_table() -> Vec<Route> {
                  list as exhaustive: `not_consulted` means no `[policy]` block, so nothing \
                  is enforced; `local_mirror` means a remote `[state]` backend whose \
                  authoritative ledger this read-only route does not download, so another \
-                 pod's freeze can be missing while an apply still denies. A missing \
-                 `rocky.toml` is the default posture. A source that exists but cannot be \
+                 pod's freeze can be missing while an apply still denies, and a rule's \
+                 `autonomy_budget.used` is left out. A missing `rocky.toml` is the default posture. A source that exists but cannot be \
                  read is a `500`, never an empty list. The same bytes as \
                  `rocky policy show --output json`.",
             path_params: &[],

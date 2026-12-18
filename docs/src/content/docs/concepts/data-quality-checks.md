@@ -166,6 +166,8 @@ The runner seeds DuckDB with each `[[test.given]]` as a table named after its `r
 
 With any `[[test]]` block, the `--output json` payload gains a `unit_tests` object. A failed unit test fails the run with a non-zero exit code.
 
+For a Databricks, Snowflake or BigQuery model, a fixture can declare the column types of your warehouse. See [typed fixtures](/reference/model-format/#typed-fixtures).
+
 ## Declarative tests (`[[tests]]`)
 
 A declarative test asserts a fact about data already in the warehouse. It uses the same assertion kinds as the [pipeline assertions](#assertion-kinds) below. Write `[[tests]]` in a model sidecar:

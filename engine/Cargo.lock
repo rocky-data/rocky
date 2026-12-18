@@ -797,9 +797,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -1108,13 +1108,13 @@ dependencies = [
 
 [[package]]
 name = "croner"
-version = "4.0.3"
+version = "5.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0097e28936e948e8f759478e1b5ec2e5ca70ab62cf38aaa9bd3aa660023e3fca"
+checksum = "6b31650150973fc52943712f572527a0f2ae876d33730e2971d3b78ba4dec181"
 dependencies = [
  "chrono",
- "derive_builder",
- "strum 0.27.2",
+ "jiff",
+ "serde",
 ]
 
 [[package]]
@@ -1208,36 +1208,12 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc7f46116c46ff9ab3eb1597a45688b6715c6e628b5c133e288e709a29bcb4ee"
-dependencies = [
- "darling_core 0.20.11",
- "darling_macro 0.20.11",
-]
-
-[[package]]
-name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
 dependencies = [
- "darling_core 0.24.1",
- "darling_macro 0.24.1",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d00b9596d185e565c2207a0b01f8bd1a135483d02d9b7b0a54b11da8d53412e"
-dependencies = [
- "fnv",
- "ident_case",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 2.0.119",
+ "darling_core",
+ "darling_macro",
 ]
 
 [[package]]
@@ -1255,22 +1231,11 @@ dependencies = [
 
 [[package]]
 name = "darling_macro"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
-dependencies = [
- "darling_core 0.20.11",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
- "darling_core 0.24.1",
+ "darling_core",
  "quote",
  "syn 3.0.10",
 ]
@@ -1342,37 +1307,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "derive_builder"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "507dfb09ea8b7fa618fcf76e953f4f5e192547945816d5358edffe39f6f94947"
-dependencies = [
- "derive_builder_macro",
-]
-
-[[package]]
-name = "derive_builder_core"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5bcf7b024d6835cfb3d473887cd966994907effbe9227e8c8219824d06c4e8"
-dependencies = [
- "darling 0.20.11",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "derive_builder_macro"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
-dependencies = [
- "derive_builder_core",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "digest"
@@ -2024,9 +1958,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2491,9 +2425,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.64.1"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6721332ada72b7f5856796590e1b2f99983663135c59dd8e151989f4d7ecdb3"
+checksum = "d9bcaf4377b58ea1100d926fb8eb86426bd6ec2e2dba8fe6fd2ffcbebdbf4049"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2502,10 +2436,10 @@ dependencies = [
  "fancy-regex",
  "getrandom 0.3.4",
  "itoa",
+ "jsonschema-graph",
  "jsonschema-regex",
  "jsonschema-value",
  "num-bigint 0.4.8",
- "num-cmp",
  "num-integer",
  "num-traits",
  "percent-encoding",
@@ -2519,25 +2453,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonschema-regex"
-version = "0.64.1"
+name = "jsonschema-graph"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d513bd86526493cd60c1ff718e3d648289fb4f95e47f897bbecb1cae42d4ff2"
+checksum = "1b933a381d46fa64864c0f9ed8655bb9d57def0cd41345002e03364fca17f731"
+dependencies = [
+ "ahash",
+ "jsonschema-value",
+ "referencing",
+ "serde_json",
+]
+
+[[package]]
+name = "jsonschema-regex"
+version = "0.65.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "723d58cb08051f479662f756ae2ed535afd0314bcc0381631f5a863c7d4268ed"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.64.1"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74afb691bf8e8dbd9b4aba7734be50012862ac330497c0d77df58509d48963db"
+checksum = "3bf0874ee12e88106e6ff7e09563af209e45a16deca387eac7cd54e30345cbe5"
 dependencies = [
  "ahash",
  "bytecount",
  "getrandom 0.3.4",
  "memchr",
- "num-cmp",
  "num-traits",
  "serde_json",
  "zmij",
@@ -2724,32 +2669,32 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logos"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb2c55a318a87600ea870ff8c2012148b44bf18b74fad48d0f835c38c7d07c5f"
+checksum = "43aa7fd33c3475f72ae40d32be4e4b317123328ccd0d82bc6e5d201255b43a2b"
 dependencies = [
  "logos-derive",
 ]
 
 [[package]]
 name = "logos-codegen"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58b3ffaa284e1350d017a57d04ada118c4583cf260c8fb01e0fe28a2e9cf8970"
+checksum = "5b90b35c1a21797fd0906d863686fb868f7320207e4181c0806ed35492a8524a"
 dependencies = [
  "fnv",
  "proc-macro2",
  "quote",
  "regex-automata",
  "regex-syntax",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "logos-derive"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52d3a9855747c17eaf4383823f135220716ab49bea5fbea7dd42cc9a92f8aa31"
+checksum = "8b915f4c80ef3d8d1108ceb52f698129f02f7d9c1b30b82b2c57b7aa391b4735"
 dependencies = [
  "logos-codegen",
 ]
@@ -2976,12 +2921,6 @@ dependencies = [
  "smallvec",
  "zeroize",
 ]
-
-[[package]]
-name = "num-cmp"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa"
 
 [[package]]
 name = "num-complex"
@@ -3561,7 +3500,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3809,9 +3748,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.3"
+version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c85db9332bbc47e826283f0a6058d747c478ed2278976279cefd22154d541b98"
+checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -3870,9 +3809,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.64.1"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaa17476671ba3b2a03813bd53e8bc71bfa749a617abf5ab6f7fbdbbd6bbae63"
+checksum = "78ac21c72f1472ef75c8e9dda4102edc47b74103543e22244bacd186f1e117a2"
 dependencies = [
  "ahash",
  "fluent-uri 0.4.1",
@@ -3973,9 +3912,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4003,11 +3942,11 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
+checksum = "03d22c4a0b99627a9517664b6d23ca9f641cc0c1aa25a3a48d100056592874fb"
 dependencies = [
- "darling 0.24.1",
+ "darling",
  "proc-macro2",
  "quote",
  "serde_json",
@@ -4016,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "rocky"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4047,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-adapter-sdk"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4062,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-ai"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "chrono",
  "indexmap",
@@ -4085,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-airbyte"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4104,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-bigquery"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4132,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-cache"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "redis",
  "rocky-secret-registry",
@@ -4145,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-catalog-core"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "rocky-secret-registry",
@@ -4157,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-cli"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4236,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-clickhouse"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4255,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-compiler"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4286,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-core"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4345,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-databricks"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4372,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-duckdb"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4391,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-engine"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4410,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-fivetran"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -4441,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-fulfill"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4461,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-iceberg"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4487,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-ir"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -4500,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-lang"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "logos",
  "miette",
@@ -4512,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-lsp"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "rocky-server",
  "rustls",
@@ -4521,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-mcp"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4552,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-observe"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "chrono",
  "opentelemetry",
@@ -4571,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-postgres"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4591,11 +4530,11 @@ dependencies = [
 
 [[package]]
 name = "rocky-secret-registry"
-version = "1.97.0"
+version = "1.98.0"
 
 [[package]]
 name = "rocky-server"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4627,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-snowflake"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4654,7 +4593,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-spark"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4675,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-sql"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "miette",
  "regex",
@@ -4689,7 +4628,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-sqlserver"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4709,7 +4648,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-trino"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4746,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-wasm"
-version = "1.97.0"
+version = "1.98.0"
 dependencies = [
  "rocky-lang",
  "rocky-sql",
@@ -5037,9 +4976,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5047,18 +4986,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5078,9 +5017,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5489,7 +5428,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5802,9 +5741,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5834,9 +5773,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost",
@@ -6070,9 +6009,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "trybuild"
-version = "1.0.126"
+version = "1.0.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d932f611d53bd71afb08d2776f4cc9cac7903aabe5263a3dded47198f6a84194"
+checksum = "4cffd62fb9c4de6cf29d1245b175a02a0e758731e63dec0eaaf25c5ad78fe259"
 dependencies = [
  "glob",
  "serde",

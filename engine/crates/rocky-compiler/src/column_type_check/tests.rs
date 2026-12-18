@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::compile::{CompilerConfig, compile_preloaded_models, default_type_mapper};
+use crate::operand_check::TargetDialects;
 use rocky_core::models::{Model, ModelConfig, StrategyConfig, TargetConfig};
 
 const SEED: &str = "
@@ -131,6 +132,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
+            &TargetDialects::default(),
         )
     }
 }
@@ -146,6 +148,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
+            &TargetDialects::default(),
         )
     }
 }
@@ -338,7 +341,10 @@ fn what_duckdb_binds_is_not_reported() {
         );
         // Rocky's parser does not take a few of these (`SELECT * RENAME`).
         // The check skips such a model, so it proves nothing here.
-        if Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &sql).is_err() {
+        if rocky_sql::dialect::ParseDialect::UNTARGETED
+            .parse(&sql)
+            .is_err()
+        {
             unparsed.push(sql.clone());
         }
         let found = Setup::new(&sql).run_uncompiled();
@@ -406,7 +412,9 @@ fn only_a_bound_call_over_a_current_schema_is_an_error() {
     for (origin, suffix) in [
         (SourceSchemaOrigin::Seed, "E"),
         (SourceSchemaOrigin::Live, "E"),
-        (cached(true), "E"),
+        // A cache entry is not tied to one catalog or warehouse, so even a
+        // trusted one only warns (#2954).
+        (cached(true), "W"),
         (cached(false), "W"),
     ] {
         for (sql, code) in [
@@ -485,6 +493,7 @@ fn a_seed_that_changes_the_session_is_not_an_error() {
         .push(crate::function_check::UnreadableSeed {
             path: "data/seed.sql".into(),
             error: "no".into(),
+            kind: crate::function_check::UnreadableKind::SeedFile,
         });
     assert_eq!(codes(&setup.run()), ["W069"]);
 }
@@ -544,6 +553,7 @@ fn another_dialect_and_the_projects_own_functions_are_not_judged() {
         .push(crate::function_check::UnreadableSeed {
             path: "data/seed.sql".into(),
             error: "no".into(),
+            kind: crate::function_check::UnreadableKind::SeedFile,
         });
     assert_eq!(codes(&setup.run()), ["E073"]);
     // E042 judges its own aggregates, and E068 a wrong argument count.
@@ -573,6 +583,7 @@ fn a_function_the_project_declares_is_not_judged() {
             &setup.seeds,
             &|_| setup.target.clone(),
             None,
+            &TargetDialects::default(),
         ))
     };
     assert_eq!(judged(&FunctionRegistry::default()), ["E069"]);
@@ -615,6 +626,7 @@ fn names_that_differ_only_by_case_are_not_judged() {
             &SeedFunctions::default(),
             &|_| OperandTarget::from(Some(OperandDialect::DuckDb)),
             None,
+            &TargetDialects::default(),
         );
         assert_eq!(!found.is_empty(), judged, "{typed:?}");
     }
@@ -855,6 +867,7 @@ fn no_generated_query_duckdb_binds_is_refused() {
                             &seeds,
                             &|_| target.clone(),
                             None,
+                            &TargetDialects::default(),
                         );
                         // Only a report costs a DuckDB call; the accepted
                         // ones cannot be false refusals.
@@ -895,6 +908,7 @@ fn an_unreadable_seed_turns_e069_and_e070_into_e073() {
             .push(crate::function_check::UnreadableSeed {
                 path: "data/seed.sql".into(),
                 error: "not valid UTF-8".into(),
+                kind: crate::function_check::UnreadableKind::SeedFile,
             });
     };
     let untrusted = SourceSchemaOrigin::Cache {
@@ -950,5 +964,43 @@ fn an_unreadable_seed_turns_e069_and_e070_into_e073() {
         let mut setup = Setup::new(&cte);
         unreadable(&mut setup);
         assert_eq!(codes(&setup.run()), [format!("W{code}")], "{cte}");
+    }
+}
+
+/// A DuckDB adapter's database file that could not be opened (#2751) may
+/// hold a macro, so it turns an E069 into E073. It does not change the
+/// DuckDB session, so an E070 stays an E070.
+#[test]
+fn an_unopenable_database_turns_e069_but_not_e070_into_e073() {
+    let unopenable = |setup: &mut Setup| {
+        setup
+            .seeds
+            .unreadable
+            .push(crate::function_check::UnreadableSeed {
+                path: "warehouse.duckdb".into(),
+                error: "Could not set lock on file".into(),
+                kind: crate::function_check::UnreadableKind::Database,
+            });
+    };
+    let sql = "SELECT lower(qty) AS x FROM raw.orders";
+    let mut setup = Setup::new(sql);
+    unopenable(&mut setup);
+    let found = setup.run();
+    assert_eq!(codes(&found), ["E073"]);
+    assert!(
+        found[0]
+            .message
+            .contains("DuckDB database `warehouse.duckdb`")
+            && found[0].message.contains("could not be opened"),
+        "{}",
+        found[0].message
+    );
+    for sql in [
+        "SELECT coalesce(qty, status) AS x FROM raw.orders",
+        "SELECT CASE WHEN qty > 1 THEN qty ELSE status END AS x FROM raw.orders",
+    ] {
+        let mut setup = Setup::new(sql);
+        unopenable(&mut setup);
+        assert_eq!(codes(&setup.run()), ["E070"], "{sql}");
     }
 }

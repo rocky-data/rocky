@@ -305,14 +305,15 @@ fn model_plan_with_dag_is_rejected() {
         .output()
         .expect("run plan");
 
-    assert!(
-        !out.status.success(),
-        "--model + --dag must be rejected at plan time; stdout: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--model + --dag must be a parse-time conflict; stdout: {}",
         String::from_utf8_lossy(&out.stdout)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--model and --dag are mutually exclusive"),
-        "expected a mutual-exclusion error, got stderr: {stderr}"
+        stderr.contains("cannot be used with") && stderr.contains("--model"),
+        "expected a clap conflict naming --model, got stderr: {stderr}"
     );
 }

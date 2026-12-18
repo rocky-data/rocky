@@ -14,6 +14,7 @@ use rocky_sql::lineage;
 use thiserror::Error;
 use tracing::info;
 
+use crate::operand_check::TargetDialects;
 use crate::resolve;
 
 /// A loaded and resolved project ready for compilation.
@@ -50,6 +51,10 @@ pub struct Project {
     /// (config + models + seeds). `None` when only model-level compilation
     /// is performed.
     pub unified_dag: Option<UnifiedDag>,
+    /// The warehouses each model runs on. They decide how its SQL parses, so
+    /// a later pass that parses a model again reads it as the load did
+    /// (#2693). The default knows no target.
+    pub target_dialects: TargetDialects,
 }
 
 /// Two or more models resolving to one physical `catalog.schema.table`.
@@ -372,9 +377,55 @@ impl Project {
     /// satisfied outside the project. See
     /// [`resolve::resolve_dependencies_with_externals`].
     pub fn from_models_with_externals(
-        mut models: Vec<Model>,
+        models: Vec<Model>,
         externals: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ProjectError> {
+        Self::from_models_for_targets(models, externals, &TargetDialects::default())
+    }
+
+    /// [`Self::from_models_with_externals`], parsing each model as the
+    /// warehouses it runs on read it (#2693).
+    pub fn from_models_for_targets(
+        models: Vec<Model>,
+        externals: &std::collections::BTreeSet<String>,
+        dialects: &TargetDialects,
+    ) -> Result<Self, ProjectError> {
+        Self::build(models, dialects, |models| {
+            resolve::resolve_dependencies_for_targets(models, externals, dialects)
+                .map(|output| (output, Vec::new()))
+        })
+        .map(|(project, _)| project)
+    }
+
+    /// [`Self::from_models_with_externals`], but a model whose SQL does not
+    /// parse stays in the project instead of failing the load (#2618). See
+    /// [`resolve::resolve_dependencies_keeping_unparseable`].
+    ///
+    /// Returns each such model with its parse error, sorted by name. The
+    /// caller must refuse those models.
+    pub fn from_models_keeping_unparseable(
+        models: Vec<Model>,
+        externals: &std::collections::BTreeSet<String>,
+        dialects: &TargetDialects,
+    ) -> Result<(Self, Vec<(String, String)>), ProjectError> {
+        Self::build(models, dialects, |models| {
+            Ok(resolve::resolve_dependencies_keeping_unparseable(
+                models, externals, dialects,
+            ))
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build(
+        mut models: Vec<Model>,
+        dialects: &TargetDialects,
+        resolve: impl FnOnce(
+            &[Model],
+        ) -> Result<
+            (resolve::ResolveOutput, Vec<(String, String)>),
+            resolve::ResolveError,
+        >,
+    ) -> Result<(Self, Vec<(String, String)>), ProjectError> {
         // Programmatic callers must see the same canonical strategy as file loaders.
         for model in &mut models {
             model.config.strategy = models::normalize_transformation_strategy(std::mem::take(
@@ -398,8 +449,7 @@ impl Project {
         // rejected — see the field doc on `Project::target_collisions`.
         let target_collisions = collide_on_target(&models);
 
-        let (dag_nodes, lineage_cache, resolve_diagnostics) =
-            resolve::resolve_dependencies_with_externals(&models, externals)?;
+        let ((dag_nodes, lineage_cache, resolve_diagnostics), parse_failures) = resolve(&models)?;
         let execution_order = match dag::topological_sort(&dag_nodes) {
             Ok(order) => order,
             Err(dag::DagError::CyclicDependency { nodes, cycle }) => {
@@ -415,7 +465,7 @@ impl Project {
         };
         let layers = dag::execution_layers(&dag_nodes)?;
 
-        Ok(Project {
+        let project = Project {
             models,
             dag_nodes,
             execution_order,
@@ -424,7 +474,9 @@ impl Project {
             resolve_diagnostics,
             target_collisions,
             unified_dag: None,
-        })
+            target_dialects: dialects.clone(),
+        };
+        Ok((project, parse_failures))
     }
 
     /// Get a model by name.

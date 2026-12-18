@@ -26,12 +26,13 @@
 //! The answer depends on every model's name, so it is recomputed over the
 //! whole project on every compile, full and incremental alike.
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use rocky_core::models::Model;
 use sqlparser::ast::{TableFactor, Visit, Visitor};
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E064};
 use crate::types::TypedColumn;
@@ -41,6 +42,7 @@ pub fn check_unknown_relations(
     models: &[Model],
     source_schemas: &HashMap<String, Vec<TypedColumn>>,
     other_names: &BTreeSet<String>,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     let model_names: Vec<&str> = models.iter().map(|m| m.config.name.as_str()).collect();
     let mut known: BTreeSet<String> = model_names.iter().map(|n| n.to_ascii_lowercase()).collect();
@@ -58,12 +60,13 @@ pub fn check_unknown_relations(
 
     let mut diagnostics = Vec::new();
     for model in models {
-        let Ok(lineage) = rocky_sql::lineage::extract_lineage(&model.sql) else {
+        let dialect = dialects.parse_dialect(&model.config.name);
+        let Ok(lineage) = rocky_sql::lineage::extract_lineage_with(&model.sql, dialect) else {
             continue;
         };
         // Lineage removes `WITH` names; the parse keeps only plain base-table
         // reads. A read must be both.
-        let plain = plain_table_reads(&model.sql);
+        let plain = plain_table_reads(&model.sql, dialect);
         let reads: BTreeSet<String> = lineage
             .source_tables
             .iter()
@@ -117,7 +120,7 @@ fn last_part(name: &str) -> Option<String> {
 /// Lower-cased one-part table names the SQL reads with no quotes and no
 /// arguments: `FROM orders`, not `FROM "orders"`, `FROM range(10)` or
 /// `FROM 'data'`. Unparsable SQL reads none.
-fn plain_table_reads(sql: &str) -> BTreeSet<String> {
+fn plain_table_reads(sql: &str, dialect: ParseDialect) -> BTreeSet<String> {
     struct Reads(BTreeSet<String>);
     impl Visitor for Reads {
         type Break = ();
@@ -134,7 +137,7 @@ fn plain_table_reads(sql: &str) -> BTreeSet<String> {
             ControlFlow::Continue(())
         }
     }
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return BTreeSet::new();
     };
     let mut reads = Reads(BTreeSet::new());
@@ -217,7 +220,12 @@ mod tests {
             .iter()
             .map(|s| (s.to_string(), Vec::new()))
             .collect();
-        check_unknown_relations(&models, &schemas, &BTreeSet::new())
+        check_unknown_relations(
+            &models,
+            &schemas,
+            &BTreeSet::new(),
+            &TargetDialects::default(),
+        )
     }
 
     /// #2620: the issue's repro, and the same read nested in a sub-query.
@@ -259,7 +267,15 @@ mod tests {
             renamed,
             model("m", "SELECT id FROM stg_ordrs"),
         ];
-        assert!(check_unknown_relations(&models, &HashMap::new(), &BTreeSet::new()).is_empty());
+        assert!(
+            check_unknown_relations(
+                &models,
+                &HashMap::new(),
+                &BTreeSet::new(),
+                &TargetDialects::default()
+            )
+            .is_empty()
+        );
     }
 
     /// #2620 red team: a quoted read, a table function, and a name the
@@ -282,7 +298,13 @@ mod tests {
         for outside in ["stg_ordrs", "seeds.stg_ordrs"] {
             let names = BTreeSet::from([outside.to_string()]);
             assert!(
-                check_unknown_relations(&models, &HashMap::new(), &names).is_empty(),
+                check_unknown_relations(
+                    &models,
+                    &HashMap::new(),
+                    &names,
+                    &TargetDialects::default()
+                )
+                .is_empty(),
                 "{outside}"
             );
         }
@@ -299,7 +321,12 @@ mod tests {
             model("stg_orderb", "SELECT 1 AS id"),
             model("m", "SELECT id FROM stg_orderc"),
         ];
-        let diags = check_unknown_relations(&models, &HashMap::new(), &BTreeSet::new());
+        let diags = check_unknown_relations(
+            &models,
+            &HashMap::new(),
+            &BTreeSet::new(),
+            &TargetDialects::default(),
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert!(
             diags[0].message.contains("`stg_ordera` or `stg_orderb`"),

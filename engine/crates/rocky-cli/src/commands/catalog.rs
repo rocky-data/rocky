@@ -452,7 +452,7 @@ fn build_catalog_output(
         .semantic_graph
         .edges
         .iter()
-        .map(edge_to_catalog_edge)
+        .map(|e| edge_to_catalog_edge(&result.semantic_graph, e))
         .collect();
     edges.sort_by(|a, b| {
         a.source_model
@@ -652,9 +652,12 @@ pub(crate) fn filter_to_catalog_scope(output: &mut CatalogOutput, tables: &[Stri
 /// `SELECT *` (lineage was inferred via star expansion); `High`
 /// otherwise. `Low` is reserved for v2 once the extractor begins
 /// surfacing partially-recovered constructs.
-fn edge_to_catalog_edge(edge: &LineageEdge) -> CatalogEdge {
+///
+/// The source names what the read reaches (#2695): the model it binds to,
+/// else the table as spelled.
+fn edge_to_catalog_edge(graph: &SemanticGraph, edge: &LineageEdge) -> CatalogEdge {
     CatalogEdge {
-        source_model: edge.source.model.to_string(),
+        source_model: graph.edge_source_name(edge).to_string(),
         source_column: edge.source.column.to_string(),
         target_model: edge.target.model.to_string(),
         target_column: edge.target.column.to_string(),
@@ -1426,6 +1429,7 @@ mod tests {
             models: Vec<ModelExecution>,
         ) -> rocky_core::state::RunRecord {
             rocky_core::state::RunRecord {
+                model_decisions: Vec::new(),
                 run_id: id.to_string(),
                 started_at: started,
                 finished_at: finished,

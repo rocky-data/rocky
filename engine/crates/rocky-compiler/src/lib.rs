@@ -53,6 +53,7 @@ pub mod typecheck;
 pub mod types;
 pub mod udf;
 pub mod unknown_relations;
+mod with_names;
 
 // Re-export miette for downstream crates that need the rendering types.
 pub use miette;

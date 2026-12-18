@@ -642,7 +642,10 @@ pub fn budget_failures_in_window(
     window: chrono::Duration,
     now: DateTime<Utc>,
 ) -> u64 {
-    let lower_bound = now - window;
+    // A window wider than the calendar overflows; then every row is inside it.
+    let lower_bound = now
+        .checked_sub_signed(window)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
     // Plans that suffered a verify-after failure inside the window.
     let failed_plans: BTreeSet<&str> = decisions
         .iter()
@@ -2027,6 +2030,19 @@ mod tests {
             verify_fail_row("recent", n - chrono::Duration::days(1)),
             plain_row("stale", Some(0), n - chrono::Duration::days(30)),
             verify_fail_row("stale", n - chrono::Duration::days(30)),
+        ];
+        assert_eq!(budget_failures_in_window(&ledger, 0, window, n), 1);
+    }
+
+    /// A window too wide for the calendar (`99999999d`) must not panic: every
+    /// row is inside it.
+    #[test]
+    fn budget_burn_survives_a_window_wider_than_the_calendar() {
+        let n = now();
+        let window = crate::config::parse_window_duration("99999999d").unwrap();
+        let ledger = vec![
+            plain_row("old", Some(0), n - chrono::Duration::days(3000)),
+            verify_fail_row("old", n - chrono::Duration::days(3000)),
         ];
         assert_eq!(budget_failures_in_window(&ledger, 0, window, n), 1);
     }

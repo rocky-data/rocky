@@ -784,7 +784,7 @@ rocky state schedule spool                 # list queued webhook demands
 
 | Subcommand | Description |
 |------------|-------------|
-| `show` (default) | Display stored watermarks. Same output as bare `rocky state`; the named form is provided so scripts can be explicit. |
+| `show` (default) | Display stored watermarks, and mark `append_unconfirmed` on one whose next append is refused. Same output as bare `rocky state`; the named form is provided so scripts can be explicit. |
 | `reconcile-watermark` | Set incremental cursors from physical target tables. See [`rocky state reconcile-watermark`](#rocky-state-reconcile-watermark). |
 | `clear-schema-cache` | Flush the `DESCRIBE TABLE` schema cache. See [`rocky state clear-schema-cache`](#rocky-state-clear-schema-cache). |
 | `retention sweep` | Delete history rows that fall outside `[state.retention]`. See [`rocky state retention sweep`](#rocky-state-retention-sweep). |
@@ -820,6 +820,8 @@ An empty target has no cursor, so the next incremental run replaces it.
 Rocky updates all selected cursors in one state transaction.
 A new cursor also clears an unconfirmed mark, which a copy that failed after its write leaves. Until then, the next incremental run refuses that table.
 The remote state upload uses the same authority and CAS rules as a run.
+A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL, Redshift and SQL Server.
+A target that was dropped cannot be read: copy it once with the `full_refresh` strategy.
 
 ```bash
 rocky state reconcile-watermark --pipeline bronze --dry-run
@@ -836,7 +838,7 @@ rocky state reconcile-watermark --pipeline bronze --table wh.raw.orders
 
 Stop earlier warehouse writes before repair. Use `--dry-run` to inspect the values.
 If a recorded plan includes a removed target, select the current targets with `--table`.
-The command refuses an unpinned remote catalog.
+On other adapters, the command refuses a target with no catalog.
 It also refuses a connector-specific override when it cannot identify the target's source connector.
 
 ### Related Commands

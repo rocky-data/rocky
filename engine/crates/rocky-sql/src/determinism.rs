@@ -27,11 +27,12 @@
 //! about session settings (timezone, collation); those are exactly the cases
 //! the unknown-function rule conservatively rejects.
 
+use crate::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Expr, Query, SetExpr, Statement, Visit, Visitor, visit_expressions};
 
-use crate::parser::parse_single_statement;
+use crate::parser::parse_single_statement_with;
 
 /// Builtin functions whose value can change between two executions over the
 /// same data. Compared case-insensitively (stored upper-case).
@@ -309,8 +310,8 @@ const PURE_FUNCTIONS: &[&str] = &[
 /// caller that needs the result to be trustworthy must treat `false` as
 /// "cannot establish determinism", not merely "is volatile".
 #[must_use]
-pub fn is_deterministic(sql: &str) -> bool {
-    let Ok(statement) = parse_single_statement(sql) else {
+pub fn is_deterministic(sql: &str, dialect: ParseDialect) -> bool {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return false;
     };
     let Statement::Query(query) = statement else {
@@ -336,8 +337,8 @@ pub fn is_deterministic(sql: &str) -> bool {
 /// parentheses. A column named `today` then reads as volatile, which is the
 /// safe direction.
 #[must_use]
-pub fn contains_volatile_builtin(sql: &str) -> bool {
-    match parse_single_statement(sql) {
+pub fn contains_volatile_builtin(sql: &str, dialect: ParseDialect) -> bool {
+    match parse_single_statement_with(sql, dialect) {
         Ok(statement) => {
             let mut found = false;
             let _: ControlFlow<()> = visit_expressions(&statement, |expr| {
@@ -360,8 +361,8 @@ pub fn contains_volatile_builtin(sql: &str) -> bool {
 /// Fail-safe: SQL that does not parse returns `true` when the word `LIMIT`,
 /// `FETCH` or `TOP` appears outside literals and comments.
 #[must_use]
-pub fn contains_unordered_limit(sql: &str) -> bool {
-    match parse_single_statement(sql) {
+pub fn contains_unordered_limit(sql: &str, dialect: ParseDialect) -> bool {
+    match parse_single_statement_with(sql, dialect) {
         Ok(Statement::Query(query)) => any_unordered_limit(&query),
         Ok(_) => false,
         Err(_) => sql_words(sql)
@@ -566,7 +567,10 @@ mod tests {
             "SELECT getenv('HOME') AS h",
             "SELECT version() AS v",
         ] {
-            assert!(contains_volatile_builtin(sql), "{sql} must be flagged");
+            assert!(
+                contains_volatile_builtin(sql, ParseDialect::UNTARGETED),
+                "{sql} must be flagged"
+            );
         }
     }
 
@@ -579,7 +583,10 @@ mod tests {
             "SELECT customer_id, SUM(amount) AS t FROM s.o GROUP BY customer_id",
             "SELECT 'now()' AS label, \"random\" AS r FROM s.t",
         ] {
-            assert!(!contains_volatile_builtin(sql), "{sql} must not be flagged");
+            assert!(
+                !contains_volatile_builtin(sql, ParseDialect::UNTARGETED),
+                "{sql} must not be flagged"
+            );
         }
     }
 
@@ -587,110 +594,150 @@ mod tests {
     fn volatile_builtin_scan_falls_back_to_words_on_unparseable_sql() {
         // `USING SAMPLE` is DuckDB-only syntax the parser rejects.
         assert!(contains_volatile_builtin(
-            "SELECT id, random() AS r FROM s.t USING SAMPLE 10 ROWS ((("
+            "SELECT id, random() AS r FROM s.t USING SAMPLE 10 ROWS (((",
+            ParseDialect::UNTARGETED
         ));
         assert!(!contains_volatile_builtin(
-            "SELECT id, 'random()' AS r FROM s.t USING SAMPLE 10 ROWS ((( -- now()"
+            "SELECT id, 'random()' AS r FROM s.t USING SAMPLE 10 ROWS ((( -- now()",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn unordered_limit_scan() {
-        assert!(contains_unordered_limit("SELECT id FROM s.t LIMIT 5"));
-        assert!(!contains_unordered_limit(
-            "SELECT id FROM s.t ORDER BY id LIMIT 5"
+        assert!(contains_unordered_limit(
+            "SELECT id FROM s.t LIMIT 5",
+            ParseDialect::UNTARGETED
         ));
-        assert!(!contains_unordered_limit("SELECT id FROM s.t"));
+        assert!(!contains_unordered_limit(
+            "SELECT id FROM s.t ORDER BY id LIMIT 5",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!contains_unordered_limit(
+            "SELECT id FROM s.t",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
     fn plain_select_is_deterministic() {
         // Function-free SELECT — the unambiguous deterministic baseline.
         assert!(is_deterministic(
-            "SELECT id, name FROM cat.sch.t WHERE id > 10"
+            "SELECT id, name FROM cat.sch.t WHERE id > 10",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn pure_functions_are_deterministic() {
         assert!(is_deterministic(
-            "SELECT customer_id, SUM(amount) AS total FROM cat.sch.o GROUP BY customer_id"
+            "SELECT customer_id, SUM(amount) AS total FROM cat.sch.o GROUP BY customer_id",
+            ParseDialect::UNTARGETED
         ));
         assert!(is_deterministic(
-            "SELECT CAST(id AS BIGINT) AS id, COALESCE(name, 'n/a') AS name FROM cat.sch.t"
+            "SELECT CAST(id AS BIGINT) AS id, COALESCE(name, 'n/a') AS name FROM cat.sch.t",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn current_timestamp_is_non_deterministic() {
         assert!(!is_deterministic(
-            "SELECT id, CURRENT_TIMESTAMP AS loaded_at FROM cat.sch.t"
+            "SELECT id, CURRENT_TIMESTAMP AS loaded_at FROM cat.sch.t",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn now_is_non_deterministic() {
-        assert!(!is_deterministic("SELECT id, NOW() AS t FROM cat.sch.t"));
+        assert!(!is_deterministic(
+            "SELECT id, NOW() AS t FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
     fn current_date_is_non_deterministic() {
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE d = CURRENT_DATE"
+            "SELECT id FROM cat.sch.t WHERE d = CURRENT_DATE",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn random_is_non_deterministic() {
-        assert!(!is_deterministic("SELECT id, RANDOM() AS r FROM cat.sch.t"));
-        assert!(!is_deterministic("SELECT id, RAND() AS r FROM cat.sch.t"));
+        assert!(!is_deterministic(
+            "SELECT id, RANDOM() AS r FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!is_deterministic(
+            "SELECT id, RAND() AS r FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
     fn uuid_functions_are_non_deterministic() {
-        assert!(!is_deterministic("SELECT UUID() AS u FROM cat.sch.t"));
         assert!(!is_deterministic(
-            "SELECT GEN_RANDOM_UUID() AS u FROM cat.sch.t"
+            "SELECT UUID() AS u FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!is_deterministic(
+            "SELECT GEN_RANDOM_UUID() AS u FROM cat.sch.t",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn session_functions_are_non_deterministic() {
-        assert!(!is_deterministic("SELECT CURRENT_USER AS u FROM cat.sch.t"));
-        assert!(!is_deterministic("SELECT SESSION_USER AS u FROM cat.sch.t"));
+        assert!(!is_deterministic(
+            "SELECT CURRENT_USER AS u FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!is_deterministic(
+            "SELECT SESSION_USER AS u FROM cat.sch.t",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
     fn unknown_function_is_non_deterministic() {
         // A function the scan has never heard of ⇒ assume volatile (fail-safe).
         assert!(!is_deterministic(
-            "SELECT my_custom_udf(id) AS x FROM cat.sch.t"
+            "SELECT my_custom_udf(id) AS x FROM cat.sch.t",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn limit_without_order_by_is_non_deterministic() {
-        assert!(!is_deterministic("SELECT id FROM cat.sch.t LIMIT 10"));
+        assert!(!is_deterministic(
+            "SELECT id FROM cat.sch.t LIMIT 10",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     #[test]
     fn limit_with_total_order_by_is_deterministic() {
         assert!(is_deterministic(
-            "SELECT id FROM cat.sch.t ORDER BY id LIMIT 10"
+            "SELECT id FROM cat.sch.t ORDER BY id LIMIT 10",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn volatile_function_in_where_is_caught() {
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE created_at > NOW()"
+            "SELECT id FROM cat.sch.t WHERE created_at > NOW()",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn volatile_function_in_subquery_is_caught() {
         assert!(!is_deterministic(
-            "SELECT id FROM (SELECT id, RANDOM() AS r FROM cat.sch.t) AS s"
+            "SELECT id FROM (SELECT id, RANDOM() AS r FROM cat.sch.t) AS s",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -700,7 +747,8 @@ mod tests {
         // ordering *by* a volatile function is still non-deterministic. The
         // statement-wide expression walk must reach ORDER BY exprs.
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t ORDER BY RANDOM() LIMIT 10"
+            "SELECT id FROM cat.sch.t ORDER BY RANDOM() LIMIT 10",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -708,14 +756,16 @@ mod tests {
     fn volatile_in_join_on_is_caught() {
         assert!(!is_deterministic(
             "SELECT a.id FROM cat.sch.x AS a JOIN cat.sch.y AS b \
-             ON a.id = b.id AND b.ts > NOW()"
+             ON a.id = b.id AND b.ts > NOW()",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn volatile_in_between_is_caught() {
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE x BETWEEN 1 AND RANDOM()"
+            "SELECT id FROM cat.sch.t WHERE x BETWEEN 1 AND RANDOM()",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -724,7 +774,8 @@ mod tests {
         // A nested query with LIMIT but no ORDER BY is non-deterministic even
         // when the outer query is fully ordered.
         assert!(!is_deterministic(
-            "SELECT id FROM (SELECT id FROM cat.sch.t LIMIT 5) AS s ORDER BY id"
+            "SELECT id FROM (SELECT id FROM cat.sch.t LIMIT 5) AS s ORDER BY id",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -734,7 +785,8 @@ mod tests {
         // The CTE query is not a FROM-derived sub-query, so the old
         // structural walk missed it; the query-level visitor reaches it.
         assert!(!is_deterministic(
-            "WITH c AS (SELECT id FROM cat.sch.t LIMIT 5) SELECT id FROM c"
+            "WITH c AS (SELECT id FROM cat.sch.t LIMIT 5) SELECT id FROM c",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -744,7 +796,8 @@ mod tests {
         // non-deterministic. The sub-query is embedded in an `Expr`, not in a
         // FROM clause, so only a query-level visit reaches it.
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE id IN (SELECT id FROM cat.sch.u LIMIT 5)"
+            "SELECT id FROM cat.sch.t WHERE id IN (SELECT id FROM cat.sch.u LIMIT 5)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -752,7 +805,8 @@ mod tests {
     fn unordered_limit_in_exists_subquery_is_caught() {
         assert!(!is_deterministic(
             "SELECT id FROM cat.sch.t \
-             WHERE EXISTS (SELECT 1 FROM cat.sch.u LIMIT 5)"
+             WHERE EXISTS (SELECT 1 FROM cat.sch.u LIMIT 5)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -762,7 +816,8 @@ mod tests {
         // non-deterministic. The query-level visitor recurses through the
         // set-op into each branch query.
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t UNION ALL (SELECT id FROM cat.sch.u LIMIT 5)"
+            "SELECT id FROM cat.sch.t UNION ALL (SELECT id FROM cat.sch.u LIMIT 5)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -771,7 +826,8 @@ mod tests {
         // The fail-safe must not over-fire: a CTE LIMIT *with* a total
         // ORDER BY is deterministic.
         assert!(is_deterministic(
-            "WITH c AS (SELECT id FROM cat.sch.t ORDER BY id LIMIT 5) SELECT id FROM c"
+            "WITH c AS (SELECT id FROM cat.sch.t ORDER BY id LIMIT 5) SELECT id FROM c",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -781,21 +837,24 @@ mod tests {
         // Expr::Identifier, not Expr::Function — it must be screened as a
         // volatile bare identifier.
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE x = current_catalog"
+            "SELECT id FROM cat.sch.t WHERE x = current_catalog",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn bare_current_schema_is_non_deterministic() {
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE x = current_schema"
+            "SELECT id FROM cat.sch.t WHERE x = current_schema",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn bare_current_database_is_non_deterministic() {
         assert!(!is_deterministic(
-            "SELECT id FROM cat.sch.t WHERE x = current_database"
+            "SELECT id FROM cat.sch.t WHERE x = current_database",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -803,7 +862,8 @@ mod tests {
     fn any_value_is_non_deterministic() {
         // ANY_VALUE returns an arbitrary group member — not byte-stable.
         assert!(!is_deterministic(
-            "SELECT k, ANY_VALUE(v) AS v FROM cat.sch.t GROUP BY k"
+            "SELECT k, ANY_VALUE(v) AS v FROM cat.sch.t GROUP BY k",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -811,7 +871,8 @@ mod tests {
     fn array_agg_is_non_deterministic() {
         // Order-unstable without WITHIN GROUP ORDER BY — fail-safe excludes it.
         assert!(!is_deterministic(
-            "SELECT k, ARRAY_AGG(v) AS vs FROM cat.sch.t GROUP BY k"
+            "SELECT k, ARRAY_AGG(v) AS vs FROM cat.sch.t GROUP BY k",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -819,13 +880,14 @@ mod tests {
     fn mode_is_non_deterministic() {
         // Tie-break among equally frequent values is engine-defined.
         assert!(!is_deterministic(
-            "SELECT k, MODE(v) AS m FROM cat.sch.t GROUP BY k"
+            "SELECT k, MODE(v) AS m FROM cat.sch.t GROUP BY k",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn unparseable_sql_is_non_deterministic() {
-        assert!(!is_deterministic("SELCT FROM"));
-        assert!(!is_deterministic(""));
+        assert!(!is_deterministic("SELCT FROM", ParseDialect::UNTARGETED));
+        assert!(!is_deterministic("", ParseDialect::UNTARGETED));
     }
 }

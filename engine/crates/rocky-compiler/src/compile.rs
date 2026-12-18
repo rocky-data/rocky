@@ -3,7 +3,7 @@
 //! Orchestrates: load models → resolve deps → build semantic graph →
 //! type check → validate contracts → produce `CompileResult`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::blast_radius;
 use crate::contracts::{self, CompilerContract};
 use crate::diagnostic::{Diagnostic, W011};
+use crate::operand_check::TargetDialects;
 use crate::project::{Project, ProjectError};
 use crate::semantic::{self, SemanticGraph};
 use crate::source_refs;
@@ -289,6 +290,13 @@ pub enum ParseFailures {
     /// Refuse that model and every model that reads it, and compile the
     /// rest: `rocky compile` and the LSP only.
     RefuseModel,
+    /// Refuse that model alone with `E074`, and keep it in the project as
+    /// the producer of its target: `rocky run` only. Its readers stay in the
+    /// project and compile against an unknown schema. The run holds each of
+    /// them back through the same containment that holds back a reader of a
+    /// model with any other compile error, whether it reads the model by its
+    /// name or by its target's qualified name.
+    KeepAsProducer,
 }
 
 /// [`compile`], but a model whose SQL does not parse is refused alone with
@@ -322,6 +330,86 @@ pub fn compile_preloaded_models_refusing_unparseable(
     )
 }
 
+/// [`compile`], but a model whose SQL does not parse is refused alone with
+/// [`E074`](crate::diagnostic::E074) and stays in the project as the
+/// producer of its target (#2618).
+///
+/// Only `rocky run` calls this. The model keeps its declared `depends_on`
+/// and derives no edge from its SQL; every check that reads its SQL skips
+/// it. A model that reads it compiles against an unknown schema, so the run
+/// can hold it back by its edge to the refused model. `rocky compile` uses
+/// [`compile_refusing_unparseable_models`] instead, which also refuses the
+/// readers; `rocky plan` and the policy plane keep [`compile`].
+pub fn compile_keeping_unparseable_producers(
+    config: &CompilerConfig,
+) -> Result<CompileResult, CompileError> {
+    let mut db = crate::salsa_compile::RockyDatabase::default();
+    compile_with_db_inner(&mut db, config, None, ParseFailures::KeepAsProducer)
+}
+
+/// [`compile_matching`] with the parse-failure rule of
+/// [`compile_keeping_unparseable_producers`].
+pub fn compile_matching_keeping_unparseable_producers(
+    config: &CompilerConfig,
+    models_glob: &str,
+) -> Result<CompileResult, CompileError> {
+    let mut db = crate::salsa_compile::RockyDatabase::default();
+    compile_with_db_inner(
+        &mut db,
+        config,
+        Some(models_glob),
+        ParseFailures::KeepAsProducer,
+    )
+}
+
+/// [`compile_preloaded_models`] with the parse-failure rule of
+/// [`compile_keeping_unparseable_producers`].
+pub fn compile_preloaded_models_keeping_unparseable_producers(
+    models: Vec<rocky_core::models::Model>,
+    config: &CompilerConfig,
+) -> Result<CompileResult, CompileError> {
+    let total_start = Instant::now();
+    let load_start = Instant::now();
+    compile_preloaded_models_inner(
+        models,
+        config,
+        total_start,
+        load_start,
+        ParseFailures::KeepAsProducer,
+    )
+}
+
+/// One `E074` error for each model in `failures`, a model whose SQL does not
+/// parse, kept in the project by [`ParseFailures::KeepAsProducer`].
+fn unparseable_producer_diagnostics(
+    models: &[rocky_core::models::Model],
+    failures: &[(String, String)],
+) -> Vec<Diagnostic> {
+    failures
+        .iter()
+        .map(|(name, reason)| {
+            let file = models
+                .iter()
+                .find(|m| &m.config.name == name)
+                .map(|m| m.file_path.display().to_string())
+                .unwrap_or_default();
+            Diagnostic::error(
+                crate::diagnostic::E074,
+                name,
+                format!(
+                    "the SQL of this model does not parse, so the model is refused and every \
+                     model that reads it is held back: {reason}"
+                ),
+            )
+            .with_span(crate::diagnostic::SourceSpan {
+                file,
+                line: 1,
+                col: 1,
+            })
+        })
+        .collect()
+}
+
 /// Split `models` into the models to compile and one `E074` error for each
 /// model refused: every model whose SQL does not parse (`failures`), and
 /// every model that reads one through a declared `depends_on` or a bare read
@@ -333,6 +421,7 @@ pub fn compile_preloaded_models_refusing_unparseable(
 fn split_unparseable_models(
     models: Vec<rocky_core::models::Model>,
     failures: &[(String, String)],
+    dialects: &TargetDialects,
 ) -> (Vec<rocky_core::models::Model>, Vec<Diagnostic>) {
     use std::collections::{BTreeMap, BTreeSet};
     let failed: BTreeMap<&str, &str> = failures
@@ -340,7 +429,7 @@ fn split_unparseable_models(
         .map(|(model, reason)| (model.as_str(), reason.as_str()))
         .collect();
     let mut readers: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for (consumer, producer) in crate::resolve::derived_model_edges(&models) {
+    for (consumer, producer) in crate::resolve::derived_model_edges(&models, dialects) {
         readers.entry(producer).or_default().insert(consumer);
     }
     for model in &models {
@@ -503,30 +592,60 @@ fn compile_preloaded_models_inner(
     parse_failures: ParseFailures,
 ) -> Result<CompileResult, CompileError> {
     let mut run_var_diagnostics = substitute_run_vars_into_models(&mut models, &config.run_vars);
+    // The models kept by `KeepAsProducer` though their SQL does not parse.
+    let mut unparseable: HashSet<String> = HashSet::new();
     let project = match parse_failures {
-        ParseFailures::RefuseProject => {
-            Project::from_models_with_externals(models, &config.external_dependencies)?
-        }
+        ParseFailures::RefuseProject => Project::from_models_for_targets(
+            models,
+            &config.external_dependencies,
+            &config.target_dialects,
+        )?,
         // Only a project with a model that does not parse is split and
         // resolved a second time.
         ParseFailures::RefuseModel => {
-            match Project::from_models_with_externals(models.clone(), &config.external_dependencies)
-            {
+            match Project::from_models_for_targets(
+                models.clone(),
+                &config.external_dependencies,
+                &config.target_dialects,
+            ) {
                 Ok(project) => project,
                 Err(ProjectError::Resolve(
                     crate::resolve::ResolveError::LineageExtractionMany { failures },
                 )) => {
-                    let (kept, refusals) = split_unparseable_models(models, &failures);
+                    let (kept, refusals) =
+                        split_unparseable_models(models, &failures, &config.target_dialects);
                     run_var_diagnostics.extend(refusals);
-                    Project::from_models_with_externals(kept, &config.external_dependencies)?
+                    Project::from_models_for_targets(
+                        kept,
+                        &config.external_dependencies,
+                        &config.target_dialects,
+                    )?
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        ParseFailures::KeepAsProducer => {
+            let (project, failures) = Project::from_models_keeping_unparseable(
+                models,
+                &config.external_dependencies,
+                &config.target_dialects,
+            )?;
+            run_var_diagnostics
+                .extend(unparseable_producer_diagnostics(&project.models, &failures));
+            unparseable.extend(failures.into_iter().map(|(name, _)| name));
+            project
         }
     };
     let project_load_ms = load_start.elapsed().as_millis() as u64;
 
     let mut result = compile_project(project, config, run_var_diagnostics)?;
+    // A kept model's SQL is unknown, so any other statement about it (a
+    // `SELECT *` note from its stand-in lineage) is not about its SQL.
+    if !unparseable.is_empty() {
+        result
+            .diagnostics
+            .retain(|d| &*d.code == crate::diagnostic::E074 || !unparseable.contains(&d.model));
+    }
     result.timings.project_load_ms = project_load_ms;
     result.timings.total_ms = total_start.elapsed().as_millis() as u64;
 
@@ -637,6 +756,7 @@ pub fn compile_project(
                 &type_check.typed_models,
                 ContractScope {
                     graph: &semantic_graph,
+                    shadowed: &type_check.shadowed_sources,
                     targets: &config.target_dialects,
                     models: &project.models,
                     strict: config.strict_contracts,
@@ -741,12 +861,14 @@ pub fn compile_project(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E045 / W045: two-part reads of a table absent from a known schema.
     diagnostics.extend(source_refs::check_source_table_refs(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E064: a one-part read that is a near-miss of a model name. Reads every
     // model's name, so it is recomputed whole on both paths.
@@ -754,6 +876,7 @@ pub fn compile_project(
         &project.models,
         &config.source_schemas,
         &names_outside_the_compile(config),
+        &config.target_dialects,
     ));
     // Downstream consumers: every `depends_on` entry must name a model (E060).
     let (consumers, consumer_diagnostics) =
@@ -764,6 +887,7 @@ pub fn compile_project(
     diagnostics.extend(crate::udf::check_model_calls(
         &project.models,
         semantic_graph.functions(),
+        &config.target_dialects,
     ));
     diagnostics.extend(crate::governance::governance_diagnostics(
         &project,
@@ -880,7 +1004,11 @@ pub fn compile_incremental(
     let load_start = Instant::now();
     let mut models = Project::load_models(&config.models_dir, Some(&config.project_freshness))?;
     let run_var_diagnostics = substitute_run_vars_into_models(&mut models, &config.run_vars);
-    let project = Project::from_models_with_externals(models, &config.external_dependencies)?;
+    let project = Project::from_models_for_targets(
+        models,
+        &config.external_dependencies,
+        &config.target_dialects,
+    )?;
     let project_load_ms = load_start.elapsed().as_millis() as u64;
 
     let sg_start = Instant::now();
@@ -1019,6 +1147,7 @@ pub fn compile_incremental(
                 &type_check.typed_models,
                 ContractScope {
                     graph: &semantic_graph,
+                    shadowed: &type_check.shadowed_sources,
                     targets: &config.target_dialects,
                     models: &project.models,
                     strict: config.strict_contracts,
@@ -1112,12 +1241,14 @@ pub fn compile_incremental(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E045 / W045: two-part reads of a table absent from a known schema.
     diagnostics.extend(source_refs::check_source_table_refs(
         &project.models,
         &config.source_schemas,
         &config.source_provenance,
+        &config.target_dialects,
     ));
     // E064: a one-part read that is a near-miss of a model name. Reads every
     // model's name, so it is recomputed whole on both paths.
@@ -1125,6 +1256,7 @@ pub fn compile_incremental(
         &project.models,
         &config.source_schemas,
         &names_outside_the_compile(config),
+        &config.target_dialects,
     ));
     // Same check as the full path; it reads only the consumer files and the
     // model names, so recomputing it keeps incremental equal to from-scratch.
@@ -1135,6 +1267,7 @@ pub fn compile_incremental(
     diagnostics.extend(crate::udf::check_model_calls(
         &project.models,
         semantic_graph.functions(),
+        &config.target_dialects,
     ));
     diagnostics.extend(crate::governance::governance_diagnostics(
         &project,
@@ -1328,7 +1461,7 @@ fn cast_target_reason(target: &crate::operand_check::OperandTarget) -> String {
 /// Why `column` of `model` has no known type, for the `E059` message.
 fn unknown_type_reason(
     graph: &SemanticGraph,
-    typed_models: &IndexMap<String, Vec<TypedColumn>>,
+    relations: crate::typecheck::Relations<'_>,
     model: &str,
     column: &str,
     target: &crate::operand_check::OperandTarget,
@@ -1341,10 +1474,10 @@ fn unknown_type_reason(
     };
     let source = &*edge.source.model;
     let source_column = &*edge.source.column;
-    let input_type = typed_models
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(source))
-        .and_then(|(_, columns)| columns.iter().find(|c| &*c.name == source_column))
+    // What the read reaches when the SQL runs, as the type checker typed
+    // it (#2695): not the model the read's spelling names.
+    let input_type = relations
+        .column(model, source, source_column)
         .map(|c| &c.data_type);
     match (input_type, &edge.transform) {
         (None, _) => {
@@ -1384,6 +1517,9 @@ fn names_outside_the_compile(config: &CompilerConfig) -> std::collections::BTree
 #[derive(Clone, Copy)]
 struct ContractScope<'a> {
     graph: &'a SemanticGraph,
+    /// The source schemas a model's name shadows, to type a read of that
+    /// name that does not reach the model (#2674).
+    shadowed: &'a HashMap<String, Vec<TypedColumn>>,
     targets: &'a crate::operand_check::TargetDialects,
     /// The project's models, for the repeated-name check (`E062`).
     models: &'a [rocky_core::models::Model],
@@ -1465,6 +1601,7 @@ fn validate_all_contracts(
 ) -> Vec<Diagnostic> {
     let ContractScope {
         graph,
+        shadowed,
         targets,
         models,
         strict,
@@ -1485,7 +1622,9 @@ fn validate_all_contracts(
             let target = targets.for_model(model_name);
             let diags = if strict {
                 let reason = |column: &str| {
-                    unknown_type_reason(graph, typed_models, model_name, column, target)
+                    let relations =
+                        crate::typecheck::Relations::new(graph, typed_models, None, shadowed, None);
+                    unknown_type_reason(graph, relations, model_name, column, target)
                 };
                 contracts::validate_contract_with(model_name, schema, contract, Some(&reason))
             } else {
@@ -2200,8 +2339,10 @@ mod tests {
         let project = crate::project::Project::from_models(Vec::new()).unwrap();
         let graph = crate::semantic::build_semantic_graph(&project, &HashMap::new()).unwrap();
         let targets = crate::operand_check::TargetDialects::default();
+        let shadowed = HashMap::new();
         let scope = ContractScope {
             graph: &graph,
+            shadowed: &shadowed,
             targets: &targets,
             models: &[],
             strict: false,
@@ -2910,6 +3051,7 @@ mod tests {
                 models: vec!["a".to_string(), "b".to_string()],
             }],
             unified_dag: None,
+            target_dialects: TargetDialects::default(),
         };
 
         let diags = target_collision_diagnostics(&project);
@@ -2944,6 +3086,7 @@ mod tests {
             resolve_diagnostics: vec![],
             target_collisions: vec![],
             unified_dag: None,
+            target_dialects: TargetDialects::default(),
         };
         assert!(target_collision_diagnostics(&project).is_empty());
     }
@@ -3831,6 +3974,123 @@ mod tests {
         let strict = compile(&config).expect("compile");
         assert_eq!(diagnostic_set(&tolerant), diagnostic_set(&strict));
         assert!(!tolerant.has_errors);
+    }
+
+    /// `rocky run`'s compile (#2618): a model whose SQL does not parse is
+    /// refused alone and stays the producer of its target. Its readers, by
+    /// any spelling, compile with no error of their own, so the run holds
+    /// them back as readers of a refused model.
+    #[test]
+    fn an_unparseable_model_is_kept_as_a_producer_for_the_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::write(
+            models_dir.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        )
+        .expect("write _defaults.toml");
+        let write = |name: &str, sql: &str, extra: &str| {
+            std::fs::write(
+                models_dir.join(format!("{name}.toml")),
+                format!("name = \"{name}\"\n{extra}"),
+            )
+            .expect("write sidecar");
+            std::fs::write(models_dir.join(format!("{name}.sql")), sql).expect("write model");
+        };
+        write("good", "SELECT 1 AS id", "");
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere", "");
+        write("reads_bad", "SELECT id, amount + 1 AS next FROM bad", "");
+        write("reads_reader", "SELECT id FROM reads_bad", "");
+        write("reads_bad_2part", "SELECT id FROM marts.bad", "");
+        write("reads_bad_3part", "SELECT id FROM analytics.marts.bad", "");
+        write("reads_good", "SELECT id FROM good", "");
+        write("declares_bad", "SELECT 2 AS id", "depends_on = [\"bad\"]\n");
+        let config = CompilerConfig {
+            models_dir: models_dir.clone(),
+            ..Default::default()
+        };
+
+        let result = compile_keeping_unparseable_producers(&config).expect("compile");
+        assert!(result.has_errors, "a refused model fails the compile");
+        let errors: Vec<(String, String)> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+            .map(|d| (d.code.to_string(), d.model.clone()))
+            .collect();
+        assert_eq!(
+            errors,
+            vec![("E074".to_string(), "bad".to_string())],
+            "only the unparseable model is refused: {:?}",
+            result.diagnostics
+        );
+        let bad = result
+            .diagnostics
+            .iter()
+            .find(|d| d.model == "bad")
+            .expect("bad is reported");
+        assert!(bad.message.contains("does not parse"), "{bad:?}");
+        assert!(
+            bad.span
+                .as_ref()
+                .is_some_and(|s| s.file.ends_with("bad.sql")),
+            "the span names the file: {bad:?}"
+        );
+        // Every model stays in the project: the run reads its target and
+        // edges from here.
+        for name in [
+            "good",
+            "bad",
+            "reads_bad",
+            "reads_reader",
+            "reads_bad_2part",
+            "reads_bad_3part",
+            "reads_good",
+            "declares_bad",
+        ] {
+            assert!(result.project.model(name).is_some(), "{name} is kept");
+        }
+        let depends_on = |name: &str| {
+            result
+                .project
+                .dag_nodes
+                .iter()
+                .find(|n| n.name == name)
+                .map(|n| n.depends_on.clone())
+                .expect("dag node")
+        };
+        assert_eq!(
+            depends_on("bad"),
+            Vec::<String>::new(),
+            "no edge from bad SQL"
+        );
+        assert_eq!(depends_on("reads_bad"), vec!["bad".to_string()]);
+        assert_eq!(depends_on("declares_bad"), vec!["bad".to_string()]);
+        assert_eq!(depends_on("reads_reader"), vec!["reads_bad".to_string()]);
+        // A reader sees the refused model's columns as unknown, not absent.
+        let reads_bad = result
+            .type_check
+            .typed_models
+            .get("reads_bad")
+            .expect("reads_bad typed");
+        assert!(
+            reads_bad.iter().any(|c| c.name == "id"),
+            "the reader keeps its columns: {reads_bad:?}"
+        );
+
+        // The other compiles are unchanged: the strict one refuses the
+        // project, `rocky compile`'s refuses the readers too.
+        assert!(compile(&config).is_err());
+        let compile_cmd = compile_refusing_unparseable_models(&config).expect("compile");
+        assert!(compile_cmd.project.model("bad").is_none());
+
+        // Healthy project: the same result as the strict compile.
+        write("bad", "SELECT 3 AS id, 4 AS amount", "");
+        let kept = compile_keeping_unparseable_producers(&config).expect("compile");
+        let strict = compile(&config).expect("compile");
+        assert_eq!(diagnostic_set(&kept), diagnostic_set(&strict));
+        assert!(!kept.has_errors);
     }
 
     /// The guard behind the rules above. `compile_incremental` keeps a

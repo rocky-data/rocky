@@ -114,6 +114,8 @@ mod trace;
 mod validate;
 mod validate_migration;
 mod warehouse_read;
+#[cfg(test)]
+pub(crate) mod warehouse_reading_fixture;
 mod watch;
 
 pub use adapter::{
@@ -158,9 +160,10 @@ pub use ci_diff::{
 pub(crate) use ci_diff::{GIT_OPTIONAL_LOCKS_ENV, GIT_OPTIONAL_LOCKS_VALUE};
 pub use compact::{run_compact, run_compact_apply, run_compact_catalog, run_measure_dedup};
 pub use compare::compare;
+pub(crate) use compile::checked_target_dialects_at;
 pub use compile::{
-    ModelScope, apply_model_target_gates, compile_output, run_compile, run_compile_dbt_attach,
-    run_compile_with_options,
+    ModelScope, apply_model_target_gates, compile_output, compile_output_scoped, run_compile,
+    run_compile_dbt_attach, run_compile_with_options,
 };
 pub use completions::run_completions;
 pub use compliance::{
@@ -250,7 +253,7 @@ pub use preview::{
     PreviewDiffAlgorithmSelector, run_preview_cost, run_preview_create, run_preview_diff,
 };
 #[cfg(test)]
-pub(crate) use preview_rows::PREPARE_HOLD_FOR_TEST;
+pub(crate) use preview_rows::{PREPARE_HOLD_FOR_TEST, QUERY_HOLD_FOR_TEST};
 pub use preview_rows::{PreviewFailure, compute_preview_rows, run_preview_rows};
 pub use product::{
     run_product_approve, run_product_clear_breach, run_product_compile, run_product_journal,
