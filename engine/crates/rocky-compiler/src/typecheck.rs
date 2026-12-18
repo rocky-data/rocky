@@ -2223,7 +2223,7 @@ fn check_time_interval_placeholders(
                 });
                 let truncation_cause = !bounds(emitted_rows_window_bound_on(
                     &statements,
-                    &free_names,
+                    &names,
                     Some(grain),
                     Judge {
                         grain_only: true,
@@ -2750,10 +2750,12 @@ struct CteScope<'c> {
     /// `order_date`.
     grain: Option<rocky_ir::TimeGrain>,
     /// Judge the direction of a placeholder shift without [`Self::grain`]
-    /// (W024 cause finding). Implied by `grain`.
+    /// (W024 cause finding). Implied by `grain`, except for a
+    /// `grain_only` walk.
     judge_shift: bool,
     /// Judge an inclusive end (`<= @end_date`, `BETWEEN ... AND @end_date`)
-    /// without [`Self::grain`] (W024 cause finding). Implied by `grain`.
+    /// without [`Self::grain`] (W024 cause finding). Implied by `grain`, except for a
+    /// `grain_only` walk.
     judge_inclusive: bool,
 }
 
@@ -2772,9 +2774,10 @@ impl CteScope<'_> {
     /// Whether a shift on the placeholder side widens the window past the
     /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
     /// later. Only the [`W024`] walk judges direction: with [`Self::grain`]
-    /// set, or with the cause-finding walk's `judge_shift`. The plain
-    /// grain-free walk still passes, so W024 can name the shift. [`E024`] accepts any shift. A shift of unknown direction does
-    /// not widen.
+    /// set (but not a `grain_only` walk), or with the cause-finding walk's
+    /// `judge_shift`. The plain grain-free walk still passes, so W024 can
+    /// name the shift. [`E024`] accepts any shift. A shift of unknown
+    /// direction does not widen.
     fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
         self.columns.is_some()
             && self.judge_shift
@@ -14775,6 +14778,16 @@ mod tests {
         let message = w024_message("order_date", sql);
         assert!(message.contains("moves `@start_date` earlier"), "{message}");
         assert!(message.contains("`<= @end_date`"), "{message}");
+    }
+
+    /// An inclusive end alone does not name a truncation.
+    #[test]
+    fn w024_inclusive_end_alone_does_not_name_a_truncation() {
+        let sql = "SELECT order_date FROM raw.orders \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(!message.contains("truncation"), "{message}");
     }
 
     /// A truncation plus an inclusive end gets one message that names both.
