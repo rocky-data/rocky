@@ -14466,15 +14466,16 @@ mod tests {
     fn test_w024_same_name_ctes_in_different_scopes() {
         let w = "WHERE order_at >= @start_date AND order_at < @end_date";
         let v = "WHERE ts >= @start_date AND ts < @end_date";
-        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
-        let linked =
-            format!("SELECT ts AS x, 1 AS n FROM b {v} UNION ALL SELECT order_at, 2 FROM c {w}");
-        // The inner `s` links nothing to `id`; the later branch reads the
-        // outer, unlinked `s`. W024 still fires: `id` is unfiltered.
+        // The inner `s` links `id` to `ts`. The outer `s` does not. The
+        // later branch reads the outer `s`, so `id` stays unfiltered and
+        // W024 fires. If the inner CTE leaked out of its scope, the link
+        // would silence W024.
         let sql = format!(
-            "WITH s AS (SELECT ts, id FROM b {v}) {a} UNION ALL \
-             SELECT ts, id FROM (WITH s AS ({linked}) SELECT x AS ts, n AS id FROM s) t \
-             UNION ALL SELECT ts, id FROM s"
+            "WITH s AS (SELECT ts, id FROM b {v}) \
+             SELECT id, order_at AS order_date FROM a {w} UNION ALL \
+             SELECT kk, order_at FROM (WITH s AS (SELECT id FROM x UNION ALL SELECT ts FROM y) \
+             SELECT e.kk, e.order_at FROM e JOIN s ON e.j = s.j) t {w} UNION ALL \
+             SELECT ts, id FROM s"
         );
         assert!(w024_fires("order_date", &sql), "{sql}");
     }
