@@ -14852,6 +14852,28 @@ mod tests {
         assert!(message.contains("a truncation coarser"), "{message}");
     }
 
+    /// #3116: a truncation inside a subquery that feeds the filter is named.
+    #[test]
+    fn w024_names_a_truncation_in_a_subquery() {
+        let sql = "SELECT order_date FROM t WHERE order_date IN \
+                   (SELECT DATE_TRUNC('month', d) FROM s \
+                   WHERE d >= @start_date AND d <= @end_date)";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("a truncation coarser"), "{message}");
+    }
+
+    /// #3116: a CTE that truncates a different column leaves the cause
+    /// unnamed as a truncation of the filtered column.
+    #[test]
+    fn w024_does_not_name_a_truncation_the_filter_does_not_reach() {
+        let sql = "WITH k AS (SELECT DATE_TRUNC('month', b) AS order_date FROM z) \
+                   SELECT order_date, COALESCE(b, c) AS b FROM t \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(!message.contains("a truncation coarser"), "{message}");
+    }
+
     /// #3089: a zero interval written as a time is no shift, and the
     /// sub-hour unit names of Snowflake and DuckDB keep the value in range.
     #[test]
