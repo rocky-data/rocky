@@ -251,11 +251,20 @@ fn the_policy_gates_a_job_by_the_stricter_class() {
 /// that ran it is gone.
 #[test]
 fn a_cancelled_run_keeps_the_name_of_who_stopped_it() {
-    let project =
-        Project::new("[[hook.on_pipeline_start]]\ncommand = \"sleep 30\"\ntimeout_ms = 40000\n");
+    let marker = tempfile::tempdir().unwrap();
+    let started = marker.path().join("started");
+    let project = Project::new(&format!(
+        "[[hook.on_pipeline_start]]\ncommand = \"touch '{}'; sleep 90\"\ntimeout_ms = 100000\n",
+        started.display()
+    ));
     let server = project.serve(&[]);
     let id = server.submit(ALICE, "run", "{}");
-    std::thread::sleep(Duration::from_secs(2));
+    // The run is in its hook, so it cannot finish before the cancel.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the run never reached its hook");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let (status, body) = server.http(BOT, "POST", &format!("/api/v1/jobs/{id}/cancel"), "");
     assert!(status.contains("202"), "{status}: {body}");
     let check = |job: &serde_json::Value| {
@@ -279,13 +288,33 @@ fn a_refused_start_names_the_problem_and_no_digest() {
     assert!(!out.contains(&digest(ALICE)), "{out}");
 }
 
+/// The stderr of a `rocky serve` that must refuse to start. One that starts
+/// is killed at the deadline, so it fails the test and does not hang it.
 fn refused_start(project: &Project, file: &Path) -> String {
-    let out = rocky()
+    let mut child = rocky()
         .current_dir(&project.root)
         .args(["serve", "--port", "0", "--token-file"])
         .arg(file)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the server must refuse to start");
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rocky serve");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        exited && !out.status.success(),
+        "the server must refuse to start: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

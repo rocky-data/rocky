@@ -32,8 +32,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rocky_core::config::{PolicyPrincipal, PrincipalId};
@@ -63,6 +63,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// stalled mount) holds its lane, so it can block at most this many workers.
 const READ_LANES: usize = 4;
 
+/// How often the same refusal is logged again. Anyone who can reach the server
+/// can send a well-formed credential, so one line per request would let them
+/// fill the log.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The shortest run of hex digits [`redact_hex`] hides: half a digest, so one
+/// cut short by a bad edit is hidden too.
+const REDACT_HEX_LEN: usize = 32;
+
 /// The person behind a request, as a checked token named them.
 ///
 /// The auth middleware attaches it to the request. Nothing else builds one
@@ -89,7 +98,8 @@ impl Caller {
     }
 }
 
-/// Why the token file was refused. No message carries a digest.
+/// Why the token file was refused. Text from the file passes [`redact_hex`]
+/// first, so no message carries a digest, even one written in the wrong field.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenFileError {
     /// The platform gives no file mode to check.
@@ -228,14 +238,18 @@ impl TokenSet {
                 .span()
                 .and_then(|span| text.get(..span.start))
                 .map(|before| before.matches('\n').count() + 1),
-            message: e.message().to_string(),
+            // Serde quotes a value of the wrong type.
+            message: redact_hex(e.message()),
         })?;
         let mut ids = BTreeSet::new();
         let mut digests = BTreeSet::new();
         let mut entries = Vec::with_capacity(raw.token.len());
         for (index, raw) in raw.token.into_iter().enumerate() {
             let entry = index + 1;
-            let bad = |reason: String| TokenFileError::Entry { entry, reason };
+            let bad = |reason: String| TokenFileError::Entry {
+                entry,
+                reason: redact_hex(&reason),
+            };
             // The same grammar as a name: no separator, no case variants.
             let token_id: String = PrincipalId::try_from(raw.token_id)
                 .map_err(|e| bad(format!("token_id: {e}")))?
@@ -278,7 +292,7 @@ impl TokenSet {
             if !allow_full && scope == TokenScope::Full && parsed.live(now) {
                 return Err(TokenFileError::FullScopeOnSharedServer {
                     entry,
-                    token_id: parsed.caller.token_id,
+                    token_id: redact_hex(&parsed.caller.token_id),
                 });
             }
             entries.push(parsed);
@@ -352,6 +366,28 @@ fn is_lower_hex_64(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// `text` with every run of [`REDACT_HEX_LEN`] or more hex digits replaced.
+fn redact_hex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+        let (before, tail) = rest.split_at(start);
+        let end = tail
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(tail.len());
+        let (run, after) = tail.split_at(end);
+        out.push_str(before);
+        out.push_str(if run.len() >= REDACT_HEX_LEN {
+            "<redacted>"
+        } else {
+            run
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Whether `secret` has the shape of a named token. Checked before the file is
 /// read, so a request with any other credential costs no read. It also keeps a
 /// short, guessable secret out: a fast digest is safe only for random bits.
@@ -366,6 +402,29 @@ fn is_well_formed_secret(secret: &str) -> bool {
 pub struct TokenFile {
     source: Arc<Source>,
     lanes: Arc<tokio::sync::Semaphore>,
+    refusals: Arc<RefusalLog>,
+}
+
+/// The last refusal logged, and when.
+#[derive(Default)]
+struct RefusalLog(Mutex<Option<(String, Instant)>>);
+
+impl RefusalLog {
+    /// Whether to log `message` at `now`: it differs from the last one logged,
+    /// or [`REFUSAL_LOG_INTERVAL`] has passed. A `true` records it as logged.
+    ///
+    /// A good read in between does not reset this. Reads that time out under
+    /// load, between reads that work, must not log each time.
+    fn is_due(&self, message: &str, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let repeat = last.as_ref().is_some_and(|(logged, at)| {
+            logged == message && now.saturating_duration_since(*at) < REFUSAL_LOG_INTERVAL
+        });
+        if !repeat {
+            *last = Some((message.to_string(), now));
+        }
+        !repeat
+    }
 }
 
 struct Source {
@@ -396,6 +455,7 @@ impl TokenFile {
                 allow_full,
             }),
             lanes: Arc::new(tokio::sync::Semaphore::new(READ_LANES)),
+            refusals: Arc::default(),
         }
     }
 
@@ -432,12 +492,18 @@ impl TokenFile {
 
     /// [`Self::load`], with a refused file logged and answered as "no token
     /// matches". The caller gets the same `401` as for a wrong token; the
-    /// reason goes to the operator's log.
+    /// reason goes to the operator's log, at once when it is new and then at
+    /// most once per [`REFUSAL_LOG_INTERVAL`].
     async fn load_or_refuse(&self) -> Option<TokenSet> {
         match self.load().await {
             Ok(set) => Some(set),
             Err(error) => {
-                tracing::error!(%error, "the token file was refused; every named token is refused");
+                if self.refusals.is_due(&error.to_string(), Instant::now()) {
+                    tracing::error!(
+                        %error,
+                        "the token file was refused; every named token is refused"
+                    );
+                }
                 None
             }
         }
@@ -767,10 +833,53 @@ mod tests {
             good.replace(&digest, &format!("{digest}00")),
             good.replace(&format!("\"{digest}\""), &format!("\"{digest}")),
             good.clone() + &good,
+            // The digest in the wrong field: each of these errors quotes it.
+            good.replace("revoked = false", &format!("revoked = \"{digest}\"")),
+            good.replace("\"human\"", &format!("\"{digest}\"")),
+            good.replace("\"full\"", &format!("\"{digest}\"")),
+            good.replace("\"alice\"", &format!("\"{digest}\"")),
+            good.replace("token_id = \"a\"", &format!("token_id = \"{digest}\"")),
+            good.replace("revoked = false", &format!("revoked = false\n{hex} = 1")),
         ] {
+            assert_ne!(bad, good);
             let message = refusal(&bad);
             assert!(!message.contains(hex), "{message}");
         }
+
+        // A digest without its prefix is a valid `token_id`.
+        let named = good.replace(
+            "token_id = \"a\"",
+            &format!("token_id = \"{}\"", &hex[..63]),
+        );
+        let error = TokenSet::parse(&named, false, Utc::now())
+            .map(|_| ())
+            .expect_err("a live full entry on a shared server");
+        assert!(!error.to_string().contains(&hex[..63]), "{error}");
+    }
+
+    #[test]
+    fn only_a_long_run_of_hex_is_redacted() {
+        let long = "aB3".repeat(11);
+        assert_eq!(
+            redact_hex(&format!("é `{long}`, sha256:{long}é")),
+            "é `<redacted>`, sha256:<redacted>é"
+        );
+        let short = "expected a boolean, got `deadbeef`";
+        assert_eq!(redact_hex(short), short);
+        assert_eq!(redact_hex(&long[..31]), long[..31]);
+        assert_eq!(redact_hex(&long[..32]), "<redacted>");
+    }
+
+    #[test]
+    fn a_refusal_is_logged_when_it_is_new_or_a_minute_old() {
+        let log = RefusalLog::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(log.is_due("a", at(0)));
+        assert!(!log.is_due("a", at(59)));
+        assert!(log.is_due("a", at(60)), "a repeat is logged again");
+        assert!(log.is_due("b", at(61)), "a new reason is logged at once");
+        assert!(!log.is_due("b", at(62)));
     }
 
     #[test]
@@ -938,6 +1047,47 @@ mod tests {
 
         /// The Kubernetes layout: `t.toml` → `..data/t.toml`, `..data` → a
         /// dated directory. An update swaps `..data` with a rename.
+        /// Counts the error events of its thread.
+        struct CountErrors(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl tracing::Subscriber for CountErrors {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::ERROR
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        #[tokio::test]
+        async fn requests_against_a_broken_file_do_not_flood_the_log() {
+            let fx = Fixture::new();
+            let path = fx.write("secrets/tokens.toml", "not a token file");
+            let file = fx.file(&path);
+            let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let _guard = tracing::subscriber::set_default(CountErrors(Arc::clone(&errors)));
+            let logged = || errors.load(std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                assert!(
+                    file.clone()
+                        .authenticate_secret(&secret('a'))
+                        .await
+                        .is_none()
+                );
+            }
+            assert_eq!(logged(), 1);
+            fx.write("secrets/tokens.toml", "");
+            assert!(file.authenticate_secret(&secret('a')).await.is_none());
+            assert_eq!(logged(), 2, "another reason is logged at once");
+        }
+
         #[tokio::test]
         async fn a_symlink_swap_takes_effect_on_the_next_request() {
             let fx = Fixture::new();

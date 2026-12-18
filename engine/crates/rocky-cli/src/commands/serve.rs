@@ -93,7 +93,8 @@
 //!   --scheduler, no ROCKY_WEBHOOK_SECRET           -> refused
 //!   a live `full` entry, on a non-loopback bind or
 //!     with --allowed-host / --allowed-origin       -> refused, with or without --ui
-//!   loopback                                       -> every request needs a token
+//!   loopback                                       -> a token is needed, as on any bind
+//!                                                     (health and the signed webhook are exempt)
 //!   --ui                                           -> no token generated or printed
 //! ```
 //!
