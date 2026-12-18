@@ -2189,13 +2189,16 @@ mod tests {
         }
         match crate::commands::branch::approver_identity_pub() {
             Ok(identity) => {
-                result.expect("an identity resolves, so the approval lands");
+                let output = result.expect("an identity resolves, so the approval lands");
                 let ReviewMarkerState::Approved(marker) = review_marker_state(dir.path(), &plan_id)
                 else {
                     panic!("the marker must parse and name the plan");
                 };
                 assert_eq!(marker.approver.source, ApproverSource::HttpApi);
                 assert_eq!(marker.approver.email, identity.email);
+                // The marker names the ledger row written with it.
+                assert!(marker.decision_ref.is_some());
+                assert_eq!(marker.decision_ref, output.decision_ref);
             }
             Err(_) => {
                 let err = result.expect_err("no identity over the HTTP API must refuse");

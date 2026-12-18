@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Release and install this version before the engine that writes named callers.** That engine's audit output can hold `principal_id_source: "serve_token"`. Rocky SDK 0.36.0 rejects the value.
+
+### Added
+
+- The generated audit models gain `principal_token_id`, and `principal_id_source` accepts `serve_token`. A run in the generated history model gains `actor`.
+
 ## [0.36.0] — 2026-12-11
 
 For engine 1.98.0.
