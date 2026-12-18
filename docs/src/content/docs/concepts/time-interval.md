@@ -119,7 +119,10 @@ To clear it, filter on `order_date` or on the column it is projected from. Or se
 
 A column named like a date part (`day`, `hour`, `month`) is a column. Only the unit argument of a function, as `day` in `DATEADD(day, 1, ts)`, is not.
 
-Names are not scoped to a branch. A name that a link adds from one branch can match a column of another branch. For example, a later branch that selects the truncated `DATE_TRUNC('month', order_at) AS d` of the first branch, next to a branch that links `d` to the time column, can make `W024` fire on a correct model.
+A link of a set operation continues only into a set operation that the linked branch reads, in a subquery or a CTE. Below that, Rocky compares names, not the tables they come from, so `W024` can be wrong in two ways:
+
+- It can stay quiet on a wrong model. This happens when a later branch emits an unfiltered `id` as the time column, and also reads a `UNION` that links another `id` to the column it filters.
+- It can fire on a correct model. This happens when a link adds the name `d` from one branch, and another branch selects a truncated `DATE_TRUNC('month', order_at) AS d`.
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
 

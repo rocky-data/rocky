@@ -2362,11 +2362,12 @@ fn check_time_interval_placeholders(
 ///   adds the columns of `<term2>`;
 /// - a later branch of a set operation (`UNION`, `INTERSECT`, `EXCEPT`),
 ///   with a column of the first branch at the same position in the set, adds
-///   the columns of the branch's term at that position (#3083). A set
-///   operation's positional links do not chain: a link of set operation `n`
-///   fires only when its key is reachable without a link of `n`, so a
-///   rename or an equality after a positional link cannot carry one
-///   branch's column to another's.
+///   the columns of the branch's term at that position (#3083). After a
+///   positional link into a branch, only the positional links of a set
+///   operation inside that branch apply (#3104): in its subqueries, or in a
+///   CTE it reads, directly or through another CTE. So the links of one set
+///   operation, or of two unrelated ones, do not chain, and a rename or an
+///   equality in between cannot carry one branch's column to another's.
 ///
 /// A term is a column term ([`is_column_term`]), as in
 /// `CAST(event_ts AS DATE)`. With `grain` set, a rename or `IN` link counts
@@ -2374,12 +2375,14 @@ fn check_time_interval_placeholders(
 /// ([`keeps_window`], #2907): a shift or a coarser truncation does not. With
 /// `grain` unset, every column term counts; [`W024`] uses that set only to
 /// word its message. Qualifiers are ignored. The links are taken
-/// wherever they appear (under `OR`, in an outer join), so the set can be too
-/// large: W024 then stays quiet. A link missing from this list (a column
+/// wherever they appear (under `OR`, in an outer join), and names are not
+/// scoped to a subquery: a set operation inside a branch can link a column
+/// that has the same name as one the branch reads from another table. So the
+/// set can be too large: W024 then stays quiet. A link missing from this list (a column
 /// list after a wildcard, for one) makes the set too small, and W024 can
-/// then fire on a correct model. So can a name that a later hop adds, because
-/// names are not scoped to a branch: a positional link adds `d` from one
-/// branch, and another branch's truncated `d` then reads as the time column.
+/// then fire on a correct model. So can a name that a later hop adds: a
+/// positional link adds `d` from one branch, and another branch's truncated
+/// `d` then reads as the time column.
 fn time_column_names(
     statements: &[Statement],
     time_column: &str,
@@ -2388,32 +2391,51 @@ fn time_column_names(
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
 
-    /// Each link in `.0`: when any name in the first list is in the set, add
-    /// every name in the second. `.1` is the grain a renaming term must keep
-    /// the value inside, if any.
-    ///
-    /// `.2` holds the positional links of a set operation (#3083), each with
-    /// the id of its set operation (`.3` counts them). A key must be in the
-    /// set already, and reachable without a link of the same set operation:
-    /// a position names a column of its own branch, so chaining by name
-    /// would let one branch's column reach another's. All links repeat
-    /// until the set stops growing, so a name that a positional link adds
-    /// can feed a rename in a later hop.
-    struct Renames(
-        Vec<(Vec<String>, Vec<String>)>,
-        Option<rocky_ir::TimeGrain>,
-        Vec<(String, Vec<String>, usize)>,
-        usize,
-    );
+    /// A link of a later set-operation branch (#3083): `key` is the output
+    /// name at a position, `columns` the names in the branch's term there.
+    struct Positional {
+        key: String,
+        columns: Vec<String>,
+        /// The query that holds the set operation, as an index into the
+        /// queries in visit order.
+        query: usize,
+        /// The branch, by address: the AST does not move during the walk.
+        branch: *const ast::Select,
+    }
+
+    #[derive(Default)]
+    struct Renames {
+        /// When any name in the first list is in the set, add every name in
+        /// the second.
+        links: Vec<(Vec<String>, Vec<String>)>,
+        /// The grain a renaming term must keep the value inside, if any.
+        grain: Option<rocky_ir::TimeGrain>,
+        positional: Vec<Positional>,
+        /// The queries visited so far.
+        queries: usize,
+        /// For each open query or `SELECT`, innermost last: the queries with
+        /// positional links inside it, and the length of [`Self::ctes`] when
+        /// it opened.
+        open: Vec<(HashSet<usize>, usize)>,
+        /// The CTEs visible here, innermost last: lowercased name and the
+        /// queries with positional links inside it. A CTE is listed only
+        /// after its body, so a recursive reference adds nothing.
+        ctes: Vec<(String, HashSet<usize>)>,
+        /// The lowercased name of each CTE whose body is not visited yet.
+        cte_bodies: HashMap<*const ast::Query, String>,
+        /// The queries with positional links inside each `SELECT` that has
+        /// any.
+        inside: HashMap<*const ast::Select, HashSet<usize>>,
+    }
     impl Renames {
         /// Whether `expr` can carry a rename link: a column term that, when
         /// a grain is set, keeps the value inside its window.
         fn renames(&self, expr: &Expr) -> bool {
-            is_column_term(expr) && self.1.is_none_or(|grain| keeps_window(expr, grain))
+            is_column_term(expr) && self.grain.is_none_or(|grain| keeps_window(expr, grain))
         }
 
         fn add_set_expr(&mut self, body: &SetExpr) {
-            self.add_branch(body, &[], 0);
+            self.add_branch(body, &[]);
         }
 
         /// `names` are the output names a set operation above gives this
@@ -2421,7 +2443,7 @@ fn time_column_names(
         /// position with a name links to it, so a later branch that filters
         /// its own unaliased column still reaches the name. `BY NAME`
         /// matches by name, so it passes no list.
-        fn add_branch(&mut self, body: &SetExpr, names: &[String], id: usize) {
+        fn add_branch(&mut self, body: &SetExpr, names: &[String]) {
             match body {
                 SetExpr::Select(select) => {
                     // A wildcard hides the positions after it.
@@ -2438,7 +2460,7 @@ fn time_column_names(
                         {
                             let mut terms = Vec::new();
                             column_term_names(expr, &mut terms);
-                            self.0.push((vec![alias.value.to_lowercase()], terms));
+                            self.links.push((vec![alias.value.to_lowercase()], terms));
                         }
                         let (SelectItem::UnnamedExpr(expr)
                         | SelectItem::ExprWithAlias { expr, .. }) = item
@@ -2452,7 +2474,12 @@ fn time_column_names(
                         {
                             let mut terms = Vec::new();
                             column_term_names(expr, &mut terms);
-                            self.2.push((name.clone(), terms, id));
+                            self.positional.push(Positional {
+                                key: name.clone(),
+                                columns: terms,
+                                query: self.queries,
+                                branch: std::ptr::from_ref(select.as_ref()),
+                            });
                         }
                     }
                 }
@@ -2469,20 +2496,19 @@ fn time_column_names(
                             | ast::SetQuantifier::DistinctByName
                     );
                     let own;
-                    let (names, id) = if by_name {
-                        (&[][..], id)
+                    let names = if by_name {
+                        &[]
                     } else if names.is_empty() {
                         own = first_branch_output_names(body);
-                        self.3 += 1;
-                        (&own[..], self.3)
+                        &own[..]
                     } else {
-                        (names, id)
+                        names
                     };
-                    self.add_branch(left, names, id);
-                    self.add_branch(right, names, id);
+                    self.add_branch(left, names);
+                    self.add_branch(right, names);
                 }
                 // A parenthesised branch takes the same positions.
-                SetExpr::Query(query) => self.add_branch(&query.body, names, id),
+                SetExpr::Query(query) => self.add_branch(&query.body, names),
                 _ => {}
             }
         }
@@ -2513,7 +2539,8 @@ fn time_column_names(
                         if self.renames(expr) {
                             let mut names = Vec::new();
                             column_term_names(expr, &mut names);
-                            self.0.push((vec![column.name.value.to_lowercase()], names));
+                            self.links
+                                .push((vec![column.name.value.to_lowercase()], names));
                         }
                     }
                 }
@@ -2529,10 +2556,59 @@ fn time_column_names(
     impl Visitor for Renames {
         type Break = ();
         fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            self.queries += 1;
+            let before = self.positional.len();
             self.add_set_expr(&query.body);
+            let mut inside = HashSet::new();
+            if self.positional.len() > before {
+                inside.insert(self.queries);
+            }
+            self.open.push((inside, self.ctes.len()));
             if let Some(with) = &query.with {
                 for cte in &with.cte_tables {
                     self.add_alias_columns(&cte.alias, &cte.query.body);
+                    self.cte_bodies.insert(
+                        std::ptr::from_ref(cte.query.as_ref()),
+                        cte.alias.name.value.to_lowercase(),
+                    );
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            if let Some((inside, visible)) = self.open.pop() {
+                self.ctes.truncate(visible);
+                // A CTE counts only where it is read.
+                if let Some(name) = self.cte_bodies.remove(&std::ptr::from_ref(query)) {
+                    self.ctes.push((name, inside));
+                } else if let Some((outer, _)) = self.open.last_mut() {
+                    outer.extend(inside);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_select(&mut self, _: &ast::Select) -> ControlFlow<()> {
+            self.open.push((HashSet::new(), self.ctes.len()));
+            ControlFlow::Continue(())
+        }
+        fn post_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+            if let Some((inside, _)) = self.open.pop()
+                && !inside.is_empty()
+            {
+                if let Some((outer, _)) = self.open.last_mut() {
+                    outer.extend(&inside);
+                }
+                self.inside.insert(std::ptr::from_ref(select), inside);
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, relation: &ast::ObjectName) -> ControlFlow<()> {
+            if let [ast::ObjectNamePart::Identifier(ident)] = relation.0.as_slice() {
+                let name = ident.value.to_lowercase();
+                if let Some((_, inside)) = self.ctes.iter().rev().find(|(cte, _)| *cte == name)
+                    && let Some((outer, _)) = self.open.last_mut()
+                {
+                    outer.extend(inside);
                 }
             }
             ControlFlow::Continue(())
@@ -2559,8 +2635,8 @@ fn time_column_names(
                     let (mut l, mut r) = (Vec::new(), Vec::new());
                     column_term_names(left, &mut l);
                     column_term_names(right, &mut r);
-                    self.0.push((l.clone(), r.clone()));
-                    self.0.push((r, l));
+                    self.links.push((l.clone(), r.clone()));
+                    self.links.push((r, l));
                 }
                 Expr::In {
                     expr,
@@ -2577,7 +2653,7 @@ fn time_column_names(
                         let (mut outer, mut inner_names) = (Vec::new(), Vec::new());
                         column_term_names(expr, &mut outer);
                         column_term_names(inner, &mut inner_names);
-                        self.0.push((outer, inner_names));
+                        self.links.push((outer, inner_names));
                     }
                 }
                 _ => {}
@@ -2586,65 +2662,47 @@ fn time_column_names(
         }
     }
 
-    let mut renames = Renames(Vec::new(), grain, Vec::new(), 0);
+    let mut renames = Renames {
+        grain,
+        ..Renames::default()
+    };
     for statement in statements {
         let _ = statement.visit(&mut renames);
     }
-    // Each name keeps the sets of set operations whose positional links
-    // reached it, as bitmasks, minimal sets only. A positional link of set
-    // operation `n` may fire only when its key is reachable without any
-    // link of `n`: otherwise it would chain one branch's column to another
-    // branch's by name (a rename or a join equality in between does not
-    // change that). A link of a different (inner or outer) set operation
-    // may use the name. Ids from 64 up share one bit, which only blocks
-    // more links.
-    use std::collections::HashMap;
-    let bit = |id: usize| 1u64 << id.min(63);
-    /// Record `mask` for `name`; false when a subset is already there.
-    fn add(map: &mut HashMap<String, Vec<u64>>, name: &str, mask: u64) -> bool {
-        let masks = map.entry(name.to_owned()).or_default();
-        if masks.iter().any(|m| m & !mask == 0) {
-            return false;
+    // Each name is reached in a scope: `None` without a positional link, or
+    // the queries inside the branch that the last positional link entered.
+    // Every branch with nothing inside shares one empty scope. A positional
+    // link fires from `None`, or when its query is in the scope. Each name
+    // and scope pair is handled once, so the work is polynomial.
+    let nothing = HashSet::new();
+    type Scope = Option<*const HashSet<usize>>;
+    let mut reached: HashMap<String, HashSet<Scope>> = HashMap::new();
+    let mut todo: Vec<(&str, Option<&HashSet<usize>>)> = Vec::new();
+    let time_column = time_column.to_lowercase();
+    todo.push((&time_column, None));
+    while let Some((name, scope)) = todo.pop() {
+        let scopes = reached.entry(name.to_owned()).or_default();
+        // `None` allows every link, so it covers the other scopes.
+        if scopes.contains(&None) || !scopes.insert(scope.map(std::ptr::from_ref)) {
+            continue;
         }
-        masks.retain(|m| mask & !m != 0);
-        masks.push(mask);
-        true
-    }
-    let mut reached: HashMap<String, Vec<u64>> = HashMap::new();
-    add(&mut reached, &time_column.to_lowercase(), 0);
-    loop {
-        let mut changed = false;
-        for (keys, columns) in &renames.0 {
-            let masks: Vec<u64> = keys
-                .iter()
-                .filter_map(|key| reached.get(key))
-                .flatten()
-                .copied()
-                .collect();
-            for mask in masks {
-                for column in columns {
-                    changed |= add(&mut reached, column, mask);
-                }
+        for (keys, columns) in &renames.links {
+            if keys.iter().any(|key| key == name) {
+                todo.extend(columns.iter().map(|column| (column.as_str(), scope)));
             }
         }
-        for (key, columns, id) in &renames.2 {
-            let masks: Vec<u64> = reached
-                .get(key)
-                .into_iter()
-                .flatten()
-                .filter(|m| **m & bit(*id) == 0)
-                .map(|m| m | bit(*id))
-                .collect();
-            for mask in masks {
-                for column in columns {
-                    changed |= add(&mut reached, column, mask);
-                }
+        for link in &renames.positional {
+            if link.key == name && scope.is_none_or(|inside| inside.contains(&link.query)) {
+                let inside = renames.inside.get(&link.branch).unwrap_or(&nothing);
+                todo.extend(
+                    link.columns
+                        .iter()
+                        .map(|column| (column.as_str(), Some(inside))),
+                );
             }
         }
-        if !changed {
-            return reached.into_keys().collect();
-        }
     }
+    reached.into_keys().collect()
 }
 
 /// Which window placeholders bound a row set. `start` is set when every row
@@ -14302,10 +14360,121 @@ mod tests {
     fn test_w024_later_union_branch_swapped_columns_fires() {
         let w = "WHERE order_at >= @start_date AND order_at < @end_date";
         let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
+        let b = format!("SELECT ts, id FROM b {v}");
+        let c = format!("SELECT id, order_at FROM c {w}");
+        for sql in [
+            format!("{a} UNION ALL {b}"),
+            // #3111 review: parentheses do not make it a second operation.
+            format!("({a} UNION ALL {b})"),
+            format!("(({a} UNION ALL {b}))"),
+            format!("({a} UNION ALL {b}) UNION ALL {c}"),
+            format!("({a} UNION ALL {b}) ORDER BY 1"),
+            format!("WITH u AS (({a} UNION ALL {b})) SELECT id, order_date FROM u"),
+            format!("SELECT * FROM (({a} UNION ALL {b})) s"),
+            format!("{a} UNION ALL ({b} UNION ALL {c})"),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3111 review: a set operation that the branch does not read cannot
+    /// link its columns, so the swapped-columns model still warns. The last
+    /// model reads a table with the name of the CTE it is in.
+    #[test]
+    fn test_w024_unrelated_set_operation_does_not_silence() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
+        let k = "SELECT id FROM x UNION ALL SELECT ts FROM y";
+        for sql in [
+            format!("WITH k AS ({k}) {a} UNION ALL SELECT ts, id FROM b {v}"),
+            format!(
+                "WITH k AS ({k}) {a} AND id IN (SELECT id FROM k) UNION ALL SELECT ts, id FROM b {v}"
+            ),
+            format!(
+                "{a} UNION ALL SELECT ts, id FROM (WITH k AS ({k}) SELECT ts, id FROM b) s {v}"
+            ),
+            format!(
+                "WITH b AS ({a} UNION ALL SELECT ts, id FROM b {v}) SELECT id, order_date FROM b"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3104: the two-hop case also stays quiet when the inner set operation
+    /// is in a CTE, read directly or through another CTE.
+    #[test]
+    fn test_w024_two_hop_positional_link_through_cte_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let s = "S AS (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+                 UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date)";
+        for sql in [
+            format!("WITH {s} SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM s"),
+            format!(
+                "WITH {s}, t AS (SELECT x FROM s) \
+                 SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM t"
+            ),
+            format!(
+                "WITH {s} SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 (SELECT x FROM s UNION ALL SELECT x FROM s)"
+            ),
+        ] {
+            assert!(!w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// Known limit (#3111 review): names are not scoped to a subquery. The
+    /// later branch emits its unfiltered `id`, but `k`, which it reads, links
+    /// `id` to `ts`, so W024 stays quiet on a wrong model.
+    #[test]
+    fn test_w024_known_limit_set_operation_inside_branch_silences() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE b.ts >= @start_date AND b.ts < @end_date";
         let sql = format!(
-            "SELECT id, order_at AS order_date FROM a {w} UNION ALL SELECT ts, id FROM b {v}"
+            "WITH k AS (SELECT id FROM x UNION ALL SELECT ts FROM y) \
+             SELECT id, order_at AS order_date FROM a {w} UNION ALL \
+             SELECT b.ts, b.id FROM b JOIN k ON b.k_id = k.id {v}"
         );
-        assert!(w024_fires("order_date", &sql), "{sql}");
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3111 review: the work stays polynomial when two set operations link
+    /// each pair of names in a chain. Counting every combination of set
+    /// operations doubles the work at each step. The judging runs in a thread
+    /// so that such a regression fails here and does not hang.
+    #[test]
+    fn test_w024_many_set_operations_stay_fast() {
+        const STEPS: usize = 40;
+        let mut ctes = Vec::new();
+        for i in (0..STEPS).rev() {
+            let next = i + 1;
+            // Two unrelated set operations link `n{i}` to `n{next}`.
+            for side in ["a", "b"] {
+                ctes.push(format!(
+                    "{side}{i} AS (SELECT n{i} FROM x UNION ALL SELECT n{next} FROM y)"
+                ));
+            }
+            // So do two branches of one that reads the next, so links chain.
+            let from = if next == STEPS {
+                "z".into()
+            } else {
+                format!("v{next}")
+            };
+            ctes.push(format!(
+                "v{i} AS (SELECT n{i} FROM x UNION ALL SELECT n{next} FROM {from} \
+                 UNION ALL SELECT n{next} FROM {from})"
+            ));
+        }
+        let sql = format!(
+            "WITH {} SELECT n0 FROM v0 WHERE n0 >= @start_date AND n0 < @end_date",
+            ctes.join(", ")
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w024_and_e024(TimeGrain::Day, "n0", &sql)));
+        let verdict = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(verdict, Ok((false, false)));
     }
 
     /// #3077: a set operation's output names come from the first branch by
