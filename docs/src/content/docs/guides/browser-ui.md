@@ -66,6 +66,8 @@ The server logs no request URIs and never echoes the token. The `/login` answers
 
 A cookie session can also write, but only from the page. A write must carry an `Origin` that names this server exactly (or an `--allowed-origin` entry) and the header `X-Rocky-UI: 1`, or the answer is `403 ui_write_not_from_ui`. A read-only token stays read-only in a cookie session. Scripts and embedders keep using `Authorization: Bearer <token>`.
 
+**With a [token file](/guides/embedding/#named-tokens)**, the server prints `http://<host>:<port>/login` with no token in it. Each person opens that page and pastes their own token. The server does not accept a personal token in a link, because links stay in logs and browser history. The page can make changes when that person's token has scope `full`. Revoking the token ends its sessions at the next request.
+
 If the link is stale or wrong, `/login` answers `401` with a page that has a field for the token. Without a session, `/ui/` shows **Session expired**. Open the newest `Rocky UI:` link from the console.
 
 To run the UI somewhere other than your own machine, use the [container image](/guides/run-the-image/) or the [Helm chart](/guides/kubernetes/). The chart serves the UI by default.
@@ -262,7 +264,7 @@ Know these limits:
 - **A tunnel or local proxy looks local.** An SSH `-L` tunnel, `kubectl port-forward`, or a same-machine proxy (nginx, Caddy) that sends `Host: 127.0.0.1` keeps the server in operator mode. Use `--read-only`, or name the proxy host with `--allowed-host`.
 - **`--open` shows the token** in the opener's command line, which other local users can read with `ps`. On a shared machine, pass `--token` and `--read-only`.
 - **Other local pages get the cookie.** Browsers do not separate cookies by port. A page from another server on this machine receives it but cannot write with it, because a write needs this server's exact origin and `X-Rocky-UI: 1`. Each server uses its own cookie name, so two servers do not end each other's sessions.
-- **One token does everything.** It can plan, approve and apply, as the CLI user can. Approving in the UI is not a second person's sign-off.
+- **One shared token does everything.** It can plan, approve and apply, as the CLI user can. Approving in the UI is not a second person's sign-off.
 - **The webhook route has its own secret.** `/api/v1/hooks/trigger/{pipeline}` checks an HMAC signature. It is the one write route outside the Bearer token.
 
 An approval from the UI records the approver source `http_api` and the server's git identity. That names the channel. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
@@ -273,7 +275,7 @@ A change freeze blocks the matching actions until you lift it. The CLI calls it 
 
 A durable freeze marker whose body cannot be read is in force for both actors on every model. It is listed once, as **unreadable marker**. Its lift sends no actor and scope `any`, and lifts every unreadable marker and every change freeze on scope `any`, for both actors. The confirm text says so.
 
-The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. The audit log row reads `unnamed`: the job drops the server's `ROCKY_PRINCIPAL_ID`, and the server cannot yet name the person at the page.
+The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. The audit log row reads `unnamed`: the job drops the server's `ROCKY_PRINCIPAL_ID`, and the row does not yet name the person at the page. With a [token file](/guides/embedding/#named-tokens), the job record does.
 
 ### Create a branch
 

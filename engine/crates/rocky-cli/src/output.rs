@@ -9516,8 +9516,8 @@ pub enum ConfigStatus {
 /// The configured Bearer token, described without disclosing it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TokenSettings {
-    /// Always `default`. `rocky serve` holds exactly one token; the name exists
-    /// so a future multi-token server does not have to change this shape.
+    /// `default` for the one shared token. With `--token-file`, the name of the
+    /// person whose token sent this request.
     pub name: String,
     /// What the token may do.
     pub scope: TokenScopeLabel,
@@ -15073,7 +15073,7 @@ pub struct MetaOutput {
     pub capabilities: Vec<String>,
     /// The `/api/v1` routes this build serves.
     pub routes: Vec<String>,
-    /// What the server's bearer token may do: `full` reaches every route,
+    /// What the bearer token on this request may do: `full` reaches every route,
     /// `read_only` only safe methods. `null` when no token is configured (a
     /// loopback server without `--ui`, which asks no request for one). The UI
     /// reads it to enable or disable its write controls. Never the secret.
@@ -15627,6 +15627,19 @@ impl JobState {
     }
 }
 
+/// The person a checked named token stands for (`rocky serve --token-file`).
+///
+/// It says that a holder of that token sent the request to this server. A
+/// process on the server's host could write the same name, so treat it as a
+/// record, not as a proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobActor {
+    /// The person: the entry's `name` in the token file.
+    pub name: String,
+    /// Which of that person's tokens was used.
+    pub token_id: String,
+}
+
 /// Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).
 ///
 /// The presentation type over `rocky-core`'s `PersistedJob`: it carries the
@@ -15653,6 +15666,16 @@ pub struct JobStatus {
     /// The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`.
     /// Never an authorization input under the single-shared-secret auth ceiling.
     pub principal: Option<String>,
+    /// The person whose named token submitted the job (`rocky serve
+    /// --token-file`). The server checked the token, unlike `principal`.
+    /// Absent when the server has no token file, and for a scheduled run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<JobActor>,
+    /// The first person whose named token stopped the job. Present as soon as
+    /// the stop is delivered. A job that finished first keeps it and is still
+    /// `succeeded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_by: Option<JobActor>,
     /// Failure detail when [`state`](Self::state) is [`JobState::Failed`], what
     /// stopped the job when it is [`JobState::Cancelled`], else `null`.
     pub error: Option<String>,

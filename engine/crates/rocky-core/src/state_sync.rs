@@ -6972,6 +6972,8 @@ mod tests {
                 started_at: None,
                 finished_at: None,
                 principal: None,
+                actor: None,
+                cancelled_by: None,
                 error: None,
                 result: None,
                 redaction_version: Some(crate::state::CURRENT_REDACTION_VERSION),

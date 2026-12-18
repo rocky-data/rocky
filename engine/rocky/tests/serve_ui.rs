@@ -119,7 +119,7 @@ fn real_server_prints_the_token_address_and_serves_the_public_page() {
         .expect("spawn rocky serve");
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("per-person tokens"),
+        String::from_utf8_lossy(&refused.stderr).contains("shared UI are not supported yet"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -257,6 +257,7 @@ fn ui_on_loopback_with_no_token_generates_one_and_a_wide_bind_still_refuses() {
             .current_dir(&root)
             .env_remove("ROCKY_SERVE_TOKEN")
             .env_remove("ROCKY_SERVE_TOKEN_SCOPE")
+            .env_remove("ROCKY_SERVE_TOKEN_FILE")
             .args(["--config", config.to_str().unwrap(), "serve", "--ui"])
             .args(extra);
         command
@@ -286,7 +287,7 @@ fn ui_on_loopback_with_no_token_generates_one_and_a_wide_bind_still_refuses() {
     .expect("spawn rocky serve");
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("per-person tokens"),
+        String::from_utf8_lossy(&refused.stderr).contains("shared UI are not supported yet"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -1169,6 +1170,7 @@ fn a_cookie_session_approves_a_real_plan_through_the_approve_job() {
             .env("HOME", dir.path())
             .env_remove("ROCKY_SERVE_TOKEN")
             .env_remove("ROCKY_SERVE_TOKEN_SCOPE")
+            .env_remove("ROCKY_SERVE_TOKEN_FILE")
             .env_remove("ROCKY_SESSION_SOURCE")
             .env_remove("ROCKY_PRINCIPAL");
         command

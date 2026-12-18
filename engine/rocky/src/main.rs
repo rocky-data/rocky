@@ -2065,6 +2065,17 @@ enum Command {
         /// `--allowed-host` or `--allowed-origin` is given.
         #[arg(long)]
         token: Option<String>,
+        /// A TOML file with one named token per entry, so each job record says
+        /// who submitted it. Falls back to `ROCKY_SERVE_TOKEN_FILE`. Replaces
+        /// `--token`, `--token-scope` and `--read-only`, which are refused
+        /// with it. Every request then needs a token, on loopback too, and
+        /// `--scheduler` needs `ROCKY_WEBHOOK_SECRET`. The file is read on
+        /// every request, so a revoked token stops at once. It must be outside
+        /// the project, and not writable by other local users. A `full` entry
+        /// is accepted only on a loopback bind with no `--allowed-host` and no
+        /// `--allowed-origin`. Unix only.
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<PathBuf>,
         /// What `--token` may do. `full` (the default) reaches every route.
         /// `read-only` authenticates the same way but is refused `403` on any
         /// request whose method is not `GET`, `HEAD`, or `OPTIONS`. Falls
@@ -5721,6 +5732,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             port,
             watch,
             token,
+            token_file,
             token_scope,
             read_only,
             allowed_origins,
@@ -5786,6 +5798,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 poll_interval_seconds,
                 drain_timeout_seconds,
                 serve_state_path.as_deref(),
+                token_file,
             )
             .await
         }

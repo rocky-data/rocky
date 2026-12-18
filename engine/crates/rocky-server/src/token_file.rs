@@ -1,0 +1,1013 @@
+//! The named-token file behind `rocky serve --token-file`.
+//!
+//! One entry per token. An entry names the person who holds the token, so the
+//! server can say who sent a request (`docs/adr/ADR-IDENTITY-WRITES.md`):
+//!
+//! ```toml
+//! [[token]]
+//! token_id = "alice-laptop"
+//! name = "alice"
+//! class = "human"
+//! scope = "full"
+//! digest = "sha256:<64 hex>"
+//! expires = "2027-06-30T00:00:00Z"   # or "never"
+//! revoked = false
+//! ```
+//!
+//! ```text
+//!   request ─▶ well-formed credential? ─▶ read + validate the file ─▶ match ─▶ live? ─▶ Caller
+//!                   │ no                        │ any failure          │ no      │ no
+//!                   └────────────▶ 401 ◀────────┴──────────────────────┴─────────┘
+//! ```
+//!
+//! **The file is read and fully validated on every request that carries a
+//! well-formed credential.** There is no cache and no watcher, so a revoked,
+//! removed or expired token stops working on the next request, and every rule
+//! that holds at start-up holds for a later edit too. A file that fails any
+//! rule refuses every token: it is never partly applied.
+//!
+//! What a match proves is that the caller holds that token. It is the
+//! server's word. A process on the same host that can write the state store
+//! can write the same name, so no gate reads the name.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rocky_core::config::{PolicyPrincipal, PrincipalId};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+
+use crate::auth::{TokenScope, constant_time_eq};
+use crate::ui_session::UiSessionKey;
+
+/// The prefix every named token's secret starts with, so a secret scanner can
+/// find a leaked one.
+pub const SECRET_PREFIX: &str = "rocky_";
+
+/// The hex digits after [`SECRET_PREFIX`]: 256 random bits.
+const SECRET_HEX_LEN: usize = 64;
+
+/// The only digest form an entry may carry.
+const DIGEST_PREFIX: &str = "sha256:";
+
+/// The largest token file the server reads.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// How long one read of the file may take before the request is refused.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many reads of the file run at once. A read that never returns (a
+/// stalled mount) holds its lane, so it can block at most this many workers.
+const READ_LANES: usize = 4;
+
+/// The person behind a request, as a checked token named them.
+///
+/// The auth middleware attaches it to the request. Nothing else builds one
+/// from a request, so a handler that holds a `Caller` holds a checked one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// The person ([`PrincipalId`] grammar).
+    pub name: PrincipalId,
+    /// Which of the person's tokens was used.
+    pub token_id: String,
+    /// Whether the holder is a person or an agent.
+    pub class: PolicyPrincipal,
+    /// What the token may do.
+    pub scope: TokenScope,
+}
+
+impl Caller {
+    /// The actor a job record stores for this caller.
+    pub fn job_actor(&self) -> rocky_core::state::PersistedJobActor {
+        rocky_core::state::PersistedJobActor {
+            name: self.name.to_string(),
+            token_id: self.token_id.clone(),
+        }
+    }
+}
+
+/// Why the token file was refused. No message carries a digest.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenFileError {
+    /// The platform gives no file mode to check.
+    #[error(
+        "--token-file is supported on Unix only: on this platform the server cannot check who \
+         may write the file"
+    )]
+    UnsupportedPlatform,
+    /// The file, or a directory on the way to it, could not be read.
+    #[error("cannot read {path}: {source}", path = path.display())]
+    Io {
+        /// What could not be read.
+        path: PathBuf,
+        /// The OS error.
+        source: std::io::Error,
+    },
+    /// The path is, or goes through, the project.
+    #[error(
+        "{path} is inside the project ({root}). Keep the token file outside it: anything that can \
+         edit the project could add a token",
+        path = path.display(),
+        root = root.display()
+    )]
+    InsideProject {
+        /// The token file path as given.
+        path: PathBuf,
+        /// The project directory it is in.
+        root: PathBuf,
+    },
+    /// Someone other than this user or root can change the file.
+    #[error(
+        "{path} can be changed by other local users. It must belong to the user running the \
+         server (or root) and must not be writable by group or others (`chmod go-w`)",
+        path = path.display()
+    )]
+    WritableByOthers {
+        /// The file or directory.
+        path: PathBuf,
+    },
+    /// The path does not end at a regular file.
+    #[error("{path} is not a regular file", path = path.display())]
+    NotAFile {
+        /// The path.
+        path: PathBuf,
+    },
+    /// More symlinks than a path may have.
+    #[error("{path} goes through too many symlinks", path = path.display())]
+    TooManyLinks {
+        /// The token file path as given.
+        path: PathBuf,
+    },
+    /// The file is larger than the server reads.
+    #[error("the token file is larger than {MAX_FILE_BYTES} bytes")]
+    TooLarge,
+    /// Not the expected TOML. Names the line, never the text.
+    #[error("the token file is not valid{}: {message}", line.map(|l| format!(" (line {l})")).unwrap_or_default())]
+    Parse {
+        /// The 1-based line, when the parser gives one.
+        line: Option<usize>,
+        /// The parser's message, without the source text.
+        message: String,
+    },
+    /// An entry breaks a rule.
+    #[error("token entry {entry}: {reason}")]
+    Entry {
+        /// The 1-based position of the entry in the file.
+        entry: usize,
+        /// What is wrong.
+        reason: String,
+    },
+    /// A shared server's file holds a live full-scope token.
+    #[error(
+        "token entry {entry} (`{token_id}`) has scope `full`. A server on a non-loopback --host, \
+         or one started with --allowed-host or --allowed-origin, takes only `read-only` named \
+         tokens: this server cannot protect a personal write secret on the network"
+    )]
+    FullScopeOnSharedServer {
+        /// The 1-based position of the entry in the file.
+        entry: usize,
+        /// Its `token_id`.
+        token_id: String,
+    },
+    /// The read did not finish in time, or its task failed.
+    #[error("reading the token file did not finish")]
+    ReadUnfinished,
+}
+
+/// One entry as written. Every field is required, so an entry cut off by a
+/// partial write does not parse.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntry {
+    token_id: String,
+    name: String,
+    class: PolicyPrincipal,
+    scope: String,
+    digest: String,
+    expires: String,
+    revoked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    /// Required, so a file truncated to nothing is an error, not "no tokens".
+    token: Vec<RawEntry>,
+}
+
+/// One validated entry.
+#[derive(Clone)]
+struct Entry {
+    caller: Caller,
+    digest: [u8; 32],
+    /// `None` is `never`.
+    expires: Option<DateTime<Utc>>,
+    revoked: bool,
+}
+
+impl Entry {
+    fn live(&self, now: DateTime<Utc>) -> bool {
+        !self.revoked && self.expires.is_none_or(|at| now < at)
+    }
+}
+
+/// Every entry of one read of the file.
+pub struct TokenSet {
+    entries: Vec<Entry>,
+}
+
+impl TokenSet {
+    /// Parse and validate the file's text. `allow_full` is false on a shared
+    /// server, where a live `full` entry refuses the whole file.
+    fn parse(text: &str, allow_full: bool, now: DateTime<Utc>) -> Result<Self, TokenFileError> {
+        let raw: RawFile = toml::from_str(text).map_err(|e| TokenFileError::Parse {
+            line: e
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|before| before.matches('\n').count() + 1),
+            message: e.message().to_string(),
+        })?;
+        let mut ids = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        let mut entries = Vec::with_capacity(raw.token.len());
+        for (index, raw) in raw.token.into_iter().enumerate() {
+            let entry = index + 1;
+            let bad = |reason: String| TokenFileError::Entry { entry, reason };
+            // The same grammar as a name: no separator, no case variants.
+            let token_id: String = PrincipalId::try_from(raw.token_id)
+                .map_err(|e| bad(format!("token_id: {e}")))?
+                .into();
+            let name =
+                PrincipalId::parse_asserted(&raw.name).map_err(|e| bad(format!("name: {e}")))?;
+            let scope: TokenScope = raw.scope.parse().map_err(|e| bad(format!("{e}")))?;
+            let digest = parse_digest(&raw.digest).ok_or_else(|| {
+                bad(format!(
+                    "digest must be `{DIGEST_PREFIX}` and 64 lowercase hex characters"
+                ))
+            })?;
+            let expires = match raw.expires.as_str() {
+                "never" => None,
+                at => Some(
+                    DateTime::parse_from_rfc3339(at)
+                        .map_err(
+                            |_| bad("expires must be `never` or an RFC 3339 time".to_string()),
+                        )?
+                        .with_timezone(&Utc),
+                ),
+            };
+            if !ids.insert(token_id.clone()) {
+                return Err(bad(format!("token_id `{token_id}` is used twice")));
+            }
+            if !digests.insert(digest) {
+                return Err(bad("its digest is used by an earlier entry".to_string()));
+            }
+            let parsed = Entry {
+                caller: Caller {
+                    name,
+                    token_id,
+                    class: raw.class,
+                    scope,
+                },
+                digest,
+                expires,
+                revoked: raw.revoked,
+            };
+            if !allow_full && scope == TokenScope::Full && parsed.live(now) {
+                return Err(TokenFileError::FullScopeOnSharedServer {
+                    entry,
+                    token_id: parsed.caller.token_id,
+                });
+            }
+            entries.push(parsed);
+        }
+        Ok(Self { entries })
+    }
+
+    /// How many entries authenticate at `now`.
+    pub fn live_count(&self, now: DateTime<Utc>) -> usize {
+        self.entries.iter().filter(|e| e.live(now)).count()
+    }
+
+    /// The live entry `matches` picks. Every entry is compared, so the time
+    /// taken does not say which one matched.
+    fn find(&self, now: DateTime<Utc>, matches: impl Fn(&Entry) -> bool) -> Option<Caller> {
+        let mut found = None;
+        for entry in &self.entries {
+            if matches(entry) {
+                found = Some(entry);
+            }
+        }
+        found
+            .filter(|entry| entry.live(now))
+            .map(|entry| entry.caller.clone())
+    }
+
+    /// The caller whose secret is `secret`, if its entry is live.
+    fn by_secret(&self, secret: &str, now: DateTime<Utc>) -> Option<Caller> {
+        let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+        self.find(now, |entry| constant_time_eq(&presented, &entry.digest))
+    }
+
+    /// The caller whose session cookie is among `cookie_values`, if its entry
+    /// is live. The value binds `token_id` and digest, so removing the entry
+    /// or changing its digest ends the session.
+    fn by_cookie(
+        &self,
+        key: &UiSessionKey,
+        cookie_values: &[String],
+        now: DateTime<Utc>,
+    ) -> Option<Caller> {
+        self.find(now, |entry| {
+            let expected = cookie_value(key, entry);
+            cookie_values.iter().fold(false, |hit, value| {
+                constant_time_eq(value.as_bytes(), expected.as_bytes()) | hit
+            })
+        })
+    }
+}
+
+fn cookie_value(key: &UiSessionKey, entry: &Entry) -> String {
+    crate::ui_session::named_session_value(key, &entry.caller.token_id, &entry.digest)
+}
+
+fn parse_digest(text: &str) -> Option<[u8; 32]> {
+    let hex = text.strip_prefix(DIGEST_PREFIX)?;
+    if !is_lower_hex_64(hex) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn is_lower_hex_64(text: &str) -> bool {
+    text.len() == SECRET_HEX_LEN
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `secret` has the shape of a named token. Checked before the file is
+/// read, so a request with any other credential costs no read. It also keeps a
+/// short, guessable secret out: a fast digest is safe only for random bits.
+fn is_well_formed_secret(secret: &str) -> bool {
+    secret
+        .strip_prefix(SECRET_PREFIX)
+        .is_some_and(is_lower_hex_64)
+}
+
+/// The token file of one server: where it is, and what it may hold.
+#[derive(Clone)]
+pub struct TokenFile {
+    source: Arc<Source>,
+    lanes: Arc<tokio::sync::Semaphore>,
+}
+
+struct Source {
+    path: PathBuf,
+    /// Directories the file must not be in or under.
+    project_roots: Vec<PathBuf>,
+    /// Whether a live `full` entry is accepted: a loopback server with no
+    /// `--allowed-host` and no `--allowed-origin`.
+    allow_full: bool,
+}
+
+impl std::fmt::Debug for TokenFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenFile")
+            .field("path", &self.source.path)
+            .field("allow_full", &self.source.allow_full)
+            .finish()
+    }
+}
+
+impl TokenFile {
+    /// Name the file. Nothing is read: call [`Self::load_now`] at start-up.
+    pub fn new(path: PathBuf, project_roots: Vec<PathBuf>, allow_full: bool) -> Self {
+        Self {
+            source: Arc::new(Source {
+                path,
+                project_roots,
+                allow_full,
+            }),
+            lanes: Arc::new(tokio::sync::Semaphore::new(READ_LANES)),
+        }
+    }
+
+    /// Read and validate the file on this thread.
+    ///
+    /// # Errors
+    ///
+    /// Any [`TokenFileError`]: the file is refused as a whole.
+    pub fn load_now(&self) -> Result<TokenSet, TokenFileError> {
+        self.source.load(Utc::now())
+    }
+
+    /// [`Self::load_now`] off the runtime, bounded in time and in number.
+    async fn load(&self) -> Result<TokenSet, TokenFileError> {
+        let read = async {
+            let lane = Arc::clone(&self.lanes)
+                .acquire_owned()
+                .await
+                .map_err(|_| TokenFileError::ReadUnfinished)?;
+            let source = Arc::clone(&self.source);
+            tokio::task::spawn_blocking(move || {
+                // Held for the read, not the wait: a read that outlives the
+                // timeout keeps its lane until it returns.
+                let _lane = lane;
+                source.load(Utc::now())
+            })
+            .await
+            .map_err(|_| TokenFileError::ReadUnfinished)?
+        };
+        tokio::time::timeout(READ_TIMEOUT, read)
+            .await
+            .unwrap_or(Err(TokenFileError::ReadUnfinished))
+    }
+
+    /// [`Self::load`], with a refused file logged and answered as "no token
+    /// matches". The caller gets the same `401` as for a wrong token; the
+    /// reason goes to the operator's log.
+    async fn load_or_refuse(&self) -> Option<TokenSet> {
+        match self.load().await {
+            Ok(set) => Some(set),
+            Err(error) => {
+                tracing::error!(%error, "the token file was refused; every named token is refused");
+                None
+            }
+        }
+    }
+
+    /// The caller who holds `secret`.
+    pub async fn authenticate_secret(&self, secret: &str) -> Option<Caller> {
+        if !is_well_formed_secret(secret) {
+            return None;
+        }
+        self.load_or_refuse().await?.by_secret(secret, Utc::now())
+    }
+
+    /// The caller whose session cookie is in `cookie_headers`.
+    pub async fn authenticate_cookie(
+        &self,
+        key: &UiSessionKey,
+        cookie_headers: &[String],
+    ) -> Option<Caller> {
+        let values = crate::ui_session::session_cookie_values(key, cookie_headers);
+        if values.is_empty() {
+            return None;
+        }
+        self.load_or_refuse()
+            .await?
+            .by_cookie(key, &values, Utc::now())
+    }
+
+    /// Sign in with `secret`: the `Set-Cookie` value of the new session.
+    pub async fn sign_in(&self, key: &UiSessionKey, secret: &str, secure: bool) -> Option<String> {
+        if !is_well_formed_secret(secret) {
+            return None;
+        }
+        let set = self.load_or_refuse().await?;
+        let caller = set.by_secret(secret, Utc::now())?;
+        let entry = set
+            .entries
+            .iter()
+            .find(|entry| entry.caller.token_id == caller.token_id)?;
+        Some(crate::ui_session::cookie_header(
+            key,
+            &cookie_value(key, entry),
+            secure,
+        ))
+    }
+}
+
+impl Source {
+    fn load(&self, now: DateTime<Utc>) -> Result<TokenSet, TokenFileError> {
+        let text = self.read_checked()?;
+        TokenSet::parse(&text, self.allow_full, now)
+    }
+
+    #[cfg(not(unix))]
+    fn read_checked(&self) -> Result<String, TokenFileError> {
+        Err(TokenFileError::UnsupportedPlatform)
+    }
+
+    /// Resolve the path one component at a time, check every directory and
+    /// symlink on the way, then read the file through one handle.
+    ///
+    /// The walk is the point. A Kubernetes secret volume is a chain of
+    /// symlinks (`token.toml` → `..data/token.toml` → `..2027_…/token.toml`),
+    /// and whoever can replace any link, or any directory on the way, chooses
+    /// the file. ACLs are not read: only the owner and the mode bits are.
+    #[cfg(unix)]
+    fn read_checked(&self) -> Result<String, TokenFileError> {
+        use std::collections::VecDeque;
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::path::Component;
+
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| TokenFileError::Io { path, source }
+        };
+
+        // A project directory is known by device and inode, so another
+        // spelling, a symlink or a bind mount of it is still the project.
+        let mut roots = Vec::new();
+        for root in &self.project_roots {
+            match std::fs::metadata(root) {
+                Ok(meta) => roots.push((meta.dev(), meta.ino(), root)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(root)(e)),
+            }
+        }
+
+        let absolute = std::path::absolute(&self.path).map_err(io(&self.path))?;
+        let mut pending: VecDeque<std::ffi::OsString> =
+            absolute.components().filter_map(path_step).collect();
+        let mut dir = PathBuf::from("/");
+        let mut links = 0;
+        let file_path = loop {
+            let Some(step) = pending.pop_front() else {
+                return Err(TokenFileError::NotAFile {
+                    path: self.path.clone(),
+                });
+            };
+            if step == ".." {
+                dir.pop();
+                continue;
+            }
+            let dir_meta = std::fs::metadata(&dir).map_err(io(&dir))?;
+            if let Some((_, _, root)) = roots
+                .iter()
+                .find(|(dev, ino, _)| (*dev, *ino) == (dir_meta.dev(), dir_meta.ino()))
+            {
+                return Err(TokenFileError::InsideProject {
+                    path: self.path.clone(),
+                    root: root.to_path_buf(),
+                });
+            }
+            let entry_path = dir.join(&step);
+            let entry = std::fs::symlink_metadata(&entry_path).map_err(io(&entry_path))?;
+            // In a sticky directory (`/tmp`, a Kubernetes volume mount) others
+            // may add entries, but only an entry's owner may replace it.
+            let sticky_protects = dir_meta.mode() & 0o1000 != 0 && is_trusted_owner(entry.uid());
+            if !is_trusted_owner(dir_meta.uid())
+                || (dir_meta.mode() & 0o022 != 0 && !sticky_protects)
+            {
+                return Err(TokenFileError::WritableByOthers { path: dir });
+            }
+            if entry.file_type().is_symlink() {
+                links += 1;
+                if links > 40 {
+                    return Err(TokenFileError::TooManyLinks {
+                        path: self.path.clone(),
+                    });
+                }
+                let target = std::fs::read_link(&entry_path).map_err(io(&entry_path))?;
+                if target.components().next() == Some(Component::RootDir) {
+                    dir = PathBuf::from("/");
+                }
+                for step in target.components().filter_map(path_step).rev() {
+                    pending.push_front(step);
+                }
+            } else if pending.is_empty() {
+                break entry_path;
+            } else {
+                dir = entry_path;
+            }
+        };
+
+        // `O_NONBLOCK` so a FIFO cannot hold the open, `O_NOFOLLOW` so the
+        // file is the one the walk reached. The checks then read the handle.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&file_path)
+            .map_err(io(&file_path))?;
+        let meta = file.metadata().map_err(io(&file_path))?;
+        if !meta.is_file() {
+            return Err(TokenFileError::NotAFile { path: file_path });
+        }
+        if !is_trusted_owner(meta.uid()) || meta.mode() & 0o022 != 0 {
+            return Err(TokenFileError::WritableByOthers { path: file_path });
+        }
+        let mut text = String::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(io(&file_path))?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(TokenFileError::TooLarge);
+        }
+        Ok(text)
+    }
+}
+
+/// A path component as a step of the walk; the root and `.` are no step.
+#[cfg(unix)]
+fn path_step(component: std::path::Component<'_>) -> Option<std::ffi::OsString> {
+    use std::path::Component;
+    match component {
+        Component::Normal(name) => Some(name.to_os_string()),
+        Component::ParentDir => Some("..".into()),
+        Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+    }
+}
+
+/// This process's user, or root. Any other owner could change the mode and
+/// then the content.
+#[cfg(unix)]
+fn is_trusted_owner(uid: u32) -> bool {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    uid == 0 || uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(fill: char) -> String {
+        format!("{SECRET_PREFIX}{}", fill.to_string().repeat(SECRET_HEX_LEN))
+    }
+
+    fn digest_of(secret: &str) -> String {
+        let digest = Sha256::digest(secret.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{DIGEST_PREFIX}{hex}")
+    }
+
+    fn entry(token_id: &str, name: &str, secret: &str) -> String {
+        format!(
+            "[[token]]\ntoken_id = \"{token_id}\"\nname = \"{name}\"\nclass = \"human\"\n\
+             scope = \"full\"\ndigest = \"{}\"\nexpires = \"never\"\nrevoked = false\n",
+            digest_of(secret)
+        )
+    }
+
+    fn parse(text: &str) -> Result<TokenSet, TokenFileError> {
+        TokenSet::parse(text, true, Utc::now())
+    }
+
+    fn refusal(text: &str) -> String {
+        parse(text).map(|_| ()).expect_err("refused").to_string()
+    }
+
+    #[test]
+    fn a_secret_names_its_own_entry() {
+        let (a, b) = (secret('a'), secret('b'));
+        let set =
+            parse(&(entry("alice-laptop", "alice", &a) + &entry("bob-1", "bob", &b))).unwrap();
+        let alice = set.by_secret(&a, Utc::now()).unwrap();
+        assert_eq!(
+            (alice.name.as_str(), alice.token_id.as_str()),
+            ("alice", "alice-laptop")
+        );
+        assert_eq!(set.by_secret(&b, Utc::now()).unwrap().name.as_str(), "bob");
+        assert!(set.by_secret(&secret('c'), Utc::now()).is_none());
+    }
+
+    /// The documented `openssl` recipe hashes the secret's bytes with SHA-256.
+    #[test]
+    fn the_digest_is_plain_sha256_of_the_secret() {
+        assert_eq!(
+            digest_of("abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_revoked_or_expired_entry_does_not_authenticate() {
+        let s = secret('a');
+        let live = entry("a", "alice", &s);
+        let revoked = live.replace("revoked = false", "revoked = true");
+        assert!(parse(&revoked).unwrap().by_secret(&s, Utc::now()).is_none());
+
+        let expiring = live.replace("\"never\"", "\"2027-01-01T00:00:00Z\"");
+        let set = parse(&expiring).unwrap();
+        let at: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
+        assert!(
+            set.by_secret(&s, at - chrono::Duration::seconds(1))
+                .is_some()
+        );
+        assert!(
+            set.by_secret(&s, at).is_none(),
+            "expired at the instant it names"
+        );
+    }
+
+    #[test]
+    fn a_file_that_breaks_a_rule_is_refused_whole() {
+        let good = entry("a", "alice", &secret('a'));
+        let same_id = good.clone() + &entry("a", "bob", &secret('b'));
+        assert!(refusal(&same_id).contains("used twice"));
+        let same_digest = good.clone() + &entry("b", "bob", &secret('a'));
+        assert!(refusal(&same_digest).contains("digest is used"));
+
+        for (from, to) in [
+            ("name = \"alice\"", "name = \"unnamed\""),
+            ("name = \"alice\"", "name = \"mcp-approver\""),
+            ("name = \"alice\"", "name = \"Alice\""),
+            ("token_id = \"a\"", "token_id = \"a b\""),
+            ("class = \"human\"", "class = \"robot\""),
+            ("scope = \"full\"", "scope = \"Full\""),
+            ("\"sha256:", "\"md5:"),
+            ("\"never\"", "\"tomorrow\""),
+            ("revoked = false", "revoked = \"no\""),
+            ("revoked = false", "revoked = false\nnote = \"x\""),
+        ] {
+            let bad = good.replace(from, to);
+            assert_ne!(bad, good, "{from} must occur");
+            assert!(parse(&bad).is_err(), "{to} must be refused");
+        }
+        assert!(
+            parse("").is_err(),
+            "a file cut to nothing is not `no tokens`"
+        );
+    }
+
+    /// A partial write never yields an entry with fewer rules than it had.
+    #[test]
+    fn a_truncated_entry_is_refused_at_every_cut() {
+        let text = entry("a", "alice", &secret('a')).replace("revoked = false", "revoked = true");
+        let full = text.trim_end().len();
+        for cut in 0..full {
+            assert!(
+                parse(&text[..cut]).is_err(),
+                "cut at {cut}: {:?}",
+                &text[..cut]
+            );
+        }
+        assert!(parse(&text[..full]).is_ok());
+    }
+
+    #[test]
+    fn a_shared_server_refuses_a_live_full_entry_and_ignores_a_retired_one() {
+        let full = entry("a", "alice", &secret('a'));
+        let read_only = full.replace("\"full\"", "\"read-only\"");
+        let retired = full.replace("revoked = false", "revoked = true");
+        let shared = |text: &str| TokenSet::parse(text, false, Utc::now());
+        assert!(matches!(
+            shared(&full),
+            Err(TokenFileError::FullScopeOnSharedServer { .. })
+        ));
+        assert!(shared(&read_only).is_ok());
+        assert!(shared(&retired).is_ok());
+    }
+
+    #[test]
+    fn a_refusal_never_shows_the_digest_or_the_source_text() {
+        let digest = digest_of(&secret('a'));
+        let hex = digest.trim_start_matches(DIGEST_PREFIX);
+        let good = entry("a", "alice", &secret('a'));
+        for bad in [
+            good.replace(&digest, &format!("{digest}00")),
+            good.replace(&format!("\"{digest}\""), &format!("\"{digest}")),
+            good.clone() + &good,
+        ] {
+            let message = refusal(&bad);
+            assert!(!message.contains(hex), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_a_random_looking_secret_is_tried() {
+        assert!(is_well_formed_secret(&secret('a')));
+        for bad in ["", "rocky_", "hunter2", "rocky_hunter2"] {
+            assert!(!is_well_formed_secret(bad), "{bad}");
+        }
+        assert!(!is_well_formed_secret(&secret('A')));
+        assert!(!is_well_formed_secret(&format!("{}0", secret('a'))));
+    }
+
+    #[cfg(unix)]
+    mod on_disk {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct Fixture {
+            _dir: tempfile::TempDir,
+            base: PathBuf,
+        }
+
+        impl Fixture {
+            /// `<base>/project` and `<base>/secrets`, all private.
+            fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().canonicalize().unwrap();
+                for sub in ["project", "secrets"] {
+                    std::fs::create_dir(base.join(sub)).unwrap();
+                    chmod(&base.join(sub), 0o700);
+                }
+                Self { _dir: dir, base }
+            }
+
+            fn write(&self, path: &str, text: &str) -> PathBuf {
+                let path = self.base.join(path);
+                std::fs::write(&path, text).unwrap();
+                chmod(&path, 0o600);
+                path
+            }
+
+            fn file(&self, path: &Path) -> TokenFile {
+                TokenFile::new(path.to_path_buf(), vec![self.base.join("project")], true)
+            }
+
+            fn refusal(&self, path: &Path) -> TokenFileError {
+                match self.file(path).load_now() {
+                    Ok(_) => panic!("{} must be refused", path.display()),
+                    Err(e) => e,
+                }
+            }
+        }
+
+        fn chmod(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn a_private_file_outside_the_project_loads() {
+            let fx = Fixture::new();
+            let path = fx.write("secrets/t.toml", &entry("a", "alice", &secret('a')));
+            assert_eq!(fx.file(&path).load_now().unwrap().live_count(Utc::now()), 1);
+            chmod(&path, 0o444);
+            assert!(
+                fx.file(&path).load_now().is_ok(),
+                "readable by others is fine"
+            );
+        }
+
+        #[test]
+        fn a_file_in_the_project_is_refused_under_any_spelling() {
+            let fx = Fixture::new();
+            let text = entry("a", "alice", &secret('a'));
+            let inside = fx.write("project/t.toml", &text);
+            std::fs::create_dir(fx.base.join("project/sub")).unwrap();
+            chmod(&fx.base.join("project/sub"), 0o700);
+            let nested = fx.write("project/sub/t.toml", &text);
+            // A link outside the project to a file inside it.
+            let link = fx.base.join("secrets/link.toml");
+            symlink(&inside, &link).unwrap();
+            // A link inside the project to a file outside it: the project
+            // chooses the target, so it is refused too.
+            let outside = fx.write("secrets/t.toml", &text);
+            let project_link = fx.base.join("project/link.toml");
+            symlink(&outside, &project_link).unwrap();
+            let dotted = fx.base.join("secrets/../project/t.toml");
+            for path in [inside, nested, link, project_link, dotted] {
+                assert!(
+                    matches!(fx.refusal(&path), TokenFileError::InsideProject { .. }),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+
+        #[test]
+        fn a_file_or_directory_others_can_write_is_refused() {
+            let fx = Fixture::new();
+            let path = fx.write("secrets/t.toml", &entry("a", "alice", &secret('a')));
+            for mode in [0o620, 0o602, 0o666] {
+                chmod(&path, mode);
+                assert!(
+                    matches!(fx.refusal(&path), TokenFileError::WritableByOthers { .. }),
+                    "file mode {mode:o}"
+                );
+            }
+            chmod(&path, 0o600);
+            for mode in [0o720, 0o702, 0o777] {
+                chmod(&fx.base.join("secrets"), mode);
+                assert!(
+                    matches!(fx.refusal(&path), TokenFileError::WritableByOthers { .. }),
+                    "directory mode {mode:o}"
+                );
+            }
+            // Sticky: others may add an entry but not replace this one.
+            chmod(&fx.base.join("secrets"), 0o1777);
+            assert!(fx.file(&path).load_now().is_ok());
+        }
+
+        /// A link through a directory others can write is refused, although
+        /// the file it reaches is private.
+        #[test]
+        fn a_link_others_could_replace_is_refused() {
+            let fx = Fixture::new();
+            let path = fx.write("secrets/t.toml", &entry("a", "alice", &secret('a')));
+            let open = fx.base.join("open");
+            std::fs::create_dir(&open).unwrap();
+            symlink(&path, open.join("hop.toml")).unwrap();
+            let first = fx.base.join("first.toml");
+            symlink(open.join("hop.toml"), &first).unwrap();
+            chmod(&open, 0o700);
+            assert!(fx.file(&first).load_now().is_ok());
+            chmod(&open, 0o777);
+            assert!(matches!(
+                fx.refusal(&first),
+                TokenFileError::WritableByOthers { .. }
+            ));
+        }
+
+        #[test]
+        fn a_path_that_is_no_regular_file_is_refused_without_blocking() {
+            let fx = Fixture::new();
+            assert!(matches!(
+                fx.refusal(&fx.base.join("secrets")),
+                TokenFileError::NotAFile { .. } | TokenFileError::Io { .. }
+            ));
+            assert!(matches!(
+                fx.refusal(&fx.base.join("secrets/missing.toml")),
+                TokenFileError::Io { .. }
+            ));
+            let fifo = fx.base.join("secrets/fifo");
+            let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: `name` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert!(matches!(fx.refusal(&fifo), TokenFileError::NotAFile { .. }));
+            let a = fx.base.join("secrets/a");
+            let b = fx.base.join("secrets/b");
+            symlink(&b, &a).unwrap();
+            symlink(&a, &b).unwrap();
+            assert!(matches!(
+                fx.refusal(&a),
+                TokenFileError::TooManyLinks { .. }
+            ));
+        }
+
+        /// The Kubernetes layout: `t.toml` → `..data/t.toml`, `..data` → a
+        /// dated directory. An update swaps `..data` with a rename.
+        #[tokio::test]
+        async fn a_symlink_swap_takes_effect_on_the_next_request() {
+            let fx = Fixture::new();
+            let (a, b) = (secret('a'), secret('b'));
+            let mount = fx.base.join("secrets");
+            for (dir, text) in [
+                ("secrets/..v1", entry("a", "alice", &a)),
+                ("secrets/..v2", entry("b", "bob", &b)),
+            ] {
+                std::fs::create_dir(fx.base.join(dir)).unwrap();
+                chmod(&fx.base.join(dir), 0o755);
+                fx.write(&format!("{dir}/t.toml"), &text);
+            }
+            symlink("..v1", mount.join("..data")).unwrap();
+            symlink("..data/t.toml", mount.join("t.toml")).unwrap();
+            chmod(&mount, 0o1777);
+
+            let file = fx.file(&mount.join("t.toml"));
+            assert!(file.authenticate_secret(&a).await.is_some());
+            assert!(file.authenticate_secret(&b).await.is_none());
+
+            symlink("..v2", mount.join("..tmp")).unwrap();
+            std::fs::rename(mount.join("..tmp"), mount.join("..data")).unwrap();
+            assert!(file.authenticate_secret(&a).await.is_none());
+            assert_eq!(
+                file.authenticate_secret(&b).await.unwrap().name.as_str(),
+                "bob"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_when_its_entry_changes() {
+            let fx = Fixture::new();
+            let (a, b) = (secret('a'), secret('b'));
+            let text = entry("alice-laptop", "alice", &a);
+            let path = fx.write("secrets/t.toml", &text);
+            let file = fx.file(&path);
+            let key = UiSessionKey::generate();
+            let cookie = file.sign_in(&key, &a, false).await.expect("signs in");
+            let cookie = vec![cookie.split(';').next().unwrap().to_string()];
+            assert!(!cookie[0].contains(&a), "the cookie is not the secret");
+            assert_eq!(
+                file.authenticate_cookie(&key, &cookie)
+                    .await
+                    .unwrap()
+                    .name
+                    .as_str(),
+                "alice"
+            );
+            for (why, changed) in [
+                ("revoked", text.replace("revoked = false", "revoked = true")),
+                (
+                    "expired",
+                    text.replace("\"never\"", "\"2020-01-01T00:00:00Z\""),
+                ),
+                ("new digest", entry("alice-laptop", "alice", &b)),
+                ("new token_id", entry("alice-2", "alice", &a)),
+                ("removed", entry("bob", "bob", &b)),
+                ("unreadable", "[[token]]".to_string()),
+            ] {
+                // An atomic replacement, as a writer must make it.
+                let next = fx.write("secrets/next.toml", &changed);
+                std::fs::rename(next, &path).unwrap();
+                assert!(
+                    file.authenticate_cookie(&key, &cookie).await.is_none(),
+                    "{why}"
+                );
+            }
+            fx.write("secrets/t.toml", &text);
+            assert!(file.authenticate_cookie(&key, &cookie).await.is_some());
+        }
+    }
+}

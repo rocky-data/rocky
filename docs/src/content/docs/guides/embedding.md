@@ -255,13 +255,14 @@ Run `rocky serve` next to your application, one process per project.
 
 ### Security defaults
 
-`rocky serve` is a single-tenant sidecar, not a shared server. It binds `127.0.0.1` by default. One optional shared-secret bearer token (`--token` or `ROCKY_SERVE_TOKEN`) is the only auth. It is not a user system.
+`rocky serve` is a single-tenant sidecar, not a shared server. It binds `127.0.0.1` by default. It authenticates with one shared-secret bearer token (`--token` or `ROCKY_SERVE_TOKEN`), or with a file of [named tokens](#named-tokens), one or more per person. It is not a user system.
 
 | Setup | What happens |
 |---|---|
 | Loopback, no token | No request is asked for a token. Any process on the machine can read model SQL, run history and the governor ledger, and call the mutating routes. A handler's own checks still apply (`400` for an unparseable body, `409` for a second `run`, the webhook HMAC when `ROCKY_WEBHOOK_SECRET` is set). The host check blocks web pages. |
 | Token set | The Bearer check runs on every request whose path is not exempt. |
-| Non-loopback `--host` | Requires a token, or `rocky serve` refuses to start. `--ui` also requires a read-only token. |
+| Token file set | As above, and each request is the person whose token it carries. Loopback is no exception. |
+| Non-loopback `--host` | Requires a token or a token file, or `rocky serve` refuses to start. `--ui` also requires a read-only token. |
 
 Exempt from the token, whatever the method: `GET /api/v1/health`, and `POST /api/v1/hooks/trigger/{pipeline}` (one path segment), which checks an `X-Rocky-Signature` HMAC instead. A CORS preflight (`OPTIONS`) is answered before the check. The UI's own files under `/ui/` are public: they carry no data.
 
@@ -279,6 +280,57 @@ read-only token
 
 The rule reads the HTTP method, not a path list, so future routes are covered. It classifies the method, not the handler, so a `GET` that mutates would pass. It covers only routes inside the authenticated router.
 
+### Named tokens
+
+With one shared token, the server cannot tell two people apart. A token file gives each person a token of their own. The server then records who submitted a job and who stopped it.
+
+```bash
+rocky serve --token-file /etc/rocky/tokens.toml   # or ROCKY_SERVE_TOKEN_FILE
+```
+
+The file holds one entry per token. It stores a digest, never the secret:
+
+```toml
+[[token]]
+token_id = "alice-laptop"          # this token; unique, never reused
+name = "alice"                     # the person
+class = "human"                    # or "agent"
+scope = "full"                     # or "read-only"
+digest = "sha256:<64 hex digits>"
+expires = "2027-06-30T00:00:00Z"   # or "never"
+revoked = false
+```
+
+To make a token, run this and give the secret to its owner. Put the digest in the file:
+
+```bash
+secret="rocky_$(openssl rand -hex 32)"
+echo "secret: $secret"
+echo "digest: sha256:$(printf %s "$secret" | openssl dgst -sha256 -r | cut -d' ' -f1)"
+```
+
+The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex digits. Every field is required. `name` and `token_id` take lowercase letters, digits, `.`, `_` and `-`, at most 63 characters.
+
+**Where the file may be.** The server refuses to start if a rule below is broken:
+
+- The file is outside the project: the directory of `rocky.toml`, the models directory and the contracts directory. Anything that can edit the project could otherwise add a token.
+- The file, and every directory and symlink on the way to it, belongs to the server's user or to root. Group and others cannot write to them. The server reads the owner and the mode bits, not ACLs.
+- The server runs on Linux or macOS. On Windows it cannot check who may write the file, so it refuses `--token-file`.
+
+**A token file closes the other ways in.** `--token`, `--token-scope`, `--read-only` and their variables are errors with it. Every request needs a token, on loopback too. With `--scheduler`, `ROCKY_WEBHOOK_SECRET` is required.
+
+**Who may write.** A `full` entry is accepted only on a loopback server with no `--allowed-host` and no `--allowed-origin`. The server has no TLS, so it cannot protect a personal write secret on a network. On any other server, every entry that is neither revoked nor expired must be `read-only`.
+
+**To revoke a token**, set `revoked = true`. The server reads the file on each request, so the token and its browser sessions stop at once. Keep the entry: a deleted `token_id` could be given to someone else later. To rotate a token, add an entry with a new `token_id` and the same `name`, then revoke the old one. Replace the file in one step (write a new file, then `mv` it). If the file breaks any rule, the server refuses every token with `401` and logs the reason.
+
+**Class.** `agent` makes every job from that token run with `ROCKY_PRINCIPAL=agent`, so your agent `[policy]` rules apply. It cannot approve: `/jobs/approve` and `/jobs/product_approve` answer `403 agent_token_cannot_approve`. A `human` token does not change a server started with `ROCKY_PRINCIPAL=agent`.
+
+**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. Decision rows, approvals and run records do not have the name yet. They still read `unnamed` or the server's git user.
+
+**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can write the state store can write the same name.
+
+### The webhook route and TLS
+
 **The webhook route** authenticates itself and ignores the token, so a read-only token does not stop it:
 
 ```text
@@ -290,7 +342,7 @@ The rule reads the HTTP method, not a path list, so future routes are covered. I
 
 Script in a page can reach the unsigned path with no token. Set `ROCKY_WEBHOOK_SECRET` whenever a browser or an untrusted process can reach the server. `--ui --scheduler` refuses to start without it.
 
-The server does not terminate TLS. For per-user identity, TLS, rate limiting or a public perimeter, put the sidecar behind your own gateway. `X-Rocky-Principal` is recorded for audit only and never authorizes anything.
+The server does not terminate TLS. For TLS, rate limiting, single sign-on or a public perimeter, put the sidecar behind your own gateway. `X-Rocky-Principal` is a label the caller chooses. It is recorded as `principal`, is not checked and never authorizes anything. To record a checked name, use [named tokens](#named-tokens).
 
 ### Ask the server what it enforces
 
@@ -300,7 +352,7 @@ The server does not terminate TLS. For per-user identity, TLS, rate limiting or 
 
 ### Principals, tenancy and load
 
-**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request. The `X-Rocky-Principal` header does not set the principal the policy plane evaluates.
+**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request, with one exception: a [named token](#named-tokens) of class `agent` sets `ROCKY_PRINCIPAL=agent`. The `X-Rocky-Principal` header does not set the principal the policy plane evaluates.
 
 **Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. Decision rows that a job writes read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
 

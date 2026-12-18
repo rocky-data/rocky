@@ -92,6 +92,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use rocky_core::config::PolicyPrincipal;
 use rocky_core::state::PersistedJob;
 use rocky_server::auth::{build_cors_layer, require_bearer_token};
 use rocky_server::state::ServerState;
@@ -125,7 +126,7 @@ use crate::output::{
 use crate::output::{
     ColumnLineageOutput, CompileOutput, DagExecutionOutput, DagLayersOutput, DagNodeResultOutput,
     DagNodeStatusOutput, DagOutput, DagStatusOutput, ErrorEnvelope, HealthOutput, HistoryOutput,
-    JOB_LIST_FINISHED_LIMIT, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
+    JOB_LIST_FINISHED_LIMIT, JobActor, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
     MetaOutput, MetricsOutput, ModelColumnOutput, ModelDetailOutput, ModelHistoryOutput,
     ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
     TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
@@ -139,8 +140,9 @@ use crate::output::ConfigStatus;
 use crate::output::{CatalogOutput, GcReportOutput, HooksListOutput, LintOutput};
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
-use rocky_server::auth::TokenScope;
+use rocky_server::auth::{ServeAuth, TokenScope};
 use rocky_server::jobs::{CancelMessage, CancelRequest, DeliveryRecorder};
+use rocky_server::token_file::Caller;
 
 /// Bind config for [`serve`].
 ///
@@ -341,11 +343,11 @@ pub async fn serve(
     shutdown: rocky_core::schedule::Drain,
     ready: rocky_core::schedule::Drain,
 ) -> anyhow::Result<()> {
-    if !is_loopback(&config.host) && state.auth.is_none() {
+    if !is_loopback(&config.host) && state.auth.is_open() {
         anyhow::bail!(
             "rocky serve refuses to bind {host} without a Bearer token. \
-             Pass --token <secret> (or set ROCKY_SERVE_TOKEN), or bind to \
-             127.0.0.1 (the default).",
+             Pass --token <secret> (or set ROCKY_SERVE_TOKEN), pass \
+             --token-file <path>, or bind to 127.0.0.1 (the default).",
             host = config.host,
         );
     }
@@ -1357,7 +1359,10 @@ fn pipeline_type_label(cfg: &rocky_core::config::PipelineConfig) -> &'static str
 /// Every field is computed at request time — never a baked literal — so the
 /// schema version, the schema-set hash, and the config hash track the live
 /// engine and the on-disk config even across a long-running sidecar.
-async fn meta(State(state): State<Arc<ServerState>>) -> PrettyJson<MetaOutput> {
+async fn meta(
+    State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
+) -> PrettyJson<MetaOutput> {
     // Per-request hash of the resolved `rocky.toml` (contents + path). Reveals
     // a config that drifted out from under a running sidecar; `None` when no
     // config was resolved at bind time.
@@ -1378,18 +1383,26 @@ async fn meta(State(state): State<Arc<ServerState>>) -> PrettyJson<MetaOutput> {
         config_hash,
         capabilities: capabilities(),
         routes: api_v1_routes(),
-        token_scope: meta_token_scope(state.auth.as_ref()),
+        token_scope: meta_token_scope(&state.auth, caller.as_ref()),
     })
 }
 
-/// The scope `GET /api/v1/meta` reports: the installed token's, or `None`
-/// when no token is configured. Reads the scope field only, never the secret.
+/// The scope `GET /api/v1/meta` reports: what the credential on THIS request
+/// may do, or `None` when the server asks for none. With a token file the
+/// scope differs per caller, and the UI enables its write controls from it.
+/// Reads the scope only, never a secret.
 fn meta_token_scope(
-    token: Option<&rocky_server::auth::ServeToken>,
+    auth: &ServeAuth,
+    caller: Option<&Caller>,
 ) -> Option<crate::output::MetaTokenScope> {
-    token.map(|token| match token.scope {
-        rocky_server::auth::TokenScope::Full => crate::output::MetaTokenScope::Full,
-        rocky_server::auth::TokenScope::ReadOnly => crate::output::MetaTokenScope::ReadOnly,
+    let scope = match auth {
+        ServeAuth::Open => return None,
+        ServeAuth::Shared(token) => token.scope,
+        ServeAuth::Named(_) => caller?.scope,
+    };
+    Some(match scope {
+        TokenScope::Full => crate::output::MetaTokenScope::Full,
+        TokenScope::ReadOnly => crate::output::MetaTokenScope::ReadOnly,
     })
 }
 
@@ -3668,9 +3681,10 @@ async fn schedule_status(
 /// [`resolve_config_labels`].
 async fn settings(
     State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
 ) -> Result<PrettyJson<SettingsOutput>, ApiError> {
     let labels = resolve_config_labels(&state).await?;
-    Ok(PrettyJson(settings_output(&state, labels)))
+    Ok(PrettyJson(settings_output(&state, labels, caller.as_ref())))
 }
 
 /// How long the one `rocky.toml` read behind this route may take before the
@@ -3777,6 +3791,7 @@ async fn resolve_config_labels(
 pub(crate) fn settings_output(
     state: &ServerState,
     labels: rocky_server::state::ConfigLabels,
+    caller: Option<&Caller>,
 ) -> SettingsOutput {
     use rocky_server::state::{ConfigStatus as SnapStatus, WebhookSecret};
 
@@ -3802,20 +3817,30 @@ pub(crate) fn settings_output(
             WebhookSecret::Absent => WebhookSecretStatus::Absent,
             WebhookSecret::SetButUnusable => WebhookSecretStatus::SetButUnusable,
         },
-        // `.secret` is deliberately not read. Only the scope crosses.
-        token: state.auth.as_ref().map(|token| TokenSettings {
-            name: "default".to_string(),
-            scope: match token.scope {
-                TokenScope::Full => TokenScopeLabel::Full,
-                TokenScope::ReadOnly => TokenScopeLabel::ReadOnly,
-            },
-        }),
+        // `.secret` is deliberately not read. Only a name and a scope cross.
+        token: match &state.auth {
+            ServeAuth::Open => None,
+            ServeAuth::Shared(token) => Some(token_settings("default", token.scope)),
+            ServeAuth::Named(_) => {
+                caller.map(|caller| token_settings(caller.name.as_str(), caller.scope))
+            }
+        },
         state_backend: labels.state_backend,
         concurrency_control: labels.concurrency_control,
         config_status: match labels.config_status {
             SnapStatus::Loaded => ConfigStatus::Loaded,
             SnapStatus::Absent => ConfigStatus::Absent,
             SnapStatus::Unreadable => ConfigStatus::Unreadable,
+        },
+    }
+}
+
+fn token_settings(name: &str, scope: TokenScope) -> TokenSettings {
+    TokenSettings {
+        name: name.to_string(),
+        scope: match scope {
+            TokenScope::Full => TokenScopeLabel::Full,
+            TokenScope::ReadOnly => TokenScopeLabel::ReadOnly,
         },
     }
 }
@@ -4299,6 +4324,8 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
         started_at: job.started_at,
         finished_at: job.finished_at,
         principal: job.principal,
+        actor: job.actor.map(JobActor::from),
+        cancelled_by: job.cancelled_by.map(JobActor::from),
         error: if legacy { None } else { job.error },
         result: if legacy { None } else { job.result },
         terminates_delivered: None,
@@ -4308,14 +4335,114 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
 /// [`job_status_from`], plus how many terminates this process delivered to
 /// the job while it still runs it ([`JobStatus::terminates_delivered`]).
 fn job_status_for(state: &ServerState, job: PersistedJob) -> JobStatus {
-    let terminates_delivered = if job.is_in_flight() {
-        state.job_cancels.terminates(&job.job_id)
+    let (terminates_delivered, cancelled_by) = if job.is_in_flight() {
+        (
+            state.job_cancels.terminates(&job.job_id),
+            state.job_cancels.cancelled_by(&job.job_id),
+        )
     } else {
-        None
+        (None, None)
     };
+    let status = job_status_from(job);
     JobStatus {
         terminates_delivered,
-        ..job_status_from(job)
+        // The record gets the name when the job settles; until then the live
+        // cancel registration holds it.
+        cancelled_by: status
+            .cancelled_by
+            .clone()
+            .or_else(|| cancelled_by.map(JobActor::from)),
+        ..status
+    }
+}
+
+impl From<rocky_core::state::PersistedJobActor> for JobActor {
+    fn from(actor: rocky_core::state::PersistedJobActor) -> Self {
+        Self {
+            name: actor.name,
+            token_id: actor.token_id,
+        }
+    }
+}
+
+/// The checked caller of this request: `None` unless the server runs with a
+/// token file.
+///
+/// With one, a request that carries no caller is refused. The auth middleware
+/// attaches it to every request it lets through, so that means a route sits
+/// outside the middleware, and it must not run as nobody.
+struct RequestCaller(Option<Caller>);
+
+impl FromRequestParts<Arc<ServerState>> for RequestCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let caller = parts.extensions.get::<Caller>().cloned();
+        match (&state.auth, caller) {
+            (ServeAuth::Named(_), None) => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid bearer token",
+                Some("supply `Authorization: Bearer <token>`"),
+            )),
+            (ServeAuth::Named(_), Some(caller)) => Ok(Self(Some(caller))),
+            (ServeAuth::Open | ServeAuth::Shared(_), _) => Ok(Self(None)),
+        }
+    }
+}
+
+/// Who submits a job: the checked caller, if any, and the request's headers
+/// (for the unchecked `X-Rocky-Principal` label).
+struct Submitter {
+    caller: Option<Caller>,
+    headers: HeaderMap,
+}
+
+impl FromRequestParts<Arc<ServerState>> for Submitter {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let RequestCaller(caller) = RequestCaller::from_request_parts(parts, state).await?;
+        Ok(Self {
+            caller,
+            headers: parts.headers.clone(),
+        })
+    }
+}
+
+/// An `agent`-class token may not approve: an agent's approval needs a proof
+/// that a token is not. Every other kind is open to it, under agent rules
+/// ([`job_subprocess_command`]).
+fn refuse_agent_approval(kind: JobKind, caller: Option<&Caller>) -> Result<(), ApiError> {
+    let approves = match kind {
+        JobKind::Approve | JobKind::ProductApprove => true,
+        JobKind::Run
+        | JobKind::Plan
+        | JobKind::Apply
+        | JobKind::Test
+        | JobKind::Ci
+        | JobKind::Freeze
+        | JobKind::Unfreeze
+        | JobKind::Preview
+        | JobKind::Promote
+        | JobKind::Compact
+        | JobKind::Diff
+        | JobKind::LineageDiff => false,
+    };
+    match caller.map(|caller| caller.class) {
+        Some(PolicyPrincipal::Agent) if approves => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "agent_token_cannot_approve",
+            "this token has class `agent`; only a person's token may approve",
+            Some("ask a person to approve, with a token of class `human` or in a terminal"),
+        )),
+        Some(PolicyPrincipal::Agent | PolicyPrincipal::Human) | None => Ok(()),
     }
 }
 
@@ -4443,6 +4570,9 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
             submitted_at: job.submitted_at,
             started_at: job.started_at,
             principal: job.principal,
+            // Names from the token file, checked when the job was submitted.
+            actor: job.actor,
+            cancelled_by: job.cancelled_by,
         };
         // The sweep writes directly rather than through `persist_job`, so it
         // needs the same sink check.
@@ -4536,6 +4666,10 @@ pub(crate) fn sanitize_for_storage(job: PersistedJob) -> PersistedJob {
         finished_at: job.finished_at,
         // Dropped: caller-supplied, and advisory rather than load-bearing.
         principal: None,
+        // Dropped too: they are text from a file, not generated here, and a
+        // record that names nobody is better than one that holds a secret.
+        actor: None,
+        cancelled_by: None,
         // The same fallbacks `scrub_job_outcome` uses, and safe for the same
         // reason: `{"h":1}` serializes to seven bytes, below the eight-byte
         // floor, so it has no substring the registry could hold.
@@ -4574,28 +4708,28 @@ pub(crate) async fn persist_job(
 /// `POST /api/v1/jobs/run` — submit a run job (mutating; takes the permit).
 async fn submit_run(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Run, state, &headers, &body).await
+    submit_job(JobKind::Run, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/plan` — submit a plan job (non-mutating; no permit).
 async fn submit_plan(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Plan, state, &headers, &body).await
+    submit_job(JobKind::Plan, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/apply` — submit an apply job (mutating; takes the permit).
 async fn submit_apply(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Apply, state, &headers, &body).await
+    submit_job(JobKind::Apply, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/approve` — approve a plan: `rocky review <plan_id>
@@ -4606,30 +4740,30 @@ async fn submit_apply(
 /// refuses (`approver_identity_unresolved`) when that identity cannot be read.
 async fn submit_approve(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Approve, state, &headers, &body).await
+    submit_job(JobKind::Approve, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/test` — submit a test job: `rocky test` in local
 /// DuckDB (non-mutating; no permit). Body `{"model": "<name>"}` is optional.
 async fn submit_test(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Test, state, &headers, &body).await
+    submit_job(JobKind::Test, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/ci` — submit a ci job: `rocky ci`, compile + test with
 /// no warehouse credentials (non-mutating; no permit). The body is ignored.
 async fn submit_ci(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Ci, state, &headers, &body).await
+    submit_job(JobKind::Ci, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/freeze` — submit a freeze job: `rocky policy freeze`,
@@ -4638,10 +4772,10 @@ async fn submit_ci(
 /// every field optional: no principal freezes both, no scope freezes every model.
 async fn submit_freeze(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Freeze, state, &headers, &body).await
+    submit_job(JobKind::Freeze, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/unfreeze` — submit an unfreeze job: `rocky policy
@@ -4649,10 +4783,10 @@ async fn submit_freeze(
 /// and scope must match the freeze being lifted.
 async fn submit_unfreeze(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Unfreeze, state, &headers, &body).await
+    submit_job(JobKind::Unfreeze, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/preview` — submit a preview job: `rocky preview create`
@@ -4662,10 +4796,10 @@ async fn submit_unfreeze(
 /// both optional.
 async fn submit_preview(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Preview, state, &headers, &body).await
+    submit_job(JobKind::Preview, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/promote` — plan a branch promote: `rocky plan promote
@@ -4677,10 +4811,10 @@ async fn submit_preview(
 /// `POST /api/v1/jobs/apply`, behind the same check.
 async fn submit_promote(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Promote, state, &headers, &body).await
+    submit_job(JobKind::Promote, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/product_approve` — approve a product's working spec:
@@ -4692,10 +4826,10 @@ async fn submit_promote(
 /// approval covers the spec as it is on disk when the job runs.
 async fn submit_product_approve(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::ProductApprove, state, &headers, &body).await
+    submit_job(JobKind::ProductApprove, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/compact` — plan a compaction: `rocky compact <table>` or
@@ -4705,10 +4839,10 @@ async fn submit_product_approve(
 /// `POST /api/v1/jobs/apply` with the returned `plan_id`.
 async fn submit_compact(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Compact, state, &headers, &body).await
+    submit_job(JobKind::Compact, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/diff` — the structural model diff: `rocky ci-diff`
@@ -4723,10 +4857,10 @@ async fn submit_compact(
 /// remote (a missing object fails the job and names the partial clone).
 async fn submit_diff(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Diff, state, &headers, &body).await
+    submit_job(JobKind::Diff, state, &submitter, &body).await
 }
 
 /// `POST /api/v1/jobs/lineage_diff` — the model diff with its downstream
@@ -4742,10 +4876,10 @@ async fn submit_diff(
 /// with the running job's id. Seed, git and trace rules are those of `diff`.
 async fn submit_lineage_diff(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    submitter: Submitter,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::LineageDiff, state, &headers, &body).await
+    submit_job(JobKind::LineageDiff, state, &submitter, &body).await
 }
 
 /// `GET /api/v1/branches` — canonical [`BranchListOutput`].
@@ -4775,9 +4909,11 @@ async fn list_branches(
 async fn submit_job(
     kind: JobKind,
     state: Arc<ServerState>,
-    headers: &HeaderMap,
+    submitter: &Submitter,
     body: &Bytes,
 ) -> Result<Response, ApiError> {
+    let caller = submitter.caller.as_ref();
+    refuse_agent_approval(kind, caller)?;
     let request = parse_job_request(body)?;
     validate_job_plan_id(kind, &request)?;
     validate_freeze_fields(kind, &request)?;
@@ -4790,7 +4926,7 @@ async fn submit_job(
     // Project-state gates that need a read of the config or the plan: they run
     // before the permit, so a refused job never holds it.
     gate_job_against_project(kind, &state, &request).await?;
-    let principal = principal_from_headers(headers)?;
+    let principal = principal_from_headers(&submitter.headers)?;
     let job_id = new_job_id();
 
     // Layer 1: the app-level single-mutating-job guard. `plan` never takes it.
@@ -4821,6 +4957,8 @@ async fn submit_job(
         started_at: Some(now),
         finished_at: None,
         principal,
+        actor: caller.map(Caller::job_actor),
+        cancelled_by: None,
         error: None,
         result: None,
         // Stamped at creation; the terminal write re-stamps after scrubbing.
@@ -4830,6 +4968,7 @@ async fn submit_job(
     let state_path = state_path_for(&state);
     let config_path = state.config_path.clone();
     let dirs = JobProjectDirs::of(&state);
+    let caller_class = caller.map(|caller| caller.class);
 
     // Register + persist the `running` record BEFORE spawning the subprocess and
     // BEFORE returning 202, so a crash immediately after submission still reports
@@ -4872,10 +5011,18 @@ async fn submit_job(
             dirs,
             state_path.clone(),
             request,
+            caller_class,
             cancel_rx,
             recorder,
         )
         .await;
+
+        // The registration is still held, so this reads every cancel the
+        // child could have been sent.
+        let record = PersistedJob {
+            cancelled_by: task_state.job_cancels.cancelled_by(&record.job_id),
+            ..record
+        };
 
         finish_job(
             task_state,
@@ -5719,12 +5866,14 @@ fn job_subprocess_args(
 /// a long-lived redb write handle for the job's duration. The subprocess
 /// acquires the state flock for the run; the server's own reads/writes stay
 /// brief. The verbatim stdout JSON becomes the embedded `result`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_job_subprocess(
     kind: JobKind,
     config_path: Option<std::path::PathBuf>,
     dirs: JobProjectDirs,
     state_path: std::path::PathBuf,
     request: JobRequest,
+    caller_class: Option<PolicyPrincipal>,
     cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     recorder: DeliveryRecorder,
 ) -> (JobState, Option<serde_json::Value>, Option<String>) {
@@ -5746,10 +5895,11 @@ async fn execute_job_subprocess(
         &dirs,
         &state_path,
         &request,
+        caller_class,
     );
 
-    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal| {
-        recorder.record(signal)
+    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal, by| {
+        recorder.record(signal, by)
     })
     .await
     {
@@ -5888,7 +6038,7 @@ async fn run_job_child(
     mut cmd: tokio::process::Command,
     mut cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     kill_after: std::time::Duration,
-    on_delivered: impl Fn(GroupSignal) + Send,
+    on_delivered: impl Fn(GroupSignal, Option<rocky_core::state::PersistedJobActor>) + Send,
 ) -> std::io::Result<JobChildOutput> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -5926,12 +6076,12 @@ async fn run_job_child(
         tokio::select! {
             status = child.wait() => break status,
             request = cancel.recv(), if cancel_open => match request {
-                Some((signal, reply)) => {
+                Some(CancelMessage { signal, by, reply }) => {
                     let delivered = signal_job_child(&mut child, signal);
                     if delivered {
                         // Counted here, where it was sent, before the answer:
                         // the cancel route may never read the answer.
-                        on_delivered(signal);
+                        on_delivered(signal, by);
                         signalled = Some(strongest(signalled, signal));
                         match signal {
                             GroupSignal::Terminate => {
@@ -5958,7 +6108,7 @@ async fn run_job_child(
                     "a job child did not exit after its forced-exit terminate; killing it"
                 );
                 if signal_job_child(&mut child, GroupSignal::Kill) {
-                    on_delivered(GroupSignal::Kill);
+                    on_delivered(GroupSignal::Kill, None);
                     signalled = Some(GroupSignal::Kill);
                 }
             }
@@ -6055,13 +6205,17 @@ const SHUTDOWN_TERMINATE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// record).
 async fn cancel_job(
     State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     // The state file is the server's own, never derived from the request.
     // Resolve it before the request id is handed to `job_cancels`.
     let state_path = state_path_for(&state);
     let prior_terminates = state.job_cancels.terminates(&id).unwrap_or(0);
-    match state.job_cancels.request(&id) {
+    match state
+        .job_cancels
+        .request(&id, caller.as_ref().map(Caller::job_actor))
+    {
         CancelRequest::Sent(signal, answer) => {
             // The job's task answers as soon as its select loop takes the
             // request; it never blocks between the two. A dropped reply means
@@ -6426,6 +6580,8 @@ fn job_subprocess_command(
     dirs: &JobProjectDirs,
     state_path: &std::path::Path,
     request: &JobRequest,
+    // The class of the named token that submitted the job, if one did.
+    caller_class: Option<PolicyPrincipal>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(exe);
     rocky_core::process::strip_dagster_pipes_env(cmd.as_std_mut());
@@ -6464,6 +6620,15 @@ fn job_subprocess_command(
     // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
         cmd.env_remove("ROCKY_PRINCIPAL");
+    }
+    // The stricter of the token's class and the server's. An `agent` token
+    // makes the job an agent's. A `human` token changes nothing: it must not
+    // lift a server started with `ROCKY_PRINCIPAL=agent` to human.
+    match caller_class {
+        Some(PolicyPrincipal::Agent) => {
+            cmd.env("ROCKY_PRINCIPAL", "agent");
+        }
+        Some(PolicyPrincipal::Human) | None => {}
     }
     // The child runs in the project root: the directory of the bound
     // `rocky.toml`, the same root the review and product GET routes read
@@ -6718,6 +6883,7 @@ mod tests {
             &JobProjectDirs::default(),
             &dir.path().join("state.redb"),
             &JobRequest::default(),
+            None,
         );
         let output = command.output().await.expect("spawn serve job child");
         assert!(output.status.success());
@@ -7348,6 +7514,8 @@ mod tests {
             started_at: Some("2026-09-11T00:00:01Z".to_string()),
             finished_at: Some("2026-09-11T00:00:02Z".to_string()),
             principal: Some("someone".to_string()),
+            actor: None,
+            cancelled_by: None,
             error: Some("PRE-FIX-ERROR-TEXT".to_string()),
             result: Some(serde_json::json!({ "pre": "fix" })),
             redaction_version: None,
@@ -13009,6 +13177,7 @@ mod tests {
         let output = settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         );
         // The fixture configures one installable origin and one that is not.
         // The valid one survives (so the filter does not simply empty the
@@ -13112,6 +13281,7 @@ mod tests {
         let value = serde_json::to_value(settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
 
@@ -13165,7 +13335,7 @@ mod tests {
 
         // The fixture really does carry all three.
         assert_eq!(
-            state.auth.as_ref().unwrap().secret,
+            state.auth.shared().unwrap().secret,
             "BEARER_SECRET_ABC",
             "the fixture must hold a real Bearer secret or the grep proves nothing"
         );
@@ -13189,6 +13359,7 @@ mod tests {
         let body = serde_json::to_string(&settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
         // Named, never printed. The obvious spelling interpolates the secret
@@ -13220,6 +13391,7 @@ mod tests {
         let output = settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         );
 
         assert!(!output.ui, "this fixture has no UI");
@@ -13241,10 +13413,11 @@ mod tests {
         let value = serde_json::to_value(settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
 
-        assert!(state.auth.is_none(), "this fixture configures no token");
+        assert!(state.auth.is_open(), "this fixture configures no token");
         assert!(value["token"].is_null(), "{value}");
     }
 
@@ -13259,6 +13432,7 @@ mod tests {
         let reference = reference_bytes(&settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ));
 
         let base = spawn_router(state).await;
@@ -14403,6 +14577,7 @@ mod tests {
             &dirs,
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         let args: Vec<PathBuf> = command.as_std().get_args().map(PathBuf::from).collect();
         let cwd = std::env::current_dir().unwrap();
@@ -14574,6 +14749,8 @@ mod tests {
             started_at: Some("2026-07-07T00:00:00Z".to_string()),
             finished_at: None,
             principal: None,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             // A fixture for lifecycle tests, so it is stamped current: an
@@ -14598,9 +14775,17 @@ mod tests {
 
         // A current-thread runtime does not poll the spawned subprocess task
         // before this handler returns, so this observes the running write.
-        let response = submit_job(JobKind::Plan, state.clone(), &headers, &Bytes::new())
-            .await
-            .unwrap_or_else(|_| panic!("job submission failed"));
+        let response = submit_job(
+            JobKind::Plan,
+            state.clone(),
+            &Submitter {
+                caller: None,
+                headers: headers.clone(),
+            },
+            &Bytes::new(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("job submission failed"));
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -15173,10 +15358,13 @@ mod tests {
         let state_path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &state_path);
 
-        let headers = HeaderMap::new();
+        let submitter = Submitter {
+            caller: None,
+            headers: HeaderMap::new(),
+        };
         let body = Bytes::new();
         {
-            let future = submit_job(JobKind::Plan, state.clone(), &headers, &body);
+            let future = submit_job(JobKind::Plan, state.clone(), &submitter, &body);
             let mut future = std::pin::pin!(future);
             let mut cx = Context::from_waker(Waker::noop());
             assert!(
@@ -17568,6 +17756,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 &dir.path().join("state.redb"),
                 &JobRequest::default(),
+                None,
             );
             let envs: Vec<_> = built
                 .as_std()
@@ -17587,6 +17776,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 &dir.path().join("state.redb"),
                 &JobRequest::default(),
+                None,
             )
             .output()
             .await
@@ -17630,6 +17820,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("state.redb"),
                 &JobRequest::default(),
+                None,
             );
             let env_of = |name: &str| {
                 command
@@ -17663,6 +17854,7 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("relative-state.redb"),
             &request,
+            None,
         );
         let std = command.as_std();
         assert_eq!(
@@ -17682,6 +17874,7 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         assert_eq!(
             command.as_std().get_current_dir(),
@@ -17696,8 +17889,366 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         assert_eq!(command.as_std().get_current_dir(), None);
+    }
+
+    /// A `--ui` server on a token file in a private directory of its own.
+    #[cfg(unix)]
+    struct NamedServer {
+        _dir: tempfile::TempDir,
+        file: std::path::PathBuf,
+        state: Arc<ServerState>,
+        base: String,
+    }
+
+    #[cfg(unix)]
+    fn named_secret(fill: char) -> String {
+        format!("rocky_{}", fill.to_string().repeat(64))
+    }
+
+    #[cfg(unix)]
+    fn named_entry(name: &str, class: &str, scope: &str, secret: &str) -> String {
+        use sha2::Digest as _;
+        let digest: String = sha2::Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!(
+            "[[token]]\ntoken_id = \"{name}-1\"\nname = \"{name}\"\nclass = \"{class}\"\n\
+             scope = \"{scope}\"\ndigest = \"sha256:{digest}\"\nexpires = \"never\"\n\
+             revoked = false\n"
+        )
+    }
+
+    /// alice: human, full (`a…`). viewer: human, read-only (`b…`). bot: agent,
+    /// full (`c…`).
+    #[cfg(unix)]
+    async fn named_server() -> NamedServer {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tokens.toml");
+        std::fs::write(
+            &file,
+            named_entry("alice", "human", "full", &named_secret('a'))
+                + &named_entry("viewer", "human", "read-only", &named_secret('b'))
+                + &named_entry("bot", "agent", "full", &named_secret('c')),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("index.html".to_string(), b"<!doctype html>".to_vec());
+        let state = ServerState::with_auth_and_webhook(
+            simple_project_models(),
+            false,
+            None,
+            None,
+            ServeAuth::Named(rocky_server::token_file::TokenFile::new(
+                file.clone(),
+                vec![simple_project_models()],
+                true,
+            )),
+            Vec::new(),
+            Some(dir.path().join("state.redb")),
+            None,
+            Some(rocky_server::ui::UiConfig {
+                assets: Arc::new(rocky_server::ui::InMemoryAssets(files)),
+            }),
+            Some(rocky_server::ui::HostGuard {
+                bind_host: "127.0.0.1".to_string(),
+                allowed_hosts: Vec::new(),
+            }),
+            rocky_server::state::SettingsSnapshot::default(),
+        );
+        let base = spawn_router(state.clone()).await;
+        NamedServer {
+            _dir: dir,
+            file,
+            state,
+            base,
+        }
+    }
+
+    /// Sign in through the form; the cookie pair, or the refusal's status.
+    #[cfg(unix)]
+    async fn named_sign_in(server: &NamedServer, secret: &str) -> Result<String, StatusCode> {
+        let resp = no_redirect_client()
+            .post(format!("{}/login", server.base))
+            .header("Origin", &server.base)
+            .body(format!("t={secret}"))
+            .send()
+            .await
+            .unwrap();
+        match resp.headers().get("set-cookie") {
+            Some(cookie) => {
+                assert_eq!(resp.status(), 303);
+                let cookie = cookie.to_str().unwrap();
+                assert!(!cookie.contains(secret), "the cookie is not the secret");
+                Ok(cookie.split(';').next().unwrap().to_string())
+            }
+            None => Err(resp.status()),
+        }
+    }
+
+    /// With a token file, a request is the person whose token it carries, on
+    /// loopback too, and what it may do is that entry's scope.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_token_gives_its_own_name_and_scope() {
+        let server = named_server().await;
+        let client = reqwest::Client::new();
+        let get = |path: &str, secret: Option<String>| {
+            let request = client.get(format!("{}{path}", server.base));
+            match secret {
+                Some(secret) => request.bearer_auth(secret),
+                None => request,
+            }
+            .send()
+        };
+        for secret in [None, Some(named_secret('d')), Some("s3cret".to_string())] {
+            let resp = get("/api/v1/models", secret).await.unwrap();
+            assert_eq!(resp.status(), 401);
+        }
+        for (fill, name, meta_scope, scope) in [
+            ('a', "alice", "full", "full"),
+            ('b', "viewer", "read_only", "read-only"),
+        ] {
+            let meta: serde_json::Value = get("/api/v1/meta", Some(named_secret(fill)))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(meta["token_scope"], meta_scope);
+            let settings = get("/api/v1/settings", Some(named_secret(fill)))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!settings.contains("sha256") && !settings.contains("rocky_"));
+            let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+            assert_eq!(settings["token"]["name"], name);
+            assert_eq!(settings["token"]["scope"], scope);
+        }
+        let resp = client
+            .post(format!("{}/api/v1/jobs/plan", server.base))
+            .bearer_auth(named_secret('b'))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "a read-only token cannot submit a job");
+    }
+
+    /// A job record names the person who submitted it, by bearer and by
+    /// cookie, and an `agent` token may submit but not approve.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_names_its_submitter_and_an_agent_token_cannot_approve() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        let post = |kind: &str, body: String| {
+            client
+                .post(format!("{}/api/v1/jobs/{kind}", server.base))
+                .body(body)
+        };
+        let job = |resp: reqwest::Response| async {
+            assert_eq!(resp.status(), 202);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let id = body["job_id"].as_str().unwrap().to_string();
+            let status: serde_json::Value = client
+                .get(format!("{}/api/v1/jobs/{id}", server.base))
+                .bearer_auth(named_secret('b'))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            status
+        };
+
+        let sent = post("plan", "{}".into()).bearer_auth(named_secret('a'));
+        let status = job(sent.send().await.unwrap()).await;
+        assert_eq!(status["actor"]["name"], "alice", "{status}");
+        assert_eq!(status["actor"]["token_id"], "alice-1", "{status}");
+
+        let cookie = named_sign_in(&server, &named_secret('c')).await.unwrap();
+        let sent = post("plan", "{}".into())
+            .header("Cookie", &cookie)
+            .header("Origin", &server.base)
+            .header("X-Rocky-UI", "1");
+        let status = job(sent.send().await.unwrap()).await;
+        assert_eq!(status["actor"]["name"], "bot", "{status}");
+
+        let plan = format!(r#"{{"plan_id":"{}"}}"#, "0".repeat(64));
+        let product = r#"{"product":"p","expect_spec_digest":"d"}"#.to_string();
+        for (kind, body) in [("approve", plan), ("product_approve", product)] {
+            let resp = post(kind, body.clone())
+                .bearer_auth(named_secret('c'))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{kind}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "agent_token_cannot_approve", "{kind}");
+            let resp = post(kind, body)
+                .bearer_auth(named_secret('a'))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            assert_ne!(status, 403, "{kind}: a human token passes the class check");
+            assert_ne!(status, 401, "{kind}");
+        }
+    }
+
+    /// A cookie write still needs this server's origin, and an edit of the
+    /// file ends a session at the next request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_session_needs_the_ui_origin_and_ends_with_its_entry() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        let cookie = named_sign_in(&server, &named_secret('a')).await.unwrap();
+        let read = || {
+            client
+                .get(format!("{}/api/v1/models", server.base))
+                .header("Cookie", &cookie)
+                .send()
+        };
+        assert_ne!(read().await.unwrap().status(), 401);
+        let resp = client
+            .post(format!("{}/api/v1/jobs/plan", server.base))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let envelope: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(envelope.code, "ui_write_not_from_ui");
+
+        let text = std::fs::read_to_string(&server.file).unwrap();
+        let revoked = text.replacen("revoked = false", "revoked = true", 1);
+        std::fs::write(&server.file, revoked).unwrap();
+        assert_eq!(read().await.unwrap().status(), 401);
+        assert_eq!(
+            named_sign_in(&server, &named_secret('a')).await,
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(named_sign_in(&server, &named_secret('b')).await.is_ok());
+    }
+
+    /// A personal secret is taken from the form only, never from a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_link_never_signs_in_with_a_named_token() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        // In process, so the secret in the query never crosses a socket.
+        let resp = router(server.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/login?t={}", named_secret('a')))
+                    .header("host", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert!(resp.headers().get("set-cookie").is_none());
+        let page = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(!page.contains(&named_secret('a')), "{page}");
+
+        let resp = client
+            .get(format!("{}/login", server.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "the printed address is the form");
+        assert!(resp.text().await.unwrap().contains("<form"));
+    }
+
+    /// The first named person whose cancel was delivered is on the job, while
+    /// it still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_names_the_person_who_sent_it() {
+        let server = named_server().await;
+        let (_guard, mut rx) = server.state.job_cancels.register("job_live");
+        cache_job(&server.state, persisted_job("job_live", "running")).await;
+        let recorder = server.state.job_cancels.recorder("job_live");
+        tokio::spawn(async move {
+            while let Some(CancelMessage { signal, by, reply }) = rx.recv().await {
+                recorder.record(signal, by);
+                let _ = reply.send(true);
+            }
+        });
+        let client = reqwest::Client::new();
+        for fill in ['c', 'a'] {
+            let resp = client
+                .post(format!("{}/api/v1/jobs/job_live/cancel", server.base))
+                .bearer_auth(named_secret(fill))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 202);
+        }
+        let job: serde_json::Value = client
+            .get(format!("{}/api/v1/jobs/job_live", server.base))
+            .bearer_auth(named_secret('b'))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["cancelled_by"]["name"], "bot", "{job}");
+    }
+
+    /// A job child's class is the stricter of the token's and the server's:
+    /// an `agent` token sets it, and a `human` one leaves the server's alone.
+    #[test]
+    fn an_agent_token_makes_its_job_an_agents() {
+        let class_of = |kind, caller_class| {
+            let command = job_subprocess_command(
+                PathBuf::from("rocky"),
+                kind,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+                caller_class,
+            );
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "ROCKY_PRINCIPAL")
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        for kind in [
+            JobKind::Run,
+            JobKind::Apply,
+            JobKind::Freeze,
+            JobKind::Promote,
+        ] {
+            assert_eq!(
+                class_of(kind, Some(PolicyPrincipal::Agent)),
+                Some(Some("agent".into())),
+                "{kind:?}"
+            );
+            // `None` is "inherited from the server".
+            assert_eq!(
+                class_of(kind, Some(PolicyPrincipal::Human)),
+                None,
+                "{kind:?}"
+            );
+        }
     }
 
     // --- Cancel (`POST /api/v1/jobs/{id}/cancel`) ---
@@ -17944,7 +18495,14 @@ adapter = "db"
         signal: GroupSignal,
     ) -> (CancelMessage, tokio::sync::oneshot::Receiver<bool>) {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        ((signal, reply), answer)
+        (
+            CancelMessage {
+                signal,
+                by: None,
+                reply,
+            },
+            answer,
+        )
     }
 
     /// A cancel actually stops a long-running child: `sleep 30` is gone in
@@ -17960,7 +18518,7 @@ adapter = "db"
         tx.send(message).unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}),
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}),
         )
         .await
         .expect("the cancelled child must exit long before `sleep 30` would")
@@ -17991,8 +18549,8 @@ adapter = "db"
         tx.send(message).unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal| {
-                recorder.record(signal)
+            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal, by| {
+                recorder.record(signal, by)
             }),
         )
         .await
@@ -18011,7 +18569,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("trap '' INT; sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Terminate);
         tx.send(message).unwrap();
@@ -18035,7 +18593,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
         // Let the shell start its background sleep before the kill lands.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Kill);
@@ -18061,7 +18619,7 @@ adapter = "db"
         cmd.arg("-c").arg("trap '' TERM; sleep 30");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let kill_after = std::time::Duration::from_millis(300);
-        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_| {}));
+        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_, _| {}));
         // Let the shell install its trap before the first terminate lands.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -18097,7 +18655,7 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 3 & exit 0");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !run.is_finished(),
@@ -18130,10 +18688,10 @@ adapter = "db"
             let recorder = state.job_cancels.recorder("job_live");
             tokio::spawn(async move {
                 let mut first = true;
-                while let Some((signal, reply)) = rx.recv().await {
+                while let Some(CancelMessage { signal, by, reply }) = rx.recv().await {
                     seen.lock().unwrap().push(signal);
                     if !first {
-                        recorder.record(signal);
+                        recorder.record(signal, by);
                     }
                     let _ = reply.send(!first);
                     first = false;
@@ -18376,6 +18934,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/tmp/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()
@@ -19268,6 +19827,7 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("/p/state.redb"),
             &JobRequest::default(),
+            None,
         );
         let env = |name: &str| {
             cmd.as_std()
@@ -19406,6 +19966,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/p/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()
@@ -19429,6 +19990,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/p/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()

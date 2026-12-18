@@ -125,6 +125,7 @@ fn serve(dir: &Path, root: &Path, gitconfig: &Path, env: &[(&str, &str)]) -> (Se
             .env("HOME", dir)
             .env_remove("ROCKY_SERVE_TOKEN")
             .env_remove("ROCKY_SERVE_TOKEN_SCOPE")
+            .env_remove("ROCKY_SERVE_TOKEN_FILE")
             .env_remove("ROCKY_SESSION_SOURCE")
             .env_remove("ROCKY_PRINCIPAL_ID")
             .env_remove("ROCKY_PRINCIPAL")

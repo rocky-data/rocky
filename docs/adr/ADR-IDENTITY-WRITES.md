@@ -1,6 +1,6 @@
 # ADR-IDENTITY-WRITES — Per-person identity for writes on a shared server
 
-**Status:** Accepted (2026-11-29). Rulings R1 to R11 are accepted as recommended. Phase 0 (R8) has shipped in [#2837](https://github.com/rocky-data/rocky/pull/2837). Phases 1 to 4 are not built.
+**Status:** Accepted (2026-11-29). Rulings R1 to R11 are accepted as recommended. Phase 0 (R8) has shipped in [#2837](https://github.com/rocky-data/rocky/pull/2837). Phase 1 is built, except three parts that have their own issues: the removal of `X-Rocky-Principal` (R7, [#3119](https://github.com/rocky-data/rocky/issues/3119)), the Helm mount ([#3120](https://github.com/rocky-data/rocky/issues/3120)), and the command that mints a token ([#3121](https://github.com/rocky-data/rocky/issues/3121)). Phases 2 to 4 are not built.
 
 **Tracks:** [#2718](https://github.com/rocky-data/rocky/issues/2718): named tokens per person, and an approval ledger row that records who approved.
 **Builds on:** [`ADR-TRUST.md`](ADR-TRUST.md). It does not edit that ADR's accepted decisions. Where the two conflict, this file raises a ruling.
