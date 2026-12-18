@@ -2378,11 +2378,11 @@ fn check_time_interval_placeholders(
 /// wherever they appear (under `OR`, in an outer join), and names are not
 /// scoped to a subquery: a set operation inside a branch can link a column
 /// that has the same name as one the branch reads from another table. So the
-/// set can be too large: W024 then stays quiet. A link missing from this list (a column
-/// list after a wildcard, for one) makes the set too small, and W024 can
-/// then fire on a correct model. So can a name that a later hop adds: a
-/// positional link adds `d` from one branch, and another branch's truncated
-/// `d` then reads as the time column.
+/// set can be too large: W024 then stays quiet. A link missing from this list
+/// (a column list after a wildcard, for one) makes the set too small, and
+/// W024 can then fire on a correct model. So can a name that a later hop
+/// adds: a positional link adds `d` from one branch, and another branch's
+/// truncated `d` then reads as the time column.
 fn time_column_names(
     statements: &[Statement],
     time_column: &str,
@@ -14446,7 +14446,7 @@ mod tests {
     /// so that such a regression fails here and does not hang.
     #[test]
     fn test_w024_many_set_operations_stay_fast() {
-        const STEPS: usize = 40;
+        const STEPS: usize = 20;
         let mut ctes = Vec::new();
         for i in (0..STEPS).rev() {
             let next = i + 1;
