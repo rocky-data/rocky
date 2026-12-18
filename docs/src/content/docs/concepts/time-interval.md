@@ -121,7 +121,7 @@ A column named like a date part (`day`, `hour`, `month`) is a column. Only the u
 
 A link of a set operation continues only into a set operation that the linked branch reads, in a subquery or a CTE. Below that, Rocky compares names, not the tables they come from, so `W024` can be wrong in two ways:
 
-- It can stay quiet on a wrong model. This happens when a later branch emits an unfiltered `id` as the time column, and also reads a `UNION` that links another `id` to the column it filters.
+- It can stay quiet on a wrong model. This happens when a later branch emits an unfiltered `id` as the time column, and any branch reads a `UNION` that links another `id` to the column it filters. The branch with the wrong column need not read a `UNION` itself.
 - It can fire on a correct model. This happens when a link adds the name `d` from one branch, and another branch selects a truncated `DATE_TRUNC('month', order_at) AS d`.
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.

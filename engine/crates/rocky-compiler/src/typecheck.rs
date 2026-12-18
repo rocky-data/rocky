@@ -2421,6 +2421,10 @@ fn time_column_names(
         /// queries with positional links inside it. A CTE is listed only
         /// after its body, so a recursive reference adds nothing.
         ctes: Vec<(String, HashSet<usize>)>,
+        /// The parenthesised branches of a set operation, by address. The
+        /// operation above them has read each one with its own names, so
+        /// the walk must not read it again as a query of its own.
+        branch_queries: HashSet<*const ast::Query>,
         /// The lowercased name of each CTE whose body is not visited yet.
         cte_bodies: HashMap<*const ast::Query, String>,
         /// The queries with positional links inside each `SELECT` that has
@@ -2508,7 +2512,11 @@ fn time_column_names(
                     self.add_branch(right, names);
                 }
                 // A parenthesised branch takes the same positions.
-                SetExpr::Query(query) => self.add_branch(&query.body, names),
+                SetExpr::Query(query) => {
+                    self.branch_queries
+                        .insert(std::ptr::from_ref(query.as_ref()));
+                    self.add_branch(&query.body, names);
+                }
                 _ => {}
             }
         }
@@ -2558,7 +2566,9 @@ fn time_column_names(
         fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
             self.queries += 1;
             let before = self.positional.len();
-            self.add_set_expr(&query.body);
+            if !self.branch_queries.contains(&std::ptr::from_ref(query)) {
+                self.add_set_expr(&query.body);
+            }
             let mut inside = HashSet::new();
             if self.positional.len() > before {
                 inside.insert(self.queries);
@@ -14426,6 +14436,47 @@ mod tests {
         ] {
             assert!(!w024_fires("order_date", &sql), "{sql}");
         }
+    }
+
+    /// #3113: a parenthesised branch read inside a later branch is read once,
+    /// with the names of the first branch. It gives the same verdict as the
+    /// flat form. Read a second time with its own first branch's names, the
+    /// inner `y` link kept the model quiet.
+    #[test]
+    fn test_w024_parenthesised_inner_operation_matches_flat() {
+        let f = |col: &str| format!("WHERE {col} >= @start_date AND {col} < @end_date");
+        // `ts` is in the set through the equality. The first branch names
+        // position 1 `id`, which is not.
+        let a = format!(
+            "SELECT id, order_at AS order_date FROM a {} AND order_at = ts",
+            f("order_at")
+        );
+        let b = format!("SELECT ts, order_at FROM b {}", f("ts"));
+        // Its filtered `k` sits at position 1; the unfiltered `u` at 2.
+        let c = format!("SELECT k, u FROM c {}", f("k"));
+        let flat = format!("{a} UNION ALL {b} UNION ALL {c}");
+        let paren = format!("{a} UNION ALL ({b} UNION ALL {c})");
+        assert!(w024_fires("order_date", &flat), "{flat}");
+        assert!(w024_fires("order_date", &paren), "{paren}");
+    }
+
+    /// #3113: two CTEs with one name in different scopes. A link inside one
+    /// does not reach a read of the other.
+    #[test]
+    fn test_w024_same_name_ctes_in_different_scopes() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
+        let linked =
+            format!("SELECT ts AS x, 1 AS n FROM b {v} UNION ALL SELECT order_at, 2 FROM c {w}");
+        // The inner `s` links nothing to `id`; the later branch reads the
+        // outer, unlinked `s`. W024 still fires: `id` is unfiltered.
+        let sql = format!(
+            "WITH s AS (SELECT ts, id FROM b {v}) {a} UNION ALL \
+             SELECT ts, id FROM (WITH s AS ({linked}) SELECT x AS ts, n AS id FROM s) t \
+             UNION ALL SELECT ts, id FROM s"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
     }
 
     /// Known limit (#3111 review): names are not scoped to a subquery. The
