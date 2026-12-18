@@ -156,6 +156,7 @@ SELECT order_date, amount
 FROM raw.orders
 WHERE order_date >= @start_date - INTERVAL 1 DAY AND order_date < @end_date
 ```
+
 The end must not read the next partition either. `order_date <= @end_date` and `BETWEEN ... AND @end_date` read the first instant of the next partition (on a `DATE` column, its whole first day), so `W024` fires. `<= @end_date - INTERVAL 1 DAY` is accepted on a `DATE` column, and so is any end shifted earlier. An end shifted later, as `<= @end_date + INTERVAL 1 DAY`, still fires `W024`. On a `TIMESTAMP` column, `- INTERVAL 1 DAY` drops most of the last day, so use `< @end_date` there. `E024` accepts all of them.
 
 
@@ -167,6 +168,7 @@ A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRU
 - It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
 - A CTE `k` that selects `order_at AS order_date` and is never used still links `order_at` to `order_date`, so an outer filter on `r.order_at` counts, and `W024` does not fire when it should.
 - It does not catch a later `UNION` branch that moves the value at a position the first branch hides behind `SELECT *`. In `SELECT * FROM a ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, the positions of `a`'s columns are not known, and `W024` does not fire.
+- The same holds when the first branch has a wildcard after other columns (`SELECT id, a.*`): the names after it are unknown. A nested set operation, as `A UNION ALL (B UNION ALL C)`, can then be judged differently from the flat form.
 - It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
 - It judges a shift on the placeholder side only by its `+` and `-` constants, through a cast or a one-argument function such as `DATE()`. A one-argument function that moves the value itself, as `LAST_DAY(@end_date)`, is not caught. A function with another argument has no known direction, and `W024` does not fire. That covers `DATEADD(day, -1, @start_date)`, `DATE_SUB(@start_date, INTERVAL 1 DAY)` and a constant added to one, as `DATEADD(day, -1, @start_date) - INTERVAL 1 DAY`. Shifts in both directions also have no known direction: `@start_date - INTERVAL 2 DAY + INTERVAL 1 DAY` widens the window, and `W024` does not fire.
 - It does not know the column type. On a `DATE` column, `order_date > @start_date - INTERVAL 1 DAY` selects the same rows as `>= @start_date`, but `W024` fires.
