@@ -144,6 +144,8 @@ WHERE order_at >= @start_date AND order_at < @end_date
 
 The placeholder side must not widen the window. `order_date >= @start_date - INTERVAL 1 DAY` reads the day before the partition, and `order_date < @end_date + INTERVAL 1 DAY` reads the day after it. The run deletes only the partition, so each re-run inserts those rows again, and `W024` fires. A shift that narrows the window, as `@start_date + INTERVAL 1 HOUR`, counts. `E024` accepts any shift.
 
+The end must not read the next partition either. `order_date <= @end_date` and `BETWEEN ... AND @end_date` read the first instant of the next partition (on a `DATE` column, its whole first day), so `W024` fires. `<= @end_date - INTERVAL 1 DAY` is accepted on a `DATE` column, and so is any end shifted earlier. An end shifted later, as `<= @end_date + INTERVAL 1 DAY`, still fires `W024`. On a `TIMESTAMP` column, `- INTERVAL 1 DAY` drops most of the last day, so use `< @end_date` there. `E024` accepts all of them.
+
 ```sql
 -- W024: the filter reads one day before the partition
 SELECT order_date, amount
