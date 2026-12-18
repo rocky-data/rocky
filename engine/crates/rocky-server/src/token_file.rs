@@ -30,7 +30,7 @@
 //! server's word. A process on the same host that can write the state store
 //! can write the same name, so no gate reads the name.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -405,25 +405,27 @@ pub struct TokenFile {
     refusals: Arc<RefusalLog>,
 }
 
-/// The last refusal logged, and when.
+/// Each refusal reason logged within [`REFUSAL_LOG_INTERVAL`], and when.
 #[derive(Default)]
-struct RefusalLog(Mutex<Option<(String, Instant)>>);
+struct RefusalLog(Mutex<HashMap<String, Instant>>);
 
 impl RefusalLog {
-    /// Whether to log `message` at `now`: it differs from the last one logged,
-    /// or [`REFUSAL_LOG_INTERVAL`] has passed. A `true` records it as logged.
+    /// Whether to log `message` at `now`: it was not logged within the last
+    /// [`REFUSAL_LOG_INTERVAL`]. A `true` records it as logged.
     ///
-    /// A good read in between does not reset this. Reads that time out under
-    /// load, between reads that work, must not log each time.
+    /// Each reason is tracked on its own, so two reasons that alternate are
+    /// each logged once per interval. A good read in between does not reset
+    /// this. Reads that time out under load, between reads that work, must not
+    /// log each time.
     fn is_due(&self, message: &str, now: Instant) -> bool {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let repeat = last.as_ref().is_some_and(|(logged, at)| {
-            logged == message && now.saturating_duration_since(*at) < REFUSAL_LOG_INTERVAL
-        });
-        if !repeat {
-            *last = Some((message.to_string(), now));
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Drop expired reasons so the map stays small.
+        seen.retain(|_, at| now.saturating_duration_since(*at) < REFUSAL_LOG_INTERVAL);
+        if seen.contains_key(message) {
+            return false;
         }
-        !repeat
+        seen.insert(message.to_string(), now);
+        true
     }
 }
 
@@ -1045,8 +1047,6 @@ mod tests {
             ));
         }
 
-        /// The Kubernetes layout: `t.toml` → `..data/t.toml`, `..data` → a
-        /// dated directory. An update swaps `..data` with a rename.
         /// Counts the error events of its thread.
         struct CountErrors(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -1086,8 +1086,13 @@ mod tests {
             fx.write("secrets/tokens.toml", "");
             assert!(file.authenticate_secret(&secret('a')).await.is_none());
             assert_eq!(logged(), 2, "another reason is logged at once");
+            fx.write("secrets/tokens.toml", "not a token file");
+            assert!(file.authenticate_secret(&secret('a')).await.is_none());
+            assert_eq!(logged(), 2, "an alternating reason is not logged again");
         }
 
+        /// The Kubernetes layout: `t.toml` → `..data/t.toml`, `..data` → a
+        /// dated directory. An update swaps `..data` with a rename.
         #[tokio::test]
         async fn a_symlink_swap_takes_effect_on_the_next_request() {
             let fx = Fixture::new();
