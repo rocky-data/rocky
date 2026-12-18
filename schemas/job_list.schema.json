@@ -1,6 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "JobActor": {
+      "description": "The person a checked named token stands for (`rocky serve --token-file`).\n\nIt says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.",
+      "properties": {
+        "name": {
+          "description": "The person: the entry's `name` in the token file.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Which of that person's tokens was used.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "token_id"
+      ],
+      "type": "object"
+    },
     "JobKind": {
       "description": "The kind of long-running operation a job wraps.",
       "oneOf": [
@@ -147,6 +165,28 @@
     "JobStatus": {
       "description": "Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).\n\nThe presentation type over `rocky-core`'s `PersistedJob`: it carries the same lifecycle facts with typed [`JobKind`]/[`JobState`] enums for embedder ergonomics, and — once the job is terminal — the canonical `RunOutput` / `PlanOutput` / `ApplyOutput` the underlying subprocess emitted, embedded **verbatim** in [`result`](Self::result). An embedder switches on [`kind`](Self::kind) to know which schema `result` conforms to (the same `run` / `plan` / `apply` schemas the CLI exports).",
       "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobActor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run."
+        },
+        "cancelled_by": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobActor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`."
+        },
         "error": {
           "description": "Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.",
           "type": [

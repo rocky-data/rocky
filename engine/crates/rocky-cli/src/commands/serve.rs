@@ -1659,7 +1659,10 @@ mod tests {
         // Full scope: operator mode on a local loopback server only.
         assert!(validate_ui_flags(Local, Some(&full), false, false, true).is_ok());
         let err = validate_ui_flags(Fronted, Some(&full), false, false, true).unwrap_err();
-        assert!(err.to_string().contains("shared UI are not supported yet"), "{err}");
+        assert!(
+            err.to_string().contains("shared UI are not supported yet"),
+            "{err}"
+        );
         let err = validate_ui_flags(Remote, Some(&full), false, false, true).unwrap_err();
         assert!(err.to_string().contains("read-only"), "{err}");
 

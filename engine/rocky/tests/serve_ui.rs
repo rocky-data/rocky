@@ -119,7 +119,7 @@ fn real_server_prints_the_token_address_and_serves_the_public_page() {
         .expect("spawn rocky serve");
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("per-person tokens"),
+        String::from_utf8_lossy(&refused.stderr).contains("shared UI are not supported yet"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -287,7 +287,7 @@ fn ui_on_loopback_with_no_token_generates_one_and_a_wide_bind_still_refuses() {
     .expect("spawn rocky serve");
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("per-person tokens"),
+        String::from_utf8_lossy(&refused.stderr).contains("shared UI are not supported yet"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );

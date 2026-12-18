@@ -113,7 +113,7 @@ export interface SettingsOutput {
  */
 export interface TokenSettings {
   /**
-   * Always `default`. `rocky serve` holds exactly one token; the name exists so a future multi-token server does not have to change this shape.
+   * `default` for the one shared token. With `--token-file`, the name of the person whose token sent this request.
    */
   name: string;
   /**

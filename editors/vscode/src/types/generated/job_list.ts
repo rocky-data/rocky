@@ -51,6 +51,14 @@ export interface JobListOutput {
  */
 export interface JobStatus {
   /**
+   * The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run.
+   */
+  actor?: JobActor | null;
+  /**
+   * The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`.
+   */
+  cancelled_by?: JobActor | null;
+  /**
    * Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.
    */
   error?: string | null;
@@ -92,5 +100,21 @@ export interface JobStatus {
    * How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while the job is in flight and this server process runs it, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
    */
   terminates_delivered?: number | null;
+  [k: string]: unknown;
+}
+/**
+ * The person a checked named token stands for (`rocky serve --token-file`).
+ *
+ * It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+ */
+export interface JobActor {
+  /**
+   * The person: the entry's `name` in the token file.
+   */
+  name: string;
+  /**
+   * Which of that person's tokens was used.
+   */
+  token_id: string;
   [k: string]: unknown;
 }

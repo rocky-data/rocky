@@ -11728,6 +11728,24 @@
         },
         "type": "object"
       },
+      "JobActor": {
+        "description": "The person a checked named token stands for (`rocky serve --token-file`).\n\nIt says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.",
+        "properties": {
+          "name": {
+            "description": "The person: the entry's `name` in the token file.",
+            "type": "string"
+          },
+          "token_id": {
+            "description": "Which of that person's tokens was used.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "token_id"
+        ],
+        "type": "object"
+      },
       "JobKind": {
         "description": "The kind of long-running operation a job wraps.",
         "oneOf": [
@@ -12006,6 +12024,28 @@
       "JobStatus": {
         "description": "Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).\n\nThe presentation type over `rocky-core`'s `PersistedJob`: it carries the same lifecycle facts with typed [`JobKind`]/[`JobState`] enums for embedder ergonomics, and — once the job is terminal — the canonical `RunOutput` / `PlanOutput` / `ApplyOutput` the underlying subprocess emitted, embedded **verbatim** in [`result`](Self::result). An embedder switches on [`kind`](Self::kind) to know which schema `result` conforms to (the same `run` / `plan` / `apply` schemas the CLI exports).",
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run."
+          },
+          "cancelled_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`."
+          },
           "error": {
             "description": "Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.",
             "type": [
@@ -13750,7 +13790,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the server's bearer token may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret."
+            "description": "What the bearer token on this request may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret."
           }
         },
         "required": [
@@ -28039,7 +28079,7 @@
         "description": "The configured Bearer token, described without disclosing it.",
         "properties": {
           "name": {
-            "description": "Always `default`. `rocky serve` holds exactly one token; the name exists so a future multi-token server does not have to change this shape.",
+            "description": "`default` for the one shared token. With `--token-file`, the name of the person whose token sent this request.",
             "type": "string"
           },
           "scope": {

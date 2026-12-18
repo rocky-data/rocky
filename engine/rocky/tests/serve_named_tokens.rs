@@ -2,8 +2,8 @@
 //! the token behind a job.
 //!
 //! The in-process tests in `rocky-cli` check the job child's environment.
-//! Here the child is the real `rocky apply` and `rocky run`, so this file
-//! shows what reaches the decision ledger and the job record.
+//! Here the child is the real `rocky run`, so this file shows what reaches the
+//! policy gate, the decision ledger and the job record.
 
 #![cfg(unix)]
 
@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// Two well-formed secrets and their SHA-256 digests, made once with
-/// `openssl`: the recipe the docs give.
+/// Two well-formed secrets. [`digest`] makes their digests with the command the
+/// docs give.
 const ALICE: &str = "rocky_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BOT: &str = "rocky_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -209,46 +209,42 @@ impl Server {
     }
 }
 
-/// The classes on the `apply` evaluations of `plan_id`, in order.
-fn apply_classes(project: &Project, plan_id: &str) -> Vec<String> {
-    let audit = project.json(&["audit"]);
-    let mut rows: Vec<&serde_json::Value> = audit["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["kind"] == "evaluation" && d["plan_id"] == plan_id)
-        .collect();
-    rows.sort_by_key(|d| d["timestamp"].as_str().unwrap_or_default().to_string());
-    rows.iter()
-        .map(|d| d["principal"].as_str().unwrap().to_string())
-        .collect()
-}
-
-/// An `agent` token makes its apply an agent's on a server with no class of
-/// its own. A `human` token never makes an agent server's apply human.
+/// An `agent` token makes its run an agent's on a server with no class of its
+/// own: the policy denies it. A `human` token does not lift a server started
+/// as an agent.
+///
+/// A `run`, not a `backfill` and its apply: those are gated as an agent's
+/// whoever submits them.
 #[test]
-fn the_ledger_row_of_an_apply_has_the_stricter_class() {
+fn the_policy_gates_a_job_by_the_stricter_class() {
     let project = Project::new("[policy]\nversion = 1\ndefault_agent_effect = \"deny\"\n");
-    let apply = |env: &[(&str, &str)], secret: &str| {
-        // A fresh plan each time, so its rows are this apply's alone.
-        let plan = project.json(&["plan", "--model", "revenue_summary"]);
-        let plan_id = plan["plan_id"].as_str().expect("a plan id").to_string();
-        let server = project.serve(env);
-        let id = server.submit(secret, "apply", &format!(r#"{{"plan_id":"{plan_id}"}}"#));
-        let job = server.settled(&id);
-        drop(server);
-        (job, apply_classes(&project, &plan_id))
+    let agent_rows = || {
+        let audit = project.json(&["audit"]);
+        let rows = audit["decisions"].as_array().unwrap();
+        rows.iter()
+            .filter(|row| row["principal"] == "agent")
+            .count()
     };
-    let (job, classes) = apply(&[], BOT);
-    assert_eq!(job["actor"]["name"], "bot", "{job}");
-    assert!(!classes.is_empty(), "the apply records a decision: {job}");
-    assert!(classes.iter().all(|c| c == "agent"), "{classes:?}");
-
-    let (_, before) = apply(&[("ROCKY_PRINCIPAL", "agent")], ALICE);
-    assert!(
-        before.last().is_some_and(|c| c == "agent"),
-        "a human token must not lift an agent server: {before:?}"
-    );
+    let mut rows = 0;
+    for (env, secret, name, denied) in [
+        (&[][..], BOT, "bot", true),
+        (&[("ROCKY_PRINCIPAL", "agent")][..], ALICE, "alice", true),
+        // The control: with neither, the same run is a person's.
+        (&[][..], ALICE, "alice", false),
+    ] {
+        let server = project.serve(env);
+        let job = server.settled(&server.submit(secret, "run", "{}"));
+        drop(server);
+        assert_eq!(job["actor"]["name"], name, "{job}");
+        let error = job["error"].as_str().unwrap_or_default();
+        assert_eq!(error.contains("policy DENIES agent"), denied, "{job}");
+        let now = agent_rows();
+        assert_eq!(now > rows, denied, "{name}: {rows} then {now} agent rows");
+        if !denied {
+            assert_eq!(job["state"], "succeeded", "{job}");
+        }
+        rows = now;
+    }
 }
 
 /// The person who stopped a run is on its stored record, after the server
@@ -272,7 +268,7 @@ fn a_cancelled_run_keeps_the_name_of_who_stopped_it() {
     check(&project.serve(&[]).job(&id));
 }
 
-/// A secret never reaches the server's own log.
+/// The refusal says what to fix, and does not print the file.
 #[test]
 fn a_refused_start_names_the_problem_and_no_digest() {
     let project = Project::new("");
