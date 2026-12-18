@@ -317,11 +317,11 @@ The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex di
 - The file, and every directory and symlink on the way to it, belongs to the server's user or to root. Group and others cannot write to them. The server reads the owner and the mode bits, not ACLs.
 - The server runs on Linux or macOS. On Windows it cannot check who may write the file, so it refuses `--token-file`.
 
-**A token file closes the other ways in.** `--token`, `--token-scope`, `--read-only` and their variables are errors with it. Every request needs a token, on loopback too. With `--scheduler`, `ROCKY_WEBHOOK_SECRET` is required.
+**A token file closes the other ways in.** `--token`, `--token-scope`, `--read-only` and their variables are errors with it. Every API request needs a token, on loopback too, except the [exempt routes](#security-defaults): `GET /api/v1/health` and the signed webhook. With `--scheduler`, `ROCKY_WEBHOOK_SECRET` is required.
 
 **Who may write.** A `full` entry is accepted only on a loopback server with no `--allowed-host` and no `--allowed-origin`. The server has no TLS, so it cannot protect a personal write secret on a network. On any other server, every entry that is neither revoked nor expired must be `read-only`.
 
-**To revoke a token**, set `revoked = true`. The server reads the file on each request, so the token and its browser sessions stop at once. Keep the entry: a deleted `token_id` could be given to someone else later. To rotate a token, add an entry with a new `token_id` and the same `name`, then revoke the old one. Replace the file in one step (write a new file, then `mv` it). If the file breaks any rule, the server refuses every token with `401` and logs the reason.
+**To revoke a token**, set `revoked = true`. The server reads the file on each request, so the token and its browser sessions stop at once. Keep the entry: a deleted `token_id` could be given to someone else later. To rotate a token, add an entry with a new `token_id` and the same `name`, then revoke the old one. Replace the file in one step (write a new file, then `mv` it). If the file breaks any rule, the server refuses every token with `401` and logs the reason. It logs a new reason at once and repeats the same one at most once a minute.
 
 **Class.** `agent` makes every job from that token run with `ROCKY_PRINCIPAL=agent`, so your agent `[policy]` rules apply. It cannot approve: `/jobs/approve` and `/jobs/product_approve` answer `403 agent_token_cannot_approve`. A `human` token does not change a server started with `ROCKY_PRINCIPAL=agent`.
 

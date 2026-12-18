@@ -2084,9 +2084,10 @@ enum Command {
         /// A TOML file with one named token per entry, so each job record says
         /// who submitted it. Falls back to `ROCKY_SERVE_TOKEN_FILE`. Replaces
         /// `--token`, `--token-scope` and `--read-only`, which are refused
-        /// with it. Every request then needs a token, on loopback too, and
-        /// `--scheduler` needs `ROCKY_WEBHOOK_SECRET`. The file is read on
-        /// every request, so a revoked token stops at once. It must be outside
+        /// with it. Every API request then needs a token, on loopback too,
+        /// except `GET /api/v1/health` and the signed webhook. `--scheduler`
+        /// needs `ROCKY_WEBHOOK_SECRET`. The file is read on every request
+        /// with a token, so a revoked token stops at once. It must be outside
         /// the project, and not writable by other local users. A `full` entry
         /// is accepted only on a loopback bind with no `--allowed-host` and no
         /// `--allowed-origin`. Unix only.
