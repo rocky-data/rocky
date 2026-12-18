@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rocky_compiler::operand_check::TargetDialects;
 use rocky_compiler::project::Project;
 use rocky_core::selector::{self, SelectorGraph, SelectorNode, StateSets};
 use tracing::warn;
@@ -52,10 +53,11 @@ pub struct SelectionArgs {
 pub fn project_from_models(
     mut models: Vec<rocky_core::models::Model>,
     run_vars: &rocky_core::run_vars::RunVars,
+    target_dialects: &TargetDialects,
 ) -> Result<Project> {
     let diagnostics =
         rocky_compiler::compile::substitute_run_vars_into_models(&mut models, run_vars);
-    Project::from_models(models).map_err(|e| {
+    Project::from_models_for_targets(models, &BTreeSet::new(), target_dialects).map_err(|e| {
         // A required `@var` with no value became `NULL`, which can break the
         // parse (`FROM NULL`). Name the real cause rather than only the parser.
         let causes: Vec<String> = diagnostics
@@ -155,11 +157,14 @@ pub fn build_graph(
         let raw = to_slash(&model.file_path);
         paths.push(raw.trim_start_matches("./").to_string());
 
-        let mut sources: Vec<String> = rocky_sql::lineage::referenced_tables(&model.sql)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| !model_names.contains(t) && !model_targets.contains(t))
-            .collect();
+        let mut sources: Vec<String> = rocky_sql::lineage::referenced_tables_with(
+            &model.sql,
+            project.target_dialects.parse_dialect(&model.config.name),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !model_names.contains(t) && !model_targets.contains(t))
+        .collect();
         sources.extend(model.config.sources.iter().map(|s| {
             [s.catalog.as_str(), s.schema.as_str(), s.table.as_str()]
                 .iter()
@@ -559,6 +564,7 @@ pub fn resolve_in_dir(
         models_glob,
         &args.run_vars,
         UnparseableModels::Refuse,
+        &crate::commands::checked_target_dialects_at(ctx.config_path)?,
     )?;
     resolve(args, &project, models_dir, ctx)
 }
@@ -581,7 +587,13 @@ pub fn resolve_buildable_in_dir(
     ctx: &StateContext<'_>,
     unparseable: UnparseableModels,
 ) -> Result<BTreeSet<String>> {
-    let project = load_project(models_dir, models_glob, &args.run_vars, unparseable)?;
+    let project = load_project(
+        models_dir,
+        models_glob,
+        &args.run_vars,
+        unparseable,
+        &crate::commands::checked_target_dialects_at(ctx.config_path)?,
+    )?;
     let mut selected = resolve(args, &project, models_dir, ctx)?;
     let had_models = !selected.is_empty();
     selected.retain(|name| {
@@ -618,17 +630,18 @@ fn load_project(
     models_glob: Option<&str>,
     run_vars: &rocky_core::run_vars::RunVars,
     unparseable: UnparseableModels,
+    target_dialects: &TargetDialects,
 ) -> Result<Project> {
     let mut models = match models_glob {
         Some(glob) => crate::models_loader::load_project_models_matching(models_dir, glob, None)?,
         None => crate::models_loader::load_project_models(models_dir, None)?,
     };
     match unparseable {
-        UnparseableModels::Refuse => project_from_models(models, run_vars)
+        UnparseableModels::Refuse => project_from_models(models, run_vars, target_dialects)
             .context("failed to resolve the model graph for --select"),
         UnparseableModels::Keep => {
             rocky_compiler::compile::substitute_run_vars_into_models(&mut models, run_vars);
-            Project::from_models_keeping_unparseable(models, &BTreeSet::new())
+            Project::from_models_keeping_unparseable(models, &BTreeSet::new(), target_dialects)
                 .map(|(project, _unparseable)| project)
                 .map_err(|e| anyhow::anyhow!("{e}"))
                 .context("failed to resolve the model graph for --select")
@@ -662,9 +675,47 @@ mod tests {
 
     fn ctx(dir: &Path) -> StateContext<'_> {
         StateContext {
-            config_path: dir,
+            // A missing `rocky.toml`: no target for any model.
+            config_path: Path::new("no-such-rocky.toml"),
             state_path: dir,
             cache_ttl_override: None,
+        }
+    }
+
+    /// #3033: a `rocky.toml` that is not valid TOML stops `--select` with
+    /// `--models-dir` instead of reading every model with no warehouse rules.
+    #[test]
+    fn selection_refuses_a_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("a.sql"), "SELECT 1 AS id").unwrap();
+        std::fs::write(
+            models.join("a.toml"),
+            "name = \"a\"\n[strategy]\ntype = \"full_refresh\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"a\"\n",
+        )
+        .unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(&config, "this is = = not toml [").unwrap();
+        let args = SelectionArgs {
+            select: vec!["tag:x".into()],
+            ..Default::default()
+        };
+        let ctx = StateContext {
+            config_path: &config,
+            state_path: dir.path(),
+            cache_ttl_override: None,
+        };
+        for result in [
+            resolve_in_dir(&args, &models, None, &ctx),
+            resolve_buildable_in_dir(&args, &models, None, &ctx, UnparseableModels::Keep),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed to load config"),
+                "{err:#}"
+            );
         }
     }
 

@@ -80,11 +80,12 @@
 //! ([`plain_argument_count`]) and a link of a dot-call chain are not
 //! counted.
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use sqlparser::ast::{self, Expr, Spanned, Statement, Visit, Visitor};
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E057, E068, E073, SourceSpan, W057, W068};
 use crate::operand_check::{OperandDialect, OperandTarget};
@@ -330,6 +331,7 @@ pub fn check_unknown_functions(
         &SeedFunctions::default(),
         target_for,
         written_for,
+        &TargetDialects::default(),
     )
 }
 
@@ -856,6 +858,7 @@ pub fn check_unknown_functions_with(
     seeds: &SeedFunctions,
     target_for: &dyn Fn(&str) -> OperandTarget,
     written_for: Option<OperandDialect>,
+    parse_dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for model in models {
@@ -881,7 +884,13 @@ pub fn check_unknown_functions_with(
         if dialects.is_empty() {
             continue;
         }
-        diagnostics.extend(check_model(model, registry, seeds, &dialects));
+        diagnostics.extend(check_model(
+            model,
+            registry,
+            seeds,
+            &dialects,
+            parse_dialects.parse_dialect(&model.config.name),
+        ));
     }
     diagnostics
 }
@@ -891,9 +900,9 @@ fn check_model(
     registry: &FunctionRegistry,
     seeds: &SeedFunctions,
     dialects: &[FunctionDialect],
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -1647,6 +1656,7 @@ mod tests {
                 &SeedFunctions::from_names(names.clone()),
                 &|_| target.clone(),
                 None,
+                &TargetDialects::default(),
             )
         };
         let conn = count_db();
@@ -1705,6 +1715,7 @@ mod tests {
                 &seeds,
                 &|_| target.clone(),
                 None,
+                &TargetDialects::default(),
             )
         };
         for sql in ["select other_fn(a) from t", "select upper(a, b) from t"] {

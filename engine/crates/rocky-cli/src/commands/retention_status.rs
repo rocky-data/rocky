@@ -38,6 +38,7 @@ pub async fn run_retention_status(
     // retention flattened to a typed `Option<RetentionPolicy>`). We
     // don't need the full SQL typecheck result — just the models.
     let compile = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+        target_dialects: super::compile::checked_target_dialects_at(config_path)?,
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: std::collections::HashMap::new(),
@@ -750,5 +751,30 @@ table = "events"
         run_retention_status(&cfg_path, &models_dir, None, false, true)
             .await
             .expect("declaration-only path should succeed");
+    }
+
+    /// #3021: the report parses each model, so it refuses a `rocky.toml` that
+    /// does not load, with or without `--drift`.
+    #[tokio::test]
+    async fn a_config_that_does_not_load_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("rocky.toml");
+        fs::write(&cfg_path, "not toml ===\n").unwrap();
+        let models_dir = tmp.path().join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::write(models_dir.join("events.sql"), "SELECT 1 AS id\n").unwrap();
+        fs::write(
+            models_dir.join("events.toml"),
+            "name = \"events\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"events\"\n",
+        )
+        .unwrap();
+
+        let err = run_retention_status(&cfg_path, &models_dir, None, false, true)
+            .await
+            .expect_err("a broken rocky.toml");
+        assert!(
+            format!("{err:#}").contains("failed to load config"),
+            "{err:#}"
+        );
     }
 }

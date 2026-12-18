@@ -68,6 +68,7 @@ pub fn compute_policy_check(
 
     // Compile the project to read the target model's attributes.
     let compiler = CompilerConfig {
+        target_dialects: super::compile::target_dialects_at(config_path),
         models_dir: models_dir.to_path_buf(),
         ..Default::default()
     };

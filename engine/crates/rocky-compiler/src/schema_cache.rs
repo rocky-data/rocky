@@ -156,6 +156,7 @@ fn stored_column_to_typed_column(col: StoredColumn) -> TypedColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand_check::TargetDialects;
     use rocky_core::schema_cache::{SchemaCacheEntry, schema_cache_key};
     use tempfile::TempDir;
 
@@ -370,7 +371,8 @@ mod tests {
             let models = [model("m", "SELECT id FROM raw.orders")];
             for strict in [false, true] {
                 let provenance = provenance.clone().with_strict(strict);
-                let diagnostics = check_source_table_refs(&models, &map, &provenance);
+                let diagnostics =
+                    check_source_table_refs(&models, &map, &provenance, &TargetDialects::default());
                 assert!(
                     diagnostics.is_empty(),
                     "expired {expired}, strict {strict}: {diagnostics:?}"

@@ -11,9 +11,9 @@ use sqlparser::ast::{
     Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value, Visit, Visitor,
     WildcardAdditionalOptions, WindowSpec, WindowType,
 };
-use sqlparser::parser::Parser;
 
-use crate::dialect::DatabricksDialect;
+use crate::dialect::ParseDialect;
+use crate::with_names::{WithNames, WithRead};
 
 /// How a column value is transformed from source to target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -515,11 +515,26 @@ pub fn relation_names(t: &TableReference) -> Vec<&str> {
     names
 }
 
+/// Whether a star of `result` expands a relation Rocky cannot name (#2696):
+/// its columns are then unknown, never those of the table or the `WITH` name.
+fn reads_unsure_relation(result: &LineageResult) -> bool {
+    result
+        .source_tables
+        .iter()
+        .any(|t| t.binding == TableBinding::Unsure)
+}
+
 /// The modifiers that apply to the star sources of a derived table's inner
 /// query: its own stars over whatever the relations it reads already did.
 /// A star over several relations of which one carries modifiers cannot be
 /// represented as one set, so that is [`StarModifiers::unmodelled`].
 fn inner_star_modifiers(inner: &LineageResult) -> StarModifiers {
+    if reads_unsure_relation(inner) {
+        return StarModifiers {
+            unmodelled: true,
+            ..StarModifiers::default()
+        };
+    }
     let carried: Vec<&StarModifiers> = inner
         .source_tables
         .iter()
@@ -609,6 +624,14 @@ pub struct LineageResult {
     /// strict — do not read a non-empty value here as completeness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nested_sources: Vec<String>,
+    /// Names read at any depth that are a table on some of the warehouses the
+    /// query can meet and a `WITH` name on the others
+    /// ([`TableBinding::Unsure`]), lower-cased (#2696).
+    ///
+    /// Not in [`Self::nested_sources`]: such a read is weaker evidence of a
+    /// dependency. It must not close a cycle or raise an error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsure_sources: Vec<String>,
     /// Row-selection edges: columns used as join keys, filters, group keys or
     /// window keys. Additive to [`Self::columns`], which stays value-only.
     /// See [`RowSelectionLineage`] for coverage.
@@ -650,6 +673,7 @@ impl LineageResult {
             },
             unresolved_projections: 0,
             nested_sources: Vec::new(),
+            unsure_sources: Vec::new(),
             row_selection: Vec::new(),
             lineage_gaps: None,
             column_origins: Vec::new(),
@@ -664,7 +688,7 @@ impl LineageResult {
 /// treat a CTE as a read: a CTE named after a model would invent an edge to
 /// it, and two models with mutual local CTE names would close a cycle that
 /// does not exist (#1892).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TableBinding {
     /// A real read of a table, view or other physical relation.
     #[default]
@@ -672,6 +696,10 @@ pub enum TableBinding {
     /// A reference to a name bound by an enclosing `WITH` clause. Local to the
     /// query — it names no object outside it.
     Cte,
+    /// A `WITH` name on some of the warehouses (or under some of the settings)
+    /// the query can meet, and a table on the others (#2696). Its columns are
+    /// not known. [`LineageResult::unsure_sources`] lists the name.
+    Unsure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -727,6 +755,32 @@ pub struct TableReference {
     pub star_modifiers: StarModifiers,
 }
 
+impl TableReference {
+    /// Whether this is a read of a `WITH` name (or may be one) that a column
+    /// can qualify with `name`, its spelling without the quotes.
+    fn is_local_named(&self, name: &str) -> bool {
+        self.binding != TableBinding::Physical
+            && self.alias.is_none()
+            && crate::with_names::unquoted(&self.name)
+                .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a column qualifier `qualifier`, which has lost its quotes, may
+    /// name this relation by its name: the whole name, a `WITH` name without
+    /// its quotes, or the last part of a table's name (`main.orders` is
+    /// `orders`). It ignores case, so it can say yes to two relations; the
+    /// caller treats that as unknown.
+    fn may_be_named(&self, qualifier: &str) -> bool {
+        self.name.eq_ignore_ascii_case(qualifier)
+            || self.is_local_named(qualifier)
+            || (self.binding == TableBinding::Physical
+                && self.name.rsplit('.').next().is_some_and(|last| {
+                    crate::with_names::unquoted(last)
+                        .is_some_and(|last| last.eq_ignore_ascii_case(qualifier))
+                }))
+    }
+}
+
 /// Extracts the names of tables referenced in FROM/JOIN clauses.
 ///
 /// Returns unique, lowercased table names. Useful for auto-deriving
@@ -741,7 +795,32 @@ pub struct TableReference {
 /// Names bound by a `WITH` clause are dropped: a CTE is local to the query and
 /// names no object a consumer could depend on or schedule against (#1892).
 pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
-    let result = extract_lineage(sql)?;
+    referenced_tables_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// [`referenced_tables`], reading comments and strings as `dialect` does.
+///
+/// A read that may be a `WITH` name or a table, depending on the warehouse
+/// ([`TableBinding::Unsure`], #2696), is not listed: see [`table_reads_with`].
+pub fn referenced_tables_with(sql: &str, dialect: ParseDialect) -> Result<Vec<String>, String> {
+    table_reads_with(sql, dialect).map(|reads| reads.tables)
+}
+
+/// The relations one query reads, as [`table_reads_with`] returns them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReads {
+    /// What [`referenced_tables_with`] returns.
+    pub tables: Vec<String>,
+    /// [`LineageResult::unsure_sources`]: one-part names that are a table on
+    /// some of the warehouses the query can meet and a `WITH` name on the
+    /// others. Lower-cased, sorted and without repeats.
+    pub unsure: Vec<String>,
+}
+
+/// [`referenced_tables_with`], and the reads it leaves out because they may
+/// be a `WITH` name (#2696).
+pub fn table_reads_with(sql: &str, dialect: ParseDialect) -> Result<TableReads, String> {
+    let result = extract_lineage_with(sql, dialect)?;
     let mut names: Vec<String> = result
         .source_tables
         .iter()
@@ -752,7 +831,10 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
         .collect();
     names.sort();
     names.dedup();
-    Ok(names)
+    Ok(TableReads {
+        tables: names,
+        unsure: result.unsure_sources,
+    })
 }
 
 /// Extracts column-level lineage from a SQL SELECT statement.
@@ -760,14 +842,18 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>, String> {
 /// Parses the SQL and traces which columns from which tables
 /// are selected or aliased in the output.
 pub fn extract_lineage(sql: &str) -> Result<LineageResult, String> {
-    let dialect = DatabricksDialect;
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+    extract_lineage_with(sql, ParseDialect::UNTARGETED)
+}
+
+/// [`extract_lineage`], reading comments and strings as `dialect` does.
+pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageResult, String> {
+    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
 
     let stmt = statements.first().ok_or_else(|| "empty SQL".to_string())?;
 
     match stmt {
         Statement::Query(query) => {
-            let mut result = extract_query_lineage(query, &CteScope::new())?;
+            let mut result = extract_query_lineage(query, &CteScope::new(dialect.with_names))?;
             let mut gaps = BTreeSet::new();
             query_gaps(query, QueryRole::Root, &mut gaps);
             // A column with no source at all (`COUNT(*)`, a literal) is not a
@@ -985,7 +1071,7 @@ fn table_factor_gaps(factor: &TableFactor, gaps: &mut BTreeSet<LineageGap>) {
 ///
 /// The value is `None` when the body cannot be read: a recursive CTE's
 /// reference to itself, or a body the extractor refuses.
-type CteScope = HashMap<String, Option<Arc<CteBody>>>;
+type CteScope = WithNames<Option<Arc<CteBody>>>;
 
 /// Where one output column really comes from: a physical table, a column of
 /// it, and how the value is transformed on the way.
@@ -1029,7 +1115,9 @@ impl CteBody {
             }
         }
         let own = &result.star_modifiers;
-        if result.has_star && !own.unmodelled {
+        if result.has_star && reads_unsure_relation(result) {
+            body.star_modifiers.unmodelled = true;
+        } else if result.has_star && !own.unmodelled {
             // A column a listed relation passes through the star: dropped by
             // `EXCEPT`, kept with no known origin by `REPLACE` (#2618).
             let pass =
@@ -1048,7 +1136,7 @@ impl CteBody {
                 let own_t = own.for_relation(&relation_names(t));
                 match t.binding {
                     TableBinding::Cte => {
-                        let Some(Some(inner)) = ctes.get(&t.name.to_lowercase()) else {
+                        let WithRead::Cte(Some(inner)) = ctes.get(&t.name) else {
                             continue;
                         };
                         for (name, origin) in &inner.columns {
@@ -1065,6 +1153,8 @@ impl CteBody {
                         carried.push(t.star_modifiers.clone());
                     }
                     TableBinding::Physical => body.star_sources.push(t.name.clone()),
+                    // Excluded above.
+                    TableBinding::Unsure => {}
                 }
             }
             carried.retain(|m| !m.is_empty());
@@ -1205,17 +1295,50 @@ fn read_through_cte(
     source_tables: &[TableReference],
     ctes: &CteScope,
 ) -> CteRead {
-    let Some(relation) = find_relation(table, source_tables) else {
-        return CteRead::NotCte;
+    // An aliased relation is named by its alias only: in `orders AS o`, the
+    // qualifier `orders` cannot name it.
+    let by_alias = source_tables.iter().find(|t| {
+        t.alias
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(table))
+    });
+    let relation = match by_alias {
+        Some(relation) => relation,
+        None => {
+            let named: Vec<&TableReference> = source_tables
+                .iter()
+                .filter(|t| t.alias.is_none() && t.may_be_named(table))
+                .collect();
+            match named.as_slice() {
+                [only] => only,
+                // `FROM "Orders" JOIN orders`: the qualifier has lost its
+                // quotes, so it cannot say which of the two it names.
+                [_, _, ..] if named.iter().any(|t| t.binding != TableBinding::Physical) => {
+                    return CteRead::Unknown;
+                }
+                [_, _, ..] => return CteRead::NotCte,
+                // Not valid SQL: the only relation of that name has an
+                // alias. Read it as before, so a CTE name never stays on
+                // an entry.
+                [] => match source_tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table))
+                {
+                    Some(relation) => relation,
+                    None => return CteRead::NotCte,
+                },
+            }
+        }
     };
     match relation.binding {
         TableBinding::Physical => CteRead::NotCte,
-        TableBinding::Cte => match ctes.get(&relation.name.to_lowercase()) {
-            Some(Some(body)) => match body.origins_of(column) {
+        TableBinding::Unsure => CteRead::Unknown,
+        TableBinding::Cte => match ctes.get(&relation.name) {
+            WithRead::Cte(Some(body)) => match body.origins_of(column) {
                 origins if origins.is_empty() => CteRead::Unknown,
                 origins => CteRead::Origins(origins),
             },
-            Some(None) | None => CteRead::Unknown,
+            WithRead::Cte(None) | WithRead::NotACte | WithRead::Unsure => CteRead::Unknown,
         },
     }
 }
@@ -1232,7 +1355,10 @@ fn resolve_row_selection(
         return vec![rs];
     };
     match read_through_cte(&table, &rs.source_column, source_tables, ctes) {
-        CteRead::NotCte => vec![rs],
+        CteRead::NotCte => vec![RowSelectionLineage {
+            source_table: Some(renamed_qualifier(table, source_tables)),
+            ..rs
+        }],
         CteRead::Origins(origins) => origins
             .into_iter()
             .map(|(t, c, _)| RowSelectionLineage {
@@ -1276,8 +1402,13 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
                         col.source_column.clone(),
                         col.transform.clone(),
                     )),
-                    None => Some((table, col.source_column.clone(), col.transform.clone())),
+                    None => Some((
+                        renamed_qualifier(table.clone(), &result.source_tables),
+                        col.source_column.clone(),
+                        col.transform.clone(),
+                    )),
                 };
+                col.source_table = Some(renamed_qualifier(table, &result.source_tables));
                 columns.push(col);
                 origins.push(origin);
             }
@@ -1307,6 +1438,21 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
             }
         }
     }
+    // Two reads of one item can reach one origin only here, through two
+    // relations (`COALESCE("Orders".id, o.id)` when both are the CTE): keep
+    // the first. An item's entries start at one with `extra_source` unset.
+    let mut seen = HashSet::new();
+    let (columns, origins) = columns
+        .into_iter()
+        .zip(origins)
+        .filter(|(col, _)| {
+            if !col.extra_source {
+                seen.clear();
+            }
+            col.source_table.is_none()
+                || seen.insert((col.source_table.clone(), col.source_column.to_lowercase()))
+        })
+        .unzip();
     result.columns = columns;
     result.column_origins = origins;
     let source_tables = &result.source_tables;
@@ -1333,17 +1479,17 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
 ///      orders AS (SELECT 1)            -- the CTE, defined AFTER
 /// SELECT * FROM a
 /// ```
-fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (Vec<String>, CteScope) {
+fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
     let Some(with) = &query.with else {
-        return (Vec::new(), outer.clone());
+        return (NestedReads::default(), outer.clone());
     };
     let mut visible = outer.clone();
-    let mut found = Vec::new();
+    let mut found = NestedReads::default();
     for cte in &with.cte_tables {
-        let own_name = cte.alias.name.value.to_lowercase();
+        let own_name = &cte.alias.name;
         let mut body_scope = visible.clone();
         if with.recursive {
-            body_scope.insert(own_name.clone(), None);
+            body_scope.insert(own_name, None);
         }
         let body = match extract_query_lineage(&cte.query, &body_scope) {
             Ok(inner) => {
@@ -1367,7 +1513,7 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (Vec<String>, CteScope) {
 /// returns their reads. Each sub-query is read with the enclosing CTE scope,
 /// so a `WITH`-bound name it reads is not reported (#1892), and its own nested
 /// sub-queries are reached by the same recursion.
-fn expression_subquery_reads(select: &Select, ctes: &CteScope) -> Vec<String> {
+fn expression_subquery_reads(select: &Select, ctes: &CteScope) -> NestedReads {
     let mut inner_queries = immediate_subqueries(&select.projection);
     inner_queries.extend(immediate_subqueries(&select.selection));
     inner_queries.extend(immediate_subqueries(&select.having));
@@ -1393,7 +1539,7 @@ fn expression_subquery_reads(select: &Select, ctes: &CteScope) -> Vec<String> {
     for table in &select.from {
         join_conditions(table, &mut inner_queries);
     }
-    let mut found = Vec::new();
+    let mut found = NestedReads::default();
     for inner in &inner_queries {
         if let Ok(result) = extract_query_lineage(inner, ctes) {
             collect_nested(&result, &mut found);
@@ -1430,34 +1576,69 @@ fn immediate_subqueries<T: Visit>(node: &T) -> Vec<Query> {
     collector.found
 }
 
+/// The names an enclosing query reads somewhere below its own `FROM`.
+#[derive(Debug, Default)]
+struct NestedReads {
+    /// See [`LineageResult::nested_sources`].
+    tables: Vec<String>,
+    /// See [`LineageResult::unsure_sources`].
+    unsure: Vec<String>,
+}
+
+impl NestedReads {
+    /// Record the read of a relation spelled `name`.
+    fn push(&mut self, name: &str, binding: TableBinding) {
+        match binding {
+            TableBinding::Physical if name != "(subquery)" => self.tables.push(name.to_lowercase()),
+            TableBinding::Unsure => self.unsure.push(name.to_lowercase()),
+            TableBinding::Physical | TableBinding::Cte => {}
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.tables.extend(other.tables);
+        self.unsure.extend(other.unsure);
+    }
+}
+
+impl LineageResult {
+    /// Add `reads` to the nested ones, each list sorted and without repeats.
+    fn add_nested(&mut self, reads: NestedReads) {
+        for (own, more) in [
+            (&mut self.nested_sources, reads.tables),
+            (&mut self.unsure_sources, reads.unsure),
+        ] {
+            own.extend(more);
+            own.sort();
+            own.dedup();
+        }
+    }
+}
+
 /// Fold one inner query's reads into a nested-source list.
 ///
 /// Takes NAMES only. An inner query's `has_star` and `unresolved_projections`
 /// describe the inner projection, and merging them into the outer result would
 /// claim the outer model's own column set is unresolved when it is not.
-fn collect_nested(inner: &LineageResult, out: &mut Vec<String>) {
+fn collect_nested(inner: &LineageResult, out: &mut NestedReads) {
     for t in &inner.source_tables {
-        if t.binding == TableBinding::Physical && t.name != "(subquery)" {
-            out.push(t.name.to_lowercase());
-        }
+        out.push(&t.name, t.binding);
     }
-    out.extend(inner.nested_sources.iter().cloned());
+    out.tables.extend(inner.nested_sources.iter().cloned());
+    out.unsure.extend(inner.unsure_sources.iter().cloned());
 }
 
 fn extract_query_lineage(query: &Query, outer_ctes: &CteScope) -> Result<LineageResult, String> {
     let (nested_sources, ctes) = walk_cte_bodies(query, outer_ctes);
     let mut result = extract_set_expr_lineage(query.body.as_ref(), &ctes, nested_sources)?;
     if let Some(order_by) = &query.order_by {
-        let before = result.nested_sources.len();
+        let mut found = NestedReads::default();
         for inner in immediate_subqueries(order_by) {
             if let Ok(inner) = extract_query_lineage(&inner, &ctes) {
-                collect_nested(&inner, &mut result.nested_sources);
+                collect_nested(&inner, &mut found);
             }
         }
-        if result.nested_sources.len() != before {
-            result.nested_sources.sort();
-            result.nested_sources.dedup();
-        }
+        result.add_nested(found);
     }
     if let SetExpr::Select(select) = query.body.as_ref() {
         let edges = extract_order_limit(query, select, &result.source_tables);
@@ -1501,7 +1682,7 @@ fn extract_order_limit(
     if kinds.is_empty() {
         return Vec::new();
     }
-    let alias_map = build_alias_map(source_tables);
+    let alias_map = early_alias_map(source_tables);
     let projection = projection_exprs(&select.projection);
     let mut out: Vec<RowSelectionLineage> = Vec::new();
     for key in keys {
@@ -1537,7 +1718,7 @@ fn extract_order_limit(
 fn extract_set_expr_lineage(
     body: &SetExpr,
     ctes: &CteScope,
-    mut nested_sources: Vec<String>,
+    mut nested: NestedReads,
 ) -> Result<LineageResult, String> {
     match body {
         SetExpr::Select(select) => {
@@ -1546,11 +1727,15 @@ fn extract_set_expr_lineage(
             // resolution and star expansion still need it — but it names no
             // object, so the names inside it are what a consumer depends on.
             let (source_tables, derived_reads) = extract_tables(&select.from, ctes);
-            nested_sources.extend(derived_reads);
-            nested_sources.extend(expression_subquery_reads(select, ctes));
-            nested_sources.sort();
-            nested_sources.dedup();
-            let alias_map = build_alias_map(&source_tables);
+            nested.extend(derived_reads);
+            nested.extend(expression_subquery_reads(select, ctes));
+            for t in source_tables
+                .iter()
+                .filter(|t| t.binding == TableBinding::Unsure)
+            {
+                nested.push(&t.name, t.binding);
+            }
+            let alias_map = early_alias_map(&source_tables);
             let (columns, has_star, unresolved_projections) =
                 extract_select_columns(&select.projection, &alias_map, &source_tables);
             let row_selection = extract_row_selection(select, &alias_map, &source_tables);
@@ -1561,44 +1746,46 @@ fn extract_set_expr_lineage(
                 has_star,
                 star_modifiers: StarModifiers::of_projection(&select.projection),
                 unresolved_projections,
-                nested_sources,
+                nested_sources: Vec::new(),
+                unsure_sources: Vec::new(),
                 row_selection,
                 lineage_gaps: None,
                 column_origins: Vec::new(),
             };
+            result.add_nested(nested);
             resolve_through_ctes(&mut result, ctes);
             Ok(result)
         }
         SetExpr::Query(inner) => {
             let mut result = extract_query_lineage(inner, ctes)?;
-            nested_sources.append(&mut result.nested_sources);
-            nested_sources.sort();
-            nested_sources.dedup();
-            result.nested_sources = nested_sources;
+            result.add_nested(nested);
             Ok(result)
         }
         SetExpr::SetOperation { left, right, .. } => {
-            let mut result = extract_set_expr_lineage(left, ctes, nested_sources)?;
+            let mut result = extract_set_expr_lineage(left, ctes, nested)?;
+            let mut found = NestedReads::default();
             // A right branch the extractor cannot read (`VALUES`, `TABLE t`)
             // contributes no reads rather than refusing the whole model: the
             // output columns come from the left branch either way.
-            if let Ok(right) = extract_set_expr_lineage(right, ctes, Vec::new()) {
-                collect_nested(&right, &mut result.nested_sources);
+            if let Ok(right) = extract_set_expr_lineage(right, ctes, NestedReads::default()) {
+                collect_nested(&right, &mut found);
                 result.row_selection.extend(right.row_selection);
             } else if let SetExpr::Table(table) = right.as_ref() {
                 // `TABLE t` reads `t` (#2771). A one-part name a `WITH`
                 // clause binds is the CTE, as for a `FROM` read.
                 if let Some(name) = &table.table_name {
-                    let read = match &table.schema_name {
-                        Some(schema) => Some(format!("{schema}.{name}")),
-                        None => (!ctes.contains_key(&name.to_string().to_lowercase()))
-                            .then(|| name.to_string()),
-                    };
-                    result.nested_sources.extend(read.map(|r| r.to_lowercase()));
+                    match &table.schema_name {
+                        Some(schema) => {
+                            found.push(&format!("{schema}.{name}"), TableBinding::Physical);
+                        }
+                        None => {
+                            let name = name.to_string();
+                            found.push(&name, binding_of(&name, ctes).0);
+                        }
+                    }
                 }
             }
-            result.nested_sources.sort();
-            result.nested_sources.dedup();
+            result.add_nested(found);
             Ok(result)
         }
         _ => Err("unsupported query type for lineage".to_string()),
@@ -1609,9 +1796,9 @@ fn extract_set_expr_lineage(
 /// table there (#1867). The two are returned separately because they answer
 /// different questions: the first is what the query can select from, the second
 /// is what it depends on.
-fn extract_tables(from: &[TableWithJoins], ctes: &CteScope) -> (Vec<TableReference>, Vec<String>) {
+fn extract_tables(from: &[TableWithJoins], ctes: &CteScope) -> (Vec<TableReference>, NestedReads) {
     let mut tables = Vec::new();
-    let mut nested = Vec::new();
+    let mut nested = NestedReads::default();
 
     for table_with_joins in from {
         extract_table_factor(&table_with_joins.relation, ctes, &mut tables, &mut nested);
@@ -1623,25 +1810,30 @@ fn extract_tables(from: &[TableWithJoins], ctes: &CteScope) -> (Vec<TableReferen
     (tables, nested)
 }
 
+/// What the one-part or longer `name` reads, and the body when that is a
+/// `WITH` name Rocky could resolve.
+///
+/// A CTE reference is always a single unqualified name, so a multi-part read
+/// can never be one — checking the whole spelling is what keeps `v2.orders`
+/// from being shadowed by a CTE `orders`.
+fn binding_of(name: &str, ctes: &CteScope) -> (TableBinding, Option<Arc<CteBody>>) {
+    match ctes.get(name) {
+        WithRead::Cte(body) => (TableBinding::Cte, body.clone()),
+        WithRead::NotACte => (TableBinding::Physical, None),
+        WithRead::Unsure => (TableBinding::Unsure, None),
+    }
+}
+
 fn extract_table_factor(
     factor: &TableFactor,
     ctes: &CteScope,
     tables: &mut Vec<TableReference>,
-    nested: &mut Vec<String>,
+    nested: &mut NestedReads,
 ) {
     match factor {
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
-            // A CTE reference is always a single unqualified name, so a
-            // multi-part read can never be one — checking the whole spelling
-            // is what keeps `v2.orders` from being shadowed by a CTE `orders`.
-            let cte = ctes.get(&name.to_lowercase());
-            let binding = if cte.is_some() {
-                TableBinding::Cte
-            } else {
-                TableBinding::Physical
-            };
-            let body = cte.cloned().flatten();
+            let (binding, body) = binding_of(&name, ctes);
             let cte_columns = body
                 .as_ref()
                 .map(|body| {
@@ -1776,14 +1968,37 @@ fn extract_table_factor(
             let (inner, inner_nested) =
                 extract_tables(std::slice::from_ref(table_with_joins.as_ref()), ctes);
             for t in &inner {
-                if t.binding == TableBinding::Physical && t.name != "(subquery)" {
-                    nested.push(t.name.to_lowercase());
-                }
+                nested.push(&t.name, t.binding);
             }
             nested.extend(inner_nested);
         }
         _ => {}
     }
+}
+
+/// The map a column qualifier goes through while one `SELECT`'s columns are
+/// read. With one relation it is the alias map. With several it is empty: the
+/// qualifier keeps its alias until [`resolve_through_ctes`], which still
+/// needs it. Rewritten to the name here, `o` (an aliased `orders`) would look
+/// like a qualifier `orders`, which may name a `WITH` name in the same `FROM`
+/// (#2696). [`renamed_qualifier`] makes the rewrite there.
+fn early_alias_map(tables: &[TableReference]) -> HashMap<String, String> {
+    if tables.len() > 1 {
+        HashMap::new()
+    } else {
+        build_alias_map(tables)
+    }
+}
+
+/// A qualifier that [`early_alias_map`] kept as an alias, rewritten to its
+/// relation's name, as the alias map would have done.
+fn renamed_qualifier(table: String, source_tables: &[TableReference]) -> String {
+    if source_tables.len() <= 1 {
+        return table;
+    }
+    build_alias_map(source_tables)
+        .remove(&table)
+        .unwrap_or(table)
 }
 
 fn build_alias_map(tables: &[TableReference]) -> HashMap<String, String> {
@@ -1969,7 +2184,7 @@ fn extract_expr_lineage(
                     sources.extend(extract_expr_lineage(inner_expr, alias_map, source_tables));
                 }
             }
-            let mut sources = dedup_sources(sources);
+            let mut sources = dedup_sources(sources, source_tables);
             // DuckDB's `max(x, n)` / `min(x, n)` is a top-n aggregate that
             // returns a list: not an aggregate of `x`'s type.
             let top_n = matches!(func_name.as_str(), "MIN" | "MAX")
@@ -1998,6 +2213,7 @@ fn extract_expr_lineage(
                     )
                 })
                 .collect(),
+            source_tables,
         ),
     }
 }
@@ -2033,12 +2249,56 @@ fn column_lineage(
 }
 
 /// Drops repeated reads of one column (`x * x`), keeping the first.
-fn dedup_sources(sources: Vec<ColumnLineage>) -> Vec<ColumnLineage> {
+///
+/// With several relations a qualifier is still an alias here
+/// ([`early_alias_map`]). Two reads are the same column when their qualifiers
+/// name relations of one name and one binding: in `orders o1 JOIN orders o2`,
+/// `o1.amount` and `o2.amount` are one read of `orders.amount`, as they were
+/// before the qualifier kept its alias. The binding keeps a `WITH` name apart
+/// from a table of the same name (#2696).
+fn dedup_sources(
+    sources: Vec<ColumnLineage>,
+    source_tables: &[TableReference],
+) -> Vec<ColumnLineage> {
     let mut seen = HashSet::new();
     sources
         .into_iter()
-        .filter(|s| seen.insert((s.source_table.clone(), s.source_column.to_lowercase())))
+        .filter(|s| {
+            let table = s
+                .source_table
+                .as_deref()
+                .map(|q| dedup_relation_key(q, source_tables));
+            seen.insert((table, s.source_column.to_lowercase()))
+        })
         .collect()
+}
+
+/// The relation a column qualifier names, for [`dedup_sources`]: its name and
+/// binding when one relation matches, else the qualifier as written.
+fn dedup_relation_key(
+    qualifier: &str,
+    source_tables: &[TableReference],
+) -> (String, Option<TableBinding>) {
+    if source_tables.len() > 1 {
+        let by_alias = source_tables.iter().find(|t| {
+            t.alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
+        });
+        let relation = by_alias.or_else(|| {
+            let mut named = source_tables
+                .iter()
+                .filter(|t| t.alias.is_none() && t.may_be_named(qualifier));
+            match (named.next(), named.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
+        });
+        if let Some(t) = relation {
+            return (t.name.to_lowercase(), Some(t.binding));
+        }
+    }
+    (qualifier.to_string(), None)
 }
 
 /// The edge kind of a cast over an edge of kind `inner`.
@@ -2181,9 +2441,11 @@ pub struct ColumnReference {
 /// this answers "does the SQL mention this column name anywhere", which is
 /// the conservative question an impact check needs when lineage could not
 /// attribute a reference. Aliases (`expr AS name`) are not references.
-pub fn all_column_references(sql: &str) -> Result<Vec<ColumnReference>, String> {
-    let dialect = DatabricksDialect;
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+pub fn all_column_references(
+    sql: &str,
+    dialect: ParseDialect,
+) -> Result<Vec<ColumnReference>, String> {
+    let statements = dialect.parse(sql).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for stmt in &statements {
         let mut collector = ColumnRefCollector {
@@ -2938,6 +3200,38 @@ mod tests {
             result.columns[1].source_table,
             Some("catalog.schema.customers".to_string())
         );
+    }
+
+    /// A self-join reads one column once: `o1.amount` and `o2.amount` are
+    /// both `orders.amount`, one edge of the function's kind (#2696 review).
+    #[test]
+    fn a_self_join_reads_one_column_once() {
+        let cases = [
+            (
+                "SELECT COALESCE(o1.amount, o2.amount) AS amount \
+                 FROM orders o1 LEFT JOIN orders o2 ON o1.id = o2.id",
+                TransformKind::Aggregation("COALESCE".to_string()),
+            ),
+            (
+                "SELECT o1.amount + o2.amount AS amount \
+                 FROM orders o1 LEFT JOIN orders o2 ON o1.id = o2.id",
+                TransformKind::Expression,
+            ),
+            // An alias and the bare name of one table.
+            (
+                "SELECT COALESCE(orders.amount, o.amount) AS amount \
+                 FROM orders JOIN orders o ON orders.id = o.id",
+                TransformKind::Aggregation("COALESCE".to_string()),
+            ),
+        ];
+        for (sql, transform) in cases {
+            let r = extract_lineage(sql).unwrap();
+            assert_eq!(r.columns.len(), 1, "{sql}: {:?}", r.columns);
+            let col = &r.columns[0];
+            assert_eq!(col.source_table.as_deref(), Some("orders"), "{sql}");
+            assert_eq!(col.source_column, "amount", "{sql}");
+            assert_eq!(col.transform, transform, "{sql}");
+        }
     }
 
     #[test]
@@ -3950,6 +4244,7 @@ mod tests {
         let refs = all_column_references(
             "WITH s AS (SELECT amount FROM stg) SELECT o.order_id, x AS amount_alias FROM s o \
              WHERE o.id IN (SELECT v.id FROM vip v)",
+            ParseDialect::UNTARGETED,
         )
         .unwrap();
         let has = |q: Option<&str>, c: &str| {
@@ -4244,5 +4539,285 @@ mod tests {
             kinds("SELECT CAST(x AS VARCHAR) AS s", "COUNT(s)"),
             vec![TransformKind::Aggregation("COUNT".into())]
         );
+    }
+
+    /// #2696: how each warehouse binds a read to a `WITH` name that differs
+    /// in case or quotes.
+    mod with_name_rules {
+        use super::*;
+        use crate::with_names::{NameRule, NameRules};
+
+        /// DuckDB, and SQL whose warehouse is not known.
+        const DUCKDB: ParseDialect = ParseDialect::UNTARGETED;
+        /// Unquoted names fold to upper case, unless the session ignores
+        /// the case of quoted names (`QUOTED_IDENTIFIERS_IGNORE_CASE`).
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        const POSTGRES: ParseDialect = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedLower),
+            ..ParseDialect::UNTARGETED
+        };
+
+        fn lineage(sql: &str, dialect: ParseDialect) -> LineageResult {
+            extract_lineage_with(sql, dialect).unwrap()
+        }
+
+        fn reads(sql: &str, dialect: ParseDialect) -> TableReads {
+            table_reads_with(sql, dialect).unwrap()
+        }
+
+        fn names(list: &[&str]) -> Vec<String> {
+            list.iter().map(ToString::to_string).collect()
+        }
+
+        /// The quoted and unquoted spellings, both ways round. DuckDB reads
+        /// the CTE in all four (checked against DuckDB 1.x itself).
+        const SPELLINGS: [(&str, &str); 4] = [
+            ("orders", "\"orders\""),
+            ("orders", "\"ORDERS\""),
+            ("\"Orders\"", "orders"),
+            ("\"orders\"", "ORDERS"),
+        ];
+
+        fn query(cte: &str, read: &str) -> String {
+            format!("WITH {cte} AS (SELECT n AS id FROM u) SELECT id FROM {read}")
+        }
+
+        #[test]
+        fn duckdb_reads_the_cte_whatever_the_case_or_quotes() {
+            for (cte, read) in SPELLINGS {
+                let sql = query(cte, read);
+                let r = lineage(&sql, DUCKDB);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Cte, "{sql}");
+                assert_eq!(r.columns[0].source_table.as_deref(), Some("u"), "{sql}");
+                let found = reads(&sql, DUCKDB);
+                assert_eq!(found.tables, names(&["u"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+            }
+        }
+
+        /// Before #2696 a quoted read never matched a `WITH` name. On
+        /// DuckDB `"orders"` is the CTE, so it is no read of a table.
+        #[test]
+        fn a_quoted_read_of_a_cte_resolves() {
+            let sql = query("\"orders\"", "\"orders\"");
+            for dialect in [DUCKDB, SNOWFLAKE, POSTGRES] {
+                let r = lineage(&sql, dialect);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+                assert_eq!(r.columns[0].source_table.as_deref(), Some("u"));
+            }
+        }
+
+        /// On Snowflake each pair is the CTE or the table, depending on a
+        /// session setting: neither one's columns are known.
+        #[test]
+        fn snowflake_cannot_tell_a_case_or_quote_difference() {
+            for (cte, read) in [SPELLINGS[0], SPELLINGS[2]] {
+                let sql = query(cte, read);
+                let r = lineage(&sql, SNOWFLAKE);
+                assert_eq!(r.source_tables[0].binding, TableBinding::Unsure, "{sql}");
+                assert_eq!(r.columns[0].source_table, None, "{sql}");
+                assert!(r.column_origins.iter().all(Option::is_none), "{sql}");
+                let found = reads(&sql, SNOWFLAKE);
+                assert_eq!(found.tables, vec!["u".to_string()], "{sql}");
+                assert_eq!(found.unsure, vec![read.to_lowercase()], "{sql}");
+            }
+            // One name under both readings: an unquoted name folds to the
+            // quoted upper-case one, and unquoted names fold alike.
+            for (cte, read) in [SPELLINGS[1], ("orders", "ORDERS"), ("\"O\"", "o")] {
+                let sql = query(cte, read);
+                assert_eq!(
+                    lineage(&sql, SNOWFLAKE).source_tables[0].binding,
+                    TableBinding::Cte,
+                    "{sql}"
+                );
+            }
+        }
+
+        /// `"orders"` is folded to `ORDERS` unquoted only: under the default
+        /// setting a quoted lower-case CTE and an unquoted read differ.
+        #[test]
+        fn snowflake_unquoted_read_of_a_quoted_lower_case_cte_is_unsure() {
+            let sql = query("\"orders\"", "ORDERS");
+            assert_eq!(
+                lineage(&sql, SNOWFLAKE).source_tables[0].binding,
+                TableBinding::Unsure
+            );
+        }
+
+        /// PostgreSQL keeps a quoted name's case: `"Orders"` is not `orders`.
+        #[test]
+        fn postgres_reads_the_table_past_a_quoted_cte_of_another_case() {
+            let sql = query("\"Orders\"", "orders");
+            let r = lineage(&sql, POSTGRES);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Physical);
+            let found = reads(&sql, POSTGRES);
+            assert_eq!(found.tables, names(&["orders", "u"]));
+            assert!(found.unsure.is_empty());
+            // An unquoted CTE and a quoted lower-case read are one name.
+            let sql = query("orders", "\"orders\"");
+            assert_eq!(
+                lineage(&sql, POSTGRES).source_tables[0].binding,
+                TableBinding::Cte
+            );
+        }
+
+        /// A star over an unsure read claims no column of either relation.
+        #[test]
+        fn a_star_over_an_unsure_read_is_unknown() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) SELECT * FROM orders";
+            let r = lineage(sql, SNOWFLAKE);
+            assert!(r.has_star);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Unsure);
+            assert!(r.source_tables[0].cte_columns.is_empty());
+            assert!(r.source_tables[0].derived_sources.is_empty());
+            // Through a second CTE: its star is not modelled either.
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u), b AS (SELECT * FROM orders) \
+                       SELECT * FROM b";
+            let r = lineage(sql, SNOWFLAKE);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+            assert!(r.source_tables[0].star_modifiers.unmodelled);
+            assert_eq!(reads(sql, SNOWFLAKE).unsure, names(&["orders"]));
+        }
+
+        /// An unsure read is listed at any depth, and never as a table.
+        #[test]
+        fn unsure_reads_are_listed_at_every_depth() {
+            let cases = [
+                // Expression sub-query.
+                "SELECT id FROM t WHERE id IN \
+                 (WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM o)",
+                // Derived table.
+                "SELECT id FROM (WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM o) AS d, t",
+                // Parenthesised join.
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT t.id FROM (t JOIN o ON t.id = o.id)",
+                // Inside another CTE's body.
+                "WITH \"o\" AS (SELECT 1 AS id), b AS (SELECT id FROM o) \
+                 SELECT b.id FROM b, t",
+                // `TABLE o` in a set operation (#2771).
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM t UNION ALL TABLE o",
+                // A second branch of a set operation.
+                "WITH \"o\" AS (SELECT 1 AS id) SELECT id FROM t UNION ALL SELECT id FROM o",
+            ];
+            for sql in cases {
+                let found = reads(sql, SNOWFLAKE);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert_eq!(found.unsure, names(&["o"]), "{sql}");
+                // DuckDB: the CTE, read by nobody outside the query.
+                let found = reads(sql, DUCKDB);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+                // PostgreSQL: `o` folds to `"o"`, the CTE.
+                let found = reads(sql, POSTGRES);
+                assert_eq!(found.tables, names(&["t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+                // PostgreSQL past `"O"`: the table `o`.
+                let sql = sql.replace("\"o\"", "\"O\"");
+                let found = reads(&sql, POSTGRES);
+                assert_eq!(found.tables, names(&["o", "t"]), "{sql}");
+                assert!(found.unsure.is_empty(), "{sql}");
+            }
+        }
+
+        /// A qualifier loses its quotes, so with both `"Orders"` (the CTE)
+        /// and `orders` (a table, on PostgreSQL) in `FROM` it names neither
+        /// for sure.
+        #[test]
+        fn a_qualifier_that_can_name_two_relations_is_unknown() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) \
+                       SELECT orders.id FROM \"Orders\" CROSS JOIN orders";
+            let r = lineage(sql, POSTGRES);
+            assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
+            assert_eq!(r.source_tables[1].binding, TableBinding::Physical);
+            assert_eq!(r.columns[0].source_table, None, "{:?}", r.columns);
+        }
+
+        /// An aliased relation is named by its alias only, in either
+        /// relation order. On PostgreSQL `orders` is the table and `"Orders"`
+        /// the CTE; on DuckDB both are the CTE.
+        #[test]
+        fn an_aliased_relation_is_not_named_by_its_name() {
+            const CTE: &str = "WITH \"Orders\" AS (SELECT n AS id FROM u) ";
+            /// (select list, relations, origin on PostgreSQL, origin on DuckDB)
+            type Shape = (
+                &'static str,
+                [&'static str; 2],
+                Option<&'static str>,
+                Option<&'static str>,
+            );
+            let shapes: [Shape; 7] = [
+                (
+                    "\"Orders\".id",
+                    ["orders AS o", "\"Orders\""],
+                    Some("u"),
+                    Some("u"),
+                ),
+                (
+                    "o.id",
+                    ["orders AS o", "\"Orders\""],
+                    Some("orders"),
+                    Some("u"),
+                ),
+                ("c.id", ["orders", "\"Orders\" AS c"], Some("u"), Some("u")),
+                (
+                    "orders.id",
+                    ["orders", "\"Orders\" AS c"],
+                    Some("orders"),
+                    Some("u"),
+                ),
+                // The qualifier has lost its quotes: it may name either one.
+                ("\"Orders\".id", ["orders", "\"Orders\""], None, None),
+                ("orders.id", ["main.orders", "\"Orders\""], None, None),
+                // Two aliases: each names its own relation.
+                (
+                    "c.id",
+                    ["orders AS o", "\"Orders\" AS c"],
+                    Some("u"),
+                    Some("u"),
+                ),
+            ];
+            for (select, relations, on_postgres, on_duckdb) in shapes {
+                for [first, second] in [relations, [relations[1], relations[0]]] {
+                    let sql = format!("{CTE}SELECT {select} FROM {first} CROSS JOIN {second}");
+                    for (dialect, expected) in [(POSTGRES, on_postgres), (DUCKDB, on_duckdb)] {
+                        let r = lineage(&sql, dialect);
+                        assert_eq!(
+                            r.columns[0].source_table.as_deref(),
+                            expected,
+                            "{sql} on {:?}: {:?} {:?}",
+                            dialect.with_names,
+                            r.columns,
+                            r.source_tables
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A read of the `WITH` name and a read of the table of the same name
+        /// stay two edges: the dedup of one column keeps their bindings
+        /// apart. On DuckDB both are the CTE, one edge.
+        #[test]
+        fn a_with_name_and_a_table_of_its_name_are_two_reads() {
+            let sql = "WITH \"Orders\" AS (SELECT n AS id FROM u) \
+                       SELECT COALESCE(\"Orders\".id, o.id) AS id \
+                       FROM orders AS o CROSS JOIN \"Orders\"";
+            let r = lineage(sql, POSTGRES);
+            let origins: Vec<_> = r
+                .columns
+                .iter()
+                .map(|c| (c.source_table.as_deref(), c.source_column.as_str()))
+                .collect();
+            assert_eq!(origins, [(Some("u"), "n"), (Some("orders"), "id")]);
+            let r = lineage(sql, DUCKDB);
+            let origins: Vec<_> = r
+                .columns
+                .iter()
+                .map(|c| (c.source_table.as_deref(), c.source_column.as_str()))
+                .collect();
+            assert_eq!(origins, [(Some("u"), "n")], "{:?}", r.columns);
+        }
     }
 }

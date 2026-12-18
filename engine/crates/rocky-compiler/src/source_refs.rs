@@ -49,6 +49,8 @@
 //! specs, lambdas, `LATERAL VIEW`, 3-part references, function arguments that
 //! may be keywords (`DATEADD(day, …)`) — is skipped, never guessed.
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -57,7 +59,6 @@ use sqlparser::ast::{
     JoinConstraint, JoinOperator, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
     TableWithJoins,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E039, E041, E045, SourceSpan, W041, W045};
 use crate::types::TypedColumn;
@@ -233,6 +234,7 @@ pub fn check_source_column_refs(
     models: &[rocky_core::models::Model],
     source_schemas: &HashMap<String, Vec<TypedColumn>>,
     provenance: &SourceProvenance,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     if provenance.origins.is_empty() {
         return Vec::new();
@@ -244,7 +246,13 @@ pub fn check_source_column_refs(
     let bare = HashMap::new();
     let mut diagnostics = Vec::new();
     for model in models {
-        diagnostics.extend(check_model(model, &sources, &bare, provenance.strict));
+        diagnostics.extend(check_model(
+            model,
+            &sources,
+            &bare,
+            provenance.strict,
+            dialects.parse_dialect(&model.config.name),
+        ));
     }
     diagnostics
 }
@@ -272,6 +280,7 @@ pub(crate) struct UpstreamModelColumns<'a> {
 pub(crate) fn check_upstream_model_column_refs(
     model: &rocky_core::models::Model,
     upstreams: &[UpstreamModelColumns<'_>],
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     if upstreams.is_empty() {
         return Vec::new();
@@ -293,7 +302,7 @@ pub(crate) fn check_upstream_model_column_refs(
     if bare.is_empty() {
         return Vec::new();
     }
-    check_model(model, &HashMap::new(), &bare, false)
+    check_model(model, &HashMap::new(), &bare, false, dialect)
 }
 
 /// Index source schemas by lower-cased key. Keys that collide
@@ -340,9 +349,9 @@ fn check_model(
     sources: &HashMap<String, KnownSource<'_>>,
     bare: &HashMap<String, KnownSource<'_>>,
     strict: bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -1328,6 +1337,7 @@ pub fn check_source_table_refs(
     models: &[rocky_core::models::Model],
     source_schemas: &HashMap<String, Vec<TypedColumn>>,
     provenance: &SourceProvenance,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     if provenance.origins.is_empty() {
         return Vec::new();
@@ -1382,7 +1392,10 @@ pub fn check_source_table_refs(
 
     let mut diagnostics = Vec::new();
     for model in models {
-        let Ok(reads) = rocky_sql::lineage::referenced_tables(&model.sql) else {
+        let Ok(reads) = rocky_sql::lineage::referenced_tables_with(
+            &model.sql,
+            dialects.parse_dialect(&model.config.name),
+        ) else {
             continue;
         };
         for read in reads {
@@ -1572,7 +1585,12 @@ pub(crate) mod tests {
     fn check_with(origin: SourceSchemaOrigin, strict: bool, sql: &str) -> Vec<Diagnostic> {
         let schemas = schemas();
         let provenance = SourceProvenance::uniform(schemas.keys(), &origin).with_strict(strict);
-        check_source_column_refs(&[model("m", sql)], &schemas, &provenance)
+        check_source_column_refs(
+            &[model("m", sql)],
+            &schemas,
+            &provenance,
+            &TargetDialects::default(),
+        )
     }
 
     fn check(sql: &str) -> Vec<Diagnostic> {
@@ -1746,7 +1764,8 @@ pub(crate) mod tests {
         m.file_path = path;
         let schemas = schemas();
         let provenance = SourceProvenance::uniform(schemas.keys(), &SourceSchemaOrigin::Live);
-        let diagnostics = check_source_column_refs(&[m], &schemas, &provenance);
+        let diagnostics =
+            check_source_column_refs(&[m], &schemas, &provenance, &TargetDialects::default());
         assert_eq!(codes(&diagnostics), ["E041"]);
         let span = diagnostics[0].span.as_ref().unwrap();
         // Three frontmatter lines, then the column part of `o.order_total`.
@@ -1793,6 +1812,7 @@ pub(crate) mod tests {
             &[model("m", D1)],
             &schemas,
             &SourceProvenance::default().with_strict(true),
+            &TargetDialects::default(),
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
@@ -1824,7 +1844,12 @@ pub(crate) mod tests {
             .retain(|c| c.name != "amount");
         let provenance = SourceProvenance::uniform(schemas.keys(), &SourceSchemaOrigin::Seed);
         let sql = "SELECT order_id, customer_id, amount AS order_amount FROM raw.orders";
-        let diagnostics = check_source_column_refs(&[model("m", sql)], &schemas, &provenance);
+        let diagnostics = check_source_column_refs(
+            &[model("m", sql)],
+            &schemas,
+            &provenance,
+            &TargetDialects::default(),
+        );
         assert_eq!(codes(&diagnostics), ["W041"], "{diagnostics:?}");
     }
 
@@ -2004,14 +2029,19 @@ pub(crate) mod tests {
             .origins
             .insert("raw.customers".into(), SourceSchemaOrigin::Seed);
         let sql = "SELECT nope FROM raw.orders o JOIN raw.customers c ON true";
-        let diagnostics = check_source_column_refs(&[model("m", sql)], &schemas, &provenance);
+        let diagnostics = check_source_column_refs(
+            &[model("m", sql)],
+            &schemas,
+            &provenance,
+            &TargetDialects::default(),
+        );
         assert_eq!(codes(&diagnostics), ["W041"]);
     }
 
     fn check_tables(origin: SourceSchemaOrigin, strict: bool, models: &[Model]) -> Vec<Diagnostic> {
         let schemas = schemas();
         let provenance = SourceProvenance::uniform(schemas.keys(), &origin).with_strict(strict);
-        check_source_table_refs(models, &schemas, &provenance)
+        check_source_table_refs(models, &schemas, &provenance, &TargetDialects::default())
     }
 
     #[test]
@@ -2115,14 +2145,16 @@ pub(crate) mod tests {
         let mut provenance = SourceProvenance::default().with_strict(true);
         provenance.origins.insert("raw.customers".into(), cached);
         let m = [model("m", "SELECT order_id FROM raw.orders")];
-        let diagnostics = check_source_table_refs(&m, &schemas, &provenance);
+        let diagnostics =
+            check_source_table_refs(&m, &schemas, &provenance, &TargetDialects::default());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
         // A schema whose every key lacks an origin stays unknown.
         let mut other = schemas.clone();
         other.insert("stage.items".into(), vec![col("id")]);
         let m = [model("m", "SELECT * FROM stage.missing")];
-        let diagnostics = check_source_table_refs(&m, &other, &provenance);
+        let diagnostics =
+            check_source_table_refs(&m, &other, &provenance, &TargetDialects::default());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
@@ -2130,7 +2162,12 @@ pub(crate) mod tests {
     fn unknown_provenance_never_reports_a_missing_table() {
         let schemas = schemas();
         let m = [model("m", "SELECT * FROM raw.orderz")];
-        let diagnostics = check_source_table_refs(&m, &schemas, &SourceProvenance::default());
+        let diagnostics = check_source_table_refs(
+            &m,
+            &schemas,
+            &SourceProvenance::default(),
+            &TargetDialects::default(),
+        );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }

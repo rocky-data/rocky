@@ -10,6 +10,7 @@ use rocky_ai::residency::AiResidency;
 use rocky_ai::sidecar::{SidecarMaterialization, SidecarTarget, write_model_files};
 use rocky_ai::usage::UsageRecorder;
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
+use rocky_compiler::operand_check::TargetDialects;
 use rocky_compiler::types::TypedColumn;
 use rocky_core::redacted::RedactedString;
 
@@ -306,6 +307,7 @@ pub async fn run_ai(
     // c.s.shared` could therefore report a clean compile-verify while writing
     // a model that duplicates an existing model's physical target (#1302).
     // `generate_model` falls back to the same default when this is `None`.
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let result = generate::generate_model(
         intent,
         &model_schemas,
@@ -314,6 +316,7 @@ pub async fn run_ai(
         &client,
         3,
         generate::Verification {
+            target_dialects: Some(&target_dialects),
             context: validation_context.as_ref(),
             target: parsed_target_override.as_ref(),
             materialization: Some(&parsed_materialization),
@@ -597,6 +600,14 @@ fn apply_ai_sync_proposals(
                 None,
                 None,
                 None,
+                // Read as this model's warehouse reads it (#3009).
+                &TargetDialects::uniform(
+                    result
+                        .project
+                        .target_dialects
+                        .for_model(&proposal.model)
+                        .clone(),
+                ),
             ) {
                 anyhow::bail!(
                     "refusing to apply proposal for model '{}': the proposed source \
@@ -707,23 +718,22 @@ struct UpstreamDiff {
 
 /// The typed schemas of `model`'s direct upstreams in this compile. An
 /// upstream with no known schema (e.g. a cold source-schema cache) is left
-/// out rather than recorded as empty.
+/// out rather than recorded as empty, and so is a declared upstream whose
+/// name the model's SQL reads as another table (#2695).
 fn current_upstream_schemas(
     result: &CompileResult,
     model: &str,
 ) -> std::collections::BTreeMap<String, Vec<TypedColumn>> {
-    let Some(schema) = result.semantic_graph.model_schema(model) else {
-        return std::collections::BTreeMap::new();
-    };
-    schema
-        .upstream
-        .iter()
+    result
+        .semantic_graph
+        .read_upstream(model)
+        .into_iter()
         .filter_map(|up| {
             result
                 .type_check
                 .typed_models
                 .get(up)
-                .map(|cols| (up.clone(), cols.clone()))
+                .map(|cols| (up.to_string(), cols.clone()))
         })
         .collect()
 }
@@ -1091,8 +1101,14 @@ mod tests {
         let format = proposed_source_format(&model_path);
 
         // Mirror the apply gate: validate first, only write on success.
-        let validation =
-            rocky_ai::generate::validate_proposed_source(bad_proposal, format, None, None, None);
+        let validation = rocky_ai::generate::validate_proposed_source(
+            bad_proposal,
+            format,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(validation.is_err(), "bad proposal must fail validation");
 
         // The gate bails before writing — confirm the file is unchanged.

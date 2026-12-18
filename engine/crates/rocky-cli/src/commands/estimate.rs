@@ -177,12 +177,22 @@ pub(crate) async fn compute_estimate_as(
                     rocky_ir::MaterializationStrategy::DeleteInsert { .. }
                 );
                 if !(is_duckdb && replaces_partitions) {
-                    let sql = single_explainable_statement(&statements, &model_ir.sql)?;
+                    let sql = single_explainable_statement(
+                        &statements,
+                        &model_ir.sql,
+                        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(
+                            dialect.name(),
+                        ),
+                    )?;
                     if !is_duckdb {
                         return Ok(sql);
                     }
                 }
-                single_explainable_statement(&[input_query(&model_ir.sql)], &model_ir.sql)
+                single_explainable_statement(
+                    &[input_query(&model_ir.sql)],
+                    &model_ir.sql,
+                    rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
+                )
             });
         let sql = match checked {
             Ok(sql) => sql,
@@ -383,6 +393,7 @@ fn input_query(model_sql: &str) -> String {
 fn single_explainable_statement(
     statements: &[String],
     model_sql: &str,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> std::result::Result<String, String> {
     use rocky_sql::parser::{SingleStatementError, require_single_statement};
     let [sql] = statements else {
@@ -392,10 +403,10 @@ fn single_explainable_statement(
         ));
     };
     let refused = |e: SingleStatementError| format!("not explained: {e}");
-    match require_single_statement(sql) {
+    match require_single_statement(sql, dialect) {
         Ok(sql) => Ok(sql.to_string()),
         Err(e @ SingleStatementError::Unparseable(_)) => {
-            require_single_statement(&input_query(model_sql))
+            require_single_statement(&input_query(model_sql), dialect)
                 .map(str::to_string)
                 .map_err(|_| refused(e))
         }
@@ -906,6 +917,41 @@ type = "some-future-warehouse"
         }
     }
 
+    /// DuckDB nests comments, so the quote below is inside a comment and the
+    /// `;` ends a statement. Read without nesting, the quote hides the `;`.
+    ///
+    /// Mutations that must turn this red, in `compute_estimate_as`: pass
+    /// `ParseDialect::UNTARGETED` to the first
+    /// `single_explainable_statement` call (the `full_refresh` case), or to
+    /// the second, on `input_query` (the `delete_insert` case, which reaches
+    /// no other check on DuckDB).
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_estimate_gate_reads_nested_comments_as_duckdb_does() {
+        for strategy in [
+            "type = \"full_refresh\"",
+            "type = \"delete_insert\"\npartition_by = [\"v\"]",
+        ] {
+            let project = OneModel::new(
+                "SELECT v FROM victim /* /* */ ' */ ; DROP TABLE victim --'",
+                strategy,
+            )
+            .await;
+            let report = project.estimate().await;
+            assert!(report.output.explain_failed.is_empty(), "{report:?}");
+            assert_eq!(report.output.skipped.len(), 1, "{strategy}: {report:?}");
+            assert!(
+                report.output.skipped[0].reason.contains("statement"),
+                "{strategy}: {report:?}"
+            );
+            project
+                .adapter()
+                .execute_query("SELECT count(*) FROM victim")
+                .await
+                .expect("the table must survive");
+        }
+    }
+
     /// The guard does not turn ordinary models into skips.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
@@ -963,8 +1009,22 @@ type = "some-future-warehouse"
             "memory.main.t",
             "SELECT 9 AS a",
         );
-        assert!(single_explainable_statement(&statements, "SELECT 9 AS a").is_err());
-        assert!(single_explainable_statement(&[statements.join(";\n")], "SELECT 9 AS a").is_err());
+        assert!(
+            single_explainable_statement(
+                &statements,
+                "SELECT 9 AS a",
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_err()
+        );
+        assert!(
+            single_explainable_statement(
+                &[statements.join(";\n")],
+                "SELECT 9 AS a",
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_err()
+        );
 
         // What the joined form did.
         let _ = adapter.explain(&statements.join(";\n")).await;
@@ -982,7 +1042,12 @@ type = "some-future-warehouse"
             };
             let statements = dialect.delete_insert_sql("db.s.t", &["a".into()], "SELECT 1 AS a");
             assert_eq!(statements.len(), 1, "{adapter_type}: {statements:?}");
-            let error = single_explainable_statement(&statements, "SELECT 1 AS a").unwrap_err();
+            let error = single_explainable_statement(
+                &statements,
+                "SELECT 1 AS a",
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            )
+            .unwrap_err();
             assert!(error.contains("2 statements"), "{adapter_type}: {error}");
         }
     }

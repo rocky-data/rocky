@@ -117,11 +117,11 @@
 //!   gets the least severe verdict across the dialects above, and the
 //!   message says ClickHouse has no rules, not that no dialect is configured.
 
+use rocky_sql::dialect::{ParseDialect, UnicodeEscapes};
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
 use sqlparser::ast::{self, Expr, InTarget, SetExpr, Spanned, Statement, TableFactor};
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E042, E043, SourceSpan, W042, W043};
 use crate::semantic::SemanticGraph;
@@ -130,6 +130,7 @@ use crate::typecheck::{
     rename_relation_columns, select_type_scope,
 };
 use crate::types::{RockyType, TypedColumn};
+use rocky_sql::with_names::{NameRules, WithNames};
 
 /// The warehouse dialects this pass has an implicit-cast table for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +173,19 @@ impl OperandDialect {
         }
     }
 
+    /// [`Self::parse_dialect`] of the warehouse named by an adapter `type` or
+    /// by a SQL dialect's name. For a warehouse this crate has no rules for,
+    /// [`ParseDialect::UNTARGETED`] with that warehouse's `WITH` name rules.
+    pub fn parse_dialect_of(warehouse: &str) -> ParseDialect {
+        Self::from_adapter_type(warehouse).map_or_else(
+            || ParseDialect {
+                with_names: crate::with_names::rules_of_unruled(warehouse),
+                ..ParseDialect::UNTARGETED
+            },
+            Self::parse_dialect,
+        )
+    }
+
     /// The display name used in diagnostics.
     pub fn name(self) -> &'static str {
         match self {
@@ -183,6 +197,54 @@ impl OperandDialect {
             Self::SqlServer => "SQL Server",
             Self::Postgres => "PostgreSQL",
             Self::Redshift => "Redshift",
+        }
+    }
+
+    /// How this warehouse reads comments and string literals (#2693).
+    ///
+    /// | Warehouse | Nested comments | `\'` in `'…'` | `E'…'` | Source |
+    /// |---|---|---|---|---|
+    /// | DuckDB | yes | no | yes | run on DuckDB 2.0; the string literal docs |
+    /// | Snowflake | no | yes | no | run on Snowflake (`count_statements`); the string docs |
+    /// | Databricks | yes | yes | no | the comments and `STRING` docs |
+    /// | BigQuery | no | yes | no | the lexical structure docs |
+    /// | Trino | no | no | no | the `SqlBase.g4` lexer rules |
+    /// | SQL Server | yes | no | no | the block comment and constants docs |
+    /// | PostgreSQL | yes | no | yes | the lexical structure docs |
+    /// | Redshift | not known: no | yes | yes | see below |
+    ///
+    /// PostgreSQL reads `\` as an ordinary character only with
+    /// `standard_conforming_strings = on`, which the adapter sets per session.
+    ///
+    /// The Redshift docs say nothing on any of the three. Its adapter writes
+    /// literals with backslash escapes, the PostgreSQL 8.0 rule Redshift kept.
+    /// `sqlparser`'s Redshift dialect reads `E'…'`, and no other reading of it
+    /// is valid SQL there. No source was found for nested comments, so they
+    /// keep the flat reading.
+    ///
+    /// DuckDB alone keeps the `u` of `\u` and `\U` in `E'…'` as a plain
+    /// letter; the others decode it ([`UnicodeEscapes`], #3009).
+    pub fn parse_dialect(self) -> ParseDialect {
+        let (nested_comments, backslash_escapes, escape_string_constants) = match self {
+            Self::DuckDb | Self::Postgres => (true, false, true),
+            Self::Databricks => (true, true, false),
+            Self::Snowflake | Self::BigQuery => (false, true, false),
+            Self::Trino => (false, false, false),
+            Self::SqlServer => (true, false, false),
+            Self::Redshift => (false, true, true),
+        };
+        ParseDialect {
+            nested_comments,
+            backslash_escapes,
+            escape_string_constants,
+            // Run on DuckDB 2.0: `E'\U0001F600'` is `U0001F600`. PostgreSQL
+            // documents `\UXXXXXXXX` as one character.
+            unicode_escapes: if matches!(self, Self::DuckDb) {
+                UnicodeEscapes::Letters
+            } else {
+                UnicodeEscapes::Decode
+            },
+            with_names: crate::with_names::rules_of(self),
         }
     }
 }
@@ -384,6 +446,111 @@ impl OperandTarget {
             Self::Targets { .. } | Self::Unconfigured => &[],
         }
     }
+
+    /// The target adapter types Rocky has no rules for, when they are the only
+    /// targets (a project that loads into ClickHouse or Spark alone). Empty
+    /// otherwise: with a ruled target beside them, the targets may read the SQL
+    /// differently, and that is the wording to use.
+    pub fn only_unruled(&self) -> &[String] {
+        match self {
+            Self::Targets { dialects, unruled } if dialects.is_empty() => unruled,
+            Self::Targets { .. } | Self::Unconfigured => &[],
+        }
+    }
+
+    /// True when the target warehouses may read `sql` differently from the
+    /// way Rocky checks it (#3028).
+    ///
+    /// With one or more targets that have no rules (ClickHouse, Spark) the
+    /// readings are not known, so the check fails closed: the SQL must read
+    /// alike under every rule set ([`ParseDialect::reads_alike_everywhere`],
+    /// #3030). Otherwise each target's reading is compared with the reading
+    /// Rocky checks with ([`OperandTarget::parse_dialect`]). Targets that
+    /// agree with each other but not with that reading count too. A
+    /// difference in what `\u` means alone does not (#3019). SQL that prints
+    /// alike under every reading ([`ParseDialect::read_alike_under`]) is not
+    /// ambiguous.
+    pub fn reads_sql_ambiguously(&self, sql: &str) -> bool {
+        let (dialects, unruled) = match self {
+            Self::Targets { dialects, unruled } => (dialects, unruled),
+            Self::Unconfigured => return false,
+        };
+        if !unruled.is_empty() {
+            return !ParseDialect::reads_alike_everywhere(sql);
+        }
+        // The `WITH` name rules do not change how the SQL parses (#2696), so
+        // they are set to one value here, as in `agreed_reading`.
+        let decode = |d: ParseDialect| ParseDialect {
+            unicode_escapes: UnicodeEscapes::Decode,
+            with_names: NameRules::IGNORE_CASE,
+            ..d
+        };
+        let checked = decode(self.parse_dialect());
+        let readings: Vec<ParseDialect> =
+            dialects.iter().map(|d| decode(d.parse_dialect())).collect();
+        !(readings.iter().all(|r| *r == checked)
+            || ParseDialect::read_alike_under(sql, checked, &readings))
+    }
+
+    /// The reading every warehouse this model runs on agrees on.
+    ///
+    /// [`ParseDialect::UNTARGETED`] when no target is known, when one target
+    /// is a warehouse this crate has no rules for, or when two targets read
+    /// comments or strings differently: no single parse is then right for
+    /// every target.
+    ///
+    /// Targets that differ only in what `\u` means still read every comment
+    /// and string alike, so they keep that reading, and a literal they read
+    /// differently stays as written ([`UnicodeEscapes::AsWritten`], #3019).
+    ///
+    /// The `WITH` name rules are those of every target together, whatever the
+    /// rest does: they do not change how the SQL parses (#2696).
+    pub fn parse_dialect(&self) -> ParseDialect {
+        ParseDialect {
+            with_names: self.with_name_rules(),
+            ..self.agreed_reading()
+        }
+    }
+
+    fn with_name_rules(&self) -> NameRules {
+        let Self::Targets { dialects, unruled } = self else {
+            return NameRules::IGNORE_CASE;
+        };
+        dialects
+            .iter()
+            .map(|d| crate::with_names::rules_of(*d))
+            .chain(
+                unruled
+                    .iter()
+                    .map(|a| crate::with_names::rules_of_unruled(a)),
+            )
+            .reduce(NameRules::union)
+            // A target list that names no warehouse says nothing.
+            .unwrap_or(NameRules::ANY)
+    }
+
+    /// How every target reads comments and strings.
+    fn agreed_reading(&self) -> ParseDialect {
+        let mut dialects = self.known_dialects().iter().map(|d| d.parse_dialect());
+        let Some(first) = dialects.next() else {
+            return ParseDialect::UNTARGETED;
+        };
+        let mut agreed = first;
+        for dialect in dialects {
+            let same_u = ParseDialect {
+                unicode_escapes: first.unicode_escapes,
+                with_names: first.with_names,
+                ..dialect
+            };
+            if same_u != first {
+                return ParseDialect::UNTARGETED;
+            }
+            if dialect.unicode_escapes != first.unicode_escapes {
+                agreed.unicode_escapes = UnicodeEscapes::AsWritten;
+            }
+        }
+        agreed
+    }
 }
 
 /// The warehouse each model runs on, for the passes that need it inside the
@@ -412,6 +579,11 @@ impl TargetDialects {
     /// The target of `model`.
     pub fn for_model(&self, model: &str) -> &OperandTarget {
         self.by_model.get(model).unwrap_or(&self.otherwise)
+    }
+
+    /// How to parse the SQL of `model`.
+    pub fn parse_dialect(&self, model: &str) -> ParseDialect {
+        self.for_model(model).parse_dialect()
     }
 }
 
@@ -487,26 +659,41 @@ pub fn check_operand_types(
     dialect: Option<OperandDialect>,
 ) -> Vec<Diagnostic> {
     let target = OperandTarget::from(dialect);
-    check_operand_types_per_model(models, graph, typed_models, shadowed_sources, &|_| {
-        target.clone()
-    })
+    check_operand_types_per_model(
+        models,
+        graph,
+        typed_models,
+        shadowed_sources,
+        &|_| target.clone(),
+        &TargetDialects::uniform(target.clone()),
+    )
 }
 
 /// [`check_operand_types`] with a target per model: `target_for` maps a model
 /// name to the dialects that model runs on.
+///
+/// `dialects` says how to parse each model, as the compile did. `target_for`
+/// can name another warehouse (`[portability] target_dialect`).
 pub fn check_operand_types_per_model(
     models: &[rocky_core::models::Model],
     graph: &SemanticGraph,
     typed_models: &IndexMap<String, Vec<TypedColumn>>,
     shadowed_sources: &std::collections::HashMap<String, Vec<TypedColumn>>,
     target_for: &dyn Fn(&str) -> OperandTarget,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     // A qualified read is looked up as spelled here, so no model map.
     let relations = Relations::new(graph, typed_models, None, shadowed_sources, None);
     let mut diagnostics = Vec::new();
     for model in models {
         let target = target_for(&model.config.name);
-        diagnostics.extend(check_model(model, graph, relations, target));
+        diagnostics.extend(check_model(
+            model,
+            graph,
+            relations,
+            target,
+            dialects.parse_dialect(&model.config.name),
+        ));
     }
     diagnostics
 }
@@ -516,9 +703,9 @@ fn check_model(
     graph: &SemanticGraph,
     relations: Relations<'_>,
     target: OperandTarget,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return Vec::new();
     };
     let Some(Statement::Query(query)) = statements.first() else {
@@ -636,12 +823,11 @@ fn walk_query<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     ctx: &mut Ctx<'_>,
 ) {
-    let mut ctes: crate::typecheck::WithNames<Vec<TypedColumn>> =
-        crate::typecheck::WithNames::new();
+    let mut ctes: WithNames<Vec<TypedColumn>> =
+        WithNames::new(ctx.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let cte_lookup =
-                |name: &str| ctes.get(name).map(Vec::as_slice).or_else(|| lookup(name));
+            let cte_lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
             walk_query(&cte.query, &cte_lookup, ctx);
             let relation = |name: &str| cte_lookup(name).map(RelationRef::from);
             let env = InferEnv {
@@ -655,7 +841,7 @@ fn walk_query<'a>(
             ctes.insert(&cte.alias.name, columns);
         }
     }
-    let lookup = |name: &str| ctes.get(name).map(Vec::as_slice).or_else(|| lookup(name));
+    let lookup = |name: &str| ctes.resolve(name, Vec::as_slice, || lookup(name));
     walk_set_expr(&query.body, &lookup, ctx);
 }
 
@@ -1231,10 +1417,7 @@ mod tests {
     /// #2674: which relation a `WITH` name hides, case by case, as DuckDB
     /// binds it. The CTE's `status` is VARCHAR and the table's is BIGINT, so
     /// DuckDB refuses `SUM(status)` exactly when the read reaches the CTE.
-    /// With unquoted names, Rocky refuses (`E042`) in the same cases. With a
-    /// quoted name on either side, the match depends on the warehouse
-    /// (Snowflake keeps a quoted name's case), so Rocky matches it exactly,
-    /// as before #2674 (#2696).
+    /// Rocky refuses (`E042`) in the same cases, quoted names included (#2696).
     fn a_with_name_hides_the_table_exactly_where_duckdb_says() {
         const CTE: &str = "SELECT 'x' AS status";
         let cases = [
@@ -1244,6 +1427,10 @@ mod tests {
                 "WITH a AS (SELECT status AS s FROM orders), Orders AS ({CTE}) \
                  SELECT SUM(o.status) AS t FROM a CROSS JOIN orders o"
             ),
+            // Quoted on one side or both, any case: the CTE on DuckDB.
+            format!("WITH \"Orders\" AS ({CTE}) SELECT SUM(status) AS t FROM orders"),
+            format!("WITH Orders AS ({CTE}) SELECT SUM(status) AS t FROM \"orders\""),
+            format!("WITH \"Orders\" AS ({CTE}) SELECT SUM(status) AS t FROM \"oRDERS\""),
             // A CTE defined before it reads the table.
             format!(
                 "WITH a AS (SELECT SUM(status) AS t FROM orders), Orders AS ({CTE}) \
@@ -1286,46 +1473,115 @@ mod tests {
             refused += usize::from(duckdb_refuses);
         }
         // Both outcomes are exercised.
-        assert_eq!(refused, 2);
+        assert_eq!(refused, 5);
+    }
 
-        // Quoted on one side: DuckDB reads the CTE, Snowflake the table.
-        // Rocky does not guess. Here the CTE's `status` is DOUBLE and the
-        // source table's is VARCHAR, with a model `orders` (writing
-        // `orders_v2`) in the project: DuckDB runs `SUM`, and a Rocky that
-        // took the table's VARCHAR would refuse it. The read binding lists
-        // the name as a `WITH` name, so the read is Unknown and nothing is
-        // refused.
-        let double_cte = "SELECT CAST(1.5 AS DOUBLE) AS status";
+    /// The codes this pass gives `models` when every one of them runs on
+    /// `target`, over a source table `table` with a STRING `status`.
+    fn codes_on(models: Vec<Model>, table: &str, target: &OperandTarget) -> Vec<String> {
+        let targets = TargetDialects::uniform(target.clone());
+        let mut source_schemas = sources();
+        source_schemas.insert(table.to_string(), vec![col("status", RockyType::String)]);
+        let config = crate::compile::CompilerConfig {
+            source_schemas,
+            target_dialects: targets.clone(),
+            ..Default::default()
+        };
+        let result = crate::compile::compile_preloaded_models(models, &config).expect("compile");
+        let diags = check_operand_types_per_model(
+            &result.project.models,
+            &result.semantic_graph,
+            &result.type_check.typed_models,
+            &result.type_check.shadowed_sources,
+            &|_| target.clone(),
+            &targets,
+        );
+        diags.iter().map(|d| d.code.to_string()).collect()
+    }
+
+    /// #2696: model `Orders` has a STRING `status`, and the reader's CTE
+    /// `"ORDERS"` hides it on DuckDB, which runs the `SUM`. Rocky used to take
+    /// the model's type and refuse the reader.
+    #[test]
+    fn a_quoted_with_name_over_a_mixed_case_model_is_not_refused() {
+        const READER: &str =
+            "WITH \"ORDERS\" AS (SELECT 2.5 AS status) SELECT SUM(status) AS s FROM Orders";
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE orders AS SELECT 'x'::VARCHAR AS status")
+        conn.execute_batch("CREATE TABLE orders AS SELECT 'x' AS status")
             .unwrap();
-        for sql in [
-            format!("WITH \"Orders\" AS ({double_cte}) SELECT SUM(status) AS t FROM orders"),
-            format!("WITH Orders AS ({double_cte}) SELECT SUM(status) AS t FROM \"orders\""),
+        assert!(conn.prepare(READER).is_ok(), "DuckDB reads the CTE");
+        for target in [
+            OperandTarget::Unconfigured,
+            Some(OperandDialect::DuckDb).into(),
+            Some(OperandDialect::Snowflake).into(),
         ] {
-            assert!(conn.prepare(&sql).is_ok(), "DuckDB reads the CTE: {sql}");
-            let mut source_schemas = sources();
-            source_schemas.insert("orders".to_string(), vec![col("status", RockyType::String)]);
-            let config = crate::compile::CompilerConfig {
-                source_schemas,
-                ..Default::default()
-            };
-            let mut orders = model("orders", "SELECT CAST(1 AS INTEGER) AS status");
+            let mut orders = model("Orders", "SELECT CAST('x' AS VARCHAR) AS status");
             orders.config.target.table = "orders_v2".to_string();
-            let result = crate::compile::compile_preloaded_models(
-                vec![orders, model("reader", &sql)],
-                &config,
-            )
-            .expect("compile");
-            let diags = check_operand_types(
-                &result.project.models,
-                &result.semantic_graph,
-                &result.type_check.typed_models,
-                &result.type_check.shadowed_sources,
-                Some(OperandDialect::DuckDb),
-            );
-            assert!(!codes(&diags).contains(&"E042"), "{sql}: {diags:?}");
+            let codes = codes_on(vec![orders, model("reader", READER)], "orders", &target);
+            assert!(codes.is_empty(), "{target:?}: {codes:?}");
         }
+    }
+
+    /// #2696: ClickHouse compares names as spelled, so `orders` is not the
+    /// `WITH` name `Orders`, also when a model has that name. The read
+    /// reaches the table `orders` (model `orders` writes `orders_v2`), whose
+    /// `status` is STRING. Rocky has no cast table for ClickHouse, so `SUM`
+    /// over it is a warning. Before, the read bindings called it the `WITH`
+    /// name, and the read had no type.
+    #[test]
+    fn a_with_name_in_another_case_is_a_miss_on_clickhouse() {
+        let clickhouse = OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let mut orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
+        orders.config.target.table = "orders_v2".to_string();
+        let reader = "WITH Orders AS (SELECT 1 AS status) SELECT SUM(status) AS s FROM orders";
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "orders", &clickhouse);
+        assert_eq!(codes, vec!["W042".to_string()]);
+        // On DuckDB the read is the CTE, whose `status` is a number.
+        let codes = codes_on(models(), "orders", &Some(OperandDialect::DuckDb).into());
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
+    /// #2696: on Snowflake `"orders"` past `WITH orders` is the CTE or model
+    /// `orders`, by a session setting. The model's `status` is STRING and
+    /// the CTE's a number: neither type is claimed, so `SUM` is not refused.
+    /// The read bindings list the read as the `WITH` name, so every walker
+    /// that asks about it gets an answer.
+    #[test]
+    fn an_unsure_read_of_a_model_name_is_not_refused() {
+        let orders = model("orders", "SELECT CAST('x' AS VARCHAR) AS status");
+        let reader = "WITH orders AS (SELECT 1 AS status) \
+                      SELECT SUM(status) AS s FROM \"orders\"";
+        let models = || vec![orders.clone(), model("reader", reader)];
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::Snowflake).into());
+        assert!(codes.is_empty(), "{codes:?}");
+        // DuckDB: the CTE, also with no diagnostic.
+        let codes = codes_on(models(), "raw", &Some(OperandDialect::DuckDb).into());
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
+    /// #2696: the same read on three warehouses. The table's `status` is
+    /// STRING and the CTE's is a number, so `SUM` is refused only where the
+    /// read is the table. PostgreSQL reads the table. On Snowflake a setting
+    /// decides, so nothing is refused.
+    #[test]
+    fn a_quoted_with_name_hides_the_table_as_the_target_says() {
+        let refused = |dialect: OperandDialect| {
+            let reader = "WITH \"Raw_Orders\" AS (SELECT 1 AS status) \
+                          SELECT SUM(status) AS s FROM raw_orders";
+            codes_on(
+                vec![model("reader", reader)],
+                "raw_orders",
+                &Some(dialect).into(),
+            )
+            .contains(&"E042".to_string())
+        };
+        assert!(!refused(OperandDialect::DuckDb));
+        assert!(!refused(OperandDialect::Snowflake));
+        assert!(refused(OperandDialect::Postgres));
     }
 
     #[test]
@@ -1639,6 +1895,7 @@ mod tests {
             &result.type_check.typed_models,
             &result.type_check.shadowed_sources,
             &|_| target.clone(),
+            &TargetDialects::default(),
         )
     }
 

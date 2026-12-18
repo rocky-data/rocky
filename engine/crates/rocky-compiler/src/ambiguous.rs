@@ -31,6 +31,7 @@
 //!   only. A name it does not bind itself resolves outward (correlation) and
 //!   is not reported in either scope.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -38,7 +39,6 @@ use sqlparser::ast::{
     self, Expr, GroupByExpr, JoinConstraint, JoinOperator, Query, Select, SelectItem, SetExpr,
     Statement, TableFactor, TableWithJoins, Visit, Visitor,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E029};
 use crate::group_by::{
@@ -56,8 +56,9 @@ pub(crate) fn check_ambiguous_columns(
     model_name: &str,
     sql: &str,
     relation_columns: &dyn Fn(&str) -> Option<Vec<String>>,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -438,7 +439,7 @@ mod tests {
     }
 
     fn check(sql: &str) -> Vec<Diagnostic> {
-        check_ambiguous_columns("m", sql, &lookup)
+        check_ambiguous_columns("m", sql, &lookup, ParseDialect::UNTARGETED)
     }
 
     #[test]

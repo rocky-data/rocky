@@ -840,7 +840,8 @@ fn plan_runtime_dag(
     // matcher over node labels (#1629).
     let all_models: Vec<rocky_core::models::Model> =
         models_by_pipeline.values().flatten().cloned().collect();
-    let model_edges = rocky_compiler::resolve::derived_model_edges(&all_models);
+    let target_dialects = super::compile::target_dialects(Some(cfg), config_path);
+    let model_edges = rocky_compiler::resolve::derived_model_edges(&all_models, &target_dialects);
     let runtime = unified_dag::build_runtime_dag_with_model_edges(
         cfg,
         &models_by_pipeline,
@@ -848,6 +849,7 @@ fn plan_runtime_dag(
         seed_default_catalog.as_deref(),
         &default_catalog_of,
         &model_edges,
+        &|model| target_dialects.parse_dialect(model),
     )
     .context("failed to build unified DAG")?;
     Ok(PlannedDag {

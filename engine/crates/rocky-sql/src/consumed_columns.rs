@@ -61,6 +61,7 @@
 //! "force build" costs at most a redundant rebuild. The guard is written so the
 //! only failure direction is the latter.
 
+use crate::dialect::ParseDialect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -70,7 +71,7 @@ use sqlparser::ast::{
 };
 
 use crate::lineage_complete::lineage_is_provably_complete;
-use crate::parser::parse_single_statement;
+use crate::parser::parse_single_statement_with;
 
 /// Why the guard refused to enumerate a provably-complete consumed-column set.
 ///
@@ -134,20 +135,20 @@ pub enum ConsumedColumns {
 /// it fails closed to [`ConsumedColumns::ForceBuild`] on every shape whose
 /// consumed set it can't prove exhaustive. See the [module docs](self).
 #[must_use]
-pub fn consumed_columns(sql: &str) -> ConsumedColumns {
+pub fn consumed_columns(sql: &str, dialect: ParseDialect) -> ConsumedColumns {
     use ConsumedColumns::ForceBuild;
     use ForceBuildReason as R;
 
     // Gate 1: structural completeness. Reuses the audited source-completeness
     // guard, which guarantees a single plain SELECT over bare tables with no
     // CTEs, set operations, or sub-queries anywhere.
-    if !lineage_is_provably_complete(sql) {
+    if !lineage_is_provably_complete(sql, dialect) {
         return ForceBuild(R::NotProvablyComplete);
     }
 
     // Re-parse. Guaranteed to succeed and to match this shape (gate 1 just
     // parsed and validated it); any surprise still fails closed.
-    let Ok(statement) = parse_single_statement(sql) else {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return ForceBuild(R::NotProvablyComplete);
     };
     let Statement::Query(query) = &statement else {
@@ -415,7 +416,7 @@ mod tests {
     /// Asserts `sql` is proven complete and returns the flattened consumed-column
     /// set (union across sources), lowercased.
     fn complete_union(sql: &str) -> BTreeSet<String> {
-        match consumed_columns(sql) {
+        match consumed_columns(sql, ParseDialect::UNTARGETED) {
             ConsumedColumns::Complete(map) => map.into_values().flatten().collect(),
             ConsumedColumns::ForceBuild(reason) => {
                 panic!("expected Complete, got ForceBuild({reason:?}) for: {sql}")
@@ -424,7 +425,7 @@ mod tests {
     }
 
     fn complete_map(sql: &str) -> BTreeMap<String, BTreeSet<String>> {
-        match consumed_columns(sql) {
+        match consumed_columns(sql, ParseDialect::UNTARGETED) {
             ConsumedColumns::Complete(map) => map,
             ConsumedColumns::ForceBuild(reason) => {
                 panic!("expected Complete, got ForceBuild({reason:?}) for: {sql}")
@@ -433,7 +434,7 @@ mod tests {
     }
 
     fn force_build(sql: &str) -> ForceBuildReason {
-        match consumed_columns(sql) {
+        match consumed_columns(sql, ParseDialect::UNTARGETED) {
             ConsumedColumns::ForceBuild(reason) => reason,
             ConsumedColumns::Complete(map) => {
                 panic!("expected ForceBuild, got Complete({map:?}) for: {sql}")

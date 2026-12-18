@@ -41,6 +41,7 @@
 //! table is spelled differently — is reported as `D012`: the read is external,
 //! or binds to whichever model writes a table of that name.
 
+use crate::operand_check::TargetDialects;
 use std::collections::{HashMap, HashSet};
 
 use rocky_core::models::Model;
@@ -160,7 +161,18 @@ pub fn resolve_dependencies_with_externals(
     models: &[Model],
     externals: &std::collections::BTreeSet<String>,
 ) -> Result<ResolveOutput, ResolveError> {
-    let (output, parse_failures) = resolve_inner(models, externals, UnparseableModels::Refuse);
+    resolve_dependencies_for_targets(models, externals, &TargetDialects::default())
+}
+
+/// [`resolve_dependencies_with_externals`], parsing each model as the
+/// warehouses it runs on read it (#2693).
+pub fn resolve_dependencies_for_targets(
+    models: &[Model],
+    externals: &std::collections::BTreeSet<String>,
+    dialects: &TargetDialects,
+) -> Result<ResolveOutput, ResolveError> {
+    let (output, parse_failures) =
+        resolve_inner(models, externals, UnparseableModels::Refuse, dialects);
     if !parse_failures.is_empty() {
         return Err(ResolveError::LineageExtractionMany {
             failures: parse_failures,
@@ -184,8 +196,9 @@ pub fn resolve_dependencies_with_externals(
 pub fn resolve_dependencies_keeping_unparseable(
     models: &[Model],
     externals: &std::collections::BTreeSet<String>,
+    dialects: &TargetDialects,
 ) -> (ResolveOutput, Vec<(String, String)>) {
-    resolve_inner(models, externals, UnparseableModels::Keep)
+    resolve_inner(models, externals, UnparseableModels::Keep, dialects)
 }
 
 /// What [`resolve_inner`] does with a model whose SQL does not parse.
@@ -201,6 +214,7 @@ fn resolve_inner(
     models: &[Model],
     externals: &std::collections::BTreeSet<String>,
     unparseable: UnparseableModels,
+    dialects: &TargetDialects,
 ) -> (ResolveOutput, Vec<(String, String)>) {
     let model_names: HashSet<String> = models.iter().map(|m| m.config.name.clone()).collect();
     let index = BareReadIndex::new(models);
@@ -219,7 +233,10 @@ fn resolve_inner(
     let mut parse_failures: Vec<(String, String)> = Vec::new();
 
     for model in models {
-        let lineage_result = match lineage::extract_lineage(&model.sql) {
+        let lineage_result = match lineage::extract_lineage_with(
+            &model.sql,
+            dialects.parse_dialect(&model.config.name),
+        ) {
             Ok(result) => result,
             Err(reason) => {
                 parse_failures.push((model.config.name.clone(), reason));
@@ -336,7 +353,7 @@ fn resolve_inner(
 /// itself. A model whose SQL does not parse derives no edges here — its own
 /// compile refuses it. A model name that appears twice is indexed once.
 #[must_use]
-pub fn derived_model_edges(models: &[Model]) -> Vec<(String, String)> {
+pub fn derived_model_edges(models: &[Model], dialects: &TargetDialects) -> Vec<(String, String)> {
     let mut seen_names = HashSet::new();
     let unique: Vec<Model> = models
         .iter()
@@ -347,7 +364,10 @@ pub fn derived_model_edges(models: &[Model]) -> Vec<(String, String)> {
     let mut per_model = Vec::with_capacity(unique.len());
     let mut auto: HashSet<(String, String)> = HashSet::new();
     for model in &unique {
-        let deps = match lineage::extract_lineage(&model.sql) {
+        let deps = match lineage::extract_lineage_with(
+            &model.sql,
+            dialects.parse_dialect(&model.config.name),
+        ) {
             Ok(lineage_result) => extract_deps_from_lineage(&lineage_result, model, &index).0,
             Err(_) => Vec::new(),
         };
@@ -604,6 +624,11 @@ fn extract_deps_from_lineage(
         // that does not exist (#1892).
         match table_ref.binding {
             lineage::TableBinding::Cte => None,
+            // A `WITH` name on some warehouses, a table on others (#2696).
+            // No compile edge: compile edges are seeded before the physical
+            // ones and outrank an exact read, so a guess here could reverse a
+            // true order. `physical_edges` orders it in its weakest tier.
+            lineage::TableBinding::Unsure => None,
             lineage::TableBinding::Physical => Some(&table_ref.name),
         }
     });
@@ -1099,6 +1124,51 @@ mod tests {
         assert!(derived.skipped_cycle_edges.is_empty(), "{derived:?}");
     }
 
+    /// #2696: on Snowflake `"orders"` past `WITH orders` is the CTE or the
+    /// table, by a session setting. It derives no compile edge and no
+    /// diagnostic. On DuckDB it is the CTE.
+    #[test]
+    fn a_read_that_may_be_a_with_name_derives_no_compile_edge() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model(
+                "mart",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+        ];
+        let deps_on = |dialect: OperandDialect| {
+            let target: OperandTarget = Some(dialect).into();
+            let (nodes, _, diags) = resolve_dependencies_for_targets(
+                &models,
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(target),
+            )
+            .unwrap();
+            assert!(diags.is_empty(), "{diags:?}");
+            nodes
+                .into_iter()
+                .find(|n| n.name == "mart")
+                .unwrap()
+                .depends_on
+        };
+        assert!(deps_on(OperandDialect::Snowflake).is_empty());
+        assert!(deps_on(OperandDialect::DuckDb).is_empty());
+        // With no `WITH` name, `"orders"` reads the table: the edge is there.
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model("mart", "SELECT id FROM \"orders\""),
+        ];
+        let (nodes, _, _) = resolve_dependencies_for_targets(
+            &models,
+            &std::collections::BTreeSet::new(),
+            &TargetDialects::uniform(Some(OperandDialect::Snowflake).into()),
+        )
+        .unwrap();
+        let mart = nodes.into_iter().find(|n| n.name == "mart").unwrap();
+        assert_eq!(mart.depends_on, vec!["orders".to_string()]);
+    }
+
     /// #1354 step 2: a bare read binds to the model that WRITES that table,
     /// whatever the model is called, and says nothing — that is the binding
     /// working, not an ambiguity.
@@ -1233,7 +1303,7 @@ mod tests {
         assert_eq!(d013[0].model, "stg_customers");
         assert!(!d013[0].is_error() && !d013[0].message.contains("  "));
         assert_eq!(
-            derived_model_edges(&models),
+            derived_model_edges(&models, &TargetDialects::default()),
             vec![("dim_customers".to_string(), "stg_customers".to_string())],
             "`run --dag` settles the same way"
         );
@@ -1544,7 +1614,7 @@ mod tests {
             "{message}"
         );
         assert_eq!(
-            derived_model_edges(&models)
+            derived_model_edges(&models, &TargetDialects::default())
                 .into_iter()
                 .filter(|(c, p)| c == "fct_orders" && p == "customer_ltv")
                 .count(),

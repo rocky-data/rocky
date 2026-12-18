@@ -325,6 +325,7 @@ pub(crate) mod tests {
 
     fn run(id: &str, at: i64, scope: Option<RunScope>, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: id.to_string(),
             started_at: Utc.timestamp_opt(at, 0).unwrap(),
             finished_at: Utc.timestamp_opt(at + 1, 0).unwrap(),

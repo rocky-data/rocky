@@ -226,6 +226,8 @@ fn prepare_preview(
     // remote execution requires an explicit opt-in.
     require_warehouse_consent("preview", &adapter_name, &adapter_type, allow_warehouse)?;
 
+    let parse_dialect =
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(&adapter_type);
     let compiler_cfg = CompilerConfig {
         // Each model's warehouse, as `rocky compile` resolves it (#2342).
         target_dialects: super::compile::target_dialects(Some(&rocky_cfg), config_path),
@@ -317,7 +319,7 @@ fn prepare_preview(
             )
         })?;
         let ad_trimmed = ad_expanded.trim().trim_end_matches(';').trim();
-        if !rocky_sql::parser::is_single_select(ad_trimmed) {
+        if !rocky_sql::parser::is_single_select(ad_trimmed, parse_dialect) {
             return Err(fail(
                 "unsupported_model_kind",
                 "selection is not a single SELECT statement",
@@ -326,7 +328,7 @@ fn prepare_preview(
         }
         wrap_with_limit(&adapter_type, ad_trimmed, limit)
     } else if let Some(cte_name) = cte {
-        let isolated = rocky_sql::parser::isolate_cte(&expanded, cte_name)
+        let isolated = rocky_sql::parser::isolate_cte(&expanded, cte_name, parse_dialect)
             .map_err(|e| fail("cte_error", &format!("{e}"), None))?;
         wrap_with_limit(
             &adapter_type,
@@ -906,7 +908,10 @@ pub(crate) fn admit_model<'a>(
         )
     })?;
 
-    if !rocky_sql::parser::is_single_select(&expanded) {
+    if !rocky_sql::parser::is_single_select(
+        &expanded,
+        result.project.target_dialects.parse_dialect(model),
+    ) {
         return Err(fail(
             "unsupported_model_kind",
             &format!("model '{model}' did not compile to a single SELECT statement"),
@@ -927,7 +932,12 @@ pub(crate) fn admit_model<'a>(
 /// one ends a line comment on the warehouse but not in the parser.
 fn refuse_a_second_statement(adapter_type: &str, sql: &str) -> Result<(), PreviewFailure> {
     let lone_return = sql.replace("\r\n", "\n").contains('\r');
-    let unproven = sql.contains(';') && rocky_sql::parser::require_single_statement(sql).is_err();
+    let unproven = sql.contains(';')
+        && rocky_sql::parser::require_single_statement(
+            sql,
+            rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter_type),
+        )
+        .is_err();
     // T-SQL needs no `;` between statements, and nests block comments where
     // the parser does not. So SQL Server text is scanned whether or not it
     // holds a `;`.
@@ -1040,6 +1050,110 @@ mod tests {
             "the preview dropped a table: {result:?}"
         );
         assert!(result.is_err(), "the selection is refused: {result:?}");
+    }
+
+    /// DuckDB nests comments, so `SELECT 1 AS a` is inside a comment here and
+    /// the selection is a `DELETE`. The gate must read it that way. Mutation
+    /// that must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `is_single_select` for a selection in `prepare_preview`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_selection_gate_reads_nested_comments_as_duckdb_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n",
+                dir.path().join("p.duckdb").display()
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("m.sql"), "SELECT 1 AS a\n").unwrap();
+        std::fs::write(
+            models.join("m.toml"),
+            "name = \"m\"\n[target]\ncatalog = \"p\"\nschema = \"main\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        let selection = dir.path().join("selection.sql");
+        std::fs::write(&selection, "/* /* */ SELECT 1 AS a -- */ DELETE FROM m").unwrap();
+
+        let failure = compute_preview_rows(
+            &config,
+            "m",
+            None,
+            10,
+            true,
+            None,
+            &models,
+            Some(&selection),
+            None,
+        )
+        .await
+        .expect_err("the selection is refused");
+
+        assert_eq!(failure.kind, "unsupported_model_kind", "{failure:?}");
+        assert_eq!(
+            failure.message, "selection is not a single SELECT statement",
+            "{failure:?}"
+        );
+    }
+
+    /// Preview the one model `sql` in a DuckDB project.
+    #[cfg(feature = "duckdb")]
+    async fn preview_model(sql: &str) -> Result<PreviewRowsOutput, PreviewFailure> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.p]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.p.target]\n",
+                dir.path().join("p.duckdb").display()
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("m.sql"), sql).unwrap();
+        std::fs::write(
+            models.join("m.toml"),
+            "name = \"m\"\n[target]\ncatalog = \"p\"\nschema = \"main\"\ntable = \"m\"\n",
+        )
+        .unwrap();
+        compute_preview_rows(&config, "m", None, 10, true, None, &models, None, None).await
+    }
+
+    /// Without comment nesting this reads as a bare `SELECT`. Mutation that
+    /// must turn this red: pass `ParseDialect::UNTARGETED` to
+    /// `is_single_select` in `admit_model`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_model_gate_reads_nested_comments_as_duckdb_does() {
+        let preview = preview_model("SELECT /* /* */ -- */ 1 AS a\n")
+            .await
+            .expect("DuckDB reads one SELECT");
+        assert_eq!(preview.row_count, 1);
+    }
+
+    /// DuckDB reads `e';'` as one string. With no target it is a column `e`
+    /// aliased twice, which does not parse, so the statement check would
+    /// refuse it. A nested comment cannot show this: the lexical scan refuses
+    /// one on every warehouse. Mutation that must turn this red: pass another
+    /// adapter type to `refuse_a_second_statement` in `compute_preview_rows`,
+    /// or `ParseDialect::UNTARGETED` to `require_single_statement` in it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_statement_check_reads_an_escape_string_as_duckdb_does() {
+        let preview = preview_model("SELECT e';' AS a\n")
+            .await
+            .expect("DuckDB reads one statement");
+        assert_eq!(preview.row_count, 1);
     }
 
     /// A nested block comment hides a quote from T-SQL but opens a string for

@@ -553,6 +553,7 @@ pub fn run_unit_tests(
 
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
+        target_dialects: targets.clone(),
         ..Default::default()
     };
     let compiled = rocky_compiler::compile::compile(&config);
@@ -1484,6 +1485,27 @@ mod tests {
         )
         .unwrap();
         (dir, models)
+    }
+
+    /// #3009: DuckDB nests comments, so this reads `FROM orders`. Mutation that
+    /// must turn this red: compile with default dialects in `run_unit_tests`.
+    #[test]
+    fn a_unit_test_reads_the_model_as_the_warehouse_does() {
+        let (_tmp, models) = scaffold_unit_test_project(true);
+        std::fs::write(
+            models.join("flagged.sql"),
+            "SELECT id, amount, true AS is_high FROM /* /* */ -- */ orders WHERE amount > 100",
+        )
+        .unwrap();
+        let run = run_unit_tests(
+            &models,
+            None,
+            &ExtensionOptions::default(),
+            &duckdb_target(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(run.passed(), 1, "error: {:?}", run.results[0].error);
     }
 
     /// Scaffold a `time_interval` model whose body filters on `@start_date` /

@@ -127,6 +127,6 @@ Credential-gated POCs should fail fast with a clear `: "${VAR:?Set VAR before ru
 
 ## Git conventions
 
-- Match `../../engine/AGENTS.md`: conventional commits (`feat:`, `fix:`, etc.), no `Co-Authored-By` trailers.
+- Match `../../engine/AGENTS.md`: conventional commits (`feat:`, `fix:`, etc.), no `Co-Authored-By` trailers (the squash merge adds one for each outside contributor).
 - Scope by POC when relevant: `feat(02-performance/01-incremental-watermark): add seed delta`
 - Don't push to remote without explicit user confirmation.

@@ -1474,6 +1474,35 @@ fn resolved_check_gate(this_run_gated: bool, inherited_gate: Option<&String>) ->
     this_run_gated || inherited_gate.is_some()
 }
 
+/// Whether the physical-read derivation already reported the mutual pair
+/// `a`/`b`, in either order. Containment drops every guess-only pair as
+/// "bare", but the derivation words it by its evidence: bare, a catalog
+/// fallback, or a read that may be a `WITH` name (#2696). Each wording counts,
+/// so the pair is not reported twice.
+fn mutual_pair_already_reported(a: &str, b: &str, reported: &[String]) -> bool {
+    use rocky_core::physical_edges::{DerivedPhysicalEdges, derivation_warnings};
+    [(a, b), (b, a)].into_iter().any(|(x, y)| {
+        let pair = vec![(x.to_string(), y.to_string())];
+        [
+            DerivedPhysicalEdges {
+                ambiguous_bare_pairs: pair.clone(),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_fallback_pairs: pair.clone(),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_unsure_pairs: pair,
+                ..Default::default()
+            },
+        ]
+        .iter()
+        .flat_map(derivation_warnings)
+        .any(|w| reported.contains(&w))
+    })
+}
+
 /// Input for a single table processing task.
 /// The two endpoints of one replication copy.
 ///
@@ -1908,10 +1937,16 @@ fn deferred_externalized_edges_for(
     else {
         return BTreeMap::new();
     };
-    if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql) {
+    let dialect = compile_result
+        .project
+        .target_dialects
+        .parse_dialect(&model.config.name);
+    if !rocky_sql::lineage_complete::lineage_is_provably_complete(&model.sql, dialect) {
         return BTreeMap::new();
     }
-    let Ok(Statement::Query(query)) = rocky_sql::parser::parse_single_statement(&model.sql) else {
+    let Ok(Statement::Query(query)) =
+        rocky_sql::parser::parse_single_statement_with(&model.sql, dialect)
+    else {
         return BTreeMap::new();
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -6604,6 +6639,7 @@ pub(crate) async fn run_with_direct_gate(
             if mdir.exists() {
                 let compiled = rocky_compiler::compile::compile(
                     &rocky_compiler::compile::CompilerConfig {
+ target_dialects: super::compile::target_dialects(Some(rocky_cfg), config_path),
                         models_dir: mdir.to_path_buf(),
                         source_schemas: if rocky_cfg.cache.schemas.enabled {
                             rocky_compiler::schema_cache::load_source_schemas_from_cache(
@@ -12101,6 +12137,10 @@ fn apply_defer_rewrite(
             &deferred,
             case_rules,
             recursive_visibility,
+            compile_result
+                .project
+                .target_dialects
+                .parse_dialect(&model.config.name),
         )
         .map_err(|e| {
             anyhow::anyhow!(
@@ -12186,6 +12226,10 @@ fn deferred_upstreams_needed(
             &probe,
             case_rules,
             recursive_visibility,
+            compile_result
+                .project
+                .target_dialects
+                .parse_dialect(&model.config.name),
         ) {
             needed
                 .entry(model.config.name.clone())
@@ -12598,6 +12642,12 @@ fn augment_physical_read_edges(
         .iter()
         .map(|m| {
             let mut input = rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
+                .with_parse_dialect(
+                    compile_result
+                        .project
+                        .target_dialects
+                        .parse_dialect(&m.config.name),
+                )
                 .with_effective_catalog(default_catalog)
                 .with_two_part_reads_catalog_table(catalog_table_reads);
             if not_run.contains(&m.config.name) {
@@ -12973,6 +13023,10 @@ fn apply_shadow_rewrite(
                 &renames,
                 case_rules,
                 recursive_visibility,
+                compile_result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
             )
             .with_context(|| {
                 format!(
@@ -14183,7 +14237,10 @@ pub(crate) async fn describe_sources_for_unchecked_contract_types(
         };
         // A model whose SQL does not parse here contributes no sources; its
         // contract types stay unchecked, as before.
-        let Ok(tables) = rocky_sql::lineage::referenced_tables(&project_model.sql) else {
+        let Ok(tables) = rocky_sql::lineage::referenced_tables_with(
+            &project_model.sql,
+            compile_result.project.target_dialects.parse_dialect(model),
+        ) else {
             continue;
         };
         for table in tables {
@@ -15391,7 +15448,13 @@ async fn execute_models_phase(
             // (`reads_complete = false`), so it is withheld once a failure has
             // occurred.
             let (reads, reads_complete): (Vec<String>, bool) =
-                match rocky_sql::lineage_complete::containment_read_set(&model.sql) {
+                match rocky_sql::lineage_complete::containment_read_set(
+                    &model.sql,
+                    compile_result
+                        .project
+                        .target_dialects
+                        .parse_dialect(&model.config.name),
+                ) {
                     Some(reads) => (
                         reads
                             .into_iter()
@@ -15457,11 +15520,7 @@ async fn execute_models_phase(
             new_warnings.extend(render(std::slice::from_ref(edge), &[]));
         }
         for (a, b) in &plan.mutual_bare_pairs {
-            let reported_reversed = render(&[], &[(b.clone(), a.clone())]);
-            if reported_reversed
-                .iter()
-                .any(|w| output.scheduling_warnings.contains(w))
-            {
+            if mutual_pair_already_reported(a, b, &output.scheduling_warnings) {
                 continue;
             }
             new_warnings.extend(render(&[], &[(a.clone(), b.clone())]));
@@ -15790,6 +15849,7 @@ async fn execute_models_phase(
     let function_callers: std::collections::HashSet<String> = rocky_compiler::udf::function_usage(
         &compile_result.project.models,
         compile_result.semantic_graph.functions(),
+        &compile_result.project.target_dialects,
     )
     .into_values()
     .flatten()
@@ -16143,6 +16203,8 @@ async fn execute_models_phase(
                                 model: name.to_string(),
                                 decision: crate::output::ModelDecision::Skip,
                                 reason: reason.message().to_string(),
+                                reason_code: reason.as_str(),
+                                reused_from_run_id: None,
                             });
                         info!(
                             model = name.as_str(),
@@ -16167,6 +16229,8 @@ async fn execute_models_phase(
                                     model: name.to_string(),
                                     decision: crate::output::ModelDecision::Build,
                                     reason: reason.message().to_string(),
+                                    reason_code: reason.as_str(),
+                                    reused_from_run_id: None,
                                 });
                         }
                         to_build.push((idx, name, model, Some(skip_state)));
@@ -16541,6 +16605,10 @@ async fn execute_models_phase(
                     state_store,
                     &baseline_target_by_model,
                     &built_output_hashes,
+                    compile_result
+                        .project
+                        .target_dialects
+                        .parse_dialect(model_name),
                 ) {
                     // Record `Skipped` so a downstream in a later layer treats
                     // this model as an unchanged input (its output equals its
@@ -16558,6 +16626,8 @@ async fn execute_models_phase(
                             model: model_name.to_string(),
                             decision: crate::output::ModelDecision::Skip,
                             reason: super::column_skip::SKIP_MESSAGE.to_string(),
+                            reason_code: crate::output::decision_code::CONSUMED_COLUMNS_UNCHANGED,
+                            reused_from_run_id: None,
                         });
                     let target_full = format!(
                         "{}.{}.{}",
@@ -16699,6 +16769,10 @@ async fn execute_models_phase(
                                     &model_ir,
                                     &reuse_target_by_model,
                                     &reuse_outputs,
+                                    compile_result
+                                        .project
+                                        .target_dialects
+                                        .parse_dialect(model_name),
                                 )
                             };
                             Some(super::run_content_addressed::ReuseDecisionCtx {
@@ -16732,6 +16806,10 @@ async fn execute_models_phase(
                             &model_ir.sql,
                             &baseline_target_by_model,
                             &built_output_hashes,
+                            compile_result
+                                .project
+                                .target_dialects
+                                .parse_dialect(model_name),
                         );
                         output.materializations.push(MaterializationOutput {
                             volume: None,
@@ -16820,21 +16898,29 @@ async fn execute_models_phase(
                         // the skip gate is active or `[reuse]` is enabled so a
                         // default run's output stays byte-identical.
                         if gate.config().is_active() || reuse_enabled {
-                            let (decision, reason) = match &summary.reused_from {
+                            let (decision, reason, reason_code, reused_from_run_id) = match &summary
+                                .reused_from
+                            {
                                 Some(reuse) => (
                                     crate::output::ModelDecision::Reused,
                                     format!(
                                         "reused prior run {}'s bytes ({} proof)",
                                         reuse.reused_run_id, reuse.proof_class
                                     ),
+                                    crate::output::decision_code::REUSED_PRIOR_BYTES,
+                                    Some(reuse.reused_run_id.clone()),
                                 ),
                                 None if reuse_enabled => (
                                     crate::output::ModelDecision::Build,
                                     "content-addressed: no reusable prior run; built".to_string(),
+                                    crate::output::decision_code::NO_REUSABLE_RUN,
+                                    None,
                                 ),
                                 None => (
                                     crate::output::ModelDecision::Build,
                                     "content-addressed: built".to_string(),
+                                    crate::output::decision_code::CONTENT_ADDRESSED,
+                                    None,
                                 ),
                             };
                             output
@@ -16843,6 +16929,8 @@ async fn execute_models_phase(
                                     model: model_name.to_string(),
                                     decision,
                                     reason,
+                                    reason_code,
+                                    reused_from_run_id,
                                 });
                         }
                         info!(
@@ -16938,6 +17026,10 @@ async fn execute_models_phase(
                                     &model_ir.sql,
                                     &reuse_target_by_model,
                                     &reuse_outputs,
+                                    compile_result
+                                        .project
+                                        .target_dialects
+                                        .parse_dialect(model_name),
                                 ) {
                                     let outputs = vec![rocky_core::reuse::OutputArtifact {
                                         blake3_hash: summary.blake3_hash.clone(),
@@ -17152,6 +17244,8 @@ async fn execute_models_phase(
                             model: model_name.to_string(),
                             decision: crate::output::ModelDecision::Build,
                             reason: "time_interval: built (not skip-eligible)".to_string(),
+                            reason_code: crate::output::decision_code::TIME_INTERVAL,
+                            reused_from_run_id: None,
                         });
                 }
                 if let (Some(reg), Some(pipe)) = (hook_registry, pipeline_name) {
@@ -17570,10 +17664,11 @@ fn compute_consumer_baseline(
     sql: &str,
     target_by_model: &std::collections::HashMap<String, String>,
     built_output_hashes: &std::collections::HashMap<String, Vec<rocky_core::state::ColumnHash>>,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> Option<Vec<rocky_core::state::UpstreamSig>> {
     use rocky_sql::consumed_columns::{ConsumedColumns, consumed_columns};
 
-    let ConsumedColumns::Complete(consumed) = consumed_columns(sql) else {
+    let ConsumedColumns::Complete(consumed) = consumed_columns(sql, dialect) else {
         // Consumed set not provably complete ⇒ no baseline (fail closed).
         return None;
     };
@@ -17793,6 +17888,7 @@ fn try_content_addressed_column_skip(
     state_store: Option<&StateStore>,
     baseline_target_by_model: &std::collections::HashMap<String, String>,
     built_output_hashes: &std::collections::HashMap<String, Vec<rocky_core::state::ColumnHash>>,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> ColumnSkipOutcome {
     use super::column_skip::{ColumnSkipInputs, ColumnSkipVerdict, decide_column_skip};
 
@@ -17838,11 +17934,15 @@ fn try_content_addressed_column_skip(
     // The current consumed-column baseline — computed the *same way* it is
     // recorded (design Fork 2), so recording and comparison can't drift. `None`
     // when the consumed set can't be proven complete (design Fork 1 ⇒ build).
-    let current_baseline =
-        compute_consumer_baseline(&model_ir.sql, baseline_target_by_model, built_output_hashes);
+    let current_baseline = compute_consumer_baseline(
+        &model_ir.sql,
+        baseline_target_by_model,
+        built_output_hashes,
+        dialect,
+    );
 
     let inputs = ColumnSkipInputs {
-        deterministic: rocky_sql::determinism::is_deterministic(&model_ir.sql),
+        deterministic: rocky_sql::determinism::is_deterministic(&model_ir.sql, dialect),
         recipe_unchanged,
         env_unchanged,
         current_baseline: current_baseline.as_deref(),
@@ -17965,9 +18065,14 @@ fn compute_decision_input_hash(
     model_ir: &rocky_ir::ModelIr,
     target_by_model: &std::collections::HashMap<String, String>,
     outputs_by_target: &std::collections::HashMap<String, String>,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> Option<String> {
-    let upstreams =
-        resolve_read_set_content_upstreams(&model_ir.sql, target_by_model, outputs_by_target)?;
+    let upstreams = resolve_read_set_content_upstreams(
+        &model_ir.sql,
+        target_by_model,
+        outputs_by_target,
+        dialect,
+    )?;
     let skip_hash = model_ir.skip_hash()?.to_hex().to_string();
     let target_identity = format!(
         "{}.{}.{}",
@@ -17984,13 +18089,14 @@ fn resolve_read_set_content_upstreams(
     sql: &str,
     target_by_model: &std::collections::HashMap<String, String>,
     outputs_by_target: &std::collections::HashMap<String, String>,
+    dialect: rocky_sql::dialect::ParseDialect,
 ) -> Option<Vec<rocky_core::reuse::UpstreamIdentity>> {
     // Fail-safe: only trust the read-set enumeration for SQL shapes where the
     // lineage walk provably surfaces every upstream.
-    if !rocky_sql::lineage_complete::lineage_is_provably_complete(sql) {
+    if !rocky_sql::lineage_complete::lineage_is_provably_complete(sql, dialect) {
         return None;
     }
-    let lineage = rocky_sql::lineage::extract_lineage(sql).ok()?;
+    let lineage = rocky_sql::lineage::extract_lineage_with(sql, dialect).ok()?;
     let read_tables: Vec<String> = lineage
         .source_tables
         .iter()
@@ -43687,6 +43793,41 @@ auto_create_schemas = true
         );
     }
 
+    /// A mutual pair the derivation reported in any wording, in either
+    /// order, is not reported again by containment (#2696 review).
+    #[test]
+    fn a_mutual_pair_is_reported_once_whatever_its_evidence() {
+        use rocky_core::physical_edges::{DerivedPhysicalEdges, derivation_warnings};
+        let pair = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+        let wordings = [
+            DerivedPhysicalEdges {
+                ambiguous_bare_pairs: pair("b", "a"),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_fallback_pairs: pair("a", "b"),
+                ..Default::default()
+            },
+            DerivedPhysicalEdges {
+                ambiguous_unsure_pairs: pair("b", "a"),
+                ..Default::default()
+            },
+        ];
+        for derived in &wordings {
+            let reported = derivation_warnings(derived);
+            assert_eq!(reported.len(), 1, "{reported:?}");
+            assert!(
+                super::mutual_pair_already_reported("a", "b", &reported),
+                "{reported:?}"
+            );
+        }
+        assert!(!super::mutual_pair_already_reported(
+            "a",
+            "c",
+            &derivation_warnings(&wordings[2])
+        ));
+    }
+
     /// Like [`write_model_with_target`], but the model's `[target]` names a
     /// catalog.
     #[cfg(feature = "duckdb")]
@@ -47109,6 +47250,24 @@ auto_create_schemas = true
             )),
             "first build must report the no-prior-baseline reason"
         );
+        // Both decisions are stored on the run record, as codes (#2759).
+        let stored = |run_id: &str| {
+            let run = state.get_run(run_id).unwrap().expect("run recorded");
+            let decisions: Vec<(String, String, String)> = run
+                .model_decisions
+                .into_iter()
+                .map(|d| (d.model_name, d.decision, d.reason_code))
+                .collect();
+            (decisions, run.models_executed.len())
+        };
+        let row = |decision: &str, code: &str| {
+            vec![("agg".to_string(), decision.to_string(), code.to_string())]
+        };
+        assert_eq!(stored("run-1"), (row("build", "no_prior_build"), 1));
+        // The skip adds no `models_executed` entry, so the gate's baseline
+        // stays the build of run-1.
+        assert_eq!(stored("run-2"), (row("skip", "skipped_unchanged"), 0));
+
         // A default (gate-off) run surfaces NO decisions — byte-identical.
         let tmp_off = tempfile::TempDir::new().unwrap();
         let db_off = tmp_off.path().join("off.duckdb");
@@ -47127,6 +47286,50 @@ auto_create_schemas = true
             out_off.model_decisions.is_empty(),
             "a gate-off run must surface no per-model decisions"
         );
+    }
+
+    /// A time-interval model is never skipped, and its build is stored with
+    /// its own code (#2759).
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn gate_stores_the_time_interval_decision_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = tmp.path().join("g.duckdb");
+        let state = StateStore::open(&tmp.path().join("state")).unwrap();
+
+        seed_src(&db, 1).await;
+        std::fs::write(
+            models_dir.join("daily.sql"),
+            "SELECT id, order_date FROM (SELECT id, DATE '2026-04-07' AS order_date FROM main.src) AS s \
+             WHERE order_date >= @start_date AND order_date < @end_date\n",
+        )
+        .unwrap();
+        std::fs::write(
+            models_dir.join("daily.toml"),
+            "[strategy]\ntype = \"time_interval\"\ntime_column = \"order_date\"\n\
+             granularity = \"day\"\n\n[target]\ncatalog = \"\"\nschema = \"main\"\ntable = \"daily\"\n",
+        )
+        .unwrap();
+
+        run_with_gate(
+            &models_dir,
+            &db,
+            &state,
+            active_gate(true, 0),
+            "run-1",
+            rocky_core::state::RunStatus::Success,
+        )
+        .await;
+
+        let run = state.get_run("run-1").unwrap().expect("run recorded");
+        let codes: Vec<&str> = run
+            .model_decisions
+            .iter()
+            .map(|d| d.reason_code.as_str())
+            .collect();
+        assert_eq!(codes, ["time_interval"]);
     }
 
     /// A DuckDB adapter that claims concurrent execution and makes each
@@ -47175,6 +47378,14 @@ auto_create_schemas = true
             sql: &str,
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
             self.inner.execute_query(sql).await
+        }
+        // The baseline run reads DuckDB's marker (#2962); a wrapper without
+        // it would read none, and the one-sided marker would build.
+        async fn skip_gate_change_marker(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Option<String>> {
+            self.inner.skip_gate_change_marker(table).await
         }
         async fn describe_table(
             &self,
@@ -47893,6 +48104,7 @@ auto_create_schemas = true
         // older success (run-1) still carries a matching hash.
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000 + 120, 0).unwrap();
         let failed = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-2-failed".to_string(),
             started_at: now,
             finished_at: now,
@@ -50885,6 +51097,7 @@ auto_create_schemas = true
             "SELECT id FROM marts.orders",
             &target_by_model,
             &outputs,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         );
         assert!(
             resolved.is_none(),
@@ -50910,6 +51123,7 @@ auto_create_schemas = true
             "SELECT id FROM cat1.marts.orders",
             &target_by_model,
             &outputs,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("a fully-qualified 3-part read resolves");
         assert_eq!(resolved.len(), 1);
@@ -50942,9 +51156,13 @@ auto_create_schemas = true
         let mut outputs = std::collections::HashMap::new();
         outputs.insert("cat1.marts.orders".to_string(), "hash-cat1".to_string());
 
-        let resolved =
-            resolve_read_set_content_upstreams("SELECT id FROM orders", &target_by_model, &outputs)
-                .expect("a 1-part bare-name read resolves");
+        let resolved = resolve_read_set_content_upstreams(
+            "SELECT id FROM orders",
+            &target_by_model,
+            &outputs,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("a 1-part bare-name read resolves");
         assert_eq!(resolved.len(), 1);
         match &resolved[0] {
             rocky_core::reuse::UpstreamIdentity::Content {
@@ -50999,6 +51217,7 @@ auto_create_schemas = true
             "SELECT id FROM u WHERE name = 'x'",
             &target_by_model,
             &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("a provably-complete consumed set yields a baseline");
 
@@ -51029,7 +51248,13 @@ auto_create_schemas = true
         built.insert("cat.sch.u".to_string(), vec![ch("id", "h_id")]);
 
         assert!(
-            compute_consumer_baseline("SELECT * FROM u", &target_by_model, &built).is_none(),
+            compute_consumer_baseline(
+                "SELECT * FROM u",
+                &target_by_model,
+                &built,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
+            )
+            .is_none(),
             "an un-enumerable consumed set must yield no baseline (fail closed)"
         );
     }
@@ -51044,8 +51269,13 @@ auto_create_schemas = true
         let target_by_model = build_reuse_target_by_model([("u", &t_u)]);
         let built = std::collections::HashMap::new(); // u produced no hashes
 
-        let sigs = compute_consumer_baseline("SELECT id FROM u", &target_by_model, &built)
-            .expect("consumed set is complete even when the upstream has no hashes");
+        let sigs = compute_consumer_baseline(
+            "SELECT id FROM u",
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("consumed set is complete even when the upstream has no hashes");
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].upstream_key, "cat.sch.u");
         assert_eq!(sigs[0].consumed_column_hashes, None);
@@ -51061,8 +51291,13 @@ auto_create_schemas = true
         let mut built = std::collections::HashMap::new();
         built.insert("cat.sch.u".to_string(), vec![ch("id", "h_id")]);
 
-        let sigs =
-            compute_consumer_baseline("SELECT id, name FROM u", &target_by_model, &built).unwrap();
+        let sigs = compute_consumer_baseline(
+            "SELECT id, name FROM u",
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         assert_eq!(sigs.len(), 1);
         assert_eq!(
             sigs[0].consumed_column_hashes, None,
@@ -51091,6 +51326,7 @@ auto_create_schemas = true
                 "SELECT id FROM orders_a",
                 &target_by_model,
                 &outputs,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_none(),
             "a bare read matching only a model NAME must leave the consumer unindexed"
@@ -51101,6 +51337,7 @@ auto_create_schemas = true
                 "SELECT id FROM cat1.marts.orders",
                 &target_by_model,
                 &outputs,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_some(),
             "the 3-part read of the real target must still resolve"
@@ -51169,8 +51406,13 @@ auto_create_schemas = true
         built.insert("cat.sch_a.a".to_string(), vec![ch("id", "h_id")]);
         built.insert("cat.sch_b.orders".to_string(), vec![ch("id", "h_id")]);
 
-        let sigs = compute_consumer_baseline("SELECT id FROM orders", &target_by_model, &built)
-            .expect("consumed set is complete");
+        let sigs = compute_consumer_baseline(
+            "SELECT id FROM orders",
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("consumed set is complete");
         assert_eq!(sigs.len(), 1);
         assert_eq!(
             sigs[0].consumed_column_hashes, None,
@@ -51216,8 +51458,13 @@ auto_create_schemas = true
         built.insert("cat.sch_a.Orders".to_string(), vec![ch("id", "h_id")]);
         built.insert("cat.sch_b.orders".to_string(), vec![ch("id", "h_id")]);
 
-        let sigs = compute_consumer_baseline("SELECT id FROM orders", &target_by_model, &built)
-            .expect("consumed set is complete");
+        let sigs = compute_consumer_baseline(
+            "SELECT id FROM orders",
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .expect("consumed set is complete");
         assert_eq!(sigs.len(), 1);
         assert_eq!(
             sigs[0].consumed_column_hashes, None,
@@ -51277,8 +51524,13 @@ auto_create_schemas = true
         // The prior successful build recorded exactly the baseline the recorder
         // would produce this run — computed the SAME way (the production fn), so
         // recording and comparison provably can't drift.
-        let prior_baseline =
-            compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
+        let prior_baseline = compute_consumer_baseline(
+            &model_ir.sql,
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
             reused_from_run_id: None,
@@ -51313,6 +51565,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
             finished_at: now,
@@ -51371,6 +51624,7 @@ auto_create_schemas = true
             Some(&store),
             &target_by_model,
             &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         ) {
             ColumnSkipOutcome::Skip {
                 prior_output_column_hashes,
@@ -51404,6 +51658,7 @@ auto_create_schemas = true
                     Some(&store),
                     &target_by_model,
                     &moved,
+                    rocky_sql::dialect::ParseDialect::UNTARGETED
                 ),
                 ColumnSkipOutcome::Build
             ),
@@ -51421,6 +51676,7 @@ auto_create_schemas = true
                 Some(&store),
                 &target_by_model,
                 &built,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             ),
             ColumnSkipOutcome::Build
         ));
@@ -51439,6 +51695,7 @@ auto_create_schemas = true
                     Some(&store),
                     &target_by_model,
                     &built,
+                    rocky_sql::dialect::ParseDialect::UNTARGETED
                 ),
                 ColumnSkipOutcome::Build
             ),
@@ -51493,8 +51750,13 @@ auto_create_schemas = true
         let target_by_model = build_reuse_target_by_model([("u", &target_cfg("cat", "sch", "u"))]);
         let mut built = std::collections::HashMap::new();
         built.insert("cat.sch.u".to_string(), vec![ch("amount", "H_AMOUNT")]);
-        let prior_baseline =
-            compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
+        let prior_baseline = compute_consumer_baseline(
+            &model_ir.sql,
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
@@ -51528,6 +51790,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let base_run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-prior".to_string(),
             started_at: now,
             finished_at: now,
@@ -51591,6 +51854,7 @@ auto_create_schemas = true
             Some(&store),
             &target_by_model,
             &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         ) {
             ColumnSkipOutcome::Skip { prior_blake3, .. } => {
                 assert_eq!(
@@ -51641,8 +51905,13 @@ auto_create_schemas = true
         let target_by_model = build_reuse_target_by_model([("u", &target_cfg("cat", "sch", "u"))]);
         let mut built = std::collections::HashMap::new();
         built.insert("cat.sch.u".to_string(), vec![ch("amount", "H_AMOUNT")]);
-        let prior_baseline =
-            compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
+        let prior_baseline = compute_consumer_baseline(
+            &model_ir.sql,
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
             reused_from_run_id: None,
@@ -51718,6 +51987,7 @@ auto_create_schemas = true
                 Some(store),
                 &target_by_model,
                 &built,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
             )
         };
         match decide(&store) {
@@ -51787,10 +52057,16 @@ auto_create_schemas = true
         let target_by_model = build_reuse_target_by_model([("u", &target_cfg("cat", "sch", "u"))]);
         let mut built = std::collections::HashMap::new();
         built.insert("cat.sch.u".to_string(), vec![ch("amount", "H_AMOUNT")]);
-        let prior_baseline =
-            compute_consumer_baseline(&model_ir.sql, &target_by_model, &built).unwrap();
+        let prior_baseline = compute_consumer_baseline(
+            &model_ir.sql,
+            &target_by_model,
+            &built,
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
+        )
+        .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let run = rocky_core::state::RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
             finished_at: now,
@@ -51861,6 +52137,7 @@ auto_create_schemas = true
                 Some(store),
                 &target_by_model,
                 &built,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
             )
         };
 
@@ -52023,7 +52300,8 @@ auto_create_schemas = true
             resolve_read_set_content_upstreams(
                 "SELECT amount FROM u",
                 &target_by_model,
-                &reuse_outputs
+                &reuse_outputs,
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_some(),
             "a skipped-but-published upstream lets a downstream resolve a STRONG upstream"
@@ -52032,7 +52310,8 @@ auto_create_schemas = true
             resolve_read_set_content_upstreams(
                 "SELECT amount FROM u",
                 &target_by_model,
-                &std::collections::HashMap::new()
+                &std::collections::HashMap::new(),
+                rocky_sql::dialect::ParseDialect::UNTARGETED
             )
             .is_none(),
             "without the published hash the downstream read is unresolved (clause-3 BUILD)"
@@ -52287,8 +52566,18 @@ auto_create_schemas = true
             built_prior: &HashMap<String, Vec<ColumnHash>>,
             built_current: &HashMap<String, Vec<ColumnHash>>,
         ) -> ColumnSkipVerdict {
-            let prior = compute_consumer_baseline(d_sql, tbm, built_prior);
-            let current = compute_consumer_baseline(d_sql, tbm, built_current);
+            let prior = compute_consumer_baseline(
+                d_sql,
+                tbm,
+                built_prior,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            );
+            let current = compute_consumer_baseline(
+                d_sql,
+                tbm,
+                built_current,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            );
             decide_column_skip(&ColumnSkipInputs {
                 deterministic: true,
                 recipe_unchanged: true,
@@ -52524,7 +52813,13 @@ auto_create_schemas = true
                  JOIN cat.sch.customers c USING (cust_id)",
             ] {
                 assert!(
-                    compute_consumer_baseline(sql, &tbm, &built).is_none(),
+                    compute_consumer_baseline(
+                        sql,
+                        &tbm,
+                        &built,
+                        rocky_sql::dialect::ParseDialect::UNTARGETED
+                    )
+                    .is_none(),
                     "un-enumerable shape must yield no baseline (fail closed): {sql}"
                 );
                 assert_eq!(
@@ -52787,7 +53082,13 @@ auto_create_schemas = true
             let built_v1 = built_map(vec![("cat.sch.u", u_v1)]);
 
             // Baseline recorded at fct's last build, computed the production way.
-            let prior_baseline = compute_consumer_baseline(&d_ir.sql, &tbm, &built_v1).unwrap();
+            let prior_baseline = compute_consumer_baseline(
+                &d_ir.sql,
+                &tbm,
+                &built_v1,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            )
+            .unwrap();
             // fct's own real output hashes, propagated to downstreams on a skip.
             let fct_out = column_hashes(&[("amount", Col::I64(vec![7, 7, 7]))]).await;
 
@@ -52823,6 +53124,7 @@ auto_create_schemas = true
                 wait_for_upstream_ms: None,
             };
             let run = rocky_core::state::RunRecord {
+                model_decisions: Vec::new(),
                 run_id: "run-1".to_string(),
                 started_at: now,
                 finished_at: now,
@@ -52877,6 +53179,7 @@ auto_create_schemas = true
                 Some(&store),
                 &tbm,
                 &built_v1,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
             ) {
                 ColumnSkipOutcome::Skip {
                     prior_output_column_hashes,
@@ -52906,6 +53209,7 @@ auto_create_schemas = true
                         Some(&store),
                         &tbm,
                         &built_v2,
+                        rocky_sql::dialect::ParseDialect::UNTARGETED
                     ),
                     ColumnSkipOutcome::Build
                 ),
@@ -53106,8 +53410,13 @@ auto_create_schemas = true
             d_ir.name = Arc::from("live_d");
             let adapter = "databricks";
             let identity = crate::output::recipe_identity_internal(&d_ir, adapter);
-            let prior_baseline =
-                compute_consumer_baseline(&d_ir.sql, &tbm, &built_v1).expect("D baseline");
+            let prior_baseline = compute_consumer_baseline(
+                &d_ir.sql,
+                &tbm,
+                &built_v1,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            )
+            .expect("D baseline");
 
             let tmp = tempfile::TempDir::new().unwrap();
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
@@ -53144,6 +53453,7 @@ auto_create_schemas = true
             };
             store
                 .record_run(&rocky_core::state::RunRecord {
+                    model_decisions: Vec::new(),
                     run_id: "run-live-1".to_string(),
                     started_at: now,
                     finished_at: now,
@@ -53211,6 +53521,7 @@ auto_create_schemas = true
                         Some(&store),
                         &tbm,
                         &built_v2,
+                        rocky_sql::dialect::ParseDialect::UNTARGETED
                     ),
                     ColumnSkipOutcome::Build
                 ),
@@ -53238,6 +53549,7 @@ auto_create_schemas = true
                         Some(&store),
                         &tbm,
                         &built_v3,
+                        rocky_sql::dialect::ParseDialect::UNTARGETED
                     ),
                     ColumnSkipOutcome::Skip { .. }
                 ),

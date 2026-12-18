@@ -46,6 +46,10 @@ required-features = ["test-support"]
 name = "watermark_time_zone_wiremock"
 required-features = ["test-support"]
 
+[[test]]
+name = "result_chunks_wiremock"
+required-features = ["test-support"]
+
 [dev-dependencies]
 rocky-core = { path = "../rocky-core" }
 # `test-support` exposes `MetadataColumn::new_unchecked`, which this crate's

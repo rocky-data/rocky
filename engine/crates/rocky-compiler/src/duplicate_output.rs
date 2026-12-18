@@ -30,11 +30,11 @@
 //!   warehouses is checked under each rule. "Ignoring case" folds ASCII
 //!   letters only; a non-ASCII letter compares exactly.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::HashMap;
 
 use rocky_core::models::{Model, StrategyConfig};
 use sqlparser::ast::{Expr, Ident, Query, SelectItem, SetExpr, Statement};
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E061, W002};
 use crate::operand_check::{OperandDialect, OperandTarget};
@@ -154,7 +154,11 @@ impl NameFold {
 /// a strategy that writes into the existing table, `W002` otherwise. Names
 /// match by the rules of each warehouse in `target`.
 pub fn check_duplicate_output_names(model: &Model, target: &OperandTarget) -> Vec<Diagnostic> {
-    let repeated = repeated_output_names(&model.sql, &NameFold::for_target(target));
+    let repeated = repeated_output_names(
+        &model.sql,
+        &NameFold::for_target(target),
+        target.parse_dialect(),
+    );
     if repeated.is_empty() {
         return Vec::new();
     }
@@ -196,14 +200,22 @@ pub fn check_duplicate_output_names(model: &Model, target: &OperandTarget) -> Ve
 /// often each appears, matched by the rules of each warehouse in `target`.
 /// The contract check reads these (`E062`, #2613).
 pub(crate) fn repeated_names_for(model: &Model, target: &OperandTarget) -> Vec<(String, usize)> {
-    repeated_output_names(&model.sql, &NameFold::for_target(target))
+    repeated_output_names(
+        &model.sql,
+        &NameFold::for_target(target),
+        target.parse_dialect(),
+    )
 }
 
 /// The provable output names the outermost projection repeats under any of
 /// `folds`, with how often each appears, in projection order. Unparsable SQL
 /// repeats nothing.
-fn repeated_output_names(sql: &str, folds: &[NameFold]) -> Vec<(String, usize)> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+fn repeated_output_names(
+    sql: &str,
+    folds: &[NameFold],
+    dialect: ParseDialect,
+) -> Vec<(String, usize)> {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -292,12 +304,20 @@ mod tests {
 
     /// Repeats with no known target dialect.
     fn repeated(sql: &str) -> Vec<(String, usize)> {
-        repeated_output_names(sql, &NameFold::for_target(&OperandTarget::Unconfigured))
+        repeated_output_names(
+            sql,
+            &NameFold::for_target(&OperandTarget::Unconfigured),
+            ParseDialect::UNTARGETED,
+        )
     }
 
     /// Repeats for a model that runs on `dialect`.
     fn repeated_on(dialect: OperandDialect, sql: &str) -> Vec<(String, usize)> {
-        repeated_output_names(sql, &NameFold::for_target(&Some(dialect).into()))
+        repeated_output_names(
+            sql,
+            &NameFold::for_target(&Some(dialect).into()),
+            ParseDialect::UNTARGETED,
+        )
     }
 
     #[test]
@@ -447,7 +467,11 @@ mod tests {
             unruled: Vec::new(),
         };
         assert_eq!(
-            repeated_output_names(r#"SELECT "id", ID FROM t"#, &NameFold::for_target(&target)),
+            repeated_output_names(
+                r#"SELECT "id", ID FROM t"#,
+                &NameFold::for_target(&target),
+                ParseDialect::UNTARGETED
+            ),
             [("id".to_string(), 2)]
         );
     }

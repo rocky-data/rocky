@@ -22,7 +22,8 @@ use sqlparser::ast::{
     VisitMut, VisitorMut,
 };
 use sqlparser::dialect::RedshiftSqlDialect;
-use sqlparser::parser::Parser;
+
+use crate::dialect::parse_verbatim_with;
 
 /// Replace every bare reference to a parameter in `body` with its positional
 /// placeholder (`params[0]` → `$1`, …).
@@ -38,7 +39,7 @@ use sqlparser::parser::Parser;
 /// positional spelling.
 pub fn positional_params(body: &str, params: &[&str]) -> Result<String, String> {
     let sql = format!("SELECT {body}\n");
-    let mut statements = Parser::parse_sql(&RedshiftSqlDialect {}, &sql)
+    let mut statements = parse_verbatim_with(&RedshiftSqlDialect {}, &sql)
         .map_err(|e| format!("the body does not parse as one SQL expression: {e}"))?;
     let expr = match statements.as_mut_slice() {
         [Statement::Query(query)] => match query.body.as_mut() {
@@ -227,5 +228,14 @@ mod tests {
         assert!(positional_params("1, 2", &[]).is_err());
         assert!(positional_params("x AS y", &["x"]).is_err());
         assert!(positional_params("1 FROM t", &[]).is_err());
+    }
+
+    /// #3017: the re-rendered body is the SQL of the created function.
+    #[test]
+    fn a_body_keeps_doubled_quotes() {
+        assert_eq!(
+            positional_params("x || 'a''''b'", &["x"]).unwrap(),
+            "$1 || 'a''''b'"
+        );
     }
 }

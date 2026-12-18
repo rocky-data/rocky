@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::compile::{CompilerConfig, compile_preloaded_models, default_type_mapper};
+use crate::operand_check::TargetDialects;
 use rocky_core::models::{Model, ModelConfig, StrategyConfig, TargetConfig};
 
 const SEED: &str = "
@@ -131,6 +132,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
+            &TargetDialects::default(),
         )
     }
 }
@@ -146,6 +148,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
+            &TargetDialects::default(),
         )
     }
 }
@@ -338,7 +341,10 @@ fn what_duckdb_binds_is_not_reported() {
         );
         // Rocky's parser does not take a few of these (`SELECT * RENAME`).
         // The check skips such a model, so it proves nothing here.
-        if Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &sql).is_err() {
+        if rocky_sql::dialect::ParseDialect::UNTARGETED
+            .parse(&sql)
+            .is_err()
+        {
             unparsed.push(sql.clone());
         }
         let found = Setup::new(&sql).run_uncompiled();
@@ -577,6 +583,7 @@ fn a_function_the_project_declares_is_not_judged() {
             &setup.seeds,
             &|_| setup.target.clone(),
             None,
+            &TargetDialects::default(),
         ))
     };
     assert_eq!(judged(&FunctionRegistry::default()), ["E069"]);
@@ -619,6 +626,7 @@ fn names_that_differ_only_by_case_are_not_judged() {
             &SeedFunctions::default(),
             &|_| OperandTarget::from(Some(OperandDialect::DuckDb)),
             None,
+            &TargetDialects::default(),
         );
         assert_eq!(!found.is_empty(), judged, "{typed:?}");
     }
@@ -859,6 +867,7 @@ fn no_generated_query_duckdb_binds_is_refused() {
                             &seeds,
                             &|_| target.clone(),
                             None,
+                            &TargetDialects::default(),
                         );
                         // Only a report costs a DuckDB call; the accepted
                         // ones cannot be false refusals.

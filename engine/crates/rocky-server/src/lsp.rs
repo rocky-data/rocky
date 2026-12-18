@@ -17,9 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rocky_sql::dialect::ParseDialect;
 use salsa::Setter;
 use sqlparser::ast::{self, SetExpr, Statement};
-use sqlparser::parser::Parser;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -1687,8 +1689,11 @@ impl RockyLsp {
             SQL_FUNCTIONS.iter().map(|(name, _)| *name).collect();
 
         let mut tokens: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_semantic_tokens_from_query(
@@ -2162,22 +2167,16 @@ impl LanguageServer for RockyLsp {
                 }
                 items
             }
-            CompletionContext::ColumnReference(ref model_name) => {
-                let mut items = Vec::new();
-                if let Some(result) = compile_result
-                    && let Some(schema) = result.semantic_graph.model_schema(model_name)
-                {
-                    for col in &schema.columns {
-                        items.push(CompletionItem {
-                            label: col.name.clone(),
-                            kind: Some(CompletionItemKind::FIELD),
-                            detail: Some(format!("column from {model_name}")),
-                            ..Default::default()
-                        });
-                    }
+            CompletionContext::ColumnReference(ref qualifier) => match compile_result {
+                Some(result) => {
+                    let reader = Url::parse(&uri)
+                        .ok()
+                        .and_then(|url| self.model_for_uri(result, &url))
+                        .map(|m| m.config.name.as_str());
+                    column_reference_items(result, reader, qualifier)
                 }
-                items
-            }
+                None => Vec::new(),
+            },
             CompletionContext::Function => SQL_FUNCTIONS
                 .iter()
                 .map(|(name, doc)| CompletionItem {
@@ -2398,9 +2397,12 @@ impl LanguageServer for RockyLsp {
                     }));
                 }
 
-                // Also check upstream model columns (for qualified refs like model.col)
-                if let Some(schema) = result.semantic_graph.model_schema(model_name) {
-                    for upstream_name in &schema.upstream {
+                // Also check the columns of the upstream models the SQL reads
+                // (for qualified refs like model.col). A model the reader lists
+                // but whose name its read reaches another table is skipped
+                // (#2695).
+                {
+                    for upstream_name in result.semantic_graph.read_upstream(model_name) {
                         if let Some(up_cols) = result.type_check.typed_models.get(upstream_name)
                             && let Some(col) = up_cols.iter().find(|c| c.name == *w)
                         {
@@ -2486,8 +2488,13 @@ impl LanguageServer for RockyLsp {
 
             // Find the deepest source (leaf of the lineage trace)
             if let Some(source_edge) = edges.last() {
-                let source_model_name = &source_edge.source.model;
-                if let Some(source_model) = result.project.model(source_model_name) {
+                // The model the read reaches, not the one its spelling names
+                // (#2695): a source table ends the trace.
+                if let Some(source_model) = result
+                    .semantic_graph
+                    .edge_source_model(source_edge)
+                    .and_then(|name| result.project.model(name))
+                {
                     let target_path = std::path::Path::new(&source_model.file_path);
                     if let Ok(target_uri) = Url::from_file_path(target_path) {
                         // Try to find the column's position in the source model's SQL
@@ -2504,9 +2511,10 @@ impl LanguageServer for RockyLsp {
                 }
             }
 
-            // 3. Fallback: if the column exists in an upstream model, go there
-            if let Some(schema) = result.semantic_graph.model_schema(model_name) {
-                for upstream_name in &schema.upstream {
+            // 3. Fallback: if the column exists in an upstream model the SQL
+            //    reads, go there
+            {
+                for upstream_name in result.semantic_graph.read_upstream(model_name) {
                     if let Some(up_cols) = result.type_check.typed_models.get(upstream_name)
                         && up_cols.iter().any(|c| c.name == word)
                         && let Some(upstream_model) = result.project.model(upstream_name)
@@ -2778,7 +2786,13 @@ impl LanguageServer for RockyLsp {
             }
         } else {
             // For .sql files, extract CTEs as symbols with actual positions
-            let ctes = extract_cte_info(&model.sql);
+            let ctes = extract_cte_info(
+                &model.sql,
+                result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
+            );
             for cte in &ctes {
                 let cte_range = Range::new(
                     Position::new(cte.line.saturating_sub(1) as u32, cte.col as u32),
@@ -2971,12 +2985,15 @@ impl LanguageServer for RockyLsp {
                         continue;
                     };
                     let code_str = code.unwrap();
-                    if let Some((edit, title)) = build_contract_quickfix(
-                        code_str,
-                        &diag.message,
-                        model,
-                        &result.type_check.typed_models,
-                    ) {
+                    // Edits land in the editor's buffer, which `model.sql`
+                    // is only a processed copy of.
+                    let Some(document) = self.documents.read().await.get(&uri.to_string()).cloned()
+                    else {
+                        continue;
+                    };
+                    if let Some((edit, title)) =
+                        build_contract_quickfix(code_str, &diag.message, model, &document, result)
+                    {
                         let mut changes = HashMap::new();
                         changes.insert(uri.clone(), vec![edit]);
                         actions.push(CodeActionOrCommand::CodeAction(CodeAction {
@@ -2989,9 +3006,14 @@ impl LanguageServer for RockyLsp {
                             }),
                             ..Default::default()
                         }));
-                    } else if let Some(action) =
-                        build_ai_contract_action(code_str, &diag.message, model, uri, diag)
-                    {
+                    } else if let Some(action) = build_ai_contract_action(
+                        code_str,
+                        &diag.message,
+                        model,
+                        &document,
+                        uri,
+                        diag,
+                    ) {
                         // AI fallback — `edit` is left `None` and computed in
                         // `code_action_resolve` so the LLM call doesn't block
                         // the synchronous `textDocument/codeAction` response.
@@ -3194,6 +3216,21 @@ impl LanguageServer for RockyLsp {
                 // The prompt carries the model's upstream schemas: a project
                 // model has its pipeline's region, any other table the
                 // regions of the replication, snapshot or load that writes it.
+                // The prompt shows only the declared upstreams the SQL may
+                // read: one whose name the SQL reads as another table would
+                // show the AI the wrong schema (#2695). Residency still
+                // covers every declared upstream.
+                let prompt_upstreams: Vec<String> = resolved_data
+                    .upstream_models
+                    .iter()
+                    .filter(|name| {
+                        lock.as_ref().is_none_or(|r| {
+                            r.semantic_graph
+                                .may_read_model(&resolved_data.model_name, name)
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 let (up_models, up_tables): (Vec<&str>, Vec<&str>) = resolved_data
                     .upstream_models
                     .iter()
@@ -3217,6 +3254,10 @@ impl LanguageServer for RockyLsp {
                 let usage = self
                     .ai_usage_recorder("lsp_ai_contract_fix", Some(&resolved_data.model_name))
                     .await;
+                let resolved_data = AiContractActionData {
+                    upstream_models: prompt_upstreams,
+                    ..resolved_data
+                };
                 let outcome = resolve_ai_contract_action(
                     &resolved_data,
                     &typed_models,
@@ -3340,8 +3381,11 @@ impl LanguageServer for RockyLsp {
         let mut hints = Vec::new();
 
         // Parse the SQL to find SELECT column expression positions
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        if let Ok(stmts) = Parser::parse_sql(&dialect, &model.sql) {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        if let Ok(stmts) = dialect.parse(&model.sql) {
             for stmt in &stmts {
                 if let Statement::Query(query) = stmt {
                     collect_inlay_hints_from_select(query, typed_cols, &mut hints);
@@ -3473,6 +3517,55 @@ impl LanguageServer for RockyLsp {
     }
 }
 
+/// The columns to offer after `qualifier.` in `reader`'s file (#2695). In a
+/// model's file `qualifier` is a read of that model: the columns are those of
+/// what the read reaches, not of the model its spelling names. `FROM orders`,
+/// when model `orders` writes `orders_v2`, reads the table `orders`, so its
+/// columns come from that table's cached schema. Outside a model's file the
+/// qualifier is looked up by name.
+fn column_reference_items(
+    result: &CompileResult,
+    reader: Option<&str>,
+    qualifier: &str,
+) -> Vec<CompletionItem> {
+    let graph = &result.semantic_graph;
+    let reached = match reader {
+        Some(reader) => graph.read_model(reader, qualifier),
+        None => graph
+            .models
+            .get_key_value(qualifier)
+            .map(|(name, _)| name.as_str()),
+    };
+    let field = |name: &str, detail: String| CompletionItem {
+        label: name.to_string(),
+        kind: Some(CompletionItemKind::FIELD),
+        detail: Some(detail),
+        ..Default::default()
+    };
+    match reached {
+        Some(model) => graph
+            .model_schema(model)
+            .map(|schema| {
+                schema
+                    .columns
+                    .iter()
+                    .map(|col| field(&col.name, format!("column from {model}")))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => result
+            .type_check
+            .shadowed_sources
+            .get(qualifier)
+            .map(|cols| {
+                cols.iter()
+                    .map(|col| field(&col.name, format!("column from table {qualifier}")))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 // ── Completion context ──────────────────────────────────────────────────────
 
 enum CompletionContext {
@@ -3552,9 +3645,8 @@ struct CteInfo {
 }
 
 /// Extract CTE names and positions from SQL.
-fn extract_cte_info(sql: &str) -> Vec<CteInfo> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = match Parser::parse_sql(&dialect, sql) {
+fn extract_cte_info(sql: &str, dialect: rocky_sql::dialect::ParseDialect) -> Vec<CteInfo> {
+    let stmts = match dialect.parse(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -3857,7 +3949,11 @@ fn find_compiler_diagnostic<'a>(
 /// Build a deterministic quick-fix `TextEdit` for a contract diagnostic
 /// (`E010` required-column-missing or `E013` protected-column-removed).
 ///
-/// Returns `None` when the fix would not actually clear the diagnostic:
+/// The edit's position is in `document`, the editor's text of the model file.
+///
+/// Returns `None` when the fix cannot be placed or would not clear the
+/// diagnostic:
+/// - `document` does not hold `model.sql` verbatim (see [`authored_sql_start`]).
 /// - `.rocky` DSL files (separate auto-fix path).
 /// - Multi-statement SQL or non-`SELECT` top-level statement.
 /// - `SELECT *` / wildcard projection (would need expansion first).
@@ -3869,7 +3965,8 @@ pub(crate) fn build_contract_quickfix(
     code: &str,
     message: &str,
     model: &rocky_core::models::Model,
-    typed_models: &indexmap::IndexMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    document: &str,
+    result: &CompileResult,
 ) -> Option<(TextEdit, String)> {
     // 1. `.rocky` DSL files use a different syntax — skip.
     // `extension()`, not `ends_with`: on a `Path` the latter compares whole
@@ -3900,32 +3997,36 @@ pub(crate) fn build_contract_quickfix(
     // 3. Structural validation: at least one direct upstream must expose the
     //    column under its typed schema. Otherwise the fix would just trade
     //    E010/E013 for a fresh resolution error.
-    let upstream_has_column =
-        model
-            .config
-            .depends_on
-            .iter()
-            .any(|dep| match typed_models.get(dep) {
-                Some(cols) => cols.iter().any(|c| c.name == column),
-                None => false,
-            });
+    //    A declared upstream whose name the SQL reads as another table does
+    //    not count (#2695).
+    let upstream_has_column = model
+        .config
+        .depends_on
+        .iter()
+        .filter(|dep| {
+            result
+                .semantic_graph
+                .may_read_model(&model.config.name, dep)
+        })
+        .any(|dep| match result.type_check.typed_models.get(dep) {
+            Some(cols) => cols.iter().any(|c| c.name == column),
+            None => false,
+        });
     if !upstream_has_column {
         return None;
     }
 
     // 4. Parse the model SQL and locate a single top-level SELECT with a
     //    non-wildcard projection.
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = Parser::parse_sql(&dialect, &model.sql).ok()?;
-    if stmts.len() != 1 {
-        return None;
-    }
-    let Statement::Query(query) = &stmts[0] else {
-        return None;
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let dialect = result
+        .project
+        .target_dialects
+        .parse_dialect(&model.config.name);
+    let stmts = dialect.parse(&model.sql).ok()?;
+    let [statement] = stmts.as_slice() else {
         return None;
     };
+    let select = top_level_select(statement)?;
     if select.projection.is_empty() {
         return None;
     }
@@ -3938,22 +4039,128 @@ pub(crate) fn build_contract_quickfix(
         return None;
     }
 
-    // 5. Compute the insert position from the end of the last projection
-    //    item's span. Spans are 1-based; LSP `Position` is 0-based.
-    use sqlparser::ast::Spanned;
-    let last_span = select.projection.last()?.span();
-    if last_span.end.line == 0 {
+    // 5. Insert right after the last token of the projection.
+    let offset = projection_end(&model.sql, dialect)?;
+    let position = position_at(document, authored_sql_start(document, &model.sql)? + offset)?;
+    let new_text = format!(", {column}");
+
+    // 6. Offer the edit only if the result reads as the same query with one
+    //    more projection item.
+    let mut edited = model.sql.clone();
+    edited.insert_str(offset, &new_text);
+    let mut edited_stmts = dialect.parse(&edited).ok()?;
+    let [Statement::Query(edited_query)] = edited_stmts.as_mut_slice() else {
+        return None;
+    };
+    let SetExpr::Select(edited_select) = edited_query.body.as_mut() else {
+        return None;
+    };
+    let added = edited_select.projection.pop()?;
+    let is_column = matches!(
+        &added,
+        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ident)) if ident.value == column
+    );
+    if !is_column || edited_stmts.first() != Some(statement) {
         return None;
     }
-    let position = Position::new((last_span.end.line - 1) as u32, last_span.end.column as u32);
 
     Some((
         TextEdit {
             range: Range::new(position, position),
-            new_text: format!(", {column}"),
+            new_text,
         },
         title,
     ))
+}
+
+fn top_level_select(statement: &Statement) -> Option<&ast::Select> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        _ => None,
+    }
+}
+
+/// The byte offset in `document` where the compiled `sql` begins, when the
+/// document holds it verbatim: trimmed, or as the body under `---toml`
+/// frontmatter.
+///
+/// `None` when the two texts differ otherwise (a substituted `@var()`, an
+/// inlined ephemeral model, an unsaved change). A position in `sql` then has
+/// no known place in `document`.
+fn authored_sql_start(document: &str, sql: &str) -> Option<usize> {
+    let whole = document.trim();
+    let body = if whole == sql {
+        whole
+    } else {
+        rocky_core::models::split_frontmatter(document)?.1
+    };
+    // `body` is a slice of `document`.
+    (body == sql).then(|| body.as_ptr() as usize - document.as_ptr() as usize)
+}
+
+/// The LSP position of byte `offset` in `text`.
+fn position_at(text: &str, offset: usize) -> Option<Position> {
+    let before = text.get(..offset)?;
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let units = before[line_start..].encode_utf16().count();
+    Some(Position::new(
+        u32::try_from(line).ok()?,
+        u32::try_from(units).ok()?,
+    ))
+}
+
+/// The byte offset into `sql` just past the last token of its top-level
+/// SELECT list. A comment after that token is not part of the list.
+///
+/// Read from the tokens, because `sqlparser`'s expression spans often stop
+/// short: `COUNT(*)` ends at `COUNT`, `a::INT` at `a`.
+fn projection_end(sql: &str, dialect: ParseDialect) -> Option<usize> {
+    let tokens = dialect.tokenize(sql).ok()?;
+    let mut depth = 0usize;
+    let mut in_select = false;
+    let mut last: Option<&TokenWithSpan> = None;
+    for token in &tokens {
+        let keyword = match &token.token {
+            Token::Whitespace(_) | Token::EOF => continue,
+            Token::Word(word) => word.keyword,
+            _ => Keyword::NoKeyword,
+        };
+        match token.token {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if !in_select {
+            in_select = depth == 0 && keyword == Keyword::SELECT;
+            continue;
+        }
+        // `a IS DISTINCT FROM b` has a FROM that does not end the list.
+        let after_distinct = matches!(
+            last.map(|t| &t.token),
+            Some(Token::Word(word)) if word.keyword == Keyword::DISTINCT
+        );
+        let ends_list = depth == 0
+            && (token.token == Token::SemiColon
+                || keyword == Keyword::INTO
+                || (keyword == Keyword::FROM && !after_distinct));
+        if ends_list {
+            break;
+        }
+        last = Some(token);
+    }
+
+    // Token spans are 1-based and count `char`s.
+    let end = last?.span.end;
+    let line = usize::try_from(end.line.checked_sub(1)?).ok()?;
+    let chars = usize::try_from(end.column.checked_sub(1)?).ok()?;
+    let mut lines = sql.split_inclusive('\n');
+    let line_start: usize = lines.by_ref().take(line).map(str::len).sum();
+    let bytes: usize = lines.next()?.chars().take(chars).map(char::len_utf8).sum();
+    Some(line_start + bytes)
 }
 
 // ── AI fallback action payloads ────────────────────────────────────────────
@@ -4032,7 +4239,10 @@ pub(crate) enum AiResolveOutcome {
 /// pure-data; the LLM call lives in [`resolve_ai_contract_action`] and is
 /// fired only when the user selects the action.
 ///
-/// Returns `None` for `.rocky` DSL files (separate auto-fix path) and when
+/// Returns `None` for `.rocky` DSL files (separate auto-fix path), when
+/// `document` does not begin with `model.sql` (the fix replaces that span with
+/// a rewrite of `model.sql`, which would destroy frontmatter or `@var()`), and
+/// when
 /// the diagnostic message doesn't parse as an E010 / E013 message — those
 /// are bugs in the compiler diagnostic emitter rather than fixable
 /// at-the-edge by an LLM.
@@ -4040,6 +4250,7 @@ pub(crate) fn build_ai_contract_action(
     code: &str,
     message: &str,
     model: &rocky_core::models::Model,
+    document: &str,
     uri: &tower_lsp::lsp_types::Url,
     diag: &Diagnostic,
 ) -> Option<CodeAction> {
@@ -4048,6 +4259,9 @@ pub(crate) fn build_ai_contract_action(
     // `downstream.rocky` and this skip would silently stop firing
     // (#1730). It was a substring check while `file_path` was a String.
     if model.file_path.extension().is_some_and(|e| e == "rocky") {
+        return None;
+    }
+    if authored_sql_start(document, &model.sql) != Some(0) {
         return None;
     }
 
@@ -9098,6 +9312,80 @@ adapter = "db"
         assert_eq!(uri_extension("file:///no-extension"), "");
     }
 
+    /// #2695: model `orders` writes `orders_v2` from `raw.ord_src`; the
+    /// warehouse also has a source table `orders`. `src_reader` reads
+    /// `orders` (the source) and declares the model; `model_reader` reads
+    /// `orders_v2` (the model).
+    fn compile_orders_beside_a_source(dir: &std::path::Path) -> CompileResult {
+        let write = |name: &str, table: &str, sql: &str, extra: &str| {
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{extra}\n[target]\ncatalog = \"warehouse\"\n\
+                     schema = \"main\"\ntable = \"{table}\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("{name}.sql")), sql).unwrap();
+        };
+        write(
+            "orders",
+            "orders_v2",
+            "SELECT CAST(id AS VARCHAR) AS id FROM raw.ord_src",
+            "",
+        );
+        write(
+            "src_reader",
+            "src_reader",
+            "SELECT id FROM orders",
+            "depends_on = [\"orders\"]",
+        );
+        write(
+            "model_reader",
+            "model_reader",
+            "SELECT id FROM orders_v2",
+            "",
+        );
+        rocky_compiler::compile::compile(&CompilerConfig {
+            models_dir: dir.to_path_buf(),
+            source_schemas: std::collections::HashMap::from([(
+                "orders".to_string(),
+                vec![rocky_compiler::types::TypedColumn {
+                    name: "source_id".to_string(),
+                    data_type: rocky_compiler::types::RockyType::Int64,
+                    nullable: false,
+                }],
+            )]),
+            ..Default::default()
+        })
+        .expect("compile")
+    }
+
+    /// #2695: `orders.` in `src_reader` completes the source table's columns,
+    /// not model `orders`'s; `orders_v2.` in `model_reader` completes the
+    /// model's. Outside a model's file the name is looked up as before.
+    #[test]
+    fn a_qualified_column_completion_offers_what_the_read_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = compile_orders_beside_a_source(dir.path());
+        let items = |reader: Option<&str>, qualifier: &str| -> Vec<(String, String)> {
+            column_reference_items(&result, reader, qualifier)
+                .into_iter()
+                .map(|i| (i.label, i.detail.unwrap_or_default()))
+                .collect()
+        };
+        let pair = |label: &str, detail: &str| vec![(label.to_string(), detail.to_string())];
+        assert_eq!(
+            items(Some("src_reader"), "orders"),
+            pair("source_id", "column from table orders")
+        );
+        assert_eq!(
+            items(Some("model_reader"), "orders_v2"),
+            pair("id", "column from orders")
+        );
+        assert_eq!(items(None, "orders"), pair("id", "column from orders"));
+    }
+
     // ── Completion: pipeline step keywords (#1800) ───────────────────────
 
     /// Every entry in `ROCKY_STEP_KEYWORDS` must have its own detail, not
@@ -9565,27 +9853,158 @@ adapter = "db"
 
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models)
-                .expect("E010 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix("E010", &msg, model, &model.sql, &result)
+            .expect("E010 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Add required column 'email' to projection");
         // `SELECT id, name FROM upstream` — projection ends at column 14 (1-based)
         // on line 1. Convert to 0-based for the LSP `Position`.
         assert_eq!(edit.range.start, edit.range.end, "edit must be zero-width");
-        assert_eq!(edit.range.start.line, 0);
-        // Projection ends right after `name`; we don't pin the exact column to
-        // avoid tying the test to sqlparser's whitespace handling — just check
-        // the inserted text would land between `name` and ` FROM`.
-        let line = "SELECT id, name FROM upstream";
-        let insert_at = edit.range.start.character as usize;
-        assert!(insert_at <= line.len(), "insert position within line");
-        let prefix = &line[..insert_at];
-        assert!(
-            prefix.trim_end().ends_with("name"),
-            "edit should append after the last projection item, got prefix `{prefix}`"
+        assert_eq!(
+            apply_edit("SELECT id, name FROM upstream", &edit),
+            "SELECT id, name, email FROM upstream"
         );
+    }
+
+    /// Apply a zero-width edit the way an LSP client does: `character` counts
+    /// UTF-16 units.
+    fn apply_edit(text: &str, edit: &TextEdit) -> String {
+        let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+        let line = &mut lines[edit.range.start.line as usize];
+        let mut units = 0;
+        let offset = line
+            .char_indices()
+            .find(|(_, c)| {
+                let here = units >= edit.range.start.character;
+                units += c.len_utf16() as u32;
+                here
+            })
+            .map_or(line.len(), |(i, _)| i);
+        line.insert_str(offset, &edit.new_text);
+        lines.join("\n")
+    }
+
+    /// The column goes after the whole last item, whatever its shape, and
+    /// `|` marks that place.
+    #[test]
+    fn test_contract_quickfix_inserts_after_the_whole_last_item() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for marked in [
+            "SELECT id, name AS n| FROM upstream",
+            "SELECT id, COUNT(*)| FROM upstream",
+            "SELECT id, COUNT(*) OVER (PARTITION BY id)| FROM upstream",
+            "SELECT CAST(id AS INT)| FROM upstream",
+            "SELECT id::INT| FROM upstream",
+            "SELECT id IS NULL| FROM upstream",
+            "SELECT id IN (1, 2)| FROM upstream",
+            "SELECT TRIM(name)| FROM upstream",
+            "SELECT (id + 1)| FROM upstream",
+            "SELECT id IS DISTINCT FROM 1| FROM upstream",
+            "SELECT id,\n    name|\nFROM upstream",
+            "SELECT id, name| -- keep\nFROM upstream",
+            "SELECT id, name| /* FROM */ FROM upstream",
+            "SELECT id, 'é😀'| FROM upstream",
+            "WITH c AS (SELECT id FROM upstream) SELECT id| FROM c",
+            "SELECT id|",
+        ] {
+            model.sql = marked.replace('|', "");
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &model.sql, &result)
+                .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
+            assert_eq!(
+                apply_edit(&model.sql, &edit),
+                marked.replace('|', ", email")
+            );
+        }
+    }
+
+    /// The edit is placed in the editor's text, which the loader trims and
+    /// strips of frontmatter to get `model.sql` (#3014). `|` marks the place.
+    #[test]
+    fn test_contract_quickfix_position_is_in_the_open_document() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for marked in [
+            "\n\n  SELECT id, name| FROM upstream\n",
+            "\r\n\r\nSELECT id,\r\n    name|\r\nFROM upstream\r\n",
+            "---toml\nname = \"downstream\"\n---\nSELECT id, name| FROM upstream\n",
+            "\n---toml\nname = \"é😀\"\n---\n\nSELECT id,\n    name|\nFROM upstream",
+            "---toml\nname = \"downstream\"\n--- SELECT 'é😀' AS x, name| FROM upstream",
+        ] {
+            let document = marked.replace('|', "");
+            model.sql = match rocky_core::models::split_frontmatter(&document) {
+                Some((_, sql)) => sql.to_string(),
+                None => document.trim().to_string(),
+            };
+            let (edit, _) = build_contract_quickfix("E010", &msg, &model, &document, &result)
+                .unwrap_or_else(|| panic!("no quick-fix for `{marked}`"));
+            assert_eq!(apply_edit(&document, &edit), marked.replace('|', ", email"));
+        }
+    }
+
+    /// Where the compiled SQL is not the text in the editor, there is no place
+    /// to put the edit, and no AI rewrite of the compiled text either.
+    #[test]
+    fn test_contract_fixes_skipped_when_document_differs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+        model.sql = "SELECT id, 'eu' AS region FROM upstream".to_string();
+        let uri = Url::from_file_path(&model.file_path).unwrap();
+        let diag = Diagnostic::default();
+
+        // A substituted `@var()`, and a change not yet compiled.
+        for document in [
+            "SELECT id, @var(region, 'eu') AS region FROM upstream",
+            "SELECT id, 'eu' AS region, name FROM upstream",
+        ] {
+            assert!(
+                build_contract_quickfix("E010", &msg, &model, document, &result).is_none(),
+                "{document}"
+            );
+            assert!(
+                build_ai_contract_action("E010", &msg, &model, document, &uri, &diag).is_none(),
+                "{document}"
+            );
+        }
+
+        // The AI rewrite starts at the top of the file, so it also needs the
+        // SQL to start there.
+        for document in [
+            "\nSELECT id, 'eu' AS region FROM upstream",
+            "---toml\nname = \"downstream\"\n---\nSELECT id, 'eu' AS region FROM upstream",
+        ] {
+            assert!(
+                build_ai_contract_action("E010", &msg, &model, document, &uri, &diag).is_none(),
+                "{document}"
+            );
+        }
+    }
+
+    /// The end of the token list is not always the end of the projection. The
+    /// re-parse of the edited SQL is what refuses these.
+    #[test]
+    fn test_contract_quickfix_skipped_when_the_edit_reads_differently() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        let msg = diag_message(&result, "E010");
+        let mut model = result.project.model("downstream").unwrap().clone();
+
+        for sql in ["SELECT 1 AS id WHERE true", "SELECT 1 AS id ORDER BY id"] {
+            model.sql = sql.to_string();
+            assert!(
+                build_contract_quickfix("E010", &msg, &model, sql, &result).is_none(),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -9595,12 +10014,43 @@ adapter = "db"
 
         let msg = diag_message(&result, "E013");
         let model = result.project.model("downstream").unwrap();
-        let (edit, title) =
-            build_contract_quickfix("E013", &msg, model, &result.type_check.typed_models)
-                .expect("E013 should produce a quick-fix when the column lives upstream");
+        let (edit, title) = build_contract_quickfix("E013", &msg, model, &model.sql, &result)
+            .expect("E013 should produce a quick-fix when the column lives upstream");
 
         assert_eq!(edit.new_text, ", email");
         assert_eq!(title, "Restore protected column 'email'");
+    }
+
+    /// #2693: DuckDB nests comments, so `, name -- */` is a comment there and
+    /// the projection ends at `id`. Read flat, the fix lands inside it and adds
+    /// no column. Mutation that must turn this red: parse with
+    /// `ParseDialect::UNTARGETED` in `build_contract_quickfix`.
+    #[test]
+    fn test_contract_quickfix_reads_comments_as_the_target_does() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_, downstream) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
+        std::fs::write(
+            &downstream,
+            "SELECT id /* /* */, name -- */\n FROM upstream\n",
+        )
+        .unwrap();
+        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: downstream.parent().unwrap().to_path_buf(),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let msg = diag_message(&result, "E010");
+        let model = result.project.model("downstream").unwrap();
+        let (edit, _) = build_contract_quickfix("E010", &msg, model, &model.sql, &result).unwrap();
+        let before_the_comment = Position::new(0, "SELECT id ".len() as u32);
+        assert!(
+            edit.range.start <= before_the_comment,
+            "the edit must land before the comment: {:?}",
+            edit.range.start
+        );
     }
 
     #[test]
@@ -9612,27 +10062,17 @@ adapter = "db"
         let msg = diag_message(&result, "E010");
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", &msg, model, &result.type_check.typed_models,)
-                .is_none(),
+            build_contract_quickfix("E010", &msg, model, &model.sql, &result).is_none(),
             "must not offer a fix when the column does not exist upstream"
         );
     }
 
     #[test]
     fn test_contract_quickfix_skipped_on_rocky_dsl_file() {
-        // The helper short-circuits on extension before touching anything else,
-        // so this test doesn't need a compile pipeline — we synthesise the
-        // smallest `Model` shape that flips the file-path check.
-        let mut typed_models: IndexMap<String, Vec<rocky_compiler::types::TypedColumn>> =
-            IndexMap::new();
-        typed_models.insert(
-            "upstream".into(),
-            vec![rocky_compiler::types::TypedColumn {
-                name: "email".into(),
-                data_type: rocky_compiler::types::RockyType::String,
-                nullable: true,
-            }],
-        );
+        // The fixture's `upstream` exposes `email`, so only the file extension
+        // can stop the fix.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
 
         let model = rocky_core::models::Model {
             drop_existing_kind: None,
@@ -9668,7 +10108,7 @@ adapter = "db"
 
         let msg = "required column 'email' missing from model output";
         assert!(
-            build_contract_quickfix("E010", msg, &model, &typed_models).is_none(),
+            build_contract_quickfix("E010", msg, &model, &model.sql, &result).is_none(),
             "must skip `.rocky` DSL files"
         );
     }
@@ -9736,7 +10176,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let model = result.project.model("downstream").unwrap();
         assert!(
-            build_contract_quickfix("E010", msg, model, &result.type_check.typed_models,).is_none(),
+            build_contract_quickfix("E010", msg, model, &model.sql, &result).is_none(),
             "must skip when the projection is a wildcard"
         );
     }
@@ -9808,7 +10248,7 @@ adapter = "db"
         let msg = "required column 'email' missing from model output";
         let diag = synth_diag("E010", msg);
 
-        let action = build_ai_contract_action("E010", msg, &model, &uri, &diag)
+        let action = build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag)
             .expect("AI fallback must emit an action for an E010 on a `.sql` file");
 
         assert_eq!(
@@ -9849,27 +10289,20 @@ adapter = "db"
         // the only thing that can produce `None` here.
         let model = synth_model(
             "downstream",
-            "SELECT id FROM upstream\n",
+            "SELECT id FROM upstream",
             "/tmp/m/downstream.rocky",
             vec!["upstream".into()],
         );
-        let mut typed: indexmap::IndexMap<String, Vec<rocky_compiler::types::TypedColumn>> =
-            indexmap::IndexMap::new();
-        typed.insert(
-            "upstream".to_string(),
-            vec![rocky_compiler::types::TypedColumn {
-                name: "email".to_string(),
-                data_type: rocky_ir::types::RockyType::Unknown,
-                nullable: true,
-            }],
-        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, _) = build_contract_fixture(&tmp, "[rules]\nrequired = [\"email\"]\n");
 
         assert!(
             build_contract_quickfix(
                 "E010",
                 "required column 'email' missing from model output",
                 &model,
-                &typed,
+                &model.sql,
+                &result
             )
             .is_none(),
             "a .rocky model must take the DSL auto-fix path even when its body \
@@ -9880,7 +10313,7 @@ adapter = "db"
         // so the assertion above cannot pass because the inputs were wrong.
         let sql_model = synth_model(
             "downstream",
-            "SELECT id FROM upstream\n",
+            "SELECT id FROM upstream",
             "/tmp/m/downstream.sql",
             vec!["upstream".into()],
         );
@@ -9889,7 +10322,8 @@ adapter = "db"
                 "E010",
                 "required column 'email' missing from model output",
                 &sql_model,
-                &typed,
+                &sql_model.sql,
+                &result
             )
             .is_some(),
             "precondition: this input yields a quick-fix on a .sql model, so \
@@ -9910,7 +10344,7 @@ adapter = "db"
         let diag = synth_diag("E010", msg);
 
         assert!(
-            build_ai_contract_action("E010", msg, &model, &uri, &diag).is_none(),
+            build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag).is_none(),
             "must skip `.rocky` DSL files (separate auto-fix path)"
         );
     }
@@ -9929,7 +10363,7 @@ adapter = "db"
         let diag = synth_diag("E010", msg);
 
         assert!(
-            build_ai_contract_action("E010", msg, &model, &uri, &diag).is_none(),
+            build_ai_contract_action("E010", msg, &model, &model.sql, &uri, &diag).is_none(),
             "must skip when the diagnostic message doesn't parse"
         );
     }

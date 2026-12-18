@@ -570,7 +570,14 @@ fn compile_inner(
         let mut portability_errors = false;
         for model in &result.project.models {
             let model_pragmas = pragma::parse_pragmas(&model.sql);
-            for issue in portability::detect_portability_issues(&model.sql, dialect) {
+            for issue in portability::detect_portability_issues(
+                &model.sql,
+                dialect,
+                result
+                    .project
+                    .target_dialects
+                    .parse_dialect(&model.config.name),
+            ) {
                 let upper = issue.construct.to_ascii_uppercase();
                 if project_allow.contains(&upper) || model_pragmas.allows(&upper) {
                     continue;
@@ -633,6 +640,7 @@ fn compile_inner(
             config,
             config_dir,
             &result.project.models,
+            &result.project.target_dialects,
         );
         if import_diags.iter().any(|d| d.severity == Severity::Error) {
             result.has_errors = true;
@@ -1026,6 +1034,7 @@ fn apply_operand_gates(
         &result.type_check.typed_models,
         &result.type_check.shadowed_sources,
         &target_for,
+        &result.project.target_dialects,
     );
     // Calls to functions the target warehouse does not have: E057 on the
     // warehouses whose list was checked against a live engine, W057 on the
@@ -1044,6 +1053,7 @@ fn apply_operand_gates(
             seeds,
             &target_for,
             written_for,
+            &result.project.target_dialects,
         );
         diags.extend(rocky_compiler::column_type_check::check_column_types(
             &result.project.models,
@@ -1053,6 +1063,7 @@ fn apply_operand_gates(
             seeds,
             &target_for,
             written_for,
+            &result.project.target_dialects,
         ));
         diags
     };
@@ -1410,6 +1421,17 @@ pub(crate) fn target_dialects_at(
     target_dialects(config.as_ref(), config_path)
 }
 
+/// [`target_dialects_at`] for a caller that nothing else stops on a
+/// `rocky.toml` that does not load: it refuses one (#3021). A missing file
+/// gives no target for any model.
+pub(crate) fn checked_target_dialects_at(
+    config_path: &Path,
+) -> anyhow::Result<rocky_compiler::operand_check::TargetDialects> {
+    let config = rocky_config::load_optional_project_config(Some(config_path))
+        .with_context(|| format!("failed to load config from {}", config_path.display()))?;
+    Ok(target_dialects(config.as_ref(), config_path))
+}
+
 /// [`operand_target_for`] given the warehouses the model runs on.
 fn operand_target_of(
     target_dialect: Option<Dialect>,
@@ -1500,7 +1522,11 @@ fn function_details(
     if registry.is_empty() {
         return Vec::new();
     }
-    let usage = rocky_compiler::udf::function_usage(&result.project.models, registry);
+    let usage = rocky_compiler::udf::function_usage(
+        &result.project.models,
+        registry,
+        &result.project.target_dialects,
+    );
     let wanted: Option<std::collections::HashSet<String>> = model_filter.map(|filter| {
         let roots: Vec<&str> = if registry.get(filter).is_some() {
             vec![filter]
@@ -1602,7 +1628,11 @@ fn function_adapter_diagnostics(
             }
         }
     };
-    let usage = rocky_compiler::udf::function_usage(&result.project.models, registry);
+    let usage = rocky_compiler::udf::function_usage(
+        &result.project.models,
+        registry,
+        &result.project.target_dialects,
+    );
     let mut names: Vec<&String> = usage.keys().collect();
     names.sort();
     names

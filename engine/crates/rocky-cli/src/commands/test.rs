@@ -149,7 +149,7 @@ pub fn test_output(
     let project_config = rocky_core::config::load_optional_project_config(Some(config_path))
         .with_context(|| format!("failed to load config from {}", config_path.display()))?;
     let extensions = crate::registry::duckdb_extensions_from(project_config.as_ref());
-    let unit_targets = super::compile::target_dialects(project_config.as_ref(), config_path);
+    let target_dialects = super::compile::target_dialects(project_config.as_ref(), config_path);
     let result =
         rocky_engine::test_runner::run_tests_with(rocky_engine::test_runner::TestRunInputs {
             models_dir,
@@ -161,7 +161,7 @@ pub fn test_output(
             gates: None,
             inlined_gates: None,
             strict_contracts: false,
-            target_dialects: Default::default(),
+            target_dialects: target_dialects.clone(),
             extensions: extensions.clone(),
         })?;
     reject_unknown_model(model_filter, &result.all_models)?;
@@ -181,7 +181,7 @@ pub fn test_output(
         models_dir,
         model_filter,
         &extensions,
-        &unit_targets,
+        &target_dialects,
         strict_dialect,
     )?;
     if let Some(summary) = unit_summary(&unit_run) {
@@ -2153,5 +2153,22 @@ mod tests {
         assert_eq!(loaded[0].config.name, "orders");
         assert_eq!(loaded[0].config.tests.len(), 1);
         assert_eq!(loaded[0].config.tests[0].column.as_deref(), Some("id"));
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: run `test_output`'s model suite with
+    /// default dialects.
+    #[test]
+    fn the_typed_test_output_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let output =
+            super::test_output(&fx.models, None, None, &fx.config, false).expect("tests run");
+        assert!(output.failures.is_empty(), "{:?}", output.failures);
+        assert_eq!((output.total, output.passed), (2, 2));
     }
 }

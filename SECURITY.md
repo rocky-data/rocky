@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-**Do not report a security vulnerability through a public GitHub issue.** Use either private channel below. Both reach the maintainers, and either one on its own is enough.
+**Do not report a security vulnerability through a public GitHub issue.** Use either private channel below. Both reach the maintainer, and either one on its own is enough.
 
 - **The private advisory form.** Open the [private advisory form](https://github.com/rocky-data/rocky/security/advisories/new). The link goes straight to GitHub's "Report a vulnerability" page for this repository.
 - **Email.** Write to **security@rocky-data.dev**.
@@ -12,15 +12,15 @@ Include these details in whichever channel you choose.
 1. Name the affected path, for example `engine/` or `editors/vscode/`. Every path in this repository is in scope, `.github/` and `scripts/` included. Give the closest path you know, and say so if you are unsure.
 2. Describe the vulnerability. Include the version you tested, your platform, and the steps to reproduce it.
 
-Send a partial report rather than none. We will ask for anything else we need.
+Send a partial report rather than none. The maintainer will ask for anything else that is needed.
 
 ## Response Timeline
 
 | Stage | When |
 |---|---|
-| We acknowledge your report | Within 48 hours |
-| We send an initial assessment | Within 1 week |
-| We ship a fix | Depends on severity, typically within 90 days |
+| Report acknowledged | Within 48 hours |
+| Initial assessment sent | Within 1 week |
+| Fix shipped | Depends on severity, typically within 90 days |
 
 ## Supported Versions
 
