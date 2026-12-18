@@ -11,6 +11,7 @@ pub mod attach;
 pub mod dialect;
 pub mod discovery;
 pub mod iceberg;
+pub mod instance;
 pub mod loader;
 pub mod seed;
 pub mod test_harness;
@@ -61,6 +62,26 @@ pub enum DuckDbError {
         build: String,
         build_dir: String,
     },
+
+    /// This process already has the database file open in a way the request
+    /// cannot share; see [`instance`].
+    #[error(
+        "the DuckDB database is already open in this process ({held}) and cannot also be \
+         opened {requested}; retry after the other use of it finishes. Two adapters on one \
+         file must have the same `offline` and `extension_directory`"
+    )]
+    InUseInProcess {
+        held: instance::Mode,
+        requested: instance::Mode,
+    },
+
+    /// This process already has the database open with other catalogs
+    /// attached.
+    #[error(
+        "the DuckDB database is already open in this process with different `attach` entries; \
+         two adapters on one file must attach the same catalogs"
+    )]
+    AttachedDifferently,
 
     /// A `[[adapter.<name>.attach]]` alias that cannot be attached.
     #[error("attach '{alias}': {detail}")]
@@ -457,6 +478,14 @@ fn seal_connection(conn: &Connection, opts: &ExtensionOptions) -> Result<(), Duc
     Ok(())
 }
 
+/// Opens the database file at `path` read-only and sealed.
+fn sealed_file_connection(path: &Path, opts: &ExtensionOptions) -> Result<Connection, DuckDbError> {
+    let config = sealed_config()?.access_mode(duckdb::AccessMode::ReadOnly)?;
+    let conn = Connection::open_with_flags(path, config)?;
+    seal_connection(&conn, opts)?;
+    Ok(conn)
+}
+
 /// DuckDB local connector for testing and development.
 pub struct DuckDbConnector {
     conn: Connection,
@@ -465,6 +494,9 @@ pub struct DuckDbConnector {
     /// rejects it). `Some` means profiling may still be on. Every entry point
     /// turns it off first; the file is deleted only once that worked.
     profile_file: std::cell::RefCell<Option<tempfile::NamedTempFile>>,
+    /// The share of the file's instance; `None` for an in-memory database.
+    /// Declared after `conn`, so the connection closes first.
+    lease: Option<instance::Lease>,
 }
 
 impl DuckDbConnector {
@@ -480,7 +512,17 @@ impl DuckDbConnector {
         Ok(DuckDbConnector {
             conn,
             profile_file: std::cell::RefCell::new(None),
+            lease: None,
         })
+    }
+
+    /// Wraps what [`instance::open`] returned for a database file.
+    fn from_file((conn, lease): (Connection, Option<instance::Lease>)) -> Self {
+        DuckDbConnector {
+            conn,
+            profile_file: std::cell::RefCell::new(None),
+            lease,
+        }
     }
 
     /// Opens or creates a persistent DuckDB database file.
@@ -489,13 +531,21 @@ impl DuckDbConnector {
     }
 
     /// Opens or creates a persistent database with explicit extension settings.
+    ///
+    /// All connections of this process to one file share one instance; see
+    /// [`instance`].
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened, or this process already has it open
+    /// read-only or with other extension settings.
     pub fn open_with(path: &Path, opts: &ExtensionOptions) -> Result<Self, DuckDbError> {
-        let conn = Connection::open(path)?;
-        prepare_extensions(&conn, opts)?;
-        Ok(DuckDbConnector {
-            conn,
-            profile_file: std::cell::RefCell::new(None),
+        instance::open(path, instance::Mode::ReadWrite, opts, || {
+            let conn = Connection::open(path)?;
+            prepare_extensions(&conn, opts)?;
+            Ok(conn)
         })
+        .map(Self::from_file)
     }
 
     /// Opens an existing database read-only. Nothing is created, and DuckDB
@@ -503,15 +553,16 @@ impl DuckDbConnector {
     ///
     /// # Errors
     ///
-    /// The file does not exist, is locked by a writer, or is not a database.
+    /// The file does not exist, is locked by a writer, or is not a database,
+    /// or this process already has it open in another mode.
     pub fn open_read_only_with(path: &Path, opts: &ExtensionOptions) -> Result<Self, DuckDbError> {
-        let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
-        let conn = Connection::open_with_flags(path, config)?;
-        prepare_extensions(&conn, opts)?;
-        Ok(DuckDbConnector {
-            conn,
-            profile_file: std::cell::RefCell::new(None),
+        instance::open(path, instance::Mode::ReadOnly, opts, || {
+            let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+            let conn = Connection::open_with_flags(path, config)?;
+            prepare_extensions(&conn, opts)?;
+            Ok(conn)
         })
+        .map(Self::from_file)
     }
 
     /// Opens an existing database read-only and sealed: no statement can
@@ -525,13 +576,48 @@ impl DuckDbConnector {
         path: &Path,
         opts: &ExtensionOptions,
     ) -> Result<Self, DuckDbError> {
-        let config = sealed_config()?.access_mode(duckdb::AccessMode::ReadOnly)?;
-        let conn = Connection::open_with_flags(path, config)?;
-        seal_connection(&conn, opts)?;
-        Ok(DuckDbConnector {
-            conn,
-            profile_file: std::cell::RefCell::new(None),
+        instance::open(path, instance::Mode::Sealed, opts, || {
+            sealed_file_connection(path, opts)
         })
+        .map(Self::from_file)
+    }
+
+    /// The functions and macros in the default schema of the default database
+    /// at `path`, the only ones a call with no schema reaches (#2751).
+    ///
+    /// When this process already has the file open, in any mode, the query
+    /// runs on that instance. Otherwise the file is opened sealed and closed
+    /// again; a concurrent open of it waits for that. Every
+    /// function in the query is called as `system.main.<name>`, so a macro in
+    /// the file cannot shadow it.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened, or the query fails.
+    pub fn default_schema_function_names(
+        path: &Path,
+        opts: &ExtensionOptions,
+    ) -> Result<Vec<String>, DuckDbError> {
+        let result = instance::transient(
+            path,
+            || sealed_file_connection(path, opts),
+            |conn| {
+                Self::from_file((conn, None)).execute_sql(
+                    "SELECT function_name FROM system.main.duckdb_functions() \
+                     WHERE NOT internal \
+                     AND database_name = system.main.current_database() \
+                     AND schema_name = system.main.current_schema()",
+                )
+            },
+        )?;
+        Ok(result
+            .rows
+            .into_iter()
+            .filter_map(|row| match row.into_iter().next()? {
+                serde_json::Value::String(name) => Some(name),
+                _ => None,
+            })
+            .collect())
     }
 
     /// An in-memory database, sealed as [`Self::open_sealed_read_only_with`].
@@ -545,6 +631,7 @@ impl DuckDbConnector {
         Ok(DuckDbConnector {
             conn,
             profile_file: std::cell::RefCell::new(None),
+            lease: None,
         })
     }
 
@@ -707,13 +794,23 @@ impl DuckDbConnector {
         own_catalog: &str,
         opts: &ExtensionOptions,
     ) -> Result<(), DuckDbError> {
-        attach::attach_catalogs(
-            &self.conn,
-            entries,
-            own_catalog,
-            opts.configured_directory(),
-            opts.offline,
-        )
+        let attach = || {
+            attach::attach_catalogs(
+                &self.conn,
+                entries,
+                own_catalog,
+                opts.configured_directory(),
+                opts.offline,
+            )
+        };
+        match &self.lease {
+            // Only compared in memory, never logged or stored.
+            Some(lease) => lease.attach_once(
+                serde_json::to_string(entries).map_err(|_| DuckDbError::AttachedDifferently)?,
+                attach,
+            ),
+            None => attach(),
+        }
     }
 
     /// Executes a SQL statement without returning results.

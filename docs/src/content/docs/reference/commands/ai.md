@@ -124,7 +124,7 @@ rocky ai-sync
 
 Each proposal carries a unified `diff` and the full `proposed_source`.
 
-`--model fct_revenue --apply` syncs one model and writes `proposed_source` after the proposal passes the compile-verify loop.
+`--model fct_revenue --apply` syncs one model and writes `proposed_source`. Before the write, a parse and type check runs on the proposal alone, with no retry. Run `rocky compile` afterwards.
 
 ### Related Commands
 

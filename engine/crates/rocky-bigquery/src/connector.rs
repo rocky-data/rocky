@@ -134,6 +134,17 @@ pub enum BigQueryError {
 
     #[error("Storage Read API error: {0}")]
     StorageRead(#[from] StorageReadError),
+
+    /// The statement ended with `last`, but an earlier attempt of the same
+    /// submit got no definite answer, so the warehouse may have accepted it
+    /// (#2816). Only [`Self::outcome_unknown`] reads this; every other
+    /// judgement reads `last` ([`Self::last_attempt`]).
+    #[error("{last} (an earlier attempt of this submit may have been accepted)")]
+    ResentAfterUnknown {
+        /// Not `#[source]`: the message already starts with it, and a source
+        /// would print it twice in an `{:#}` chain.
+        last: Box<BigQueryError>,
+    },
 }
 
 impl BigQueryError {
@@ -146,12 +157,68 @@ impl BigQueryError {
     #[must_use]
     pub fn may_still_run(&self) -> bool {
         matches!(
-            self,
+            self.last_attempt(),
             Self::Timeout { .. }
                 | Self::Abandoned { .. }
                 | Self::NoJobReference
                 | Self::ResultLost { .. }
         )
+    }
+
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the warehouse applied the write (#2800). The connector's submit
+    /// loop asks it of each attempt too, and keeps a `true` across later
+    /// attempts (#2816).
+    ///
+    /// A transport error (`Http`) that failed to connect never reached the
+    /// warehouse. Any other one (a read timeout, a reset, a body that did not
+    /// decode) may follow a submit the warehouse accepted.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_connect(),
+            // A status that does not parse is not a definite answer.
+            Self::ApiError { status, .. } => !matches!(
+                status
+                    .split_whitespace()
+                    .next()
+                    .and_then(|code| code.parse::<u16>().ok()),
+                Some(0..=499)
+            ),
+            Self::RetryBudgetExhausted { .. } => true,
+            Self::StorageRead(_) => true,
+            Self::Timeout { .. }
+            | Self::Abandoned { .. }
+            | Self::NoJobReference
+            | Self::ResultLost { .. }
+            | Self::ResentAfterUnknown { .. } => true,
+            Self::Auth(_)
+            | Self::TableNotFound { .. }
+            | Self::JobError { .. }
+            | Self::LoadJobError { .. } => false,
+        }
+    }
+
+    /// The error of the submit's last attempt: `self`, without the
+    /// [`Self::ResentAfterUnknown`] marker.
+    #[must_use]
+    pub fn last_attempt(&self) -> &Self {
+        match self {
+            Self::ResentAfterUnknown { last } => last.last_attempt(),
+            other => other,
+        }
+    }
+
+    /// Mark the terminal error of a submit loop when an earlier attempt's
+    /// outcome was unknown and this error alone would not say so.
+    fn after_resends(self, earlier_unknown: bool) -> Self {
+        if earlier_unknown && !self.outcome_unknown() {
+            Self::ResentAfterUnknown {
+                last: Box::new(self),
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -422,6 +489,8 @@ impl BigQueryAdapter {
         // `max_retries`, or a large backoff even with 3 retries, can pass
         // 15 minutes, and a resend after that may run a second copy.
         let request_id = new_submit_request_id();
+        // Set when an attempt that is sent again got no definite answer.
+        let mut earlier_unknown = false;
         for attempt in 0..=self.retry.max_retries {
             match self.run_query_once(sql, &request_id).await {
                 Ok(resp) => {
@@ -458,9 +527,10 @@ impl BigQueryAdapter {
                             "transient BigQuery error, retrying"
                         );
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        earlier_unknown |= err.outcome_unknown();
                         continue;
                     }
-                    return Err(err);
+                    return Err(err.after_resends(earlier_unknown));
                 }
             }
         }
@@ -1352,7 +1422,11 @@ impl WarehouseAdapter for BigQueryAdapter {
         fn names_missing_object(message: &str) -> bool {
             message.starts_with("Not found: Table ") || message.starts_with("Not found: Dataset ")
         }
-        match error.inner().downcast_ref::<BigQueryError>() {
+        match error
+            .inner()
+            .downcast_ref::<BigQueryError>()
+            .map(BigQueryError::last_attempt)
+        {
             Some(BigQueryError::TableNotFound { .. }) => true,
             Some(BigQueryError::JobError { reason, message }) => {
                 reason == "notFound" && names_missing_object(message)
@@ -1549,6 +1623,16 @@ impl WarehouseAdapter for BigQueryAdapter {
         Ok(columns)
     }
 
+    /// `last_modified_time`, `row_count` and `size_bytes` of a table, from
+    /// the dataset's `__TABLES__` (#2895). This is a veto-only marker:
+    /// replication `prune_unchanged` does not use it. Rows still in the
+    /// streaming buffer may not move `last_modified_time` yet. The skip gate
+    /// then decides on `MAX(ts)` and `COUNT(*)`, as it did before.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        let sql = skip_gate_marker_sql(table)?;
+        Ok(skip_gate_marker_from(&self.execute_query(&sql).await?))
+    }
+
     async fn list_tables(&self, catalog: &str, schema: &str) -> AdapterResult<Vec<String>> {
         // BigQuery: catalog = project (allows hyphens), schema = dataset.
         validate_gcp_project_id(catalog).map_err(AdapterError::new)?;
@@ -1676,6 +1760,45 @@ impl WarehouseAdapter for BigQueryAdapter {
         );
         self.execute_statement(&sql).await
     }
+}
+
+/// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2895).
+///
+/// Reads the dataset's `__TABLES__` metadata view. `type = 1` keeps a table
+/// and drops a view (`2`) and an external table (`3`), whose metadata does
+/// not move when their data does. BigQuery names are case-sensitive, so the
+/// table matches exactly.
+fn skip_gate_marker_sql(table: &TableRef) -> AdapterResult<String> {
+    validate_gcp_project_id(&table.catalog).map_err(AdapterError::new)?;
+    validate_identifier(&table.schema).map_err(AdapterError::new)?;
+    validate_identifier(&table.table).map_err(AdapterError::new)?;
+    Ok(format!(
+        "SELECT last_modified_time, row_count, size_bytes \
+         FROM `{}`.`{}`.__TABLES__ WHERE table_id = '{}' AND type = 1",
+        table.catalog, table.schema, table.table
+    ))
+}
+
+/// `last_modified_time|row_count|size_bytes` from exactly one row, or
+/// `None`. No row means no table by that name; a missing
+/// `last_modified_time` gives no marker.
+fn skip_gate_marker_from(result: &QueryResult) -> Option<String> {
+    let [row] = result.rows.as_slice() else {
+        return None;
+    };
+    let cell = |i: usize| -> Option<String> {
+        match row.get(i)? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    };
+    let last_modified = cell(0)?;
+    Some(format!(
+        "{last_modified}|{}|{}",
+        cell(1).unwrap_or_default(),
+        cell(2).unwrap_or_default()
+    ))
 }
 
 fn describe_columns_sql(table: &TableRef) -> String {
@@ -1895,7 +2018,11 @@ fn promotion_sql(dialect: &dyn SqlDialect, table: &TableRef) -> AdapterResult<St
 }
 
 fn bigquery_dataset_not_found(err: &AdapterError) -> bool {
-    match err.inner().downcast_ref::<BigQueryError>() {
+    match err
+        .inner()
+        .downcast_ref::<BigQueryError>()
+        .map(BigQueryError::last_attempt)
+    {
         Some(BigQueryError::ApiError { status, message }) => {
             status.starts_with("404")
                 && message.contains("Dataset ")
@@ -2416,13 +2543,14 @@ pub(crate) fn is_transient(err: &BigQueryError) -> bool {
         | BigQueryError::NoJobReference
         | BigQueryError::RetryBudgetExhausted { .. }
         | BigQueryError::StorageRead(_) => false,
+        BigQueryError::ResentAfterUnknown { last } => is_transient(last),
     }
 }
 
 /// The HTTP status code of an [`BigQueryError::ApiError`], read from the
 /// leading number of its `status` text (`"429 Too Many Requests"`).
 fn api_status_code(err: &BigQueryError) -> Option<u16> {
-    let BigQueryError::ApiError { status, .. } = err else {
+    let BigQueryError::ApiError { status, .. } = err.last_attempt() else {
         return None;
     };
     status.split_whitespace().next()?.parse().ok()
@@ -2444,7 +2572,7 @@ pub(crate) fn classify_bigquery_failure(err: &AdapterError) -> FailureClass {
     if !is_transient(bq_err) {
         return FailureClass::Permanent;
     }
-    let kind = match bq_err {
+    let kind = match bq_err.last_attempt() {
         BigQueryError::ApiError { status, .. } => {
             let code = status
                 .split_whitespace()
@@ -2613,6 +2741,68 @@ fn is_nullable_cell(cell: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marker_table(c: &str, s: &str, t: &str) -> TableRef {
+        TableRef {
+            catalog: c.into(),
+            schema: s.into(),
+            table: t.into(),
+        }
+    }
+
+    #[test]
+    fn skip_gate_marker_sql_reads_tables_metadata_for_a_hyphenated_project() {
+        let sql = skip_gate_marker_sql(&marker_table("my-project-1", "raw", "Orders")).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT last_modified_time, row_count, size_bytes \
+             FROM `my-project-1`.`raw`.__TABLES__ WHERE table_id = 'Orders' AND type = 1"
+        );
+    }
+
+    #[test]
+    fn skip_gate_marker_sql_refuses_an_unsafe_part() {
+        for t in [
+            marker_table("my_project'", "raw", "orders"),
+            marker_table("my-project-1", "ra-w", "orders"),
+            marker_table("my-project-1", "raw", "o'rders"),
+        ] {
+            assert!(skip_gate_marker_sql(&t).is_err(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn skip_gate_marker_needs_exactly_one_row_with_a_modified_time() {
+        use serde_json::json;
+        let result = |rows| QueryResult {
+            columns: vec![
+                "last_modified_time".into(),
+                "row_count".into(),
+                "size_bytes".into(),
+            ],
+            rows,
+        };
+        let one = result(vec![vec![
+            json!("1733700000123"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_eq!(
+            skip_gate_marker_from(&one).as_deref(),
+            Some("1733700000123|10|2048")
+        );
+        let moved = result(vec![vec![
+            json!("1733700009999"),
+            json!("10"),
+            json!("2048"),
+        ]]);
+        assert_ne!(skip_gate_marker_from(&one), skip_gate_marker_from(&moved));
+        assert_eq!(skip_gate_marker_from(&result(vec![])), None);
+        let null = vec![serde_json::Value::Null, json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![null])), None);
+        let row = vec![json!("1"), json!("1"), json!("1")];
+        assert_eq!(skip_gate_marker_from(&result(vec![row.clone(), row])), None);
+    }
 
     #[test]
     fn nullable_cell_fails_safe() {

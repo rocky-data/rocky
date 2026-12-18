@@ -200,7 +200,7 @@ Wire the ones you need into your pipeline.
 
 ## Where Rocky sits in an ELT pipeline
 
-Rocky does not extract from SaaS sources: use Fivetran, Airbyte, Stitch or warehouse-native CDC. It loads files (`rocky load`: CSV, Parquet or JSONL), replicates bronze tables, transforms with compiled SQL models and runs inline assertions during `rocky run`. Orchestration is partial: the Dagster integration, and `rocky serve --scheduler` (experimental). Comparison with other tools: [comparison page](https://rocky-data.dev/getting-started/comparison/).
+Rocky does not extract from SaaS sources: use Fivetran, Airbyte, Stitch or warehouse-native CDC. It loads files (`rocky load`: CSV, Parquet or JSONL), replicates bronze tables, transforms with compiled SQL models and runs inline assertions during `rocky run`. Orchestration is partial: the Dagster integration, and `rocky serve --scheduler` (experimental).
 
 ## Adapters
 

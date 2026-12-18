@@ -79,6 +79,7 @@ Inside that clause, a placeholder counts only in a comparison that bounds a colu
 |---|---|
 | `<col> >= @start_date` (or `>`, `=`) and `<col> < @end_date` (or `<=`, `=`), either operand order | An `OR` with an unbounded branch, for example `ts >= @start_date OR 1 = 1` or `@start_date IS NULL OR ...` |
 | `<col> BETWEEN @start_date AND @end_date` | A bound that faces the wrong way (`ts <= @start_date`) |
+| `<col> < @end_date` | `<col> <= @end_date` and `BETWEEN ... AND @end_date` count for `E024`, but `W024` fires: the end reads the first instant of the next partition |
 | A cast or function on the column (`DATE(ts)`), or a cast or constant shift on the placeholder (`@start_date - INTERVAL 1 DAY`) | `NOT BETWEEN`, `NOT IN`, `EXISTS`, any comparison under `NOT` |
 | `<col> IN (SELECT ...)` when the subquery's rows are bounded | A placeholder inside a subquery bounds that subquery's rows, not the clause around it |
 | An `OR` where every branch is bounded by these rules | |
@@ -92,6 +93,85 @@ The filter must reach every row the model emits:
 | CTE or subquery | A filter counts only when the output reads it. A filter in a CTE nothing reads, or in a scalar subquery in the `SELECT` list, counts for nothing. |
 | Join | An inner or semi join is bounded when either side is. `LEFT` is bounded by its left side, `RIGHT` by its right side. `FULL OUTER` needs both. |
 | Date spine | `GENERATE_SERIES(@start_date, @end_date, INTERVAL 1 DAY)` does not count on its own. Its end is inclusive in most warehouses, so it emits a row of the next partition. Add `WHERE d >= @start_date AND d < @end_date` on the spine column. |
+
+### Filter on the time column (`W024`)
+
+A run deletes the target rows whose `time_column` is in the window. Then it inserts the model's rows. When the window filter is on another column, the model can emit a row whose `time_column` is outside the window. No run deletes that row, so each re-run of the partition inserts it again.
+
+The compiler warns `W024` when a model passes `E024` but its window filter does not bound `time_column`. A filter counts when it is on `time_column`, or on a column that the SQL links to it:
+
+| Link | Example, with `time_column = "order_date"` |
+|---|---|
+| A rename in a `SELECT` | `SELECT CAST(order_at AS DATE) AS order_date ... WHERE order_at >= @start_date AND order_at < @end_date` |
+| A column list on a CTE or derived table | `WITH w(order_date) AS (SELECT order_at FROM raw.orders WHERE order_at >= @start_date AND order_at < @end_date)` |
+| An equality of two columns | `... JOIN spine s ON e.order_date = s.d WHERE s.d >= @start_date AND s.d < @end_date` |
+| An `IN` subquery | `WHERE order_date IN (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date)` |
+| A later branch of a set operation | `SELECT order_at AS order_date FROM a WHERE order_at >= @start_date AND order_at < @end_date UNION ALL SELECT d FROM spine WHERE d >= @start_date AND d < @end_date`: the column at the same position links to `order_date` |
+
+```sql
+-- W024: time_column is order_date, but the window is on created_at
+SELECT order_date, amount
+FROM raw.orders
+WHERE created_at >= @start_date AND created_at < @end_date
+```
+
+To clear it, filter on `order_date` or on the column it is projected from. Or set `time_column` to the column the filter uses.
+
+A column named like a date part (`day`, `hour`, `month`) is a column. Only the unit argument of a function, as `day` in `DATEADD(day, 1, ts)`, is not.
+
+A link of a set operation continues only into a set operation that the linked branch reads, in a subquery or a CTE. Below that, Rocky compares names, not the tables they come from, so `W024` can be wrong in two ways:
+
+- It can stay quiet on a wrong model. This happens when a later branch emits an unfiltered `id` as the time column, and any branch reads a `UNION` that links another `id` to the column it filters. The branch with the wrong column need not read a `UNION` itself.
+- It can fire on a correct model. This happens when a link adds the name `d` from one branch, and another branch selects a truncated `DATE_TRUNC('month', order_at) AS d`.
+
+`W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
+
+A rename, or a function around the column in the filter, counts only when it keeps the value inside the window:
+
+| Counts | Does not count |
+|---|---|
+| A cast, as `CAST(order_at AS DATE)` or `order_at::DATE` | A shift, as `order_at - INTERVAL 1 DAY` or `DATEADD(day, -1, order_at)` |
+| `DATE(order_at)`, `TO_DATE(order_at)`, `TRY_TO_DATE(order_at)`, `toDate(order_at)` | A truncation coarser than the granularity, as `DATE_TRUNC('month', order_at)` at `granularity = "day"` |
+| `TIMESTAMP(order_at)`, `TO_TIMESTAMP(order_at)`, `TO_TIMESTAMP_NTZ(order_at)`, `toDateTime(order_at)` | A truncation to `week`, which does not fit inside a month or a year |
+| A truncation no coarser than the granularity, as `DATE_TRUNC('day', order_at)`, `TIMESTAMP_TRUNC(order_at, DAY)`, `DATETRUNC(day, order_at)` or `toStartOfDay(order_at)` at `granularity = "day"` | Any other function, as `COALESCE(order_at, ...)` or `CONVERT(DATE, order_at)` |
+| `MIN(order_at)` and `MAX(order_at)` | |
+| `LAST_DAY(order_at)`, at `granularity = "month"` or `"year"` only | |
+
+A cast to `DATE`, `DATE()`, `TO_DATE()`, `TRY_TO_DATE()` and `toDate()` truncate to the day, so they do not count at `granularity = "hour"`.
+
+In a truncation, a string is the unit: `TRUNC(day, 'MM')` truncates the column `day` to the month. With two bare words, as `DATE_TRUNC(day, MONTH)`, either one can be the column, so both must be no coarser than the granularity.
+
+```sql
+-- W024 at granularity = "day": the filter keeps one day, but order_date is the first of the month
+SELECT DATE_TRUNC('month', order_at) AS order_date, amount
+FROM raw.orders
+WHERE order_at >= @start_date AND order_at < @end_date
+```
+
+The placeholder side must not widen the window. `order_date >= @start_date - INTERVAL 1 DAY` reads the day before the partition, and `order_date < @end_date + INTERVAL 1 DAY` reads the day after it. The run deletes only the partition, so each re-run inserts those rows again, and `W024` fires. A shift that narrows the window, as `@start_date + INTERVAL 1 HOUR`, counts. `E024` accepts any shift.
+
+```sql
+-- W024: the filter reads one day before the partition
+SELECT order_date, amount
+FROM raw.orders
+WHERE order_date >= @start_date - INTERVAL 1 DAY AND order_date < @end_date
+```
+
+The end must not read the next partition either. `order_date <= @end_date` and `BETWEEN ... AND @end_date` read the first instant of the next partition (on a `DATE` column, its whole first day), so `W024` fires. `<= @end_date - INTERVAL 1 DAY` is accepted on a `DATE` column, and so is any end shifted earlier. An end shifted later, as `<= @end_date + INTERVAL 1 DAY`, still fires `W024`. On a `TIMESTAMP` column, `- INTERVAL 1 DAY` drops most of the last day, so use `< @end_date` there. `E024` accepts all of them.
+
+
+A rename that keeps the column's name gets the same warning. In `SELECT DATE_TRUNC('month', order_date) AS order_date ... WHERE order_date >= @start_date AND order_date < @end_date`, the `WHERE` reads the source column, and the output carries the truncated value. So does a CTE or a subquery that moves the value: a filter counts only above the `SELECT` that moves it. A `UNION` branch counts under the name its output column gets: the column list entry at its position, as in `WITH w(order_date) AS (...)`, else the first branch's name at its position. A later branch that emits `DATE_TRUNC('month', order_at)` under no alias, or another alias, in the position where the first branch emits `order_date` gets the warning. A `BY NAME` branch counts under the name of the first-branch column with its name.
+
+`W024` matches columns by name, not by scope, so it can be wrong in both directions:
+
+- It can fire on a correct model. A `SELECT` that moves the value of any column the filter links to counts as moving `time_column`, even when that column does not reach the output. A filter in the same `SELECT` on the moved alias (`QUALIFY order_date >= @start_date`) does not count.
+- It counts `MIN` and `MAX` on the filter side too. `HAVING MAX(order_at) >= @start_date AND MAX(order_at) < @end_date` bounds each group's latest `order_at`, so `MIN(order_at) AS order_date` in the same `SELECT` can fall before the window, and `W024` does not fire.
+- A CTE `k` that selects `order_at AS order_date` and is never used still links `order_at` to `order_date`, so an outer filter on `r.order_at` counts, and `W024` does not fire when it should.
+- It does not catch a later `UNION` branch that moves the value at a position the first branch hides behind `SELECT *`. In `SELECT * FROM a ... UNION ALL SELECT DATE_TRUNC('month', order_at) FROM b ...`, the positions of `a`'s columns are not known, and `W024` does not fire.
+- The same holds when the first branch has a wildcard after other columns (`SELECT id, a.*`): the names after it are unknown. A nested set operation, as `A UNION ALL (B UNION ALL C)`, can then be judged differently from the flat form.
+- It counts `TO_DATE` and `TO_TIMESTAMP` with any constant format. A format with no day truncates to the month: `TO_DATE(order_at::text, 'YYYY-MM')` on PostgreSQL emits the first of the month, and `W024` does not fire.
+- It judges a shift on the placeholder side only by its `+` and `-` constants, through a cast or a one-argument function such as `DATE()`. A one-argument function that moves the value itself, as `LAST_DAY(@end_date)`, is not caught. A function with another argument has no known direction, and `W024` does not fire. That covers `DATEADD(day, -1, @start_date)`, `DATE_SUB(@start_date, INTERVAL 1 DAY)` and a constant added to one, as `DATEADD(day, -1, @start_date) - INTERVAL 1 DAY`. Shifts in both directions also have no known direction: `@start_date - INTERVAL 2 DAY + INTERVAL 1 DAY` widens the window, and `W024` does not fire.
+- It does not know the column type. On a `DATE` column, `order_date > @start_date - INTERVAL 1 DAY` selects the same rows as `>= @start_date`, but `W024` fires.
 
 ## Partition key format
 

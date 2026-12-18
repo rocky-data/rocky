@@ -806,6 +806,7 @@ async fn load_rides_canonical_ledger_without_clobber() {
                 &rocky_ir::WatermarkState {
                     last_value: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
+                    append_unconfirmed: false,
                 },
             )
             .expect("seed watermark");

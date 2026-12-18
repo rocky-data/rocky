@@ -1,5 +1,6 @@
-//! What the bundled DuckDB refuses at bind time, for the argument-count
-//! check [`E068`](crate::diagnostic::E068) (#2690).
+//! What the bundled DuckDB refuses at bind time, for the call checks
+//! [`E068`](crate::diagnostic::E068) (argument count, #2690) and
+//! [`E069`](crate::diagnostic::E069) (argument type, #2686).
 //!
 //! The data is `data/duckdb_signatures.txt`. It is not written by hand: the
 //! ignored test `bless_duckdb_signatures` probes the live engine and writes
@@ -12,7 +13,16 @@
 //! - `above <name> <n>`: every count above `n`. Written only when the
 //!   function has no variadic overload and `n + 1` to `n + 3` were refused.
 //!
-//! The column types probed are one of each family DuckDB binds alike
+//! - `arg <name> <k> <p> <class>`: `name` with `k` arguments, a column of
+//!   every DuckDB type in `class` at position `p` (0-based), and at the
+//!   other positions `NULL`, then a literal, then a column of one type of
+//!   each class and of each composite type.
+//!
+//! A class is refused only when every DuckDB type in it is
+//! ([`ArgClass::duckdb_types`]), so a column Rocky types `Int32` is judged
+//! the same whether DuckDB stores it as `TINYINT` or `INTEGER`.
+//!
+//! The column types the count probes use are one of each family DuckDB binds alike
 //! (number, text, boolean, date, timestamp), plus `DOUBLE`. A name for which
 //! a `NULL` argument binds differently from a column (`struct_pack` names
 //! its fields after its arguments) is left out.
@@ -29,14 +39,99 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::types::RockyType;
+
 /// The DuckDB version the data was generated from. A different bundled
 /// version fails `the_signature_file_matches_the_bundled_duckdb`.
 pub const DUCKDB_VERSION: &str = "v2.0.1";
+
+/// A family of column types that DuckDB binds alike for these checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArgClass {
+    Numeric,
+    Text,
+    Boolean,
+    Date,
+    Timestamp,
+}
+
+impl ArgClass {
+    pub const ALL: [ArgClass; 5] = [
+        ArgClass::Numeric,
+        ArgClass::Text,
+        ArgClass::Boolean,
+        ArgClass::Date,
+        ArgClass::Timestamp,
+    ];
+
+    /// The name the data file uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            ArgClass::Numeric => "numeric",
+            ArgClass::Text => "text",
+            ArgClass::Boolean => "boolean",
+            ArgClass::Date => "date",
+            ArgClass::Timestamp => "timestamp",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// Every DuckDB type a column of this class can be. A class is refused
+    /// only when each of these is.
+    pub fn duckdb_types(self) -> &'static [&'static str] {
+        match self {
+            ArgClass::Numeric => &[
+                "TINYINT",
+                "SMALLINT",
+                "INTEGER",
+                "BIGINT",
+                "HUGEINT",
+                "FLOAT",
+                "DOUBLE",
+                "DECIMAL(4,1)",
+                "DECIMAL(18,2)",
+                "DECIMAL(38,2)",
+            ],
+            ArgClass::Text => &["VARCHAR"],
+            ArgClass::Boolean => &["BOOLEAN"],
+            ArgClass::Date => &["DATE"],
+            ArgClass::Timestamp => &["TIMESTAMP", "TIMESTAMPTZ"],
+        }
+    }
+
+    /// The class of a Rocky type, when DuckDB binds it alike. Every other
+    /// type is not checked.
+    pub fn of(ty: &RockyType) -> Option<Self> {
+        match ty {
+            RockyType::Int32
+            | RockyType::Int64
+            | RockyType::Float32
+            | RockyType::Float64
+            | RockyType::Decimal { .. } => Some(ArgClass::Numeric),
+            RockyType::String => Some(ArgClass::Text),
+            RockyType::Boolean => Some(ArgClass::Boolean),
+            RockyType::Date => Some(ArgClass::Date),
+            RockyType::Timestamp => Some(ArgClass::Timestamp),
+            RockyType::DecimalUnsized { .. }
+            | RockyType::TimestampNtz
+            | RockyType::Binary
+            | RockyType::Array(_)
+            | RockyType::Map(_, _)
+            | RockyType::Struct(_)
+            | RockyType::Variant
+            | RockyType::Unknown => None,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Signatures {
     arity: HashSet<(String, usize)>,
     above: HashMap<String, usize>,
+    arg: HashSet<(String, usize, usize, ArgClass)>,
 }
 
 static SIGNATURES: LazyLock<Signatures> =
@@ -55,6 +150,13 @@ fn parse(text: &str) -> Signatures {
             ["above", name, n] => {
                 if let Ok(n) = n.parse() {
                     out.above.insert((*name).to_string(), n);
+                }
+            }
+            ["arg", name, k, p, class] => {
+                if let (Ok(k), Ok(p), Some(class)) =
+                    (k.parse(), p.parse(), ArgClass::from_name(class))
+                {
+                    out.arg.insert(((*name).to_string(), k, p, class));
                 }
             }
             _ => {}
@@ -89,55 +191,30 @@ pub fn accepted_counts(name: &str) -> (Vec<usize>, bool) {
     (accepted, above.is_some())
 }
 
+/// Whether DuckDB refuses `name` (lower case) called with `count` arguments
+/// when argument `position` (0-based) is a column of `class`, whatever the
+/// other arguments are.
+pub fn refuses_argument(name: &str, count: usize, position: usize, class: ArgClass) -> bool {
+    SIGNATURES
+        .arg
+        .contains(&(name.to_string(), count, position, class))
+}
+
+/// The classes the data does not show DuckDB refusing at `position` of
+/// `name` with `count` arguments, for the message.
+pub fn accepted_classes(name: &str, count: usize, position: usize) -> Vec<ArgClass> {
+    ArgClass::ALL
+        .into_iter()
+        .filter(|c| !refuses_argument(name, count, position, *c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fmt::Write as _;
 
     const NO_MATCH: &str = "No function matches the given name and argument types";
-
-    /// A family of column types DuckDB binds alike, for the probes' fillers.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    enum ArgClass {
-        Numeric,
-        Text,
-        Boolean,
-        Date,
-        Timestamp,
-    }
-
-    impl ArgClass {
-        const ALL: [ArgClass; 5] = [
-            ArgClass::Numeric,
-            ArgClass::Text,
-            ArgClass::Boolean,
-            ArgClass::Date,
-            ArgClass::Timestamp,
-        ];
-
-        /// Every DuckDB type a column of this class can be. A class is refused
-        /// only when each of these is.
-        fn duckdb_types(self) -> &'static [&'static str] {
-            match self {
-                ArgClass::Numeric => &[
-                    "TINYINT",
-                    "SMALLINT",
-                    "INTEGER",
-                    "BIGINT",
-                    "HUGEINT",
-                    "FLOAT",
-                    "DOUBLE",
-                    "DECIMAL(4,1)",
-                    "DECIMAL(18,2)",
-                    "DECIMAL(38,2)",
-                ],
-                ArgClass::Text => &["VARCHAR"],
-                ArgClass::Boolean => &["BOOLEAN"],
-                ArgClass::Date => &["DATE"],
-                ArgClass::Timestamp => &["TIMESTAMP", "TIMESTAMPTZ"],
-            }
-        }
-    }
 
     /// Names the call checks leave alone: rewritten by the parser, or handled
     /// as special forms by `function_check`.
@@ -169,6 +246,9 @@ mod tests {
                 columns.push(format!("{} {ty}", column_name(ty)));
             }
         }
+        for ty in COMPOSITES {
+            columns.push(format!("{} {ty}", column_name(ty)));
+        }
         conn.execute_batch(&format!("CREATE TABLE t ({})", columns.join(", ")))
             .unwrap();
         conn
@@ -194,6 +274,41 @@ mod tests {
         }
         out.push(column_name("DOUBLE"));
         out
+    }
+
+    /// Column types outside every class, for the other positions of a type
+    /// probe: a `NULL` should bind wherever one of these does, and the probe
+    /// checks it.
+    const COMPOSITES: [&str; 8] = [
+        "INTEGER[]",
+        "VARCHAR[]",
+        "STRUCT(a INTEGER)",
+        "MAP(VARCHAR, INTEGER)",
+        "BLOB",
+        "INTERVAL",
+        "TIME",
+        "UUID",
+    ];
+
+    /// Whether `name` with `k` arguments is refused when position `p` is a
+    /// column of type `ty`, for every filler in the other positions.
+    fn refuses_argument_probe(
+        conn: &duckdb::Connection,
+        name: &str,
+        k: usize,
+        p: usize,
+        ty: &str,
+    ) -> bool {
+        let mut all = fillers();
+        if k > 1 {
+            all.extend(["'x'".to_string(), "1".to_string()]);
+            all.extend(COMPOSITES.iter().map(|ty| column_name(ty)));
+        }
+        all.iter().all(|f| {
+            let mut args = vec![f.clone(); k];
+            args[p] = column_name(ty);
+            no_match(conn, name, &args)
+        })
     }
 
     /// Whether every probe of `name` with `k` arguments is refused: all
@@ -268,6 +383,19 @@ mod tests {
             if !varargs && (max + 1..=max + 3).all(|k| !accepted.contains(&k)) {
                 writeln!(out, "above {name} {}", max + 3).unwrap();
             }
+            for k in accepted.into_iter().filter(|k| *k >= 1) {
+                for p in 0..k {
+                    for class in ArgClass::ALL {
+                        let refused = class
+                            .duckdb_types()
+                            .iter()
+                            .all(|ty| refuses_argument_probe(conn, &name, k, p, ty));
+                        if refused {
+                            writeln!(out, "arg {name} {k} {p} {}", class.name()).unwrap();
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -328,6 +456,13 @@ mod tests {
                 }
             }
         }
+        for (name, k, p, class) in &sigs.arg {
+            for ty in class.duckdb_types() {
+                if !refuses_argument_probe(&conn, name, *k, *p, ty) {
+                    accepted.push(format!("{name} with {k} arguments, a {ty} column at {p}"));
+                }
+            }
+        }
         accepted.sort();
         assert!(
             accepted.is_empty(),
@@ -373,6 +508,94 @@ mod tests {
                 );
             }
         }
+        for (name, k, p, class) in &sigs.arg {
+            for ty in class.duckdb_types() {
+                assert!(
+                    refuses_argument_probe(&conn, name, *k, *p, ty),
+                    "DuckDB accepts {name} with {k} arguments, a {ty} column at {p}"
+                );
+            }
+        }
+    }
+
+    /// Every DuckDB column type Rocky puts in a class is one the class was
+    /// probed with. A type missing here could be accepted where its class is
+    /// refused.
+    #[test]
+    fn every_mapped_column_type_is_probed() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let mut types: Vec<String> = [
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "UHUGEINT",
+            "BIGNUM",
+            "FLOAT",
+            "DOUBLE",
+            "DECIMAL",
+            "DECIMAL(4,1)",
+            "DECIMAL(9,3)",
+            "DECIMAL(18,2)",
+            "DECIMAL(38,2)",
+            "VARCHAR",
+            "VARCHAR(10)",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+            "TIMESTAMPTZ",
+            "TIMESTAMP_S",
+            "TIMESTAMP_MS",
+            "TIMESTAMP_NS",
+            "TIME",
+            "TIMETZ",
+            "INTERVAL",
+            "UUID",
+            "BLOB",
+            "BIT",
+            "ENUM('a')",
+            "JSON",
+        ]
+        .map(String::from)
+        .to_vec();
+        types.extend(COMPOSITES.map(String::from));
+        let columns: Vec<String> = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("c{i} {t}"))
+            .collect();
+        conn.execute_batch(&format!("CREATE TABLE every_type ({})", columns.join(", ")))
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT data_type FROM information_schema.columns WHERE table_name = 'every_type'",
+            )
+            .unwrap();
+        let reported: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(reported.len(), types.len());
+        let mut classed = 0;
+        for ty in reported {
+            let Some(class) = ArgClass::of(&crate::compile::default_type_mapper(&ty)) else {
+                continue;
+            };
+            classed += 1;
+            let probed = class.duckdb_types();
+            assert!(
+                probed.contains(&ty.as_str()) || ty.starts_with("DECIMAL("),
+                "{ty} is in {} but is not probed",
+                class.name()
+            );
+        }
+        assert!(classed >= 12, "classed {classed}");
     }
 
     /// The issue's calls are in the file.
@@ -383,5 +606,11 @@ mod tests {
         assert!(refuses_count("round", 3));
         assert!(!refuses_count("round", 1));
         assert!(!refuses_count("round", 2));
+        assert!(refuses_argument("lower", 1, 0, ArgClass::Numeric));
+        assert!(refuses_argument("abs", 1, 0, ArgClass::Text));
+        assert!(refuses_argument("date_trunc", 2, 1, ArgClass::Numeric));
+        assert!(!refuses_argument("date_trunc", 2, 1, ArgClass::Timestamp));
+        assert!(!refuses_argument("concat", 2, 0, ArgClass::Numeric));
+        assert!(!refuses_argument("abs", 1, 0, ArgClass::Numeric));
     }
 }

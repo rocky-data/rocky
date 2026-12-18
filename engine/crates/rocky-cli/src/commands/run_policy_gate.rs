@@ -140,6 +140,7 @@ fn pre_run_subjects(
     branch: bool,
 ) -> Result<(BTreeMap<String, PolicyCapability>, EmptyTouched, PathBuf)> {
     let plan = selection_plan(selection);
+    let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
     if !selection.model_only() {
         if let Some((writes, empty_touched)) = modelless_pipeline_writes(cfg, selection.pipeline) {
@@ -162,13 +163,22 @@ fn pre_run_subjects(
                 return Ok((touched, EmptyTouched::NoOp, models_dir));
             }
             // `--all` / `--models`: the model leg runs too.
-            let (models, empty_touched) =
-                selected_models(&models_dir, models_glob.as_deref(), selection);
+            let (models, empty_touched) = selected_models(
+                &models_dir,
+                models_glob.as_deref(),
+                selection,
+                target_dialects,
+            );
             touched.extend(run_subjects(models));
             return Ok((touched, empty_touched, models_dir));
         }
     }
-    let (models, empty_touched) = selected_models(&models_dir, models_glob.as_deref(), selection);
+    let (models, empty_touched) = selected_models(
+        &models_dir,
+        models_glob.as_deref(),
+        selection,
+        target_dialects,
+    );
     Ok((run_subjects(models), empty_touched, models_dir))
 }
 
@@ -178,11 +188,13 @@ fn selected_models(
     models_dir: &Path,
     models_glob: Option<&str>,
     selection: &RunSelection<'_>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> (Vec<String>, EmptyTouched) {
     use rocky_compiler::compile::{self, CompilerConfig};
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         run_vars: selection.run_vars.clone(),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let result = match models_glob {
@@ -339,6 +351,7 @@ pub(crate) async fn gate_pre_run(
         empty_touched,
         &models_dir,
         branch,
+        &super::compile::target_dialects(Some(cfg), config_path),
     )
     .await
 }
@@ -354,6 +367,7 @@ pub(crate) async fn gate_subjects(
     empty_touched: EmptyTouched,
     models_dir: &Path,
     branch: bool,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
     if !gate.applies(cfg) {
         return Ok(());
@@ -369,6 +383,7 @@ pub(crate) async fn gate_subjects(
         touched,
         empty_touched,
         models_dir,
+        target_dialects,
         state_path,
         &marker_freezes,
         None,
@@ -380,8 +395,8 @@ pub(crate) async fn gate_subjects(
 
 /// Gate the replication targets a direct run discovered, before any
 /// warehouse statement. Records through the state handle the run holds,
-/// as the governed in-run gate does. On a refusal, `refused_rows` receives
-/// the rows written, for the run to publish after it releases that handle.
+/// as the governed in-run gate does. `gate_rows` receives the rows written, on
+/// every verdict, for the run to publish if it exits early (#2833).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_replication_targets(
     gate: Option<&DirectRunGate>,
@@ -392,7 +407,7 @@ pub(crate) fn enforce_replication_targets(
     targets: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
-    refused_rows: &mut Vec<PolicyDecisionRecord>,
+    gate_rows: &mut Vec<PolicyDecisionRecord>,
 ) -> Result<()> {
     let Some(gate) = gate.filter(|g| g.applies(cfg)) else {
         return Ok(());
@@ -401,6 +416,7 @@ pub(crate) fn enforce_replication_targets(
         return Ok(());
     }
     let touched = run_subjects(targets.iter().cloned());
+    let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let models_dir = resolve_confined_config_models_dir(config_path, Some(cfg))?;
     let models_glob = resolve_config_models_glob(config_path, Some(cfg));
     let plan_id = ledger_id(run_id);
@@ -416,12 +432,15 @@ pub(crate) fn enforce_replication_targets(
         EmptyTouched::Refuse,
         &models_dir,
         models_glob.as_deref(),
+        target_dialects,
         ledger,
         marker_freezes,
         GateSubjects::ReplicationTargets,
         &mut recorded,
     );
-    enforce(verdict, &plan_id, branch).inspect_err(|_| refused_rows.append(&mut recorded))
+    let outcome = enforce(verdict, &plan_id, branch);
+    gate_rows.append(&mut recorded);
+    outcome
 }
 
 /// The refusal of a run whose verdict is `require_review` (and nothing
@@ -546,6 +565,7 @@ pub(crate) async fn gate_dag<'a>(
             &models_dir,
             // `--dag` refuses `--branch`.
             false,
+            &super::compile::target_dialects(Some(cfg), config_path),
         )
         .await?;
     }
@@ -611,6 +631,47 @@ mod tests {
 
     const RULE: &str = "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
                         scope = { any = true }\neffect = ";
+
+    /// #2618 leaves the policy gate strict: an unparseable model makes the
+    /// run's write set unknown, so a gated run is refused whole, although
+    /// the ungated run refuses only that model. A healthy project lists its
+    /// models.
+    #[test]
+    fn the_gate_refuses_a_project_with_an_unparseable_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, sql: &str| {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("good", "SELECT 1 AS id\n");
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: Some(dir.path()),
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (models, empty) = selected_models(dir.path(), None, &selection, &Default::default());
+        assert_eq!(
+            (models, empty),
+            (vec!["good".to_string()], EmptyTouched::NoOp)
+        );
+        write("bad", "SELECT * EXCLUDE (id FROM nowhere\n");
+        let (models, empty) = selected_models(dir.path(), None, &selection, &Default::default());
+        assert_eq!(
+            (models, empty),
+            (Vec::<String>::new(), EmptyTouched::Refuse)
+        );
+    }
 
     /// Only an `allow` can let a run through, so only an `allow` default or
     /// an `allow` `run` rule defers a replication run to its in-run gate.
@@ -696,5 +757,30 @@ mod tests {
                 "a branch run defers to the in-run gate: {policy}"
             );
         }
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `selected_models`.
+    #[test]
+    fn the_run_gate_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = super::RunSelection {
+            pipeline: None,
+            model: None,
+            selected: None,
+            models_dir: None,
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        let (touched, _, _) =
+            super::pre_run_subjects(&fx.config(), &fx.config, &selection, false).expect("subjects");
+        assert!(touched.contains_key("down"), "{touched:?}");
     }
 }

@@ -5,6 +5,7 @@
 //! CASE/WHEN, and comparisons. Detects type mismatches, join key
 //! incompatibilities, and provides diagnostics with suggestions.
 
+use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,12 +15,11 @@ use std::time::Instant;
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use sqlparser::ast::{self, Expr, InTarget, SelectItem, SetExpr, Statement, TableFactor};
-use sqlparser::parser::Parser;
 
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
     Diagnostic, E001, E020, E021, E022, E023, E024, E025, E026, E035, E037, E046, I001, I002,
-    SourceSpan, W001, W002, W004, W005, W006, W046, W056, W072, W075,
+    SourceSpan, W001, W002, W004, W005, W006, W024, W046, W056, W072, W075, W076,
 };
 use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
 use crate::semantic::{ModelSchema, NamedRead, SemanticGraph};
@@ -28,6 +28,7 @@ use crate::types::{
 };
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
+use rocky_sql::with_names::WithNames;
 
 /// A reference location: which file and where in the source.
 #[derive(Debug, Clone)]
@@ -147,12 +148,28 @@ impl<'a> Relations<'a> {
                 .and_then(|(s, by_name)| qualified_upstream_model(read, &s.upstream, by_name));
             return Reach::Typed(model.unwrap_or(read).to_string());
         }
-        // A model's read of its own name (the table its last run built, as
-        // the schema cache has it) is typed as before #2674.
-        if read == reader || !self.graph.models.contains_key(read) {
+        let named = reader_schema.map_or(NamedRead::NotComputed, |s| s.named_read(read));
+        // A model's read of its own name (an incremental self-read) reads the
+        // table as it is before the run writes it: typed from the source
+        // schema cache of that name, or unknown when the cache has none
+        // (#2695). Never from the model's own output: that is what the run is
+        // computing, and it is the table only when the model writes the
+        // connection's default schema. `resolve.rs` never binds a read to its
+        // reader, so a self-read binds to no model, or to a sibling that
+        // writes a table of that name.
+        if read == reader {
+            return match named {
+                NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+                NamedRead::ThatModel
+                | NamedRead::Source
+                | NamedRead::Unlisted
+                | NamedRead::NotComputed => Reach::Shadowed,
+            };
+        }
+        if !self.graph.models.contains_key(read) {
             return Reach::Typed(read.to_string());
         }
-        match reader_schema.map_or(NamedRead::NotComputed, |s| s.named_read(read)) {
+        match named {
             NamedRead::ThatModel | NamedRead::NotComputed => Reach::Typed(read.to_string()),
             NamedRead::Source => Reach::Shadowed,
             NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
@@ -177,7 +194,7 @@ impl<'a> Relations<'a> {
     }
 
     /// The column `column` of what `reader`'s read spelled `read` reaches.
-    fn column(&self, reader: &str, read: &str, column: &str) -> Option<&'a TypedColumn> {
+    pub(crate) fn column(&self, reader: &str, read: &str, column: &str) -> Option<&'a TypedColumn> {
         match self.reach(reader, read) {
             Reach::Typed(key) => {
                 let columns = self.typed.get(&key)?;
@@ -424,7 +441,7 @@ pub fn typecheck_project_for_targets(
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
-                    targets.for_model(model_name),
+                    targets,
                 ))
             })
             .collect();
@@ -611,7 +628,7 @@ pub fn typecheck_project_incremental(
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
-                    targets.for_model(model_name),
+                    targets,
                 ))
             })
             .collect();
@@ -675,8 +692,10 @@ fn compute_model_typecheck(
     model_by_name: &HashMap<&str, &rocky_core::models::Model>,
     model_names: &HashSet<String>,
     join_keys_acc: Option<&Arc<AtomicU64>>,
-    target: &OperandTarget,
+    dialects: &TargetDialects,
 ) -> ModelTypecheckOutput {
+    let target = dialects.for_model(model_name);
+    let dialect = target.parse_dialect();
     let model_start = Instant::now();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     // User-defined functions: installed for this model's inference only.
@@ -692,6 +711,7 @@ fn compute_model_typecheck(
             &model.sql,
             &model.file_path.display().to_string(),
             model_names,
+            dialect,
         )
     } else {
         ReferenceMap::default()
@@ -777,7 +797,7 @@ fn compute_model_typecheck(
     // arguments (#2553).
     let renames_columns = model_by_name
         .get(model_name)
-        .is_some_and(|m| sql_has_column_list_alias(&m.sql));
+        .is_some_and(|m| sql_has_column_list_alias(&m.sql, dialect));
     let needs_inference = udf_scope.is_active()
         || mentions_set_operation
         || renames_columns
@@ -1005,7 +1025,12 @@ fn compute_model_typecheck(
     if udf_scope.is_active()
         && let Some(model) = model_by_name.get(model_name)
     {
-        crate::udf::apply_direct_call_types(&model.sql, graph.functions(), &mut typed_cols);
+        crate::udf::apply_direct_call_types(
+            &model.sql,
+            graph.functions(),
+            &mut typed_cols,
+            dialect,
+        );
     }
     diagnostics.extend(udf_scope.finish());
     let enhanced_diags = enhanced_inference(
@@ -1029,6 +1054,7 @@ fn compute_model_typecheck(
         model_schema,
         graph,
         model_by_name,
+        dialects,
     ));
 
     // Step 2c: GROUP BY validity (E044) and ambiguous bare names (E029).
@@ -1055,15 +1081,50 @@ fn compute_model_typecheck(
             model_name,
             &model.sql,
             &relation_columns,
+            dialect,
         ));
         // E065 / E066 / E067: an aggregate or window in WHERE, and a
         // GROUP BY position out of range. Read from the SQL alone.
         diagnostics.extend(crate::clause_placement::check_clause_placement(
-            model_name, &model.sql,
+            model_name, &model.sql, dialect,
         ));
+        // W076: the target warehouses read this SQL differently (#3028).
+        if target.reads_sql_ambiguously(&model.sql) {
+            let unruled = target.only_unruled();
+            let (message, suggestion) = if unruled.is_empty() {
+                (
+                    format!(
+                        "the warehouses model '{model_name}' runs on read its SQL differently, \
+                         so Rocky checks it with no warehouse's rules and a check can pass on \
+                         SQL one of them runs as something else"
+                    ),
+                    "Rewrite the SQL without a `/*` inside a comment, a `\\` inside a string, \
+                     or an `E'...'` string. Or run the model on one warehouse. \
+                     `rocky compile --deny-warnings W076` makes this an error"
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "Rocky has no rules for the target warehouse ({}), so it cannot tell \
+                         how it reads the SQL of model '{model_name}'. Rocky checks it with no \
+                         warehouse's rules and a check can pass on SQL the warehouse runs as \
+                         something else",
+                        unruled.join(", ")
+                    ),
+                    "Rewrite the SQL without a `/*` inside a comment, a `\\` inside a string, \
+                     or an `E'...'` string. Running the model on one warehouse does not help \
+                     while Rocky has no rules for it. \
+                     `rocky compile --deny-warnings W076` makes this an error"
+                        .to_string(),
+                )
+            };
+            diagnostics
+                .push(Diagnostic::warning(W076, model_name, message).with_suggestion(suggestion));
+        }
         // E071: set-operation branches with different column counts.
         diagnostics.extend(crate::set_operation::check_set_operation_widths(
-            model_name, &model.sql,
+            model_name, &model.sql, dialect,
         ));
         // W072: set-operation branch types with no common supertype.
         diagnostics.extend(check_set_branch_types(
@@ -1077,6 +1138,7 @@ fn compute_model_typecheck(
             model_name,
             &model.sql,
             &relation_columns,
+            dialect,
         ));
         // E061 / W002: the output repeats a column name. Error for strategies
         // that write into the existing table, warning otherwise.
@@ -1138,8 +1200,10 @@ fn compute_model_typecheck(
             model,
             &typed_cols,
             model_schema.schema_is_complete(),
+            dialect,
         ));
-        let mut time_interval_diagnostics = check_time_interval_strategy(model, &typed_cols);
+        let mut time_interval_diagnostics =
+            check_time_interval_strategy(model, &typed_cols, dialect);
         // E022 reads the column's nullable bit, which is only a fact when every
         // column it traces back to has a known type. A cast takes its target
         // type whatever its input is, so `CAST(d AS DATE)` over a source with
@@ -1158,14 +1222,18 @@ fn compute_model_typecheck(
             model_schema.schema_is_complete(),
         ));
         // W075 reads nullable bits too, so it asks the same proof as E022.
-        diagnostics.extend(check_merge_key_nullability(model, &typed_cols, |column| {
-            nullability_is_proven(graph, relations, model_name, column)
-        }));
+        diagnostics.extend(check_merge_key_nullability(
+            model,
+            &typed_cols,
+            |column| nullability_is_proven(graph, relations, model_name, column),
+            dialect,
+        ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
             model,
             &typed_cols,
             model_schema.schema_is_complete(),
             model_schema.has_star,
+            dialect,
         ));
         // After the checks above (which judge the SELECT's own columns):
         // a snapshot's table also holds its metadata columns.
@@ -1218,6 +1286,7 @@ fn check_known_missing_upstream_refs(
     model_schema: &ModelSchema,
     graph: &SemanticGraph,
     model_by_name: &HashMap<&str, &rocky_core::models::Model>,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     use rocky_core::physical_edges::fold_identifier;
     let Some(model) = model_by_name.get(model_name) else {
@@ -1238,6 +1307,7 @@ fn check_known_missing_upstream_refs(
         if !has_provably_fixed_output_names(
             &upstream_model.sql,
             upstream_schema.star_columns_complete,
+            dialects.parse_dialect(&upstream_model.config.name),
         ) {
             continue;
         }
@@ -1302,7 +1372,11 @@ fn check_known_missing_upstream_refs(
             }
         })
         .collect();
-    crate::source_refs::check_upstream_model_column_refs(model, &upstreams)
+    crate::source_refs::check_upstream_model_column_refs(
+        model,
+        &upstreams,
+        dialects.parse_dialect(model_name),
+    )
 }
 
 /// The upstream model whose `[target]` table a qualified read names, for a
@@ -1361,8 +1435,12 @@ pub(crate) fn is_warehouse_pseudo_column(name: &str) -> bool {
 /// neither does a set operation, a star, or a string-quoted alias. A plain
 /// `*` counts only with `plain_star_is_known`: the semantic graph proved what
 /// it expands to ([`ModelSchema::star_columns_complete`], #2701).
-pub(crate) fn has_provably_fixed_output_names(sql: &str, plain_star_is_known: bool) -> bool {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+pub(crate) fn has_provably_fixed_output_names(
+    sql: &str,
+    plain_star_is_known: bool,
+    dialect: ParseDialect,
+) -> bool {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -1437,6 +1515,7 @@ fn calls_expanding_function(expr: &Expr) -> bool {
 fn check_time_interval_strategy(
     model: &rocky_core::models::Model,
     typed_cols: &[crate::types::TypedColumn],
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::models::StrategyConfig;
     use rocky_ir::TimeGrain;
@@ -1492,7 +1571,13 @@ fn check_time_interval_strategy(
         );
         // Without the column we can't run E021/E022/E025; bail on column-shape
         // checks but still validate first_partition and the SQL placeholders.
-        diagnostics.extend(check_time_interval_placeholders(model_name, &model.sql));
+        diagnostics.extend(check_time_interval_placeholders(
+            model_name,
+            &model.sql,
+            time_column,
+            granularity,
+            dialect,
+        ));
         if let Some(fp) = first_partition {
             diagnostics.extend(check_first_partition(model_name, granularity, fp));
         }
@@ -1532,7 +1617,7 @@ fn check_time_interval_strategy(
     // whatever the upstream column allows.
     if type_known
         && column.nullable
-        && !where_rejects_null_column(&model.sql, time_column, NullFilter::Comparison)
+        && !where_rejects_null_column(&model.sql, time_column, NullFilter::Comparison, dialect)
     {
         diagnostics.push(
             Diagnostic::error(
@@ -1581,8 +1666,14 @@ fn check_time_interval_strategy(
         );
     }
 
-    // E024: validate placeholder usage in the SQL body.
-    diagnostics.extend(check_time_interval_placeholders(model_name, &model.sql));
+    // E024 / W024: validate placeholder usage in the SQL body.
+    diagnostics.extend(check_time_interval_placeholders(
+        model_name,
+        &model.sql,
+        time_column,
+        granularity,
+        dialect,
+    ));
 
     // E026: first_partition format must match the granularity.
     if let Some(fp) = first_partition {
@@ -1732,6 +1823,7 @@ fn check_merge_key_nullability(
     model: &rocky_core::models::Model,
     typed_cols: &[crate::types::TypedColumn],
     nullability_proven: impl Fn(&str) -> bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::models::StrategyConfig;
 
@@ -1752,7 +1844,7 @@ fn check_merge_key_nullability(
             let nullable = column.data_type != crate::types::RockyType::Unknown
                 && column.nullable
                 && nullability_proven(name)
-                && !where_rejects_null_column(&model.sql, name, NullFilter::AlsoIsNotNull);
+                && !where_rejects_null_column(&model.sql, name, NullFilter::AlsoIsNotNull, dialect);
             nullable.then(|| {
                 Diagnostic::warning(
                     W075,
@@ -1807,6 +1899,7 @@ fn check_incremental_strategy(
     model: &rocky_core::models::Model,
     typed_cols: &[TypedColumn],
     schema_complete: bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     use rocky_core::incremental_filter::{PLACEHOLDER, has_placeholder};
     use rocky_core::models::StrategyConfig;
@@ -1917,7 +2010,9 @@ fn check_incremental_strategy(
         );
     }
 
-    if !has_placeholder(&model.sql) && !watermark_is_direct_passthrough(&model.sql, watermark) {
+    if !has_placeholder(&model.sql)
+        && !watermark_is_direct_passthrough(&model.sql, watermark, dialect)
+    {
         diagnostics.push(
             Diagnostic::error(
                 E046,
@@ -1988,10 +2083,10 @@ fn check_incremental_strategy(
 /// name, a column read from a CTE or a derived table (whose own body may
 /// aggregate), or a top-level `LIMIT` / `OFFSET` / `FETCH` (which picks rows
 /// before the filter would).
-fn watermark_is_direct_passthrough(sql: &str, watermark: &str) -> bool {
+fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDialect) -> bool {
     use rocky_sql::lineage::{TableBinding, TransformKind};
 
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -2000,7 +2095,7 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str) -> bool {
     if query.with.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
         return false;
     }
-    let Ok(lineage) = rocky_sql::lineage::extract_lineage(sql) else {
+    let Ok(lineage) = rocky_sql::lineage::extract_lineage_with(sql, dialect) else {
         return false;
     };
     let mut edges = lineage
@@ -2050,8 +2145,32 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str) -> bool {
 ///
 /// When the SQL does not parse, the check cannot see where the placeholders
 /// are, so it fails closed with E024.
-fn check_time_interval_placeholders(model_name: &str, sql: &str) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+///
+/// W024 (#2770) — when E024 passes, the window must also bound
+/// `time_column`. The run deletes the target rows whose `time_column` is in
+/// the window, then inserts the model's rows. A model that filters the window
+/// on another column can emit a row whose `time_column` is outside the window.
+/// No later run deletes that row, so each re-run inserts it again. W024
+/// repeats the E024 walk, but counts a comparison only when its column side
+/// names `time_column` or a column the SQL renames to it
+/// ([`time_column_names`]). It is a warning: Rocky cannot see through every
+/// rename, and two columns can hold the same value.
+///
+/// A rename counts only when it keeps the value inside the partition window
+/// of `grain` (#2907, [`keeps_window`]). A truncation coarser than the grain
+/// (`DATE_TRUNC('month', ts) AS d` at `granularity = "day"`) or a shift
+/// (`ts - INTERVAL 1 DAY AS d`) moves the emitted `time_column` off the
+/// window the filter bounds. The same holds for the column side of the
+/// filter (`d - INTERVAL 1 DAY >= @start_date`). W024 then fires with a
+/// message that names the shift or truncation.
+fn check_time_interval_placeholders(
+    model_name: &str,
+    sql: &str,
+    time_column: &str,
+    grain: rocky_ir::TimeGrain,
+    dialect: ParseDialect,
+) -> Vec<Diagnostic> {
+    let Ok(statements) = dialect.parse(sql) else {
         return vec![
             Diagnostic::error(
                 E024,
@@ -2068,7 +2187,124 @@ fn check_time_interval_placeholders(model_name: &str, sql: &str) -> Vec<Diagnost
     let bound = emitted_rows_window_bound(&statements);
     let mut diags = Vec::new();
     match (bound.start, bound.end) {
-        (true, true) => {}
+        (true, true) => {
+            let names = time_column_names(&statements, time_column, Some(grain));
+            let on_time_column =
+                emitted_rows_window_bound_on(&statements, &names, Some(grain), Judge::default());
+            let bounds = |b: WindowBound| b.start && b.end;
+            if bounds(on_time_column) {
+                // The window bounds time_column.
+            } else if bounds(emitted_rows_window_bound_on(
+                &statements,
+                &time_column_names(&statements, time_column, None),
+                None,
+                Judge::default(),
+            )) {
+                // The filter reaches time_column only through a rename or a
+                // filter term that moves the value off the window, or its
+                // placeholder side widens the window. Name the cause the
+                // model has.
+                let free_names = time_column_names(&statements, time_column, None);
+                let passes = |judge: Judge| {
+                    bounds(emitted_rows_window_bound_on(
+                        &statements,
+                        &free_names,
+                        None,
+                        judge,
+                    ))
+                };
+                let shift_cause = !passes(Judge {
+                    shift: true,
+                    ..Judge::default()
+                });
+                let inclusive_cause = !passes(Judge {
+                    inclusive: true,
+                    ..Judge::default()
+                });
+                let truncation_cause = !bounds(emitted_rows_window_bound_on(
+                    &statements,
+                    &names,
+                    Some(grain),
+                    Judge {
+                        grain_only: true,
+                        ..Judge::default()
+                    },
+                ));
+                let mut causes: Vec<String> = Vec::new();
+                let mut fixes: Vec<&str> = Vec::new();
+                if shift_cause {
+                    causes.push("it moves `@start_date` earlier or `@end_date` later".to_string());
+                    fixes.push("compare it to `@start_date` and `@end_date` with no shift that widens the window");
+                }
+                if inclusive_cause {
+                    causes.push(
+                        "it ends the window with `<= @end_date` or `BETWEEN ... AND \
+                         @end_date`, which also reads the first instant of the next \
+                         partition (on a DATE column, its whole first day)"
+                            .to_string(),
+                    );
+                    fixes.push("end the window with `< @end_date`");
+                }
+                if truncation_cause || (!shift_cause && !inclusive_cause) {
+                    causes.push(format!(
+                        "it reaches it only through a shift, a truncation coarser than \
+                         the granularity '{grain}', or a function Rocky does not know to \
+                         keep the value in the window",
+                        grain = grain_name(grain),
+                    ));
+                    fixes.push(
+                        "use a cast, `DATE()` or a truncation no coarser than the granularity, \
+                         which keeps the value inside the window",
+                    );
+                }
+                let cause = causes.join(", and ");
+                let suggestion = {
+                    let joined = fixes.join(", and ");
+                    let mut chars = joined.chars();
+                    chars
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                        .unwrap_or_default()
+                };
+                diags.push(
+                    Diagnostic::warning(
+                        W024,
+                        model_name,
+                        format!(
+                            "time_interval model's window filter does not bound its \
+                             time_column '{time_column}' on a partition: {cause}. The emitted \
+                             '{time_column}' can be outside the window. A run deletes only the \
+                             target rows whose '{time_column}' is in the window, so such a row \
+                             is inserted again on each re-run of that partition",
+                        ),
+                    )
+                    .with_suggestion(format!(
+                        "Filter on '{time_column}' itself, as in `WHERE {time_column} >= \
+                         @start_date AND {time_column} < @end_date` in an outer query. \
+                         {suggestion}"
+                    )),
+                );
+            } else {
+                diags.push(
+                    Diagnostic::warning(
+                        W024,
+                        model_name,
+                        format!(
+                            "time_interval model filters the window on a column other than \
+                             its time_column '{time_column}'. A run deletes only the target \
+                             rows whose '{time_column}' is in the window, so a row whose \
+                             '{time_column}' is outside the window is inserted again on each \
+                             re-run of that partition"
+                        ),
+                    )
+                    .with_suggestion(format!(
+                        "Filter on '{time_column}' or on the column it is projected from, as \
+                         in `WHERE {time_column} >= @start_date AND {time_column} < \
+                         @end_date`. Or set time_column to the column the filter uses"
+                    )),
+                );
+            }
+        }
         (false, false) => {
             diags.push(
                 Diagnostic::error(
@@ -2109,6 +2345,376 @@ fn check_time_interval_placeholders(model_name: &str, sql: &str) -> Vec<Diagnost
     diags
 }
 
+/// The lowercased names a [`W024`] window comparison may use for
+/// `time_column`. The set starts with the column itself and grows, to a fixed
+/// point, by the links below, found anywhere in the model's SQL. The first
+/// four links and the positional link feed each other, so the whole set is
+/// repeated until it stops growing:
+///
+/// - a rename `<term> AS <name in the set>` in a projection
+///   (`SELECT event_ts AS ts`) adds the columns of the term;
+/// - a column list on a CTE or derived table (`WITH w(ts) AS (SELECT
+///   event_ts ...)`), with a listed name in the set, adds the columns of the
+///   term at the same position;
+/// - an equality of two plain columns (`ON e.ts = s.d`), one in the set,
+///   adds the other;
+/// - `<term> IN (SELECT <term2> ...)`, with a column of `<term>` in the set,
+///   adds the columns of `<term2>`;
+/// - a later branch of a set operation (`UNION`, `INTERSECT`, `EXCEPT`),
+///   with a column of the first branch at the same position in the set, adds
+///   the columns of the branch's term at that position (#3083). After a
+///   positional link into a branch, only the positional links of a set
+///   operation inside that branch apply (#3104): in its subqueries, or in a
+///   CTE it reads, directly or through another CTE. So the links of one set
+///   operation, or of two unrelated ones, do not chain, and a rename or an
+///   equality in between cannot carry one branch's column to another's.
+///
+/// A term is a column term ([`is_column_term`]), as in
+/// `CAST(event_ts AS DATE)`. With `grain` set, a rename or `IN` link counts
+/// only when each of its terms keeps the value inside the partition window
+/// ([`keeps_window`], #2907): a shift or a coarser truncation does not. With
+/// `grain` unset, every column term counts; [`W024`] uses that set only to
+/// word its message. Qualifiers are ignored. The links are taken
+/// wherever they appear (under `OR`, in an outer join), and names are not
+/// scoped to a subquery: a set operation inside a branch can link a column
+/// that has the same name as one the branch reads from another table. So the
+/// set can be too large: W024 then stays quiet. A link missing from this list
+/// (a column list after a wildcard, for one) makes the set too small, and
+/// W024 can then fire on a correct model. So can a name that a later hop
+/// adds: a positional link adds `d` from one branch, and another branch's
+/// truncated `d` then reads as the time column.
+fn time_column_names(
+    statements: &[Statement],
+    time_column: &str,
+    grain: Option<rocky_ir::TimeGrain>,
+) -> HashSet<String> {
+    use sqlparser::ast::{Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    /// A link of a later set-operation branch (#3083): `key` is the output
+    /// name at a position, `columns` the names in the branch's term there.
+    struct Positional {
+        key: String,
+        columns: Vec<String>,
+        /// The query that holds the set operation, as an index into the
+        /// queries in visit order.
+        query: usize,
+        /// The branch, by address: the AST does not move during the walk.
+        branch: *const ast::Select,
+    }
+
+    #[derive(Default)]
+    struct Renames {
+        /// When any name in the first list is in the set, add every name in
+        /// the second.
+        links: Vec<(Vec<String>, Vec<String>)>,
+        /// The grain a renaming term must keep the value inside, if any.
+        grain: Option<rocky_ir::TimeGrain>,
+        positional: Vec<Positional>,
+        /// The queries visited so far.
+        queries: usize,
+        /// For each open query or `SELECT`, innermost last: the queries with
+        /// positional links inside it, and the length of [`Self::ctes`] when
+        /// it opened.
+        open: Vec<(HashSet<usize>, usize)>,
+        /// The CTEs visible here, innermost last: lowercased name and the
+        /// queries with positional links inside it. A CTE is listed only
+        /// after its body, so a recursive reference adds nothing.
+        ctes: Vec<(String, HashSet<usize>)>,
+        /// The parenthesised branches of a set operation, by address. The
+        /// operation above them has read each one with its own names, so
+        /// the walk must not read it again as a query of its own.
+        branch_queries: HashSet<*const ast::Query>,
+        /// The lowercased name of each CTE whose body is not visited yet.
+        cte_bodies: HashMap<*const ast::Query, String>,
+        /// The queries with positional links inside each `SELECT` that has
+        /// any.
+        inside: HashMap<*const ast::Select, HashSet<usize>>,
+    }
+    impl Renames {
+        /// Whether `expr` can carry a rename link: a column term that, when
+        /// a grain is set, keeps the value inside its window.
+        fn renames(&self, expr: &Expr) -> bool {
+            is_column_term(expr) && self.grain.is_none_or(|grain| keeps_window(expr, grain))
+        }
+
+        fn add_set_expr(&mut self, body: &SetExpr) {
+            self.add_branch(body, &[]);
+        }
+
+        /// `names` are the output names a set operation above gives this
+        /// branch by position (the first branch's, #3083). A term at a
+        /// position with a name links to it, so a later branch that filters
+        /// its own unaliased column still reaches the name. `BY NAME`
+        /// matches by name, so it passes no list.
+        fn add_branch(&mut self, body: &SetExpr, names: &[String]) {
+            match body {
+                SetExpr::Select(select) => {
+                    // A wildcard hides the positions after it.
+                    let mut positional = true;
+                    for (index, item) in select.projection.iter().enumerate() {
+                        if matches!(
+                            item,
+                            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                        ) {
+                            positional = false;
+                        }
+                        if let SelectItem::ExprWithAlias { expr, alias } = item
+                            && self.renames(expr)
+                        {
+                            let mut terms = Vec::new();
+                            column_term_names(expr, &mut terms);
+                            self.links.push((vec![alias.value.to_lowercase()], terms));
+                        }
+                        let (SelectItem::UnnamedExpr(expr)
+                        | SelectItem::ExprWithAlias { expr, .. }) = item
+                        else {
+                            continue;
+                        };
+                        if positional
+                            && let Some(name) = names.get(index)
+                            && !name.is_empty()
+                            && self.renames(expr)
+                        {
+                            let mut terms = Vec::new();
+                            column_term_names(expr, &mut terms);
+                            self.positional.push(Positional {
+                                key: name.clone(),
+                                columns: terms,
+                                query: self.queries,
+                                branch: std::ptr::from_ref(select.as_ref()),
+                            });
+                        }
+                    }
+                }
+                SetExpr::SetOperation {
+                    left,
+                    right,
+                    set_quantifier,
+                    ..
+                } => {
+                    let by_name = matches!(
+                        set_quantifier,
+                        ast::SetQuantifier::ByName
+                            | ast::SetQuantifier::AllByName
+                            | ast::SetQuantifier::DistinctByName
+                    );
+                    let own;
+                    let names = if by_name {
+                        &[]
+                    } else if names.is_empty() {
+                        own = first_branch_output_names(body);
+                        &own[..]
+                    } else {
+                        names
+                    };
+                    self.add_branch(left, names);
+                    self.add_branch(right, names);
+                }
+                // A parenthesised branch takes the same positions.
+                SetExpr::Query(query) => {
+                    self.branch_queries
+                        .insert(std::ptr::from_ref(query.as_ref()));
+                    self.add_branch(&query.body, names);
+                }
+                _ => {}
+            }
+        }
+
+        /// A column list on a CTE or derived table (`w(order_date)`) renames
+        /// each output column of its body, by position.
+        fn add_alias_columns(&mut self, alias: &ast::TableAlias, body: &SetExpr) {
+            if alias.columns.is_empty() {
+                return;
+            }
+            match body {
+                SetExpr::Select(select) => {
+                    // A wildcard hides the positions; no link is added.
+                    if select.projection.iter().any(|item| {
+                        !matches!(
+                            item,
+                            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                        )
+                    }) {
+                        return;
+                    }
+                    for (column, item) in alias.columns.iter().zip(&select.projection) {
+                        let (SelectItem::UnnamedExpr(expr)
+                        | SelectItem::ExprWithAlias { expr, .. }) = item
+                        else {
+                            continue;
+                        };
+                        if self.renames(expr) {
+                            let mut names = Vec::new();
+                            column_term_names(expr, &mut names);
+                            self.links
+                                .push((vec![column.name.value.to_lowercase()], names));
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.add_alias_columns(alias, left);
+                    self.add_alias_columns(alias, right);
+                }
+                SetExpr::Query(query) => self.add_alias_columns(alias, &query.body),
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Renames {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            self.queries += 1;
+            let before = self.positional.len();
+            if !self.branch_queries.contains(&std::ptr::from_ref(query)) {
+                self.add_set_expr(&query.body);
+            }
+            let mut inside = HashSet::new();
+            if self.positional.len() > before {
+                inside.insert(self.queries);
+            }
+            self.open.push((inside, self.ctes.len()));
+            if let Some(with) = &query.with {
+                for cte in &with.cte_tables {
+                    self.add_alias_columns(&cte.alias, &cte.query.body);
+                    self.cte_bodies.insert(
+                        std::ptr::from_ref(cte.query.as_ref()),
+                        cte.alias.name.value.to_lowercase(),
+                    );
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            if let Some((inside, visible)) = self.open.pop() {
+                self.ctes.truncate(visible);
+                // A CTE counts only where it is read.
+                if let Some(name) = self.cte_bodies.remove(&std::ptr::from_ref(query)) {
+                    self.ctes.push((name, inside));
+                } else if let Some((outer, _)) = self.open.last_mut() {
+                    outer.extend(inside);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_select(&mut self, _: &ast::Select) -> ControlFlow<()> {
+            self.open.push((HashSet::new(), self.ctes.len()));
+            ControlFlow::Continue(())
+        }
+        fn post_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+            if let Some((inside, _)) = self.open.pop()
+                && !inside.is_empty()
+            {
+                if let Some((outer, _)) = self.open.last_mut() {
+                    outer.extend(&inside);
+                }
+                self.inside.insert(std::ptr::from_ref(select), inside);
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, relation: &ast::ObjectName) -> ControlFlow<()> {
+            if let [ast::ObjectNamePart::Identifier(ident)] = relation.0.as_slice() {
+                let name = ident.value.to_lowercase();
+                if let Some((_, inside)) = self.ctes.iter().rev().find(|(cte, _)| *cte == name)
+                    && let Some((outer, _)) = self.open.last_mut()
+                {
+                    outer.extend(inside);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &ast::TableFactor) -> ControlFlow<()> {
+            if let ast::TableFactor::Derived {
+                subquery,
+                alias: Some(alias),
+                ..
+            } = factor
+            {
+                self.add_alias_columns(alias, &subquery.body);
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let plain = |e: &Expr| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+            match expr {
+                Expr::BinaryOp {
+                    left,
+                    op: ast::BinaryOperator::Eq,
+                    right,
+                } if plain(left) && plain(right) => {
+                    let (mut l, mut r) = (Vec::new(), Vec::new());
+                    column_term_names(left, &mut l);
+                    column_term_names(right, &mut r);
+                    self.links.push((l.clone(), r.clone()));
+                    self.links.push((r, l));
+                }
+                Expr::In {
+                    expr,
+                    target: InTarget::Subquery(subquery),
+                    ..
+                } if self.renames(expr) => {
+                    if let SetExpr::Select(select) = subquery.body.as_ref()
+                        && let [
+                            SelectItem::UnnamedExpr(inner)
+                            | SelectItem::ExprWithAlias { expr: inner, .. },
+                        ] = select.projection.as_slice()
+                        && self.renames(inner)
+                    {
+                        let (mut outer, mut inner_names) = (Vec::new(), Vec::new());
+                        column_term_names(expr, &mut outer);
+                        column_term_names(inner, &mut inner_names);
+                        self.links.push((outer, inner_names));
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut renames = Renames {
+        grain,
+        ..Renames::default()
+    };
+    for statement in statements {
+        let _ = statement.visit(&mut renames);
+    }
+    // Each name is reached in a scope: `None` without a positional link, or
+    // the queries inside the branch that the last positional link entered.
+    // Every branch with nothing inside shares one empty scope. A positional
+    // link fires from `None`, or when its query is in the scope. Each name
+    // and scope pair is handled once, so the work is polynomial.
+    let nothing = HashSet::new();
+    type Scope = Option<*const HashSet<usize>>;
+    let mut reached: HashMap<String, HashSet<Scope>> = HashMap::new();
+    let mut todo: Vec<(&str, Option<&HashSet<usize>>)> = Vec::new();
+    let time_column = time_column.to_lowercase();
+    todo.push((&time_column, None));
+    while let Some((name, scope)) = todo.pop() {
+        let scopes = reached.entry(name.to_owned()).or_default();
+        // `None` allows every link, so it covers the other scopes.
+        if scopes.contains(&None) || !scopes.insert(scope.map(std::ptr::from_ref)) {
+            continue;
+        }
+        for (keys, columns) in &renames.links {
+            if keys.iter().any(|key| key == name) {
+                todo.extend(columns.iter().map(|column| (column.as_str(), scope)));
+            }
+        }
+        for link in &renames.positional {
+            if link.key == name && scope.is_none_or(|inside| inside.contains(&link.query)) {
+                let inside = renames.inside.get(&link.branch).unwrap_or(&nothing);
+                todo.extend(
+                    link.columns
+                        .iter()
+                        .map(|column| (column.as_str(), Some(inside))),
+                );
+            }
+        }
+    }
+    reached.into_keys().collect()
+}
+
 /// Which window placeholders bound a row set. `start` is set when every row
 /// in the set passed a row filter on `@start_date`; `end` likewise for
 /// `@end_date`.
@@ -2138,9 +2744,75 @@ impl WindowBound {
     }
 }
 
-/// The CTEs visible at a point in the query, innermost last: lowercased name
-/// and the bound of the rows it holds.
-type CteScope = Vec<(String, WindowBound)>;
+/// What the window walk knows at a point in the query.
+#[derive(Default)]
+struct CteScope<'c> {
+    /// The CTEs visible here, innermost last: lowercased name and the bound
+    /// of the rows it holds.
+    ctes: Vec<(String, WindowBound)>,
+    /// When set, a placeholder comparison counts only when its column side
+    /// names one of these lowercased columns ([`W024`]). `None` counts a
+    /// comparison on any column ([`E024`]).
+    columns: Option<&'c HashSet<String>>,
+    /// When set with [`Self::columns`], the column side must also keep the
+    /// value inside the window of this grain ([`keeps_window`], #2907):
+    /// `order_date - INTERVAL 1 DAY >= @start_date` does not bound
+    /// `order_date`.
+    grain: Option<rocky_ir::TimeGrain>,
+    /// Judge the direction of a placeholder shift without [`Self::grain`]
+    /// (W024 cause finding). Implied by `grain`, except for a
+    /// `grain_only` walk.
+    judge_shift: bool,
+    /// Judge an inclusive end (`<= @end_date`, `BETWEEN ... AND @end_date`)
+    /// without [`Self::grain`] (W024 cause finding). Implied by `grain`, except for a
+    /// `grain_only` walk.
+    judge_inclusive: bool,
+}
+
+impl CteScope<'_> {
+    /// Whether `<= end` and `BETWEEN ... AND end` fail to bound the end:
+    /// `@end_date` is the first instant of the next partition, so the
+    /// comparison reads it (on a `DATE` column, its whole first day). An end
+    /// that carries a shift, such as `@end_date - INTERVAL 1 DAY`, or a
+    /// function of unknown direction (`DATEADD`), does not count: the
+    /// comparison may stop inside the partition. Only the [`W024`] walk
+    /// judges this; [`E024`] accepts them.
+    fn inclusive_end_reads_next(&self, end: &Expr) -> bool {
+        self.columns.is_some() && self.judge_inclusive && placeholder_shift(end) == Shift::None
+    }
+
+    /// Whether a shift on the placeholder side widens the window past the
+    /// partition (#3065): `@start_date` moved earlier, or `@end_date` moved
+    /// later. Only the [`W024`] walk judges direction: with [`Self::grain`]
+    /// set (but not a `grain_only` walk), or with the cause-finding walk's
+    /// `judge_shift`. The plain grain-free walk still passes, so W024 can
+    /// name the shift. [`E024`] accepts any shift. A shift of unknown
+    /// direction does not widen.
+    fn widens(&self, edge: WindowEdge, placeholder: &Expr) -> bool {
+        self.columns.is_some()
+            && self.judge_shift
+            && matches!(
+                (edge, placeholder_shift(placeholder)),
+                (WindowEdge::Start, Shift::Earlier) | (WindowEdge::End, Shift::Later)
+            )
+    }
+
+    /// Whether a column term (see [`is_column_term`]) may carry a window
+    /// bound under this walk: always for [`E024`], and for [`W024`] only when
+    /// one of its columns is in [`Self::columns`] and, with [`Self::grain`]
+    /// set, the term keeps the value inside the window.
+    fn counts_column(&self, expr: &Expr) -> bool {
+        match self.columns {
+            None => true,
+            Some(columns) => {
+                let mut names = Vec::new();
+                column_term_names(expr, &mut names);
+                names.iter().any(|name| columns.contains(name))
+                    && self.grain.is_none_or(|grain| keeps_window(expr, grain))
+            }
+        }
+    }
+}
 
 /// The window bound of every row the model emits (#2233 follow-up).
 ///
@@ -2165,37 +2837,130 @@ type CteScope = Vec<(String, WindowBound)>;
 /// Anything but a single query statement is unbounded (fail closed).
 fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
     match statements {
-        [Statement::Query(query)] => query_window_bound(query, &mut CteScope::new()),
+        [Statement::Query(query)] => query_window_bound(query, &mut CteScope::default()),
         _ => WindowBound::default(),
     }
 }
 
-fn query_window_bound(query: &ast::Query, scope: &mut CteScope) -> WindowBound {
-    let outer = scope.len();
+/// Which placeholder-side checks a [`W024`] walk makes beyond the ones a
+/// grain implies.
+#[derive(Clone, Copy, Default)]
+struct Judge {
+    shift: bool,
+    inclusive: bool,
+    /// With a grain, judge only the column-side truncation: the grain does
+    /// not imply the shift and inclusive-end checks (W024 cause finding).
+    grain_only: bool,
+}
+
+/// [`emitted_rows_window_bound`], counting only comparisons on a column in
+/// `columns` (lowercased) and, with `grain` set, only through a term that
+/// keeps the value inside the window ([`keeps_window`]).
+fn emitted_rows_window_bound_on(
+    statements: &[Statement],
+    columns: &HashSet<String>,
+    grain: Option<rocky_ir::TimeGrain>,
+    judge: Judge,
+) -> WindowBound {
+    match statements {
+        [Statement::Query(query)] => query_window_bound(
+            query,
+            &mut CteScope {
+                ctes: Vec::new(),
+                columns: Some(columns),
+                grain,
+                judge_shift: judge.shift || (grain.is_some() && !judge.grain_only),
+                judge_inclusive: judge.inclusive || (grain.is_some() && !judge.grain_only),
+            },
+        ),
+        _ => WindowBound::default(),
+    }
+}
+
+fn query_window_bound(query: &ast::Query, scope: &mut CteScope<'_>) -> WindowBound {
+    query_window_bound_as(query, &[], scope)
+}
+
+/// [`query_window_bound`] for a query whose output columns a column list
+/// renames by position (`WITH w(order_date) AS (...)`, `(...) AS
+/// w(order_date)`). `list` holds the lowercased names, or is empty.
+fn query_window_bound_as(
+    query: &ast::Query,
+    list: &[String],
+    scope: &mut CteScope<'_>,
+) -> WindowBound {
+    let outer = scope.ctes.len();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             // A CTE sees the CTEs declared before it. A recursive CTE's
             // reference to itself resolves to whatever was in scope before
             // it (usually a base table), so its recursive branch is
             // unbounded unless filtered.
-            let bound = query_window_bound(&cte.query, scope);
-            scope.push((cte.alias.name.value.to_lowercase(), bound));
+            let list = lowercase_column_list(&cte.alias);
+            let bound = query_window_bound_as(&cte.query, &list, scope);
+            scope
+                .ctes
+                .push((cte.alias.name.value.to_lowercase(), bound));
         }
     }
-    let bound = set_expr_window_bound(&query.body, scope);
-    scope.truncate(outer);
+    let bound = set_expr_window_bound(&query.body, list, scope);
+    scope.ctes.truncate(outer);
     bound
 }
 
-fn set_expr_window_bound(body: &SetExpr, scope: &mut CteScope) -> WindowBound {
+fn set_expr_window_bound(body: &SetExpr, list: &[String], scope: &mut CteScope<'_>) -> WindowBound {
     match body {
-        SetExpr::Select(select) => select_window_bound(select, scope),
-        SetExpr::Query(query) => query_window_bound(query, scope),
+        SetExpr::Select(select) => select_window_bound(select, list, scope),
+        SetExpr::Query(query) => query_window_bound_as(query, list, scope),
         SetExpr::SetOperation {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            set_quantifier,
         } => {
-            let left = set_expr_window_bound(left, scope);
-            let right = set_expr_window_bound(right, scope);
+            // The output of a set operation takes its names from the first
+            // branch, by position (#3077). With no column list above, every
+            // branch gets those names, so a later branch's moving term is
+            // seen as emitting the linked name whatever it is aliased to.
+            // `BY NAME` matches by name instead, so it keeps the list.
+            let by_name = matches!(
+                set_quantifier,
+                ast::SetQuantifier::ByName
+                    | ast::SetQuantifier::AllByName
+                    | ast::SetQuantifier::DistinctByName
+            );
+            // A column list shorter than the output renames only the
+            // first positions. Later positions keep the first branch's
+            // names (#3086).
+            let first;
+            let list = if !by_name {
+                let mut names = first_branch_output_names(body);
+                if names.len() > list.len() {
+                    for (slot, given) in names.iter_mut().zip(list) {
+                        slot.clone_from(given);
+                    }
+                    first = names;
+                    &first[..]
+                } else {
+                    list
+                }
+            } else {
+                list
+            };
+            // A `BY NAME` right branch is matched by name, so the list does
+            // not apply to it by position: each right column takes the list
+            // entry at the position of the left column with its name.
+            let by_name_list;
+            let right_list: &[String] = if by_name && !list.is_empty() {
+                by_name_list = by_name_right_list(left, right, list);
+                &by_name_list[..]
+            } else if by_name {
+                &[]
+            } else {
+                list
+            };
+            let left = set_expr_window_bound(left, list, scope);
+            let right = set_expr_window_bound(right, right_list, scope);
             match op {
                 ast::SetOperator::Union => left.and(right),
                 ast::SetOperator::Intersect => left.or(right),
@@ -2207,7 +2972,77 @@ fn set_expr_window_bound(body: &SetExpr, scope: &mut CteScope) -> WindowBound {
     }
 }
 
-fn select_window_bound(select: &ast::Select, scope: &mut CteScope) -> WindowBound {
+/// The positional list for the right branch of a `BY NAME` set operation
+/// whose output a column list `list` renames. A right column with the name
+/// of a left column takes the list entry at that left column's position.
+/// Any other right column keeps its own name: it has no left match, or its
+/// match lies past the list or behind a left wildcard.
+fn by_name_right_list(left: &SetExpr, right: &SetExpr, list: &[String]) -> Vec<String> {
+    let left_names = first_branch_output_names(left);
+    first_branch_output_names(right)
+        .into_iter()
+        .map(|name| {
+            left_names
+                .iter()
+                .position(|left_name| !name.is_empty() && *left_name == name)
+                .and_then(|index| list.get(index))
+                .cloned()
+                .unwrap_or(name)
+        })
+        .collect()
+}
+
+/// The lowercased output names of the first (leftmost) SELECT of `body`:
+/// the alias, else the last part of a bare column. A term with no name
+/// holds an empty string, so positions stay aligned. The list stops at a
+/// wildcard, which hides the positions after it.
+fn first_branch_output_names(body: &SetExpr) -> Vec<String> {
+    match body {
+        SetExpr::Select(select) => {
+            let mut names = Vec::new();
+            for item in &select.projection {
+                match item {
+                    SelectItem::ExprWithAlias { alias, .. } => {
+                        names.push(alias.value.to_lowercase());
+                    }
+                    SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
+                        names.push(ident.value.to_lowercase());
+                    }
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                        names.push(
+                            parts
+                                .last()
+                                .map(|part| part.value.to_lowercase())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAliases { .. } => {
+                        names.push(String::new());
+                    }
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => break,
+                }
+            }
+            names
+        }
+        SetExpr::Query(query) => first_branch_output_names(&query.body),
+        SetExpr::SetOperation { left, .. } => first_branch_output_names(left),
+        _ => Vec::new(),
+    }
+}
+
+fn select_window_bound(
+    select: &ast::Select,
+    list: &[String],
+    scope: &mut CteScope<'_>,
+) -> WindowBound {
+    // W024 (#2907): a SELECT that emits a linked name through a term that
+    // moves the value off the window emits rows its own filters and its
+    // `FROM` bounded only before the move. Only a filter above it counts.
+    if let (Some(columns), Some(grain)) = (scope.columns, scope.grain)
+        && select_moves_window(select, list, columns, grain)
+    {
+        return WindowBound::default();
+    }
     let mut bound = WindowBound::default();
     for filter in [
         &select.selection,
@@ -2228,7 +3063,76 @@ fn select_window_bound(select: &ast::Select, scope: &mut CteScope) -> WindowBoun
     bound
 }
 
-fn table_with_joins_window_bound(table: &ast::TableWithJoins, scope: &mut CteScope) -> WindowBound {
+/// The lowercased column list of a CTE or derived-table alias
+/// (`w(order_date)`), empty when there is none.
+fn lowercase_column_list(alias: &ast::TableAlias) -> Vec<String> {
+    alias
+        .columns
+        .iter()
+        .map(|column| column.name.value.to_lowercase())
+        .collect()
+}
+
+/// Whether `select` emits a column named in `columns` through a term that
+/// does not keep the value inside the window of `grain` ([`keeps_window`],
+/// #2907). The emitted name is the column list entry at the item's position
+/// (`list`), else the item's alias, else the replaced column of a
+/// `* REPLACE (<term> AS <name>)`. A same-name rename counts too:
+/// `DATE_TRUNC('month', order_date) AS order_date` emits a moved
+/// `order_date`, while the `WHERE` of that SELECT reads the source column.
+///
+/// Names are not scoped, so a moving term into a linked name that the
+/// output does not carry on to `time_column` also counts: [`W024`] can then
+/// fire on a correct model. So does a filter in the same SELECT that reads
+/// the moved alias (`QUALIFY order_date >= @start_date`).
+fn select_moves_window(
+    select: &ast::Select,
+    list: &[String],
+    columns: &HashSet<String>,
+    grain: rocky_ir::TimeGrain,
+) -> bool {
+    let moves = |name: &str, expr: &Expr| columns.contains(name) && !keeps_window(expr, grain);
+    // A wildcard hides the positions after it.
+    let mut positions_known = true;
+    for (index, item) in select.projection.iter().enumerate() {
+        let listed = positions_known.then(|| list.get(index)).flatten();
+        match item {
+            SelectItem::UnnamedExpr(expr) => {
+                if let Some(name) = listed
+                    && moves(name, expr)
+                {
+                    return true;
+                }
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let name = match listed {
+                    Some(name) => name.clone(),
+                    None => alias.value.to_lowercase(),
+                };
+                if moves(&name, expr) {
+                    return true;
+                }
+            }
+            SelectItem::ExprWithAliases { .. } => {}
+            SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                positions_known = false;
+                if let Some(replace) = &options.opt_replace
+                    && replace.items.iter().any(|element| {
+                        moves(&element.column_name.value.to_lowercase(), &element.expr)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn table_with_joins_window_bound(
+    table: &ast::TableWithJoins,
+    scope: &mut CteScope<'_>,
+) -> WindowBound {
     use ast::JoinOperator as J;
     let mut acc = table_factor_window_bound(&table.relation, scope);
     for join in &table.joins {
@@ -2262,14 +3166,14 @@ fn table_with_joins_window_bound(table: &ast::TableWithJoins, scope: &mut CteSco
     acc
 }
 
-fn join_on_window_bound(constraint: &ast::JoinConstraint, scope: &mut CteScope) -> WindowBound {
+fn join_on_window_bound(constraint: &ast::JoinConstraint, scope: &mut CteScope<'_>) -> WindowBound {
     match constraint {
         ast::JoinConstraint::On(on) => filter_window_bound(on, scope),
         _ => WindowBound::default(),
     }
 }
 
-fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope) -> WindowBound {
+fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -> WindowBound {
     match relation {
         // A one-part name may be a CTE in scope; anything else is a base
         // table. `args` marks a table function, which is never a CTE.
@@ -2279,6 +3183,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope) -> Wi
             [ast::ObjectNamePart::Identifier(ident)] => {
                 let key = ident.value.to_lowercase();
                 scope
+                    .ctes
                     .iter()
                     .rev()
                     .find(|(name, _)| *name == key)
@@ -2287,7 +3192,15 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope) -> Wi
             }
             _ => WindowBound::default(),
         },
-        TableFactor::Derived { subquery, .. } => query_window_bound(subquery, scope),
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let list = alias
+                .as_ref()
+                .map(lowercase_column_list)
+                .unwrap_or_default();
+            query_window_bound_as(subquery, &list, scope)
+        }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => table_with_joins_window_bound(table_with_joins, scope),
@@ -2313,7 +3226,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope) -> Wi
 ///
 /// The column side may wrap the column in a cast or a function
 /// (`DATE(ts)`); the placeholder side may cast it or shift it by a constant
-/// (`@start_date - INTERVAL 1 DAY`). The bare placeholder and the
+/// (`@start_date - INTERVAL 1 DAY`; W024 also judges its direction, #3065). The bare placeholder and the
 /// whole-literal quoted form `'@start_date'` count alike, because the runtime
 /// substitutes both.
 ///
@@ -2326,7 +3239,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope) -> Wi
 /// (`ts >= @start_date OR 1=1`, `@start_date IS NULL OR ...`), a comparison facing the wrong way
 /// (`ts <= @start_date`), `NOT IN`, and `EXISTS`. A subquery is never
 /// searched for placeholders: its filter bounds its own rows, not this one's.
-fn filter_window_bound(filter: &Expr, scope: &mut CteScope) -> WindowBound {
+fn filter_window_bound(filter: &Expr, scope: &mut CteScope<'_>) -> WindowBound {
     let mut conjuncts = Vec::new();
     top_level_conjuncts(filter, &mut conjuncts);
     conjuncts
@@ -2360,8 +3273,13 @@ enum NullFilter {
 /// failure, a set operation, an aliased or computed projection, a comparison
 /// under `OR`, a `GROUP BY` with `ROLLUP`, `CUBE` or `GROUPING SETS` (their
 /// subtotal rows carry a NULL key) — answers `false`.
-fn where_rejects_null_column(sql: &str, column: &str, filter: NullFilter) -> bool {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+fn where_rejects_null_column(
+    sql: &str,
+    column: &str,
+    filter: NullFilter,
+    dialect: ParseDialect,
+) -> bool {
+    let Ok(statements) = dialect.parse(sql) else {
         return false;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -2467,7 +3385,7 @@ enum WindowEdge {
     End,
 }
 
-fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope) -> WindowBound {
+fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope<'_>) -> WindowBound {
     let mut bound = WindowBound::default();
     match conjunct {
         // Every row satisfies at least one branch, so the branches together
@@ -2479,23 +3397,28 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope) -> WindowBound {
         } => bound = filter_window_bound(left, scope).and(filter_window_bound(right, scope)),
         Expr::BinaryOp { left, op, right } => {
             // Normalise to `<column> <op> <placeholder>`.
-            let (op, edge) = if is_column_term(left) {
+            let (op, edge, placeholder) = if is_column_term(left) {
                 match placeholder_term(right) {
-                    Some(edge) => (op.clone(), edge),
-                    None => return bound,
+                    Some(edge) if scope.counts_column(left) => (op.clone(), edge, &**right),
+                    _ => return bound,
                 }
             } else if is_column_term(right) {
                 match (placeholder_term(left), flip_comparison(op)) {
-                    (Some(edge), Some(op)) => (op, edge),
+                    (Some(edge), Some(op)) if scope.counts_column(right) => (op, edge, &**left),
                     _ => return bound,
                 }
             } else {
                 return bound;
             };
             use ast::BinaryOperator as B;
-            match (edge, op) {
-                (WindowEdge::Start, B::GtEq | B::Gt | B::Eq) => bound.start = true,
-                (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => bound.end = true,
+            match (edge, op.clone()) {
+                (WindowEdge::Start, B::GtEq | B::Gt | B::Eq) => {
+                    bound.start = !scope.widens(edge, placeholder)
+                }
+                (WindowEdge::End, B::Lt | B::LtEq | B::Eq) => {
+                    let inclusive = op == B::LtEq && scope.inclusive_end_reads_next(placeholder);
+                    bound.end = !scope.widens(edge, placeholder) && !inclusive
+                }
                 _ => {}
             }
         }
@@ -2504,16 +3427,21 @@ fn conjunct_window_bound(conjunct: &Expr, scope: &mut CteScope) -> WindowBound {
             negated: false,
             low,
             high,
-        } if is_column_term(expr) => {
-            bound.start = placeholder_term(low) == Some(WindowEdge::Start);
-            bound.end = placeholder_term(high) == Some(WindowEdge::End);
+        } if is_column_term(expr) && scope.counts_column(expr) => {
+            bound.start = placeholder_term(low) == Some(WindowEdge::Start)
+                && !scope.widens(WindowEdge::Start, low);
+            bound.end = placeholder_term(high) == Some(WindowEdge::End)
+                && !scope.widens(WindowEdge::End, high)
+                && !scope.inclusive_end_reads_next(high);
         }
         Expr::In {
             expr,
             target: InTarget::Subquery(subquery),
             negated: false,
             ..
-        } if is_column_term(expr) => bound = query_window_bound(subquery, scope),
+        } if is_column_term(expr) && scope.counts_column(expr) => {
+            bound = query_window_bound(subquery, scope)
+        }
         _ => {}
     }
     bound
@@ -2568,6 +3496,115 @@ fn placeholder_term(expr: &Expr) -> Option<WindowEdge> {
     }
 }
 
+/// The direction of a shift on a placeholder term ([`placeholder_shift`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shift {
+    /// Not shifted, or shifted by zero.
+    None,
+    /// Earlier than the placeholder (`@start_date - INTERVAL 1 DAY`).
+    Earlier,
+    /// Later than the placeholder (`@end_date + INTERVAL 1 DAY`).
+    Later,
+    /// Not known: a function of the placeholder (`DATEADD`), or constant
+    /// shifts in both directions, whose sizes Rocky does not compare.
+    Unknown,
+}
+
+impl Shift {
+    fn of_sign(sign: i32) -> Self {
+        match sign {
+            0 => Self::None,
+            s if s < 0 => Self::Earlier,
+            _ => Self::Later,
+        }
+    }
+
+    /// Two shifts applied one after the other.
+    fn then(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, s) | (s, Self::None) => s,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The direction of a constant shift on a placeholder term (#3065). A cast
+/// or a one-argument function (`DATE(@start_date - INTERVAL 1 DAY)`) keeps
+/// the direction of its argument. A function with another argument
+/// (`DATEADD(day, -1, @start_date)`) has no known direction, and neither
+/// does a mix of shifts in both directions.
+fn placeholder_shift(expr: &Expr) -> Shift {
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => placeholder_shift(inner),
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Plus,
+            right,
+        } if is_constant(right) => {
+            placeholder_shift(left).then(Shift::of_sign(constant_sign(right)))
+        }
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Minus,
+            right,
+        } if is_constant(right) => {
+            placeholder_shift(left).then(Shift::of_sign(-constant_sign(right)))
+        }
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Plus,
+            right,
+        } if is_constant(left) => {
+            placeholder_shift(right).then(Shift::of_sign(constant_sign(left)))
+        }
+        // A function of the placeholder term alone (`DATE(...)`) keeps its
+        // direction; one with another argument (`DATEADD(day, -1, ...)`)
+        // can move it either way.
+        Expr::Function(function) => match plain_function_args(function).as_deref() {
+            Some([arg]) => placeholder_shift(arg),
+            _ => Shift::Unknown,
+        },
+        _ => Shift::None,
+    }
+}
+
+/// The sign of a constant (see [`is_constant`]): `-1` when it is written
+/// negative (`-1`, `INTERVAL '-1' DAY`), `0` for a zero literal, else `1`.
+fn constant_sign(expr: &Expr) -> i32 {
+    match expr {
+        Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => -constant_sign(expr),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            constant_sign(expr)
+        }
+        Expr::Interval(interval) => constant_sign(&interval.value),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(text, _) => number_sign(text),
+            ast::Value::SingleQuotedString(text) => {
+                number_sign(text.split_whitespace().next().unwrap_or(""))
+            }
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
+fn number_sign(text: &str) -> i32 {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('-') {
+        -number_sign(rest)
+    } else if text.chars().any(|c| c.is_ascii_digit())
+        && text.chars().all(|c| matches!(c, '0' | '.' | ':'))
+    {
+        0
+    } else {
+        1
+    }
+}
+
 fn placeholder_token(value: &ast::Value) -> Option<WindowEdge> {
     let token = match value {
         ast::Value::Placeholder(p) => p.as_str(),
@@ -2614,12 +3651,271 @@ fn is_column_term(expr: &Expr) -> bool {
     }
 }
 
+/// The lowercased last name part of each column in a column term (see
+/// [`is_column_term`]): `DATE(e.ts)` gives `ts`. A bare date-part keyword
+/// as the first of several function arguments (`DATEADD(day, 1, ts)`) parses
+/// as a column; it is left out, so a `time_column` named `day` is not matched
+/// by it, unless a later argument is a string unit (`TRUNC(day, 'MM')`). A
+/// bare column named `day` anywhere else is a column.
+fn column_term_names(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Identifier(ident) => out.push(ident.value.to_lowercase()),
+        Expr::CompoundIdentifier(idents) => {
+            if let Some(last) = idents.last() {
+                out.push(last.value.to_lowercase());
+            }
+        }
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_term_names(inner, out),
+        Expr::BinaryOp { left, right, .. } => {
+            column_term_names(left, out);
+            column_term_names(right, out);
+        }
+        Expr::Function(function) => {
+            let args = plain_function_args(function).unwrap_or_default();
+            // A string unit after it (`TRUNC(day, 'MM')`) makes the first
+            // argument the column.
+            let string_unit =
+                |arg: &&Expr| matches!(arg, Expr::Value(_)) && trunc_unit(arg).is_some();
+            let skip = usize::from(
+                args.len() > 1 && is_date_part(args[0]) && !args[1..].iter().any(string_unit),
+            );
+            for arg in &args[skip..] {
+                column_term_names(arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a column term (see [`is_column_term`]) keeps a value inside the
+/// partition window of `grain` that holds it (#2907). [`W024`] counts a
+/// rename `<term> AS time_column` only then: a filter on the column inside
+/// the term bounds the window, and the emitted `time_column` must stay in it.
+///
+/// Kept: a column, a cast (one to `DATE` truncates to the day), `DATE(x)`,
+/// `toDate(x)`, `TIMESTAMP(x)`, `DATETIME(x)` or `toDateTime(x)` with one
+/// argument, `TO_DATE(x[, fmt])`, `TRY_TO_DATE(x[, fmt])`,
+/// `TO_TIMESTAMP(x[, fmt])` or `TO_TIMESTAMP_NTZ(x[, fmt])`, `MIN(x)` and
+/// `MAX(x)`, `LAST_DAY(x)` at a month or year grain, and a truncation
+/// (`DATE_TRUNC`, `TIMESTAMP_TRUNC`, `DATETIME_TRUNC`, `DATETRUNC`, `TRUNC`,
+/// ClickHouse `toStartOf<Unit>`) to a unit no coarser than the grain. Units
+/// nest: hour, day, month, quarter, year. A week does not nest in a month or
+/// a year, so a truncation to it is never kept. A string is the unit
+/// (`TRUNC(day, 'MM')`); with two bare words (`DATE_TRUNC(day, MONTH)`)
+/// either can be the column, so both must fit.
+///
+/// `MIN` and `MAX` are kept on the filter side too, so `HAVING MAX(x)` in
+/// the window bounds `MIN(x) AS time_column`, which can fall before it: a
+/// known miss, stated on the docs page.
+///
+/// Not kept: a shift (`x - INTERVAL 1 DAY`, `DATEADD(...)`), a coarser
+/// truncation, and any other function. A value-keeping function missing
+/// from this list makes [`W024`] fire on a correct model; it is a warning.
+fn keeps_window(expr: &Expr, grain: rocky_ir::TimeGrain) -> bool {
+    let day_fits = grain != rocky_ir::TimeGrain::Hour;
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(inner) => keeps_window(inner, grain),
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let to_date = matches!(data_type, ast::DataType::Date | ast::DataType::Date32);
+            (day_fits || !to_date) && keeps_window(inner, grain)
+        }
+        Expr::Function(function) => {
+            let Some(args) = plain_function_args(function) else {
+                return false;
+            };
+            let name = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.to_lowercase())
+                .unwrap_or_default();
+            match (name.as_str(), args.as_slice()) {
+                ("date" | "todate", [value]) => day_fits && keeps_window(value, grain),
+                ("timestamp" | "datetime" | "todatetime", [value]) => keeps_window(value, grain),
+                // The aggregate of values in one window is in that window.
+                ("min" | "max", [value]) => keeps_window(value, grain),
+                ("to_date" | "try_to_date", [value, rest @ ..]) if rest.len() <= 1 => {
+                    day_fits && rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
+                }
+                ("to_timestamp" | "to_timestamp_ntz", [value, rest @ ..]) if rest.len() <= 1 => {
+                    rest.iter().all(|a| is_constant(a)) && keeps_window(value, grain)
+                }
+                // The last day of the month stays in the month.
+                ("last_day", [value]) => {
+                    matches!(
+                        grain,
+                        rocky_ir::TimeGrain::Month | rocky_ir::TimeGrain::Year
+                    ) && keeps_window(value, grain)
+                }
+                // ClickHouse truncations.
+                (
+                    "tostartofmicrosecond"
+                    | "tostartofmillisecond"
+                    | "tostartofsecond"
+                    | "tostartofminute"
+                    | "tostartoffiveminute"
+                    | "tostartoffiveminutes"
+                    | "tostartoftenminutes"
+                    | "tostartoffifteenminutes"
+                    | "tostartofhour"
+                    | "tostartofday"
+                    | "tostartofweek"
+                    | "tostartofmonth"
+                    | "tostartofquarter"
+                    | "tostartofyear",
+                    [value],
+                ) => {
+                    let unit = match name.as_str() {
+                        "tostartofhour" => TruncUnit::Hour,
+                        "tostartofday" => TruncUnit::Day,
+                        "tostartofweek" => TruncUnit::Week,
+                        "tostartofmonth" => TruncUnit::Month,
+                        "tostartofquarter" => TruncUnit::Quarter,
+                        "tostartofyear" => TruncUnit::Year,
+                        _ => TruncUnit::SubHour,
+                    };
+                    unit.fits(grain) && keeps_window(value, grain)
+                }
+                (
+                    "date_trunc" | "timestamp_trunc" | "datetime_trunc" | "datetrunc" | "trunc",
+                    [first, second],
+                ) => {
+                    // `DATE_TRUNC('month', x)` and `DATE_TRUNC(month, x)` put
+                    // the unit first; `DATE_TRUNC(x, MONTH)` and
+                    // `TRUNC(x, 'MM')` put it second.
+                    let is_string = |e: &Expr| matches!(e, Expr::Value(_));
+                    let (unit, value) = match (trunc_unit(first), trunc_unit(second)) {
+                        // Both read as a unit: one is a column named like a
+                        // unit. A string is the unit (`TRUNC(day, 'MM')`).
+                        (Some(unit), Some(_)) if is_string(first) && !is_string(second) => {
+                            (unit, second)
+                        }
+                        (Some(_), Some(unit)) if is_string(second) && !is_string(first) => {
+                            (unit, first)
+                        }
+                        // Two bare words (`DATE_TRUNC(day, MONTH)`): either
+                        // can be the unit, so both must fit.
+                        (Some(a), Some(b)) => {
+                            return a.fits(grain)
+                                && b.fits(grain)
+                                && keeps_window(first, grain)
+                                && keeps_window(second, grain);
+                        }
+                        (Some(unit), None) => (unit, second),
+                        (None, Some(unit)) => (unit, first),
+                        (None, None) => return false,
+                    };
+                    unit.fits(grain) && keeps_window(value, grain)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The unit of a truncation, finest first. `Week` does not nest in a month
+/// or a year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TruncUnit {
+    SubHour,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl TruncUnit {
+    /// Whether every value truncated to this unit stays in the window of
+    /// `grain` that held it.
+    fn fits(self, grain: rocky_ir::TimeGrain) -> bool {
+        use rocky_ir::TimeGrain;
+        let coarsest = match grain {
+            TimeGrain::Hour => Self::Hour,
+            TimeGrain::Day => Self::Day,
+            TimeGrain::Month => Self::Month,
+            TimeGrain::Year => Self::Year,
+        };
+        self != Self::Week && self <= coarsest
+    }
+}
+
+/// The unit a truncation argument names: a string literal (`'month'`,
+/// `'MM'`) or a bare date-part keyword (`MONTH`). `None` for anything else,
+/// a column included.
+fn trunc_unit(expr: &Expr) -> Option<TruncUnit> {
+    // A bare word counts only in its long form, so a column named `mm` or
+    // `d` is not read as a unit.
+    const BARE: &[&str] = &[
+        "microsecond",
+        "millisecond",
+        "second",
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "isoweek",
+        "month",
+        "quarter",
+        "year",
+    ];
+    let word = match expr {
+        Expr::Identifier(ident)
+            if BARE
+                .iter()
+                .any(|unit| ident.value.to_lowercase().trim_end_matches('s') == *unit) =>
+        {
+            ident.value.to_lowercase()
+        }
+        Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => s.to_lowercase(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(match word.as_str() {
+        "microsecond" | "microseconds" | "millisecond" | "milliseconds" | "second" | "seconds"
+        | "minute" | "minutes" | "min" | "mins" | "mi" | "ms" | "us" | "sec" | "secs" | "s"
+        | "msec" | "usec" => TruncUnit::SubHour,
+        "hour" | "hours" | "hh" | "h" | "hr" | "hrs" => TruncUnit::Hour,
+        "day" | "days" | "dd" | "d" => TruncUnit::Day,
+        "week" | "weeks" | "isoweek" | "w" | "wk" => TruncUnit::Week,
+        "month" | "months" | "mon" | "mons" | "mm" => TruncUnit::Month,
+        "quarter" | "quarters" | "q" | "qtr" | "qtrs" => TruncUnit::Quarter,
+        "year" | "years" | "yyyy" | "yy" | "y" | "yr" | "yrs" => TruncUnit::Year,
+        _ => return None,
+    })
+}
+
+/// The lowercase name of a grain, as written in `granularity`.
+fn grain_name(grain: rocky_ir::TimeGrain) -> &'static str {
+    use rocky_ir::TimeGrain;
+    match grain {
+        TimeGrain::Hour => "hour",
+        TimeGrain::Day => "day",
+        TimeGrain::Month => "month",
+        TimeGrain::Year => "year",
+    }
+}
+
 /// A literal that is not a window placeholder, possibly cast, negated or
 /// written as an interval.
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Value(v) => {
-            placeholder_token(&v.value).is_none() && !matches!(v.value, ast::Value::Placeholder(_))
+            placeholder_token(&v.value).is_none()
+                && match &v.value {
+                    ast::Value::Placeholder(p) => is_as_written_literal(p),
+                    _ => true,
+                }
         }
         Expr::TypedString(ts) => placeholder_token(&ts.value.value).is_none(),
         Expr::Interval(interval) => is_constant(&interval.value),
@@ -2892,10 +4188,14 @@ fn merge_reference_map(into: &mut ReferenceMap, other: ReferenceMap) {
 ///
 /// Returns a per-model `ReferenceMap` so callers can merge multiple in
 /// parallel without contention. Empty if SQL parsing fails.
-fn collect_references(sql: &str, file_path: &str, model_names: &HashSet<String>) -> ReferenceMap {
+fn collect_references(
+    sql: &str,
+    file_path: &str,
+    model_names: &HashSet<String>,
+    dialect: ParseDialect,
+) -> ReferenceMap {
     let mut ref_map = ReferenceMap::default();
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = match Parser::parse_sql(&dialect, sql) {
+    let stmts = match dialect.parse(sql) {
         Ok(s) => s,
         Err(_) => return ref_map,
     };
@@ -3448,7 +4748,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
             ast::Value::Null => (RockyType::Unknown, true),
             // A placeholder (`?`, `$1`, a Snowflake `$var`) is bound at run
             // time and may be bound to NULL.
-            ast::Value::Placeholder(_) => (RockyType::Unknown, true),
+            ast::Value::Placeholder(p) => (RockyType::Unknown, !is_as_written_literal(p)),
             _ => (RockyType::Unknown, false),
         },
 
@@ -5153,8 +6453,10 @@ fn infer_select_types_with_lookup<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
 ) -> Result<SelectInference, String> {
-    let dialect = rocky_sql::dialect::DatabricksDialect;
-    let stmts = Parser::parse_sql(&dialect, sql).map_err(|e| e.to_string())?;
+    let stmts = target
+        .parse_dialect()
+        .parse(sql)
+        .map_err(|e| e.to_string())?;
     let Statement::Query(query) = stmts.first().ok_or("empty SQL")? else {
         return Err("only SELECT statements supported".to_string());
     };
@@ -5174,11 +6476,12 @@ pub(crate) fn infer_query_types(
 ) -> Result<SelectInference, String> {
     // Each CTE keeps which of its columns are exact, so an outer expression
     // over one is exact only when the CTE's expression is (#2320).
-    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> = WithNames::new();
+    let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> =
+        WithNames::new(env.target.parse_dialect().with_names);
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let inferred = {
-                let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+                let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
                 // A CTE Rocky cannot infer fails the query: lineage may still
                 // list its columns (through `*`), and inference would then
                 // have nothing to check them against.
@@ -5195,7 +6498,7 @@ pub(crate) fn infer_query_types(
             ctes.insert(&cte.alias.name, (columns, inferred.relation_inexact));
         }
     }
-    let lookup = |name: &str| cte_relation(&ctes, name).or_else(|| (env.lookup)(name));
+    let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
     infer_set_expr_types(
         query.body.as_ref(),
         InferEnv {
@@ -5205,57 +6508,21 @@ pub(crate) fn infer_query_types(
     )
 }
 
-fn cte_relation<'c>(
+/// The relation a read of `name` reaches: one of `ctes`, or what `outer`
+/// finds. `None` when Rocky cannot tell which (#2696).
+fn relation_in_scope<'c, 'o: 'c>(
     ctes: &'c WithNames<(Vec<TypedColumn>, HashSet<usize>)>,
+    outer: &dyn Fn(&str) -> Option<RelationRef<'o>>,
     name: &str,
 ) -> Option<RelationRef<'c>> {
-    ctes.get(name).map(|(columns, inexact)| RelationRef {
-        columns,
-        inexact: Some(inexact),
-    })
-}
-
-/// The `WITH` names in scope of one query, and what each holds (#2674).
-///
-/// A read matches a `WITH` name spelled exactly as written. It also matches
-/// one that differs only in case when both are unquoted: every warehouse
-/// folds two unquoted names the same way (DuckDB and PostgreSQL to lower
-/// case, Snowflake to upper case), so `WITH Orders AS (...) ... FROM orders`
-/// reads the CTE everywhere. A quoted name keeps its case on some warehouses
-/// and not on others, so it matches only exactly, as before (#2696).
-pub(crate) struct WithNames<V> {
-    entries: Vec<(String, bool, V)>,
-}
-
-impl<V> WithNames<V> {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    /// Bring the `WITH` name `alias` into scope; a later one of the same
-    /// name hides an earlier one.
-    pub(crate) fn insert(&mut self, alias: &ast::Ident, value: V) {
-        self.entries
-            .push((alias.value.clone(), alias.quote_style.is_some(), value));
-    }
-
-    /// What the read spelled `name` (as SQL text) reaches among these
-    /// `WITH` names, if any.
-    pub(crate) fn get(&self, name: &str) -> Option<&V> {
-        if let Some((_, _, value)) = self.entries.iter().rev().find(|(n, ..)| n == name) {
-            return Some(value);
-        }
-        if name.starts_with(['"', '`', '[']) || name.contains('.') {
-            return None;
-        }
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, quoted, _)| !quoted && n.eq_ignore_ascii_case(name))
-            .map(|(_, _, value)| value)
-    }
+    ctes.resolve(
+        name,
+        |(columns, inexact)| RelationRef {
+            columns,
+            inexact: Some(inexact),
+        },
+        || outer(name),
+    )
 }
 
 /// Infer the output columns of one query body: a `SELECT`, a parenthesised
@@ -5375,16 +6642,20 @@ fn combine_set_operation(
 
 /// The branches behind column `index` of one side of a set operation: the
 /// side's own branches when it is a set operation, else the column alone.
-/// `W072`: a column of the model's set operation whose branch types have no
-/// common supertype (#2661), such as `INTEGER` with `VARCHAR`.
+/// `W072`: a column of a set operation whose branch types have no common
+/// supertype (#2661), such as `INTEGER` with `VARCHAR`.
 ///
 /// DuckDB casts such branches and runs the query; other warehouses may refuse
 /// it or fail on a value at run time. So it is a warning on every dialect.
 /// A branch of `Unknown` type leaves the column unchecked. A set of numeric
 /// types is not reported: every warehouse has a numeric type for it, even
-/// where [`common_supertype_of`] has none (a float with a decimal). Only the
-/// model's own query body is read, through nested set operations; a set
-/// operation inside a CTE or a subquery is not checked.
+/// where [`common_supertype_of`] has none (a float with a decimal).
+///
+/// Every set operation in the model is checked: the query body, a CTE body, a
+/// derived table and a subquery in an expression, at any depth (#2810). Each
+/// is typed with the `WITH` names in scope where it sits. A reference to a
+/// column of an outer query (a correlated subquery) is not resolved, so its
+/// type is `Unknown` and it is not judged.
 fn check_set_branch_types<'a>(
     model_name: &str,
     sql: &str,
@@ -5398,55 +6669,182 @@ fn check_set_branch_types<'a>(
     {
         return Vec::new();
     }
-    let Ok(inferred) = infer_select_types_with_lookup(sql, lookup, target) else {
+    let Ok(statements) = target.parse_dialect().parse(sql) else {
         return Vec::new();
     };
-    if !inferred.set_operation {
+    let Some(Statement::Query(query)) = statements.first() else {
         return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
-        // A quoted string literal branch with date, timestamp or string
-        // branches is cast to their type by every warehouse: judge only the
-        // rest. With any other type (`x UNION ALL 'N/A'`), it is a string.
-        let string_or_temporal = |t: &RockyType| {
-            matches!(
-                t,
-                RockyType::String
-                    | RockyType::Date
-                    | RockyType::Timestamp
-                    | RockyType::TimestampNtz
-            )
-        };
-        let others_cast_a_literal = branches
-            .types
-            .iter()
-            .zip(&branches.literals)
-            .all(|(ty, literal)| *literal || string_or_temporal(ty));
-        let judged: Vec<RockyType> = branches
-            .types
-            .iter()
-            .zip(&branches.literals)
-            .filter(|(_, literal)| !(others_cast_a_literal && **literal))
-            .map(|(ty, _)| ty.clone())
-            .collect();
-        if !set_branch_types_conflict(&judged) {
-            continue;
+    };
+    let relation = |name: &str| lookup(name).map(RelationRef::from);
+    let env = InferEnv {
+        lookup: &relation,
+        target,
+    };
+    let mut walk = SetBranchWalk {
+        model_name,
+        out: Vec::new(),
+    };
+    walk.query(query, env, None, true);
+    walk.out
+}
+
+/// The walk behind [`check_set_branch_types`].
+///
+/// `place` says where a set operation sits, for the message: `None` is the
+/// model's own query body. `report` is `false` below the root of a set
+/// operation that was typed as a whole, so a nested branch list
+/// (`a UNION (b UNION c)`) is reported once.
+struct SetBranchWalk<'m> {
+    model_name: &'m str,
+    out: Vec<Diagnostic>,
+}
+
+impl SetBranchWalk<'_> {
+    fn query(
+        &mut self,
+        query: &ast::Query,
+        env: InferEnv<'_, '_>,
+        place: Option<&str>,
+        report: bool,
+    ) {
+        let mut ctes: WithNames<(Vec<TypedColumn>, HashSet<usize>)> =
+            WithNames::new(env.target.parse_dialect().with_names);
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                // A recursive CTE reads itself, not a table of the same name:
+                // its own name holds no columns inside its body.
+                if with.recursive {
+                    ctes.insert(&cte.alias.name, (Vec::new(), HashSet::new()));
+                }
+                let (mut columns, inexact) = {
+                    let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
+                    let inner = InferEnv {
+                        lookup: &lookup,
+                        target: env.target,
+                    };
+                    let place = format!("in CTE `{}`", cte.alias.name.value);
+                    self.query(&cte.query, inner, Some(&place), true);
+                    // A CTE Rocky cannot infer still hides a table of the same
+                    // name: it holds no columns, so a read of it is `Unknown`.
+                    infer_query_types(&cte.query, inner)
+                        .map(|inferred| (inferred.columns, inferred.relation_inexact))
+                        .unwrap_or_default()
+                };
+                rename_relation_columns(&mut columns, &cte.alias);
+                ctes.insert(&cte.alias.name, (columns, inexact));
+            }
         }
-        let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
-        out.push(Diagnostic::warning(
-            W072,
-            model_name,
-            format!(
-                "the branches of this set operation give column `{}` the types {}, \
-                 which have no common type. DuckDB casts them; another warehouse \
-                 may refuse the query or fail on a value. Cast the branches to one type",
-                column.name,
-                types.join(", ")
-            ),
-        ));
+        let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
+        let env = InferEnv {
+            lookup: &lookup,
+            target: env.target,
+        };
+        self.body(&query.body, env, place, report);
+        if let Some(order_by) = &query.order_by {
+            self.subqueries(order_by, env);
+        }
     }
-    out
+
+    fn body(&mut self, body: &SetExpr, env: InferEnv<'_, '_>, place: Option<&str>, report: bool) {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => {
+                // A set Rocky cannot type as a whole (`BY NAME`, a `VALUES`
+                // branch) may still hold one it can.
+                let mut report_below = report;
+                if report && let Ok(inferred) = infer_set_expr_types(body, env) {
+                    self.judge(&inferred, place);
+                    report_below = false;
+                }
+                self.body(left, env, place, report_below);
+                self.body(right, env, place, report_below);
+            }
+            SetExpr::Query(query) => self.query(query, env, place, report),
+            SetExpr::Select(select) => self.subqueries(&**select, env),
+            other => self.subqueries(other, env),
+        }
+    }
+
+    /// Check each outermost query inside `node`: a derived table or a
+    /// subquery in an expression. Queries further down are reached by the
+    /// recursion into those.
+    fn subqueries(&mut self, node: &impl ast::Visit, env: InferEnv<'_, '_>) {
+        struct Outermost<'w, 'm, 'e, 'a> {
+            walk: &'w mut SetBranchWalk<'m>,
+            env: InferEnv<'e, 'a>,
+            depth: usize,
+        }
+        impl ast::Visitor for Outermost<'_, '_, '_, '_> {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, query: &ast::Query) -> std::ops::ControlFlow<()> {
+                if self.depth == 0 {
+                    self.walk
+                        .query(query, self.env, Some("in a subquery"), true);
+                }
+                self.depth += 1;
+                std::ops::ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(&mut self, _query: &ast::Query) -> std::ops::ControlFlow<()> {
+                self.depth -= 1;
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let _ = ast::Visit::visit(
+            node,
+            &mut Outermost {
+                walk: self,
+                env,
+                depth: 0,
+            },
+        );
+    }
+
+    fn judge(&mut self, inferred: &SelectInference, place: Option<&str>) {
+        for (column, branches) in inferred.columns.iter().zip(&inferred.set_branches) {
+            // A quoted string literal branch with date, timestamp or string
+            // branches is cast to their type by every warehouse: judge only
+            // the rest. With any other type (`x UNION ALL 'N/A'`), it is a
+            // string.
+            let string_or_temporal = |t: &RockyType| {
+                matches!(
+                    t,
+                    RockyType::String
+                        | RockyType::Date
+                        | RockyType::Timestamp
+                        | RockyType::TimestampNtz
+                )
+            };
+            let others_cast_a_literal = branches
+                .types
+                .iter()
+                .zip(&branches.literals)
+                .all(|(ty, literal)| *literal || string_or_temporal(ty));
+            let judged: Vec<RockyType> = branches
+                .types
+                .iter()
+                .zip(&branches.literals)
+                .filter(|(_, literal)| !(others_cast_a_literal && **literal))
+                .map(|(ty, _)| ty.clone())
+                .collect();
+            if !set_branch_types_conflict(&judged) {
+                continue;
+            }
+            let types: Vec<String> = branches.types.iter().map(ToString::to_string).collect();
+            let place = place.map(|p| format!(" {p}")).unwrap_or_default();
+            self.out.push(Diagnostic::warning(
+                W072,
+                self.model_name,
+                format!(
+                    "the branches of this set operation{place} give column `{}` the types {}, \
+                     which have no common type. DuckDB casts them; another warehouse \
+                     may refuse the query or fail on a value. Cast the branches to one type",
+                    column.name,
+                    types.join(", ")
+                ),
+            ));
+        }
+    }
 }
 
 /// Whether a set-operation column's branch types have no common supertype,
@@ -6046,7 +7444,7 @@ fn table_factor_alias(factor: &TableFactor) -> Option<&ast::TableAlias> {
 /// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage does not
 /// apply such a rename, so the model needs inference to check its types
 /// (#2572). A query that does not parse answers `false`.
-fn sql_has_column_list_alias(sql: &str) -> bool {
+fn sql_has_column_list_alias(sql: &str, dialect: ParseDialect) -> bool {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
 
@@ -6074,7 +7472,8 @@ fn sql_has_column_list_alias(sql: &str) -> bool {
             }
         }
     }
-    Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql)
+    dialect
+        .parse(sql)
         .is_ok_and(|statements| statements.visit(&mut Finder).is_break())
 }
 
@@ -6416,6 +7815,7 @@ mod tests {
     use crate::project::Project;
     use crate::semantic::build_semantic_graph;
     use rocky_core::models::{Model, ModelConfig, StrategyConfig, TargetConfig};
+    use sqlparser::parser::Parser;
 
     /// The typed columns of `model`, as `(name, type, nullable)`.
     fn typed_columns_of(result: &TypeCheckResult, model: &str) -> Vec<(String, RockyType, bool)> {
@@ -6794,6 +8194,349 @@ mod tests {
             .iter()
             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
             .collect()
+    }
+
+    /// W076 codes the typecheck of one model `m` on `target` emits.
+    fn w076_count(target: OperandTarget, sql: &str) -> usize {
+        let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        typecheck_project_for_targets(
+            &graph,
+            &HashMap::new(),
+            &project.models,
+            None,
+            &TargetDialects::uniform(target),
+        )
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.code == "W076" && d.model == "m")
+        .count()
+    }
+
+    fn on(dialects: &[OperandDialect]) -> OperandTarget {
+        OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        }
+    }
+
+    /// #3028: two warehouses that end a string differently get W076; one
+    /// warehouse, two that agree, and SQL they read alike stay quiet.
+    ///
+    /// Mutation that must turn this red: drop the `reads_sql_ambiguously`
+    /// call in `compute_model_typecheck`, or make it always `false`.
+    #[test]
+    fn w076_fires_only_when_the_targets_read_the_sql_differently() {
+        use OperandDialect as D;
+        // DuckDB nests the comment, so it never ends; Snowflake ends it at the
+        // first `*/`.
+        let split = "SELECT 1 AS x /* /* */ , 2 AS y FROM t /* */";
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Snowflake]), split), 1);
+        assert_eq!(w076_count(on(&[D::DuckDb]), split), 0);
+        assert_eq!(w076_count(on(&[D::Snowflake]), split), 0);
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Postgres]), split), 0);
+        assert_eq!(w076_count(OperandTarget::default(), split), 0);
+        // The targets differ, the SQL reads the same.
+        let plain = "SELECT 1 AS x FROM t";
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Snowflake]), plain), 0);
+    }
+
+    /// #3030: W076 also fires for a target with no rules (fail closed), and
+    /// for two targets that agree with each other but not with the reading
+    /// Rocky checks with.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` skip
+    /// targets with `unruled` set, or compare the targets only with each other.
+    #[test]
+    fn w076_fires_for_an_unruled_target_and_for_a_reading_rocky_does_not_use() {
+        use OperandDialect as D;
+        let nested = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for ruled in [vec![D::DuckDb], vec![D::Trino], vec![D::Snowflake], vec![]] {
+            let target = OperandTarget::Targets {
+                dialects: ruled,
+                unruled: vec!["clickhouse".to_string()],
+            };
+            assert_eq!(w076_count(target, nested), 1);
+        }
+        let ruled_only = OperandTarget::Targets {
+            dialects: vec![D::DuckDb],
+            unruled: vec!["clickhouse".to_string()],
+        };
+        assert_eq!(w076_count(ruled_only, "SELECT 1 AS id FROM t"), 0);
+        assert_eq!(w076_count(on(&[D::DuckDb, D::Databricks]), nested), 1);
+        assert_eq!(w076_count(on(&[D::Snowflake, D::Trino]), nested), 0);
+    }
+
+    /// #3054: when the only target has no rules, W076 says so and does not
+    /// blame the warehouses or suggest one warehouse.
+    ///
+    /// Mutation that must turn this red: drop the `only_unruled` branch.
+    #[test]
+    fn w076_for_a_target_with_no_rules_names_the_missing_rules() {
+        let target = OperandTarget::Targets {
+            dialects: vec![],
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let project = Project::from_models(vec![make_model(
+            "m",
+            "SELECT 1 AS id /* /* */ -- */ FROM t",
+        )])
+        .unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let result = typecheck_project_for_targets(
+            &graph,
+            &HashMap::new(),
+            &project.models,
+            None,
+            &TargetDialects::uniform(target),
+        );
+        let d = result
+            .diagnostics
+            .iter()
+            .find(|d| &*d.code == "W076")
+            .expect("W076");
+        assert!(
+            d.message
+                .contains("no rules for the target warehouse (clickhouse)")
+        );
+        assert!(!d.message.contains("read its SQL differently"));
+        let hint = d.suggestion.clone().unwrap_or_default();
+        assert!(
+            !hint.contains("Or run the model on one warehouse"),
+            "{hint}"
+        );
+    }
+
+    /// #3051: Snowflake and Redshift differ only on `E'`, which this SQL never
+    /// uses, so every target reads it the same way and W076 stays quiet. The
+    /// same SQL with an `E'` string still fires.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` compare
+    /// the whole rule sets and skip `ParseDialect::read_alike_under`.
+    #[test]
+    fn w076_stays_quiet_when_every_target_reads_the_sql_alike() {
+        use OperandDialect as D;
+        let sql = "SELECT 1 AS x /* /* */ , 2 AS y FROM t /* */";
+        assert_eq!(w076_count(on(&[D::Snowflake, D::Redshift]), sql), 0);
+        assert_eq!(w076_count(on(&[D::Redshift, D::Snowflake]), sql), 0);
+    }
+
+    /// #2696: the CTE's `v` is DOUBLE and the table's is STRING, so the type
+    /// says which one the read reached. Unsure is `Unknown`: never the
+    /// table's type, and never an outer query's CTE.
+    #[test]
+    fn a_quoted_with_name_is_read_as_the_target_reads_it() {
+        use OperandDialect as D;
+        let table = source_schema(&[("v", RockyType::String, false)]);
+        let sources = HashMap::from([("t".to_string(), table)]);
+        let both = OperandTarget::Targets {
+            dialects: vec![D::DuckDb, D::Snowflake],
+            unruled: Vec::new(),
+        };
+        let (cte, table) = (RockyType::Float64, RockyType::String);
+        let unsure = RockyType::Unknown;
+        let body = "SELECT CAST(1 AS DOUBLE) AS v";
+        let expr = "MAX(v) AS v";
+        let one = |with, read| format!("WITH {with} AS ({body}) SELECT {expr} FROM {read}");
+        // A read inside a second CTE and inside a nested `WITH`.
+        let chained =
+            format!("WITH \"T\" AS ({body}), u AS (SELECT {expr} FROM t) SELECT {expr} FROM u");
+        let nested = format!(
+            "WITH t AS ({body}) SELECT {expr} FROM \
+             (WITH \"T\" AS ({body}) SELECT {expr} FROM t) AS q"
+        );
+        for (sql, duckdb, snowflake, postgres) in [
+            (one("T", "t"), &cte, &cte, &cte),
+            (one("\"T\"", "\"T\""), &cte, &cte, &cte),
+            (one("\"T\"", "t"), &cte, &cte, &table),
+            (one("\"t\"", "t"), &cte, &unsure, &cte),
+            (one("T", "\"t\""), &cte, &unsure, &cte),
+            (chained, &cte, &cte, &table),
+            (nested.replace("\"T\"", "\"t\""), &cte, &unsure, &cte),
+            (nested, &cte, &cte, &cte),
+        ] {
+            for (target, expected) in [
+                (OperandTarget::Unconfigured, duckdb),
+                (Some(D::DuckDb).into(), duckdb),
+                (Some(D::Snowflake).into(), snowflake),
+                (Some(D::Postgres).into(), postgres),
+                (both.clone(), snowflake),
+            ] {
+                let columns = infer_select_types_on(&sql, &sources, &target);
+                assert_eq!(&columns[0].data_type, expected, "{sql} on {target:?}");
+            }
+        }
+    }
+
+    /// Typecheck `models` as a project whose every model runs on `target`,
+    /// over `sources`, and return the type of `model`'s first column.
+    fn first_column_type_on(
+        target: OperandTarget,
+        models: Vec<Model>,
+        sources: &HashMap<String, Vec<TypedColumn>>,
+        model: &str,
+    ) -> RockyType {
+        let dialects = TargetDialects::uniform(target);
+        let project =
+            Project::from_models_for_targets(models, &std::collections::BTreeSet::new(), &dialects)
+                .unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let result =
+            typecheck_project_for_targets(&graph, sources, &project.models, None, &dialects);
+        result.typed_models[model][0].data_type.clone()
+    }
+
+    /// #2696: the read bindings list a read that may be the `WITH` name as
+    /// the `WITH` name, so a walker that asks about it gets an unknown type,
+    /// never `Unlisted` (a `debug_assert`).
+    #[test]
+    fn the_read_bindings_list_an_unsure_read_as_local() {
+        use crate::semantic::NamedRead;
+        let models = vec![
+            make_model("orders", "SELECT 1 AS id"),
+            make_model(
+                "m",
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+            ),
+        ];
+        let read_on = |dialect: OperandDialect| {
+            let project = Project::from_models_for_targets(
+                models.clone(),
+                &std::collections::BTreeSet::new(),
+                &TargetDialects::uniform(Some(dialect).into()),
+            )
+            .unwrap();
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            graph.model_schema("m").unwrap().named_read("orders")
+        };
+        assert_eq!(read_on(OperandDialect::Snowflake), NamedRead::Local);
+        assert_eq!(read_on(OperandDialect::DuckDb), NamedRead::Local);
+    }
+
+    /// #2696: a plain column passes its type through lineage, not through
+    /// type inference. Through a read that may be the `WITH` name or the
+    /// table, it takes neither one's type.
+    #[test]
+    fn a_plain_column_through_an_unsure_read_takes_no_type() {
+        use OperandDialect as D;
+        let sources = HashMap::from([
+            (
+                "t".to_string(),
+                source_schema(&[("v", RockyType::String, false)]),
+            ),
+            (
+                "u".to_string(),
+                source_schema(&[("w", RockyType::Float64, false)]),
+            ),
+        ]);
+        let (cte, table) = (RockyType::Float64, RockyType::String);
+        let sql = |with: &str| format!("WITH {with} AS (SELECT w AS v FROM u) SELECT v FROM t");
+        for (with, target, expected) in [
+            ("t", D::DuckDb, &cte),
+            ("\"t\"", D::DuckDb, &cte),
+            ("\"t\"", D::Postgres, &cte),
+            ("\"t\"", D::Snowflake, &RockyType::Unknown),
+            ("\"T\"", D::Postgres, &table),
+            ("\"T\"", D::Snowflake, &cte),
+        ] {
+            let sql = sql(with);
+            let found = first_column_type_on(
+                Some(target).into(),
+                vec![make_model("m", &sql)],
+                &sources,
+                "m",
+            );
+            assert_eq!(&found, expected, "{sql} on {target:?}");
+        }
+    }
+
+    /// #2696: on PostgreSQL `orders` is not `"Orders"`, so the read reaches
+    /// model `orders` and takes its type. On DuckDB it is the CTE.
+    /// Before, lineage called it the `WITH` name on every warehouse.
+    #[test]
+    fn a_model_past_a_with_name_of_another_case_is_typed_from_the_model() {
+        use OperandDialect as D;
+        let models = || {
+            vec![
+                make_model("orders", "SELECT CAST(1 AS BIGINT) AS id"),
+                make_model(
+                    "m",
+                    "WITH \"Orders\" AS (SELECT w AS id FROM u) SELECT id FROM orders",
+                ),
+            ]
+        };
+        let sources_u = HashMap::from([(
+            "u".to_string(),
+            source_schema(&[("w", RockyType::Float64, false)]),
+        )]);
+        for (target, expected) in [
+            (D::Postgres, RockyType::Int64),
+            (D::DuckDb, RockyType::Float64),
+            // The CTE or `ORDERS`, by a session setting.
+            (D::Snowflake, RockyType::Unknown),
+        ] {
+            let found = first_column_type_on(Some(target).into(), models(), &sources_u, "m");
+            assert_eq!(found, expected, "on {target:?}");
+        }
+        // Several targets that read it differently: no type.
+        let both = OperandTarget::Targets {
+            dialects: vec![D::DuckDb, D::Postgres],
+            unruled: Vec::new(),
+        };
+        assert_eq!(
+            first_column_type_on(both, models(), &sources_u, "m"),
+            RockyType::Unknown
+        );
+    }
+
+    /// #2696: `W072` binds a quoted `WITH` name the same way. The other branch
+    /// is a date, so only a read of the CTE (an integer) conflicts.
+    #[test]
+    fn a_set_branch_over_a_quoted_with_name_is_judged_as_the_target_reads_it() {
+        let table = source_schema(&[("v", RockyType::Date, false)]);
+        let sql = "WITH \"t\" AS (SELECT CAST(1 AS BIGINT) AS v) \
+                   SELECT v FROM T UNION ALL SELECT CAST('2026-01-01' AS DATE) AS v";
+        let warns = |sql: &str, dialect: OperandDialect| {
+            let lookup = |name: &str| name.eq_ignore_ascii_case("t").then_some(table.as_slice());
+            !check_set_branch_types("m", sql, &lookup, &Some(dialect).into()).is_empty()
+        };
+        assert!(warns(sql, OperandDialect::DuckDb));
+        assert!(warns(sql, OperandDialect::Postgres));
+        assert!(!warns(sql, OperandDialect::Snowflake));
+        let upper = sql.replace("\"t\"", "\"T\"");
+        assert!(warns(&upper, OperandDialect::Snowflake));
+        assert!(!warns(&upper, OperandDialect::Postgres));
+    }
+
+    /// #2696: `SELECT *` over a read Rocky cannot place claims no column and
+    /// raises nothing.
+    #[test]
+    fn a_star_over_an_unsure_read_raises_no_diagnostic() {
+        let sources = HashMap::from([(
+            "t".to_string(),
+            source_schema(&[("v", RockyType::String, false)]),
+        )]);
+        let sql = "WITH \"t\" AS (SELECT CAST(1 AS DOUBLE) AS v) SELECT * FROM t";
+        let project = Project::from_models(vec![make_model("m", sql)]).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        let diagnostics = |target| {
+            let result = typecheck_project_for_targets(
+                &graph,
+                &sources,
+                &project.models,
+                None,
+                &TargetDialects::uniform(target),
+            );
+            let mut codes: Vec<String> = result
+                .diagnostics
+                .iter()
+                .map(|d| d.code.to_string())
+                .collect();
+            codes.sort();
+            codes
+        };
+        let snowflake = diagnostics(Some(OperandDialect::Snowflake).into());
+        assert_eq!(snowflake, diagnostics(duckdb()));
     }
 
     /// Golden table for #2299, through the full typecheck (lineage edge plus
@@ -7306,7 +9049,8 @@ mod tests {
         assert!(where_rejects_null_column(
             &format!("{filter} GROUP BY d"),
             "d",
-            NullFilter::Comparison
+            NullFilter::Comparison,
+            ParseDialect::UNTARGETED
         ));
         for group_by in [
             "GROUP BY ROLLUP(d)",
@@ -7317,7 +9061,8 @@ mod tests {
                 !where_rejects_null_column(
                     &format!("{filter} {group_by}"),
                     "d",
-                    NullFilter::Comparison
+                    NullFilter::Comparison,
+                    ParseDialect::UNTARGETED
                 ),
                 "{group_by}"
             );
@@ -8196,8 +9941,99 @@ mod tests {
             "SELECT x AS c FROM t UNION ALL SELECT NULL FROM u",
             "SELECT x AS c FROM t UNION ALL SELECT missing FROM u",
             "SELECT x AS c FROM t",
-            // Not the model's own body: not checked.
-            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT c FROM w",
+        ] {
+            assert!(w072(sql, duckdb()).is_empty(), "{sql}");
+        }
+        // #2810: a set operation below the model's own query body.
+        for (sql, place) in [
+            (
+                "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT c FROM w",
+                "in CTE `w`",
+            ),
+            // An unused CTE, and one that reads an earlier CTE.
+            (
+                "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) SELECT x FROM t",
+                "in CTE `w`",
+            ),
+            (
+                "WITH a AS (SELECT n AS c FROM t), b AS (SELECT x AS c FROM t UNION ALL \
+                 SELECT c FROM a) SELECT c FROM b",
+                "in CTE `b`",
+            ),
+            (
+                "WITH o AS (WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+                 SELECT c FROM w) SELECT c FROM o",
+                "in CTE `w`",
+            ),
+            (
+                "SELECT c FROM (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w",
+                "in a subquery",
+            ),
+            (
+                "SELECT t.x FROM t JOIN (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w \
+                 ON w.c = t.x",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t WHERE x IN (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t WHERE EXISTS (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            (
+                "SELECT (SELECT x FROM t UNION ALL SELECT n FROM u) AS c FROM t",
+                "in a subquery",
+            ),
+            (
+                "SELECT x FROM t ORDER BY (SELECT x FROM t UNION ALL SELECT n FROM u)",
+                "in a subquery",
+            ),
+            // A subquery inside a branch of the model's set operation.
+            (
+                "SELECT x FROM t UNION ALL SELECT c FROM \
+                 (SELECT x AS c FROM t UNION ALL SELECT n FROM u) AS w",
+                "in a subquery",
+            ),
+            // A subquery reads the CTE in scope around it.
+            (
+                "WITH a AS (SELECT n AS c FROM t) SELECT x FROM t WHERE x IN \
+                 (SELECT x FROM t UNION ALL SELECT c FROM a)",
+                "in a subquery",
+            ),
+            // The whole set cannot be typed (`BY NAME`); the part can.
+            (
+                "(SELECT x AS c FROM t UNION ALL SELECT n FROM u) UNION ALL BY NAME \
+                 SELECT x AS c FROM t",
+                "set operation give",
+            ),
+        ] {
+            let found = w072(sql, duckdb());
+            assert_eq!(found.len(), 1, "{sql}: {found:?}");
+            assert!(found[0].message.contains(place), "{sql}: {found:?}");
+        }
+        // Two set operations, two warnings.
+        let sql = "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+                   SELECT d AS c FROM t UNION ALL SELECT s FROM u";
+        assert_eq!(w072(sql, duckdb()).len(), 2, "{sql}");
+        // The same exemptions below the query body, and no guess from a
+        // table that a CTE hides.
+        for sql in [
+            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT f FROM u) SELECT c FROM w",
+            "WITH w AS (SELECT x AS c FROM t UNION ALL SELECT missing FROM u) SELECT c FROM w",
+            "SELECT c FROM (SELECT d AS c FROM t UNION ALL SELECT '2024-01-01' FROM u) AS w",
+            // `t` is the CTE of strings, not the source with an integer `x`.
+            "WITH t AS (SELECT n AS x FROM u) SELECT x FROM t WHERE x IN \
+             (SELECT x FROM t UNION ALL SELECT n FROM u)",
+            // A CTE Rocky cannot infer still hides the source.
+            "WITH t AS (VALUES (1)), w AS (SELECT x AS c FROM t UNION ALL SELECT n FROM u) \
+             SELECT c FROM w",
+            // A recursive CTE reads itself, not the source `t`.
+            "WITH RECURSIVE t AS (SELECT n AS x FROM u UNION ALL SELECT x FROM t) \
+             SELECT x FROM t",
+            // An outer column in a correlated subquery is not resolved.
+            "SELECT x FROM t AS o WHERE EXISTS (SELECT o.x UNION ALL SELECT n FROM u)",
         ] {
             assert!(w072(sql, duckdb()).is_empty(), "{sql}");
         }
@@ -10900,6 +12736,7 @@ mod tests {
         assert!(!has_provably_fixed_output_names(
             "SELECT id FROM raw.left UNION BY NAME SELECT id FROM raw.right",
             true,
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -10918,12 +12755,12 @@ mod tests {
 
     #[test]
     fn parser_062_star_modifier_compatibility_gate_is_explicit() {
-        let dialect = rocky_sql::dialect::DatabricksDialect;
+        let dialect = ParseDialect::UNTARGETED;
         // `* EXCLUDE` and `* REPLACE` parse since #2618 and are in the
         // incomplete-upstream controls above.
         let sql = "SELECT * RENAME (amount AS order_amount) FROM raw.orders";
         assert!(
-            Parser::parse_sql(&dialect, sql).is_err(),
+            dialect.parse(sql).is_err(),
             "sqlparser 0.62 baseline unexpectedly accepts {sql}; add it to the incomplete-upstream controls before upgrading"
         );
     }
@@ -11789,8 +13626,8 @@ mod tests {
     /// Helper to parse a single SQL expression for testing.
     fn parse_expr(expr_str: &str) -> Expr {
         let sql = format!("SELECT {expr_str}");
-        let dialect = rocky_sql::dialect::DatabricksDialect;
-        let stmts = Parser::parse_sql(&dialect, &sql).unwrap();
+        let dialect = ParseDialect::UNTARGETED;
+        let stmts = dialect.parse(&sql).unwrap();
         if let Statement::Query(q) = &stmts[0]
             && let SetExpr::Select(s) = q.body.as_ref()
         {
@@ -11872,7 +13709,7 @@ mod tests {
     fn test_time_interval_clean_model_no_diags() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             diags.is_empty(),
             "expected no diagnostics for clean time_interval model, got: {diags:?}"
@@ -11886,7 +13723,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.config.strategy = StrategyConfig::FullRefresh;
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.is_empty());
     }
 
@@ -11894,7 +13731,7 @@ mod tests {
     fn test_e020_missing_time_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("other_col", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E020"));
     }
 
@@ -11902,7 +13739,7 @@ mod tests {
     fn test_e021_wrong_column_type() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::String, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E021"));
     }
 
@@ -11915,7 +13752,7 @@ mod tests {
         // Unknown + nullable=true would normally fire E021 (not temporal),
         // E022 (nullable), AND E025 (hour grain on non-TIMESTAMP).
         let cols = vec![typed_col("order_date", RockyType::Unknown, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let codes: Vec<&str> = diags.iter().map(|d| &*d.code).collect();
         assert!(
             !codes.contains(&"E021"),
@@ -11940,7 +13777,7 @@ mod tests {
                      WHERE ts >= @start_date AND ts < @end_date"
             .to_string();
         let cols = vec![typed_col("order_date", RockyType::Date, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E022"));
     }
 
@@ -11952,7 +13789,7 @@ mod tests {
     fn test_e022_skipped_when_where_compares_the_time_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         let cols = vec![typed_col("order_date", RockyType::Date, true)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E022"),
             "unexpected E022: {diags:?}"
@@ -11963,7 +13800,7 @@ mod tests {
         qualified.sql = "SELECT f.order_date AS order_date, f.category FROM fct AS f \
                          WHERE @start_date <= f.order_date AND f.order_date < @end_date"
             .to_string();
-        let diags = check_time_interval_strategy(&qualified, &cols);
+        let diags = check_time_interval_strategy(&qualified, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E022"),
             "unexpected E022: {diags:?}"
@@ -12005,7 +13842,7 @@ mod tests {
         ] {
             let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
             model.sql = sql.to_string();
-            let diags = check_time_interval_strategy(&model, &cols);
+            let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
             assert!(
                 diags.iter().any(|d| &*d.code == "E022"),
                 "expected E022 for {sql}: {diags:?}"
@@ -12017,7 +13854,7 @@ mod tests {
     fn test_e023_invalid_identifier() {
         let model = make_time_interval_model("m", "order date", TimeGrain::Day, None);
         let cols = vec![typed_col("order date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E023"));
     }
 
@@ -12026,7 +13863,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E024"));
     }
 
@@ -12035,7 +13872,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE order_date >= @start_date".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         let e024: Vec<_> = diags.iter().filter(|d| &*d.code == "E024").collect();
         assert_eq!(e024.len(), 1, "expected one E024, got: {diags:?}");
         assert!(e024[0].is_error());
@@ -12046,7 +13883,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE order_date < @end_date".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E024" && d.is_error()));
     }
 
@@ -12054,7 +13891,7 @@ mod tests {
     fn test_e025_hour_grain_on_date_column() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Hour, None);
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E025"));
     }
 
@@ -12062,7 +13899,7 @@ mod tests {
     fn test_e025_hour_grain_on_timestamp_ok() {
         let model = make_time_interval_model("m", "event_at", TimeGrain::Hour, None);
         let cols = vec![typed_col("event_at", RockyType::Timestamp, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(
             !diags.iter().any(|d| &*d.code == "E025"),
             "TIMESTAMP column should accept hour granularity"
@@ -12073,7 +13910,7 @@ mod tests {
     fn test_e026_bad_first_partition_format() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, Some("2024-13-01"));
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12083,7 +13920,7 @@ mod tests {
         // fail because Year keys are "YYYY" not "YYYY-MM-DD".
         let model = make_time_interval_model("m", "year_col", TimeGrain::Year, Some("2024-01-01"));
         let cols = vec![typed_col("year_col", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12091,7 +13928,7 @@ mod tests {
     fn test_first_partition_valid_passes() {
         let model = make_time_interval_model("m", "order_date", TimeGrain::Day, Some("2024-01-01"));
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         assert!(!diags.iter().any(|d| &*d.code == "E026"));
     }
 
@@ -12101,7 +13938,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = "SELECT order_date FROM upstream WHERE x = @start_date_extra".into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        let diags = check_time_interval_strategy(&model, &cols);
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
         // Should fire E024 (neither placeholder present, since @start_date_extra
         // doesn't count).
         assert!(diags.iter().any(|d| &*d.code == "E024"));
@@ -12112,7 +13949,7 @@ mod tests {
         let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
         model.sql = sql.into();
         let cols = vec![typed_col("order_date", RockyType::Date, false)];
-        check_time_interval_strategy(&model, &cols)
+        check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED)
             .iter()
             .any(|d| &*d.code == "E024" && d.is_error())
     }
@@ -12387,6 +14224,1114 @@ mod tests {
              WHERE order_date >= @start_date AND order_date < @end_date; \
              SELECT order_date FROM other"
         ));
+    }
+
+    /// W024 verdict for one SQL body with the given `time_column`: `true`
+    /// when W024 fires. Asserts it is a warning and that E024 stays quiet
+    /// beside it.
+    fn w024_fires(time_column: &str, sql: &str) -> bool {
+        w024_fires_at(TimeGrain::Day, time_column, sql)
+    }
+
+    /// [`w024_fires`] at a given grain. The time_column is a TIMESTAMP at
+    /// `hour` (E025 refuses a DATE there) and a DATE otherwise.
+    fn w024_fires_at(grain: TimeGrain, time_column: &str, sql: &str) -> bool {
+        let (w024, e024) = w024_and_e024(grain, time_column, sql);
+        // A quiet verdict is only a verdict when E024 passed: W024 is judged
+        // after it.
+        assert!(!e024, "E024 must stay quiet beside the W024 verdict: {sql}");
+        w024
+    }
+
+    /// Whether W024 and E024 fire for one SQL body.
+    fn w024_and_e024(grain: TimeGrain, time_column: &str, sql: &str) -> (bool, bool) {
+        let mut model = make_time_interval_model("m", time_column, grain, None);
+        model.sql = sql.into();
+        let ty = if grain == TimeGrain::Hour {
+            RockyType::Timestamp
+        } else {
+            RockyType::Date
+        };
+        let cols = vec![typed_col(time_column, ty, false)];
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024: Vec<_> = diags.iter().filter(|d| &*d.code == "W024").collect();
+        assert!(w024.len() <= 1, "at most one W024, got: {diags:?}");
+        if let Some(d) = w024.first() {
+            assert!(!d.is_error(), "W024 must be a warning: {d:?}");
+        }
+        (!w024.is_empty(), diags.iter().any(|d| &*d.code == "E024"))
+    }
+
+    /// The W024 message for one SQL body at `granularity = "day"`.
+    fn w024_message(time_column: &str, sql: &str) -> String {
+        let mut model = make_time_interval_model("m", time_column, TimeGrain::Day, None);
+        model.sql = sql.into();
+        let cols = vec![typed_col(time_column, RockyType::Date, false)];
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        diags
+            .into_iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire")
+            .message
+            .to_string()
+    }
+
+    /// #3083: a later branch that filters its own unaliased column links to
+    /// the first branch's name by position, so W024 stays quiet.
+    #[test]
+    fn test_w024_later_union_branch_filters_own_column_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        for sql in [
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts FROM b {v}"),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts FROM b {v} \
+                 UNION ALL SELECT ts FROM c {v}"
+            ),
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL SELECT ts AS t FROM b {v}"),
+            format!("SELECT order_at AS order_date FROM a {w} UNION ALL (SELECT ts FROM b {v})"),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 (SELECT ts FROM b {v} UNION ALL SELECT ts FROM c {v})"
+            ),
+        ] {
+            assert!(
+                !w024_fires("order_date", &sql),
+                "W024 must not fire for: {sql}"
+            );
+        }
+    }
+
+    /// #3104: a name that a positional link adds feeds a rename in a later
+    /// hop, so the two-hop case stays quiet.
+    #[test]
+    fn test_w024_two_hop_positional_link_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3111 review: a rename or a join equality after a positional link must
+    /// not carry one branch's column to another's, so both models warn.
+    #[test]
+    fn test_w024_positional_chain_through_rename_or_equality_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let l = "WHERE loaded_at >= @start_date AND loaded_at < @end_date";
+        let t = "WHERE ts >= @start_date AND ts < @end_date";
+        for sql in [
+            format!(
+                "SELECT order_at AS order_date, updated_at FROM a {w} UNION ALL \
+                 SELECT created_at, loaded_at FROM \
+                 (SELECT updated_at AS created_at, loaded_at FROM b) s {l}"
+            ),
+            format!(
+                "SELECT order_id, order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT ts, id FROM b JOIN c ON b.id = c.order_id {t}"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// Known limit (#3111 review): names are not scoped to a branch. A name a
+    /// later hop adds (`d`, from the inner branch `c`) matches another
+    /// branch's truncated `d`, so W024 fires on a correct model.
+    #[test]
+    fn test_w024_known_limit_later_hop_name_matches_other_branch() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let x = "WHERE x >= @start_date AND x < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date, DATE_TRUNC('month', order_at) AS d FROM a {w} \
+             UNION ALL SELECT x, m FROM \
+             (SELECT ts AS x, m FROM b UNION ALL SELECT d, m FROM c) s {x}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// A second set operation inside a branch records its own id, so its
+    /// positional links key off the outer ones across two hops.
+    #[test]
+    fn test_w024_nested_set_operation_in_later_branch_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT z FROM \
+              (SELECT y AS z FROM c WHERE y >= @start_date AND y < @end_date \
+               UNION ALL SELECT q FROM d WHERE q >= @start_date AND q < @end_date) t) s"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3083: positional links do not chain by name. Branch `b` emits its
+    /// unfiltered `id` as `order_date`, so W024 fires.
+    #[test]
+    fn test_w024_later_union_branch_swapped_columns_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
+        let b = format!("SELECT ts, id FROM b {v}");
+        let c = format!("SELECT id, order_at FROM c {w}");
+        for sql in [
+            format!("{a} UNION ALL {b}"),
+            // #3111 review: parentheses do not make it a second operation.
+            format!("({a} UNION ALL {b})"),
+            format!("(({a} UNION ALL {b}))"),
+            format!("({a} UNION ALL {b}) UNION ALL {c}"),
+            format!("({a} UNION ALL {b}) ORDER BY 1"),
+            format!("WITH u AS (({a} UNION ALL {b})) SELECT id, order_date FROM u"),
+            format!("SELECT * FROM (({a} UNION ALL {b})) s"),
+            format!("{a} UNION ALL ({b} UNION ALL {c})"),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3111 review: a set operation that the branch does not read cannot
+    /// link its columns, so the swapped-columns model still warns. The last
+    /// model reads a table with the name of the CTE it is in.
+    #[test]
+    fn test_w024_unrelated_set_operation_does_not_silence() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        let a = format!("SELECT id, order_at AS order_date FROM a {w}");
+        let k = "SELECT id FROM x UNION ALL SELECT ts FROM y";
+        for sql in [
+            format!("WITH k AS ({k}) {a} UNION ALL SELECT ts, id FROM b {v}"),
+            format!(
+                "WITH k AS ({k}) {a} AND id IN (SELECT id FROM k) UNION ALL SELECT ts, id FROM b {v}"
+            ),
+            format!(
+                "{a} UNION ALL SELECT ts, id FROM (WITH k AS ({k}) SELECT ts, id FROM b) s {v}"
+            ),
+            format!(
+                "WITH b AS ({a} UNION ALL SELECT ts, id FROM b {v}) SELECT id, order_date FROM b"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3104: the two-hop case also stays quiet when the inner set operation
+    /// is in a CTE, read directly or through another CTE.
+    #[test]
+    fn test_w024_two_hop_positional_link_through_cte_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let s = "S AS (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+                 UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date)";
+        for sql in [
+            format!("WITH {s} SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM s"),
+            format!(
+                "WITH {s}, t AS (SELECT x FROM s) \
+                 SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM t"
+            ),
+            format!(
+                "WITH {s} SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 (SELECT x FROM s UNION ALL SELECT x FROM s)"
+            ),
+        ] {
+            assert!(!w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3113: a parenthesised branch read inside a later branch is read once,
+    /// with the names of the first branch. It gives the same verdict as the
+    /// flat form. Read a second time with its own first branch's names, the
+    /// inner `y` link kept the model quiet.
+    #[test]
+    fn test_w024_parenthesised_inner_operation_matches_flat() {
+        let f = |col: &str| format!("WHERE {col} >= @start_date AND {col} < @end_date");
+        // `ts` is in the set through the equality. The first branch names
+        // position 1 `id`, which is not.
+        let a = format!(
+            "SELECT id, order_at AS order_date FROM a {} AND order_at = ts",
+            f("order_at")
+        );
+        let b = format!("SELECT ts, order_at FROM b {}", f("ts"));
+        // Its filtered `k` sits at position 1; the unfiltered `u` at 2.
+        let c = format!("SELECT k, u FROM c {}", f("k"));
+        let flat = format!("{a} UNION ALL {b} UNION ALL {c}");
+        let paren = format!("{a} UNION ALL ({b} UNION ALL {c})");
+        assert!(w024_fires("order_date", &flat), "{flat}");
+        assert!(w024_fires("order_date", &paren), "{paren}");
+    }
+
+    /// #3113: two CTEs with one name in different scopes. A link inside one
+    /// does not reach a read of the other.
+    #[test]
+    fn test_w024_same_name_ctes_in_different_scopes() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE ts >= @start_date AND ts < @end_date";
+        // The inner `s` links `id` to `ts`. The outer `s` does not. The
+        // later branch reads the outer `s`, so `id` stays unfiltered and
+        // W024 fires. If the inner CTE leaked out of its scope, the link
+        // would silence W024.
+        let sql = format!(
+            "WITH s AS (SELECT ts, id FROM b {v}) \
+             SELECT id, order_at AS order_date FROM a {w} UNION ALL \
+             SELECT kk, order_at FROM (WITH s AS (SELECT id FROM x UNION ALL SELECT ts FROM y) \
+             SELECT e.kk, e.order_at FROM e JOIN s ON e.j = s.j) t {w} UNION ALL \
+             SELECT ts, id FROM s"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// Known limit (#3111 review): names are not scoped to a subquery. The
+    /// later branch emits its unfiltered `id`, but `k`, which it reads, links
+    /// `id` to `ts`, so W024 stays quiet on a wrong model.
+    #[test]
+    fn test_w024_known_limit_set_operation_inside_branch_silences() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let v = "WHERE b.ts >= @start_date AND b.ts < @end_date";
+        let sql = format!(
+            "WITH k AS (SELECT id FROM x UNION ALL SELECT ts FROM y) \
+             SELECT id, order_at AS order_date FROM a {w} UNION ALL \
+             SELECT b.ts, b.id FROM b JOIN k ON b.k_id = k.id {v}"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3111 review: the work stays polynomial when two set operations link
+    /// each pair of names in a chain. Counting every combination of set
+    /// operations doubles the work at each step. The judging runs in a thread
+    /// so that such a regression fails here and does not hang.
+    #[test]
+    fn test_w024_many_set_operations_stay_fast() {
+        const STEPS: usize = 20;
+        let mut ctes = Vec::new();
+        for i in (0..STEPS).rev() {
+            let next = i + 1;
+            // Two unrelated set operations link `n{i}` to `n{next}`.
+            for side in ["a", "b"] {
+                ctes.push(format!(
+                    "{side}{i} AS (SELECT n{i} FROM x UNION ALL SELECT n{next} FROM y)"
+                ));
+            }
+            // So do two branches of one that reads the next, so links chain.
+            let from = if next == STEPS {
+                "z".into()
+            } else {
+                format!("v{next}")
+            };
+            ctes.push(format!(
+                "v{i} AS (SELECT n{i} FROM x UNION ALL SELECT n{next} FROM {from} \
+                 UNION ALL SELECT n{next} FROM {from})"
+            ));
+        }
+        let sql = format!(
+            "WITH {} SELECT n0 FROM v0 WHERE n0 >= @start_date AND n0 < @end_date",
+            ctes.join(", ")
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w024_and_e024(TimeGrain::Day, "n0", &sql)));
+        let verdict = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(verdict, Ok((false, false)));
+    }
+
+    /// #3077: a set operation's output names come from the first branch by
+    /// position, so a later branch that moves the time column under no
+    /// alias, or another alias, still fires.
+    #[test]
+    fn test_w024_later_union_branch_moves_under_other_name_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for sql in [
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) FROM b {w}"
+            ),
+            format!(
+                "SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) AS m FROM b {w}"
+            ),
+            format!(
+                "SELECT order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_date) FROM b {w}"
+            ),
+            format!(
+                "WITH u AS (SELECT order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT DATE_TRUNC('month', order_at) FROM b {w}) SELECT order_date FROM u"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// #3077: a `BY NAME` operation nested under a positional one judges its
+    /// right branch by its own aliases.
+    #[test]
+    fn test_w024_by_name_nested_under_positional_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date, id FROM a {w} UNION ALL BY NAME \
+             SELECT id, DATE_TRUNC('month', order_at) AS order_date FROM b {w} \
+             UNION ALL SELECT order_at, id FROM c {w}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3077: under a column list, a `BY NAME` right column takes the list
+    /// entry at the position of the left column with its name.
+    #[test]
+    fn test_w024_by_name_under_column_list_maps_by_name() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for sql in [
+            format!(
+                "WITH u(order_date) AS (SELECT order_at AS x FROM a {w} UNION ALL BY NAME \
+                 SELECT DATE_TRUNC('month', order_at) AS x FROM b {w}) \
+                 SELECT order_date FROM u"
+            ),
+            format!(
+                "WITH u(order_date, id) AS (SELECT order_at AS t, id FROM a {w} \
+                 UNION ALL BY NAME SELECT id, DATE_TRUNC('month', order_at) AS t FROM b {w}) \
+                 SELECT order_date, id FROM u"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+        // The moving right column matches the second left column, which the
+        // list names `m`, not the first position's `order_date`.
+        let sql = format!(
+            "WITH u(order_date, m) AS (SELECT order_at AS t, id AS x FROM a {w} \
+             UNION ALL BY NAME SELECT DATE_TRUNC('month', order_at) AS x, order_at AS t \
+             FROM b {w}) SELECT order_date, m FROM u"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3086: a column list shorter than the output renames only the first
+    /// positions. Later positions keep the first branch's names.
+    #[test]
+    fn test_w024_short_column_list_keeps_first_branch_names() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "WITH u(a) AS (SELECT id, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT id, DATE_TRUNC('month', order_at) FROM b {w}) \
+             SELECT a, order_date FROM u"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+        // The list names position 0, so a moving term there is not `order_date`.
+        let sql = format!(
+            "WITH u(a) AS (SELECT order_at AS order_date, id FROM a {w} \
+             UNION ALL SELECT DATE_TRUNC('month', order_at), id FROM b {w}) \
+             SELECT a, id FROM u"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3086: the first branch's names come from a qualified column's last
+    /// part, and stop at a wildcard, which hides the positions after it.
+    #[test]
+    fn test_w024_first_branch_names_qualified_column_and_wildcard_stop() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT a.id, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT id, DATE_TRUNC('month', order_at) FROM b {w}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+        // #3094: the linked name is the qualified column's last part. An
+        // empty name there would stop W024 firing.
+        let wq = "WHERE a.order_date >= @start_date AND a.order_date < @end_date";
+        let wr = "WHERE order_date >= @start_date AND order_date < @end_date";
+        let sql = format!(
+            "SELECT a.order_date FROM a {wq} \
+             UNION ALL SELECT DATE_TRUNC('month', order_date) FROM b {wr}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+        // After `*` the positions are unknown, so the right branch's unnamed
+        // moving term takes no name from the left.
+        let sql = format!(
+            "SELECT *, order_at AS order_date FROM a {w} \
+             UNION ALL SELECT DATE_TRUNC('month', order_at), x FROM b {w}"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3077: a later branch that keeps the value in the window stays quiet.
+    #[test]
+    fn test_w024_later_union_branch_keeping_window_is_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL \
+             SELECT order_at FROM b {w}"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #2770: a window filter that does not bound `time_column` lets a row
+    /// outside the window through. The run's delete never matches it, so each
+    /// re-run inserts it again.
+    #[test]
+    fn test_w024_window_on_another_column_fires() {
+        for sql in [
+            // The issue's shape: the filter is on another column.
+            "SELECT order_date FROM upstream \
+             WHERE created_at >= @start_date AND created_at < @end_date",
+            // Only one edge is on the time_column.
+            "SELECT order_date FROM upstream \
+             WHERE order_date >= @start_date AND created_at < @end_date",
+            "SELECT order_date FROM upstream \
+             WHERE created_at BETWEEN @start_date AND @end_date",
+            // An OR branch bounds another column.
+            "SELECT order_date FROM upstream \
+             WHERE (order_date >= @start_date AND order_date < @end_date) \
+             OR (ship_date >= @start_date AND ship_date < @end_date)",
+            // One UNION branch is filtered on another column.
+            "SELECT order_date FROM upstream \
+             WHERE order_date >= @start_date AND order_date < @end_date \
+             UNION ALL SELECT order_date FROM other \
+             WHERE created_at >= @start_date AND created_at < @end_date",
+            // A CTE filtered on another column.
+            "WITH w AS (SELECT order_date FROM upstream \
+             WHERE created_at >= @start_date AND created_at < @end_date) \
+             SELECT order_date FROM w",
+            // A rename the other way round does not count: `created_at` is
+            // renamed to something else, not to the time_column.
+            "SELECT order_date, created_at AS created FROM upstream \
+             WHERE created_at >= @start_date AND created_at < @end_date",
+            // A semi-join on a spine bounded on another column.
+            "SELECT order_date FROM upstream \
+             WHERE order_date IN (SELECT d FROM spine \
+             WHERE other_d >= @start_date AND other_d < @end_date)",
+        ] {
+            assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+        }
+        // A date-part keyword is not a column: `day` in `DATEADD(day, ...)`
+        // does not name a time_column called `day`.
+        let sql = "SELECT day FROM upstream \
+                   WHERE DATEADD(day, 0, other) >= @start_date \
+                   AND DATEADD(day, 0, other) < @end_date";
+        assert!(w024_fires("day", sql), "W024 must fire for: {sql}");
+        // A CTE column list that renames another column to the time_column
+        // does not count when the window is on a third column.
+        let sql = "WITH w(order_date) AS (SELECT ts FROM upstream \
+                   WHERE created_at >= @start_date AND created_at < @end_date) \
+                   SELECT order_date FROM w";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+    }
+
+    /// A placeholder shift that widens the window fires W024 (#3065); one
+    /// that narrows it stays quiet. E024 accepts every shift.
+    #[test]
+    fn w024_judges_the_direction_of_a_placeholder_shift() {
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 1 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < @end_date + INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL '-1' DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE @start_date - INTERVAL 1 DAY <= order_date AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date - INTERVAL 1 DAY AND @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < CAST(@end_date AS DATE) + INTERVAL 2 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATE(@start_date - INTERVAL 1 DAY) AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATE(@start_date) - INTERVAL 1 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 1 DAY - INTERVAL 1 DAY \
+             AND order_date < @end_date",
+        ] {
+            assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+            assert!(!e024_fires(sql), "E024 must stay quiet for: {sql}");
+            // The message names the placeholder shift, not another column.
+            let message = w024_message("order_date", sql);
+            assert!(
+                message.contains("it moves `@start_date` earlier or `@end_date` later"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("on a column other than its time_column"),
+                "{message}"
+            );
+        }
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL 1 HOUR AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < @end_date - INTERVAL 1 HOUR",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date + INTERVAL 0 DAY AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL '-1' DAY AND order_date < @end_date",
+            // Unknown direction stays quiet: a function with another
+            // argument, a shift applied to one, and shifts both ways.
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATEADD(day, -1, @start_date) AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= DATEADD(day, 5, @start_date) - INTERVAL 1 DAY \
+             AND order_date < @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date - INTERVAL 2 DAY + INTERVAL 1 DAY \
+             AND order_date < @end_date",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must not fire for: {sql}"
+            );
+        }
+    }
+
+    /// #3089: `<= @end_date` and `BETWEEN ... AND @end_date` read the first
+    /// instant of the next partition, so W024 fires and names that cause.
+    #[test]
+    fn w024_fires_for_an_inclusive_end() {
+        for sql in [
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date <= @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date AND @end_date",
+            "SELECT order_date FROM raw.orders \
+             WHERE @end_date >= order_date AND order_date >= @start_date",
+        ] {
+            assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+            assert!(!e024_fires(sql), "E024 must stay quiet for: {sql}");
+            let message = w024_message("order_date", sql);
+            assert!(message.contains("`<= @end_date`"), "{message}");
+            assert!(
+                !message.contains("moves `@start_date` earlier"),
+                "{message}"
+            );
+        }
+    }
+
+    /// An inclusive end that is moved earlier, or whose shift has no known
+    /// direction, may stop inside the partition: W024 stays quiet.
+    #[test]
+    fn w024_quiet_for_an_inclusive_end_that_is_shifted_earlier() {
+        for sql in [
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders \
+             WHERE order_date BETWEEN @start_date AND @end_date - INTERVAL 1 DAY",
+            "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+             AND order_date <= DATEADD(day, -1, @end_date)",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must stay quiet: {sql}"
+            );
+        }
+    }
+
+    /// A model with a widening shift and an inclusive end gets one message
+    /// that names both causes.
+    #[test]
+    fn w024_names_both_a_widening_shift_and_an_inclusive_end() {
+        let sql = "SELECT order_date FROM raw.orders \
+                   WHERE order_date >= @start_date - INTERVAL 1 DAY \
+                   AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("moves `@start_date` earlier"), "{message}");
+        assert!(message.contains("`<= @end_date`"), "{message}");
+    }
+
+    /// An inclusive end alone does not name a truncation.
+    #[test]
+    fn w024_inclusive_end_alone_does_not_name_a_truncation() {
+        let sql = "SELECT order_date FROM raw.orders \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(!message.contains("truncation"), "{message}");
+    }
+
+    /// A truncation plus an inclusive end gets one message that names both.
+    #[test]
+    fn w024_names_both_a_truncation_and_an_inclusive_end() {
+        let sql = "SELECT DATE_TRUNC('month', order_date) AS order_date FROM raw.orders \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(message.contains("a truncation coarser"), "{message}");
+    }
+
+    /// #3116: a truncation inside a subquery that feeds the filter is named.
+    #[test]
+    fn w024_names_a_truncation_in_a_subquery() {
+        let sql = "SELECT order_date FROM t WHERE order_date IN \
+                   (SELECT DATE_TRUNC('month', d) FROM s \
+                   WHERE d >= @start_date AND d <= @end_date)";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("a truncation coarser"), "{message}");
+    }
+
+    /// #3116: a CTE that truncates a different column leaves the cause
+    /// unnamed as a truncation of the filtered column.
+    #[test]
+    fn w024_does_not_name_a_truncation_the_filter_does_not_reach() {
+        let sql = "WITH k AS (SELECT DATE_TRUNC('month', b) AS order_date FROM z) \
+                   SELECT order_date, COALESCE(b, c) AS b FROM t \
+                   WHERE order_date >= @start_date AND order_date <= @end_date";
+        let message = w024_message("order_date", sql);
+        assert!(message.contains("`<= @end_date`"), "{message}");
+        assert!(!message.contains("a truncation coarser"), "{message}");
+    }
+
+    /// #3089: a zero interval written as a time is no shift, and the
+    /// sub-hour unit names of Snowflake and DuckDB keep the value in range.
+    #[test]
+    fn w024_zero_time_interval_and_subhour_unit_names() {
+        let sql = "SELECT order_date FROM raw.orders WHERE order_date >= @start_date \
+                   AND order_date < @end_date + INTERVAL '00:00:00'";
+        assert!(!w024_fires("order_date", sql), "{sql}");
+        for unit in ["mins", "sec", "secs", "s", "msec", "usec"] {
+            let sql = format!(
+                "SELECT DATE_TRUNC('{unit}', order_at) AS order_at FROM raw.orders \
+                 WHERE order_at >= @start_date AND order_at < @end_date"
+            );
+            assert!(!w024_fires_at(TimeGrain::Hour, "order_at", &sql), "{sql}");
+        }
+    }
+
+    /// A time_column whose name is a date-part word (`day`, `hour`, `month`)
+    /// is a column wherever it is not the unit argument of a function.
+    #[test]
+    fn test_w024_date_part_named_time_column_passes() {
+        for (time_column, sql) in [
+            (
+                "day",
+                "SELECT day, amount FROM upstream \
+                 WHERE day >= @start_date AND day < @end_date",
+            ),
+            (
+                "hour",
+                "SELECT hour, amount FROM upstream \
+                 WHERE hour >= @start_date AND hour < @end_date",
+            ),
+            (
+                "month",
+                "SELECT month FROM upstream WHERE month >= @start_date AND month < @end_date",
+            ),
+            // The column is the value argument, after the unit.
+            (
+                "day",
+                "SELECT day FROM upstream \
+                 WHERE DATE_TRUNC(day, day) >= @start_date \
+                 AND DATE_TRUNC(day, day) < @end_date",
+            ),
+            // A one-argument call of the column.
+            (
+                "day",
+                "SELECT day FROM upstream \
+                 WHERE DATE(day) >= @start_date AND DATE(day) < @end_date",
+            ),
+            // The equality and IN links with a bare `day` column.
+            (
+                "day",
+                "SELECT e.day FROM spine s JOIN events e ON e.day = s.d \
+                 WHERE s.d >= @start_date AND s.d < @end_date",
+            ),
+            (
+                "day",
+                "SELECT day FROM upstream WHERE day IN (SELECT d FROM spine \
+                 WHERE d >= @start_date AND d < @end_date)",
+            ),
+        ] {
+            assert!(
+                !w024_fires(time_column, sql),
+                "W024 must not fire for time_column {time_column}: {sql}"
+            );
+        }
+    }
+
+    /// A window on the time_column, or on a column the SQL renames or equates
+    /// to it, keeps W024 quiet.
+    #[test]
+    fn test_w024_window_on_time_column_passes() {
+        for sql in [
+            "SELECT order_date FROM upstream \
+             WHERE order_date >= @start_date AND order_date < @end_date",
+            "SELECT order_date FROM upstream \
+             WHERE order_date >= @start_date AND order_date < @end_date + INTERVAL 0 DAY",
+            // Case and qualifiers are ignored; a cast or function is allowed.
+            "SELECT u.ORDER_DATE FROM upstream u \
+             WHERE u.order_date >= @start_date AND DATE(u.Order_Date) < @end_date",
+            // The playground shapes: the SELECT renames the filtered column.
+            "SELECT CAST(order_at AS DATE) AS order_date, region, SUM(amount) AS revenue \
+             FROM raw__sales.orders WHERE order_at >= @start_date AND order_at < @end_date \
+             GROUP BY 1, 2",
+            "SELECT TIMESTAMP_TRUNC(order_at, DAY) AS order_date, customer_id \
+             FROM orders_src WHERE order_at >= @start_date AND order_at < @end_date",
+            // A rename in a CTE, read through another CTE.
+            "WITH a AS (SELECT created_at FROM upstream \
+             WHERE created_at >= @start_date AND created_at < @end_date), \
+             b AS (SELECT created_at AS ts FROM a) \
+             SELECT ts AS order_date FROM b",
+            // A plain rename in the outer SELECT of a filtered CTE.
+            "WITH w AS (SELECT event_ts FROM upstream \
+             WHERE event_ts >= @start_date AND event_ts < @end_date) \
+             SELECT event_ts AS order_date FROM w",
+            // A spine joined on equality, filtered on the spine column.
+            "SELECT e.order_date FROM spine s JOIN events e ON e.order_date = s.d \
+             WHERE s.d >= @start_date AND s.d < @end_date",
+            // A semi-join on a spine filtered on its own column.
+            "SELECT order_date FROM upstream \
+             WHERE order_date IN (SELECT d FROM spine \
+             WHERE d >= @start_date AND d < @end_date)",
+            // The same through a bounded CTE.
+            "WITH w AS (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date) \
+             SELECT order_date FROM upstream WHERE order_date IN (SELECT d FROM w)",
+            // A CTE or derived-table column list renames by position.
+            "WITH w(order_date) AS (SELECT ts FROM upstream \
+             WHERE ts >= @start_date AND ts < @end_date) \
+             SELECT order_date FROM w",
+            "SELECT order_date FROM (SELECT k, CAST(ts AS DATE) FROM upstream \
+             WHERE ts >= @start_date AND ts < @end_date) AS x(k, order_date)",
+            // A date spine filtered by a WHERE.
+            "SELECT d AS order_date FROM GENERATE_SERIES(@start_date, @end_date, INTERVAL 1 DAY) AS s(d) \
+             WHERE d >= @start_date AND d < @end_date",
+            // Every OR branch bounds the time_column.
+            "SELECT order_date FROM upstream \
+             WHERE (order_date >= @start_date AND order_date < @end_date AND k = 1) \
+             OR (order_date >= @start_date AND order_date < @end_date AND k = 2)",
+        ] {
+            assert!(
+                !w024_fires("order_date", sql),
+                "W024 must not fire for: {sql}"
+            );
+        }
+    }
+
+    /// #2907: a rename that moves the value off the window does not link the
+    /// filtered column to the time_column. The filter bounds `order_at`, but
+    /// the emitted `order_date` can be in another partition.
+    #[test]
+    fn test_w024_rename_off_the_window_fires() {
+        let filter = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for (grain, term) in [
+            // A truncation coarser than the grain, in each dialect's form.
+            (TimeGrain::Day, "DATE_TRUNC('month', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(month, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(order_at, MONTH)"),
+            (TimeGrain::Day, "TIMESTAMP_TRUNC(order_at, YEAR)"),
+            (TimeGrain::Day, "TRUNC(order_at, 'MM')"),
+            (
+                TimeGrain::Day,
+                "CAST(DATE_TRUNC('month', order_at) AS DATE)",
+            ),
+            (TimeGrain::Month, "DATE_TRUNC('quarter', order_at)"),
+            (TimeGrain::Hour, "DATE_TRUNC('day', order_at)"),
+            // A week does not nest in a month or a year.
+            (TimeGrain::Day, "DATE_TRUNC('week', order_at)"),
+            (TimeGrain::Month, "DATE_TRUNC('week', order_at)"),
+            (TimeGrain::Year, "DATE_TRUNC('week', order_at)"),
+            // A cast to DATE truncates to the day.
+            (TimeGrain::Hour, "CAST(order_at AS DATE)"),
+            (TimeGrain::Hour, "order_at::DATE"),
+            (TimeGrain::Hour, "DATE(order_at)"),
+            // A shift.
+            (TimeGrain::Day, "order_at - INTERVAL 1 DAY"),
+            (TimeGrain::Day, "order_at + INTERVAL '1' DAY"),
+            (TimeGrain::Day, "CAST(order_at - INTERVAL 1 DAY AS DATE)"),
+            (TimeGrain::Day, "DATEADD(day, -1, order_at)"),
+            (TimeGrain::Day, "DATE_ADD(order_at, INTERVAL 1 DAY)"),
+            // A function that may move the value: not on the keep list.
+            (TimeGrain::Day, "LAST_DAY(order_at)"),
+            (TimeGrain::Day, "COALESCE(order_at, DATE '1970-01-01')"),
+        ] {
+            // The same term over the time_column itself, and over `d`.
+            let same = term.replace("order_at", "order_date");
+            let same_filter = "WHERE order_date >= @start_date AND order_date < @end_date";
+            let on_d = term.replace("order_at", "d");
+            for sql in [
+                format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                // A same-name rename: the WHERE reads the source column,
+                // the output carries the moved value.
+                format!("SELECT {same} AS order_date FROM upstream {same_filter}"),
+                format!(
+                    "SELECT {same} AS order_date, SUM(amount) AS amount \
+                     FROM upstream {same_filter} GROUP BY 1"
+                ),
+                format!(
+                    "SELECT {} AS order_date FROM upstream AS o {same_filter}",
+                    term.replace("order_at", "o.order_date")
+                ),
+                format!(
+                    "WITH m AS (SELECT {same} AS order_date FROM upstream {same_filter}) \
+                     SELECT order_date FROM m"
+                ),
+                format!(
+                    "SELECT * FROM (SELECT {same} AS order_date FROM upstream {same_filter}) AS s"
+                ),
+                // One UNION branch keeps the value, the other moves it.
+                format!(
+                    "SELECT order_at AS order_date FROM a {filter} \
+                     UNION ALL SELECT {term} AS order_date FROM b {filter}"
+                ),
+                // A CTE chain that reuses an alias.
+                format!(
+                    "WITH a AS (SELECT order_at AS d FROM upstream {filter}), \
+                     b AS (SELECT {on_d} AS d FROM a) \
+                     SELECT d AS order_date FROM b"
+                ),
+                // A CTE column list.
+                format!(
+                    "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
+                     SELECT order_date FROM w"
+                ),
+                // A chain: the moving rename sits in an inner CTE.
+                format!(
+                    "WITH a AS (SELECT {term} AS d FROM upstream {filter}) \
+                     SELECT d AS order_date FROM a"
+                ),
+                // The window filter itself wraps the time_column.
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} BETWEEN @start_date AND @end_date"
+                ),
+            ] {
+                assert!(
+                    w024_fires_at(grain, "order_date", &sql),
+                    "W024 must fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        // An IN link through a coarser truncation of the time_column.
+        let sql = "SELECT order_date FROM upstream \
+                   WHERE DATE_TRUNC('month', order_date) IN (SELECT d FROM spine \
+                   WHERE d >= @start_date AND d < @end_date)";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+        let sql = "SELECT order_date FROM upstream \
+                   WHERE order_date IN (SELECT d - INTERVAL 1 DAY FROM spine \
+                   WHERE d >= @start_date AND d < @end_date)";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+    }
+
+    /// A column named like a unit is not read as the unit when the other
+    /// argument is one: `DATE_TRUNC(day, MONTH)` truncates the column `day`
+    /// to the month.
+    #[test]
+    fn test_w024_column_named_like_a_unit() {
+        for (grain, column, term) in [
+            (TimeGrain::Day, "day", "DATE_TRUNC(day, MONTH)"),
+            (TimeGrain::Day, "day", "TRUNC(day, 'MM')"),
+            (TimeGrain::Day, "day", "DATE_TRUNC(MONTH, day)"),
+            (TimeGrain::Hour, "hour", "TIMESTAMP_TRUNC(hour, DAY)"),
+            (TimeGrain::Hour, "hour", "DATE_TRUNC('day', hour)"),
+        ] {
+            let filter = format!("WHERE {column} >= @start_date AND {column} < @end_date");
+            for sql in [
+                format!("SELECT {term} AS {column} FROM upstream {filter}"),
+                format!(
+                    "SELECT {column} FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    w024_fires_at(grain, column, &sql),
+                    "W024 must fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        for (grain, column, term) in [
+            (TimeGrain::Day, "day", "DATE_TRUNC(day, day)"),
+            (TimeGrain::Day, "day", "TRUNC(day, 'DD')"),
+            (TimeGrain::Day, "day", "DATE_TRUNC('day', day)"),
+            (TimeGrain::Hour, "hour", "TIMESTAMP_TRUNC(hour, HOUR)"),
+        ] {
+            let filter = format!("WHERE {column} >= @start_date AND {column} < @end_date");
+            for sql in [
+                format!("SELECT {term} AS {column} FROM upstream {filter}"),
+                format!(
+                    "SELECT {column} FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    !w024_fires_at(grain, column, &sql),
+                    "W024 must not fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+    }
+
+    /// The W024 message names the moving rename, not "another column".
+    #[test]
+    fn test_w024_rename_off_the_window_message() {
+        let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+        model.sql = "SELECT DATE_TRUNC('month', order_at) AS order_date FROM upstream \
+                     WHERE order_at >= @start_date AND order_at < @end_date"
+            .into();
+        let cols = vec![typed_col("order_date", RockyType::Date, false)];
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message.contains(
+                "only through a shift, a truncation coarser than the granularity 'day', \
+                 or a function Rocky does not know to keep the value in the window"
+            ),
+            "{}",
+            w024.message
+        );
+        // A same-name rename gets the same message.
+        model.sql = "SELECT DATE_TRUNC('month', order_date) AS order_date FROM upstream \
+                     WHERE order_date >= @start_date AND order_date < @end_date"
+            .into();
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message.contains("only through a shift"),
+            "{}",
+            w024.message
+        );
+        // A filter on an unrelated column keeps the original message.
+        model.sql = "SELECT order_date FROM upstream \
+                     WHERE created_at >= @start_date AND created_at < @end_date"
+            .into();
+        let diags = check_time_interval_strategy(&model, &cols, ParseDialect::UNTARGETED);
+        let w024 = diags
+            .iter()
+            .find(|d| &*d.code == "W024")
+            .expect("W024 must fire");
+        assert!(
+            w024.message
+                .contains("on a column other than its time_column"),
+            "{}",
+            w024.message
+        );
+    }
+
+    /// #2907: a rename that keeps the value inside the window still links
+    /// the filtered column to the time_column.
+    #[test]
+    fn test_w024_rename_inside_the_window_passes() {
+        let filter = "WHERE order_at >= @start_date AND order_at < @end_date";
+        for (grain, term) in [
+            (TimeGrain::Day, "order_at"),
+            (TimeGrain::Day, "CAST(order_at AS DATE)"),
+            (TimeGrain::Day, "order_at::DATE"),
+            (TimeGrain::Day, "DATE(order_at)"),
+            (TimeGrain::Day, "TO_DATE(order_at)"),
+            (TimeGrain::Day, "TO_DATE(order_at, 'YYYY-MM-DD')"),
+            (TimeGrain::Hour, "TIMESTAMP(order_at)"),
+            (TimeGrain::Hour, "TO_TIMESTAMP(order_at)"),
+            (TimeGrain::Hour, "CAST(order_at AS TIMESTAMP)"),
+            (TimeGrain::Hour, "DATE_TRUNC('hour', order_at)"),
+            (TimeGrain::Hour, "DATE_TRUNC('minute', order_at)"),
+            // A truncation no coarser than the grain, in each form.
+            (TimeGrain::Day, "DATE_TRUNC('day', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(day, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC(order_at, DAY)"),
+            (TimeGrain::Day, "TIMESTAMP_TRUNC(order_at, DAY)"),
+            (TimeGrain::Day, "DATE_TRUNC('HOUR', order_at)"),
+            // Short sub-hour names (Snowflake, DuckDB).
+            (TimeGrain::Day, "DATE_TRUNC('min', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('mi', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('ms', order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('us', order_at)"),
+            (TimeGrain::Month, "DATE_TRUNC('month', order_at)"),
+            (TimeGrain::Month, "TRUNC(order_at, 'MM')"),
+            (TimeGrain::Month, "CAST(order_at AS DATE)"),
+            (TimeGrain::Year, "DATE_TRUNC('quarter', order_at)"),
+            (TimeGrain::Year, "DATE_TRUNC('year', order_at)"),
+            (
+                TimeGrain::Year,
+                "CAST(DATE_TRUNC('month', order_at) AS DATE)",
+            ),
+            // Other dialects' spellings.
+            (TimeGrain::Day, "DATETRUNC(day, order_at)"),
+            (TimeGrain::Day, "DATE_TRUNC('d', order_at)"),
+            (TimeGrain::Hour, "TIMESTAMP_TRUNC(order_at, MILLISECOND)"),
+            (TimeGrain::Day, "toDate(order_at)"),
+            (TimeGrain::Hour, "toDateTime(order_at)"),
+            (TimeGrain::Day, "toStartOfDay(order_at)"),
+            (TimeGrain::Month, "toStartOfMonth(order_at)"),
+            (TimeGrain::Hour, "toStartOfMinute(order_at)"),
+            (TimeGrain::Hour, "toStartOfFifteenMinutes(order_at)"),
+            (TimeGrain::Day, "toStartOfSecond(order_at)"),
+            (TimeGrain::Day, "TRY_TO_DATE(order_at)"),
+            (TimeGrain::Hour, "TO_TIMESTAMP_NTZ(order_at)"),
+            (TimeGrain::Month, "LAST_DAY(order_at)"),
+        ] {
+            let same = term.replace("order_at", "order_date");
+            let same_filter = "WHERE order_date >= @start_date AND order_date < @end_date";
+            for sql in [
+                format!("SELECT {term} AS order_date FROM upstream {filter}"),
+                // A same-name rename that keeps the value.
+                format!("SELECT {same} AS order_date FROM upstream {same_filter}"),
+                format!(
+                    "SELECT order_at AS order_date FROM a {filter} \
+                     UNION ALL SELECT {term} AS order_date FROM b {filter}"
+                ),
+                format!(
+                    "WITH w(order_date) AS (SELECT {term} FROM upstream {filter}) \
+                     SELECT order_date FROM w"
+                ),
+                format!(
+                    "SELECT order_at AS order_date FROM upstream \
+                     WHERE {term} >= @start_date AND {term} < @end_date"
+                ),
+            ] {
+                assert!(
+                    !w024_fires_at(grain, "order_date", &sql),
+                    "W024 must not fire at {grain:?} for: {sql}"
+                );
+            }
+        }
+        // A filter on the time_column itself is never in question, whatever
+        // the projection does upstream of it.
+        let sql = "WITH a AS (SELECT DATE_TRUNC('month', order_at) AS order_date \
+                   FROM upstream) \
+                   SELECT order_date FROM a \
+                   WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
+        // The latest value in the window is in the window.
+        let sql = "SELECT MAX(order_at) AS order_date, k FROM upstream \
+                   WHERE order_at >= @start_date AND order_at < @end_date GROUP BY k";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
+    }
+
+    /// #2907: `* REPLACE (<term> AS time_column)` emits the moved value.
+    #[test]
+    fn test_w024_wildcard_replace_off_the_window_fires() {
+        let sql = "SELECT * REPLACE (DATE_TRUNC('month', order_date) AS order_date) \
+                   FROM upstream WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(w024_fires("order_date", sql), "W024 must fire for: {sql}");
+        let sql = "SELECT * REPLACE (CAST(order_date AS DATE) AS order_date) \
+                   FROM upstream WHERE order_date >= @start_date AND order_date < @end_date";
+        assert!(
+            !w024_fires("order_date", sql),
+            "W024 must not fire for: {sql}"
+        );
+    }
+
+    /// W024 is judged only when E024 passes: a model E024 refuses gets E024
+    /// alone.
+    #[test]
+    fn test_w024_not_beside_e024() {
+        for sql in [
+            "SELECT order_date FROM upstream",
+            "SELECT order_date FROM upstream WHERE created_at >= @start_date",
+        ] {
+            assert!(e024_fires(sql), "E024 must fire for: {sql}");
+            assert!(
+                !w024_and_e024(TimeGrain::Day, "order_date", sql).0,
+                "W024 must not fire for: {sql}"
+            );
+        }
     }
 
     // ----- W006: merge unique_key existence -----

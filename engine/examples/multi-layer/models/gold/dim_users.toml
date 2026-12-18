@@ -1,0 +1,10 @@
+name = "dim_users"
+intent = "User dimension. One row per user, with name, email, and country. Join it to fct_user_activity on user_id."
+
+[strategy]
+type = "full_refresh"
+
+[target]
+catalog = "warehouse"
+schema = "gold"
+table = "dim_users"

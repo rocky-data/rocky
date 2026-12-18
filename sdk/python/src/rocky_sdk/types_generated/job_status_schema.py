@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import BaseModel, conint
 
 
-class JobKind14(StrEnum):
+class JobKind15(StrEnum):
     """
     `rocky run` — materializes tables. Takes the mutation permit.
     """
@@ -17,7 +17,7 @@ class JobKind14(StrEnum):
     run = "run"
 
 
-class JobKind15(StrEnum):
+class JobKind16(StrEnum):
     """
     `rocky plan` — previews and persists a plan. Non-mutating; no permit.
     """
@@ -25,7 +25,7 @@ class JobKind15(StrEnum):
     plan = "plan"
 
 
-class JobKind16(StrEnum):
+class JobKind17(StrEnum):
     """
     `rocky apply` — executes a persisted plan. Takes the mutation permit.
     """
@@ -33,7 +33,7 @@ class JobKind16(StrEnum):
     apply = "apply"
 
 
-class JobKind17(StrEnum):
+class JobKind18(StrEnum):
     """
     `rocky review <plan_id> --approve` — writes the sign-off marker that unblocks `apply`. Takes the mutation permit, so an approval cannot land while a run or an apply is in flight.
     """
@@ -41,7 +41,7 @@ class JobKind17(StrEnum):
     approve = "approve"
 
 
-class JobKind18(StrEnum):
+class JobKind19(StrEnum):
     """
     `rocky test` — runs the models' tests in local DuckDB. Reads the project, writes no warehouse state; no permit.
     """
@@ -49,7 +49,7 @@ class JobKind18(StrEnum):
     test = "test"
 
 
-class JobKind19(StrEnum):
+class JobKind20(StrEnum):
     """
     `rocky ci` — compile + test without warehouse credentials. Non-mutating; no permit.
     """
@@ -57,7 +57,7 @@ class JobKind19(StrEnum):
     ci = "ci"
 
 
-class JobKind20(StrEnum):
+class JobKind21(StrEnum):
     """
     `rocky policy freeze` — the kill switch: records a freeze decision in the policy-decision ledger (and a durable marker on a remote `[state]`). Takes the mutation permit: even on a remote `[state]` backend it opens the local store, which a run holds for its whole run. A browser freeze is refused (`409 mutation_in_progress`) while a run, apply or approve is in progress; retry once it finishes, or cancel that job.
     """
@@ -65,7 +65,7 @@ class JobKind20(StrEnum):
     freeze = "freeze"
 
 
-class JobKind21(StrEnum):
+class JobKind22(StrEnum):
     """
     `rocky policy unfreeze` — lifts a freeze. Takes the mutation permit.
     """
@@ -73,7 +73,7 @@ class JobKind21(StrEnum):
     unfreeze = "unfreeze"
 
 
-class JobKind22(StrEnum):
+class JobKind23(StrEnum):
     """
     `rocky preview create` — registers a branch in the state store and copies the unchanged models into the warehouse schema `branch__<name>`. Takes the mutation permit: it opens the state store for write and writes warehouse objects. It reads production tables and writes only the branch schema; it does not re-run the changed models (`run_status` is `planned`). `preview diff` and `preview cost` are not jobs.
     """
@@ -81,7 +81,7 @@ class JobKind22(StrEnum):
     preview = "preview"
 
 
-class JobKind23(StrEnum):
+class JobKind24(StrEnum):
     """
     `rocky plan promote <branch>` — runs the branch's approval and breaking-change gates and writes a promote plan. It writes no warehouse object and no state: the plan file is the only output, and applying it (`rocky apply <plan_id>`, kind `apply`) is what replaces production tables. Non-mutating; no permit. The server refuses it unless `[branch.approval] required = true`.
     """
@@ -89,7 +89,7 @@ class JobKind23(StrEnum):
     promote = "promote"
 
 
-class JobKind24(StrEnum):
+class JobKind25(StrEnum):
     """
     `rocky product approve <name>` — approves the product's current working spec: writes an immutable digest-addressed snapshot file and records the approval, the loop state and a journal row in one state-store transaction. Takes the mutation permit. The record names the server's git identity and the channel `http_api`; it does not prove a browser made the call.
     """
@@ -97,7 +97,7 @@ class JobKind24(StrEnum):
     product_approve = "product_approve"
 
 
-class JobKind25(StrEnum):
+class JobKind26(StrEnum):
     """
     `rocky compact <table>` or `rocky compact --catalog <name>` — writes a compaction plan (`OPTIMIZE` and `VACUUM` per table) to `.rocky/plans/`. It writes no warehouse object and runs no statement, so it takes no permit. For a replication pipeline, `--catalog` asks the source adapter to discover tables. Applying the plan (`apply`, with the returned `plan_id`) is what runs the statements.
     """
@@ -105,12 +105,20 @@ class JobKind25(StrEnum):
     compact = "compact"
 
 
-class JobKind26(StrEnum):
+class JobKind27(StrEnum):
     """
     `rocky ci-diff` — the structural model diff between a git ref and the `HEAD` commit, with the column lineage it moves. Uncommitted edits are not compared. Read-only: the job writes nothing itself, except its job record, which the server keeps in its state store (by default `models/.rocky-state.redb`, inside the project). It reads `data/seed.sql` from `HEAD`; a seed committed there runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`, so in a partial clone a missing object fails the job and nothing is fetched. It takes no mutation permit, so it never blocks a run. At most one runs at a time; a second submission is refused `409 mutation_in_progress`.
     """
 
     diff = "diff"
+
+
+class JobKind28(StrEnum):
+    """
+    `rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.
+    """
+
+    lineage_diff = "lineage_diff"
 
 
 class JobState6(StrEnum):
@@ -173,8 +181,7 @@ class JobStatus(BaseModel):
     Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).
     """
     kind: (
-        JobKind14
-        | JobKind15
+        JobKind15
         | JobKind16
         | JobKind17
         | JobKind18
@@ -186,6 +193,8 @@ class JobStatus(BaseModel):
         | JobKind24
         | JobKind25
         | JobKind26
+        | JobKind27
+        | JobKind28
     )
     """
     Which operation the job wraps.

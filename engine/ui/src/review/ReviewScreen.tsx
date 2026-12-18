@@ -1,6 +1,7 @@
 import { useSegments } from "../router";
 import { PlanDetail, type PlanLoaders } from "./PlanDetail";
 import { QueuePanel, type QueueLoader } from "./QueuePanel";
+import { changeTabFromSegment } from "./paths";
 
 /**
  * Decodes a URL segment, the way `reviewPath()` encoded it going in.
@@ -26,7 +27,7 @@ function decodeSegment(segment: string): string {
 
 /**
  * The review lane: the queue at `/ui/review`, one plan at
- * `/ui/review/{plan_id}`.
+ * `/ui/review/{plan_id}`, and its Impact tab at `/ui/review/{plan_id}/impact`.
  *
  * The queue only reads. The plan page can approve and apply in operator mode
  * (a full-scope session); on a read-only page those buttons are disabled
@@ -51,7 +52,7 @@ export function ReviewScreen({
   const planId = segments[1] !== undefined ? decodeSegment(segments[1]) : null;
 
   if (planId !== null) {
-    return <PlanDetail planId={planId} loaders={planLoaders} />;
+    return <PlanDetail planId={planId} loaders={planLoaders} tab={changeTabFromSegment(segments[2])} />;
   }
   return <QueuePanel load={queueLoad} now={now} />;
 }

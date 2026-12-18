@@ -661,6 +661,7 @@ fn declared_children(
         match crate::selection::project_from_models(
             models,
             &rocky_core::run_vars::RunVars::default(),
+            &super::compile::target_dialects(Some(cfg), config_path),
         ) {
             Ok(project) => {
                 for node in &project.dag_nodes {
@@ -1093,7 +1094,9 @@ fn load_month_inputs(
     let window = cost_split::month_bounds_in_zone(year, month_number, &timezone).map_err(
         |error| match error {
             cost_split::MonthBoundsError::UnknownTimeZone => {
-                anyhow::anyhow!("[schedule].timezone '{timezone}' is not an IANA time zone name")
+                anyhow::Error::new(ScheduleTimeZoneError(format!(
+                    "[schedule].timezone '{timezone}' is not an IANA time zone name"
+                )))
             }
             cost_split::MonthBoundsError::NoSuchMonth => {
                 anyhow::anyhow!("--month '{month}' is outside the range of dates Rocky handles")
@@ -1819,9 +1822,26 @@ fn project_timezone(config_path: &Path) -> Result<String> {
 /// contains `now` in its time zone.
 pub(crate) fn current_month(config_path: &Path, now: DateTime<Utc>) -> Result<String> {
     let timezone = project_timezone(config_path)?;
-    month_containing(now, &timezone)
-        .with_context(|| format!("no month contains {now} in time zone '{timezone}'"))
+    month_containing(now, &timezone).ok_or_else(|| {
+        anyhow::Error::new(ScheduleTimeZoneError(format!(
+            "no month contains {now} in time zone '{timezone}'"
+        )))
+    })
 }
+
+/// An error that quotes the project's `[schedule].timezone`. The loader accepts
+/// any string there, so a served route must not repeat this text: it matches the
+/// error by type and serves fixed text instead.
+#[derive(Debug)]
+pub(crate) struct ScheduleTimeZoneError(String);
+
+impl std::fmt::Display for ScheduleTimeZoneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScheduleTimeZoneError {}
 
 /// The product's current month, for `rocky product status`.
 ///
@@ -2252,6 +2272,7 @@ pub(crate) mod tests {
     ) -> ModelExecution {
         let now = Utc.with_ymd_and_hms(2026, 4, 21, 12, 0, 0).unwrap();
         ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             upstream_reads: None,
             model_name: name.to_string(),
@@ -2297,6 +2318,7 @@ pub(crate) mod tests {
     ) -> RunRecord {
         let finished = started + chrono::Duration::milliseconds(10_000);
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: started,
             finished_at: finished,

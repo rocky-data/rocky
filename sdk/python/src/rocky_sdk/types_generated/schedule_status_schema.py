@@ -10,7 +10,7 @@ from pydantic import AwareDatetime, BaseModel, conint
 
 class CronCheck1(StrEnum):
     """
-    The schedule is disabled or cannot be resolved, so the scheduler never starts the pipeline: neither its cron nor its `after` trigger will meet the deadline. `warning` says so.
+    The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it: neither its cron nor its `after` trigger will meet the deadline. `warning` says which. A pause is reported here even when a slot is already overdue.
     """
 
     disabled = "disabled"
@@ -194,7 +194,11 @@ class ScheduleStatusCounts(BaseModel):
     """
     overdue: conint(ge=0)
     """
-    How many have a `next_fire_at` in the past (overdue).
+    How many have a `next_fire_at` in the past (overdue). A paused pipeline is not counted: it is held, not late.
+    """
+    paused: conint(ge=0)
+    """
+    How many are paused at runtime (`paused`).
     """
     scheduled: conint(ge=0)
     """
@@ -510,10 +514,22 @@ class SchedulePipelineStatus(BaseModel):
     When the cron is next expected to fire.
 
     **A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.
+
+    A paused pipeline (`paused`) does not fire at this instant. The value is the occurrence that becomes due when it is resumed, subject to `catchup`.
+    """
+    paused: bool
+    """
+    True when the pipeline is paused at runtime by `rocky state schedule pause`. A paused pipeline does not fire until `rocky state schedule resume`, whatever its triggers say. False when no state store exists yet: no pause was ever recorded.
     """
     pipeline: str
     """
     The pipeline name.
+    """
+    planned_fires: list[AwareDatetime] | None = None
+    """
+    The cron slots in the next 24 hours after `now`, oldest first.
+
+    A slot is a time the cron expression matches. Slots missed between two ticks follow the pipeline's `catchup` setting: `latest` runs one of them and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet, and for a paused pipeline (it does not fire until resumed). At most 1440 entries, so a cron with a seconds field can list fewer than 24 hours.
     """
     throttle: ScheduleThrottleStatus | None = None
     """

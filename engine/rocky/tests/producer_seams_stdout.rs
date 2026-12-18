@@ -43,6 +43,7 @@ macro_rules! reference_bytes {
 
 fn exec(name: &str, start: chrono::DateTime<Utc>, dur_ms: i64) -> ModelExecution {
     ModelExecution {
+        reused_from_run_id: None,
         row_count: None,
         model_name: name.to_string(),
         started_at: start,
@@ -85,6 +86,7 @@ fn seed_state(state_path: &Path) {
     let store = StateStore::open(state_path).unwrap();
     store
         .record_run(&RunRecord {
+            model_decisions: Vec::new(),
             run_id: RUN_ID.to_string(),
             started_at: start,
             finished_at: run_end,

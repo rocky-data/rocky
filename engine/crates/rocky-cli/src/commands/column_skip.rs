@@ -330,6 +330,7 @@ mod tests {
             upstream_key: upstream.to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(cols.iter().map(|(c, h)| ch(c, h)).collect()),
         }
     }
@@ -472,6 +473,7 @@ mod tests {
             upstream_key: "raw_source".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: None,
         }];
         let prior = vec![sig("raw_source", &[("a", "h1")])];

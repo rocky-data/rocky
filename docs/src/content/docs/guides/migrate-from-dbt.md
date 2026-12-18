@@ -1,4 +1,5 @@
----title: Migrating from dbt
+---
+title: Migrating from dbt
 description: How rocky import-dbt converts a dbt Core project into a Rocky project, what it translates, what it refuses, and what you fix by hand.
 sidebar:
   order: 7

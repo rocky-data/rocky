@@ -1,5 +1,5 @@
 name = "fct_user_activity"
-intent = "Per-user activity summary. Joins events with user profiles. One row per user. Includes total events, page views, purchases, and date range."
+intent = "Per-user activity summary from the event stream. One row per user. Includes total events, page views, purchases, and date range. User profile columns live in dim_users."
 
 [strategy]
 type = "full_refresh"
@@ -8,3 +8,19 @@ type = "full_refresh"
 catalog = "warehouse"
 schema = "gold"
 table = "fct_user_activity"
+
+# Rocky cannot prove these columns are never NULL: the example ships no
+# source schemas. The contract marks them nullable, and these tests check
+# the data at run time instead.
+
+[[tests]]
+type = "not_null"
+column = "user_id"
+
+[[tests]]
+type = "not_null"
+column = "first_event_date"
+
+[[tests]]
+type = "not_null"
+column = "last_event_date"

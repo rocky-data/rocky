@@ -402,7 +402,7 @@ export function CostSection({
       </h4>
       {costMonthError ? (
         <p className="text-xs text-amber-700 dark:text-amber-400">
-          the product status could not compute this month: {costMonthError}
+          {costMonthError}
         </p>
       ) : null}
       {month.kind !== "ready" ? (

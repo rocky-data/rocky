@@ -59,6 +59,7 @@ pub use crate::commands::test::{DeclarativeCheckSnapshot, declarative_check_snap
 /// the signature that returns the refusal (#2841). Uninhabited, so such a
 /// build cannot produce a count or a digest.
 #[cfg(not(feature = "duckdb"))]
+#[derive(Debug, Clone)]
 pub struct DeclarativeCheckSnapshot {
     /// How many checks the runner would execute.
     pub count: usize,
@@ -260,7 +261,10 @@ fn compile_for_propose(
     config_path: &Path,
     models_dir: &Path,
     state_path: &Path,
-) -> anyhow::Result<rocky_compiler::compile::CompileResult> {
+) -> anyhow::Result<(
+    rocky_compiler::compile::CompilerConfig,
+    rocky_compiler::compile::CompileResult,
+)> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
     let source_schemas = load_source_schemas_best_effort(config_path, state_path);
@@ -273,7 +277,52 @@ fn compile_for_propose(
         target_dialects: super::compile::target_dialects_at(config_path),
         ..Default::default()
     };
-    compile::compile(&config).map_err(|e| anyhow::anyhow!("compile failed: {e}"))
+    let result = compile::compile(&config).map_err(|e| anyhow::anyhow!("compile failed: {e}"))?;
+    Ok((config, result))
+}
+
+/// The sources a propose describes to settle its contract verdicts. Empty
+/// when nothing needs a describe, or when the config or the adapter cannot be
+/// resolved: the propose then keeps its cache-only verdict, as before #2896.
+///
+/// It describes for the whole project, also for a `--model` propose, and it
+/// runs before the policy gate (#2934). Both are deliberate: the described
+/// map is part of the plan's capabilities, which the `plan_id` hashes, and
+/// the gate needs that id. So an `E011` in another model refuses a `--model`
+/// propose (as any compile error there already does in `build_ai_run_plan`),
+/// and a propose the policy denies has still opened the warehouse read-only.
+async fn describe_for_propose(
+    config_path: &Path,
+    model_only: bool,
+    compiler_config: &rocky_compiler::compile::CompilerConfig,
+    result: &rocky_compiler::compile::CompileResult,
+) -> std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>> {
+    let Ok(cfg) = rocky_core::config::load_rocky_config(config_path) else {
+        return std::collections::HashMap::new();
+    };
+    let Some(adapter) = ai_plan_apply_adapter(&cfg, model_only) else {
+        return std::collections::HashMap::new();
+    };
+    super::run::describe_sources_on_adapter(result, compiler_config, &cfg, &adapter).await
+}
+
+/// The adapter `rocky apply` runs an AI-authored plan on. The plan names no
+/// pipeline, so the run resolves it as a run with no `--pipeline` does: a
+/// `--model` run through `resolve_model_run_target`, any other run through
+/// `resolve_pipeline`. `None` when the run would refuse to pick one.
+fn ai_plan_apply_adapter(
+    cfg: &rocky_core::config::RockyConfig,
+    model_only: bool,
+) -> Option<String> {
+    if model_only {
+        super::run::resolve_model_run_target(cfg, None)
+            .ok()
+            .map(|(adapter, _, _)| adapter)
+    } else {
+        crate::registry::resolve_pipeline(cfg, None)
+            .ok()
+            .map(|(_, pipeline)| pipeline.target_adapter().to_string())
+    }
 }
 
 /// Typed source schemas from the persisted schema cache, honouring
@@ -397,8 +446,15 @@ pub async fn propose_governed_run_plan(
         actor,
     } = request;
 
-    let result = compile_for_propose(config_path, models_dir, state_path)
+    let (compiler_config, mut result) = compile_for_propose(config_path, models_dir, state_path)
         .map_err(|e| ProposeError::Compile(format!("{e:#}")))?;
+    // Check the contract types the cache cannot settle as `rocky plan` and
+    // `rocky run` check them (#2896): describe the sources on the warehouse
+    // the apply runs on, before `build_ai_run_plan` refuses on an error. The
+    // agent's apply replays this map and never describes live.
+    let described =
+        describe_for_propose(config_path, model.is_some(), &compiler_config, &result).await;
+    super::run::settle_contracts_with_described_sources(&mut result, &compiler_config, &described);
     if result.project.models.is_empty() {
         return Err(ProposeError::EmptyProject);
     }
@@ -465,7 +521,7 @@ pub async fn propose_governed_run_plan(
             )
         })
         .map_err(|e| ProposeError::Compile(format!("{e:#}")))?;
-    let capabilities = super::plan::compute_embedded_capabilities_for_scope(
+    let mut capabilities = super::plan::compute_embedded_capabilities_for_scope(
         config_path,
         Some(&scope),
         "main",
@@ -480,6 +536,8 @@ pub async fn propose_governed_run_plan(
     // plan without it (#1730). `Compile` is the closest existing variant: the
     // spec lives beside the model and this is a project that does not load.
     .map_err(|e| ProposeError::Compile(format!("{e:#}")))?;
+    // Name-sorted for a stable `plan_id`; empty is left out of the JSON.
+    capabilities.described_source_schemas = described.into_iter().collect();
 
     // Gate on the models the apply will EXECUTE: the freshly-compiled
     // project narrowed by the plan's `--model` selection — mirroring how
@@ -516,6 +574,7 @@ pub async fn propose_governed_run_plan(
     // is handed the policy directly and never loads a config, so it can never
     // report `Unloadable` itself. The refusal has to happen HERE, at the read.
     // A genuinely absent config still yields `None` and the pre-policy posture.
+    let target_dialects = &super::compile::target_dialects_at(config_path);
     let cfg =
         super::apply::load_config_for_gate(config_path).map_err(ProposeError::PolicyUnreadable)?;
     // Durable freeze-marker LIST, hoisted beside the gate — a
@@ -546,6 +605,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
             None,
@@ -564,6 +624,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
         ),
@@ -848,6 +909,7 @@ pub async fn observe_max_time_column(
         .context("failed to build the adapter registry")?;
 
     let compiler_cfg = CompilerConfig {
+        target_dialects: super::compile::target_dialects_at(config_path),
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: std::collections::HashMap::new(),

@@ -1,4 +1,5 @@
----title: Failure modes
+---
+title: Failure modes
 description: The nine ways a Rocky pipeline fails, and the recovery steps for each one
 sidebar:
   order: 2
@@ -49,7 +50,7 @@ Entries on `contained[*]` are not failures. They name models Rocky withheld afte
 | `E027` | Model's projected cost exceeds its `[budget]` ceiling |
 | `E028` | Unresolved `@var` reference |
 
-The compiler also emits `E010`-`E014`, `E029`-`E061`, `E062`, `E063`, `E064`, `E065`-`E068`, `E071`, `E073` and `E074`. [Diagnostic codes](/concepts/compiler/#diagnostic-codes) lists them all. `E010`-`E014`, `E062` and `E063` have their own section because the fix is contract-shaped.
+The compiler also emits `E010`-`E014`, `E029`-`E061`, `E062`, `E063`, `E064`, `E065`-`E071`, `E073` and `E074`. [Diagnostic codes](/concepts/compiler/#diagnostic-codes) lists them all. `E010`-`E014`, `E062` and `E063` have their own section because the fix is contract-shaped.
 
 **Recovery playbook.**
 
@@ -184,9 +185,11 @@ A project that cannot compile builds nothing. Causes: SQL that does not parse, a
 
 This is the model graph only. Replicated tables use [`[execution] fail_fast`](/reference/configuration/#pipelinenameexecution) (default `false`). `error_rate_abort_pct` (default 50) aborts the rest once 4 or more tables finish at that failure rate.
 
-**Guarantee scope.** Containment holds for a `depends_on` entry and for a physical read Rocky can resolve statically (`schema.table` or `catalog.schema.table`, quoted or not). Rocky folds both into the withholding closure and the execution order, so under `--parallel` a reader runs after every producer it reads.
+**Guarantee scope.** Containment holds for a `depends_on` entry and for a physical read Rocky can resolve statically (`schema.table` or `catalog.schema.table`, quoted or not; on DuckDB also `catalog.table`). Rocky folds both into the withholding closure and the execution order, so under `--parallel` a reader runs after every producer it reads.
 
-Rocky lists the reads inside CTE bodies, sub-queries, derived tables and set-operation branches, so such a model is withheld only when one of those reads is a failed model's table. Rocky cannot enumerate the reads of a table function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name (`FROM 't'`), any `WITH RECURSIVE` query, or SQL it cannot parse. A physical read that matches producers in more than one catalog is ambiguous. Rocky cannot prove such a model is clear of a failure, so it fails closed: once **any** model in the run has failed, the model is withheld, even when it has no path to the failure.
+On DuckDB, `x.table` can also name `catalog.table`. Rocky matches it against every schema of catalog `x`. A target with no `catalog` counts as being in the run's default catalog, which DuckDB names after the database file. Such a read is ordered after every model it matches, and withheld if one of them fails. If it matches more than one model, it also fails closed: once any model in the run has failed, it is withheld. An edge from this reading that would close a cycle is left out of the order, with a warning. `rocky backfill` finds these readers the same way, and its plan leaves out a cycle-closing edge with a warning. Other warehouses read `x.table` as `schema.table` only.
+
+Rocky lists the reads inside CTE bodies, sub-queries, derived tables and set-operation branches, so such a model is withheld only when one of those reads is a failed model's table. Rocky cannot enumerate the reads of a table function, `PIVOT`, `UNNEST`, `TABLE t`, a single-quoted table name (`FROM 't'`), any `WITH RECURSIVE` query, or SQL it cannot parse. A `schema.table` read that matches producers in more than one catalog is ambiguous. Rocky cannot prove such a model is clear of a failure, so it fails closed: once **any** model in the run has failed, the model is withheld, even when it has no path to the failure.
 
 ```
 a fails      b  (SELECT ... FROM raw.x)                          builds
@@ -267,14 +270,14 @@ Budgets warn by default, because cost is a signal until you calibrate against re
 |---|---|
 | Permission grant rejected | rejection text in `rocky apply` stderr / `errors[]`; `RunOutput.permissions` (`PermissionSummary`) summarises what applied |
 | Unresolved classification | `W004` warning at compile time per `(model, column, tag)` |
-| Mask resolution mismatch | `rocky plan --env <name>` `mask_actions` shows strategy `None` for a column that should be masked |
+| Mask resolution mismatch | `rocky plan --all --env <name>` lists no `mask_actions` row for a column that should be masked (a tag with no strategy gets no row) |
 | Retention drift / sweep failure | `rocky retention-status --output json` shows per-model `in_sync: false`; `rocky state retention sweep` sweeps the state store's history tables |
 
 **Recovery playbook.**
 
 1. **Permission rejected.** Usually a principal the warehouse does not know, or a missing parent grant (`USE CATALOG` before `USE SCHEMA`). The warehouse's error text is verbatim in the diff entry.
 2. **Unresolved classification (`W004`).** Add the tag to a `[mask]` or `[mask.<env>]` block, or list it in `[classifications] allow_unmasked` to opt out on the record. Rocky denies the implicit-allow path by design.
-3. **Mask mismatch.** Re-run `rocky plan --env <env>`. The active env's `[mask.<env>]` overrides the workspace `[mask]`. If it does not take effect, check the env name and the inheritance order in the [governance guide](/guides/governance/).
+3. **Mask mismatch.** Re-run `rocky plan --all --env <env>`. Without `--all` or `--models`, the plan lists no governance rows. The active env's `[mask.<env>]` overrides the workspace `[mask]`. If it does not take effect, check the env name and the inheritance order in the [governance guide](/guides/governance/).
 4. **Retention sweep failure.** Usually a missing partition column or a permissions problem on the target. Run `rocky doctor --output json` to check the grants.
 
 Permissions and masking apply after a successful materialisation, so a governance failure means the data landed but is not fully wired into your access model.

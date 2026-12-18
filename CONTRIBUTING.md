@@ -46,7 +46,9 @@ You can also build one subproject directly. The sections below give the commands
 
 ### Git hooks (optional)
 
-Run `just install-hooks` to point `core.hooksPath` at `.git-hooks/`. A check runs only when the change touches the subproject it covers.
+Run `just install-leak-hook` at least once per clone. It installs only the commit-msg leak check, and one install covers every worktree. The check refuses a commit whose message carries an agent attribution line, an agent session link or a local path, or whose author is an agent identity. It also refuses staged lines that add your real home directory. Cloud agent sessions install it through `scripts/setup-agent-tools.sh`. `attribution-gate.yml` is the real gate; the hook catches a leak before it is pushed.
+
+Run `just install-hooks` to point `core.hooksPath` at `.git-hooks/` and turn on every hook, the leak check included. A check runs only when the change touches the subproject it covers.
 
 - **pre-commit:** `cargo fmt --check` for `engine/`, `ruff format --check` for `integrations/dagster/`, eslint for `editors/vscode/`.
 - **pre-commit, codegen drift:** runs only when you stage `output.rs`, `commands/doctor.rs`, or `commands/export_schemas.rs` under `engine/crates/rocky-cli/src/`.
@@ -201,7 +203,7 @@ Prefer the tag-driven flow. The `rocky-release` skill (`.agents/skills/rocky-rel
 - Branch from `main`.
 - One logical change per PR. Cross-project PRs are welcome when they ship a coordinated schema or DSL change; otherwise keep a PR inside one subproject.
 - Conventional commits required: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`. Scope by subproject or crate where it helps: `feat(engine/rocky-databricks): add OAuth M2M auth`, `fix(dagster): handle partial-success exit codes`, `docs(vscode): update README screenshots`.
-- **Never** include `Co-Authored-By` trailers in commit messages.
+- **Never** include `Co-Authored-By` trailers in commit messages. The one exception is added at merge, not by you: the maintainer's squash merge credits each outside contributor whose commits it carries. The PR author is the squash commit's author; any other contributor with a GitHub account gets a `Co-authored-by:` line under their GitHub noreply address.
 
 On a first pull request from a fork, GitHub holds the CI runs until a maintainer approves them. Required checks may be missing meanwhile. Each new push needs approval again. You do nothing.
 
@@ -220,7 +222,8 @@ CI is path-filtered. The paths your PR touches decide which workflows run. Every
 | `.agents/skills/**` or `.claude/skills/**` (root, `engine/`, `editors/vscode/`) | `skills-mirror-drift.yml` | diffs each `.agents/skills` tree against its `.claude/skills` twin and fails unless every pair is byte-identical |
 | `engine/**`, `schemas/**`, `justfile`, `examples/playground/pocs/**`, or a generated binding | `codegen-drift.yml` | re-runs `just codegen` and `just regen-fixtures`, then fails on any diff |
 | `examples/playground/pocs/**` | `poc-counts-drift.yml` | recounts the POCs and fails on any diff |
-| every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, or an agent session link |
+| every PR to `main` | `attribution-gate.yml` | fails if the PR title, body or a commit message carries an agent attribution line, an agent session trailer, an agent session link or a local path, or if a commit author or committer is an agent identity (a squash merge would credit it as a co-author on `main`) |
+| every issue, comment and review, plus every 6 hours | `attribution-comment-gate.yml` | fails if the posted text carries the same lines, links or paths. It cannot stop the post. A per-post run fails in the Actions tab; the 6-hourly sweep of recent posts notifies the maintainer. Fix the post by editing it |
 | `engine/evals/**` or `engine/crates/rocky-mcp/**` | `engine-evals.yml` | the eval harness self-test and the structured-error contract |
 | the recipe-manifest surface (`rocky-verify`, `recipe_identity.rs`, `history.rs`, `examples/audit-sample/**`) | `manifest-conformance.yml` | builds `rocky` and `rocky-verify`, then runs the conformance script |
 

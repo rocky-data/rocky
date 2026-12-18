@@ -1,13 +1,8 @@
----
-title: Open-Stack Acceptance Runbook
-description: Run the open-stack acceptance journey by hand and check each result. Covers the Postgres child connector, a product deadline, volume ranges, monthly cost by product, a budget breach, and the browser UI HTTP API.
-sidebar:
-  order: 15
----
+# Open-Stack Acceptance Runbook
 
 This runbook runs one project by hand. At each step you check a fact in the JSON output. The same journey runs as a script.
 
-The project is the POC [`05-orchestration/13-open-stack-acceptance`](https://github.com/rocky-data/rocky/tree/main/examples/playground/pocs/05-orchestration/13-open-stack-acceptance). It needs no warehouse credentials. It starts its own Postgres in Docker and writes to a local DuckDB file.
+The project is the POC in this directory. It needs no warehouse credentials. It starts its own Postgres in Docker and writes to a local DuckDB file.
 
 ## What the journey tests
 
@@ -186,7 +181,8 @@ Pass, for the product `events_by_type`:
 
 - `charged` has a `compute_ms` amount above `0`.
 - `money_status` is `priced`. The `compute` entry in `money_parts` is `compute_ms` × $0.000001: `[cost] compute_cost_per_machine_hour` is `3.6`.
-- `egress` and `ai_tokens` in `money_parts` are `not_measured`.
+- `egress` in `money_parts` is `not_measured`.
+- `ai_tokens` in `money_parts` is `partial`, with no `usd`. The state store starts recording AI calls when the journey creates it, so the month began before recording.
 - `budget.verdict` is `breached`. `breach_events` has one event, and its `run_id` is the one from step 4.
 - For each unit in `measured_total`, the products' `charged` plus `unallocated` equals the total.
 
@@ -232,8 +228,8 @@ The journey passes when every step passes. For a failed step, keep its JSON file
 
 ## Related
 
-- [Child connectors](/guides/child-connectors/): the protocol and the reference Postgres connector
-- [Product commands](/reference/commands/products/): deadlines, volume ranges and `rocky product status`
-- [`rocky cost --month`](/reference/commands/administration/#one-month-split-by-product): the monthly split by product
-- [`[product_budget.NAME]`](/reference/configuration/#product_budgetname): monthly budgets
-- [Browser UI](/guides/browser-ui/#delivery-and-cost): the Delivery and cost panel
+- [Child connectors](https://rocky-data.dev/guides/child-connectors/): the protocol and the reference Postgres connector
+- [Product commands](https://rocky-data.dev/reference/commands/products/): deadlines, volume ranges and `rocky product status`
+- [`rocky cost --month`](https://rocky-data.dev/reference/commands/administration/#one-month-split-by-product): the monthly split by product
+- [`[product_budget.NAME]`](https://rocky-data.dev/reference/configuration/#product_budgetname): monthly budgets
+- [Browser UI](https://rocky-data.dev/guides/browser-ui/#delivery-and-cost): the Delivery and cost panel

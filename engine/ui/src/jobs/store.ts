@@ -195,6 +195,7 @@ export const LISTED_JOB_LABEL: Record<JobKind, string> = {
   product_approve: "Approve a product",
   compact: "Plan a compaction",
   diff: "Diff",
+  lineage_diff: "Lineage diff",
 };
 
 /** The slot a job read from the engine's list lives in: its own, by id. */

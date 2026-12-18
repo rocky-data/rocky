@@ -805,6 +805,7 @@ class WatermarkEntry(BaseModel):
     table: str
     last_value: datetime
     updated_at: datetime
+    append_unconfirmed: bool = False
 
 
 class StateResult(BaseModel):

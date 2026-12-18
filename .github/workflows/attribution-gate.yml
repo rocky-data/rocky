@@ -2,7 +2,9 @@ name: attribution-gate
 
 # Fails a pull request whose title, body or commit messages carry agent
 # attribution: a "Generated with/by" agent line, an agent session trailer,
-# an agent co-author trailer, or a link to an agent session site. The repo is
+# an agent co-author trailer, a link to an agent session site, or a private
+# local path. It also fails a commit authored or committed under an agent
+# identity, which a squash merge turns into a co-author trailer. The repo is
 # public, and a squash merge copies commit messages onto main, where a leaked
 # line cannot be removed without rewriting history. Some agent tools append
 # these lines on their own, so the written rule in AGENTS.md ("Git
@@ -39,7 +41,7 @@ jobs:
           # containment policy: a candidate job consumes no GitHub token).
           fetch-depth: 0
 
-      - name: Check the PR title, body and commit messages
+      - name: Check the PR title, body, commit messages and commit authors
         env:
           # Read via env vars, never interpolated into the script: the title
           # and body are attacker-controlled text.
@@ -50,4 +52,17 @@ jobs:
           COMMITS_FILE="$(mktemp)"
           export COMMITS_FILE
           git log --format=%B HEAD^1..HEAD^2 > "$COMMITS_FILE"
-          bash scripts/attribution_gate.sh
+          # Authors and committers too: a squash merge credits every commit
+          # author as a co-author on main, so an agent-authored commit
+          # leaks an agent trailer even when its message is clean.
+          AUTHORS_FILE="$(mktemp)"
+          export AUTHORS_FILE
+          git log --format='%an <%ae>%n%cn <%ce>' HEAD^1..HEAD^2 > "$AUTHORS_FILE"
+          # Run main's copy of the script, so a PR cannot weaken the patterns
+          # that judge it. This guards the script only: the PR can still
+          # edit this workflow file. scripts-ci.yml tests the PR's own copy.
+          # Fail closed: if main has no copy (it has had one since #2412),
+          # `git show` fails, and set -e stops the job before the gate runs.
+          GATE="$(mktemp)"
+          git show HEAD^1:scripts/attribution_gate.sh > "$GATE"
+          bash "$GATE"

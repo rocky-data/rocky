@@ -89,6 +89,7 @@ The loop reads one block in `rocky.toml`:
 ```toml
 [fulfill]
 # briefs_dir = "briefs"   # optional overrides for the agent task briefs
+# strict_dialect = true   # refuse unit tests that would run on DuckDB for another warehouse
 
 [fulfill.driver]
 type = "subprocess"                       # or "replay"
@@ -99,6 +100,16 @@ kill_grace_seconds = 30
 ```
 
 Bring your own model: the command template is the whole integration. `type = "replay"` executes a recorded session file instead — deterministic and credential-free, which is how CI exercises the loop.
+
+### Unit tests on a warehouse that is not DuckDB
+
+The loop runs the model's `[[test]]` unit tests on DuckDB. When the model's target warehouse is not DuckDB alone, the verify result says so.
+
+Set `strict_dialect = true` to refuse those tests instead. It is off by default. The rule is the same as [`rocky test --strict-dialect`](/reference/commands/modeling/#unit-tests-on-a-warehouse-that-is-not-duckdb).
+
+- A refusal at verification stops the product as `blocked` (exit 2). No repair round runs, because the drafting agent cannot change the target. Set `strict_dialect = false` or change the model's target, then run `rocky fulfill <product> --retry`. The retry drafts the model again.
+- After apply, the observation message also reports the refusal. It does not change the verdict, which comes from the declared data checks.
+- It covers `[[test]]` unit tests only. The model itself still runs on DuckDB during verification. A model with no `[[test]]` has nothing to refuse.
 
 ### Wrapping the worker in an OS sandbox
 

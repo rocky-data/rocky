@@ -33,7 +33,9 @@ describe("AREAS", () => {
       review: "/ui/review",
       products: "/ui/governor/products",
       governance: "/ui/governor/scorecard",
+      policies: "/ui/governor/policies",
       settings: "/ui/settings",
+      scheduler: "/ui/scheduler",
     });
   });
 
@@ -74,6 +76,7 @@ describe("areaFromPath", () => {
     ["/ui/quality/freshness", "quality"],
     ["/ui/settings", "settings"],
     ["/ui/settings/alerts", "settings"],
+    ["/ui/scheduler", "scheduler"],
     // A bare governor path opens the brief, so it is Inbox, not Oversight.
     ["/ui/governor", "needs-you"],
     ["/ui/governor/brief", "needs-you"],
@@ -83,6 +86,7 @@ describe("areaFromPath", () => {
     ["/ui/governor/custody", "governance"],
     ["/ui/governor/audit", "governance"],
     ["/ui/governor/products", "products"],
+    ["/ui/governor/policies", "policies"],
   ])("puts %s under %s", (path, area) => {
     expect(areaFromPath(path)).toBe(area);
   });

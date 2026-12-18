@@ -276,11 +276,15 @@ impl WarehouseAdapter for DatabricksWarehouseAdapter {
         {
             return true;
         }
-        let Some(crate::catalog::CatalogManagerError::Connector(
-            crate::connector::ConnectorError::StatementFailed { message, .. },
-        )) = error
-            .inner()
-            .downcast_ref::<crate::catalog::CatalogManagerError>()
+        let Some(crate::catalog::CatalogManagerError::Connector(connector_err)) =
+            error
+                .inner()
+                .downcast_ref::<crate::catalog::CatalogManagerError>()
+        else {
+            return false;
+        };
+        let crate::connector::ConnectorError::StatementFailed { message, .. } =
+            connector_err.last_attempt()
         else {
             return false;
         };

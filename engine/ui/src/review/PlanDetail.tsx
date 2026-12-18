@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/20/solid";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
-import type { BreakingFinding, ReviewOutput } from "@rocky-types/review";
+import type { ReviewOutput } from "@rocky-types/review";
 import type { ReviewQueueEntry, ReviewQueueOutput } from "@rocky-types/review_queue";
 import type { ApproverIdentity, ReviewStatusOutput } from "@rocky-types/review_status";
 import type { ProjectOutput } from "@rocky-types/project";
@@ -22,9 +22,13 @@ import {
   type JobView,
 } from "../operator";
 import { navigateTo } from "../router";
-import { reviewPath } from "./paths";
+import { changeTabPath, reviewPath, type ChangeTab } from "./paths";
 import { ResourceState } from "./ResourceState";
 import { SamplePanel } from "./SamplePanel";
+import { describeFinding } from "./findings";
+import { ImpactTab } from "./ImpactTab";
+
+export { describeFinding };
 
 export interface PlanLoaders {
   status: (planId: string) => Promise<ReviewStatusOutput>;
@@ -100,43 +104,6 @@ export function previewTargetsOf(entries: ReviewQueueEntry[]): string[] {
       ),
     ),
   );
-}
-
-function recordedType(value: unknown): string | null {
-  if (value === undefined || value === null || value === "?") return null;
-  return String(value);
-}
-
-/** One breaking finding as a sentence, from the tagged union the engine emits. */
-export function describeFinding(finding: BreakingFinding): string {
-  const change = finding.change as Record<string, unknown>;
-  const kind = String(change.kind ?? "unknown");
-  const model = String(change.model ?? "?");
-  const column = change.column === undefined ? null : String(change.column);
-  switch (kind) {
-    case "model_removed":
-      return `${model} is removed`;
-    case "model_added":
-      return `${model} is added`;
-    case "column_dropped": {
-      const dataType = recordedType(change.data_type);
-      return dataType === null
-        ? `${model}.${column} is dropped (type not recorded)`
-        : `${model}.${column} is dropped (was ${dataType})`;
-    }
-    case "column_added":
-      return `${model}.${column} is added (${recordedType(change.data_type) ?? "type not recorded"}${
-        change.nullable === false ? ", not null" : ""
-      })`;
-    case "column_type_changed":
-      return `${model}.${column} changes type, ${recordedType(change.old_type) ?? "type not recorded"} to ${
-        recordedType(change.new_type) ?? "type not recorded"
-      }${change.narrowing === true ? " (narrowing)" : ""}`;
-    case "column_nullability_changed":
-      return `${model}.${column} becomes ${change.new_nullable === true ? "nullable" : "not null"}`;
-    default:
-      return `${model}${column === null ? "" : `.${column}`}: ${kind.replace(/_/g, " ")}`;
-  }
 }
 
 function BreakingChanges({ diff }: { diff: ReviewOutput }) {
@@ -842,11 +809,14 @@ export function PlanDetail({
   planId,
   loaders = defaultPlanLoaders,
   jobs = defaultJobClient,
+  tab = "overview",
 }: {
   planId: string;
   loaders?: PlanLoaders;
-  /** Where Approve and Apply submit their jobs. Tests hand in a fake. */
+  /** Where Approve, Apply and the Impact diff submit their jobs. Tests hand in a fake. */
   jobs?: JobClient;
+  /** Which tab of the change page is open. */
+  tab?: ChangeTab;
 }) {
   const loadStatus = useCallback(() => loaders.status(planId), [loaders, planId]);
   const loadDiff = useCallback(() => loaders.diff(planId), [loaders, planId]);
@@ -948,8 +918,13 @@ export function PlanDetail({
         </dl>
       </section>
 
-      {/* `minmax(0, 1fr)` below lg too: an unsized track grows to its widest
-          child, and the terminal command then pushed the page sideways. */}
+      <ChangeTabs planId={planId} tab={tab} />
+
+      {tab === "impact" ? (
+        <ImpactTab jobs={jobs} />
+      ) : (
+      // `minmax(0, 1fr)` below lg too: an unsized track grows to its widest
+      // child, and the terminal command then pushed the page sideways.
       <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="min-w-0 space-y-4">
           {diff.kind === "ready" ? (
@@ -1000,7 +975,40 @@ export function PlanDetail({
           />
         )}
       </div>
+      )}
     </div>
+  );
+}
+
+const CHANGE_TABS: { id: ChangeTab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "impact", label: "Impact" },
+];
+
+/** The change page's tabs. Each is its own address, so a tab can be linked. */
+function ChangeTabs({ planId, tab }: { planId: string; tab: ChangeTab }) {
+  return (
+    <nav aria-label="Change screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
+      {CHANGE_TABS.map((entry) => {
+        const path = changeTabPath(planId, entry.id);
+        return (
+          <a
+            key={entry.id}
+            href={path}
+            aria-current={entry.id === tab ? "page" : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              navigateTo(path);
+            }}
+            className={
+              entry.id === tab ? "-mb-px border-b-2 border-ink pb-2 font-medium text-ink" : "pb-2 text-ink-2 hover:text-ink"
+            }
+          >
+            {entry.label}
+          </a>
+        );
+      })}
+    </nav>
   );
 }
 

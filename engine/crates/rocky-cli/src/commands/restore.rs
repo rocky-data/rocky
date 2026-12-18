@@ -1266,6 +1266,8 @@ pub(crate) async fn restore_apply_output(
         Some(cfg) => crate::commands::apply::marker_freezes_before_gate(cfg, &touched).await?,
         None => Vec::new(),
     };
+    let target_dialects =
+        crate::commands::compile::target_dialects(loaded_cfg.as_ref(), config_path);
     let gate = evaluate_apply_policy_with_policy_matching(
         loaded_cfg.as_ref().and_then(|c| c.policy.as_ref()),
         plan_id,
@@ -1275,6 +1277,7 @@ pub(crate) async fn restore_apply_output(
         crate::commands::apply::EmptyTouched::NoOp,
         &models_dir,
         models_glob.as_deref(),
+        &target_dialects,
         state_path,
         &marker_freezes,
         crate::commands::apply::GateSubjects::CompiledModels,
@@ -1339,6 +1342,7 @@ pub(crate) async fn restore_apply_output(
     let seam_touched = touched.clone();
     let seam_models_dir = models_dir.clone();
     let seam_models_glob = models_glob.clone();
+    let seam_target_dialects = target_dialects.clone();
     let seam_actor = actor.clone();
     let seam_written = Arc::clone(&written_paths);
     let exec_result = crate::commands::apply::commit_remote_ledger_seam(
@@ -1352,6 +1356,7 @@ pub(crate) async fn restore_apply_output(
             let touched = seam_touched.clone();
             let models_dir = seam_models_dir.clone();
             let models_glob = seam_models_glob.clone();
+            let target_dialects = seam_target_dialects.clone();
             let actor = seam_actor.clone();
             let stores = Arc::clone(&stores);
             let warehouse = Arc::clone(&warehouse);
@@ -1373,6 +1378,7 @@ pub(crate) async fn restore_apply_output(
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     models_glob.as_deref(),
+                    &target_dialects,
                 ));
                 crate::commands::gc::ledger_seam_regate_resolved(
                     "restore",
@@ -1441,6 +1447,7 @@ pub(crate) async fn restore_apply_output(
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     models_glob.as_deref(),
+                    &target_dialects,
                     &prior_decisions,
                     None,
                     "after restoration, before publish",
@@ -1822,11 +1829,13 @@ mod tests {
             let now = Utc::now();
             store
                 .record_run(&RunRecord {
+                    model_decisions: Vec::new(),
                     run_id: run_id.to_string(),
                     started_at: now,
                     finished_at: now,
                     status: RunStatus::Success,
                     models_executed: vec![ModelExecution {
+                        reused_from_run_id: None,
                         row_count: None,
                         model_name: model.to_string(),
                         started_at: now,
@@ -3192,11 +3201,13 @@ mod tests {
                 let now = Utc::now();
                 store
                     .record_run(&RunRecord {
+                        model_decisions: Vec::new(),
                         run_id: run_id.to_string(),
                         started_at: now,
                         finished_at: now,
                         status: RunStatus::Success,
                         models_executed: vec![ModelExecution {
+                            reused_from_run_id: None,
                             row_count: None,
                             model_name: model_name.clone(),
                             started_at: now,
@@ -3542,6 +3553,39 @@ mod tests {
                 StateStore::open(&harness.pod_a.state_path).unwrap()
             }
 
+            /// #3021: the restore gate, the attempt's re-gate, the fences
+            /// and the pre-publish re-gate compile the models with the
+            /// warehouse's rules. Read without them the project has a cycle,
+            /// and each one refuses the plan.
+            ///
+            /// Mutation that must turn this red: pass `Default::default()`
+            /// for the dialects in `restore_apply_output` or at any of its
+            /// gates.
+            #[tokio::test]
+            async fn restore_apply_gates_read_models_as_the_warehouse_does() {
+                let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+                let harness = CrossPodHarness::new_s3_like();
+                let fx = crate::commands::warehouse_reading_fixture::cycle_fixture_with(
+                    "\n[state]\nbackend = \"s3\"\ns3_bucket = \"test\"\n\
+                     concurrency_control = \"cas\"\non_upload_failure = \"skip\"\n\
+                     \n[state.retry]\nmax_retries = 0\n\n[policy]\nversion = 1\n",
+                );
+                let root = fx.dir.path();
+                let cas = Arc::new(InMemory::new());
+                let (_, _, plan_id) = seed_remote_eviction(&harness, root, cas.clone()).await;
+
+                apply(
+                    &harness,
+                    root,
+                    &fx.config,
+                    &plan_id,
+                    cas,
+                    Arc::new(HookedWarehouse::plain()),
+                )
+                .await
+                .expect("a policy with no deny rule over a project DuckDB can read");
+            }
+
             /// #1228's loss scenario for restore, plus "the object already
             /// exists and CAS then conflicts". A run winner commits from pod A
             /// DURING attempt 1 (inside its re-derivation, after its download,
@@ -3584,6 +3628,7 @@ mod tests {
                                     &rocky_ir::WatermarkState {
                                         last_value: Utc::now(),
                                         updated_at: Utc::now(),
+                                        append_unconfirmed: false,
                                     },
                                 )
                                 .unwrap();
@@ -3832,6 +3877,7 @@ mod tests {
                     crate::commands::apply::EmptyTouched::NoOp,
                     &models_dir,
                     None,
+                    &Default::default(),
                 ));
                 assert_eq!(
                     model_loads() - before,

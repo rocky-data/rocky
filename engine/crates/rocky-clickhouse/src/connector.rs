@@ -101,11 +101,29 @@ pub const TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 /// `AUTHENTICATION_FAILED`.
 pub const AUTHENTICATION_FAILED: i32 = 516;
 
+/// ClickHouse error codes that prove the statement stopped before it wrote
+/// any block: too many simultaneous queries (202), read-only session (164)
+/// and authentication failed (516). They prove it only when the message has
+/// no `Received from ` marker: that marker means a remote shard or replica
+/// raised the error, so other shards may already have written blocks.
+///
+/// Syntax error (62) is left out: a distributed `INSERT ... SELECT` can raise
+/// it on a shard after other shards wrote.
+///
+/// Codes 47, 60, 81 and 497 are left out on purpose. A materialized view that
+/// reads a dropped table, or a distributed source with one shard that lacks a
+/// table or a grant, can fail with them after other blocks were written.
+const REFUSED_BEFORE_WRITE_CODES: &[i32] = &[164, 202, 516];
+
+/// Marker ClickHouse puts in the message of an error raised on another node.
+const REMOTE_NODE_MARKER: &str = "Received from ";
+
 impl ChError {
     /// Whether retrying the statement is safe and may succeed: the request
     /// never reached the server (connection refused), or the server refused
-    /// it before running it (`TOO_MANY_SIMULTANEOUS_QUERIES`, or a `503`
-    /// with no ClickHouse error code, i.e. a proxy or load balancer).
+    /// it before running it (`TOO_MANY_SIMULTANEOUS_QUERIES`). A `503` with
+    /// no ClickHouse error code (a proxy or load balancer) is retried for a
+    /// read, but is unknown for a write: see [`ChError::outcome_unknown`].
     ///
     /// Deliberately narrow. A timeout or a dropped connection mid-request is
     /// not here: ClickHouse has no transactions, so an `INSERT` the client
@@ -125,6 +143,35 @@ impl ChError {
                 ..
             } => true,
             _ => false,
+        }
+    }
+
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// ClickHouse has no transactions, and a large `INSERT ... SELECT` writes
+    /// many blocks. One that fails midway (`TIMEOUT_EXCEEDED`, a memory
+    /// limit, a cancel) keeps the blocks it already wrote. So a server error
+    /// code alone does not prove the write did not apply. Only the codes in
+    /// [`REFUSED_BEFORE_WRITE_CODES`] do. Every other code is unknown, and so
+    /// is a client-side `Timeout`, an answer Rocky could not decode, a
+    /// transport error other than a failed connect, and any `5xx` with no
+    /// code (a proxy in the middle, `503` included). A config or `NotFound`
+    /// error means the write did not apply.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            ChError::Transport(e) => !e.is_connect(),
+            ChError::Timeout { .. } | ChError::Decode(_) => true,
+            ChError::Server {
+                code: Some(code),
+                message,
+                ..
+            } => !REFUSED_BEFORE_WRITE_CODES.contains(code) || message.contains(REMOTE_NODE_MARKER),
+            ChError::Server {
+                code: None, status, ..
+            } => (500..=599).contains(status),
+            ChError::Config(_) | ChError::NotFound { .. } => false,
         }
     }
 
@@ -256,7 +303,10 @@ impl ChClient {
     }
 
     fn map_transport(&self, e: reqwest::Error) -> ChError {
-        if e.is_timeout() {
+        if e.is_connect() {
+            // A failed connect never reached the server, even when it timed out.
+            ChError::Transport(e)
+        } else if e.is_timeout() {
             ChError::Timeout {
                 secs: self.config.timeout.as_secs(),
             }
@@ -482,6 +532,83 @@ mod tests {
         assert!(!server(Some(AUTHENTICATION_FAILED), 403).is_transient());
         assert!(!server(Some(241), 500).is_transient());
         assert!(!ChError::Timeout { secs: 1 }.is_transient());
+    }
+
+    #[test]
+    fn a_server_code_is_unknown_unless_it_proves_nothing_ran() {
+        let server = |code: Option<i32>, status: u16| ChError::Server {
+            code,
+            name: None,
+            status,
+            message: String::new(),
+        };
+        // 159 TIMEOUT_EXCEEDED, 241 MEMORY_LIMIT_EXCEEDED, 319
+        // UNKNOWN_STATUS_OF_INSERT: a multi-block INSERT may have written
+        // some blocks.
+        for code in [159, 241, 319, 394, 210, 209, 999] {
+            assert!(server(Some(code), 500).outcome_unknown(), "{code}");
+        }
+        for code in [164, 202, 516] {
+            assert!(!server(Some(code), 500).outcome_unknown(), "{code}");
+        }
+        // 62 SYNTAX_ERROR can come from a shard after others wrote.
+        assert!(server(Some(62), 500).outcome_unknown());
+        // A 5xx with no code is a proxy in the middle, 503 included.
+        assert!(server(None, 503).outcome_unknown());
+        assert!(server(None, 502).outcome_unknown());
+        assert!(!server(None, 400).outcome_unknown());
+        assert!(ChError::Timeout { secs: 1 }.outcome_unknown());
+        assert!(!ChError::Config(String::new()).outcome_unknown());
+    }
+
+    #[test]
+    fn a_refused_code_raised_on_a_remote_node_is_unknown() {
+        let remote = |code: i32| ChError::Server {
+            code: Some(code),
+            name: None,
+            status: 500,
+            message: "Code: 164. DB::Exception: Received from shard2:9000. \
+                DB::Exception: Cannot execute query in readonly mode"
+                .to_string(),
+        };
+        for code in [164, 202, 516] {
+            assert!(remote(code).outcome_unknown(), "{code}");
+        }
+        let local = ChError::Server {
+            code: Some(164),
+            name: None,
+            status: 500,
+            message: "Code: 164. DB::Exception: readonly".to_string(),
+        };
+        assert!(!local.outcome_unknown());
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_is_not_unknown_but_a_lost_connection_is() {
+        // Port 1 on loopback: nothing listens there.
+        let refused = reqwest::Client::new()
+            .post("http://127.0.0.1:1")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(refused.is_connect());
+        assert!(!ChError::Transport(refused).outcome_unknown());
+
+        // A server that accepts and closes before it answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+        });
+        let lost = reqwest::Client::new()
+            .post(format!("http://{addr}"))
+            .body("INSERT INTO t SELECT 1")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!lost.is_connect(), "{lost}");
+        assert!(ChError::Transport(lost).outcome_unknown());
     }
 
     #[test]

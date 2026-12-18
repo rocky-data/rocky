@@ -15,6 +15,7 @@ use rocky_core::dag_status::DagStatusStore;
 
 use crate::auth::ServeToken;
 use crate::schema_cache_throttle::SchemaCacheThrottle;
+use rocky_core::config_error_text::with_config_errors_redacted;
 
 /// How long `GET /api/v1/models/{name}/rows` waits for a sample before
 /// answering `504 sample_timeout`, unless [`ServerState::set_sample_timeout`]
@@ -557,7 +558,10 @@ impl ServerState {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "rocky.toml".to_string());
                 warn!(error = %e, config = %path, "rocky.toml could not be read");
-                Some(format!("{path} could not be read: {e}"))
+                // The reason is served over HTTP; the log line above keeps
+                // the full report.
+                let detail = e.redacted_message();
+                Some(format!("{path} could not be read: {detail}"))
             }
         };
         let project_config = project_config.ok().flatten();
@@ -663,15 +667,18 @@ impl ServerState {
                         rocky_compiler::compile::compile_preloaded_models(models, &config)
                             .map_err(|e| e.to_string())?;
                     if let Some(project) = &gate_config {
-                        result.diagnostics.extend(missing_models_dir_diagnostics(
-                            project,
-                            &loaded.missing_roots,
-                        ));
+                        result.diagnostics.extend(
+                            rocky_compiler::models_loader::missing_models_dir_diagnostics(
+                                project,
+                                &loaded.missing_roots,
+                                "/models and /dag show none of its models",
+                            ),
+                        );
                     }
                     result
                 }
                 Some(Err(e)) => {
-                    let reason = format!("{e:#}");
+                    let reason = with_config_errors_redacted(&format!("{e:#}"));
                     // The fallback fails outright when `models/` is absent or
                     // holds no model ("no models found"). Serving nothing with
                     // the loader error buried in diagnostics would be a `200`
@@ -785,7 +792,7 @@ impl ServerState {
                 // the SPA describing a project whose models cannot be read as
                 // clean.
                 warn!(error = %e, "compilation failed");
-                let reason = e;
+                let reason = with_config_errors_redacted(&e);
                 self.publish_failure(reason.clone()).await;
                 RecompileOutcome {
                     config_error: config_unreadable,
@@ -895,37 +902,6 @@ fn has_transformation_pipeline(project: &rocky_core::config::RockyConfig) -> boo
         .pipelines
         .values()
         .any(|pipeline| pipeline.as_transformation().is_some())
-}
-
-/// A `W014` warning for each transformation pipeline whose models directory
-/// does not exist and that does not set `allow_empty_models = true`.
-/// `rocky run` fails on such a pipeline, so the served project must not show
-/// it as one with no models without saying why.
-fn missing_models_dir_diagnostics(
-    project: &rocky_core::config::RockyConfig,
-    missing_roots: &[(String, PathBuf)],
-) -> Vec<rocky_compiler::diagnostic::Diagnostic> {
-    missing_roots
-        .iter()
-        .filter(|(pipeline, _)| {
-            project
-                .pipelines
-                .get(pipeline)
-                .and_then(|p| p.as_transformation())
-                .is_some_and(|tx| !tx.allow_empty_models)
-        })
-        .map(|(pipeline, dir)| {
-            rocky_compiler::diagnostic::Diagnostic::warning(
-                rocky_compiler::diagnostic::W014,
-                "rocky.toml",
-                rocky_compiler::models_loader::missing_models_dir_warning(
-                    dir,
-                    pipeline,
-                    "/models and /dag show none of its models",
-                ),
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]

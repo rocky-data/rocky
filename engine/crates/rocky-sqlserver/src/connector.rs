@@ -103,6 +103,33 @@ impl SqlServerError {
         }
     }
 
+    /// Whether this error, from a statement that writes, leaves unknown
+    /// whether the server applied the write (#2800).
+    ///
+    /// A dropped connection (`Transport`) and a client-side `Timeout` can
+    /// follow a statement the server ran. So can an Azure SQL failover error
+    /// (40197, 40143, 40540, 40613): the service failed while the statement
+    /// ran, and a commit may have finished. A transport number (233, 10053,
+    /// 10054, 10060) sent as a server error is unknown too. Any other error
+    /// the server sent, a failed connect and a failed login mean the write
+    /// did not apply.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            SqlServerError::Transport(_) | SqlServerError::Timeout { .. } => true,
+            SqlServerError::Config(_)
+            | SqlServerError::Auth(_)
+            | SqlServerError::Connect { .. }
+            | SqlServerError::NotFound { .. } => false,
+            // The transport numbers in `TRANSIENT_NUMBERS` can arrive as a
+            // server error after the statement ran.
+            SqlServerError::Query { number, .. } => matches!(
+                number,
+                233 | 10053 | 10054 | 10060 | 40143 | 40197 | 40540 | 40613
+            ),
+        }
+    }
+
     /// Whether retrying the same statement may succeed.
     ///
     /// Every multi-statement write is one transaction under `XACT_ABORT`, so
@@ -537,6 +564,21 @@ fn numeric_text(n: tiberius::numeric::Numeric) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transport_number_from_the_server_leaves_the_outcome_unknown() {
+        let query = |number| SqlServerError::Query {
+            number,
+            state: 1,
+            class: 16,
+            message: String::new(),
+        };
+        for n in [233, 10053, 10054, 10060, 40143, 40197, 40540, 40613] {
+            assert!(query(n).outcome_unknown(), "{n}");
+        }
+        assert!(!query(2627).outcome_unknown());
+        assert!(!query(1205).outcome_unknown());
+    }
 
     #[test]
     fn error_debug_prints_a_resolved_value_as_its_name() {

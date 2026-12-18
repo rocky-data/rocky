@@ -397,6 +397,27 @@ impl DuckDbWarehouseAdapter {
 /// `schema "nosuch.main"`. Rocky's identifiers cannot contain a `.`
 /// (`rocky-sql` validation), so a dotted name here means the catalog is
 /// missing, which is a config mismatch, not an absent object.
+/// The query behind [`WarehouseAdapter::skip_gate_change_marker`] (#2962).
+/// `table_ref` must come from the dialect's validated formatter.
+fn skip_gate_marker_sql(table_ref: &str) -> String {
+    format!(
+        "SELECT CAST(COUNT(*) AS VARCHAR), \
+         CAST(COALESCE(SUM(hash(*COLUMNS(*))), 0) AS VARCHAR) FROM {table_ref}"
+    )
+}
+
+/// `<row count>:<hash sum>` from the marker query, or `None` when either
+/// cell is missing.
+fn skip_gate_marker_from(result: &QueryResult) -> Option<String> {
+    let row = result.rows.first()?;
+    let cell = |i: usize| match row.get(i)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    Some(format!("{}:{}", cell(0)?, cell(1)?))
+}
+
 pub(crate) fn missing_schema_in(message: &str) -> Option<&str> {
     let (_, rest) = message.split_once(" does not exist because schema \"")?;
     let (schema, tail) = rest.split_once('"')?;
@@ -681,6 +702,34 @@ impl WarehouseAdapter for DuckDbWarehouseAdapter {
         })
         .await
         .map_err(|e| join_error(&e))?
+    }
+
+    /// A content hash of the table: its row count and the sum of one hash
+    /// per row (#2962). DuckDB has no per-table change signal, so this reads
+    /// every row. The gate asks only with `--skip-unchanged` on.
+    ///
+    /// `hash(*COLUMNS(*))` hashes the whole row as one value, so a swap of
+    /// values between rows moves the marker. A per-column sum would miss
+    /// it. The sum does not depend on the scan order. The marker is
+    /// veto-only: a DuckDB upgrade that changes `hash` costs one extra
+    /// build. Replication `prune_unchanged` does not use it.
+    async fn skip_gate_change_marker(&self, table: &TableRef) -> AdapterResult<Option<String>> {
+        // Each part is validated, then double-quoted, so a reserved word
+        // (`"order"`) or a digit-leading name (`"2024_orders"`) parses.
+        // DuckDB ignores case in quoted names, so this is the same table the
+        // model reads. A bare name (no catalog, no schema) resolves on this
+        // connection as the model's own read does (#3073).
+        let mut parts = Vec::new();
+        for part in [&table.catalog, &table.schema, &table.table] {
+            if !part.is_empty() {
+                validation::validate_identifier(part).map_err(AdapterError::new)?;
+                parts.push(format!("\"{part}\""));
+            }
+        }
+        let table_ref = parts.join(".");
+        let sql = skip_gate_marker_sql(&table_ref);
+        let result = self.execute_query(&sql).await?;
+        Ok(skip_gate_marker_from(&result))
     }
 
     async fn describe_table(&self, table: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
@@ -1382,6 +1431,78 @@ mod tests {
                 before[2].clone(),
             ]
         );
+    }
+
+    /// #2962: the marker moves on a same-count `UPDATE`, on a swap of
+    /// values between rows, and on a column named like an alias. It stays
+    /// put on no write and on a write that restores the rows.
+    #[tokio::test]
+    async fn skip_gate_change_marker_moves_on_a_same_count_write() {
+        let adapter = DuckDbWarehouseAdapter::in_memory().unwrap();
+        adapter
+            .execute_statement(
+                "CREATE SCHEMA raw; CREATE TABLE raw.o (r INTEGER, q VARCHAR); \
+                 INSERT INTO raw.o VALUES (5, 'a'), (6, NULL)",
+            )
+            .await
+            .unwrap();
+        let table = TableRef {
+            catalog: String::new(),
+            schema: "raw".to_string(),
+            table: "o".to_string(),
+        };
+        let marker = || async { adapter.skip_gate_change_marker(&table).await.unwrap() };
+
+        let first = marker().await.expect("a table has a marker");
+        assert!(first.starts_with("2:"), "{first}");
+        assert_eq!(marker().await.as_deref(), Some(first.as_str()));
+
+        adapter
+            .execute_statement("UPDATE raw.o SET q = 'b' WHERE r = 5")
+            .await
+            .unwrap();
+        let updated = marker().await.unwrap();
+        assert_ne!(updated, first, "a same-count UPDATE moves the marker");
+
+        // Swap `q` between the two rows: (5, 'b'), (6, NULL) becomes
+        // (5, NULL), (6, 'b'), so each column keeps the same values.
+        adapter
+            .execute_statement(
+                "UPDATE raw.o SET q = NULL WHERE r = 5; UPDATE raw.o SET q = 'b' WHERE r = 6",
+            )
+            .await
+            .unwrap();
+        let swapped = marker().await.unwrap();
+        assert_ne!(swapped, updated, "a swap between rows moves the marker");
+
+        adapter
+            .execute_statement(
+                "UPDATE raw.o SET q = 'a' WHERE r = 5; UPDATE raw.o SET q = NULL WHERE r = 6",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            marker().await.unwrap(),
+            first,
+            "the same rows, the same marker"
+        );
+
+        adapter
+            .execute_statement("DELETE FROM raw.o")
+            .await
+            .unwrap();
+        assert_eq!(marker().await.unwrap(), "0:0");
+    }
+
+    #[tokio::test]
+    async fn skip_gate_change_marker_errors_on_a_missing_table() {
+        let adapter = DuckDbWarehouseAdapter::in_memory().unwrap();
+        let table = TableRef {
+            catalog: String::new(),
+            schema: "main".to_string(),
+            table: "absent".to_string(),
+        };
+        assert!(adapter.skip_gate_change_marker(&table).await.is_err());
     }
 
     #[tokio::test]

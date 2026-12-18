@@ -1054,10 +1054,15 @@ mod tests {
                     table: "eph".to_string(),
                 },
             );
-            let model = inline_ephemeral_refs("fct", "SELECT id, v FROM eph", &ephemerals)
-                .unwrap()
-                .sql
-                .expect("the ephemeral read was inlined");
+            let model = inline_ephemeral_refs(
+                "fct",
+                "SELECT id, v FROM eph",
+                &ephemerals,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
+            )
+            .unwrap()
+            .sql
+            .expect("the ephemeral read was inlined");
             assert!(model.to_uppercase().contains("ORDER BY"), "{model}");
 
             let target = "[an].[marts].[fct]";

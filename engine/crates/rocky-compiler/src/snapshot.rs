@@ -10,6 +10,7 @@
 //! compile-time schema can come from a stale seed or cache, and the same
 //! finding is a warning.
 
+use rocky_sql::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
 use rocky_ir::{
@@ -49,6 +50,7 @@ pub fn check_snapshot_strategy(
     typed_cols: &[TypedColumn],
     schema_complete: bool,
     has_star: bool,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
     let Some(lowered) = model.config.strategy.snapshot_lowered() else {
         return Vec::new();
@@ -68,7 +70,9 @@ pub fn check_snapshot_strategy(
         .collect();
     let spec = &lowered.spec;
 
-    diags.extend(non_deterministic_keys(model_name, &model.sql, spec));
+    diags.extend(non_deterministic_keys(
+        model_name, &model.sql, spec, dialect,
+    ));
 
     // Everything below needs the model's output columns.
     if !schema_complete || typed_cols.is_empty() {
@@ -286,8 +290,10 @@ fn non_deterministic_keys(
     model_name: &str,
     sql: &str,
     spec: &rocky_ir::SnapshotSpec,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(Statement::Query(query)) = rocky_sql::parser::parse_single_statement(sql) else {
+    let Ok(Statement::Query(query)) = rocky_sql::parser::parse_single_statement_with(sql, dialect)
+    else {
         return Vec::new();
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -408,7 +414,9 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"timestamp\"\nupdated_at = \"updated_at\"",
             "SELECT id, name, updated_at FROM raw.customers",
         );
-        assert!(check_snapshot_strategy(&m, &cols(), true, false).is_empty());
+        assert!(
+            check_snapshot_strategy(&m, &cols(), true, false, ParseDialect::UNTARGETED).is_empty()
+        );
     }
 
     #[test]
@@ -417,7 +425,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = [\"id\", \"name\"]\nstrategy = \"check\"\ncheck_cols = \"all\"",
             "SELECT * FROM raw.customers",
         );
-        assert!(check_snapshot_strategy(&m, &[], false, true).is_empty());
+        assert!(check_snapshot_strategy(&m, &[], false, true, ParseDialect::UNTARGETED).is_empty());
     }
 
     #[test]
@@ -426,7 +434,7 @@ mod tests {
             "type = \"snapshot\"\nstrategy = \"timestamp\"\nupdated_at = \"updated_at\"",
             "SELECT id, updated_at FROM t",
         );
-        let d = check_snapshot_strategy(&m, &cols(), true, false);
+        let d = check_snapshot_strategy(&m, &cols(), true, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![E049]);
         assert!(d[0].message.contains("unique_key"));
     }
@@ -437,7 +445,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"timestamp\"",
             "SELECT id FROM t",
         );
-        let d = check_snapshot_strategy(&m, &[], false, false);
+        let d = check_snapshot_strategy(&m, &[], false, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![E049]);
         assert!(d[0].message.contains("updated_at"));
     }
@@ -448,7 +456,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"check\"\ncheck_cols = [\"name\", \"email\"]",
             "SELECT id, name, updated_at FROM t",
         );
-        let d = check_snapshot_strategy(&m, &cols(), true, false);
+        let d = check_snapshot_strategy(&m, &cols(), true, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![E049]);
         assert!(d[0].message.contains("email"));
     }
@@ -459,7 +467,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"check\"\ncheck_cols = [\"email\"]",
             "SELECT * FROM t",
         );
-        let d = check_snapshot_strategy(&m, &cols(), true, true);
+        let d = check_snapshot_strategy(&m, &cols(), true, true, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![W049]);
     }
 
@@ -469,7 +477,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"sk\"\nstrategy = \"check\"\ncheck_cols = \"all\"",
             "SELECT uuid() AS sk, name FROM t",
         );
-        let d = check_snapshot_strategy(&m, &[], false, false);
+        let d = check_snapshot_strategy(&m, &[], false, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![E049]);
         assert!(d[0].message.contains("uuid()"), "{}", d[0].message);
         // A deterministic hash key stays clean.
@@ -477,7 +485,9 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"sk\"\nstrategy = \"check\"\ncheck_cols = \"all\"",
             "SELECT md5(CAST(id AS VARCHAR)) AS sk, name FROM t",
         );
-        assert!(check_snapshot_strategy(&m, &[], false, false).is_empty());
+        assert!(
+            check_snapshot_strategy(&m, &[], false, false, ParseDialect::UNTARGETED).is_empty()
+        );
     }
 
     #[test]
@@ -486,7 +496,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"timestamp\"\nupdated_at = \"name\"",
             "SELECT id, name FROM t",
         );
-        let d = check_snapshot_strategy(&m, &cols(), true, false);
+        let d = check_snapshot_strategy(&m, &cols(), true, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![W049]);
 
         let mut wide = vec![col("id", RockyType::Int64)];
@@ -497,7 +507,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"id\"\nstrategy = \"check\"\ncheck_cols = \"all\"",
             "SELECT * FROM t",
         );
-        let d = check_snapshot_strategy(&m, &wide, true, true);
+        let d = check_snapshot_strategy(&m, &wide, true, true, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![W049]);
     }
 
@@ -509,7 +519,7 @@ mod tests {
         );
         let mut c = cols();
         c.push(col("valid_from", RockyType::Timestamp));
-        let d = check_snapshot_strategy(&m, &c, true, false);
+        let d = check_snapshot_strategy(&m, &c, true, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![E049]);
     }
 
@@ -519,7 +529,7 @@ mod tests {
             "type = \"snapshot\"\nunique_key = \"customer_sk\"\nstrategy = \"check\"\ncheck_cols = [\"name\"]",
             "SELECT id, name FROM t",
         );
-        let d = check_snapshot_strategy(&m, &cols(), true, false);
+        let d = check_snapshot_strategy(&m, &cols(), true, false, ParseDialect::UNTARGETED);
         assert_eq!(codes(&d), vec![W049]);
     }
 
@@ -553,6 +563,8 @@ mod tests {
     #[test]
     fn non_snapshot_models_are_ignored() {
         let m = model("type = \"full_refresh\"", "SELECT 1 AS id");
-        assert!(check_snapshot_strategy(&m, &[], false, false).is_empty());
+        assert!(
+            check_snapshot_strategy(&m, &[], false, false, ParseDialect::UNTARGETED).is_empty()
+        );
     }
 }

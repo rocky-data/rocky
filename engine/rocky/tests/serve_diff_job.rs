@@ -1,4 +1,5 @@
-//! `POST /api/v1/jobs/diff` on the real binary, end to end.
+//! `POST /api/v1/jobs/diff` and `POST /api/v1/jobs/lineage_diff` on the real
+//! binary, end to end.
 //!
 //! The in-process tests in `rocky-cli` cannot run a job: there the job's
 //! subprocess is `current_exe`, which is the test harness. Here the server is
@@ -14,7 +15,9 @@
 //!   hashed before and after. That covers `.rocky/traces`, the git index, and
 //!   an uncommitted `data/seed.sql` whose `COPY ... TO` would write a file if
 //!   the job ran it (the job reads the seed from `HEAD`);
-//! - in a partial clone a missing object fails the job and fetches nothing.
+//! - in a partial clone a missing object fails the job and fetches nothing;
+//! - the lineage-diff job holds to the same three rules, and its `result` is
+//!   the CLI's own `rocky lineage-diff` output.
 
 #![cfg(unix)]
 
@@ -210,7 +213,12 @@ fn serve(dir: &Path, root: &Path, shim: &Path) -> (Server, u16) {
 
 /// Submit a diff job and wait for its terminal record.
 fn diff_job(port: u16, body: &str) -> serde_json::Value {
-    let (status, response) = http(port, "POST", "/api/v1/jobs/diff", body);
+    job_of_kind(port, "diff", "/api/v1/jobs/diff", body)
+}
+
+/// Submit a job of `kind` at `route` and wait for its terminal record.
+fn job_of_kind(port: u16, kind: &str, route: &str, body: &str) -> serde_json::Value {
+    let (status, response) = http(port, "POST", route, body);
     assert!(status.contains("202"), "{status}: {response}");
     let job_id = serde_json::from_str::<serde_json::Value>(&response).unwrap()["job_id"]
         .as_str()
@@ -222,7 +230,7 @@ fn diff_job(port: u16, body: &str) -> serde_json::Value {
         assert!(status.contains("200"), "{status}: {body}");
         let job: serde_json::Value = serde_json::from_str(&body).unwrap();
         if job["state"] != "running" && job["state"] != "queued" {
-            assert_eq!(job["kind"], "diff", "{body}");
+            assert_eq!(job["kind"], kind, "{body}");
             return job;
         }
         assert!(Instant::now() < deadline, "the diff job never finished");
@@ -340,6 +348,102 @@ fn a_partial_clone_missing_object_fails_the_job_and_fetches_nothing() {
         changed_paths(&before, &tree_hash(&clone)),
         Vec::<PathBuf>::new(),
         "the job fetched or wrote under the clone"
+    );
+    drop(server);
+}
+
+#[test]
+fn the_lineage_diff_job_returns_the_cli_output_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = project_with_a_dropped_column(dir.path());
+    let (shim, log) = git_shim(dir.path());
+    let (server, port) = serve(dir.path(), &root, &shim);
+
+    // `semantic` is a `diff` field only: refused before any job starts.
+    let (status, body) = http(
+        port,
+        "POST",
+        "/api/v1/jobs/lineage_diff",
+        r#"{"base":"HEAD~1","semantic":true}"#,
+    );
+    assert!(status.contains("400"), "{status}: {body}");
+    assert!(body.contains("semantic"), "{body}");
+
+    // The same uncommitted, file-writing seed as the diff test above.
+    let leaked = root.join("leaked.csv");
+    let seed = root.join("data").join("seed.sql");
+    let mut text = std::fs::read_to_string(&seed).expect("the seed");
+    text.push_str(&format!(
+        "\nCOPY (SELECT 1 AS x) TO '{}' (FORMAT CSV);\n",
+        leaked.display()
+    ));
+    std::fs::write(&seed, text).unwrap();
+
+    std::fs::write(&log, "").unwrap();
+    let before = tree_hash(&root);
+    let job = job_of_kind(
+        port,
+        "lineage_diff",
+        "/api/v1/jobs/lineage_diff",
+        r#"{"base":"HEAD~1"}"#,
+    );
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(
+        changed_paths(&before, &tree_hash(&root)),
+        Vec::<PathBuf>::new(),
+        "the job wrote under the project"
+    );
+    assert!(!leaked.exists(), "the job ran the uncommitted seed");
+
+    let seen = std::fs::read_to_string(&log).expect("the git log");
+    let lines: Vec<&str> = seen.lines().collect();
+    assert!(!lines.is_empty(), "the job ran no git command");
+    assert!(
+        lines.iter().all(|line| *line == "0"),
+        "a git command ran without GIT_OPTIONAL_LOCKS=0: {lines:?}"
+    );
+
+    // The job reads the seed from HEAD; the CLI must too, or the two would
+    // compare different source types.
+    let cli = rocky()
+        .current_dir(&root)
+        .args([
+            "--output",
+            "json",
+            "--config",
+            root.join("rocky.toml").to_str().unwrap(),
+            "--state-path",
+            dir.path().join("state.redb").to_str().unwrap(),
+            "lineage-diff",
+            "HEAD~1",
+            "--models",
+            root.join("models").to_str().unwrap(),
+            "--seed-from-head",
+        ])
+        .output()
+        .expect("spawn rocky lineage-diff");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli: serde_json::Value = serde_json::from_slice(&cli.stdout).expect("lineage-diff JSON");
+    assert_eq!(job["result"], cli, "the job result is the CLI's output");
+    assert_eq!(cli["command"], "lineage-diff", "{cli}");
+    assert_eq!(cli["base_ref"], "HEAD~1", "{cli}");
+    assert_eq!(cli["head_ref"], "HEAD", "{cli}");
+    let removed = cli["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .filter(|r| r["model_name"] == "revenue_summary")
+        .flat_map(|r| r["column_changes"].as_array().cloned().unwrap_or_default())
+        .any(|c| c["column_name"] == "first_order" && c["change_type"] == "removed");
+    assert!(removed, "the fixture must show the dropped column: {cli}");
+
+    assert!(
+        !root.join(".git").join("index.lock").exists(),
+        "the lineage diff left a git index lock"
     );
     drop(server);
 }

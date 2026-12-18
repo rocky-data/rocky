@@ -332,7 +332,7 @@ pub(crate) fn classify_model_from<'r>(
     // treat an unparseable empty body as volatile).
     let nondeterministic = ir
         .as_ref()
-        .map(|ir| !ir.sql.trim().is_empty() && !rocky_sql::determinism::is_deterministic(&ir.sql))
+        .map(|ir| scans_nondeterministic(&ir.sql))
         .unwrap_or(false);
 
     // Resolve every declared input against the ledger.
@@ -1071,6 +1071,19 @@ enum ReplayEngineKind {
     LiveWarehouse,
 }
 
+/// The static non-determinism scan of a stored model. The stored IR does not
+/// name its warehouse, so SQL that two warehouses read differently is flagged
+/// too: one of them could see a `random()` that another reads as text (#2693).
+fn scans_nondeterministic(sql: &str) -> bool {
+    use rocky_sql::dialect::ParseDialect;
+    if sql.trim().is_empty() {
+        return false;
+    }
+    let provably_deterministic = ParseDialect::reads_alike_everywhere(sql)
+        && rocky_sql::determinism::is_deterministic(sql, ParseDialect::UNTARGETED);
+    !provably_deterministic
+}
+
 /// Pass A of DAG replay: reconstruct each recorded model from its provenance
 /// and split the run into executable [`DagCandidate`]s vs directly
 /// `non_replayable` verdicts. Reconstructs from the recording only — never
@@ -1120,8 +1133,7 @@ fn collect_dag_candidates(
             );
             continue;
         };
-        let nondeterministic =
-            !ir.sql.trim().is_empty() && !rocky_sql::determinism::is_deterministic(&ir.sql);
+        let nondeterministic = scans_nondeterministic(&ir.sql);
 
         match &ir.materialization {
             rocky_ir::MaterializationStrategy::ContentAddressed {
@@ -2101,6 +2113,9 @@ async fn replay_execute_warehouse_node(
             &renames,
             case_rules,
             crate::commands::run::dialect_recursive_cte_visibility(warehouse.dialect()),
+            rocky_compiler::operand_check::OperandDialect::parse_dialect_of(
+                warehouse.dialect().name(),
+            ),
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -2339,6 +2354,7 @@ mod tests {
         let models_executed: Vec<ModelExecution> = models
             .into_iter()
             .map(|(name, status)| ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name: name.to_string(),
                 started_at: now,
@@ -2369,6 +2385,7 @@ mod tests {
             })
             .collect();
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: now,
             finished_at: now,
@@ -2980,6 +2997,7 @@ mod tests {
                 &renames,
                 rules,
                 rocky_sql::defer::RecursiveCteVisibility::PrecedingAndSelf,
+                rocky_sql::dialect::ParseDialect::UNTARGETED,
             )
             .unwrap();
             super::replay_redirect_refusal(&outcome, &renames, rules)
@@ -3035,6 +3053,7 @@ mod tests {
             &renames,
             rules,
             crate::commands::run::dialect_recursive_cte_visibility(&dialect),
+            rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .unwrap();
         assert_eq!(outcome.sql, format!("SELECT * FROM {upstream_table}"));
@@ -3302,11 +3321,13 @@ mod tests {
                 .unwrap();
             let now = chrono::Utc::now();
             let record = RunRecord {
+                model_decisions: Vec::new(),
                 run_id: run_id.to_string(),
                 started_at: now,
                 finished_at: now,
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    reused_from_run_id: None,
                     row_count: None,
                     model_name: model_ir.name.to_string(),
                     started_at: now,

@@ -148,12 +148,18 @@ pub enum ReplaceError {
         source: AdapterError,
     },
 
-    /// Renaming the stage to the target failed and so did the rollback. The
-    /// old data is safe under the backup name; the target name is empty.
+    /// Renaming the stage to the target failed and so did the rollback.
+    /// Either answer may have been lost with its rename applied (#2889), so
+    /// the message names the three states and does not prescribe a drop: the
+    /// right one depends on the caller.
     #[error(
-        "renaming the new table to {target} failed ({swap_error}), and restoring the old table \
-         failed too ({restore_error}). The old data is safe in {backup}; {target} does not exist. \
-         Restore it with: {restore_sql}"
+        "renaming the new table to {target} failed ({swap_error}), and renaming {backup} back to \
+         {target} failed too ({restore_error}). Rocky does not know which of the two renames \
+         were applied, so check which of {target} and {backup} exist. Only {backup}: it holds \
+         the old table and {target} is missing; restore it with: {restore_sql}. Both: the first \
+         rename was applied; {target} holds the new table and {backup} the old one. Only \
+         {target}: the second rename was applied; {target} holds the old table and the new one \
+         is left at its staging name, which ends in '__rocky_stage'"
     )]
     RestoreFailed {
         target: String,

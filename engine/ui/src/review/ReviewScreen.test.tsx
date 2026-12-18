@@ -6,7 +6,7 @@ import type { ReviewStatusOutput } from "@rocky-types/review_status";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
 import { ReviewScreen } from "./ReviewScreen";
 import type { PlanLoaders } from "./PlanDetail";
-import { reviewPath } from "./paths";
+import { changeTabFromSegment, changeTabPath, reviewPath } from "./paths";
 
 const PLAN = "c".repeat(64);
 
@@ -173,5 +173,22 @@ describe("ReviewScreen", () => {
     expect(() => render(<ReviewScreen planLoaders={loaders} />)).not.toThrow();
     await screen.findByText("backfill");
     expect(statusCalls).toEqual([malformed]);
+  });
+
+  it("opens the Impact tab at its own address, and the overview elsewhere", async () => {
+    expect(changeTabPath(PLAN, "impact")).toBe(`${reviewPath(PLAN)}/impact`);
+    expect(changeTabPath(PLAN, "overview")).toBe(reviewPath(PLAN));
+    expect(changeTabFromSegment("nonsense")).toBe("overview");
+    at(changeTabPath(PLAN, "impact"));
+    const view = render(<ReviewScreen queueLoad={async () => QUEUE} planLoaders={PLAN_LOADERS} />);
+    const impact = await screen.findByRole("link", { name: "Impact" });
+    expect(impact.getAttribute("aria-current")).toBe("page");
+    expect(screen.getByRole("region", { name: "Compare" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "What it would break" })).toBeNull();
+    view.unmount();
+    at(reviewPath(PLAN));
+    render(<ReviewScreen queueLoad={async () => QUEUE} planLoaders={PLAN_LOADERS} />);
+    expect((await screen.findByRole("link", { name: "Overview" })).getAttribute("aria-current")).toBe("page");
+    expect(screen.queryByRole("region", { name: "Compare" })).toBeNull();
   });
 });

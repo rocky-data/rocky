@@ -20,6 +20,7 @@ pub mod blast_radius;
 pub mod cache;
 pub mod clause_placement;
 pub mod clickhouse_options;
+pub mod column_type_check;
 pub mod compile;
 pub mod consumers;
 pub mod contracts;
@@ -52,6 +53,7 @@ pub mod typecheck;
 pub mod types;
 pub mod udf;
 pub mod unknown_relations;
+mod with_names;
 
 // Re-export miette for downstream crates that need the rendering types.
 pub use miette;

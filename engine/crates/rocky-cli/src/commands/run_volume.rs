@@ -1879,7 +1879,7 @@ mod tests {
             std::fs::write(
                 dir.join("rocky.toml"),
                 format!(
-                    "[adapter]\ntype = \"duckdb\"\npath = \"{}\"\n\n\
+                    "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
                      [state]\nbackend = \"local\"\n\n\
                      [pipeline.tx]\ntype = \"transformation\"\nmodels = '{}'\n\n\
                      [pipeline.tx.target]\nadapter = \"default\"\n\n{extra_config}",

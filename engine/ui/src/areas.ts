@@ -87,8 +87,8 @@ export const AREAS: readonly Area[] = [
     id: "scheduler",
     label: "Scheduler",
     icon: CalendarDaysIcon,
-    kind: "disabled",
-    reason: "No page of its own yet. The schedule status is on Project.",
+    kind: "link",
+    href: `${UI_BASE}/scheduler`,
   },
   { id: "quality", label: "Quality", icon: BeakerIcon, kind: "link", href: `${UI_BASE}/quality` },
   {
@@ -102,8 +102,8 @@ export const AREAS: readonly Area[] = [
     id: "policies",
     label: "Policies",
     icon: ShieldCheckIcon,
-    kind: "disabled",
-    reason: "No page yet. The engine serves the rules at /api/v1/policy.",
+    kind: "link",
+    href: `${UI_BASE}/governor/policies`,
   },
   {
     id: "products",
@@ -146,8 +146,8 @@ export const AREA_GROUPS: readonly {
   readonly areas: readonly AreaId[];
 }[] = [
   { id: "work", label: "Work", areas: ["needs-you", "review"] },
-  { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "quality", "products"] },
-  { id: "govern", label: "Govern", areas: ["governance"] },
+  { id: "data", label: "Data", areas: ["estate", "catalog", "runs", "scheduler", "quality", "products"] },
+  { id: "govern", label: "Govern", areas: ["governance", "policies"] },
   { id: "system", label: "System", areas: ["settings"] },
 ];
 
@@ -157,12 +157,12 @@ export const NOT_YET_HEADING = "No page yet";
 /**
  * Whether an area's screen carries its own tab bar. Governance does: its
  * Scorecard, Custody and Audit tabs; Quality does too: Tests and Freshness;
- * and Settings, with its four. There the tab is the current page, and
+ * Settings, with its four; and Project (the estate): Overview, Problems and Maintenance. There the tab is the current page, and
  * the sidebar entry is only the current section — two `aria-current="page"`
  * marks on one page would tell a screen reader two different things are it.
  */
 export function areaHasTabs(id: AreaId): boolean {
-  if (id === "quality" || id === "settings") return true;
+  if (id === "quality" || id === "settings" || id === "estate") return true;
   return GOVERNOR_TABS.filter((tab) => tab.area === id).length > 1;
 }
 
@@ -186,6 +186,8 @@ export function areaFromPath(pathname: string): AreaId {
       return "quality";
     case "settings":
       return "settings";
+    case "scheduler":
+      return "scheduler";
     case "governor":
       return governorAreaOf(governorTabFromSegment(segmentsFromPath(pathname)[1]));
   }

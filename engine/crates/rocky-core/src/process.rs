@@ -83,11 +83,14 @@ fn imp_process_liveness(pid: u32) -> Result<Option<ProbedProcess>, String> {
     // `buffersize` bytes into `buffer`; the buffer is exactly
     // `proc_bsdinfo`-sized and zero-initialized, and no pointer is
     // retained past the call.
+    //
+    // `arg = 1` asks the kernel to look at zombies too. With `0` an
+    // unreaped, exited process answers `ESRCH`, as if the pid were gone.
     let written = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             info.as_mut_ptr().cast(),
             size,
         )

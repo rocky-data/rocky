@@ -26,9 +26,10 @@ pub use claim::{
     decide_resolver, parse_claim_key, sweep_terminal_claim,
 };
 pub use demand::{
-    Catchup, Demand, EvaluatedPipeline, HistoryError, ResolvedSchedule, RunHistoryView, RunSuccess,
-    ScheduleConfigError, ScheduleStateView, SkipReason, evaluate_demands, evaluate_one,
-    next_projected_fire, resolve_freshness_budget, resolve_schedule,
+    Catchup, Demand, EvaluatedPipeline, HistoryError, PLANNED_FIRES_CAP, ResolvedSchedule,
+    RunHistoryView, RunSuccess, ScheduleConfigError, ScheduleStateView, SkipReason,
+    evaluate_demands, evaluate_one, next_projected_fire, planned_fires, resolve_freshness_budget,
+    resolve_schedule,
 };
 pub use lock::{LockProbe, TickLock, probe_tick_lock};
 pub use occurrence::{

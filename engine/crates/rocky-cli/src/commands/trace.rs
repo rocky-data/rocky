@@ -259,6 +259,7 @@ mod tests {
 
     fn exec(name: &str, start: chrono::DateTime<chrono::Utc>, dur_ms: i64) -> ModelExecution {
         ModelExecution {
+            reused_from_run_id: None,
             row_count: None,
             model_name: name.to_string(),
             started_at: start,
@@ -300,6 +301,7 @@ mod tests {
             .max()
             .unwrap_or(run_start);
         RunRecord {
+            model_decisions: Vec::new(),
             run_id: "run-trace-test".to_string(),
             started_at: run_start,
             finished_at: run_end,

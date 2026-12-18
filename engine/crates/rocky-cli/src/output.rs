@@ -419,6 +419,12 @@ pub struct RunOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) test_failed_models: std::collections::BTreeSet<String>,
+    /// Content-addressed models this run did not build: model -> the run whose
+    /// output it pointed the table at. `to_run_record` records it on the
+    /// execution. Not part of the JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) reused_models: std::collections::BTreeMap<String, String>,
     /// `errors` index -> the model whose measurement in `failed_attempts`
     /// belongs to that entry. Matching by entry, never by name, so a
     /// replication table that shares a model's bare name gets nothing.
@@ -435,9 +441,9 @@ pub struct RunOutput {
     pub materializations: Vec<MaterializationOutput>,
     /// Per-model build/skip/reuse decision + reason, surfaced for
     /// transformation runs so orchestrators can explain *why* each model
-    /// ran, was skipped, or was reused. Populated only when the
-    /// `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and
-    /// omitted) for a default run, which stays byte-identical.
+    /// ran, was skipped, or was reused. Recorded by the `--skip-unchanged`
+    /// gate, by `[reuse]` and by the column-level skip (`[reuse]
+    /// column_level`, on by default). Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_decisions: Vec<ModelDecisionOutput>,
     /// Models withheld this run after an upstream compile failure, or while
@@ -937,6 +943,8 @@ impl From<&rocky_databricks::connector::ConnectorError> for FailureKind {
             // as `QueryRejected` (the closest "warehouse handed back
             // something we can't use" bucket).
             E::NoArrowChunks { .. } | E::Arrow(_) => FailureKind::QueryRejected,
+            E::IncompleteResult { .. } => FailureKind::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -970,6 +978,7 @@ impl From<&rocky_snowflake::connector::ConnectorError> for FailureKind {
             E::CircuitBreakerOpen { .. } => FailureKind::QuotaExceeded,
             E::RetryBudgetExhausted { .. } => FailureKind::QuotaExceeded,
             E::IncompleteResult { .. } => FailureKind::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1064,6 +1073,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
             }
             E::RetryBudgetExhausted { .. } => Self::QuotaExceeded,
             E::StorageRead(_) => Self::Unknown,
+            E::ResentAfterUnknown { last } => Self::from(&**last),
         }
     }
 }
@@ -1078,7 +1088,7 @@ impl From<&rocky_bigquery::connector::BigQueryError> for FailureKind {
 /// of the Fivetran `FailedSourceOutput.cooldown_seconds` path.
 fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -> Option<u64> {
     use rocky_databricks::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1088,7 +1098,7 @@ fn cooldown_from_databricks(err: &rocky_databricks::connector::ConnectorError) -
 
 fn cooldown_from_snowflake(err: &rocky_snowflake::connector::ConnectorError) -> Option<u64> {
     use rocky_snowflake::connector::ConnectorError as E;
-    match err {
+    match err.last_attempt() {
         E::CircuitBreakerOpen {
             cooldown_seconds, ..
         } => *cooldown_seconds,
@@ -1268,64 +1278,31 @@ pub fn statement_may_still_run(err: &anyhow::Error) -> bool {
 }
 
 /// One chain link's answer to [`statement_outcome_unknown`]: `Some` when the
-/// link is a Databricks, Snowflake, BigQuery or Trino connector error, `None`
-/// otherwise.
-///
-/// A transport error (`Http`) that failed to connect never reached the
-/// warehouse. Any other one (a read timeout, a reset, a body that did not
-/// decode) may follow a submit the warehouse accepted.
+/// link is a connector error of one of the typed adapters, `None` otherwise.
 fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
     if let Some(e) = cause.downcast_ref::<rocky_databricks::connector::ConnectorError>() {
-        use rocky_databricks::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            // Follows a transient error the warehouse may have accepted.
-            E::RetryBudgetExhausted { .. } => true,
-            // The statement ran (or is in a state Rocky does not know), and
-            // its result could not be read.
-            E::UnexpectedState { .. } | E::NoArrowChunks { .. } | E::Arrow(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_)
-            | E::StatementFailed { .. }
-            | E::Canceled { .. }
-            | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_snowflake::connector::ConnectorError>() {
-        use rocky_snowflake::connector::ConnectorError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => (500..=599).contains(status),
-            E::RetryBudgetExhausted { .. } => true,
-            // Built only after the statement ended with a success code, so a
-            // write it made is applied; only the result read fell short.
-            E::IncompleteResult { .. } => true,
-            E::Timeout { .. } | E::Abandoned { .. } => true,
-            E::Auth(_) | E::StatementFailed { .. } | E::CircuitBreakerOpen { .. } => false,
-        });
+        return Some(e.outcome_unknown());
     }
     if let Some(e) = cause.downcast_ref::<rocky_bigquery::connector::BigQueryError>() {
-        use rocky_bigquery::connector::BigQueryError as E;
-        return Some(match e {
-            E::Http(e) => !e.is_connect(),
-            E::ApiError { status, .. } => !matches!(
-                status
-                    .split_whitespace()
-                    .next()
-                    .and_then(|code| code.parse::<u16>().ok()),
-                Some(0..=499)
-            ),
-            E::RetryBudgetExhausted { .. } => true,
-            E::StorageRead(_) => true,
-            E::Timeout { .. } | E::Abandoned { .. } | E::NoJobReference | E::ResultLost { .. } => {
-                true
-            }
-            E::Auth(_) | E::TableNotFound { .. } | E::JobError { .. } | E::LoadJobError { .. } => {
-                false
-            }
-        });
+        return Some(e.outcome_unknown());
     }
+    if let Some(e) = cause.downcast_ref::<rocky_postgres::connector::PgError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_clickhouse::connector::ChError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_spark::connector::SparkError>() {
+        return Some(e.outcome_unknown());
+    }
+    if let Some(e) = cause.downcast_ref::<rocky_sqlserver::connector::SqlServerError>() {
+        return Some(e.outcome_unknown());
+    }
+    // A transport error that failed to connect never reached Trino. The
+    // client does not send a Trino submit again.
     if let Some(e) = cause.downcast_ref::<rocky_trino::connector::TrinoError>() {
         use rocky_trino::connector::TrinoError as E;
         return Some(match e {
@@ -1351,7 +1328,7 @@ fn cause_outcome_unknown(cause: &(dyn std::error::Error + 'static)) -> Option<bo
 /// result Rocky could not read, and every error [`statement_may_still_run`]
 /// accepts. `false` for an answer that the write did not apply (the warehouse
 /// rejected or failed the statement, a 4xx, a failed connect, an open breaker,
-/// an auth failure), and when the chain holds no connector error of those four
+/// an auth failure), and when the chain holds no connector error of the typed
 /// adapters.
 ///
 /// Walks the chain the way [`statement_may_still_run`] does.
@@ -1396,10 +1373,10 @@ pub fn classify_adapter_error_with_cooldown(
 fn api_status_from_cause(cause: &(dyn std::error::Error + 'static)) -> Option<u16> {
     use rocky_databricks::connector::ConnectorError as Dbx;
     use rocky_snowflake::connector::ConnectorError as Sf;
-    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>() {
+    if let Some(Dbx::ApiError { status, .. }) = cause.downcast_ref::<Dbx>().map(Dbx::last_attempt) {
         return Some(*status);
     }
-    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>() {
+    if let Some(Sf::ApiError { status, .. }) = cause.downcast_ref::<Sf>().map(Sf::last_attempt) {
         return Some(*status);
     }
     None
@@ -2108,10 +2085,8 @@ pub(crate) fn recipe_manifest_properties(
 /// skip-gate and content-addressed reuse machinery actually decided.
 ///
 /// Reporting-only: this never changes build behavior, it surfaces a decision
-/// that today only reaches the run log. Populated on
-/// [`RunOutput::model_decisions`] only when the `--skip-unchanged` gate is
-/// active or `[reuse]` is enabled; a default run (both off) emits an empty
-/// list and the field is omitted.
+/// that otherwise only reaches the run log. See
+/// [`RunOutput::model_decisions`] for when one is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelDecision {
@@ -2125,6 +2100,28 @@ pub enum ModelDecision {
     /// A content-addressed model pointed-to a prior run's already-written
     /// parquet via a zero-copy commit instead of executing its SQL.
     Reused,
+}
+
+impl ModelDecision {
+    /// The token persisted on the run record. The same as the JSON form.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ModelDecision::Build => "build",
+            ModelDecision::Skip => "skip",
+            ModelDecision::Reused => "reused",
+        }
+    }
+}
+
+/// Persisted reason codes for decisions taken outside the skip gate. The gate's
+/// own codes are [`crate::commands::skip_gate::GateReason::as_str`]. Stored in
+/// the state store: never rename one.
+pub(crate) mod decision_code {
+    pub(crate) const CONSUMED_COLUMNS_UNCHANGED: &str = "consumed_columns_unchanged";
+    pub(crate) const REUSED_PRIOR_BYTES: &str = "reused_prior_bytes";
+    pub(crate) const NO_REUSABLE_RUN: &str = "no_reusable_run";
+    pub(crate) const CONTENT_ADDRESSED: &str = "content_addressed";
+    pub(crate) const TIME_INTERVAL: &str = "time_interval";
 }
 
 /// One per-model decision entry on [`RunOutput::model_decisions`].
@@ -2145,6 +2142,13 @@ pub struct ModelDecisionOutput {
     /// "not skip-eligible", "upstream data may have changed", "reused prior
     /// run's bytes (strong proof)").
     pub reason: String,
+    /// Stable token for [`Self::reason`], persisted on the run record (#2759).
+    /// Not part of this payload.
+    #[serde(skip)]
+    pub reason_code: &'static str,
+    /// The prior run a `reused` model points to. Persisted, not in this payload.
+    #[serde(skip)]
+    pub reused_from_run_id: Option<String>,
 }
 
 /// What happened to one model in a transformation run.
@@ -3949,6 +3953,29 @@ pub struct RollingDimension {
     pub latest_z_score: Option<f64>,
 }
 
+/// One persisted skip, build or reuse decision in `rocky history`.
+///
+/// The values are strings, not enums: a newer engine can add a code without
+/// breaking a consumer generated from this schema.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunModelDecisionRecord {
+    /// The model's name.
+    pub model_name: String,
+    /// `build`, `skip` or `reused`. The decision, not proof the model was
+    /// built: `models` carries the outcomes.
+    pub decision: String,
+    /// Stable token naming why: `skipped_unchanged`,
+    /// `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`,
+    /// `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`,
+    /// `last_build_not_success`, `no_logic_key`, `logic_changed`,
+    /// `upstream_changed`, `target_not_found`, `no_reusable_run`,
+    /// `content_addressed` or `time_interval`.
+    pub reason_code: String,
+    /// The prior run a `reused` model points to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_from_run_id: Option<String>,
+}
+
 /// One run from the state store, mirroring `rocky_core::state::RunRecord`
 /// with serializable field types (no enums or non-JSON-friendly Rust types).
 ///
@@ -3994,6 +4021,11 @@ pub struct RunHistoryRecord {
     /// on production count only `production` runs.
     #[serde(default)]
     pub run_scope: RunScopeKind,
+    /// The skip, build and reuse decisions this run recorded. Omitted when
+    /// it recorded none. An absent list does not say which options were on,
+    /// and never means that nothing was skipped. Not audit-gated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_decisions: Vec<RunModelDecisionRecord>,
 
     // --- Governance audit trail (populated only with `--audit`) ---
     /// Resolved caller identity (Unix `$USER` / Windows `$USERNAME`).
@@ -4286,6 +4318,10 @@ pub struct AiSyncProposal {
     /// each. Empty when there is no baseline or nothing changed.
     #[serde(default)]
     pub upstream_changes: Vec<String>,
+    /// Whether `--apply` wrote this proposal to the model file and
+    /// advanced its upstream baseline. Always `false` without `--apply`.
+    #[serde(default)]
+    pub applied: bool,
 }
 
 /// JSON output for `rocky ai-explain`.
@@ -5059,6 +5095,11 @@ pub struct WatermarkEntry {
     pub table: String,
     pub last_value: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// An earlier copy applied, or may have applied, rows past `last_value`
+    /// without storing a new watermark. The next incremental run refuses the
+    /// table. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_unconfirmed: bool,
 }
 
 /// Result of repairing incremental cursors from physical target tables.
@@ -7099,6 +7140,7 @@ impl RunOutput {
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
             table_attempts: Default::default(),
@@ -7488,6 +7530,11 @@ impl RunOutput {
                 stored_bytes: mat.stored_bytes,
                 row_count: mat.volume.as_ref().and_then(|v| v.row_count),
                 upstream_reads: mat.upstream_reads.clone(),
+                // A content-addressed pointer reuse, keyed like `test_failed`.
+                reused_from_run_id: mat
+                    .output_target
+                    .as_ref()
+                    .and_then(|target| self.reused_models.get(&target.model).cloned()),
             });
         }
 
@@ -7522,6 +7569,7 @@ impl RunOutput {
                     .and_then(|m| self.failed_attempts.get(m))
             });
             models.push(rocky_core::state::ModelExecution {
+                reused_from_run_id: None,
                 row_count: None,
                 model_name,
                 started_at,
@@ -7627,6 +7675,16 @@ impl RunOutput {
                 .collect(),
             output_volumes,
             hold: self.hold.clone(),
+            model_decisions: self
+                .model_decisions
+                .iter()
+                .map(|d| rocky_core::state::ModelDecisionRecord {
+                    model_name: d.model.clone(),
+                    decision: d.decision.as_str().to_string(),
+                    reason_code: d.reason_code.to_string(),
+                    reused_from_run_id: d.reused_from_run_id.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -8480,6 +8538,11 @@ pub struct SchedulePipelineStatus {
     pub pipeline: String,
     /// False when the schedule declares `enabled = false`.
     pub enabled: bool,
+    /// True when the pipeline is paused at runtime by `rocky state schedule
+    /// pause`. A paused pipeline does not fire until `rocky state schedule
+    /// resume`, whatever its triggers say. False when no state store exists
+    /// yet: no pause was ever recorded.
+    pub paused: bool,
     /// The cron expression, when one is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cron: Option<String>,
@@ -8517,8 +8580,24 @@ pub struct SchedulePipelineStatus {
     /// the stored cursor, not on the clock, so a stalled timer reports the slot
     /// it missed rather than a healthy-looking future one. Null for
     /// `after`/`freshness` schedules, which have no projectable instant.
+    ///
+    /// A paused pipeline (`paused`) does not fire at this instant. The value is
+    /// the occurrence that becomes due when it is resumed, subject to
+    /// `catchup`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
+    /// The cron slots in the next 24 hours after `now`, oldest first.
+    ///
+    /// A slot is a time the cron expression matches. Slots missed between two
+    /// ticks follow the pipeline's `catchup` setting: `latest` runs one of them
+    /// and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as
+    /// `next_fire_at`. A slot that is already due is not listed. Empty (and
+    /// left out) for `after`/`freshness` schedules, a disabled schedule, and a
+    /// cron with no fire anchor yet, and for a paused pipeline (it does not fire
+    /// until resumed). At most 1440 entries, so a cron with a seconds field can
+    /// list fewer than 24 hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_fires: Vec<DateTime<Utc>>,
     /// The active backoff window, when the pipeline is throttled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle: Option<ScheduleThrottleStatus>,
@@ -8668,9 +8747,11 @@ impl From<rocky_core::delivery::UnknownReason> for LatestStartUnknownReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CronCheck {
-    /// The schedule is disabled or cannot be resolved, so the scheduler
-    /// never starts the pipeline: neither its cron nor its `after` trigger
-    /// will meet the deadline. `warning` says so.
+    /// The schedule is disabled or cannot be resolved, or the pipeline is
+    /// paused (`rocky state schedule pause`), so the scheduler does not
+    /// start it: neither its cron nor its `after` trigger will meet the
+    /// deadline. `warning` says which. A pause is reported here even when a
+    /// slot is already overdue.
     Disabled,
     /// `next_fire_at` is earlier than `now`: a cron slot was missed and has
     /// not run. The same strict test as `counts.overdue`. Reported whether
@@ -8723,6 +8804,9 @@ pub struct CronContext {
     pub next_fire_at: Option<DateTime<Utc>>,
     /// Whether the schedule is enabled and resolves.
     pub enabled: bool,
+    /// Whether the pipeline is paused at runtime. The scheduler starts
+    /// nothing for a paused pipeline until it is resumed.
+    pub paused: bool,
     /// The pipeline's `after` trigger, and whether its upstreams are judged
     /// in time.
     pub after: AfterTrigger,
@@ -8784,7 +8868,7 @@ impl LatestStartStatus {
             ),
         };
 
-        let cron_check = if !cron.enabled {
+        let cron_check = if !cron.enabled || cron.paused {
             CronCheck::Disabled
         } else if !cron.has_cron {
             // No cron: only the `after` trigger starts the pipeline (the
@@ -8868,13 +8952,26 @@ impl LatestStartStatus {
                      upstream is judged in time; {wanted}"
                 )),
             ),
-            (CronCheck::Disabled, _) => (
-                Some(format!(
-                    "the schedule is disabled or cannot be resolved, so the scheduler will not \
-                     start this pipeline for the deadline it feeds: {wanted}"
-                )),
-                None,
-            ),
+            (CronCheck::Disabled, _) => {
+                // Name every cause: resuming alone does not start a disabled
+                // schedule.
+                let resume = "resume it with `rocky state schedule resume <pipeline>`";
+                let cause = match (cron.enabled, cron.paused) {
+                    (true, true) => format!("the pipeline is paused ({resume})"),
+                    (false, true) => format!(
+                        "the schedule is disabled or cannot be resolved, and the pipeline is \
+                         paused (also {resume})"
+                    ),
+                    (_, false) => "the schedule is disabled or cannot be resolved".to_string(),
+                };
+                (
+                    Some(format!(
+                        "{cause}, so the scheduler will not start this pipeline for the \
+                         deadline it feeds: {wanted}"
+                    )),
+                    None,
+                )
+            }
             (CronCheck::Overdue, Some(fire)) => (
                 Some(format!(
                     "the cron is overdue: the fire at {} was missed and has not run; {wanted}",
@@ -8982,7 +9079,10 @@ pub struct ScheduleStatusCounts {
     pub throttled: usize,
     /// How many have a `submitted` claim — a run believed to be in flight.
     pub in_flight: usize,
-    /// How many have a `next_fire_at` in the past (overdue).
+    /// How many are paused at runtime (`paused`).
+    pub paused: usize,
+    /// How many have a `next_fire_at` in the past (overdue). A paused
+    /// pipeline is not counted: it is held, not late.
     pub overdue: usize,
     /// How many declare a schedule that cannot be resolved.
     pub config_errors: usize,
@@ -9681,6 +9781,7 @@ mod cost_finalize_tests {
                 upstream_key: "wh.raw.events".to_string(),
                 max_ts: None,
                 row_count: Some(42),
+                change_marker: None,
                 consumed_column_hashes: None,
             }],
         });
@@ -10033,6 +10134,29 @@ mod run_record_tests {
             .insert(out.errors.len() - 1, model.to_string());
     }
 
+    /// #2632: a pointer reuse is recorded as a reuse. A build carries no
+    /// mark, and its record has no `reused_from_run_id` key.
+    #[test]
+    fn a_pointer_reuse_is_recorded_as_a_reuse() {
+        let mut out = RunOutput::new(String::new(), 5_000, 1);
+        out.materializations.push(model_mat("daily", "daily_t"));
+        out.materializations.push(model_mat("built", "built"));
+        out.reused_models
+            .insert("daily".to_string(), "run-R".to_string());
+        let record = record_of(&out);
+        let marks: Vec<_> = record
+            .models_executed
+            .iter()
+            .map(|e| (e.rocky_model_name(), e.reused_from_run_id.as_deref()))
+            .collect();
+        assert_eq!(marks, [("daily", Some("run-R")), ("built", None)]);
+
+        let build = serde_json::to_value(&record.models_executed[1]).unwrap();
+        assert!(build.get("reused_from_run_id").is_none(), "{build}");
+        let back: rocky_core::state::ModelExecution = serde_json::from_value(build).unwrap();
+        assert!(back.reused_from_run_id.is_none());
+    }
+
     /// An enforce failure with no materialization (a time-interval model that
     /// wrote no partition) keeps its `errors` entry: one failed execution.
     #[test]
@@ -10219,6 +10343,7 @@ mod run_record_tests {
             upstream_key: "cat.sch.u".to_string(),
             max_ts: None,
             row_count: None,
+            change_marker: None,
             consumed_column_hashes: Some(vec![rocky_core::state::ColumnHash {
                 column: "id".to_string(),
                 hash: "h_id".to_string(),
@@ -11752,6 +11877,14 @@ pub struct PolicyRuleScopeOutput {
 pub struct PolicyAutonomyBudgetOutput {
     pub failures: u64,
     pub window: EnvString,
+    /// Verify-after failures this rule has burned inside `window`, counted
+    /// by the evaluator's own counter. The budget is exhausted when `used`
+    /// reaches `failures`. Absent when `window` does not parse (the
+    /// evaluator never trips such a budget), and absent when the ledger
+    /// source is `local_mirror`: a mirror of a remote ledger can be missing
+    /// or stale, so any count from it could be too low.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
 }
 
 /// One freeze in force.
@@ -12447,7 +12580,12 @@ pub struct BriefSchedulerFailureEntry {
 /// This is a *current-state* projection over the whole decision ledger — each
 /// budget uses its own configured window, independent of the digest's
 /// `--since`. It fails closed: `unavailable` when the ledger or config can't be
-/// read, `no_data` when nothing is degraded or frozen.
+/// read, or when `[state]` is a remote backend, nothing is frozen, and either a
+/// `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no
+/// durable freeze-marker tier read (Valkey, or an unreadable tier). The local
+/// ledger is only a mirror there: budget failures are not counted, freezes may
+/// be missing, and the note says which. `no_data` when nothing is degraded or
+/// frozen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BriefAutonomySection {
     pub availability: SectionAvailability,
@@ -15342,6 +15480,17 @@ pub enum JobKind {
     /// never blocks a run. At most one runs at a time; a second submission is
     /// refused `409 mutation_in_progress`.
     Diff,
+    /// `rocky lineage-diff` — the same comparison as `diff` (a git ref against
+    /// the `HEAD` commit; uncommitted edits are not compared), with each
+    /// changed column's downstream consumers and, for a removed column,
+    /// `consumer_impact`. The result is a `LineageDiffOutput`, which names both
+    /// refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under
+    /// the same rules as `diff`: read-only, the seed read from `HEAD`, the same
+    /// git environment, and no mutation permit. It shares the diff's
+    /// single-flight slot, so while a `diff` or a `lineage_diff` runs, a second
+    /// one of either kind is refused `409 mutation_in_progress`.
+    #[serde(rename = "lineage_diff")]
+    LineageDiff,
 }
 
 impl JobKind {
@@ -15363,6 +15512,7 @@ impl JobKind {
             JobKind::ProductApprove => "product_approve",
             JobKind::Compact => "compact",
             JobKind::Diff => "diff",
+            JobKind::LineageDiff => "lineage_diff",
         }
     }
 
@@ -15387,6 +15537,7 @@ impl JobKind {
             JobKind::ProductApprove => "product",
             JobKind::Compact => "compact",
             JobKind::Diff => "ci-diff",
+            JobKind::LineageDiff => "lineage-diff",
         }
     }
 
@@ -15410,8 +15561,16 @@ impl JobKind {
             | JobKind::Ci
             | JobKind::Promote
             | JobKind::Compact
-            | JobKind::Diff => false,
+            | JobKind::Diff
+            | JobKind::LineageDiff => false,
         }
+    }
+
+    /// Whether this kind is one of the read-only diff jobs (`diff`,
+    /// `lineage_diff`): they share one single-flight slot and the same
+    /// read-only git environment.
+    pub fn is_diff(self) -> bool {
+        matches!(self, JobKind::Diff | JobKind::LineageDiff)
     }
 
     /// Parse the persisted string form; unknown values map to `None`.
@@ -15430,6 +15589,7 @@ impl JobKind {
             "product_approve" => Some(JobKind::ProductApprove),
             "compact" => Some(JobKind::Compact),
             "diff" => Some(JobKind::Diff),
+            "lineage_diff" => Some(JobKind::LineageDiff),
             _ => None,
         }
     }

@@ -1680,6 +1680,7 @@ fn production_view_sql(
         &renames,
         rules,
         super::run::dialect_recursive_cte_visibility(dialect),
+        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
     )?;
     anyhow::ensure!(
         rewritten.ambiguous_refs.is_empty() && rewritten.case_fold_only_refs.is_empty(),
@@ -1942,13 +1943,19 @@ fn discover_transformation_branch_targets(
     let models_glob = crate::models_loader::resolved_models_glob(&pipeline.models, config_path);
     let models =
         crate::models_loader::load_project_models_matching(&models_dir, &models_glob, None)?;
-    plan_transformation_from_models(models, record, filter)
+    plan_transformation_from_models(
+        models,
+        record,
+        filter,
+        &super::compile::target_dialects_at(config_path),
+    )
 }
 
 fn plan_transformation_from_models(
     models: Vec<rocky_core::models::Model>,
     record: &BranchRecord,
     filter: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<Vec<PlannedPromote>> {
     let targets =
         super::transformation_prod_targets_from_models(&models, filter, "branch promote", true)?;
@@ -1956,7 +1963,10 @@ fn plan_transformation_from_models(
     // generation. Promotion must use that same resolved model, not a raw reload.
     let compiled = rocky_compiler::compile::compile_preloaded_models(
         models,
-        &rocky_compiler::compile::CompilerConfig::default(),
+        &rocky_compiler::compile::CompilerConfig {
+            target_dialects: target_dialects.clone(),
+            ..Default::default()
+        },
     )?;
     let upstreams: Vec<TargetRef> = compiled
         .project
@@ -2408,6 +2418,8 @@ fn evaluate_breaking_change_gate(
     //
     // An absent config file is not that case, and still degrades: there is
     // nothing to fail to read.
+    // Head and base are read alike (#3009).
+    let target_dialects = super::compile::target_dialects_at(config_path);
     let source_schemas = match rocky_core::config::load_optional_project_config(Some(config_path)) {
         Ok(Some(cfg)) => {
             let schema_cfg = cfg.cache.schemas.with_ttl_override(None);
@@ -2431,6 +2443,7 @@ fn evaluate_breaking_change_gate(
 
     let head_compile = {
         let config = CompilerConfig {
+            target_dialects: target_dialects.clone(),
             models_dir: models_dir.to_path_buf(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
@@ -2465,6 +2478,7 @@ fn evaluate_breaking_change_gate(
         source_schemas,
         None,
         None,
+        &target_dialects,
     ) {
         Ok(r) => r,
         Err(error) => match base_compile_gate_action_for(&error, lenient_base) {
@@ -4019,18 +4033,7 @@ mod tests {
         assert!(names.contains(&"label"), "got {names:?}");
     }
 
-    /// Cwd is process-wide; the gate tests call `git rev-parse
-    /// --show-toplevel` from the test dir which means they must run
-    /// serially. The first lock acquisition is fine; the load-bearing
-    /// guarantee is that no two tests overlap their `set_current_dir`
-    /// windows. A poisoned mutex is fine to ignore — the panicked test
-    /// already restored cwd (or failed before changing it).
-    fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    use super::super::warehouse_reading_fixture::cwd_lock;
 
     /// Helper: initialize a git repo in `dir` with a `main` branch containing
     /// `models/` files, then return the path of the models directory.
@@ -5579,8 +5582,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1, "only the consumer is promoted");
         assert_eq!(planned[0].prod.table, "fct");
     }
@@ -5607,8 +5615,13 @@ adapter = "default"
         )
         .unwrap();
         std::fs::write(&sidecar, "name = \"view\"\n[strategy]\ntype = \"view\"\n[target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"swapped\"\n").unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].prod.table, "original");
         let ir = planned[0].model_ir.as_ref().unwrap();
@@ -5650,8 +5663,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(snapshot, &sample_record("fix"), None).unwrap();
+        let planned = plan_transformation_from_models(
+            snapshot,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let base = planned[0].model_ir.as_ref().unwrap();
         let upstreams = [TargetRef {
             catalog: "WAREHOUSE".to_string(),
@@ -5840,9 +5858,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned =
-            plan_transformation_from_models(loaded, &sample_record("fix"), Some("table=Orders"))
-                .unwrap();
+        let planned = plan_transformation_from_models(
+            loaded,
+            &sample_record("fix"),
+            Some("table=Orders"),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 1);
         let dialect = rocky_snowflake::dialect::SnowflakeSqlDialect;
         let ordered = order_planned_promotes(&dialect, planned)
@@ -5910,7 +5932,13 @@ adapter = "default"
             None,
         )
         .unwrap();
-        let planned = plan_transformation_from_models(loaded, &sample_record("fix"), None).unwrap();
+        let planned = plan_transformation_from_models(
+            loaded,
+            &sample_record("fix"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::with_catalogs([(
             "dl",
             rocky_core::traits::CatalogKind::DuckLake,
@@ -8618,5 +8646,64 @@ mod duplicate_target_refusal_tests {
                 .with_timezone(&chrono::Utc),
             description: None,
         }
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `plan_transformation_from_models`.
+    #[test]
+    fn promote_planning_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let models =
+            crate::models_loader::load_project_models(&fx.models, None).expect("models load");
+        let record: rocky_core::state::BranchRecord = serde_json::from_value(serde_json::json!({
+            "name": "fix",
+            "schema_prefix": "branch__fix",
+            "created_by": "t",
+            "created_at": "2026-01-01T00:00:00Z",
+            "description": null,
+        }))
+        .expect("record");
+        let planned = super::plan_transformation_from_models(models, &record, None, &fx.dialects())
+            .expect("plans");
+        assert_eq!(planned.len(), 2);
+    }
+
+    /// #3023: the promote gate types a `CAST` on the base as on HEAD, so the
+    /// narrowing is the only type finding. Mutation that must turn this red:
+    /// compile the base or HEAD with default dialects in
+    /// `evaluate_breaking_change_gate`.
+    #[test]
+    fn promote_gate_types_a_cast_alike_on_both_sides() {
+        let fx = narrowed_cast_fixture();
+        let actor = crate::output::ApproverIdentity {
+            email: "t@example.com".to_string(),
+            name: None,
+            host: "h".to_string(),
+            source: crate::output::ApproverSource::Local,
+        };
+        let record: rocky_core::state::BranchRecord = serde_json::from_value(serde_json::json!({
+            "name": "fix",
+            "schema_prefix": "branch__fix",
+            "created_by": "t",
+            "created_at": "2026-01-01T00:00:00Z",
+            "description": null,
+        }))
+        .expect("record");
+        let mut audit = Vec::new();
+        // The base compile runs git from the working directory.
+        let findings = in_dir(fx.dir.path(), || {
+            super::evaluate_breaking_change_gate(
+                &fx.config, &fx.models, "HEAD", &mut audit, &actor, &record, "hash",
+            )
+        })
+        .expect("the gate must not refuse")
+        .expect("the gate runs");
+        assert_only_the_narrowing(&findings);
     }
 }

@@ -36,6 +36,7 @@ fn watermark(value: chrono::DateTime<Utc>) -> WatermarkState {
     WatermarkState {
         last_value: value,
         updated_at: value,
+        append_unconfirmed: false,
     }
 }
 

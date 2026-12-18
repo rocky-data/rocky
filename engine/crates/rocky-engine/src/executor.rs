@@ -32,6 +32,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
+use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
 use rocky_compiler::resolve::{BareBinding, BareReadIndex};
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::physical_edges::fold_identifier;
@@ -360,8 +361,9 @@ fn attach_catalogs(models: &[Model], db: &DuckDbConnector) -> HashMap<String, St
 
 /// Every model in dependency order, with the models it depends on: the
 /// compile graph plus the edges a run derives for a read of another model's
-/// target by its qualified name (`rocky_core::physical_edges`). A
-/// catalogless target lives in `default_catalog` here.
+/// target by its qualified name (`rocky_core::physical_edges`), including a
+/// two-part `catalog.table` read of a target in schema `main`. A catalogless
+/// target lives in `default_catalog` here.
 fn execution_order(
     compile_result: &CompileResult,
     default_catalog: &str,
@@ -377,7 +379,11 @@ fn execution_order(
         .iter()
         .map(|m| {
             rocky_core::physical_edges::PhysicalEdgeModel::from_model(m)
+                .with_parse_dialect(OperandDialect::DuckDb.parse_dialect())
                 .with_effective_catalog(Some(default_catalog))
+                // Local execution is always DuckDB, which reads `x.table` as
+                // `catalog.table` when no schema `x` holds it.
+                .with_two_part_reads_catalog_table(true)
         })
         .collect();
     let derived = rocky_core::physical_edges::derive_physical_edges(&inputs, &existing);
@@ -452,8 +458,9 @@ fn set_search_path(
     default_catalog: &str,
     db: &DuckDbConnector,
 ) -> Result<(), String> {
-    let lineage = rocky_sql::lineage::extract_lineage(sql)
-        .map_err(|e| format!("could not read the model's table references: {e}"))?;
+    let lineage =
+        rocky_sql::lineage::extract_lineage_with(sql, OperandDialect::DuckDb.parse_dialect())
+            .map_err(|e| format!("could not read the model's table references: {e}"))?;
     let bare_reads: Vec<String> = {
         let mut seen = HashSet::new();
         lineage
@@ -669,6 +676,8 @@ pub fn compile_and_execute(
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: HashMap::new(),
+        // This function always runs on DuckDB.
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
         ..Default::default()
     };
 
@@ -1139,5 +1148,50 @@ mod tests {
             failure(&result, "aa_reader").is_some_and(|w| w.contains("upstream 'zz_producer'")),
             "{result:?}"
         );
+    }
+
+    /// DuckDB reads a two-part `c2.bad` as `c2.main.bad`: the reader runs
+    /// after the model that writes `c2.main.bad`, though its name sorts first.
+    #[test]
+    fn a_two_part_catalog_table_read_runs_after_its_producer() {
+        let (result, db, _) = run(
+            &[
+                m("zz_producer", "SELECT 5 AS v", ("c2", "main", "bad")),
+                m("aa_reader", "SELECT v FROM c2.bad", ("c2", "s", "r")),
+            ],
+            "",
+        );
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(value(&db, "c2.s.r"), "5");
+    }
+}
+
+/// #3009: DuckDB nests comments, so `down` reads `FROM up`.
+#[cfg(all(test, feature = "duckdb"))]
+mod warehouse_reading_tests {
+    use super::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compile_and_execute`.
+    #[test]
+    fn local_execution_reads_as_duckdb_does() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("up", "SELECT 1 AS id"),
+            ("down", "SELECT id FROM /* /* */ -- */ up"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"main\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let result = compile_and_execute(dir.path(), &Default::default()).expect("executes");
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(result.succeeded.len(), 2);
     }
 }

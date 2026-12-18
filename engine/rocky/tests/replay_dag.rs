@@ -143,6 +143,7 @@ fn seed_model(
 fn model_exec(name: &str) -> ModelExecution {
     let now = Utc::now();
     ModelExecution {
+        reused_from_run_id: None,
         row_count: None,
         model_name: name.to_string(),
         started_at: now,
@@ -180,6 +181,7 @@ fn record_run(store: &StateStore, models: &[&str]) {
     let now = Utc::now();
     store
         .record_run(&RunRecord {
+            model_decisions: Vec::new(),
             run_id: RUN_ID.to_string(),
             started_at: now,
             finished_at: now,

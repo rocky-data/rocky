@@ -1111,6 +1111,7 @@ pub fn build_runtime_dag(
         seed_default_catalog,
         default_catalog_of,
         &[],
+        &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
     )
 }
 
@@ -1123,6 +1124,9 @@ pub fn build_runtime_dag(
 /// [`build_runtime_dag`] passes none, and then no edge between two models
 /// comes from their SQL except a physical read of a target.
 ///
+/// `parse_dialect_of` says how the warehouse of a model, given by name, reads
+/// comments and strings (#2693). It also needs the compiler.
+///
 /// # Errors
 ///
 /// Everything [`build_runtime_dag`] refuses.
@@ -1133,6 +1137,7 @@ pub fn build_runtime_dag_with_model_edges(
     seed_default_catalog: Option<&str>,
     default_catalog_of: &dyn Fn(&AdapterConfig) -> Option<String>,
     model_edges: &[(String, String)],
+    parse_dialect_of: &dyn Fn(&str) -> rocky_sql::dialect::ParseDialect,
 ) -> Result<RuntimeDag, UnifiedDagError> {
     let mut dag = build_unified_dag(config, models_by_pipeline, seeds)?;
     add_model_edges(&mut dag, model_edges);
@@ -1167,7 +1172,12 @@ pub fn build_runtime_dag_with_model_edges(
                 .and_then(|a| config.adapters.get(a))
                 .map(|a| a.adapter_type.as_str());
             models.iter().map(move |m| {
-                let input = PhysicalEdgeModel::from_model(m).with_effective_catalog(catalog);
+                // DuckDB also binds a two-part read `x.table` as
+                // `catalog.table` (#2824); `rocky run` derives the same.
+                let input = PhysicalEdgeModel::from_model(m)
+                    .with_parse_dialect(parse_dialect_of(&m.config.name))
+                    .with_effective_catalog(catalog)
+                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
                 let input = match adapter {
                     Some(adapter) => input.with_adapter(adapter),
                     None => input,
@@ -1222,7 +1232,13 @@ pub fn build_runtime_dag_with_model_edges(
         seed_default_catalog,
         &targets,
     )?;
-    let labels = infer_label_dependencies(&mut dag, &sql_by_name, &targets, &physical_edges)?;
+    let labels = infer_label_dependencies(
+        &mut dag,
+        &sql_by_name,
+        &targets,
+        &physical_edges,
+        parse_dialect_of,
+    )?;
 
     let mut warnings = labels.warnings();
     warnings.extend(derivation_warnings(&physical));
@@ -1588,6 +1604,7 @@ fn infer_label_dependencies(
     model_sql_by_name: &HashMap<String, String>,
     targets: &HashMap<NodeId, ProducerTarget>,
     physical: &HashSet<(NodeId, NodeId)>,
+    parse_dialect_of: &dyn Fn(&str) -> rocky_sql::dialect::ParseDialect,
 ) -> Result<LabelInferenceReport, UnifiedDagError> {
     let mut report = LabelInferenceReport::default();
     // Every node that creates a table, by lowercase label so case-insensitive
@@ -1629,8 +1646,8 @@ fn infer_label_dependencies(
         let Some(sql) = model_sql_by_name.get(&node.label) else {
             continue;
         };
-        let refs = match rocky_sql::lineage::referenced_tables(sql) {
-            Ok(refs) => refs,
+        let reads = match rocky_sql::lineage::table_reads_with(sql, parse_dialect_of(&node.label)) {
+            Ok(reads) => reads,
             // A model whose reads cannot be extracted derives no edges here —
             // it may be co-scheduled with an unordered upstream. Surfaced,
             // never silent (#1351).
@@ -1639,8 +1656,19 @@ fn infer_label_dependencies(
                 continue;
             }
         };
-        for read in refs {
-            let parts: Vec<String> = read.split('.').map(fold_identifier).collect();
+        // A read that may be a `WITH` name may still read a seed's or load's
+        // table, so it orders the model too (#2696). It is one name, never
+        // split: a dot inside its quotes is part of it.
+        let unsure = reads
+            .unsure
+            .into_iter()
+            .map(|read| (vec![fold_identifier(&read)], read, true));
+        let named = reads
+            .tables
+            .into_iter()
+            .map(|read| (read.split('.').map(fold_identifier).collect(), read, false));
+        for (parts, read, is_unsure) in named.chain(unsure) {
+            let parts: Vec<String> = parts;
             // Match by the bare table name (last segment of any qualified ref).
             let Some(label) = parts.last() else { continue };
             let Some(claimants) = producers.get(label) else {
@@ -1670,6 +1698,23 @@ fn infer_label_dependencies(
                         continue;
                     }
                     let [(named, ReadMatch::Named)] = possible.as_slice() else {
+                        // A read that may be a `WITH` name is no reason to
+                        // refuse the run: it may read no table at all. It
+                        // orders the model after every seed or load it may
+                        // name, as the physical pass does for several
+                        // writers (#2696).
+                        if is_unsure {
+                            for (id, _) in &possible {
+                                let kind = claimants
+                                    .iter()
+                                    .find(|(c, _)| c == *id)
+                                    .map_or(NodeKind::Transformation, |(_, kind)| *kind);
+                                if kind != NodeKind::Transformation && **id != node.id {
+                                    candidates.insert((node.id.0.clone(), id.0.clone()));
+                                }
+                            }
+                            continue;
+                        }
                         let mut described: Vec<String> = claimants
                             .iter()
                             .map(|(id, kind)| {
@@ -3814,8 +3859,10 @@ mod tests {
     /// physical edges. Fixtures here have no label collision, so it cannot
     /// refuse; the collision cases go through [`build_runtime_dag`].
     fn infer_labels(dag: &mut UnifiedDag, sql: &HashMap<String, String>) -> LabelInferenceReport {
-        infer_label_dependencies(dag, sql, &HashMap::new(), &HashSet::new())
-            .expect("a fixture without a label collision cannot be refused")
+        infer_label_dependencies(dag, sql, &HashMap::new(), &HashSet::new(), &|_| {
+            rocky_sql::dialect::ParseDialect::UNTARGETED
+        })
+        .expect("a fixture without a label collision cannot be refused")
     }
 
     fn dag_with_models(models: &[(&str, NodeKind)]) -> UnifiedDag {
@@ -3851,6 +3898,105 @@ mod tests {
         infer_labels(&mut dag, &sql);
 
         assert!(dag.edges.is_empty(), "{:?}", dag.edges);
+    }
+
+    /// #2696: on Snowflake `"countries"` may be the `WITH` name or the seed's
+    /// table, so the model still runs after the seed, as before #2696. On
+    /// DuckDB it is the `WITH` name: no edge.
+    #[test]
+    fn a_read_that_may_be_a_with_name_orders_the_model_after_the_seed() {
+        use rocky_sql::dialect::ParseDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let sql: HashMap<String, String> = [(
+            "dim_country".to_string(),
+            "WITH countries AS (SELECT 1 AS id) SELECT id FROM \"countries\"".to_string(),
+        )]
+        .into();
+        for (dialect, ordered) in [(SNOWFLAKE, true), (ParseDialect::UNTARGETED, false)] {
+            let mut dag = dag_with_models(&[
+                ("countries", NodeKind::Seed),
+                ("dim_country", NodeKind::Transformation),
+            ]);
+            infer_label_dependencies(&mut dag, &sql, &HashMap::new(), &HashSet::new(), &|_| {
+                dialect
+            })
+            .expect("no label collision");
+            let edges: Vec<(String, String)> = dag
+                .edges
+                .iter()
+                .map(|e| (e.from.0.clone(), e.to.0.clone()))
+                .collect();
+            let expected = if ordered {
+                vec![(
+                    "seed:countries".to_string(),
+                    "transformation:dim_country".to_string(),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(edges, expected, "{:?}", dialect.with_names);
+        }
+    }
+
+    /// #2696 review: an unsure read of a label a seed and a load share does
+    /// not refuse the run. It may be the `WITH` name, so it orders the model
+    /// after both. The same read as a plain table read is refused, as before.
+    #[test]
+    fn an_unsure_read_of_a_colliding_label_orders_after_every_claimant() {
+        use rocky_sql::dialect::ParseDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let models = [
+            ("countries", NodeKind::Seed),
+            ("countries", NodeKind::Load),
+            ("dim_country", NodeKind::Transformation),
+        ];
+        let sql_of = |body: &str| -> HashMap<String, String> {
+            [("dim_country".to_string(), body.to_string())].into()
+        };
+        let unsure = sql_of("WITH countries AS (SELECT 1 AS id) SELECT id FROM \"countries\"");
+        let mut dag = dag_with_models(&models);
+        infer_label_dependencies(&mut dag, &unsure, &HashMap::new(), &HashSet::new(), &|_| {
+            SNOWFLAKE
+        })
+        .expect("an unsure read never refuses");
+        let mut edges: Vec<(String, String)> = dag
+            .edges
+            .iter()
+            .map(|e| (e.from.0.clone(), e.to.0.clone()))
+            .collect();
+        edges.sort();
+        assert_eq!(
+            edges,
+            [
+                (
+                    "load:countries".to_string(),
+                    "transformation:dim_country".to_string()
+                ),
+                (
+                    "seed:countries".to_string(),
+                    "transformation:dim_country".to_string()
+                ),
+            ]
+        );
+        let plain = sql_of("SELECT id FROM countries");
+        let mut dag = dag_with_models(&models);
+        let err =
+            infer_label_dependencies(&mut dag, &plain, &HashMap::new(), &HashSet::new(), &|_| {
+                SNOWFLAKE
+            })
+            .expect_err("a plain read of a colliding label is refused");
+        assert!(
+            matches!(err, UnifiedDagError::AmbiguousLabelProducer { .. }),
+            "{err}"
+        );
     }
 
     /// The compiler's edges join the graph as given, between model nodes only.
@@ -4109,6 +4255,41 @@ mod tests {
             phase_index(&runtime.dag, "transformation:orders_model")
                 < phase_index(&runtime.dag, "transformation:mart")
         );
+    }
+
+    /// #2824: DuckDB binds `db.bad` as `catalog.table`, so `run --dag` must
+    /// order a reader of it after the model that writes `db.main.bad`. A
+    /// config whose adapter is not DuckDB reads `db.bad` as `schema.table`.
+    #[test]
+    fn a_two_part_read_is_ordered_as_catalog_table_on_duckdb_only() {
+        let models = |bad_catalog: &str| {
+            vec![
+                model_reading("bad", (bad_catalog, "main", "bad"), "SELECT 1 AS id"),
+                model_reading(
+                    "reader",
+                    ("db", "silver", "reader"),
+                    "SELECT id FROM db.bad",
+                ),
+            ]
+        };
+        let ordered = |config: &RockyConfig, bad_catalog: &str| {
+            let by_pipeline = owned_by_sole_transformation(config, models(bad_catalog));
+            let runtime = build_runtime_dag(config, &by_pipeline, &[], None, &duckdb_stem_catalog)
+                .expect("runtime dag");
+            has_edge(&runtime.dag, "transformation:bad", "transformation:reader")
+        };
+        // On DuckDB: a catalogless producer in its established catalog, and
+        // one that declares the catalog.
+        let duckdb = duckdb_config(vec![("t", transform_pipeline(vec![]))]);
+        assert!(ordered(&duckdb, ""));
+        assert!(ordered(&duckdb, "db"));
+        // Not on DuckDB: the producer declares catalog `db`, so the
+        // `catalog.table` reading would match it. Only the flag keeps the
+        // edge out.
+        assert!(!ordered(
+            &config_with_pipelines(vec![("t", transform_pipeline(vec![]))]),
+            "db"
+        ));
     }
 
     /// The same project on an adapter that cannot say which catalog its
@@ -4547,6 +4728,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the exact edge stands");
         assert!(has_edge(
@@ -4590,6 +4772,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the DAG builds; the cycle is the executor's to refuse");
         assert!(
@@ -5309,6 +5492,7 @@ mod tests {
             None,
             &no_catalog,
             &model_edges,
+            &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
         )
         .expect("the DAG builds; the cycle is the executor's to refuse");
         assert!(

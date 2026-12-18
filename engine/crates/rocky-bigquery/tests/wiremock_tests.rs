@@ -2728,3 +2728,54 @@ async fn each_statement_gets_its_own_request_id() {
     assert!(ids[0].is_some());
     assert_ne!(ids[0], ids[1]);
 }
+
+/// #2816: the first submit may have been accepted (a 503), and the resend got
+/// a definite answer. The final error must still say the outcome is unknown,
+/// and every other judgement must stay that of the last answer.
+#[tokio::test]
+async fn a_definite_answer_after_an_unknown_submit_stays_unknown() {
+    async fn error_after(first: u16) -> (BigQueryAdapter, AdapterError) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(QUERIES_PATH))
+            .respond_with(ResponseTemplate::new(first).set_body_string("first"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(QUERIES_PATH))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = retrying_adapter(&server, 1);
+        let err = adapter
+            .execute_statement("INSERT INTO d.t SELECT 1")
+            .await
+            .unwrap_err();
+        (adapter, err)
+    }
+
+    let (adapter, err) = error_after(503).await;
+    // The control: the same last answer after a submit that did not run.
+    let (_, bare) = error_after(429).await;
+    let (err_inner, bare_inner) = (as_bq_error(&err), as_bq_error(&bare));
+
+    assert!(
+        matches!(err_inner, BigQueryError::ResentAfterUnknown { .. }),
+        "{err}"
+    );
+    assert!(err_inner.outcome_unknown(), "{err}");
+    assert!(!err_inner.may_still_run(), "{err}");
+    assert!(
+        matches!(bare_inner, BigQueryError::ApiError { .. }),
+        "{bare}"
+    );
+    assert!(!bare_inner.outcome_unknown(), "{bare}");
+    assert!(err.to_string().starts_with(&bare.to_string()), "{err}");
+    assert_eq!(
+        adapter.classify_failure(&err),
+        adapter.classify_failure(&bare)
+    );
+}

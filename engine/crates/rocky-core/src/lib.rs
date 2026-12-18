@@ -13,6 +13,7 @@ pub mod circuit_breaker;
 pub mod column_map;
 pub mod compare;
 pub mod config;
+pub mod config_error_text;
 pub mod connector;
 pub mod consumers;
 pub mod contracts;
@@ -32,6 +33,7 @@ pub mod environments;
 pub mod failure_class;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_store;
+pub mod fixture_types;
 pub mod freeze_marker;
 pub mod fulfill;
 pub mod functions;

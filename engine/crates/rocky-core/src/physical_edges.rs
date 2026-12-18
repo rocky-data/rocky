@@ -28,10 +28,12 @@
 //!
 //! Precedence (#1629): candidate edges are decided in passes, strongest
 //! evidence first — every model's exact reads, then the catalog fallback,
-//! then bare-name guesses (`Evidence`). The cycle guard can therefore only
+//! then bare-name guesses, then reads that may be a `WITH` name (`Evidence`).
+//! The cycle guard can therefore only
 //! ever skip a LATER, weaker edge: a guess never displaces an exact edge, and
 //! that does not depend on the order model names sort in.
 
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One model's identity for the derivation: its name, its rendered target
@@ -52,6 +54,8 @@ pub struct PhysicalEdgeModel<'a> {
     pub schema: &'a str,
     pub table: &'a str,
     pub sql: &'a str,
+    /// How this model's warehouse reads comments and strings (#2693).
+    pub parse_dialect: ParseDialect,
     /// Whether this model actually writes its configured target. An
     /// ephemeral model (inlined into its consumers, no table created) must never be
     /// indexed as a PRODUCER: its configured target does not exist, so a
@@ -72,6 +76,23 @@ pub struct PhysicalEdgeModel<'a> {
     /// catalog's table of the same `schema.table`, and guessing across
     /// catalogs can order a real dependency backwards (#1629).
     pub effective_catalog: Option<&'a str>,
+    /// Whether this model's SQL runs on a warehouse that also binds a
+    /// two-part read `x.table` as `catalog.table` (DuckDB, #2824). When set, a
+    /// two-part read of this model also matches every producer whose catalog
+    /// (declared, else [`Self::effective_catalog`]) is `x` and whose table
+    /// matches. Off by default: every other warehouse reads `x.table` as
+    /// `schema.table` only.
+    ///
+    /// The match ignores the producer's schema on purpose. DuckDB binds
+    /// `x.table` to the catalog's default schema, which is `main` for the
+    /// DuckDB file and DuckLake, but Rocky cannot see it for an attached
+    /// Iceberg catalog. Matching any schema can add an extra guessed edge;
+    /// matching `main` only could miss a real one. An extra edge that closes
+    /// a cycle is skipped with a warning. When two such guesses contradict
+    /// each other, both edges are withdrawn. Reading `x.main.table` avoids
+    /// both cases. A producer on an adapter of another known warehouse type
+    /// never matches: DuckDB cannot read that table as `catalog.table`.
+    pub two_part_reads_catalog_table: bool,
 }
 
 impl<'a> PhysicalEdgeModel<'a> {
@@ -90,9 +111,26 @@ impl<'a> PhysicalEdgeModel<'a> {
             schema: &m.config.target.schema,
             table: &m.config.target.table,
             sql: &m.sql,
+            parse_dialect: ParseDialect::UNTARGETED,
             materializes: !matches!(m.config.strategy, crate::models::StrategyConfig::Ephemeral),
             effective_catalog: None,
+            two_part_reads_catalog_table: false,
         }
+    }
+
+    /// Read this model's SQL as its warehouse does. Untargeted by default.
+    #[must_use]
+    pub fn with_parse_dialect(mut self, dialect: ParseDialect) -> Self {
+        self.parse_dialect = dialect;
+        self
+    }
+
+    /// Record that this model's SQL runs on a warehouse that also reads
+    /// `x.table` as `catalog.table`. See [`Self::two_part_reads_catalog_table`].
+    #[must_use]
+    pub fn with_two_part_reads_catalog_table(mut self, enabled: bool) -> Self {
+        self.two_part_reads_catalog_table = enabled;
+        self
     }
 
     /// Record the catalog this model's catalogless target resolves in. Pass
@@ -135,11 +173,24 @@ enum Evidence {
     /// A bare read that matches a producer's table component alone — a
     /// search-path guess.
     Bare,
+    /// A bare read that is a `WITH` name on some of the warehouses the model
+    /// can meet and a table on the others (#2696), matched like [`Self::Bare`].
+    /// Weaker than a bare read: the query may not read the table at all.
+    ///
+    /// The compile-time resolver derives no edge for such a read, so this
+    /// tier alone orders the reader after the table's producer.
+    Unsure,
 }
 
 impl Evidence {
     /// The order the passes run in: strongest first.
-    const STRONGEST_FIRST: [Self; 4] = [Self::Exact3, Self::Exact2, Self::Fallback, Self::Bare];
+    const STRONGEST_FIRST: [Self; 5] = [
+        Self::Exact3,
+        Self::Exact2,
+        Self::Fallback,
+        Self::Bare,
+        Self::Unsure,
+    ];
 }
 
 /// The derivation result. `edges` are `(consumer, producer)` pairs —
@@ -170,6 +221,9 @@ pub struct DerivedPhysicalEdges {
     /// each model reads the other's catalogless table by a catalog-qualified
     /// name. Both are inferences, so neither direction is derived.
     pub ambiguous_fallback_pairs: Vec<(String, String)>,
+    /// The same contradiction between two reads that may each be a `WITH`
+    /// name ([`Evidence::Unsure`], #2696). Neither direction is derived.
+    pub ambiguous_unsure_pairs: Vec<(String, String)>,
     /// Three-part reads whose exact lookup missed and that Rocky could not
     /// bind to one catalogless producer, so no edge was derived for them —
     /// the ordering is exactly what it was before the fallback existed.
@@ -346,6 +400,11 @@ pub fn derive_physical_edges(
         BTreeMap::new();
     let mut by_two: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
     let mut by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    // `(catalog, table)` → producers, for a two-part read that a DuckDB reader
+    // binds as `catalog.table` (#2824). A catalogless target counts in its
+    // established catalog; one with no established catalog is not indexed.
+    let mut by_catalog_table: BTreeMap<(String, String), Vec<&PhysicalEdgeModel<'_>>> =
+        BTreeMap::new();
     // Every producer of a `(schema, table)`, whatever catalog it declares: the
     // catalog fallback needs the whole set to know whether it is the only one.
     let mut models_by_two: BTreeMap<(String, String), Vec<&PhysicalEdgeModel<'_>>> =
@@ -361,6 +420,17 @@ pub fn derive_physical_edges(
         );
         let key2 = (key3.1.clone(), key3.2.clone());
         by_table.entry(key3.2.clone()).or_default().push(m.name);
+        let read_catalog = if key3.0.is_empty() {
+            m.effective_catalog.map(fold_identifier).unwrap_or_default()
+        } else {
+            key3.0.clone()
+        };
+        if !read_catalog.is_empty() {
+            by_catalog_table
+                .entry((read_catalog, key3.2.clone()))
+                .or_default()
+                .push(m);
+        }
         models_by_two.entry(key2.clone()).or_default().push(m);
         by_three.entry(key3).or_default().push(m);
         by_two.entry(key2).or_default().push(m.name);
@@ -426,14 +496,24 @@ pub fn derive_physical_edges(
     // parser lists twice is reported once.
     let mut reported_unbound: HashSet<(String, String)> = HashSet::new();
     for m in models {
-        let refs = match rocky_sql::lineage::referenced_tables(m.sql) {
-            Ok(refs) => refs,
+        let reads = match rocky_sql::lineage::table_reads_with(m.sql, m.parse_dialect) {
+            Ok(reads) => reads,
             Err(_) => {
                 out.unparsed.push(m.name.to_string());
                 continue;
             }
         };
-        for r in refs {
+        // A read that may be a `WITH` name is one name, never split: a dot
+        // inside its quotes is part of it. It may read the table a producer
+        // writes, so it orders like a bare read, one tier below (#2696).
+        for read in &reads.unsure {
+            for p in by_table.get(&fold_identifier(read)).into_iter().flatten() {
+                if *p != m.name {
+                    candidates.insert((Evidence::Unsure, m.name.to_string(), p.to_string()));
+                }
+            }
+        }
+        for r in reads.tables {
             let parts: Vec<String> = r.split('.').map(fold_identifier).collect();
             let (evidence, producers): (Evidence, Vec<&str>) = match parts.as_slice() {
                 [catalog, schema, table] => {
@@ -482,10 +562,39 @@ pub fn derive_physical_edges(
                         }
                     }
                 }
-                [schema, table] => match by_two.get(&(schema.clone(), table.clone())) {
-                    Some(found) => (Evidence::Exact2, found.clone()),
-                    None => continue,
-                },
+                [schema, table] => {
+                    let key = (schema.clone(), table.clone());
+                    let by_schema = by_two.get(&key);
+                    // DuckDB also binds `x.table` as `catalog.table` (#2824).
+                    // That reading is a guess about which one the SQL means,
+                    // so it orders like a bare read: the loosest tier, where
+                    // two contradicting guesses derive neither edge. A model
+                    // that matches both readings keeps its exact edge. A
+                    // producer on an adapter of another known warehouse type
+                    // writes through another engine, so the reader cannot
+                    // bind it this way (#2913).
+                    if m.two_part_reads_catalog_table {
+                        for p in by_catalog_table.get(&key).into_iter().flatten() {
+                            if matches!(
+                                (m.adapter_type, p.adapter_type),
+                                (Some(a), Some(b)) if fold_identifier(a) != fold_identifier(b)
+                            ) {
+                                continue;
+                            }
+                            if p.name != m.name && !by_schema.is_some_and(|s| s.contains(&p.name)) {
+                                candidates.insert((
+                                    Evidence::Bare,
+                                    m.name.to_string(),
+                                    p.name.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    match by_schema {
+                        Some(found) => (Evidence::Exact2, found.clone()),
+                        None => continue,
+                    }
+                }
                 // A bare read resolves through connection state (search path /
                 // current schema) Rocky cannot observe. A bare MODEL-name
                 // read already has its compile-time edge; a bare read that
@@ -569,10 +678,16 @@ pub fn derive_physical_edges(
                             out.ambiguous_fallback_pairs.push((consumer, producer));
                             continue 'fixpoint;
                         }
+                        Evidence::Unsure if contradicts => {
+                            ambiguous.insert((consumer.clone(), producer.clone()));
+                            out.ambiguous_unsure_pairs.push((consumer, producer));
+                            continue 'fixpoint;
+                        }
                         Evidence::Exact3
                         | Evidence::Exact2
                         | Evidence::Fallback
-                        | Evidence::Bare => {}
+                        | Evidence::Bare
+                        | Evidence::Unsure => {}
                     }
                     out.skipped_cycle_edges.push((consumer, producer));
                     continue;
@@ -614,8 +729,9 @@ pub fn derivation_warnings(derived: &DerivedPhysicalEdges) -> Vec<String> {
     }
     for (a, b) in &derived.ambiguous_bare_pairs {
         w.push(format!(
-            "models '{a}' and '{b}' each bare-read a name matching the other's table — both \
-             matches are search-path guesses and contradict, so neither ordering was derived; \
+            "models '{a}' and '{b}' each read a name that matches the other's table only by a \
+             guess (a bare read resolved through the search path, or on DuckDB a two-part read \
+             taken as catalog.table) — the guesses contradict, so neither ordering was derived; \
              declare depends_on to state the real direction"
         ));
     }
@@ -624,6 +740,14 @@ pub fn derivation_warnings(derived: &DerivedPhysicalEdges) -> Vec<String> {
             "models '{a}' and '{b}' each read the other's catalogless table by a \
              catalog-qualified name — both matches are inferences and contradict, so neither \
              ordering was derived; declare depends_on to state the real direction"
+        ));
+    }
+    for (a, b) in &derived.ambiguous_unsure_pairs {
+        w.push(format!(
+            "models '{a}' and '{b}' each read a name that is the other's table on some \
+             warehouses or settings and a WITH name of their own on others — the reads \
+             contradict, so neither ordering was derived; declare depends_on to state the \
+             real direction, or rename the WITH name"
         ));
     }
     for read in &derived.unbound_reads {
@@ -689,8 +813,10 @@ mod tests {
             schema,
             table,
             sql,
+            parse_dialect: ParseDialect::UNTARGETED,
             materializes: true,
             effective_catalog: None,
+            two_part_reads_catalog_table: false,
         }
     }
 
@@ -722,6 +848,106 @@ mod tests {
         // — one fold, one answer.
         assert!(bare_name_binds("customers", " customers "));
         assert!(!bare_name_binds("stg_customers", "customers"));
+    }
+
+    /// #2824: DuckDB binds `c2.bad` as `catalog.table`, so a reader of it must
+    /// be ordered after the model that writes `c2.main.bad`.
+    #[test]
+    fn a_two_part_read_derives_the_catalog_table_edge_on_duckdb() {
+        let sql = "SELECT id FROM c2.bad";
+        let on = |enabled: bool| {
+            let models = [
+                m("bad", "c2", "main", "bad", "SELECT 1 AS id"),
+                m("reader", "c2", "main", "reader", sql).with_two_part_reads_catalog_table(enabled),
+            ];
+            derive_physical_edges(&models, &[]).edges
+        };
+        assert_eq!(on(true), vec![("reader".to_string(), "bad".to_string())]);
+        // Any other warehouse reads `c2.bad` as `schema.table` only.
+        assert!(on(false).is_empty());
+    }
+
+    /// #2824: the `catalog.table` match ignores the producer's schema, since
+    /// an attached catalog's default schema is not always `main` (see
+    /// [`PhysicalEdgeModel::two_part_reads_catalog_table`]).
+    #[test]
+    fn a_catalog_table_read_matches_a_producer_in_any_schema() {
+        let models = [
+            m("bad", "c2", "silver", "bad", "SELECT 1 AS id"),
+            m("reader", "c2", "main", "reader", "SELECT id FROM c2.bad")
+                .with_two_part_reads_catalog_table(true),
+        ];
+        assert_eq!(
+            derive_physical_edges(&models, &[]).edges,
+            vec![("reader".to_string(), "bad".to_string())]
+        );
+    }
+
+    /// #2824: a catalogless target counts in its established catalog.
+    #[test]
+    fn a_catalog_table_read_matches_a_catalogless_target_in_its_established_catalog() {
+        let models = [
+            catalogless("bad", Some("wh"), "main", "bad", "SELECT 1 AS id"),
+            m("reader", "", "main", "reader", "SELECT id FROM wh.bad")
+                .with_two_part_reads_catalog_table(true),
+        ];
+        assert_eq!(
+            derive_physical_edges(&models, &[]).edges,
+            vec![("reader".to_string(), "bad".to_string())]
+        );
+        // A different catalog's table of that name is not the read's table.
+        let models = [
+            catalogless("bad", Some("other"), "main", "bad", "SELECT 1 AS id"),
+            m("reader", "", "main", "reader", "SELECT id FROM wh.bad")
+                .with_two_part_reads_catalog_table(true),
+        ];
+        assert!(derive_physical_edges(&models, &[]).edges.is_empty());
+    }
+
+    /// #2913: a producer on an adapter of another warehouse type is never the
+    /// table a DuckDB reader binds as `catalog.table`. A producer whose type
+    /// is unknown, or of the reader's type, still matches.
+    #[test]
+    fn a_catalog_table_read_skips_a_producer_of_another_adapter_type() {
+        let derive = |producer_type: Option<&'static str>| {
+            let producer = m("bad", "c2", "main", "bad", "SELECT 1 AS id");
+            let producer = match producer_type {
+                Some(t) => producer.with_adapter_type(t),
+                None => producer,
+            };
+            let models = [
+                producer,
+                m("reader", "c2", "main", "reader", "SELECT id FROM c2.bad")
+                    .with_adapter_type("duckdb")
+                    .with_two_part_reads_catalog_table(true),
+            ];
+            derive_physical_edges(&models, &[]).edges
+        };
+        let edge = vec![("reader".to_string(), "bad".to_string())];
+        assert!(derive(Some("databricks")).is_empty());
+        assert_eq!(derive(Some("DuckDB")), edge);
+        assert_eq!(derive(None), edge);
+    }
+
+    /// #2824: a read that matches several producers is ordered after every one
+    /// (fail closed), whichever reading matches.
+    #[test]
+    fn a_two_part_read_matching_both_readings_orders_after_every_producer() {
+        let models = [
+            m("as_catalog", "c2", "main", "bad", "SELECT 1 AS id"),
+            m("as_schema", "db", "c2", "bad", "SELECT 1 AS id"),
+            m("reader", "db", "main", "reader", "SELECT id FROM c2.bad")
+                .with_two_part_reads_catalog_table(true),
+        ];
+        let mut edges = derive_physical_edges(&models, &[]).edges;
+        edges.sort();
+        assert_eq!(
+            edges,
+            vec![
+                ("reader".to_string(), "as_catalog".to_string()),
+                ("reader".to_string(), "as_schema".to_string()),
+            ]
+        );
     }
 
     /// The issue's repro: a 2-part physical read derives the edge that
@@ -1339,5 +1565,158 @@ mod tests {
             d.skipped_cycle_edges,
             vec![("a_reader".to_string(), "z_exact".to_string())]
         );
+    }
+
+    /// #2696: a read that is a `WITH` name on some warehouses and a table on
+    /// the others.
+    mod unsure_reads {
+        use super::*;
+        use rocky_sql::with_names::{NameRule, NameRules};
+
+        const SNOWFLAKE: ParseDialect = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+
+        fn on_snowflake<'a>(name: &'a str, table: &'a str, sql: &'a str) -> PhysicalEdgeModel<'a> {
+            m(name, "db", "main", table, sql).with_parse_dialect(SNOWFLAKE)
+        }
+
+        fn pair(a: &str, b: &str) -> (String, String) {
+            (a.to_string(), b.to_string())
+        }
+
+        /// Before #2696 the quoted read never matched the `WITH` name, so it
+        /// ordered the reader after `orders`. It may still read that table:
+        /// the edge stays.
+        #[test]
+        fn an_unsure_read_orders_the_reader_after_the_producer() {
+            let models = [
+                on_snowflake("orders", "orders", "SELECT 1 AS id"),
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("mart", "orders")]);
+            assert!(derivation_warnings(&d).is_empty(), "{d:?}");
+        }
+
+        /// On DuckDB the same read is the CTE: no edge.
+        #[test]
+        fn a_sure_cte_read_derives_no_edge() {
+            let models = [
+                m("orders", "db", "main", "orders", "SELECT 1 AS id"),
+                m(
+                    "mart",
+                    "db",
+                    "main",
+                    "mart",
+                    "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert!(d.edges.is_empty(), "{d:?}");
+        }
+
+        /// Several models write the table: the reader follows each.
+        #[test]
+        fn an_unsure_read_follows_every_producer_of_the_table() {
+            let mut other = on_snowflake("orders_b", "orders", "SELECT 1 AS id");
+            other.schema = "other";
+            let models = [
+                on_snowflake("orders_a", "orders", "SELECT 1 AS id"),
+                other,
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(
+                d.edges,
+                vec![pair("mart", "orders_a"), pair("mart", "orders_b")]
+            );
+        }
+
+        /// Two unsure reads of each other: neither edge, and a warning of
+        /// its own.
+        #[test]
+        fn mutual_unsure_reads_derive_nothing_and_are_surfaced() {
+            let models = [
+                on_snowflake(
+                    "alpha",
+                    "t_alpha",
+                    "WITH t_beta AS (SELECT 1 AS x) SELECT x FROM \"t_beta\"",
+                ),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert!(d.edges.is_empty(), "{d:?}");
+            assert!(d.skipped_cycle_edges.is_empty(), "{d:?}");
+            assert!(d.ambiguous_bare_pairs.is_empty(), "{d:?}");
+            assert_eq!(d.ambiguous_unsure_pairs.len(), 1, "{d:?}");
+            let warnings = derivation_warnings(&d);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("WITH name"), "{warnings:?}");
+        }
+
+        /// A bare read outranks an unsure one: its edge stands and the unsure
+        /// closer is skipped.
+        #[test]
+        fn a_bare_read_outranks_a_contradicting_unsure_read() {
+            let models = [
+                on_snowflake("alpha", "t_alpha", "SELECT x FROM t_beta"),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("alpha", "beta")]);
+            assert_eq!(d.skipped_cycle_edges, vec![pair("beta", "alpha")]);
+            assert!(d.ambiguous_unsure_pairs.is_empty(), "{d:?}");
+        }
+
+        /// A compile edge outranks it too, whatever the names sort like.
+        #[test]
+        fn an_existing_edge_outranks_an_unsure_read() {
+            let models = [
+                on_snowflake("alpha", "t_alpha", "SELECT 1 AS x"),
+                on_snowflake(
+                    "beta",
+                    "t_beta",
+                    "WITH t_alpha AS (SELECT 1 AS y) SELECT y FROM \"t_alpha\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[pair("alpha", "beta")]);
+            assert!(d.edges.is_empty(), "{d:?}");
+            assert_eq!(d.skipped_cycle_edges, vec![pair("beta", "alpha")]);
+        }
+
+        /// A quoted name with a dot in it is one name: it is not split into
+        /// `schema.table`.
+        #[test]
+        fn an_unsure_read_is_never_split_at_a_dot() {
+            let models = [
+                on_snowflake("dotted", "a.b", "SELECT 1 AS id"),
+                on_snowflake("b", "b", "SELECT 1 AS id"),
+                on_snowflake(
+                    "mart",
+                    "mart",
+                    "WITH \"a.B\" AS (SELECT 1 AS id) SELECT id FROM \"a.b\"",
+                ),
+            ];
+            let d = derive_physical_edges(&models, &[]);
+            assert_eq!(d.edges, vec![pair("mart", "dotted")], "{d:?}");
+        }
     }
 }

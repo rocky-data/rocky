@@ -26,8 +26,25 @@ fn default_severity(code: &str) -> LintSeverity {
 /// A `[lint]` section that names a rule the engine does not have. The HTTP
 /// route answers it as an invalid config, not as an internal failure.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct LintConfigError(pub String);
+#[error("[lint] {key}: unknown rule `{code}` (known rules: {known})")]
+pub(crate) struct LintConfigError {
+    /// `disable` or `severity`.
+    key: &'static str,
+    /// The rule code the config names.
+    code: String,
+    /// The codes the engine has, comma-separated.
+    known: String,
+}
+
+impl LintConfigError {
+    /// The same report without the rule code the config names.
+    pub(crate) fn redacted_message(&self) -> String {
+        format!(
+            "[lint] {}: unknown rule (known rules: {})",
+            self.key, self.known
+        )
+    }
+}
 
 /// `[lint]` resolved against the rule table.
 struct Settings {
@@ -39,13 +56,14 @@ impl Settings {
     /// Resolve `[lint]`. An unknown rule code is an error, so a typo never
     /// silently leaves a rule on.
     fn resolve(config: &LintConfig) -> Result<Self> {
-        let known = |code: &str, key: &str| -> Result<&'static RuleInfo> {
+        let known = |code: &str, key: &'static str| -> Result<&'static RuleInfo> {
             style_lint::rule_info(code).ok_or_else(|| {
                 let codes: Vec<&str> = style_lint::RULES.iter().map(|r| r.code).collect();
-                anyhow::Error::new(LintConfigError(format!(
-                    "[lint] {key}: unknown rule `{code}` (known rules: {})",
-                    codes.join(", ")
-                )))
+                anyhow::Error::new(LintConfigError {
+                    key,
+                    code: code.to_string(),
+                    known: codes.join(", "),
+                })
             })
         };
         let mut disabled = HashSet::new();

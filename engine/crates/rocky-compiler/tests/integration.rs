@@ -2497,11 +2497,15 @@ fn a_mixed_case_model_read_twice_stays_bound_to_the_model() {
     assert_eq!(columns_2674(&result, "e_both2"), expected);
 }
 
-/// #2674 red team: a model's read of its own name is typed as before the
-/// fix. Which table a self-read reaches (the last build, or a stale cache of
-/// it) is out of #2674's scope; the operand check must not start refusing it.
+/// #2695: a model's read of its own name reads the table as its last build
+/// left it, so it is typed from the schema cache of that table, not from the
+/// model's output. A run does not change a column's type before an
+/// incremental insert reads the table: `on_schema_change` fails the run or
+/// only adds columns (`run_incremental.rs`). Here the cache says `amt` is a
+/// string, so `SUM(amt)` warns with no target dialect (`W042`). Before, the
+/// operand check took the model's `amt INTEGER` and said nothing.
 #[test]
-fn a_self_read_is_typed_as_before() {
+fn a_self_read_is_typed_from_the_schema_cache() {
     use rocky_ir::RockyType;
     let result = compile_2674(
         &[(
@@ -2529,7 +2533,12 @@ fn a_self_read_is_typed_as_before() {
         &result.type_check.shadowed_sources,
         None,
     );
-    assert!(diags.is_empty(), "{diags:?}");
+    let codes: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d.code.as_ref(), d.model.as_str()))
+        .collect();
+    assert_eq!(codes, vec![("W042", "inc4")], "{diags:?}");
+    assert!(diags[0].message.contains("`amt` is STRING"), "{diags:?}");
 }
 
 /// #2674 red team: model `customers` writes `customers_v2`, and model

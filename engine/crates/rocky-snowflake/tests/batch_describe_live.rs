@@ -144,6 +144,17 @@ async fn live_batch_describe_matches_per_table_describe() {
     )
     .await;
 
+    // A view over `orders`: Snowflake documents no NOT NULL enforcement for
+    // it, so both paths must read its columns as nullable (#2635).
+    exec(
+        &adapter,
+        &format!(
+            "CREATE VIEW \"{database}\".\"{schema}\".\"orders_view\" AS \
+             SELECT * FROM \"{database}\".\"{schema}\".\"orders\""
+        ),
+    )
+    .await;
+
     // Run the unit under test, then compare against per-table DESCRIBE.
     let batch = SnowflakeBatchCheckAdapter::new(connector.clone());
     let result = batch.batch_describe_schema(&database, &schema).await;
@@ -162,7 +173,7 @@ async fn live_batch_describe_matches_per_table_describe() {
     // The batched map must key both tables by their lowercase name and carry
     // every column. Compare names + nullability against per-table DESCRIBE.
     let mut mismatch: Option<String> = None;
-    for table in ["orders", "events"] {
+    for table in ["orders", "events", "orders_view"] {
         let per_table = adapter
             .describe_table(&TableRef {
                 catalog: database.clone(),
@@ -219,6 +230,24 @@ async fn live_batch_describe_matches_per_table_describe() {
             }
         }
         if mismatch.is_some() {
+            break;
+        }
+        // Agreement alone would pass if both paths lost every NOT NULL, so
+        // pin the answers: kept on the base table, dropped on the view.
+        let expected = match table {
+            "orders" => Some(("id", false)),
+            "events" => Some(("created_at", false)),
+            "orders_view" => Some(("id", true)),
+            _ => None,
+        };
+        if let Some((column, nullable)) = expected
+            && !per_table
+                .iter()
+                .any(|c| c.name == column && c.nullable == nullable)
+        {
+            mismatch = Some(format!(
+                "{table}.{column}: expected nullable={nullable}, got {per_table:?}"
+            ));
             break;
         }
         eprintln!(

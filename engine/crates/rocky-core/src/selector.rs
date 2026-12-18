@@ -786,6 +786,12 @@ pub struct Selection {
     pub empty_consumers: Vec<String>,
 }
 
+/// The entry in [`Selection::warnings`] for a `--select` atom that matches
+/// nothing. Public so a caller that reports the same atom itself can drop it.
+pub fn unmatched_select_warning(raw: &str) -> String {
+    format!("The selection criterion '{raw}' does not match any enabled nodes")
+}
+
 /// Resolve `select` (all models when empty) minus `exclude`.
 pub fn select(
     graph: &SelectorGraph,
@@ -800,9 +806,7 @@ pub fn select(
         graph.names()
     } else {
         let r = select.resolve(graph, state)?;
-        warnings.extend(r.unmatched.iter().map(|raw| {
-            format!("The selection criterion '{raw}' does not match any enabled nodes")
-        }));
+        warnings.extend(r.unmatched.iter().map(|raw| unmatched_select_warning(raw)));
         unmatched_named = r.unmatched_named;
         empty_consumers = r.empty_consumers;
         r.selected

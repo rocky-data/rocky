@@ -73,6 +73,14 @@ When a change touches X, what else moves?
 | `rocky.toml` config schema | `engine/crates/rocky-core/src/config.rs` + `editors/vscode/schemas/rocky-config.schema.json` (for IDE autocompletion) |
 | Test fixture for dagster | `just regen-fixtures` (writes to `integrations/dagster/tests/fixtures_generated/` for drift detection) or `./scripts/regen_fixtures.sh --in-place` to promote to `fixtures/` (destructive) |
 
+## Install the leak check
+
+```bash
+just install-leak-hook
+```
+
+This installs only the commit-msg hook, once per clone; every worktree shares it. It refuses a commit whose message carries agent attribution, an agent session link or a local path, or whose author is an agent identity. Commit under the human owner's git identity: a squash merge credits every commit author as a co-author on public `main`.
+
 ## Optional: install local hooks
 
 ```bash
@@ -84,7 +92,7 @@ This sets `core.hooksPath` to `.git-hooks/`. The pre-commit hook runs `just code
 ## Key invariants
 
 - **Never** commit a Rust `*Output` change without the regenerated bindings — `codegen-drift.yml` will fail the PR.
-- **Never** include `Co-Authored-By` trailers in commit messages. Use conventional commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`), scoped by crate or subproject.
+- **Never** include `Co-Authored-By` trailers in commit messages (the squash merge adds a `Co-authored-by:` line for each outside contributor). Use conventional commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`), scoped by crate or subproject.
 - **Every PR that touches `engine/`** needs an `engine/CHANGELOG.md` entry under `[Unreleased]`, or a PR-body line `Changelog: none - <reason of 10+ characters>`. `changelog-gate.yml` fails the PR otherwise.
 - **Never** `format!()` untrusted input into SQL — use `rocky-sql/validation.rs` to validate identifiers first.
 - **Never** hand-edit files under `*/types_generated/` or `*/types/generated/` except the curated `__init__.py` / `index.ts` barrels (those are protected by `git checkout` in the codegen recipes).
