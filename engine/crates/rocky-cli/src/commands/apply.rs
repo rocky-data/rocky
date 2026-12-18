@@ -7233,6 +7233,7 @@ mod tests {
         )?;
         let config = rocky_core::config::load_rocky_config(&config_path)?;
         let plan = PersistedPlan {
+            author: None,
             plan_id: "maintenance-plan".to_string(),
             kind: PlanKind::Compact,
             created_at: chrono::Utc::now(),
@@ -7504,6 +7505,7 @@ mod tests {
              [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"xyz\"\n",
         )?;
         let plan = PersistedPlan {
+            author: None,
             plan_id: "plan_gate".to_string(),
             kind: PlanKind::Compact,
             created_at: chrono::Utc::now(),
@@ -10838,6 +10840,7 @@ effect = "allow"
     /// A named actor for the RV4-P1 writer tests.
     fn test_actor(id: &str) -> rocky_core::config::PrincipalRef {
         rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         }
@@ -15170,6 +15173,7 @@ schema_template = "s__{source}"
         };
         let store = StateStore::open(state_path).unwrap();
         let record = RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at,
@@ -15268,6 +15272,7 @@ schema_template = "s__{source}"
     #[test]
     fn verify_after_custody_row_carries_the_actor() {
         let actor = rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted("verify-actor").unwrap(),
             source: rocky_core::config::PrincipalIdSource::Env,
         };

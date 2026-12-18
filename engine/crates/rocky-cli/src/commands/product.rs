@@ -2322,6 +2322,7 @@ fn product_approve_with(
         product_id: parsed.product_id(),
         spec_digest: parsed.digest.clone(),
         approver: approver.clone(),
+        actor: rocky_core::serve_caller::current().cloned(),
         approved_at: Some(now.clone()),
         snapshot_path: snapshot_path.clone(),
     };

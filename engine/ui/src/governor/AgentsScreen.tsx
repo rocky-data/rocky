@@ -28,6 +28,8 @@ function sourceWords(source: PrincipalIdSource): string {
       return "MCP profile";
     case "default":
       return "default";
+    case "serve_token":
+      return "named token";
   }
 }
 
@@ -154,7 +156,7 @@ function plural(n: number, one: string, many: string): string {
  * The agents tab, from `GET /api/v1/audit?since=<N>d`: the requests Rocky's policy
  * gated as an agent. A person can appear here: backfill, gc and AI-authored plans
  * are always gated as agents. Only an `evaluation` row of an `agent` principal is
- * a request with a policy verdict. A name is a self-asserted label.
+ * a request with a policy verdict. A name is a label, not a proof.
  */
 export function AgentsScreen({ load = defaultAgentsLoader, now }: { load?: AgentsLoader; now?: number }) {
   const [days, setDays] = useState(7);
@@ -186,9 +188,9 @@ export function AgentsScreen({ load = defaultAgentsLoader, now }: { load?: Agent
         </div>
       </ScreenHeader>
       <div className="rounded-md border border-line bg-surface-2 px-4 py-3 text-sm text-ink-2">
-        <strong className="font-semibold text-ink">Names are self-asserted.</strong> An agent names itself with{" "}
+        <strong className="font-semibold text-ink">Most names are self-asserted.</strong> An agent names itself with{" "}
         <code>ROCKY_PRINCIPAL_ID</code>, a flag or its MCP profile. Rocky records the name but does not verify it
-        yet. Treat a name as a label, not a proof. Many agents can share one name: default MCP agents all use{" "}
+        yet. Only a name from a <q>named token</q> was checked by the server. Treat a name as a label, not a proof. Many agents can share one name: default MCP agents all use{" "}
         <code>mcp-default</code>.
       </div>
       {audit.kind === "loading" && <p className="text-sm text-muted">Loading agents…</p>}
@@ -236,7 +238,7 @@ function AgentsBody({ audit, days, now }: { audit: AuditOutput; days: number; no
   return (
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label="Distinct names" value={named} sub="self-asserted; unnamed and unrecorded not counted" />
+        <Stat label="Distinct names" value={named} sub="unnamed and unrecorded not counted" />
         <Stat
           label="Agent requests"
           value={allRequests.length}

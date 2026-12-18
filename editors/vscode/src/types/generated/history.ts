@@ -37,6 +37,10 @@ export interface HistoryOutput {
  */
 export interface RunHistoryRecord {
   /**
+   * The person whose named token started this run through `rocky serve --token-file`. Absent for any other run.
+   */
+  actor?: JobActor | null;
+  /**
    * Duration in milliseconds (`finished_at - started_at`).
    */
   duration_ms: number;
@@ -105,6 +109,22 @@ export interface RunHistoryRecord {
    * Resolved caller identity (Unix `$USER` / Windows `$USERNAME`). `None` in CI / container contexts where no human caller is discernible.
    */
   triggering_identity?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * The person a checked named token stands for (`rocky serve --token-file`).
+ *
+ * It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+ */
+export interface JobActor {
+  /**
+   * The person: the entry's `name` in the token file.
+   */
+  name: string;
+  /**
+   * Which of that person's tokens was used.
+   */
+  token_id: string;
   [k: string]: unknown;
 }
 /**

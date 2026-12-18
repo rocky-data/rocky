@@ -166,6 +166,7 @@ Rules for `--principal-id`:
 - `unnamed`, `unrecorded` and every id that starts with `mcp-` are reserved.
 - Precedence: the flag, then `ROCKY_PRINCIPAL_ID`, then `mcp-<profile>` for `rocky mcp`, then `unnamed`. An empty `ROCKY_PRINCIPAL_ID` counts as unset. Any other invalid value is an error.
 - Rocky never reads `$USER` or a CI variable for it.
+- A job that a [named token](/guides/embedding/#named-tokens) submits to `rocky serve` records the token holder instead.
 - The id is self-asserted. Nothing verifies it, and it does not change what a gate decides.
 
 ---

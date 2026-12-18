@@ -267,9 +267,9 @@ fn audit_output_from(
 fn to_decision_entry(d: PolicyDecisionRecord) -> AuditDecisionEntry {
     let kind = d.kind().into();
     let approval_channel = d.approval.as_ref().and_then(|a| a.channel);
-    let (principal_id, principal_id_source) = match d.principal_ref {
-        Some(r) => (Some(r.id.to_string()), Some(r.source)),
-        None => (None, None),
+    let (principal_id, principal_id_source, principal_token_id) = match d.principal_ref {
+        Some(r) => (Some(r.id.to_string()), Some(r.source), r.token_id),
+        None => (None, None, None),
     };
     AuditDecisionEntry {
         timestamp: d.timestamp.to_rfc3339(),
@@ -282,8 +282,9 @@ fn to_decision_entry(d: PolicyDecisionRecord) -> AuditDecisionEntry {
         reason: d.reason.into(),
         principal_id,
         principal_id_source,
-        // Self-asserted in P1: nothing verifies an id until signed approvals
-        // exist (RV4-P2).
+        principal_token_id,
+        // No source is proof until signed approvals exist (RV4-P2), and that
+        // includes `serve_token` (ADR-IDENTITY-WRITES, R10).
         principal_id_verified: false,
         kind,
         approval_channel,
@@ -1681,6 +1682,7 @@ mod tests {
 
     fn actor(id: &str) -> rocky_core::config::PrincipalRef {
         rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         }

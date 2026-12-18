@@ -80,6 +80,7 @@ pub mod schema_gen;
 pub mod secret_registry;
 pub mod seeds;
 pub mod selector;
+pub mod serve_caller;
 pub mod shadow;
 pub mod snapshot_model;
 pub mod snapshots;

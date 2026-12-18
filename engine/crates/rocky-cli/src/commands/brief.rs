@@ -1881,6 +1881,7 @@ mod tests {
 
     fn run(id: &str, status: RunStatus, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: id.to_string(),
             started_at: ts(2),

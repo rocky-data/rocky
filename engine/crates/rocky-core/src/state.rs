@@ -1228,6 +1228,32 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   and starts a fresh local store). A v35 binary keeps the `v35/` remote key
 ///   and never sees a breach a v36 pod recorded.
 ///
+/// - **v37** — [`PrincipalIdSource::ServeToken`](crate::config::PrincipalIdSource)
+///   (#2718): a job that a named `rocky serve` token started records its
+///   holder, as `principal_ref` on a decision row and as `actor` on
+///   [`RunRecord`] and [`crate::fulfill::ProductApprovalRecord`]. Not a table
+///   change; no blob walk. A v36 row reads back with each new field `None`,
+///   guarded by `test_v36_rows_read_back_with_no_actor`.
+///
+///   **Why it is a bump and not a rider.** A v36 binary does not know the
+///   source, so it reads the whole `principal_ref` as "unrecorded": an approval
+///   that names a person would show as an approval by nobody. No gate reads the
+///   name.
+///
+///   **On upgrade.** A v36 store opened read-write is stamped v37 in place and
+///   every record is kept. Remote state carries forward from the `v36/` key
+///   ([`crate::state_sync`]); the first upload creates the `v37/` key and the
+///   `v36/` key is never written.
+///
+///   **During a rolling upgrade.** A v36 pod keeps reading and writing the
+///   `v36/` key. After the first v37 upload, a row a v36 pod records there (a
+///   freeze, for example) is invisible to the v37 pods until that pod
+///   upgrades.
+///
+///   **On rollback.** The version check runs at OPEN, so a v36 binary refuses
+///   a v37 store (or, under `on_schema_mismatch = "recreate"`, moves it aside
+///   and starts a fresh local store).
+///
 /// # Fields added without a bump
 ///
 /// A serde-additive field needs no bump when an older binary that ignores it
@@ -1320,7 +1346,7 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   if the adapter now has a marker, because there is no baseline to
 ///   compare. Guarded by
 ///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
-const CURRENT_SCHEMA_VERSION: u32 = 36;
+const CURRENT_SCHEMA_VERSION: u32 = 37;
 
 /// Errors from the embedded redb state store.
 #[derive(Error)]
@@ -4114,6 +4140,16 @@ pub struct RunRecord {
     /// deferred follow-up.
     #[serde(default)]
     pub triggering_identity: Option<String>,
+
+    /// The person whose named token started this run through `rocky serve
+    /// --token-file` (schema v37). `None` for any other run. Display only: no
+    /// gate reads it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_principal_ref_lenient"
+    )]
+    pub actor: Option<crate::config::PrincipalRef>,
 
     /// Where the `rocky` invocation originated (CLI / Dagster / LSP /
     /// HTTP). See [`SessionSource`] for the derivation rules. Defaults
@@ -10198,11 +10234,12 @@ struct PolicyDecisionSeqProbe {
     seq: u64,
 }
 
-/// Lenient reader for [`PolicyDecisionRecord::principal_ref`]: any value that
+/// Lenient reader for a stored [`crate::config::PrincipalRef`], such as
+/// [`PolicyDecisionRecord::principal_ref`]: any value that
 /// does not parse as a [`crate::config::PrincipalRef`] reads as `None`. The id
 /// is a label no gate reads, so losing an unparseable one is safe; failing the
 /// row (and with it every ledger read) is not.
-fn deserialize_principal_ref_lenient<'de, D>(
+pub fn deserialize_principal_ref_lenient<'de, D>(
     deserializer: D,
 ) -> Result<Option<crate::config::PrincipalRef>, D::Error>
 where
@@ -12152,6 +12189,7 @@ pub fn run_with_output_versions(
 ) -> RunRecord {
     let now = chrono::Utc::now();
     RunRecord {
+        actor: None,
         model_decisions: Vec::new(),
         run_id: run_id.to_string(),
         started_at: now,
@@ -13622,6 +13660,7 @@ mod tests {
     /// field doesn't churn every existing test in this file.
     fn minimal_run_record(run_id: &str, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
@@ -14320,6 +14359,7 @@ mod tests {
         };
         let (store, _dir) = temp_store();
         let approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:revenue_daily".to_string(),
             spec_digest: "sha256:aa".to_string(),
             approver: "hugo".to_string(),
@@ -14399,6 +14439,7 @@ mod tests {
         };
         let (store, _dir) = temp_store();
         let approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:revenue_daily".to_string(),
             spec_digest: "sha256:aa".to_string(),
             approver: "hugo".to_string(),
@@ -14465,6 +14506,7 @@ mod tests {
         let (store, _dir) = temp_store();
         for name in ["revenue", "revenue2"] {
             let approval = ProductApprovalRecord {
+                actor: None,
                 product_id: format!("product:{name}"),
                 spec_digest: "sha256:aa".to_string(),
                 approver: "hugo".to_string(),
@@ -14537,6 +14579,7 @@ mod tests {
             None,
         );
         let beta_approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:beta".to_string(),
             spec_digest: "sha256:bb".to_string(),
             approver: "tester".to_string(),
@@ -17700,6 +17743,7 @@ mod tests {
             verify_after: Vec::new(),
             auto_apply: None,
             principal_ref: Some(PrincipalRef {
+                token_id: None,
                 id: PrincipalId::parse_asserted("alice").unwrap(),
                 source: PrincipalIdSource::Flag,
             }),
@@ -20715,6 +20759,56 @@ mod tests {
         assert_eq!(rows[0].plan_id, "plan_ap");
     }
 
+    /// A v36 store is stamped v37 in place. Its rows read back with nobody
+    /// named, and a row that names nobody is written as a v36 binary wrote it.
+    /// A named row keeps the person and the token.
+    #[test]
+    fn test_v36_rows_read_back_with_no_actor() {
+        use crate::config::{PrincipalId, PrincipalIdSource, PrincipalRef};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let store = StateStore::open(&path).unwrap();
+            store.record_policy_decision(&approval_row()).unwrap();
+        }
+        force_schema_version(&path, "36");
+        let store = StateStore::open(&path).unwrap();
+        let rows = store.list_policy_decisions().unwrap();
+        assert_eq!(rows.len(), 1, "records kept");
+
+        let alice = PrincipalRef {
+            id: PrincipalId::parse_asserted("alice").unwrap(),
+            source: PrincipalIdSource::ServeToken,
+            token_id: Some("alice-1".to_string()),
+        };
+        store
+            .record_policy_decision(&PolicyDecisionRecord {
+                plan_id: "named".to_string(),
+                principal_ref: Some(alice.clone()),
+                ..approval_row()
+            })
+            .unwrap();
+        let named = store.list_policy_decisions().unwrap();
+        let named = named.iter().find(|row| row.plan_id == "named").unwrap();
+        assert_eq!(named.principal_ref.as_ref(), Some(&alice));
+
+        let flagged = serde_json::to_value(PrincipalRef::unnamed()).unwrap();
+        assert!(flagged.get("token_id").is_none(), "{flagged}");
+
+        let approval = crate::fulfill::ProductApprovalRecord {
+            product_id: "product:p".to_string(),
+            spec_digest: "sha256:0".to_string(),
+            approver: "dev@example.com".to_string(),
+            actor: None,
+            approved_at: None,
+            snapshot_path: String::new(),
+        };
+        let old = serde_json::to_value(&approval).unwrap();
+        assert!(old.get("actor").is_none(), "{old}");
+        let back: crate::fulfill::ProductApprovalRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(back, approval);
+    }
+
     /// #2293: the store stamps an insertion sequence, so a row written after
     /// the clock stepped back is still the later one by `seq` although it sorts
     /// first by timestamp. A row from before the field reads `0`, and `0` is
@@ -22203,7 +22297,10 @@ mod tests {
         // v36 adds the `product_volume_breaches` table (open volume breaches,
         // #2581) — a new table, so it IS in EXPECTED_TABLES below; guarded by
         // `test_v35_opens_and_creates_volume_breach_table`. It replicates.
-        const EXPECTED_VERSION: u32 = 36;
+        // v37 adds the `serve_token` source and the named person on a run, a
+        // decision and a product approval (#2718). Serde-additive fields: NO
+        // table change; guarded by `test_v36_rows_read_back_with_no_actor`.
+        const EXPECTED_VERSION: u32 = 37;
         // v28 adds `PolicyDecisionRecord::models` (#1766), the graph keys
         // behind a plan-level review escalation's human label. The same
         // serde-additive shape as v25-v27: NO table change — `EXPECTED_TABLES`
@@ -23589,8 +23686,8 @@ mod volume_breach_state_tests {
     /// the `EXPECTED_VERSION` stanza.
     #[test]
     fn current_schema_version_is_pinned() {
-        assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-        assert_eq!(current_schema_version(), 36);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+        assert_eq!(current_schema_version(), 37);
     }
 
     /// Mutation: drop the table creation in `init_db` and the upgraded store
@@ -23611,7 +23708,6 @@ mod volume_breach_state_tests {
             StateStore::peek_schema_version(&path).unwrap(),
             Some(CURRENT_SCHEMA_VERSION)
         );
-        assert_eq!(CURRENT_SCHEMA_VERSION, 36);
         let store = StateStore::open(&path).unwrap();
         assert!(store.volume_breach_list().unwrap().is_empty());
         store.volume_breach_put(&marker("p", "m")).unwrap();

@@ -31,7 +31,7 @@ These three ADRs were authored under adversarial review (Codex, 10 findings disp
 | ADR | Status | Closes |
 |---|---|---|
 | [`ADR-TRUST.md`](ADR-TRUST.md) | Accepted (ratified 2026-10-08) | The design half of RD-026, RD-035, RD-043 and RD-045. Defines verified principals, signed approvals, the worker / loop / operator boundary, and break-glass (ADR-CONTRACTS Open question E). |
-| [`ADR-IDENTITY-WRITES.md`](ADR-IDENTITY-WRITES.md) | Accepted (2026-11-29) | Design for [#2718](https://github.com/rocky-data/rocky/issues/2718): named tokens per person and a named approval row. Builds on ADR-TRUST. Rulings R1 to R11 are accepted. Phase 0 has shipped (#2837) and phase 1 is built, except three parts listed in its status line. |
+| [`ADR-IDENTITY-WRITES.md`](ADR-IDENTITY-WRITES.md) | Accepted (2026-11-29) | Design for [#2718](https://github.com/rocky-data/rocky/issues/2718): named tokens per person and a named approval row. Builds on ADR-TRUST. Rulings R1 to R11 are accepted. Phase 0 has shipped (#2837) and phases 1 and 2 are built, except three parts listed in its status line. |
 
 ## WP-03 — Type inference semantics (design gate)
 

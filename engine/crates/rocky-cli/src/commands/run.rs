@@ -2440,6 +2440,7 @@ impl<'a> ExecutionContext<'a> {
 pub(crate) fn audit_to_record(ctx: &AuditContext) -> RunRecordAudit {
     RunRecordAudit {
         triggering_identity: ctx.triggering_identity.clone(),
+        actor: ctx.actor.clone(),
         session_source: ctx.session_source,
         git_commit: ctx.git_commit.clone(),
         git_branch: ctx.git_branch.clone(),
@@ -48196,6 +48197,7 @@ auto_create_schemas = true
         // older success (run-1) still carries a matching hash.
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000 + 120, 0).unwrap();
         let failed = rocky_core::state::RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-2-failed".to_string(),
             started_at: now,
@@ -51657,6 +51659,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let run = rocky_core::state::RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
@@ -51882,6 +51885,7 @@ auto_create_schemas = true
             wait_for_upstream_ms: None,
         };
         let base_run = rocky_core::state::RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-prior".to_string(),
             started_at: now,
@@ -52158,6 +52162,7 @@ auto_create_schemas = true
         .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let run = rocky_core::state::RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: now,
@@ -53216,6 +53221,7 @@ auto_create_schemas = true
                 wait_for_upstream_ms: None,
             };
             let run = rocky_core::state::RunRecord {
+                actor: None,
                 model_decisions: Vec::new(),
                 run_id: "run-1".to_string(),
                 started_at: now,
@@ -53545,6 +53551,7 @@ auto_create_schemas = true
             };
             store
                 .record_run(&rocky_core::state::RunRecord {
+                    actor: None,
                     model_decisions: Vec::new(),
                     run_id: "run-live-1".to_string(),
                     started_at: now,

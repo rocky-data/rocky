@@ -86,6 +86,7 @@ rocky history --model fct_revenue --since 2026-03-01
 | Field | Description |
 |-------|-------------|
 | `triggering_identity` | Principal that initiated the run (OS user, CI service account, etc.). |
+| `actor` | The holder of the [named token](/guides/embedding/#named-tokens) that started the run through `rocky serve`: `name` and `token_id`. Absent for any other run. |
 | `session_source` | One of `cli`, `dagster`, `lsp`, `http_api`, auto-detected at run start. |
 | `git_commit` | Commit SHA at the project root (`None` when not a git repo). |
 | `git_branch` | Branch name at the project root (`None` when not a git repo). |

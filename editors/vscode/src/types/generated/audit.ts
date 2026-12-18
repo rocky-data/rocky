@@ -53,9 +53,9 @@ export type PolicyPrincipal = "human" | "agent";
 /**
  * Where a [`PrincipalId`] came from.
  *
- * P1 knows four sources, and every one is self-asserted. RV4-P2 adds signed sources (a local key, CI OIDC). C2 adds `serve_token` for the HTTP API. A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.
+ * `flag`, `env`, `mcp_profile` and `default` are self-asserted. `serve_token` is what `rocky serve` read from a checked named token; a process on the server's host can write the same row, so no gate may read it (`docs/adr/ADR-IDENTITY-WRITES.md`). RV4-P2 adds signed sources (a local key, CI OIDC). A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.
  */
-export type PrincipalIdSource = "flag" | "env" | "mcp_profile" | "default";
+export type PrincipalIdSource = "flag" | "env" | "mcp_profile" | "default" | "serve_token";
 
 /**
  * JSON output for `rocky audit` — the agent-policy decision ledger.
@@ -120,13 +120,17 @@ export interface AuditDecisionEntry {
    */
   principal_id?: string | null;
   /**
-   * Where the id came from (`flag`, `env`, `mcp_profile`, `default`). `null` when the id is unrecorded.
+   * Where the id came from (`flag`, `env`, `mcp_profile`, `default`, `serve_token`). `null` when the id is unrecorded.
    */
   principal_id_source?: PrincipalIdSource | null;
   /**
-   * Whether anything verified the id. Always `false` today: ids are self-asserted until signed approvals exist. Defaulted, so a consumer reading an older binary's output sees `false`.
+   * Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same row. Defaulted, so a consumer reading an older binary's output sees `false`.
    */
   principal_id_verified?: boolean;
+  /**
+   * Which of the person's named tokens was used. Present only when the source is `serve_token`.
+   */
+  principal_token_id?: string | null;
   /**
    * Human-readable explanation of how the effect was reached. A resolved `${VAR}` value prints as `${NAME}` (#1919).
    */

@@ -468,6 +468,7 @@ fn test_run_history_flow() {
     // Record a run with multiple model executions
     let now = chrono::Utc::now();
     let run = RunRecord {
+        actor: None,
         model_decisions: Vec::new(),
         run_id: "run-001".to_string(),
         started_at: now,
@@ -2174,6 +2175,7 @@ mod delivery_timing_e2e {
         scope: RunScope,
     ) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: started,

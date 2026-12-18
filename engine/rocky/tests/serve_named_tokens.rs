@@ -16,10 +16,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// Two well-formed secrets. [`digest`] makes their digests with the command the
+/// Well-formed secrets. [`digest`] makes their digests with the command the
 /// docs give.
 const ALICE: &str = "rocky_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BOT: &str = "rocky_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const CAROL: &str = "rocky_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+/// Alice's second token.
+const ALICE_2: &str = "rocky_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 fn rocky() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rocky"));
@@ -82,20 +85,31 @@ impl Project {
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, format!("{text}\n{extra_config}")).unwrap();
 
-        let tokens: String = [("alice", "human", ALICE), ("bot", "agent", BOT)]
-            .iter()
-            .map(|(name, class, secret)| {
-                format!(
-                    "[[token]]\ntoken_id = \"{name}-1\"\nname = \"{name}\"\nclass = \"{class}\"\n\
+        let tokens: String = [
+            ("alice-1", "alice", "human", ALICE),
+            ("bot-1", "bot", "agent", BOT),
+            ("carol-1", "carol", "human", CAROL),
+            ("alice-2", "alice", "human", ALICE_2),
+        ]
+        .iter()
+        .map(|(token_id, name, class, secret)| {
+            format!(
+                "[[token]]\ntoken_id = \"{token_id}\"\nname = \"{name}\"\nclass = \"{class}\"\n\
                      scope = \"full\"\ndigest = \"sha256:{}\"\nexpires = \"never\"\n\
                      revoked = false\n",
-                    digest(secret)
-                )
-            })
-            .collect();
+                digest(secret)
+            )
+        })
+        .collect();
         let file = dir.path().join("tokens.toml");
         std::fs::write(&file, tokens).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // An HTTP approval needs the server's own git identity.
+        std::fs::write(
+            dir.path().join("gitconfig"),
+            "[user]\n\temail = operator@example.com\n\tname = Operator\n",
+        )
+        .unwrap();
         Self { dir, root }
     }
 
@@ -125,6 +139,8 @@ impl Project {
             .port();
         let child = rocky()
             .current_dir(self.dir.path())
+            .env("GIT_CONFIG_GLOBAL", self.dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .envs(env.iter().copied())
             .arg("--config")
             .arg(self.root.join("rocky.toml"))
@@ -288,4 +304,242 @@ fn refused_start(project: &Project, file: &Path) -> String {
         .unwrap();
     assert!(!out.status.success(), "the server must refuse to start");
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The environment of a server whose operator set a name and a class of its
+/// own. Neither may reach an approval row, and the name may reach no row.
+const OPERATOR: &[(&str, &str)] = &[
+    ("ROCKY_PRINCIPAL_ID", "operator"),
+    ("ROCKY_PRINCIPAL", "agent"),
+];
+
+/// Two people, and two tokens of one person, approve one plan. Each row names
+/// the person and the token, and the marker names the row written with it.
+#[test]
+fn an_approval_row_names_the_person_and_the_marker_names_the_row() {
+    let project = Project::new("");
+    let plan = project.json(&["backfill", "--model", "revenue_summary"]);
+    let plan_id = plan["plan_id"].as_str().expect("a plan id").to_string();
+    let marker = project
+        .root
+        .join(format!(".rocky/plans/{plan_id}.reviewed.json"));
+    let server = project.serve(OPERATOR);
+    let mut refs = Vec::new();
+    for secret in [ALICE, CAROL, ALICE_2] {
+        let body = format!(r#"{{"plan_id":"{plan_id}"}}"#);
+        let job = server.settled(&server.submit(secret, "approve", &body));
+        assert_eq!(job["state"], "succeeded", "{job}");
+        let decision_ref = job["result"]["decision_ref"].clone();
+        assert!(decision_ref.is_string(), "{job}");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(written["decision_ref"], decision_ref, "{written}");
+        assert_eq!(written["approver"]["email"], "operator@example.com");
+        refs.push(decision_ref);
+    }
+    drop(server);
+    refs.dedup();
+    assert_eq!(refs.len(), 3, "each approval has its own row: {refs:?}");
+
+    let audit = project.json(&["audit"]);
+    let mut who: Vec<_> = audit["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "approval")
+        .map(|row| {
+            assert_eq!(row["principal"], "human", "{row}");
+            assert_eq!(row["principal_id_source"], "serve_token", "{row}");
+            assert_eq!(row["principal_id_verified"], false, "{row}");
+            assert_eq!(row["approval_channel"], "http_api", "{row}");
+            (
+                row["principal_id"].as_str().unwrap().to_string(),
+                row["principal_token_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    who.sort();
+    let expected = [
+        ("alice", "alice-1"),
+        ("alice", "alice-2"),
+        ("carol", "carol-1"),
+    ];
+    assert_eq!(who, expected.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+/// A run names the person, and a hook it starts cannot act as them: the hook
+/// sees no name, and the row its own `rocky` writes names nobody.
+#[test]
+fn a_run_names_the_person_and_its_hook_does_not_inherit_them() {
+    let hook_dir = tempfile::tempdir().unwrap();
+    let script = hook_dir.path().join("hook.sh");
+    let seen = hook_dir.path().join("seen");
+    let hook_state = hook_dir.path().join("hook.redb");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nenv > '{seen}'\ncat >> '{seen}'\n'{bin}' --state-path '{state}' policy \
+             freeze --principal agent\necho \"freeze $?\" >> '{seen}'\n",
+            seen = seen.display(),
+            bin = env!("CARGO_BIN_EXE_rocky"),
+            state = hook_state.display(),
+        ),
+    )
+    .unwrap();
+    let project = Project::new(&format!(
+        "[[hook.on_pipeline_start]]\ncommand = \"sh {}\"\ntimeout_ms = 40000\n",
+        script.display()
+    ));
+    let server = project.serve(&[("ROCKY_PRINCIPAL_ID", "operator")]);
+    let job = server.settled(&server.submit(ALICE, "run", "{}"));
+    assert_eq!(job["state"], "succeeded", "{job}");
+    drop(server);
+
+    let history = project.json(&["history", "--audit"]);
+    let run = &history["runs"][0];
+    assert_eq!(run["actor"]["name"], "alice", "{run}");
+    assert_eq!(run["actor"]["token_id"], "alice-1", "{run}");
+    let plain = project.json(&["history"]);
+    assert!(plain["runs"][0].get("actor").is_none(), "{plain}");
+
+    let seen = std::fs::read_to_string(&seen).expect("the hook ran");
+    assert!(seen.contains("freeze 0"), "{seen}");
+    assert!(!seen.contains("alice"), "{seen}");
+    assert!(!seen.contains("operator"), "{seen}");
+    let rows = rocky_core::state::StateStore::open(&hook_state)
+        .unwrap()
+        .list_policy_decisions()
+        .unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        let actor = row.principal_ref.expect("an actor");
+        assert_eq!(actor.id.as_str(), "unnamed");
+        assert_eq!(actor.source, rocky_core::config::PrincipalIdSource::Default);
+    }
+}
+
+/// A freeze row, a plan and a product approval name the person too.
+#[test]
+fn a_freeze_a_plan_and_a_product_approval_name_the_person() {
+    // `rocky plan` needs a replication pipeline.
+    let project = Project::new(
+        "[pipeline.raw]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\
+         [pipeline.raw.source.discovery]\nadapter = \"default\"\n\
+         [pipeline.raw.source.schema_pattern]\nprefix = \"raw__\"\nseparator = \"__\"\n\
+         components = [\"source\"]\n\
+         [pipeline.raw.target]\ncatalog_template = \"playground\"\n\
+         schema_template = \"staging__{source}\"\n",
+    );
+    let spec = "[product]\nname = \"revenue\"\nintent = \"Revenue per customer\"\n\n\
+                [product.source]\ntables = [\"playground.raw__orders.orders\"]\n\n\
+                [product.output]\nmodel = \"revenue\"\ngrain = [\"customer_id\"]\n\
+                columns = [{ name = \"customer_id\", type = \"Int64\", nullable = true }]\n\n\
+                [product.trust]\nagent = \"propose_only\"\n";
+    std::fs::create_dir_all(project.root.join("products")).unwrap();
+    std::fs::write(project.root.join("products/revenue.toml"), spec).unwrap();
+
+    let server = project.serve(&[("ROCKY_PRINCIPAL_ID", "operator")]);
+    let done = |secret, kind, body: &str| {
+        let job = server.settled(&server.submit(secret, kind, body));
+        assert_eq!(job["state"], "succeeded", "{job}");
+        job
+    };
+    done(CAROL, "freeze", r#"{"principal":"agent"}"#);
+    let plan = done(ALICE, "plan", r#"{"pipeline":"raw"}"#);
+    let approve = format!(
+        r#"{{"name":"revenue","expect_spec_digest":"sha256:{}"}}"#,
+        digest(spec)
+    );
+    done(CAROL, "product_approve", &approve);
+    // Approving the same spec again writes nothing, so Carol stays on it.
+    let again = done(ALICE, "product_approve", &approve);
+    assert_eq!(again["result"]["already_approved"], true, "{again}");
+    drop(server);
+
+    let audit = project.json(&["audit"]);
+    let frozen = audit["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "freeze")
+        .expect("a freeze row");
+    assert_eq!(frozen["principal_id"], "carol", "{frozen}");
+
+    let plan_id = plan["result"]["plan_id"].as_str().expect("a plan id");
+    let stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(project.root.join(format!(".rocky/plans/{plan_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["author"]["id"], "alice", "{stored}");
+    assert_eq!(stored["author"]["source"], "serve_token", "{stored}");
+
+    let approval = rocky_core::state::StateStore::open(&project.state())
+        .unwrap()
+        .product_approval_get("revenue")
+        .unwrap()
+        .expect("an approval");
+    let actor = approval.actor.expect("an actor");
+    assert_eq!(actor.id.as_str(), "carol");
+    assert_eq!(actor.token_id.as_deref(), Some("carol-1"));
+    assert_eq!(approval.approver, "operator@example.com (http_api)");
+}
+
+/// A job told to read its caller refuses when it cannot, and records nothing.
+/// It never goes on as `unnamed`. No flag and no variable may name a second
+/// person beside the caller, and neither gives the source `serve_token`.
+#[test]
+fn a_job_with_no_readable_caller_refuses() {
+    let project = Project::new("");
+    let freeze = |line: &str, args: &[&str], env: Option<&str>| {
+        let mut command = rocky();
+        if let Some(name) = env {
+            command.env("ROCKY_PRINCIPAL_ID", name);
+        }
+        let mut child = command
+            .current_dir(&project.root)
+            .args(args)
+            .arg("--state-path")
+            .arg(project.state())
+            .args(["policy", "freeze", "--principal", "agent"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refused child may be gone before this is written.
+        let _ = child.stdin.take().unwrap().write_all(line.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let flag = "--caller-from-stdin";
+    let line = "{\"name\":\"alice\",\"token_id\":\"alice-1\"}\n";
+    for (line, args, env) in [
+        ("", &[flag][..], None),
+        (line.trim_end(), &[flag][..], None),
+        (line, &[flag, "--principal-id", "bob"][..], None),
+        (line, &[flag][..], Some("bob")),
+    ] {
+        let out = freeze(line, args, env);
+        assert!(!out.status.success(), "{line:?} {args:?} {env:?}");
+    }
+    assert!(!project.state().exists(), "a refused job writes no store");
+
+    // The controls: the caller when it is whole, and the two other sources.
+    ok(freeze(line, &[flag], None));
+    ok(freeze("", &["--principal-id", "bob"], None));
+    ok(freeze("", &[], Some("dan")));
+    let audit = project.json(&["audit"]);
+    let mut sources: Vec<_> = audit["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            format!(
+                "{} {}",
+                row["principal_id"].as_str().unwrap(),
+                row["principal_id_source"].as_str().unwrap()
+            )
+        })
+        .collect();
+    sources.sort();
+    assert_eq!(sources, ["alice serve_token", "bob flag", "dan env"]);
 }

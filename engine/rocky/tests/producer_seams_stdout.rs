@@ -86,6 +86,7 @@ fn seed_state(state_path: &Path) {
     let store = StateStore::open(state_path).unwrap();
     store
         .record_run(&RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: RUN_ID.to_string(),
             started_at: start,

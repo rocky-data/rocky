@@ -106,6 +106,11 @@ pub(crate) struct ReviewMarker {
     breaking_change_count: usize,
     /// Best-effort git identity of the approver.
     approver: ApproverIdentity,
+    /// The ledger key of the approval row written with this marker. A plan can
+    /// have several approval rows, so only this says which one the marker
+    /// stands for. `None` on a marker from before the field; it still approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_ref: Option<String>,
 }
 
 /// What the on-disk review marker for a plan amounts to.
@@ -608,6 +613,7 @@ async fn compute_review_with_disclosure_and_seam(
             base_ref: base_ref.to_string(),
             breaking_change_count: breaking_count,
             approver,
+            decision_ref: Some(recorded.clone()),
         };
         write_review_marker(root, plan_id, &marker)
             .with_context(|| marker_after_ledger_error(plan_id, &recorded))?;
@@ -971,6 +977,7 @@ async fn compute_review_marker_only(
             base_ref: String::new(),
             breaking_change_count: 0,
             approver,
+            decision_ref: Some(recorded.clone()),
         };
         write_review_marker(root, plan_id, &marker)
             .with_context(|| marker_after_ledger_error(plan_id, &recorded))?;
@@ -1440,6 +1447,7 @@ pub(crate) fn test_approval() -> Option<ApprovalContext> {
 #[cfg(test)]
 pub(crate) fn write_test_review_marker(root: &Path, plan_id: &str) {
     let marker = ReviewMarker {
+        decision_ref: None,
         plan_id: plan_id.to_string(),
         reviewed_at: Utc::now(),
         base_ref: "HEAD".to_string(),
@@ -3652,6 +3660,7 @@ mod tests {
 
     fn dummy_marker(plan_id: &str) -> ReviewMarker {
         ReviewMarker {
+            decision_ref: None,
             plan_id: plan_id.to_string(),
             reviewed_at: Utc::now(),
             base_ref: "HEAD".to_string(),
@@ -4799,6 +4808,7 @@ mod tests {
         // gc_bbb evicts from `b`, which `c` reads from.
         touch_plan_file(root, "gc_bbb");
         let queue_actor = rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted("queue-actor").unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         };
