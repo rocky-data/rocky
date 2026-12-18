@@ -497,6 +497,12 @@ impl<'a> SkipGate<'a> {
     /// needs a timestamp column and a strategy where `MAX(ts)` is enough. An
     /// `incremental` model with a lookback is not one (#3085): see
     /// [`max_ts_is_sufficient`].
+    ///
+    /// Keep in step with `docs/src/content/docs/guides/skip-and-defer.md`, the
+    /// DuckDB bullet under "What the signals miss": it says that with
+    /// `skip_rowcount_fallback` off, any model reads nothing. That holds only
+    /// while no eligible strategy keeps its own timestamp column and passes
+    /// `max_ts_is_sufficient`. If such a strategy appears, change the line.
     fn can_skip(&self, model: &rocky_core::models::Model, eligible: bool) -> bool {
         let strategy = &model.config.strategy;
         eligible
@@ -1929,9 +1935,20 @@ mod tests {
         lb_cfg.rowcount_fallback = false;
         let gate = SkipGate::new(lb_cfg, &lb_project);
         let wh = MarkerWarehouse::new(10, Some("v1"));
-        gate.evaluate(&lb_model, &ir_for(sql), &wh, None).await;
+        let GateDecision::Build { skip_state, .. } =
+            gate.evaluate(&lb_model, &ir_for(sql), &wh, None).await
+        else {
+            panic!("lookback, fallback off: expected a build");
+        };
         assert!(
             wh.probed.lock().unwrap().is_empty(),
+            "lookback, fallback off"
+        );
+        assert!(
+            skip_state
+                .upstream_freshness
+                .iter()
+                .all(|u| u.change_marker.is_none()),
             "lookback, fallback off"
         );
 
