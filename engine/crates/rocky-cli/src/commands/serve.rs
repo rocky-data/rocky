@@ -864,7 +864,9 @@ fn build_serve_state(
                 .map_err(|e| anyhow::Error::new(e).context("refusing the --token-file"))?
                 .live_count(chrono::Utc::now());
             if live == 0 {
-                tracing::warn!("the token file holds no live token: every request is refused");
+                tracing::warn!(
+                    "the token file holds no live token: every request that needs a token is refused"
+                );
             }
             (ServeAuth::Named(file), TokenOrigin::Operator)
         }
