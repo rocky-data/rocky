@@ -2362,8 +2362,11 @@ fn check_time_interval_placeholders(
 ///   adds the columns of `<term2>`;
 /// - a later branch of a set operation (`UNION`, `INTERSECT`, `EXCEPT`),
 ///   with a column of the first branch at the same position in the set, adds
-///   the columns of the branch's term at that position (#3083). A branch's
-///   own column names are not chained by name, only by position.
+///   the columns of the branch's term at that position (#3083). A set
+///   operation's positional links do not chain: a link of set operation `n`
+///   fires only when its key is reachable without a link of `n`, so a
+///   rename or an equality after a positional link cannot carry one
+///   branch's column to another's.
 ///
 /// A term is a column term ([`is_column_term`]), as in
 /// `CAST(event_ts AS DATE)`. With `grain` set, a rename or `IN` link counts
@@ -2374,7 +2377,9 @@ fn check_time_interval_placeholders(
 /// wherever they appear (under `OR`, in an outer join), so the set can be too
 /// large: W024 then stays quiet. A link missing from this list (a column
 /// list after a wildcard, for one) makes the set too small, and W024 can
-/// then fire on a correct model.
+/// then fire on a correct model. So can a name that a later hop adds, because
+/// names are not scoped to a branch: a positional link adds `d` from one
+/// branch, and another branch's truncated `d` then reads as the time column.
 fn time_column_names(
     statements: &[Statement],
     time_column: &str,
@@ -2388,12 +2393,12 @@ fn time_column_names(
     /// the value inside, if any.
     ///
     /// `.2` holds the positional links of a set operation (#3083), each with
-    /// the id of its set operation (`.3` counts them). They
-    /// apply after the other links reach their fixed point, and a key must
-    /// be in the set already: a position names a column of its own branch,
-    /// so chaining by name would let one branch's column reach another's.
-    /// The two steps repeat until the set stops growing, so a name that a
-    /// positional link adds can feed a rename in a later hop.
+    /// the id of its set operation (`.3` counts them). A key must be in the
+    /// set already, and reachable without a link of the same set operation:
+    /// a position names a column of its own branch, so chaining by name
+    /// would let one branch's column reach another's. All links repeat
+    /// until the set stops growing, so a name that a positional link adds
+    /// can feed a rename in a later hop.
     struct Renames(
         Vec<(Vec<String>, Vec<String>)>,
         Option<rocky_ir::TimeGrain>,
@@ -2585,50 +2590,59 @@ fn time_column_names(
     for statement in statements {
         let _ = statement.visit(&mut renames);
     }
-    let mut names = HashSet::from([time_column.to_lowercase()]);
-    let close = |names: &mut HashSet<String>| {
-        loop {
-            let before = names.len();
-            for (keys, columns) in &renames.0 {
-                if keys.iter().any(|key| names.contains(key)) {
-                    names.extend(columns.iter().cloned());
-                }
-            }
-            if names.len() == before {
-                return;
-            }
+    // Each name keeps the sets of set operations whose positional links
+    // reached it, as bitmasks, minimal sets only. A positional link of set
+    // operation `n` may fire only when its key is reachable without any
+    // link of `n`: otherwise it would chain one branch's column to another
+    // branch's by name (a rename or a join equality in between does not
+    // change that). A link of a different (inner or outer) set operation
+    // may use the name. Ids from 64 up share one bit, which only blocks
+    // more links.
+    use std::collections::HashMap;
+    let bit = |id: usize| 1u64 << id.min(63);
+    /// Record `mask` for `name`; false when a subset is already there.
+    fn add(map: &mut HashMap<String, Vec<u64>>, name: &str, mask: u64) -> bool {
+        let masks = map.entry(name.to_owned()).or_default();
+        if masks.iter().any(|m| m & !mask == 0) {
+            return false;
         }
-    };
-    // A name that only set operation `n`'s positional links added cannot key
-    // another link of `n`: that would chain one branch's column to another's
-    // by name. A link of a different (inner or outer) set operation may use it.
-    let mut positional_only: std::collections::HashMap<String, HashSet<usize>> =
-        std::collections::HashMap::new();
+        masks.retain(|m| mask & !m != 0);
+        masks.push(mask);
+        true
+    }
+    let mut reached: HashMap<String, Vec<u64>> = HashMap::new();
+    add(&mut reached, &time_column.to_lowercase(), 0);
     loop {
-        close(&mut names);
-        let before = names.len();
-        let linked: Vec<(&Vec<String>, usize)> = renames
-            .2
-            .iter()
-            .filter(|(key, _, id)| {
-                names.contains(key) && positional_only.get(key).is_none_or(|ids| !ids.contains(id))
-            })
-            .map(|(_, columns, id)| (columns, *id))
-            .collect();
-        for (columns, id) in linked {
-            for column in columns {
-                if names.insert(column.clone()) {
-                    positional_only
-                        .entry(column.clone())
-                        .or_default()
-                        .insert(id);
-                } else if let Some(ids) = positional_only.get_mut(column) {
-                    ids.insert(id);
+        let mut changed = false;
+        for (keys, columns) in &renames.0 {
+            let masks: Vec<u64> = keys
+                .iter()
+                .filter_map(|key| reached.get(key))
+                .flatten()
+                .copied()
+                .collect();
+            for mask in masks {
+                for column in columns {
+                    changed |= add(&mut reached, column, mask);
                 }
             }
         }
-        if names.len() == before {
-            return names;
+        for (key, columns, id) in &renames.2 {
+            let masks: Vec<u64> = reached
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|m| **m & bit(*id) == 0)
+                .map(|m| m | bit(*id))
+                .collect();
+            for mask in masks {
+                for column in columns {
+                    changed |= add(&mut reached, column, mask);
+                }
+            }
+        }
+        if !changed {
+            return reached.into_keys().collect();
         }
     }
 }
@@ -14151,6 +14165,15 @@ mod tests {
     /// [`w024_fires`] at a given grain. The time_column is a TIMESTAMP at
     /// `hour` (E025 refuses a DATE there) and a DATE otherwise.
     fn w024_fires_at(grain: TimeGrain, time_column: &str, sql: &str) -> bool {
+        let (w024, e024) = w024_and_e024(grain, time_column, sql);
+        // A quiet verdict is only a verdict when E024 passed: W024 is judged
+        // after it.
+        assert!(!e024, "E024 must stay quiet beside the W024 verdict: {sql}");
+        w024
+    }
+
+    /// Whether W024 and E024 fire for one SQL body.
+    fn w024_and_e024(grain: TimeGrain, time_column: &str, sql: &str) -> (bool, bool) {
         let mut model = make_time_interval_model("m", time_column, grain, None);
         model.sql = sql.into();
         let ty = if grain == TimeGrain::Hour {
@@ -14164,12 +14187,8 @@ mod tests {
         assert!(w024.len() <= 1, "at most one W024, got: {diags:?}");
         if let Some(d) = w024.first() {
             assert!(!d.is_error(), "W024 must be a warning: {d:?}");
-            assert!(
-                !diags.iter().any(|d| &*d.code == "E024"),
-                "W024 and E024 must not both fire: {diags:?}"
-            );
         }
-        !w024.is_empty()
+        (!w024.is_empty(), diags.iter().any(|d| &*d.code == "E024"))
     }
 
     /// The W024 message for one SQL body at `granularity = "day"`.
@@ -14219,7 +14238,60 @@ mod tests {
         let w = "WHERE order_at >= @start_date AND order_at < @end_date";
         let sql = format!(
             "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
-             (SELECT ts AS x FROM b UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s"
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s"
+        );
+        assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3111 review: a rename or a join equality after a positional link must
+    /// not carry one branch's column to another's, so both models warn.
+    #[test]
+    fn test_w024_positional_chain_through_rename_or_equality_fires() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let l = "WHERE loaded_at >= @start_date AND loaded_at < @end_date";
+        let t = "WHERE ts >= @start_date AND ts < @end_date";
+        for sql in [
+            format!(
+                "SELECT order_at AS order_date, updated_at FROM a {w} UNION ALL \
+                 SELECT created_at, loaded_at FROM \
+                 (SELECT updated_at AS created_at, loaded_at FROM b) s {l}"
+            ),
+            format!(
+                "SELECT order_id, order_at AS order_date FROM a {w} UNION ALL \
+                 SELECT ts, id FROM b JOIN c ON b.id = c.order_id {t}"
+            ),
+        ] {
+            assert!(w024_fires("order_date", &sql), "{sql}");
+        }
+    }
+
+    /// Known limit (#3111 review): names are not scoped to a branch. A name a
+    /// later hop adds (`d`, from the inner branch `c`) matches another
+    /// branch's truncated `d`, so W024 fires on a correct model.
+    #[test]
+    fn test_w024_known_limit_later_hop_name_matches_other_branch() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let x = "WHERE x >= @start_date AND x < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date, DATE_TRUNC('month', order_at) AS d FROM a {w} \
+             UNION ALL SELECT x, m FROM \
+             (SELECT ts AS x, m FROM b UNION ALL SELECT d, m FROM c) s {x}"
+        );
+        assert!(w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// A second set operation inside a branch records its own id, so its
+    /// positional links key off the outer ones across two hops.
+    #[test]
+    fn test_w024_nested_set_operation_in_later_branch_quiet() {
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT z FROM \
+              (SELECT y AS z FROM c WHERE y >= @start_date AND y < @end_date \
+               UNION ALL SELECT q FROM d WHERE q >= @start_date AND q < @end_date) t) s"
         );
         assert!(!w024_fires("order_date", &sql), "{sql}");
     }
@@ -15000,7 +15072,7 @@ mod tests {
         ] {
             assert!(e024_fires(sql), "E024 must fire for: {sql}");
             assert!(
-                !w024_fires("order_date", sql),
+                !w024_and_e024(TimeGrain::Day, "order_date", sql).0,
                 "W024 must not fire for: {sql}"
             );
         }

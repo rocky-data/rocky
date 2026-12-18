@@ -106,7 +106,7 @@ The compiler warns `W024` when a model passes `E024` but its window filter does 
 | A column list on a CTE or derived table | `WITH w(order_date) AS (SELECT order_at FROM raw.orders WHERE order_at >= @start_date AND order_at < @end_date)` |
 | An equality of two columns | `... JOIN spine s ON e.order_date = s.d WHERE s.d >= @start_date AND s.d < @end_date` |
 | An `IN` subquery | `WHERE order_date IN (SELECT d FROM spine WHERE d >= @start_date AND d < @end_date)` |
-| A later branch of a set operation | `SELECT order_date FROM a UNION ALL SELECT d FROM spine WHERE d >= @start_date AND d < @end_date`: the column at the same position links to `order_date` |
+| A later branch of a set operation | `SELECT order_at AS order_date FROM a WHERE order_at >= @start_date AND order_at < @end_date UNION ALL SELECT d FROM spine WHERE d >= @start_date AND d < @end_date`: the column at the same position links to `order_date` |
 
 ```sql
 -- W024: time_column is order_date, but the window is on created_at
@@ -118,6 +118,8 @@ WHERE created_at >= @start_date AND created_at < @end_date
 To clear it, filter on `order_date` or on the column it is projected from. Or set `time_column` to the column the filter uses.
 
 A column named like a date part (`day`, `hour`, `month`) is a column. Only the unit argument of a function, as `day` in `DATEADD(day, 1, ts)`, is not.
+
+Names are not scoped to a branch. A name that a link adds from one branch can match a column of another branch. For example, a later branch that selects the truncated `DATE_TRUNC('month', order_at) AS d` of the first branch, next to a branch that links `d` to the time column, can make `W024` fire on a correct model.
 
 `W024` is a warning, because Rocky cannot see through every rename. To fail the compile, run `rocky compile --deny-warnings W024`. `rocky run` logs it and does not refuse.
 
