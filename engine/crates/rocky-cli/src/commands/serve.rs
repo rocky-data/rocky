@@ -80,6 +80,26 @@
 //! machine. A non-loopback bind never generates. Without `--ui` nothing is
 //! generated, so a loopback server with no token still asks no request for one.
 //!
+//! # Named tokens (`--token-file`)
+//!
+//! `--token-file <path>` (or `ROCKY_SERVE_TOKEN_FILE`) replaces the one shared
+//! token with one entry per token, each naming a person
+//! (`rocky_server::token_file`). It closes every other way in:
+//!
+//! ```text
+//!   with --token-file                              -> result
+//!   --token / ROCKY_SERVE_TOKEN                    -> refused
+//!   --token-scope / ROCKY_SERVE_TOKEN_SCOPE / --read-only -> refused: each entry has a scope
+//!   --scheduler, no ROCKY_WEBHOOK_SECRET           -> refused
+//!   a live `full` entry, on a non-loopback bind or
+//!     with --allowed-host / --allowed-origin       -> refused, with or without --ui
+//!   loopback                                       -> every request needs a token
+//!   --ui                                           -> no token generated or printed
+//! ```
+//!
+//! The last file rule also holds for an edit made while the server runs: the
+//! file is validated on every request.
+//!
 //! There is no `[serve]` section in `rocky.toml` — `rocky-core/src/config.rs`
 //! defines none — so flag-plus-env is the idiom `serve` already uses for every
 //! one of its knobs (`--token`, `--allowed-origin`, `--host`). A new config
@@ -94,7 +114,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use rocky_server::auth::{ServeToken, TokenScope};
+use rocky_server::auth::{ServeAuth, ServeToken, TokenScope};
+use rocky_server::token_file::TokenFile;
 
 /// The fixed webhook-ingress request rate (requests/second), with an equal
 /// burst. A flood guard shared across all callers, not a per-sender quota.
@@ -212,6 +233,8 @@ pub async fn run_serve(
     poll_interval_seconds: Option<u64>,
     drain_timeout_seconds: Option<u64>,
     state_path: Option<&Path>,
+    // `--token-file`; `None` falls back to `ROCKY_SERVE_TOKEN_FILE`.
+    token_file: Option<std::path::PathBuf>,
 ) -> Result<()> {
     validate_open_flag(open, ui)?;
     // The whole flags -> token -> ServerState segment lives in
@@ -250,6 +273,7 @@ pub async fn run_serve(
         scheduler,
         state_path,
         UiBuild::current(),
+        token_file,
     )?;
 
     // The one address a person needs: the login link, token in the query.
@@ -259,13 +283,7 @@ pub async fn run_serve(
     // (`announce_when_ready`, below), so a script can capture it. The same
     // string is what `--open` hands the opener, so the two cannot drift: the
     // address that opens is the address that printed.
-    let announcement = ui_announcement(
-        ui,
-        &serve_config.host,
-        port,
-        state.auth.as_ref(),
-        token_origin,
-    );
+    let announcement = ui_announcement(ui, &serve_config.host, port, &state.auth, token_origin);
 
     // Start filesystem watcher if requested. Without `--models` the compile
     // reads every transformation pipeline's own models directory (#2011), so
@@ -619,7 +637,7 @@ pub(crate) enum TokenOrigin {
 /// The refusal for a full-scope UI token on a fronted loopback server.
 const FRONTED_FULL_REFUSAL: &str = "rocky serve --ui with --allowed-host or --allowed-origin \
      refuses a full-scope token: a server reached through a proxy or another page is shared, \
-     and writes from a shared UI need per-person tokens, which Rocky does not have yet. Use \
+     and writes from a shared UI are not supported yet, with a shared token or a named one. Use \
      --read-only (or --token-scope read-only), or drop --allowed-host / --allowed-origin to run \
      the UI in operator mode on your own machine.";
 
@@ -792,6 +810,7 @@ fn build_serve_state(
     scheduler: bool,
     state_path: Option<&Path>,
     ui_build: UiBuild,
+    token_file: Option<std::path::PathBuf>,
 ) -> Result<(
     std::sync::Arc<rocky_server::state::ServerState>,
     TokenOrigin,
@@ -807,7 +826,6 @@ fn build_serve_state(
     // Fronted: some other name or page reaches this server. Any entry counts.
     let fronted = !allowed_hosts.is_empty() || !allowed_origins.is_empty();
     let exposure = UiExposure::for_bind(ui, host, fronted);
-    let (token, token_origin) = resolve_serve_token(secret, token_scope, read_only, exposure)?;
 
     // The webhook secret is read once, here, because two decisions hang on
     // it: the ingress below, and the `--ui --scheduler` refusal.
@@ -817,13 +835,50 @@ fn build_serve_state(
         None
     };
 
-    validate_ui_flags(
-        exposure,
-        token.as_ref(),
-        scheduler,
-        webhook_secret.is_some(),
-        ui_build.has_feature(),
-    )?;
+    let token_file = resolve_token_file(token_file)?;
+    let (auth, token_origin) = match token_file {
+        Some(path) => {
+            refuse_other_ways_in(secret.is_some(), token_scope.is_some() || read_only)?;
+            if scheduler && webhook_secret.is_none() {
+                anyhow::bail!(
+                    "rocky serve --token-file --scheduler refuses to start without \
+                     ROCKY_WEBHOOK_SECRET: without it a loopback bind accepts unsigned webhook \
+                     requests from anyone. Set the variable, or drop --scheduler."
+                );
+            }
+            if ui && !ui_build.has_feature() {
+                anyhow::bail!("{NO_UI_FEATURE}");
+            }
+            // A personal write secret must not cross a path this server cannot
+            // protect. It terminates no TLS, so only a loopback server that no
+            // other name or page reaches may hold a `full` entry.
+            let allow_full = crate::api::is_loopback(host) && !fronted;
+            let file = TokenFile::new(
+                path,
+                project_roots(config_path, models_dir, contracts_dir),
+                allow_full,
+            );
+            let live = file
+                .load_now()
+                .map_err(|e| anyhow::Error::new(e).context("refusing the --token-file"))?
+                .live_count(chrono::Utc::now());
+            if live == 0 {
+                tracing::warn!("the token file holds no live token: every request is refused");
+            }
+            (ServeAuth::Named(file), TokenOrigin::Operator)
+        }
+        None => {
+            let (token, origin) = resolve_serve_token(secret, token_scope, read_only, exposure)?;
+            validate_ui_flags(
+                exposure,
+                token.as_ref(),
+                scheduler,
+                webhook_secret.is_some(),
+                ui_build.has_feature(),
+            )?;
+            (ServeAuth::from(token), origin)
+        }
+    };
     let ui_config = if ui {
         let assets = match ui_build {
             UiBuild::Page(assets) => assets,
@@ -919,7 +974,7 @@ fn build_serve_state(
         models_dir_is_explicit,
         contracts_dir.map(std::path::Path::to_path_buf),
         config_path.map(std::path::Path::to_path_buf),
-        token,
+        auth,
         allowed_origins,
         state_path.map(std::path::Path::to_path_buf),
         webhook,
@@ -928,6 +983,66 @@ fn build_serve_state(
         settings,
     );
     Ok((state, token_origin))
+}
+
+/// `--token-file`, else `ROCKY_SERVE_TOKEN_FILE`. A value that is set but
+/// blank or unreadable is an error: read as "no token file", it would start
+/// the server with fewer checks than the operator asked for.
+fn resolve_token_file(flag: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
+    let path = match flag {
+        Some(path) => Some(path),
+        None => env_var_fail_closed("ROCKY_SERVE_TOKEN_FILE")?.map(std::path::PathBuf::from),
+    };
+    match path {
+        Some(path) if path.to_string_lossy().trim().is_empty() => anyhow::bail!(
+            "--token-file (or ROCKY_SERVE_TOKEN_FILE) is set but blank. Name the file, or unset it."
+        ),
+        path => Ok(path),
+    }
+}
+
+/// With a token file, no shared token and no server-wide scope.
+fn refuse_other_ways_in(secret_given: bool, scope_given: bool) -> Result<()> {
+    if secret_given {
+        anyhow::bail!(
+            "--token-file conflicts with --token (or ROCKY_SERVE_TOKEN): a shared token names \
+             nobody. Give each person an entry in the file, and drop the shared token."
+        );
+    }
+    if scope_given || env_var_fail_closed("ROCKY_SERVE_TOKEN_SCOPE")?.is_some() {
+        anyhow::bail!(
+            "--token-file conflicts with --token-scope, --read-only and ROCKY_SERVE_TOKEN_SCOPE: \
+             each entry in the file has its own `scope`."
+        );
+    }
+    Ok(())
+}
+
+/// The directories a token file must stay out of: the one that holds the
+/// config (both the path given and, for a symlink, where it leads), or the
+/// working directory with no config, and the models and contracts directories.
+fn project_roots(
+    config_path: Option<&Path>,
+    models_dir: &Path,
+    contracts_dir: Option<&Path>,
+) -> Vec<std::path::PathBuf> {
+    let parent = |path: &Path| match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        Some(_) | None => std::path::PathBuf::from("."),
+    };
+    let mut roots = match config_path {
+        Some(config) => {
+            let mut roots = vec![parent(config)];
+            if let Ok(resolved) = std::fs::canonicalize(config) {
+                roots.push(parent(&resolved));
+            }
+            roots
+        }
+        None => vec![std::path::PathBuf::from(".")],
+    };
+    roots.push(models_dir.to_path_buf());
+    roots.extend(contracts_dir.map(Path::to_path_buf));
+    roots
 }
 
 /// The models directory of every transformation pipeline that exists now:
@@ -981,13 +1096,18 @@ pub(crate) fn validate_open_flag(open: bool, ui: bool) -> Result<()> {
 /// `GET /login` answers `Cache-Control: no-store` and `Referrer-Policy:
 /// no-referrer` and redirects, so the token does not stay in the address bar.
 pub(crate) fn ui_address(bind_host: &str, port: u16, token_secret: &str) -> String {
+    let token: String = url::form_urlencoded::byte_serialize(token_secret.as_bytes()).collect();
+    format!("{}?t={token}", login_address(bind_host, port))
+}
+
+/// The sign-in page's address, with no token in it.
+fn login_address(bind_host: &str, port: u16) -> String {
     let shown_host = match bind_host {
         "0.0.0.0" | "::" => "localhost".to_string(),
         host if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
         host => host.to_string(),
     };
-    let token: String = url::form_urlencoded::byte_serialize(token_secret.as_bytes()).collect();
-    format!("http://{shown_host}:{port}/login?t={token}")
+    format!("http://{shown_host}:{port}/login")
 }
 
 /// How `--open` reaches a browser: a seam, so a test can substitute one and
@@ -1058,10 +1178,25 @@ pub(crate) fn ui_announcement(
     ui: bool,
     bind_host: &str,
     port: u16,
-    token: Option<&ServeToken>,
+    auth: &ServeAuth,
     token_origin: TokenOrigin,
 ) -> Option<Announcement> {
-    let token = token.filter(|_| ui)?;
+    if !ui {
+        return None;
+    }
+    let token = match auth {
+        ServeAuth::Open => return None,
+        ServeAuth::Shared(token) => token,
+        // Each person signs in with their own token, so nothing is printed
+        // that could act as one.
+        ServeAuth::Named(_) => {
+            return Some(Announcement {
+                address: login_address(bind_host, port),
+                token_origin,
+                operator_mode: false,
+            });
+        }
+    };
     Some(Announcement {
         address: ui_address(bind_host, port, &token.secret),
         token_origin,
@@ -1149,6 +1284,11 @@ pub(crate) fn announce_when_ready(
     })
 }
 
+/// The refusal of `--ui` in a build without the `ui` feature.
+const NO_UI_FEATURE: &str = "this build of rocky carries no browser UI (built without the `ui` \
+     feature). Release binaries carry it; from source, run `npm ci && npm run build` in \
+     engine/ui and build with `cargo build --features ui`.";
+
 /// The `--ui` rules, checked before anything binds. Each refusal names the
 /// fix. Without `--ui` nothing here applies.
 ///
@@ -1175,11 +1315,7 @@ pub(crate) fn validate_ui_flags(
         return Ok(());
     }
     if !built_with_ui {
-        anyhow::bail!(
-            "this build of rocky carries no browser UI (built without the `ui` feature). \
-             Release binaries carry it; from source, run `npm ci && npm run build` in \
-             engine/ui and build with `cargo build --features ui`."
-        );
+        anyhow::bail!("{NO_UI_FEATURE}");
     }
     let Some(token) = token else {
         anyhow::bail!(
@@ -1195,8 +1331,8 @@ pub(crate) fn validate_ui_flags(
         (TokenScope::Full, UiExposure::Remote) => anyhow::bail!(
             "rocky serve --ui on a non-loopback bind requires a read-only token \
              (`--read-only`, or `--token-scope read-only`): the server is reachable from the \
-             network, and writes from a shared UI need per-person tokens, which Rocky does not \
-             have yet. For job submissions run a second sidecar without --ui, or use the CLI. \
+             network, and writes from a shared UI are not supported yet, with a shared token or \
+             a named one. For job submissions run a second sidecar without --ui, or use the CLI. \
              Operator mode (a UI that can make changes) is for a loopback bind only."
         ),
     }
@@ -1523,7 +1659,7 @@ mod tests {
         // Full scope: operator mode on a local loopback server only.
         assert!(validate_ui_flags(Local, Some(&full), false, false, true).is_ok());
         let err = validate_ui_flags(Fronted, Some(&full), false, false, true).unwrap_err();
-        assert!(err.to_string().contains("per-person tokens"), "{err}");
+        assert!(err.to_string().contains("shared UI are not supported yet"), "{err}");
         let err = validate_ui_flags(Remote, Some(&full), false, false, true).unwrap_err();
         assert!(err.to_string().contains("read-only"), "{err}");
 
@@ -1852,6 +1988,7 @@ mod tests {
             false,
             None,
             UiBuild::NoFeature,
+            None,
         )
         .expect("builds");
 
@@ -1912,6 +2049,7 @@ mod tests {
             false,
             None,
             UiBuild::NoFeature,
+            None,
         )
         .expect("builds");
         let outcome = state.recompile().await;
@@ -1963,6 +2101,7 @@ mod tests {
                 scheduler,
                 None,
                 UiBuild::NoFeature,
+                None,
             )
             .expect("a well-formed serve builds a state");
 
@@ -2033,9 +2172,10 @@ mod tests {
                 false,
                 None,
                 UiBuild::NoFeature,
+                None,
             )
             .expect("a well-formed scope builds a state");
-            let installed = state.auth.as_ref().expect("the token reached the state");
+            let installed = state.auth.shared().expect("the token reached the state");
             assert_eq!(
                 installed.scope, expected,
                 "--token-scope {raw:?} must install {expected:?}"
@@ -2125,17 +2265,18 @@ mod tests {
             ..UiCase::local()
         })
         .expect("a loopback serve with no token builds");
-        assert!(state.auth.is_none());
+        assert!(state.auth.is_open());
         assert_eq!(origin, TokenOrigin::Operator);
         assert!(
-            ui_announcement(false, "127.0.0.1", 8080, state.auth.as_ref(), origin).is_none(),
+            ui_announcement(false, "127.0.0.1", 8080, &state.auth, origin).is_none(),
             "no --ui, nothing to announce"
         );
     }
 
     fn serve_token_env_is_set() -> bool {
         let set = std::env::var_os("ROCKY_SERVE_TOKEN").is_some()
-            || std::env::var_os("ROCKY_SERVE_TOKEN_SCOPE").is_some();
+            || std::env::var_os("ROCKY_SERVE_TOKEN_SCOPE").is_some()
+            || std::env::var_os("ROCKY_SERVE_TOKEN_FILE").is_some();
         if set {
             eprintln!("skipping: a ROCKY_SERVE_TOKEN* variable is set in this environment");
         }
@@ -2210,6 +2351,7 @@ mod tests {
             UiBuild::Page(std::sync::Arc::new(rocky_server::ui::InMemoryAssets(
                 std::collections::BTreeMap::new(),
             ))),
+            None,
         )
     }
 
@@ -2218,7 +2360,7 @@ mod tests {
     fn matrix_outcome(case: UiCase) -> Result<(TokenScope, TokenOrigin), String> {
         match build_ui_matrix_state(case) {
             Ok((state, origin)) => {
-                let token = state.auth.as_ref().expect("--ui always installs a token");
+                let token = state.auth.shared().expect("--ui always installs a token");
                 assert!(state.ui.is_some(), "--ui installs the UI");
                 if origin == TokenOrigin::Generated {
                     assert_eq!(token.secret.len(), 64);
@@ -2286,7 +2428,7 @@ mod tests {
             ..UiCase::local()
         };
         let (state, _) = build_ui_matrix_state(plain_loopback.clone()).unwrap();
-        assert!(state.auth.is_none(), "no token: every route is open");
+        assert!(state.auth.is_open(), "no token: every route is open");
         assert!(state.ui.is_none(), "no --ui");
 
         // The rebinding request: a write, naming the attacker's host.
@@ -2450,7 +2592,7 @@ mod tests {
                 ..base.clone()
             })
             .unwrap_err();
-            assert!(err.contains("per-person tokens"), "{err}");
+            assert!(err.contains("shared UI are not supported yet"), "{err}");
             // fronted, given, full (named or defaulted) -> refused.
             for scope in [None, Some("full")] {
                 let err = matrix_outcome(UiCase {
@@ -2459,7 +2601,7 @@ mod tests {
                     ..base.clone()
                 })
                 .unwrap_err();
-                assert!(err.contains("per-person tokens"), "{err}");
+                assert!(err.contains("shared UI are not supported yet"), "{err}");
             }
             // fronted, given, read-only -> accepted.
             let case = UiCase {
@@ -2552,14 +2694,14 @@ mod tests {
             ..no_ui.clone()
         })
         .expect("a full token, fronted, without --ui builds as before");
-        assert_eq!(state.auth.as_ref().unwrap().scope, TokenScope::Full);
+        assert_eq!(state.auth.shared().unwrap().scope, TokenScope::Full);
         let (state, _) = build_ui_matrix_state(UiCase {
             secret: Some("s3cret"),
             read_only: true,
             ..no_ui.clone()
         })
         .expect("--read-only without --ui is a scope");
-        assert_eq!(state.auth.as_ref().unwrap().scope, TokenScope::ReadOnly);
+        assert_eq!(state.auth.shared().unwrap().scope, TokenScope::ReadOnly);
         let err = build_ui_matrix_state(UiCase {
             read_only: true,
             ..no_ui
@@ -2580,6 +2722,238 @@ mod tests {
         }
     }
 
+    /// A project and, beside it, a token file with one entry per scope given.
+    #[cfg(unix)]
+    struct TokenFileCase {
+        _dir: tempfile::TempDir,
+        config: std::path::PathBuf,
+        models: std::path::PathBuf,
+        file: std::path::PathBuf,
+        host: &'static str,
+        secret: Option<&'static str>,
+        scope: Option<&'static str>,
+        read_only: bool,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+        ui: bool,
+        scheduler: bool,
+    }
+
+    #[cfg(unix)]
+    impl TokenFileCase {
+        fn new(scope: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let models = dir.path().join("project/models");
+            std::fs::create_dir_all(&models).unwrap();
+            let config = dir.path().join("project/rocky.toml");
+            std::fs::write(&config, "").unwrap();
+            let file = dir.path().join("tokens.toml");
+            std::fs::write(&file, Self::entry("alice", scope, '1')).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            Self {
+                _dir: dir,
+                config,
+                models,
+                file,
+                host: "127.0.0.1",
+                secret: None,
+                scope: None,
+                read_only: false,
+                allowed_hosts: Vec::new(),
+                allowed_origins: Vec::new(),
+                ui: false,
+                scheduler: false,
+            }
+        }
+
+        fn entry(name: &str, scope: &str, digit: char) -> String {
+            format!(
+                "[[token]]\ntoken_id = \"{name}\"\nname = \"{name}\"\nclass = \"human\"\n\
+                 scope = \"{scope}\"\ndigest = \"sha256:{}\"\nexpires = \"never\"\n\
+                 revoked = false\n",
+                digit.to_string().repeat(64)
+            )
+        }
+
+        fn build(
+            &self,
+        ) -> Result<(
+            std::sync::Arc<rocky_server::state::ServerState>,
+            TokenOrigin,
+        )> {
+            build_serve_state(
+                &self.models,
+                true,
+                None,
+                Some(&self.config),
+                self.host,
+                self.secret.map(str::to_string),
+                self.scope.map(str::to_string),
+                self.read_only,
+                self.allowed_origins.clone(),
+                self.ui,
+                self.allowed_hosts.clone(),
+                self.scheduler,
+                None,
+                UiBuild::Page(std::sync::Arc::new(rocky_server::ui::InMemoryAssets(
+                    std::collections::BTreeMap::new(),
+                ))),
+                Some(self.file.clone()),
+            )
+        }
+
+        fn refusal(&self) -> String {
+            match self.build() {
+                Ok(_) => panic!("the server must refuse to start"),
+                Err(e) => format!("{e:#}"),
+            }
+        }
+    }
+
+    /// **A token file closes every other way in**, through the function
+    /// `run_serve` calls: no shared token, no server-wide scope, no unsigned
+    /// webhook.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_file_refuses_a_shared_token_a_scope_and_an_unsigned_webhook() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        let case = TokenFileCase::new("full");
+        let (state, origin) = case.build().expect("a token file alone starts");
+        assert!(
+            matches!(state.auth, ServeAuth::Named(_)),
+            "{:?}",
+            state.auth
+        );
+        assert!(!state.auth.is_open(), "loopback needs a token too");
+        assert_eq!(origin, TokenOrigin::Operator, "nothing is generated");
+
+        let case = TokenFileCase {
+            secret: Some("s3cret"),
+            ..TokenFileCase::new("full")
+        };
+        assert!(case.refusal().contains("--token "), "{}", case.refusal());
+        for case in [
+            TokenFileCase {
+                scope: Some("read-only"),
+                ..TokenFileCase::new("full")
+            },
+            TokenFileCase {
+                read_only: true,
+                ..TokenFileCase::new("full")
+            },
+        ] {
+            assert!(case.refusal().contains("own `scope`"), "{}", case.refusal());
+        }
+        if std::env::var_os("ROCKY_WEBHOOK_SECRET").is_none() {
+            let case = TokenFileCase {
+                scheduler: true,
+                ..TokenFileCase::new("full")
+            };
+            assert!(case.refusal().contains("ROCKY_WEBHOOK_SECRET"));
+        }
+    }
+
+    /// A `full` named token starts only a loopback server nothing fronts,
+    /// with or without `--ui`. A `read-only` one starts any.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_named_token_is_refused_on_a_shared_server() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        for ui in [false, true] {
+            let cases = |scope: &str| {
+                [
+                    TokenFileCase {
+                        ui,
+                        host: "0.0.0.0",
+                        ..TokenFileCase::new(scope)
+                    },
+                    TokenFileCase {
+                        ui,
+                        allowed_hosts: vec!["rocky.example.test".to_string()],
+                        ..TokenFileCase::new(scope)
+                    },
+                    TokenFileCase {
+                        ui,
+                        allowed_origins: vec!["https://portal.example.test".to_string()],
+                        ..TokenFileCase::new(scope)
+                    },
+                ]
+            };
+            for case in cases("full") {
+                assert!(case.refusal().contains("scope `full`"), "ui={ui}");
+            }
+            for case in cases("read-only") {
+                let (state, _) = case.build().expect("read-only tokens may be shared");
+                // The rule holds for an edit too, not only at start.
+                let ServeAuth::Named(file) = &state.auth else {
+                    panic!("named");
+                };
+                std::fs::write(&case.file, TokenFileCase::entry("bob", "full", '2')).unwrap();
+                assert!(file.load_now().is_err(), "ui={ui}");
+            }
+            let local = TokenFileCase {
+                ui,
+                ..TokenFileCase::new("full")
+            };
+            assert!(local.build().is_ok(), "ui={ui}");
+        }
+    }
+
+    /// The file may not sit in the project `build_serve_state` was given.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_file_in_the_project_is_refused() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        let outside = TokenFileCase::new("full");
+        for inside in [
+            outside.config.with_file_name("tokens.toml"),
+            outside.models.join("tokens.toml"),
+        ] {
+            std::fs::copy(&outside.file, &inside).unwrap();
+            let case = TokenFileCase {
+                file: inside,
+                config: outside.config.clone(),
+                models: outside.models.clone(),
+                ..TokenFileCase::new("full")
+            };
+            assert!(
+                case.refusal().contains("inside the project"),
+                "{}",
+                case.refusal()
+            );
+        }
+    }
+
+    /// `--ui` with a token file prints the sign-in page, and no token.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_file_ui_announces_the_sign_in_page_without_a_token() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        let case = TokenFileCase {
+            ui: true,
+            ..TokenFileCase::new("full")
+        };
+        let (state, origin) = case.build().unwrap();
+        let announcement =
+            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
+        assert_eq!(announcement.address, "http://127.0.0.1:8080/login");
+        assert!(!announcement.operator_mode);
+    }
+
+    #[test]
+    fn a_blank_token_file_is_refused_not_ignored() {
+        assert!(resolve_token_file(Some("  ".into())).is_err());
+    }
+
     /// **Operator mode announces its link, token included** — through the
     /// state `build_serve_state` installs and the `ui_announcement`
     /// `run_serve` calls. A read-only UI gets the link and no operator note.
@@ -2589,9 +2963,9 @@ mod tests {
             return;
         }
         let (state, origin) = build_ui_matrix_state(UiCase::local()).expect("operator mode");
-        let token = state.auth.as_ref().unwrap();
+        let token = state.auth.shared().unwrap();
         let announcement =
-            ui_announcement(true, "127.0.0.1", 8080, Some(token), origin).expect("announced");
+            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
         assert_eq!(
             announcement.address,
             format!("http://127.0.0.1:8080/login?t={}", token.secret)
@@ -2604,8 +2978,7 @@ mod tests {
             ..UiCase::local()
         })
         .expect("read-only");
-        let announcement =
-            ui_announcement(true, "127.0.0.1", 8080, state.auth.as_ref(), origin).unwrap();
+        let announcement = ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).unwrap();
         assert!(!announcement.operator_mode);
         assert!(announcement.address.contains("/login?t="));
     }
@@ -2630,8 +3003,7 @@ mod tests {
             .expect("a given full token on loopback is operator mode");
             assert_eq!(origin, TokenOrigin::Operator);
             let announcement =
-                ui_announcement(true, "127.0.0.1", 8080, state.auth.as_ref(), origin)
-                    .expect("announced");
+                ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
             assert!(announcement.operator_mode, "{scope:?}");
 
             let ready = rocky_core::schedule::Drain::new();

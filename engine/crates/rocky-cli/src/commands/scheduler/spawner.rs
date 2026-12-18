@@ -113,6 +113,8 @@ impl Spawner for JobsModelSpawner {
             started_at: Some(started),
             finished_at: None,
             principal: Some(SCHEDULER_PRINCIPAL.to_string()),
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             // The SECOND writer of a job record. Without this stamp every
@@ -148,6 +150,8 @@ mod tests {
             started_at: Some("2026-09-12T00:00:00Z".to_string()),
             finished_at: None,
             principal: Some(SCHEDULER_PRINCIPAL.to_string()),
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),

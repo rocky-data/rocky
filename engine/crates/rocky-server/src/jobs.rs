@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::RwLock;
 
-use rocky_core::state::PersistedJob;
+use rocky_core::state::{PersistedJob, PersistedJobActor};
 
 /// The single-mutating-job permit, keyed conceptually by the sidecar's one
 /// resolved state path (one sidecar binds one project config, so a single slot
@@ -122,12 +122,17 @@ pub struct JobCancels {
     slots: Arc<Mutex<HashMap<String, CancelSlot>>>,
 }
 
-/// One cancel request: the signal to send, and where the job's task answers
-/// whether it delivered it.
-pub type CancelMessage = (
-    rocky_core::process::GroupSignal,
-    tokio::sync::oneshot::Sender<bool>,
-);
+/// One cancel request, handed to the job's task.
+#[derive(Debug)]
+pub struct CancelMessage {
+    /// The signal to send.
+    pub signal: rocky_core::process::GroupSignal,
+    /// Who asked, when a named token did. `None` for a shared token, an open
+    /// server, or the server's own shutdown.
+    pub by: Option<PersistedJobActor>,
+    /// Where the task answers whether it delivered the signal.
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
 
 #[derive(Debug)]
 struct CancelSlot {
@@ -136,6 +141,8 @@ struct CancelSlot {
     delivered: u32,
     /// How many of those were a terminate (`SIGTERM`).
     terminates: u32,
+    /// The first named person whose signal the job's task delivered.
+    cancelled_by: Option<PersistedJobActor>,
     /// Shutdown's [`JobCancels::terminate_all`] already sent this job a
     /// terminate, so it does not send another.
     shutdown_sent: bool,
@@ -182,6 +189,7 @@ impl JobCancels {
                     sender,
                     delivered: 0,
                     terminates: 0,
+                    cancelled_by: None,
                     shutdown_sent: false,
                 },
             );
@@ -197,7 +205,7 @@ impl JobCancels {
     /// Ask the job's task to signal its child: a terminate until two have
     /// been delivered, a kill after that. The job's task counts each signal it
     /// delivers through its [`DeliveryRecorder`] (see [`recorder`](Self::recorder)).
-    pub fn request(&self, job_id: &str) -> CancelRequest {
+    pub fn request(&self, job_id: &str, by: Option<PersistedJobActor>) -> CancelRequest {
         let slots = self.slots.lock().expect("job cancels mutex poisoned");
         let Some(slot) = slots.get(job_id) else {
             return CancelRequest::NotRegistered;
@@ -208,7 +216,11 @@ impl JobCancels {
             rocky_core::process::GroupSignal::Kill
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        if slot.sender.send((signal, reply)).is_err() {
+        if slot
+            .sender
+            .send(CancelMessage { signal, by, reply })
+            .is_err()
+        {
             return CancelRequest::Settling;
         }
         CancelRequest::Sent(signal, answer)
@@ -237,6 +249,16 @@ impl JobCancels {
             .map(|slot| slot.terminates)
     }
 
+    /// The first named person whose cancel was delivered to `job_id`, while
+    /// this process runs it.
+    pub fn cancelled_by(&self, job_id: &str) -> Option<PersistedJobActor> {
+        self.slots
+            .lock()
+            .expect("job cancels mutex poisoned")
+            .get(job_id)
+            .and_then(|slot| slot.cancelled_by.clone())
+    }
+
     /// Ask every registered job that has not been signalled yet to
     /// terminate, and return the replies to wait on. `rocky serve` calls this
     /// when it shuts down: each job child leads its own process group, so the
@@ -251,7 +273,11 @@ impl JobCancels {
             let (reply, answer) = tokio::sync::oneshot::channel();
             if slot
                 .sender
-                .send((rocky_core::process::GroupSignal::Terminate, reply))
+                .send(CancelMessage {
+                    signal: rocky_core::process::GroupSignal::Terminate,
+                    by: None,
+                    reply,
+                })
                 .is_ok()
             {
                 // The job's task records the delivery itself.
@@ -280,10 +306,10 @@ pub struct DeliveryRecorder {
 }
 
 impl DeliveryRecorder {
-    /// Record that the task delivered `signal`. After two deliveries, the
+    /// Record that the task delivered `signal`, asked for by `by`. After two deliveries, the
     /// next request escalates to a kill. Does nothing once the job is no
     /// longer registered.
-    pub fn record(&self, signal: rocky_core::process::GroupSignal) {
+    pub fn record(&self, signal: rocky_core::process::GroupSignal, by: Option<PersistedJobActor>) {
         if let Some(slot) = self
             .slots
             .lock()
@@ -293,6 +319,9 @@ impl DeliveryRecorder {
             slot.delivered += 1;
             if signal == rocky_core::process::GroupSignal::Terminate {
                 slot.terminates += 1;
+            }
+            if slot.cancelled_by.is_none() {
+                slot.cancelled_by = by;
             }
         }
     }
@@ -584,6 +613,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             principal: None,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
@@ -908,44 +939,56 @@ mod tests {
     fn cancel_requests_escalate_only_after_a_delivery() {
         use rocky_core::process::GroupSignal;
         let cancels = JobCancels::new();
-        assert!(matches!(cancels.request("j"), CancelRequest::NotRegistered));
+        assert!(matches!(
+            cancels.request("j", None),
+            CancelRequest::NotRegistered
+        ));
 
         let (guard, mut rx) = cancels.register("j");
-        assert_eq!(sent_signal(&cancels.request("j")), GroupSignal::Terminate);
         assert_eq!(
-            sent_signal(&cancels.request("j")),
+            sent_signal(&cancels.request("j", None)),
+            GroupSignal::Terminate
+        );
+        assert_eq!(
+            sent_signal(&cancels.request("j", None)),
             GroupSignal::Terminate,
             "nothing was delivered yet, so no escalation"
         );
         assert_eq!(cancels.terminates("j"), Some(0));
         let recorder = cancels.recorder("j");
-        recorder.record(GroupSignal::Terminate);
+        recorder.record(GroupSignal::Terminate, None);
         assert_eq!(cancels.terminates("j"), Some(1));
         assert_eq!(
-            sent_signal(&cancels.request("j")),
+            sent_signal(&cancels.request("j", None)),
             GroupSignal::Terminate,
             "the second delivery is a terminate too, so the child's cancel hook runs"
         );
-        recorder.record(GroupSignal::Terminate);
+        recorder.record(GroupSignal::Terminate, None);
         assert_eq!(cancels.terminates("j"), Some(2));
-        assert_eq!(sent_signal(&cancels.request("j")), GroupSignal::Kill);
-        recorder.record(GroupSignal::Kill);
+        assert_eq!(sent_signal(&cancels.request("j", None)), GroupSignal::Kill);
+        recorder.record(GroupSignal::Kill, None);
         assert_eq!(
             cancels.terminates("j"),
             Some(2),
             "a kill is delivered but is not a terminate"
         );
         assert_eq!(cancels.terminates("j"), Some(2));
-        let (signal, _reply) = rx.try_recv().unwrap();
+        let CancelMessage { signal, .. } = rx.try_recv().unwrap();
         assert_eq!(signal, GroupSignal::Terminate);
 
         drop(rx);
-        assert!(matches!(cancels.request("j"), CancelRequest::Settling));
+        assert!(matches!(
+            cancels.request("j", None),
+            CancelRequest::Settling
+        ));
         drop(guard);
-        assert!(matches!(cancels.request("j"), CancelRequest::NotRegistered));
+        assert!(matches!(
+            cancels.request("j", None),
+            CancelRequest::NotRegistered
+        ));
         assert!(!cancels.contains("j"));
         assert_eq!(cancels.terminates("j"), None);
-        recorder.record(GroupSignal::Terminate);
+        recorder.record(GroupSignal::Terminate, None);
         assert_eq!(
             cancels.terminates("j"),
             None,
@@ -961,7 +1004,7 @@ mod tests {
         let cancels = JobCancels::new();
         let (_a, mut a) = cancels.register("a");
         let (_b, mut b) = cancels.register("b");
-        cancels.recorder("b").record(GroupSignal::Terminate);
+        cancels.recorder("b").record(GroupSignal::Terminate, None);
         assert_eq!(cancels.terminate_all().len(), 1);
         assert_eq!(
             cancels.terminates("a"),
@@ -969,13 +1012,16 @@ mod tests {
             "shutdown sends; the task records the delivery"
         );
         assert!(cancels.terminate_all().is_empty());
-        assert_eq!(a.try_recv().unwrap().0, GroupSignal::Terminate);
+        assert_eq!(a.try_recv().unwrap().signal, GroupSignal::Terminate);
         assert!(a.try_recv().is_err(), "one terminate, not two");
         assert!(b.try_recv().is_err(), "b was already signalled");
-        cancels.recorder("a").record(GroupSignal::Terminate);
+        cancels.recorder("a").record(GroupSignal::Terminate, None);
         assert_eq!(cancels.terminates("a"), Some(1));
-        assert_eq!(sent_signal(&cancels.request("a")), GroupSignal::Terminate);
-        cancels.recorder("a").record(GroupSignal::Terminate);
-        assert_eq!(sent_signal(&cancels.request("a")), GroupSignal::Kill);
+        assert_eq!(
+            sent_signal(&cancels.request("a", None)),
+            GroupSignal::Terminate
+        );
+        cancels.recorder("a").record(GroupSignal::Terminate, None);
+        assert_eq!(sent_signal(&cancels.request("a", None)), GroupSignal::Kill);
     }
 }

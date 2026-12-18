@@ -184,6 +184,7 @@ fn serve(dir: &Path, root: &Path, shim: &Path) -> (Server, u16) {
             .env_remove("GIT_OPTIONAL_LOCKS")
             .env_remove("ROCKY_SERVE_TOKEN")
             .env_remove("ROCKY_SERVE_TOKEN_SCOPE")
+            .env_remove("ROCKY_SERVE_TOKEN_FILE")
             .args([
                 "--config",
                 root.join("rocky.toml").to_str().unwrap(),

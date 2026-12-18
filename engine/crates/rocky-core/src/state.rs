@@ -5102,6 +5102,14 @@ pub struct PersistedJob {
     /// authorization input under the single-shared-secret auth ceiling).
     #[serde(default)]
     pub principal: Option<String>,
+    /// The person whose named token submitted the job (`--token-file`). The
+    /// server checked it, unlike [`Self::principal`]. Absent for a shared
+    /// token, an open server and the scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<PersistedJobActor>,
+    /// The first person whose named token stopped the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_by: Option<PersistedJobActor>,
     /// Failure detail when `state == "failed"`.
     #[serde(default)]
     pub error: Option<String>,
@@ -5151,6 +5159,15 @@ pub struct PersistedJob {
     /// nothing enforces.
     #[serde(default)]
     pub redaction_version: Option<u32>,
+}
+
+/// Who a checked named token said the caller was.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PersistedJobActor {
+    /// The person, from the token file's `name`.
+    pub name: String,
+    /// Which of the person's tokens was used.
+    pub token_id: String,
 }
 
 /// The redaction rule applied to a job record written by this binary.
@@ -12880,6 +12897,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             principal: None,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: Some(serde_json::json!({ "big": "x".repeat(64) })),
             redaction_version: Some(CURRENT_REDACTION_VERSION),
@@ -22752,6 +22771,8 @@ mod tests {
             started_at: Some("2026-07-07T00:00:01Z".to_string()),
             finished_at: None,
             principal: Some("ci@example.com".to_string()),
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             redaction_version: Some(CURRENT_REDACTION_VERSION),
