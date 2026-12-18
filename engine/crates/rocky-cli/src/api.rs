@@ -5866,6 +5866,7 @@ fn job_subprocess_args(
 /// a long-lived redb write handle for the job's duration. The subprocess
 /// acquires the state flock for the run; the server's own reads/writes stay
 /// brief. The verbatim stdout JSON becomes the embedded `result`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_job_subprocess(
     kind: JobKind,
     config_path: Option<std::path::PathBuf>,
