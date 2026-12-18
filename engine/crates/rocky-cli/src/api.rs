@@ -18146,11 +18146,23 @@ adapter = "db"
     async fn a_login_link_never_signs_in_with_a_named_token() {
         let server = named_server().await;
         let client = no_redirect_client();
-        let url = format!("{}/login?t={}", server.base, named_secret('a'));
-        let resp = client.get(url).send().await.unwrap();
+        // In process, so the secret in the query never crosses a socket.
+        let resp = router(server.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/login?t={}", named_secret('a')))
+                    .header("host", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
         assert!(resp.headers().get("set-cookie").is_none());
-        let page = resp.text().await.unwrap();
+        let page = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
         assert!(!page.contains(&named_secret('a')), "{page}");
 
         let resp = client
