@@ -297,7 +297,8 @@ pub struct ImportResult {
     /// translate.
     pub unit_tests_skipped: usize,
     /// Number of dbt resources the importer does not translate that were
-    /// detected and skipped (snapshots, metrics, semantic models), plus the
+    /// detected and skipped (snapshots, metrics, semantic models, saved
+    /// queries), plus the
     /// exposures and exposure dependencies that could not be carried over to
     /// a consumer. Surfaced so a migration is never silently lossy.
     pub constructs_dropped: usize,
@@ -446,7 +447,7 @@ pub fn import_from_manifest(
 }
 
 /// Emit a structured `DroppedConstruct` warning per non-zero dropped resource
-/// class (snapshots, metrics, semantic models, exposures) and bump
+/// class (snapshots, metrics, semantic models, saved queries) and bump
 /// `constructs_dropped`.
 fn record_dropped_constructs(dropped: &dbt_manifest::DbtDroppedCounts, result: &mut ImportResult) {
     for (construct, count, detail) in [
@@ -464,6 +465,11 @@ fn record_dropped_constructs(dropped: &dbt_manifest::DbtDroppedCounts, result: &
             "semantic_model",
             dropped.semantic_models,
             "MetricFlow semantic models are not imported",
+        ),
+        (
+            "saved_query",
+            dropped.saved_queries,
+            "MetricFlow saved queries (and their exports) are not imported",
         ),
     ] {
         if count == 0 {
@@ -5182,13 +5188,17 @@ WHERE e.id > 0
                 }
             },
             "sources": {},
-            "metrics": { "metric.p.rev": {} }
+            "metrics": { "metric.p.rev": {} },
+            "saved_queries": { "saved_query.p.weekly": {}, "saved_query.p.daily": {} }
         });
         let result = import_from_manifest_json(&manifest);
         assert_eq!(result.imported.len(), 1, "only the model imports");
         // A snapshot is no longer a dropped construct: one it cannot read
         // (here, no config at all) is an import failure with the reason.
-        assert_eq!(result.constructs_dropped, 1, "1 metric");
+        assert_eq!(result.constructs_dropped, 3, "1 metric and 2 saved queries");
+        assert!(result.structured_warnings.iter().any(|w| matches!(w,
+            ImportDbtStructuredWarning::DroppedConstruct { construct, name, .. }
+                if construct == "saved_query" && name == "2 total")));
         assert!(
             result
                 .failed

@@ -58,6 +58,8 @@ pub struct DbtDroppedCounts {
     pub snapshots: usize,
     pub metrics: usize,
     pub semantic_models: usize,
+    /// MetricFlow saved queries, which also carry dbt's exports.
+    pub saved_queries: usize,
 }
 
 /// A dbt exposure: a downstream consumer of models (a dashboard, an
@@ -331,6 +333,8 @@ struct RawManifest {
     metrics: HashMap<String, serde_json::Value>,
     #[serde(default)]
     semantic_models: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    saved_queries: HashMap<String, serde_json::Value>,
     #[serde(default)]
     exposures: HashMap<String, serde_json::Value>,
     #[serde(default)]
@@ -672,6 +676,7 @@ pub fn parse_manifest(path: &Path) -> Result<DbtManifest, String> {
         snapshots: 0,
         metrics: raw.metrics.len(),
         semantic_models: raw.semantic_models.len(),
+        saved_queries: raw.saved_queries.len(),
     };
     let exposures = collect_exposures(&raw.exposures);
 

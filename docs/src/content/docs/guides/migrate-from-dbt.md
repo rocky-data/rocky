@@ -138,7 +138,7 @@ The importer does not translate the items below. It refuses some models and repo
 | Unmapped `materialized` (`dynamic_table`, `seed`) | `full_refresh`, listed in `MIGRATION-NOTES.md`. `materialized_view` maps to Rocky's `materialized_view` strategy. |
 | Profile types not mapped (Postgres, Redshift, others) | A DuckDB stub. Replace the `[adapter]` block ([PostgreSQL](/reference/adapters/postgres/), [Redshift](/reference/adapters/redshift/), [SQL Server](/reference/adapters/sqlserver/)) or pass `--target-adapter <kind>`. |
 | Snapshots | [`type = "snapshot"` models](/reference/model-format/#snapshot), from `{% snapshot %}` blocks or YAML snapshots (dbt 1.9+). See below. |
-| MetricFlow metrics and semantic models | Detected and counted. Each raises a `DroppedConstruct` warning and increments `constructs_dropped`. |
+| MetricFlow metrics, semantic models and saved queries | Detected and counted. Each class raises one `DroppedConstruct` warning and increments `constructs_dropped`. |
 | Exposures | Each becomes a [downstream consumer](/concepts/downstream-consumers/) at `consumers/<name>.toml`, carrying `type`, `owner`, `url` and `description`. A consumer keeps a dependency only when it names an imported model. A lossy exposure raises `DroppedConstruct`. `consumers_imported` counts the files. |
 | Model contracts (`contract: {enforced: true}`) | `<model>.contract.toml`. Each declared column becomes a `[[columns]]` entry and is listed in `[rules] required`. See [Column-level contracts](#column-level-contracts). |
 
