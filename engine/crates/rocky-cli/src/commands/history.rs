@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rocky_core::state::{RunRecord, SessionSource, StateStore};
 
 use crate::output::{
-    HistoryOutput, ModelExecutionRecord, ModelHistoryOutput, RecipeExecutionRecord,
+    HistoryOutput, JobActor, ModelExecutionRecord, ModelHistoryOutput, RecipeExecutionRecord,
     RecipeHistoryOutput, RecipeIdentityView, RollingDimension, RollingStats, RunHistoryRecord,
     RunModelRecord, UnrecordedRunEvidence, UnrecordedRunRecord, print_json,
 };
@@ -98,6 +98,10 @@ fn record_to_history(run: &RunRecord, audit: bool) -> RunHistoryRecord {
             })
             .collect(),
         triggering_identity,
+        actor: run.actor.as_ref().filter(|_| audit).map(|actor| JobActor {
+            name: actor.id.to_string(),
+            token_id: actor.token_id.clone().unwrap_or_default(),
+        }),
         session_source,
         git_commit,
         git_branch,
@@ -832,6 +836,7 @@ mod tests {
 
     fn sample_record() -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-abc-001".to_string(),
             started_at: Utc::now(),
@@ -1075,6 +1080,7 @@ mod tests {
 
     fn run_with(run_id: &str, execs: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),

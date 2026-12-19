@@ -272,12 +272,19 @@
               "type": "null"
             }
           ],
-          "description": "Where the id came from (`flag`, `env`, `mcp_profile`, `default`). `null` when the id is unrecorded."
+          "description": "Where the id came from (`flag`, `env`, `mcp_profile`, `default`, `serve_token`). `null` when the id is unrecorded."
         },
         "principal_id_verified": {
           "default": false,
-          "description": "Whether anything verified the id. Always `false` today: ids are self-asserted until signed approvals exist. Defaulted, so a consumer reading an older binary's output sees `false`.",
+          "description": "Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same row. Defaulted, so a consumer reading an older binary's output sees `false`.",
           "type": "boolean"
+        },
+        "principal_token_id": {
+          "description": "Which of the person's named tokens was used. Present only when the source is `serve_token`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reason": {
           "description": "Human-readable explanation of how the effect was reached. A resolved `${VAR}` value prints as `${NAME}` (#1919).",
@@ -612,7 +619,7 @@
       ]
     },
     "PrincipalIdSource": {
-      "description": "Where a [`PrincipalId`] came from.\n\nP1 knows four sources, and every one is self-asserted. RV4-P2 adds signed sources (a local key, CI OIDC). C2 adds `serve_token` for the HTTP API. A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.",
+      "description": "Where a [`PrincipalId`] came from.\n\n`flag`, `env`, `mcp_profile` and `default` are self-asserted. `serve_token` is what `rocky serve` read from a checked named token; a process on the server's host can write the same row, so no gate may read it (`docs/adr/ADR-IDENTITY-WRITES.md`). RV4-P2 adds signed sources (a local key, CI OIDC). A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.",
       "oneOf": [
         {
           "description": "The global `--principal-id` flag.",
@@ -639,6 +646,13 @@
           "description": "Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].",
           "enum": [
             "default"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "`rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.",
+          "enum": [
+            "serve_token"
           ],
           "type": "string"
         }

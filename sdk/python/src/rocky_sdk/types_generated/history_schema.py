@@ -8,6 +8,23 @@ from enum import StrEnum
 from pydantic import AwareDatetime, BaseModel, conint
 
 
+class JobActor(BaseModel):
+    """
+    The person a checked named token stands for (`rocky serve --token-file`).
+
+    It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+    """
+
+    name: str
+    """
+    The person: the entry's `name` in the token file.
+    """
+    token_id: str
+    """
+    Which of that person's tokens was used.
+    """
+
+
 class RecipeIdentityView(BaseModel):
     """
     The recipe-identity triple surfaced on a model record — the answer to "what exact program, over what inputs, in what environment produced this?".
@@ -188,6 +205,10 @@ class RunHistoryRecord(BaseModel):
     The governance audit fields (`triggering_identity`, `session_source`, `git_commit`, `git_branch`, `idempotency_key`, `target_catalog`, `hostname`, `rocky_version`) are only populated in the `rocky history --audit` shape; the default shape continues to emit just the existing 7 fields. The `#[serde(skip_serializing_if = "…")]` attributes keep the default payload byte-identical to schema v5 unless `--audit` flips the fields on.
     """
 
+    actor: JobActor | None = None
+    """
+    The person whose named token started this run through `rocky serve --token-file`. Absent for any other run.
+    """
     duration_ms: conint(ge=0)
     """
     Duration in milliseconds (`finished_at - started_at`).

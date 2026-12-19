@@ -4033,6 +4033,10 @@ pub struct RunHistoryRecord {
     /// discernible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub triggering_identity: Option<String>,
+    /// The person whose named token started this run through `rocky serve
+    /// --token-file`. Absent for any other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<JobActor>,
     /// Session origin — `"cli"`, `"dagster"`, `"lsp"`, or `"http_api"`.
     /// Emitted as the lowercase variant string so JSON consumers can
     /// match on it without knowing the Rust enum shape.
@@ -7071,6 +7075,7 @@ column = "id"
 #[derive(Debug, Clone)]
 pub struct RunRecordAudit {
     pub triggering_identity: Option<String>,
+    pub actor: Option<rocky_core::config::PrincipalRef>,
     pub session_source: rocky_core::state::SessionSource,
     pub git_commit: Option<String>,
     pub git_branch: Option<String>,
@@ -7094,6 +7099,7 @@ impl RunRecordAudit {
     pub fn test_sentinels() -> Self {
         Self {
             triggering_identity: None,
+            actor: None,
             session_source: rocky_core::state::SessionSource::Cli,
             git_commit: None,
             git_branch: None,
@@ -7640,6 +7646,7 @@ impl RunOutput {
             trigger,
             config_hash,
             triggering_identity: audit.triggering_identity,
+            actor: audit.actor,
             session_source: audit.session_source,
             git_commit: audit.git_commit,
             git_branch: audit.git_branch,
@@ -12057,12 +12064,17 @@ pub struct AuditDecisionEntry {
     /// unrecorded: the row was written before ids existed. `unnamed` means
     /// nobody named the actor.
     pub principal_id: Option<String>,
-    /// Where the id came from (`flag`, `env`, `mcp_profile`, `default`).
-    /// `null` when the id is unrecorded.
+    /// Where the id came from (`flag`, `env`, `mcp_profile`, `default`,
+    /// `serve_token`). `null` when the id is unrecorded.
     pub principal_id_source: Option<rocky_core::config::PrincipalIdSource>,
-    /// Whether anything verified the id. Always `false` today: ids are
-    /// self-asserted until signed approvals exist. Defaulted, so a consumer
-    /// reading an older binary's output sees `false`.
+    /// Which of the person's named tokens was used. Present only when the
+    /// source is `serve_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_token_id: Option<String>,
+    /// Whether there is proof of the id that a gate may rely on. Always
+    /// `false` until signed approvals exist, for `serve_token` too: the server
+    /// checked a token, but a process on its host can write the same row.
+    /// Defaulted, so a consumer reading an older binary's output sees `false`.
     #[serde(default)]
     pub principal_id_verified: bool,
     /// What kind of event the row records. Only `evaluation` carries a policy

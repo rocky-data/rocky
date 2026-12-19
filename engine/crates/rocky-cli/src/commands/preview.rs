@@ -3801,6 +3801,7 @@ mod tests {
     ) -> RunRecord {
         let now = chrono::Utc::now();
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: now,

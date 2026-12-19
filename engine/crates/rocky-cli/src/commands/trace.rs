@@ -301,6 +301,7 @@ mod tests {
             .max()
             .unwrap_or(run_start);
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-trace-test".to_string(),
             started_at: run_start,

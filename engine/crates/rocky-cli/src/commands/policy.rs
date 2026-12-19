@@ -1658,6 +1658,7 @@ expect = \"deny\"
             None,
             false,
             &rocky_core::config::PrincipalRef {
+                token_id: None,
                 id: rocky_core::config::PrincipalId::parse_asserted("ops-1").unwrap(),
                 source: rocky_core::config::PrincipalIdSource::Flag,
             },

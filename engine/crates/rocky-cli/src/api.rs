@@ -4968,7 +4968,7 @@ async fn submit_job(
     let state_path = state_path_for(&state);
     let config_path = state.config_path.clone();
     let dirs = JobProjectDirs::of(&state);
-    let caller_class = caller.map(|caller| caller.class);
+    let job_caller = caller.cloned();
 
     // Register + persist the `running` record BEFORE spawning the subprocess and
     // BEFORE returning 202, so a crash immediately after submission still reports
@@ -5011,7 +5011,7 @@ async fn submit_job(
             dirs,
             state_path.clone(),
             request,
-            caller_class,
+            job_caller,
             cancel_rx,
             recorder,
         )
@@ -5873,7 +5873,7 @@ async fn execute_job_subprocess(
     dirs: JobProjectDirs,
     state_path: std::path::PathBuf,
     request: JobRequest,
-    caller_class: Option<PolicyPrincipal>,
+    caller: Option<Caller>,
     cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     recorder: DeliveryRecorder,
 ) -> (JobState, Option<serde_json::Value>, Option<String>) {
@@ -5895,10 +5895,20 @@ async fn execute_job_subprocess(
         &dirs,
         &state_path,
         &request,
-        caller_class,
+        caller.as_ref(),
     );
+    let stdin = match job_stdin(caller.as_ref()) {
+        Ok(stdin) => stdin,
+        Err(e) => {
+            return (
+                JobState::Failed,
+                None,
+                Some(format!("could not hand the caller to the job: {e}")),
+            );
+        }
+    };
 
-    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal, by| {
+    let output = match run_job_child(cmd, stdin, cancel, FORCED_EXIT_KILL_AFTER, |signal, by| {
         recorder.record(signal, by)
     })
     .await
@@ -6031,11 +6041,12 @@ struct JobChildOutput {
 /// That keeps a child that ignores the terminate (or never reaches its
 /// settle step) from running on, without skipping the cancel hook.
 ///
-/// stdin is closed and stdout and stderr are read to the end in parallel with
+/// `stdin` is empty, or holds the caller ([`job_stdin`]). stdout and stderr are read to the end in parallel with
 /// the wait, as `Command::output` did, so a child that writes more than a pipe
 /// buffer never blocks.
 async fn run_job_child(
     mut cmd: tokio::process::Command,
+    stdin: std::process::Stdio,
     mut cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     kill_after: std::time::Duration,
     on_delivered: impl Fn(GroupSignal, Option<rocky_core::state::PersistedJobActor>) + Send,
@@ -6043,7 +6054,7 @@ async fn run_job_child(
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    cmd.stdin(Stdio::null())
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -6573,6 +6584,33 @@ const HTTP_API_SESSION_SOURCE: &str = "http_api";
 /// Git's switch that stops it fetching a missing object from a promisor remote.
 const DIFF_NO_LAZY_FETCH_ENV: &str = "GIT_NO_LAZY_FETCH";
 
+/// The stdin of a job child: the holder of the named token that submitted the
+/// job, as the one line [`rocky_core::serve_caller`] reads, or nothing.
+///
+/// The line is written, and the pipe's writing end closed, before the child
+/// exists. It always fits the pipe's buffer. So the child never waits for it,
+/// and a child that dies early never breaks a write here: this process dies on
+/// `SIGPIPE`.
+fn job_stdin(caller: Option<&Caller>) -> Result<std::process::Stdio, JobStdinError> {
+    use std::io::Write as _;
+    let Some(caller) = caller else {
+        return Ok(std::process::Stdio::null());
+    };
+    let line = rocky_core::serve_caller::encode(&caller.name, &caller.token_id)?;
+    let (reader, mut writer) = std::io::pipe()?;
+    writer.write_all(&line)?;
+    Ok(reader.into())
+}
+
+/// Why [`job_stdin`] could not hand the caller over.
+#[derive(Debug, thiserror::Error)]
+enum JobStdinError {
+    #[error(transparent)]
+    Caller(#[from] rocky_core::serve_caller::ServeCallerError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
 fn job_subprocess_command(
     exe: std::path::PathBuf,
     kind: JobKind,
@@ -6580,8 +6618,8 @@ fn job_subprocess_command(
     dirs: &JobProjectDirs,
     state_path: &std::path::Path,
     request: &JobRequest,
-    // The class of the named token that submitted the job, if one did.
-    caller_class: Option<PolicyPrincipal>,
+    // The holder of the named token that submitted the job, if one did.
+    caller: Option<&Caller>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(exe);
     rocky_core::process::strip_dagster_pipes_env(cmd.as_std_mut());
@@ -6612,10 +6650,14 @@ fn job_subprocess_command(
     }
     // The server's own `ROCKY_PRINCIPAL_ID` names whoever started
     // `rocky serve`, not the caller of this request, so no job child inherits
-    // it. Rows the child writes then read `unnamed`, which is true, until
-    // named tokens can name the caller. Scheduled and webhook runs are not
-    // HTTP jobs and still inherit it (`rocky_core::schedule::spawn`).
+    // it. The holder of a named token is handed over on stdin instead
+    // (`job_stdin`); with no named token, the rows read `unnamed`, which is
+    // true. Scheduled and webhook runs are not HTTP jobs and still inherit the
+    // variable (`rocky_core::schedule::spawn`).
     cmd.env_remove("ROCKY_PRINCIPAL_ID");
+    if caller.is_some() {
+        cmd.arg(rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG);
+    }
     // `ROCKY_PRINCIPAL` is the class that policy evaluates, so removing it
     // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
@@ -6624,7 +6666,7 @@ fn job_subprocess_command(
     // The stricter of the token's class and the server's. An `agent` token
     // makes the job an agent's. A `human` token changes nothing: it must not
     // lift a server started with `ROCKY_PRINCIPAL=agent` to human.
-    match caller_class {
+    match caller.map(|caller| caller.class) {
         Some(PolicyPrincipal::Agent) => {
             cmd.env("ROCKY_PRINCIPAL", "agent");
         }
@@ -9963,6 +10005,7 @@ mod tests {
         let store = StateStore::open(&state_path).expect("store");
         store
             .record_run(&RunRecord {
+                actor: None,
                 model_decisions: Vec::new(),
                 run_id: "run-orders-1".to_string(),
                 started_at: started,
@@ -10488,6 +10531,7 @@ mod tests {
             verify_after: Vec::new(),
             auto_apply: None,
             principal_ref: who.map(|id| PrincipalRef {
+                token_id: None,
                 id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
                 source: PrincipalIdSource::Flag,
             }),
@@ -18211,11 +18255,63 @@ adapter = "db"
         assert_eq!(job["cancelled_by"]["name"], "bot", "{job}");
     }
 
+    /// The holder of a named token travels on stdin only. The command line has
+    /// the flag that says so and not the name, and neither does a variable, so
+    /// a process the job starts inherits neither.
+    #[test]
+    fn the_caller_travels_on_stdin_and_nowhere_else() {
+        use std::io::Read as _;
+        let caller = Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted("alice").unwrap(),
+            token_id: "alice-1".to_string(),
+            class: PolicyPrincipal::Human,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
+        let command = |caller| {
+            job_subprocess_command(
+                PathBuf::from("rocky"),
+                JobKind::Approve,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+                caller,
+            )
+        };
+        let flag = rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG;
+        let named = command(Some(&caller));
+        assert_eq!(named.as_std().get_args().next(), Some(flag.as_ref()));
+        assert!(!format!("{:?}", named.as_std()).contains("alice"));
+        assert!(!command(None).as_std().get_args().any(|arg| arg == flag));
+
+        // What a child would read: the one line, then the end.
+        let mut child = std::process::Command::new("cat")
+            .stdin(job_stdin(Some(&caller)).unwrap())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut line)
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(line, "{\"name\":\"alice\",\"token_id\":\"alice-1\"}\n");
+    }
+
     /// A job child's class is the stricter of the token's and the server's:
     /// an `agent` token sets it, and a `human` one leaves the server's alone.
     #[test]
     fn an_agent_token_makes_its_job_an_agents() {
-        let class_of = |kind, caller_class| {
+        let caller = |class| Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted("alice").unwrap(),
+            token_id: "alice-1".to_string(),
+            class,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
+        let class_of = |kind, class| {
             let command = job_subprocess_command(
                 PathBuf::from("rocky"),
                 kind,
@@ -18223,7 +18319,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("state.redb"),
                 &JobRequest::default(),
-                caller_class,
+                Some(&caller(class)),
             );
             command
                 .as_std()
@@ -18238,16 +18334,12 @@ adapter = "db"
             JobKind::Promote,
         ] {
             assert_eq!(
-                class_of(kind, Some(PolicyPrincipal::Agent)),
+                class_of(kind, PolicyPrincipal::Agent),
                 Some(Some("agent".into())),
                 "{kind:?}"
             );
             // `None` is "inherited from the server".
-            assert_eq!(
-                class_of(kind, Some(PolicyPrincipal::Human)),
-                None,
-                "{kind:?}"
-            );
+            assert_eq!(class_of(kind, PolicyPrincipal::Human), None, "{kind:?}");
         }
     }
 
@@ -18518,7 +18610,13 @@ adapter = "db"
         tx.send(message).unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}),
+            run_job_child(
+                cmd,
+                std::process::Stdio::null(),
+                rx,
+                FORCED_EXIT_KILL_AFTER,
+                |_, _| {},
+            ),
         )
         .await
         .expect("the cancelled child must exit long before `sleep 30` would")
@@ -18549,9 +18647,13 @@ adapter = "db"
         tx.send(message).unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal, by| {
-                recorder.record(signal, by)
-            }),
+            run_job_child(
+                cmd,
+                std::process::Stdio::null(),
+                rx,
+                FORCED_EXIT_KILL_AFTER,
+                |signal, by| recorder.record(signal, by),
+            ),
         )
         .await
         .expect("the cancelled child must exit")
@@ -18569,7 +18671,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("trap '' INT; sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Terminate);
         tx.send(message).unwrap();
@@ -18593,7 +18701,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         // Let the shell start its background sleep before the kill lands.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Kill);
@@ -18619,7 +18733,13 @@ adapter = "db"
         cmd.arg("-c").arg("trap '' TERM; sleep 30");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let kill_after = std::time::Duration::from_millis(300);
-        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_, _| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            kill_after,
+            |_, _| {},
+        ));
         // Let the shell install its trap before the first terminate lands.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -18655,7 +18775,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 3 & exit 0");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_, _| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !run.is_finished(),

@@ -92,7 +92,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rocky_core::config::{PolicyCapability, PolicyPrincipal};
+use rocky_core::config::{PolicyCapability, PolicyPrincipal, PrincipalRef};
 use serde::{Deserialize, Serialize};
 
 /// The kind of plan — used to guard cross-apply mismatches.
@@ -286,6 +286,18 @@ pub struct PersistedPlan {
     /// by kind via [`PersistedPlan::resolved_principal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<PolicyPrincipal>,
+    /// The person whose `rocky serve` named token made this plan.
+    ///
+    /// A claim, like [`Self::principal`]: it rides outside the `plan_id` digest
+    /// and no gate reads it. Writing the same plan again replaces the file, so
+    /// it names the last writer. `None` for a plan made in any other way and
+    /// for an older one; a value this binary cannot read is `None` too.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "rocky_core::state::deserialize_principal_ref_lenient"
+    )]
+    pub author: Option<PrincipalRef>,
     /// Raw plan body, opaque to plan_store. For `format_version = 2`
     /// (compact/archive) this is the typed-IR shape
     /// ([`rocky_ir::CompactPlanIr`] / [`rocky_ir::ArchivePlanIr`]). For
@@ -857,6 +869,7 @@ fn write_plan_inner<T: Serialize>(
         created_at: Utc::now(),
         format_version,
         principal: Some(principal),
+        author: rocky_core::serve_caller::current().cloned(),
         payload: payload_value,
     };
 
@@ -1495,6 +1508,7 @@ mod tests {
     #[test]
     fn unstamped_gc_plan_resolves_to_agent() {
         let plan = PersistedPlan {
+            author: None,
             plan_id: "x".to_string(),
             kind: PlanKind::Gc,
             created_at: Utc::now(),
@@ -1543,6 +1557,7 @@ mod tests {
     fn enforcement_principal_uses_runtime_and_kind_not_the_stored_field() {
         fn plan(kind: PlanKind, stored: Option<PolicyPrincipal>) -> PersistedPlan {
             PersistedPlan {
+                author: None,
                 plan_id: "x".to_string(),
                 kind,
                 created_at: Utc::now(),
@@ -1637,6 +1652,34 @@ mod tests {
             agent_id, human_id,
             "principal is advisory, outside the digest — same payload ⇒ same id"
         );
+        Ok(())
+    }
+
+    /// The author rides outside the digest too: a plan that names one still
+    /// reads, a plan that names nobody has no such field, and a value this
+    /// binary cannot read is no author, not an unreadable plan.
+    #[test]
+    fn author_is_outside_the_plan_id_digest() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = write_plan(
+            dir.path(),
+            PlanKind::Run,
+            &serde_json::json!({"models": []}),
+        )?;
+        let path = dir.path().join(format!(".rocky/plans/{id}.json"));
+        let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(stored.get("author").is_none(), "{stored}");
+        for (source, read) in [("serve_token", Some("alice")), ("from_the_future", None)] {
+            stored["author"] =
+                serde_json::json!({"id": "alice", "source": source, "token_id": "alice-1"});
+            std::fs::write(&path, serde_json::to_vec(&stored)?)?;
+            let plan = read_plan(dir.path(), &id)?;
+            assert_eq!(
+                plan.author.as_ref().map(|a| a.id.as_str()),
+                read,
+                "{source}"
+            );
+        }
         Ok(())
     }
 

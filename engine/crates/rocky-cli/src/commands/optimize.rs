@@ -474,6 +474,7 @@ mod tests {
 
     fn run_with(run_id: &str, execs: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),

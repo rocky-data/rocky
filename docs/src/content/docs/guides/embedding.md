@@ -214,7 +214,7 @@ A plan it cannot read goes on to the child, which fails on it. `/jobs/apply` and
 
 **Spec digests.** A plan bound to a data product needs `expect_spec_digest`, passed as `rocky apply --expect-spec-digest <digest>`. The engine's refusals are plain errors, not coded ones. The digest must come from the caller's own record of the approved spec (`approval.spec_digest` in `rocky product status`), never from the plan. The server answers `400 bad_request` before it takes the lock if the value is empty, holds a space or control character, starts with `-`, or is over 200 characters. `/jobs/product_approve` passes the digest as `--expect-digest`. Its `name` is an ASCII letter or `_`, then letters, digits or `_`. The job approves the working spec only if its digest is exactly that value. Otherwise it fails with `approval-digest-mismatch` and writes nothing.
 
-**Approver identity.** An approval records the approver as `<server git email> (http_api)`: the channel, not the person. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. The ledger row records an `unnamed` human: the approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
+**Approver identity.** An approval records the approver as `<server git email> (http_api)`: the channel, not the person. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. With a [named token](#named-tokens), the ledger row names its holder. Without one, it records an `unnamed` human: the approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
 
 `POST /api/v1/jobs/{id}/cancel` stops a job this server process started. It takes no body. The first request sends the job's process group `SIGTERM` and answers `202 {"job_id": ..., "signal": "terminate", "terminates_delivered": 1}`. `terminates_delivered` is the server's own count of SIGTERMs delivered to the job, this one included. A run of a replication pipeline handles it like Ctrl-C: it finishes the copies in flight, saves their state and exits. Other jobs stop at once. The second request sends `SIGTERM` again and also answers `"signal": "terminate"`. A run takes it as a forced exit: it cancels the warehouse statements it still waits on, then exits. If the job is still running 15 seconds later, the server sends `SIGKILL`. A third request sends `SIGKILL` at once and answers `"signal": "kill"`. On Windows every request kills the job. The route answers `202` only after the signal reached the job. The job then ends `cancelled`, or `succeeded` if it still exits 0. It keeps the mutation lane until its subprocess has exited. Errors:
 
@@ -325,9 +325,17 @@ The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex di
 
 **Class.** `agent` makes every job from that token run with `ROCKY_PRINCIPAL=agent`, so your agent `[policy]` rules apply. It cannot approve: `/jobs/approve` and `/jobs/product_approve` answer `403 agent_token_cannot_approve`. A `human` token does not change a server started with `ROCKY_PRINCIPAL=agent`.
 
-**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. Decision rows, approvals and run records do not have the name yet. They still read `unnamed` or the server's git user.
+**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. The rows the job writes name the person too:
 
-**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can write the state store can write the same name.
+| Record | Where the name is |
+|---|---|
+| Policy decision, approval, freeze | `rocky audit`: `principal_id`, with `principal_id_source: "serve_token"` and `principal_token_id` |
+| Run | `rocky history --audit`: `actor` |
+| Plan, product approval | Stored with the record. No command shows it yet |
+
+The review marker and a product approval's `approver` still hold the server's git user. Scheduled and webhook runs never carry a token holder's name.
+
+**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` stays `false`.
 
 ### The webhook route and TLS
 
@@ -354,7 +362,7 @@ The server does not terminate TLS. For TLS, rate limiting, single sign-on or a p
 
 **Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request, with one exception: a [named token](#named-tokens) of class `agent` sets `ROCKY_PRINCIPAL=agent`. The `X-Rocky-Principal` header does not set the principal the policy plane evaluates.
 
-**Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. Decision rows that a job writes read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
+**Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. With a [named token](#named-tokens), the decision rows that a job writes name its holder. Without one, they read `unnamed`. A hook the job starts does not get the holder's name: rows it writes with its own `rocky` command read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
 
 So if agent-scoped `[policy]` rules gate `run` and `apply` in your setup, set `ROCKY_PRINCIPAL=agent` in the sidecar's environment when you launch it. The approve job is the exception: it drops the variable. Without that variable, jobs run as the default `human` principal and the agent-scoped rules never fire, whatever the header says. Run one sidecar per principal class if you need both: one with `ROCKY_PRINCIPAL=agent` for agent traffic, and a separate one for human-driven automation.
 

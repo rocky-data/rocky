@@ -178,6 +178,15 @@ struct Cli {
     #[arg(long = "principal-id", global = true, value_name = "ID")]
     principal_id: Option<String>,
 
+    /// Read who is acting from stdin. `rocky serve` starts a job with it; see
+    /// `rocky_core::serve_caller`.
+    #[arg(
+        long = "caller-from-stdin",
+        hide = true,
+        conflicts_with = "principal_id"
+    )]
+    caller_from_stdin: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -185,7 +194,11 @@ struct Cli {
 /// Resolve who is acting, for the `principal_ref` every decision row carries
 /// (RV4-P1).
 ///
-/// Precedence: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
+/// The person `rocky serve` handed to this process wins ([`adopt_serve_caller`]
+/// refuses to have another name beside it). That is the only way to the source
+/// `serve_token`.
+///
+/// Otherwise the precedence is: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
 /// `mcp-<profile>` when `mcp_profile` is set (only `rocky mcp` passes it),
 /// then `unnamed`. An invalid flag or env value is a hard error, the same
 /// fail-closed rule as `ROCKY_PRINCIPAL`. A `ROCKY_PRINCIPAL_ID` that is not
@@ -198,6 +211,9 @@ fn resolve_cli_principal_id(
     flag: Option<&str>,
     mcp_profile: Option<&str>,
 ) -> Result<rocky_core::config::PrincipalRef> {
+    if let Some(caller) = rocky_core::serve_caller::current() {
+        return Ok(caller.clone());
+    }
     let env = match std::env::var("ROCKY_PRINCIPAL_ID") {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -3764,6 +3780,29 @@ fn reset_sigpipe() {
     // that Rust surfaces as `ErrorKind::BrokenPipe` without aborting.
 }
 
+/// Take the caller that `rocky serve` wrote to this job's stdin, then point
+/// stdin at `/dev/null`, so nothing this process starts gets the channel.
+fn adopt_serve_caller() -> Result<()> {
+    if std::env::var_os("ROCKY_PRINCIPAL_ID").is_some() {
+        anyhow::bail!(
+            "{} cannot be used with ROCKY_PRINCIPAL_ID: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
+    rocky_core::serve_caller::adopt(std::io::stdin().lock())?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let null = std::fs::File::open("/dev/null").context("failed to open /dev/null")?;
+        // SAFETY: both descriptors are open, and no other thread exists yet, so
+        // nothing else is using stdin. `dup2` clears close-on-exec on the copy.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("failed to close the job's stdin");
+        }
+    }
+    Ok(())
+}
+
 /// Synchronous entry point. Parses the CLI first so clap can handle
 /// `--version` / `--help` / `--completions` via its own short-circuit
 /// (it calls `process::exit(0)` before we ever reach here) without
@@ -4081,6 +4120,10 @@ fn main() -> Result<()> {
     reset_sigpipe();
 
     let cli = parse_cli();
+    // Before anything here can start a process or a thread.
+    if cli.caller_from_stdin {
+        adopt_serve_caller()?;
+    }
     // A Pipes writer must receive EPIPE as a Rust error. With SIG_DFL,
     // Dagster closing its stream would kill this process before the run
     // releases its idempotency claim. Keep the ordinary CLI pipe behavior
