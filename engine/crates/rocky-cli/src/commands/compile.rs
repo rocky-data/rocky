@@ -908,6 +908,7 @@ pub fn apply_model_target_gates(
 /// new in-memory DuckDB. A macro in a DuckDB adapter's database file does
 /// not exist there, so the file is not read and a call to such a macro is
 /// still refused at compile time ([`DatabaseMacros::Ignore`]).
+#[cfg(feature = "duckdb")]
 pub fn apply_authored_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,
@@ -930,6 +931,7 @@ pub fn apply_authored_model_target_gates(
 /// executes: E054 (SQL Server lifts every CTE to the head of the statement).
 /// Run it after ephemeral upstreams are inlined, on the statement
 /// `rocky run` sends, so a CTE that only inlining adds is found too.
+#[cfg(feature = "duckdb")]
 pub fn apply_inlined_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,
@@ -1144,6 +1146,7 @@ enum DatabaseMacros<'a> {
     /// The command runs the models itself in a new in-memory DuckDB
     /// (`rocky ci`, `rocky test`), where a macro in the file does not
     /// exist: do not read the file, so such a call is still refused.
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
     Ignore,
 }
 

@@ -326,6 +326,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      # `--all-features` above never compiles the `cfg(not(feature = "duckdb"))`
+      # side, so an ungated DuckDB-only item passes every other job (#2841).
+      # Library targets only: these crates' tests need DuckDB.
+      - name: Clippy without DuckDB
+        run: cargo clippy -p rocky-cli -p rocky-fulfill --no-default-features -- -D warnings
 
   fmt:
     name: Format
