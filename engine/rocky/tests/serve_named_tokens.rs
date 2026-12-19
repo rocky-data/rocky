@@ -365,6 +365,24 @@ fn an_approval_row_names_the_person_and_the_marker_names_the_row() {
         assert_eq!(written["decision_ref"], decision_ref, "{written}");
         assert_eq!(written["approver"]["email"], "operator@example.com");
         refs.push(decision_ref);
+        // The status names the person of this approval, over HTTP and in the
+        // terminal, and keeps the server's git identity apart.
+        let (code, body) = server.http(
+            ALICE,
+            "GET",
+            &format!("/api/v1/review/{plan_id}/status"),
+            "",
+        );
+        assert!(code.contains("200"), "{code}: {body}");
+        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let person = if secret == CAROL { "carol" } else { "alice" };
+        assert_eq!(
+            status["approved_by"],
+            serde_json::json!({ "id": person, "source": "serve_token", "verified": false }),
+            "{status}"
+        );
+        assert_eq!(status["approver"]["email"], "operator@example.com");
+        assert_eq!(project.json(&["review", &plan_id, "--status"]), status);
     }
     drop(server);
     refs.dedup();
@@ -479,11 +497,16 @@ fn a_freeze_a_plan_and_a_product_approval_name_the_person() {
         r#"{{"name":"revenue","expect_spec_digest":"sha256:{}"}}"#,
         digest(spec)
     );
-    done(CAROL, "product_approve", &approve);
+    let carol = serde_json::json!({ "id": "carol", "source": "serve_token", "verified": false });
+    let first = done(CAROL, "product_approve", &approve);
+    assert_eq!(first["result"]["approved_by"], carol, "{first}");
     // Approving the same spec again writes nothing, so Carol stays on it.
     let again = done(ALICE, "product_approve", &approve);
     assert_eq!(again["result"]["already_approved"], true, "{again}");
+    assert_eq!(again["result"]["approved_by"], carol, "{again}");
     drop(server);
+    let status = project.json(&["product", "status", "revenue"]);
+    assert_eq!(status["approval"]["approved_by"], carol, "{status}");
 
     let audit = project.json(&["audit"]);
     let frozen = audit["decisions"]

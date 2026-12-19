@@ -11,18 +11,20 @@ import { ProjectActions, planUnavailable } from "./estate/ProjectActions";
 import {
   FORCE_STOP_LABEL,
   JobLine,
+  APPROVE_NEEDS_PERSON,
   READ_ONLY_REASON,
   WriteAccessProvider,
-  accessFromScope,
+  accessFromMeta,
   failureSummary,
   type CancelAnswer,
   type JobClient,
   type WriteAccess,
 } from "./operator";
-import { PlanDetail, approverLine, type PlanLoaders } from "./review/PlanDetail";
+import { approverLine, productApproverLine } from "./approver";
+import { PlanDetail, type PlanLoaders } from "./review/PlanDetail";
 
 const PLAN = "a".repeat(64);
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 const READ_ONLY: WriteAccess = { kind: "read_only", reason: READ_ONLY_REASON };
 
 function job(kind: JobKind, state: JobStatus["state"], extra: Partial<JobStatus> = {}): JobStatus {
@@ -44,12 +46,20 @@ function fakeJobs(statuses: JobStatus[] = [job("run", "succeeded")]) {
   return { client, submitted };
 }
 
-describe("accessFromScope", () => {
-  it("maps the engine's token_scope to what the page may do", () => {
-    expect(accessFromScope("full")).toEqual({ kind: "operator", scope: "full" });
-    expect(accessFromScope("read_only")).toEqual(READ_ONLY);
+describe("accessFromMeta", () => {
+  it("maps the engine's token_scope and can_approve to what the page may do", () => {
+    expect(accessFromMeta({ token_scope: "full", can_approve: true })).toEqual(OPERATOR);
+    // The shared token, or an older engine that does not say: no approving.
+    const unnamed = { kind: "operator", scope: "full", canApprove: false };
+    expect(accessFromMeta({ token_scope: "full", can_approve: false })).toEqual(unnamed);
+    expect(accessFromMeta({ token_scope: "full" })).toEqual(unnamed);
+    expect(accessFromMeta({ token_scope: "read_only", can_approve: false })).toEqual(READ_ONLY);
     // No token at all (a loopback server without --ui) accepts writes too.
-    expect(accessFromScope(null)).toEqual({ kind: "operator", scope: null });
+    expect(accessFromMeta({ token_scope: null, can_approve: false })).toEqual({
+      kind: "operator",
+      scope: null,
+      canApprove: false,
+    });
   });
 });
 
@@ -232,6 +242,7 @@ describe("Approve change and Apply change on the change page", () => {
             reviewed: true,
             reviewed_at: "2026-10-08T12:00:00Z",
             approver: { email: "ops@example.com", host: "box", source: "http_api" },
+            approved_by: { id: "alice", source: "serve_token", verified: false },
             breaking_change_count: 0,
           }
         : STATUS,
@@ -261,7 +272,9 @@ describe("Approve change and Apply change on the change page", () => {
     expect(steps()).toEqual(["Proposed: done", "2Approve: next", "3Apply: not yet"]);
 
     fireEvent.click(within(section).getByRole("button", { name: "Approve change" }));
-    await screen.findByText(/approved over the HTTP API by ops@example.com/);
+    await screen.findByText(/approved over the HTTP API by alice \(the server checked their token\)/);
+    // The person, and not the server's git user.
+    expect(document.body.textContent).not.toContain("ops@example.com");
     expect(submitted).toEqual([{ kind: "approve", body: { plan_id: PLAN } }]);
     const text = document.body.textContent ?? "";
     expect(text).not.toMatch(/from the browser/i);
@@ -492,15 +505,68 @@ describe("Approve change and Apply change on the change page", () => {
   });
 });
 
+describe("a session that names nobody", () => {
+  it("cannot approve, says why, keeps the terminal command, and can still apply", async () => {
+    const { client, submitted } = fakeJobs();
+    const open = (reviewed: boolean) =>
+      render(
+        <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: false }}>
+          <PlanDetail planId={PLAN} loaders={planLoaders(async () => ({ ...STATUS, reviewed }))} jobs={client} />
+        </WriteAccessProvider>,
+      );
+    const { unmount } = open(false);
+    const section = await screen.findByRole("region", { name: "Approval" });
+    const button = within(section).getByRole("button", { name: "Approve change" });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(submitted).toEqual([]);
+    expect(within(section).getByText(APPROVE_NEEDS_PERSON)).toBeTruthy();
+    expect(within(section).getByText(`rocky review ${PLAN} --approve`)).toBeTruthy();
+    expect(section.textContent).not.toContain("name on your token");
+    unmount();
+    open(true);
+    expect(await screen.findByRole("button", { name: "Apply change" })).toBeEnabled();
+  });
+});
+
 describe("approverLine", () => {
-  it("names the channel, never the browser or a human", () => {
-    expect(approverLine({ email: "a@b.c", host: "h", source: "http_api" })).toBe(
-      "approved over the HTTP API by a@b.c",
+  const server = { email: "ops@b.c", host: "h", source: "http_api" } as const;
+  const terminal = { email: "dev@b.c", host: "h", source: "local" } as const;
+
+  it("names the person on the row and how the name got there, never the git identity", () => {
+    expect(approverLine(server, { id: "alice", source: "serve_token", verified: false })).toBe(
+      "approved over the HTTP API by alice (the server checked their token)",
     );
-    expect(approverLine({ email: "a@b.c", host: "h", source: "local" })).toBe(
-      "approved locally by a@b.c",
+    for (const source of ["flag", "env"] as const) {
+      expect(approverLine(terminal, { id: "bob", source, verified: false })).toBe(
+        "approved locally by bob (named by the caller, not checked)",
+      );
+    }
+    expect(approverLine(terminal, { id: "mcp-approver", source: "mcp_profile", verified: false })).toBe(
+      "approved locally by mcp-approver (an MCP server)",
     );
-    expect(approverLine(null)).toMatch(/names no approver/);
+  });
+
+  it("tells nobody named from unknown, and labels whose git identity it shows", () => {
+    expect(approverLine(terminal, { id: "unnamed", source: "default", verified: false })).toBe(
+      "approved locally; nobody named the approver. The terminal user's git identity: dev@b.c",
+    );
+    expect(approverLine(server, undefined)).toBe(
+      "approved over the HTTP API; the approver is unknown. This server's git identity: ops@b.c",
+    );
+    expect(approverLine(null, null)).toBe("approved; the approver is unknown");
+  });
+
+  it("does the same for a data product", () => {
+    expect(productApproverLine("ops@b.c (http_api)", { id: "carol", source: "serve_token" })).toBe(
+      "approved by carol (the server checked their token)",
+    );
+    expect(productApproverLine("ops@b.c (http_api)", null)).toBe(
+      "the record names no person; this server's git identity: ops@b.c",
+    );
+    expect(productApproverLine("dev@b.c", undefined)).toBe(
+      "the record names no person; the terminal user's git identity: dev@b.c",
+    );
   });
 });
 

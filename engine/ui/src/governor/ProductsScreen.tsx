@@ -4,6 +4,7 @@ import type { ProductListEntry, ProductListOutput } from "@rocky-types/product_l
 import type { ProductStatusOutput } from "@rocky-types/product_status";
 import type { ProductMonthCostOutput } from "@rocky-types/cost_by_product";
 import type { ScheduleStatusOutput } from "@rocky-types/schedule_status";
+import { productApproverLine } from "../approver";
 import { apiGet } from "../api";
 import { Clip, StatusCard } from "../components";
 import { useResource } from "../estate/useResource";
@@ -291,8 +292,12 @@ function Standing({ status }: { status: ProductStatusOutput }) {
           label="approval"
           value={status.approval ? "recorded" : "none"}
           sub={
-            status.spec_matches_approval === false
-              ? "the current spec differs from the approved one"
+            status.approval
+              ? `${productApproverLine(status.approval.approver, status.approval.approved_by)}${
+                  status.spec_matches_approval === false
+                    ? ". The current spec differs from the approved one"
+                    : ""
+                }`
               : undefined
           }
         />

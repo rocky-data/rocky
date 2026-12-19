@@ -17,6 +17,10 @@ export type MetaTokenScope = "full" | "read_only";
  */
 export interface MetaOutput {
   /**
+   * Whether this request could approve a plan or a product: its token is a person's named token (class `human`) with scope `full`. The UI reads it to enable or disable its approve controls.
+   */
+  can_approve?: boolean;
+  /**
    * Feature/capability tokens the build advertises.
    */
   capabilities: string[];

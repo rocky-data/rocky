@@ -723,7 +723,7 @@ describe("PlanDetail", () => {
   /// button that would only be refused, and the terminal command instead.
   it("does not offer to apply an archive change, and shows the terminal command", async () => {
     render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail
           planId={PLAN}
           loaders={loaders({ status: vi.fn(async () => ({ ...STATUS, kind: "archive", reviewed: true })) })}
@@ -749,7 +749,7 @@ describe("PlanDetail", () => {
       ["unknown", PROJECT],
     ] as const) {
       const view = render(
-        <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+        <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
           <PlanDetail planId={PLAN} loaders={loaders({ ...asPromote, project: vi.fn(async () => project) })} />
         </WriteAccessProvider>,
       );
@@ -764,7 +764,7 @@ describe("PlanDetail", () => {
 
   it("offers Apply change for a promote change when the project requires a branch approval", async () => {
     render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail
           planId={PLAN}
           loaders={loaders({ status: vi.fn(async () => ({ ...STATUS, kind: "promote", reviewed: true })) })}
@@ -778,7 +778,7 @@ describe("PlanDetail", () => {
   it("does not read the project for a plan that is not a promote plan", async () => {
     const project = vi.fn(async () => PROJECT);
     render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail planId={PLAN} loaders={loaders({ project })} />
       </WriteAccessProvider>,
     );
@@ -794,7 +794,7 @@ describe("PlanDetail", () => {
       expect(replanCommand(kind)).toBeNull();
     }
     const { unmount } = render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail
           planId={PLAN}
           loaders={loaders({ status: vi.fn(async () => ({ ...STATUS, kind: "backfill", reviewed: true, product_id: undefined })) })}
@@ -805,7 +805,7 @@ describe("PlanDetail", () => {
     expect(hint.querySelector("code")?.textContent).toBe("rocky backfill");
     unmount();
     render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail
           planId={PLAN}
           loaders={loaders({ status: vi.fn(async () => ({ ...STATUS, kind: "gc", reviewed: true, product_id: undefined })) })}
@@ -818,7 +818,7 @@ describe("PlanDetail", () => {
 
   it("keeps Apply change for a change that is not an archive change", async () => {
     render(
-      <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>
+      <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>
         <PlanDetail
           planId={PLAN}
           loaders={loaders({ status: vi.fn(async () => ({ ...STATUS, kind: "gc", reviewed: true })) })}

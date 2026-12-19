@@ -3,11 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { JobKind, JobStatus } from "@rocky-types/job_status";
 import type { ProductJournalOutput } from "@rocky-types/product_journal";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
-import { READ_ONLY_REASON, WriteAccessProvider, type JobClient, type WriteAccess } from "../operator";
+import { APPROVE_NEEDS_PERSON, READ_ONLY_REASON, WriteAccessProvider, type JobClient, type WriteAccess } from "../operator";
 import { ProductApprove, approvableSpec, productApproveSummary } from "./ProductApprove";
 import { ProductTimeline, type ProductLoaders } from "./ProductsScreen";
 
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 const READ_ONLY: WriteAccess = { kind: "read_only", reason: READ_ONLY_REASON };
 
 const DIGEST = "sha256:" + "1".repeat(64);
@@ -99,7 +99,7 @@ describe("Approve the spec", () => {
     expect(group.textContent).toContain("product revenue_daily");
     expect(group.textContent).toContain(DIGEST);
     expect(group.textContent).toContain("output model revenue_daily_model");
-    expect(group.textContent).toContain("http_api");
+    expect(group.textContent).toContain("records the name on your token");
     expect(submitted).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByRole("group")).toBeNull();
@@ -123,15 +123,22 @@ describe("Approve the spec", () => {
 
   it("shows the digest and the recorded approver after it succeeds, and refreshes the status", async () => {
     const { client } = fakeJobs(
-      job("succeeded", { result: { spec_digest: DIGEST, approver: "dev@example.com (http_api)", already_approved: false } }),
+      job("succeeded", {
+        result: {
+          spec_digest: DIGEST,
+          approver: "dev@example.com (http_api)",
+          approved_by: { id: "carol", source: "serve_token", verified: false },
+          already_approved: false,
+        },
+      }),
     );
     const onDone = vi.fn();
     renderApprove(client, status(), OPERATOR, onDone);
     fireEvent.click(screen.getByRole("button", { name: "Approve spec" }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, approve this spec" }));
     await screen.findByText(`Approve: approved ${DIGEST}.`, {}, { timeout: 3000 });
-    expect(screen.getByText(/Recorded approver: dev@example.com \(http_api\)/)).toBeTruthy();
-    expect(document.body.textContent).toContain("does not prove who was at the page");
+    expect(screen.getByText("Recorded approver: approved by carol (the server checked their token).")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("dev@example.com");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(onDone).toHaveBeenCalledTimes(1);
   });
@@ -199,13 +206,27 @@ describe("Approve the spec", () => {
   });
 });
 
+describe("a session that names nobody", () => {
+  it("gets the reason and the terminal command, and submits nothing", () => {
+    const { client, submitted } = fakeJobs(job("succeeded"));
+    renderApprove(client, status(), { kind: "operator", scope: "full", canApprove: false });
+    const button = screen.getByRole("button", { name: "Approve spec" });
+    expect(button).toHaveProperty("disabled", true);
+    fireEvent.click(button);
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(submitted).toEqual([]);
+    expect(document.body.textContent).toContain(APPROVE_NEEDS_PERSON);
+    expect(document.body.textContent).toContain(`rocky product approve revenue_daily --expect-digest ${DIGEST}`);
+  });
+});
+
 describe("productApproveSummary", () => {
   it("reads the digest, the approver and the already-approved flag, and nothing else", () => {
     expect(
       productApproveSummary(
         job("succeeded", { result: { spec_digest: DIGEST, approver: "a (http_api)", already_approved: true, snapshot_path: "/secret" } }),
       ),
-    ).toEqual({ specDigest: DIGEST, approver: "a (http_api)", alreadyApproved: true });
+    ).toEqual({ specDigest: DIGEST, approver: "a (http_api)", approvedBy: null, alreadyApproved: true });
     expect(productApproveSummary(job("succeeded"))).toBeNull();
     expect(productApproveSummary(job("succeeded", { result: { spec_digest: "" } }))).toBeNull();
   });
@@ -231,7 +252,10 @@ describe("The product page", () => {
       ),
       status: vi.fn(async () => {
         reads.status += 1;
-        return status();
+        return status({
+          approval: { ...APPROVED, approved_by: { id: "carol", source: "serve_token", verified: false } },
+          spec_matches_approval: false,
+        });
       }),
     };
     const { client, submitted } = fakeJobs(
@@ -242,7 +266,11 @@ describe("The product page", () => {
         <ProductTimeline name="revenue_daily" loaders={loaders} jobs={client} />
       </WriteAccessProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Approve spec" }));
+    const button = await screen.findByRole("button", { name: "Approve spec" });
+    // The approval on the record names the person, not the git identity.
+    expect(document.body.textContent).toContain("approved by carol (the server checked their token)");
+    expect(document.body.textContent).not.toContain("dev@example.com");
+    fireEvent.click(button);
     fireEvent.click(screen.getByRole("button", { name: "Yes, approve this spec" }));
     await waitFor(() =>
       expect(submitted).toEqual([

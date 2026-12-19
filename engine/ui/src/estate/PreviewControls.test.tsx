@@ -4,7 +4,7 @@ import type { JobKind, JobStatus } from "@rocky-types/job_status";
 import { READ_ONLY_REASON, WriteAccessProvider, type JobClient, type WriteAccess } from "../operator";
 import { PreviewControls } from "./PreviewControls";
 
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 const READ_ONLY: WriteAccess = { kind: "read_only", reason: READ_ONLY_REASON };
 
 function job(state: JobStatus["state"], extra: Partial<JobStatus> = {}): JobStatus {

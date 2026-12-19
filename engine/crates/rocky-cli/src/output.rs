@@ -11415,6 +11415,38 @@ pub struct PromotePlan {
     pub created_at: DateTime<Utc>,
 }
 
+/// The person an approval record names, in `rocky review --status` and the
+/// product commands.
+///
+/// It is shown, never enforced: no policy rule and no approval gate reads it
+/// (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovedBy {
+    /// The approver's id. `unnamed` when the approval was recorded and nobody
+    /// named the approver.
+    pub id: String,
+    /// Where the id came from. `serve_token` means `rocky serve` checked a
+    /// named token. `flag` and `env` are what the caller said. `default` means
+    /// that nobody named the approver.
+    pub source: rocky_core::config::PrincipalIdSource,
+    /// Whether there is proof of the id that a gate may rely on. Always
+    /// `false` until signed approvals exist, for `serve_token` too: the server
+    /// checked a token, but a process on its host can write the same record.
+    #[serde(default)]
+    pub verified: bool,
+}
+
+impl From<rocky_core::config::PrincipalRef> for ApprovedBy {
+    fn from(actor: rocky_core::config::PrincipalRef) -> Self {
+        Self {
+            id: actor.id.to_string(),
+            source: actor.source,
+            // ADR-IDENTITY-WRITES, R10.
+            verified: false,
+        }
+    }
+}
+
 /// JSON output for `rocky review <plan-id> --status` — the marker oracle.
 ///
 /// A read-only projection of the plan's review state: whether a well-formed
@@ -11441,6 +11473,12 @@ pub struct ReviewStatusOutput {
     /// Best-effort git identity of the approver, from the marker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approver: Option<ApproverIdentity>,
+    /// The person the approval row names. Read only from the row that the
+    /// marker points to, in the local state store. Absent when the plan is not
+    /// approved, and when the approver is unknown: the marker points to no row
+    /// (an approval from an older release), or that row cannot be read here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<ApprovedBy>,
     /// Count of breaking-severity findings the approver signed off on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaking_change_count: Option<u64>,
@@ -15090,6 +15128,11 @@ pub struct MetaOutput {
     /// loopback server without `--ui`, which asks no request for one). The UI
     /// reads it to enable or disable its write controls. Never the secret.
     pub token_scope: Option<MetaTokenScope>,
+    /// Whether this request could approve a plan or a product: its token is a
+    /// person's named token (class `human`) with scope `full`. The UI reads it
+    /// to enable or disable its approve controls.
+    #[serde(default)]
+    pub can_approve: bool,
 }
 
 /// The scope of the token a `rocky serve` was started with, as

@@ -274,8 +274,9 @@ pub(crate) use retention_status::{
 };
 pub use review::{
     ApprovalContext, compute_review, compute_review_queue, compute_review_status,
-    compute_review_with_disclosure, compute_review_with_state_path, plan_is_reviewable, run_review,
-    run_review_queue, run_review_status,
+    compute_review_status_with_approver, compute_review_with_disclosure,
+    compute_review_with_state_path, plan_is_reviewable, run_review, run_review_queue,
+    run_review_status,
 };
 pub use schedule_spool::{ScheduleSpoolError, compute_schedule_spool, state_schedule_spool};
 pub use schedule_status::{ScheduleStatusError, schedule_status_output};

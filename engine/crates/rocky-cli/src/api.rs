@@ -106,7 +106,8 @@ use crate::commands::product::{
     product_list_in, product_names_in, product_status_in,
 };
 use crate::commands::review::{
-    ReviewMarkerState, compute_review_queue, compute_review_status, review_marker_state,
+    ReviewMarkerState, compute_review_queue, compute_review_status_with_approver,
+    review_marker_state,
 };
 use crate::commands::{BriefSince, compute_brief};
 use crate::commands::{
@@ -1384,6 +1385,10 @@ async fn meta(
         capabilities: capabilities(),
         routes: api_v1_routes(),
         token_scope: meta_token_scope(&state.auth, caller.as_ref()),
+        can_approve: caller.as_ref().is_some_and(|caller| {
+            caller.scope == TokenScope::Full
+                && refuse_approval_without_a_person(JobKind::Approve, Some(caller)).is_ok()
+        }),
     })
 }
 
@@ -2048,6 +2053,7 @@ async fn review_status(
         return Err(ApiError::plan_not_found(&plan_id));
     }
     let root = project_root_for(&state)?;
+    let state_path = state_path_for(&state);
     let lookup = plan_id.clone();
     let output = store_read(&state, move || -> anyhow::Result<ReviewStatusLookup> {
         if !plan_file_path(&root, &lookup).is_file() {
@@ -2056,7 +2062,7 @@ async fn review_status(
         if let ReviewMarkerState::Invalid { reason } = review_marker_state(&root, &lookup) {
             return Ok(ReviewStatusLookup::MalformedMarker { reason });
         }
-        compute_review_status(&root, &lookup)
+        compute_review_status_with_approver(&root, &state_path, &lookup)
             .map(|status| ReviewStatusLookup::Found(Box::new(status)))
     })
     .await?
@@ -4416,12 +4422,18 @@ impl FromRequestParts<Arc<ServerState>> for Submitter {
     }
 }
 
-/// An `agent`-class token may not approve: an agent's approval needs a proof
-/// that a token is not. Every other kind is open to it, under agent rules
-/// ([`job_subprocess_command`]).
-fn refuse_agent_approval(kind: JobKind, caller: Option<&Caller>) -> Result<(), ApiError> {
-    let approves = match kind {
-        JobKind::Approve | JobKind::ProductApprove => true,
+/// Only a person's named token may approve (ADR-IDENTITY-WRITES, R2 and R11).
+///
+/// With no named token the server cannot say who approved, on loopback
+/// included. An `agent`-class token is refused because an agent's approval
+/// needs a proof that a token is not. Every other kind is open to both, an
+/// agent's under agent rules ([`job_subprocess_command`]).
+fn refuse_approval_without_a_person(
+    kind: JobKind,
+    caller: Option<&Caller>,
+) -> Result<(), ApiError> {
+    match kind {
+        JobKind::Approve | JobKind::ProductApprove => {}
         JobKind::Run
         | JobKind::Plan
         | JobKind::Apply
@@ -4433,16 +4445,25 @@ fn refuse_agent_approval(kind: JobKind, caller: Option<&Caller>) -> Result<(), A
         | JobKind::Promote
         | JobKind::Compact
         | JobKind::Diff
-        | JobKind::LineageDiff => false,
-    };
+        | JobKind::LineageDiff => return Ok(()),
+    }
     match caller.map(|caller| caller.class) {
-        Some(PolicyPrincipal::Agent) if approves => Err(ApiError::new(
+        Some(PolicyPrincipal::Human) => Ok(()),
+        Some(PolicyPrincipal::Agent) => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "agent_token_cannot_approve",
             "this token has class `agent`; only a person's token may approve",
             Some("ask a person to approve, with a token of class `human` or in a terminal"),
         )),
-        Some(PolicyPrincipal::Agent | PolicyPrincipal::Human) | None => Ok(()),
+        None => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "approval_needs_named_token",
+            "an approval over HTTP needs a named token, so that the record says who approved",
+            Some(
+                "start the server with `rocky serve --token-file` and use your own token, or \
+                 approve in a terminal",
+            ),
+        )),
     }
 }
 
@@ -4913,7 +4934,7 @@ async fn submit_job(
     body: &Bytes,
 ) -> Result<Response, ApiError> {
     let caller = submitter.caller.as_ref();
-    refuse_agent_approval(kind, caller)?;
+    refuse_approval_without_a_person(kind, caller)?;
     let request = parse_job_request(body)?;
     validate_job_plan_id(kind, &request)?;
     validate_freeze_fields(kind, &request)?;
@@ -9937,7 +9958,8 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), 200, "{plan_id}");
             let text = resp.text().await.unwrap();
-            let expected = compute_review_status(&root, plan_id).unwrap();
+            let expected =
+                compute_review_status_with_approver(&root, &state_path, plan_id).unwrap();
             assert_eq!(text, reference_bytes(&expected));
             assert_eq!(expected.reviewed, reviewed, "{plan_id}");
         }
@@ -14106,15 +14128,17 @@ mod tests {
     /// A second `run`/`apply` submission while the permit is held is a
     /// `409 mutation_in_progress` carrying the holder's `job_id` — never a redb
     /// collision, never a queue.
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_second_mutation_returns_409_with_running_job_id() {
-        let state = test_state();
+        let server = named_server().await;
+        let base = &server.base;
         // Simulate a run/apply already in flight by holding the permit.
-        let held = state
+        let held = server
+            .state
             .mutation_permit
             .try_acquire("job_incumbent")
             .expect("permit is free");
-        let base = spawn_router(state).await;
 
         let client = reqwest::Client::new();
         let plan_id = "a".repeat(64);
@@ -14123,6 +14147,7 @@ mod tests {
         for route in ["apply", "approve"] {
             let resp = client
                 .post(format!("{base}/api/v1/jobs/{route}"))
+                .bearer_auth(named_secret('a'))
                 .json(&serde_json::json!({ "plan_id": plan_id }))
                 .send()
                 .await
@@ -16671,8 +16696,8 @@ mod tests {
         assert!(!body.routes.is_empty());
     }
 
-    /// **Bar item 3.** A full-scope token still reaches the mutating routes —
-    /// the change is opt-in and breaks no existing deployment.
+    /// **Bar item 3.** A full-scope token still reaches the mutating routes,
+    /// except the two that approve.
     ///
     /// The malformed `X-Rocky-Principal` short-circuits `POST /jobs/*` with a
     /// `400` *before* the permit, the persist, and the subprocess spawn, so
@@ -16694,12 +16719,23 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
+            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
+            // The scope lets it through, but this token names nobody, and an
+            // approval needs a person.
+            if matches!(
+                path,
+                "/api/v1/jobs/approve" | "/api/v1/jobs/product_approve"
+            ) {
+                assert_eq!(resp.status(), 403, "{entry}");
+                let envelope: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(envelope.code, "approval_needs_named_token", "{entry}");
+                continue;
+            }
             assert_ne!(
                 resp.status(),
                 403,
                 "{entry}: a full-scope token must keep reaching mutating routes"
             );
-            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
         }
     }
 
@@ -17709,11 +17745,16 @@ adapter = "db"
     /// `apply` and `approve` refuse a `plan_id` that is not 64 lowercase hex
     /// characters, with `400 invalid_plan_id`, BEFORE the permit: a held
     /// permit would otherwise answer 409.
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_and_approve_refuse_a_malformed_plan_id_before_the_permit() {
-        let state = test_state();
-        let _held = state.mutation_permit.try_acquire("job_incumbent").unwrap();
-        let base = spawn_router(state).await;
+        let server = named_server().await;
+        let base = &server.base;
+        let _held = server
+            .state
+            .mutation_permit
+            .try_acquire("job_incumbent")
+            .unwrap();
         let client = reqwest::Client::new();
         let upper = "A".repeat(64);
         let short = "a".repeat(63);
@@ -17729,6 +17770,7 @@ adapter = "db"
             ] {
                 let resp = client
                     .post(format!("{base}/api/v1/jobs/{route}"))
+                    .bearer_auth(named_secret('a'))
                     .json(&body)
                     .send()
                     .await
@@ -18148,6 +18190,52 @@ adapter = "db"
         }
     }
 
+    /// A server that cannot say who is calling refuses both approve routes,
+    /// on loopback too, and before it reads the body. `can_approve` in `/meta`
+    /// says the same thing in advance. Every other job stays open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_needs_a_persons_named_token() {
+        let can_approve = |base: String, secret: Option<String>| async move {
+            let mut request = reqwest::Client::new().get(format!("{base}/api/v1/meta"));
+            if let Some(secret) = secret {
+                request = request.bearer_auth(secret);
+            }
+            let meta: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            meta["can_approve"].as_bool().unwrap()
+        };
+        let open = test_state();
+        let shared = ui_state_scoped(TokenScope::Full, &[], None);
+        for (state, secret) in [(open, None), (shared, Some(OPERATOR_TOKEN.to_string()))] {
+            // Held, so the control below answers without spawning a job.
+            let _held = state.mutation_permit.try_acquire("job_incumbent").unwrap();
+            let base = spawn_router(state.clone()).await;
+            for (kind, status, code) in [
+                ("approve", 403, "approval_needs_named_token"),
+                ("product_approve", 403, "approval_needs_named_token"),
+                ("freeze", 409, "mutation_in_progress"),
+            ] {
+                let mut request = reqwest::Client::new()
+                    .post(format!("{base}/api/v1/jobs/{kind}"))
+                    .body("{}");
+                if let Some(secret) = &secret {
+                    request = request.bearer_auth(secret);
+                }
+                let resp = request.send().await.unwrap();
+                assert_eq!(resp.status(), status, "{kind}");
+                let envelope: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(envelope.code, code, "{kind}");
+            }
+            assert!(!can_approve(base, secret).await);
+        }
+
+        let server = named_server().await;
+        for (fill, expected) in [('a', true), ('b', false), ('c', false)] {
+            let got = can_approve(server.base.clone(), Some(named_secret(fill))).await;
+            assert_eq!(got, expected, "{fill}");
+        }
+    }
+
     /// A cookie write still needs this server's origin, and an edit of the
     /// file ends a session at the next request.
     #[cfg(unix)]
@@ -18504,7 +18592,15 @@ adapter = "db"
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), 400, "{route}: the page's own submit");
+            // An approve route answers a shared token with its own refusal.
+            let answer = if *route == "product_approve" {
+                (403, "approval_needs_named_token")
+            } else {
+                (400, "bad_request")
+            };
+            assert_eq!(resp.status(), answer.0, "{route}: the page's own submit");
+            let body: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(body.code, answer.1, "{route}: the page's own submit");
             let resp = client
                 .post(url(&full))
                 .bearer_auth(OPERATOR_TOKEN)
@@ -18512,7 +18608,7 @@ adapter = "db"
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), 400, "{route}: a full-scope Bearer");
+            assert_eq!(resp.status(), answer.0, "{route}: a full-scope Bearer");
 
             let read_only = spawn_router(ui_state_scoped(TokenScope::ReadOnly, &[], None)).await;
             let resp = client
@@ -19540,14 +19636,16 @@ adapter = "db"
     /// The product name is checked before the permit and the argv: a missing
     /// or non-bare name is a `400` that never spawns a child, and a good name
     /// takes the permit like a run (`409` while one is held).
+    #[cfg(unix)]
     #[tokio::test]
     async fn product_approve_route_validates_its_name_and_takes_the_permit() {
-        let state = test_state();
-        let held = state
+        let server = named_server().await;
+        let base = &server.base;
+        let held = server
+            .state
             .mutation_permit
             .try_acquire("job_incumbent")
             .expect("permit is free");
-        let base = spawn_router(state).await;
         let client = reqwest::Client::new();
         let url = format!("{base}/api/v1/jobs/product_approve");
         let digest = format!("sha256:{}", "1".repeat(64));
@@ -19573,13 +19671,25 @@ adapter = "db"
             serde_json::json!({ "name": "revenue_daily", "expect_spec_digest": "d".repeat(201) }),
         ];
         for body in &bad {
-            let resp = client.post(&url).json(body).send().await.unwrap();
+            let resp = client
+                .post(&url)
+                .bearer_auth(named_secret('a'))
+                .json(body)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 400, "{body}");
             let envelope: ErrorEnvelope = resp.json().await.unwrap();
             assert_eq!(envelope.code, "bad_request", "{body}");
         }
         for name in ["revenue_daily", "_x", "A1"] {
-            let resp = client.post(&url).json(&named(name)).send().await.unwrap();
+            let resp = client
+                .post(&url)
+                .bearer_auth(named_secret('a'))
+                .json(&named(name))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 409, "{name}");
             let envelope: ErrorEnvelope = resp.json().await.unwrap();
             assert_eq!(envelope.code, "mutation_in_progress", "{name}");
@@ -19588,6 +19698,7 @@ adapter = "db"
         // Another kind ignores the field: a bad `name` on `freeze` is not a 400.
         let resp = client
             .post(format!("{base}/api/v1/jobs/freeze"))
+            .bearer_auth(named_secret('a'))
             .json(&serde_json::json!({ "name": "a-b" }))
             .send()
             .await
