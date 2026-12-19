@@ -572,3 +572,25 @@ fn a_job_with_no_readable_caller_refuses() {
     sources.sort();
     assert_eq!(sources, ["alice serve_token", "bob flag", "dan env"]);
 }
+
+/// `--principal-id` after the subcommand is refused beside the caller flag,
+/// as it is before the subcommand.
+#[test]
+fn a_principal_id_after_the_subcommand_is_refused_beside_the_caller_flag() {
+    let project = Project::new("");
+    let out = rocky()
+        .current_dir(&project.root)
+        .args([
+            "--caller-from-stdin",
+            "policy",
+            "freeze",
+            "--principal-id",
+            "bob",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--principal-id"), "{stderr}");
+}

@@ -886,10 +886,10 @@ fn history_run_text_prints_the_run_table_then_the_audit_table() {
     );
     assert!(
         rest.contains(&format!(
-            "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} ",
-            RUN_ID, "seams-test", "cli", "-", "-", "-"
+            "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} ",
+            RUN_ID, "seams-test", "-", "cli", "-", "-", "-"
         )),
-        "the audit row carries the identity, source and host:\n{rest}"
+        "the audit row carries the identity, actor, source and host:\n{rest}"
     );
     assert!(
         rest.contains(&format!(
