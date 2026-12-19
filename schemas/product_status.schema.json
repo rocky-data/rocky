@@ -46,6 +46,33 @@
       ],
       "type": "object"
     },
+    "ApprovedBy": {
+      "description": "The person an approval record names, in `rocky review --status` and the product commands.\n\nIt is shown, never enforced: no policy rule and no approval gate reads it (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).",
+      "properties": {
+        "id": {
+          "description": "The approver's id. `unnamed` when the approval was recorded and nobody named the approver.",
+          "type": "string"
+        },
+        "source": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PrincipalIdSource"
+            }
+          ],
+          "description": "Where the id came from. `serve_token` means `rocky serve` checked a named token. `flag` and `env` are what the caller said. `default` means that nobody named the approver."
+        },
+        "verified": {
+          "default": false,
+          "description": "Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same record.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
     "CostAmount": {
       "description": "A whole-number amount in one [`CostUnit`].",
       "properties": {
@@ -317,6 +344,46 @@
       ],
       "type": "string"
     },
+    "PrincipalIdSource": {
+      "description": "Where a [`PrincipalId`] came from.\n\n`flag`, `env`, `mcp_profile` and `default` are self-asserted. `serve_token` is what `rocky serve` read from a checked named token; a process on the server's host can write the same row, so no gate may read it (`docs/adr/ADR-IDENTITY-WRITES.md`). RV4-P2 adds signed sources (a local key, CI OIDC). A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.",
+      "oneOf": [
+        {
+          "description": "The global `--principal-id` flag.",
+          "enum": [
+            "flag"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The `ROCKY_PRINCIPAL_ID` environment variable.",
+          "enum": [
+            "env"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Derived from the `rocky mcp --profile` the server runs under (`mcp-default`, `mcp-approver`, `mcp-worker`).",
+          "enum": [
+            "mcp_profile"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].",
+          "enum": [
+            "default"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "`rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.",
+          "enum": [
+            "serve_token"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "ProductApprovalOutput": {
       "description": "The approval record, as echoed by compile/status output.",
       "properties": {
@@ -326,6 +393,17 @@
             "string",
             "null"
           ]
+        },
+        "approved_by": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApprovedBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The person whose `rocky serve` named token approved. Absent when the record names none: the approval was made in a terminal, or by a release that did not record one."
         },
         "approver": {
           "description": "Best-effort approver identity.",

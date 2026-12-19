@@ -159,6 +159,16 @@ describe("Settings: General", () => {
   });
 
   it.each([
+    [{ token: null }],
+    [{ token: null, bind_host: "0.0.0.0" }],
+    [{ token: { name: "default", scope: "full" as const } }],
+  ])("says that an approval needs a named person: %o", async (over) => {
+    render(<SettingsScreen {...loaders()} loadSettings={async () => ({ ...SETTINGS, ...over })} />);
+    const banner = (await screen.findByText(/^Operator mode/)).closest("[role=status]");
+    expect(banner).toHaveTextContent("can run and apply. An approval needs a person's named token");
+  });
+
+  it.each([
     [{ scheduler: false }, "the scheduler is off, so the trigger route is off too"],
     [{ bind_host: "0.0.0.0" }, "the trigger route answers 404 until it is set"],
   ])("does not claim unsigned calls are accepted: %o", async (over, note) => {

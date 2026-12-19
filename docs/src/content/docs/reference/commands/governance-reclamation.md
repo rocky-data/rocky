@@ -285,8 +285,20 @@ rocky review <plan-id> --approve
 
 The marker is a local file, so it unblocks `rocky apply` on this machine only. The ledger row is visible to every reader of the shared ledger. If the marker write fails after the row is recorded, run `--approve` again. That records a second row.
 
-The row names the approver by principal id (`--principal-id` or `ROCKY_PRINCIPAL_ID`, else `unnamed`) and class (`human` or `agent`). It also names the channel: `cli` for a terminal and for `rocky mcp`, and `http_api` for an approval from `rocky serve`. An approval from `rocky serve`, the browser UI included, records `human`, and the holder of the [named token](/guides/embedding/#named-tokens) that sent it, or `unnamed` when there is none. The server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL` name the operator who started it, not the caller, so the approve job drops them. The approver's git email stays in the local marker only. The marker also stores the row's ledger key, because one plan can have several approval rows. `--output json` gives the row's ledger key in `decision_ref`.
+The row names the approver by principal id (`--principal-id` or `ROCKY_PRINCIPAL_ID`, else `unnamed`) and class (`human` or `agent`). It also names the channel: `cli` for a terminal and for `rocky mcp`, and `http_api` for an approval from `rocky serve`. An approval from `rocky serve`, the browser UI included, records `human` and the holder of the [named token](/guides/embedding/#named-tokens) that sent it. The server refuses an approval with no named token. The server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL` name the operator who started it, not the caller, so the approve job drops them. The approver's git email stays in the local marker only. The marker also stores the row's ledger key, because one plan can have several approval rows. `--output json` gives the row's ledger key in `decision_ref`.
 
 For a `gc`, `restore`, `compact` or `archive` plan, `--approve` reads `rocky.toml` to find the `[state]` backend. With no `rocky.toml`, the row goes to the local state file. A `rocky.toml` that is present but does not load refuses the approval, with no row and no marker. A dry run of these plans reads no config.
 
 The marker must do more than exist. Apply parses it and checks that it names the exact plan; a truncated marker, or one copied from another plan, is refused with its own distinct error. The marker is written atomically (staged, then renamed), so a crash mid-approval leaves no marker at all. `--status` reads the same oracle and reports it as typed JSON — a tool that polls for approval should use it instead of probing the marker file.
+
+`--status` names the person in `approved_by`:
+
+| `approved_by` | Meaning |
+|---|---|
+| `source: "serve_token"` | `rocky serve` checked this person's named token. |
+| `source: "flag"` or `"env"` | The caller gave this name. Nobody checked it. |
+| `source: "mcp_profile"` | An MCP server approved. |
+| `id: "unnamed"`, `source: "default"` | The approval was recorded and nobody was named. |
+| absent | The approver is unknown: the marker points to no row (an older release wrote it), or the row cannot be read in the local state file. |
+
+It is read only from the row the marker points to, never from another approval of the same plan. It does not change `reviewed`, and no gate reads it. `verified` is always `false` until approvals are signed. `approver` is the git identity in the marker. For an approval from `rocky serve`, that is the server's git user, not the approver.

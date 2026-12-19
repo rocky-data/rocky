@@ -87,27 +87,44 @@ class MoneyStatus(StrEnum):
     partial = "partial"
 
 
-class ProductApprovalOutput(BaseModel):
+class PrincipalIdSource26(StrEnum):
     """
-    The approval record, as echoed by compile/status output.
+    The global `--principal-id` flag.
     """
 
-    approved_at: str | None = None
+    flag = "flag"
+
+
+class PrincipalIdSource27(StrEnum):
     """
-    RFC3339 approval instant.
+    The `ROCKY_PRINCIPAL_ID` environment variable.
     """
-    approver: str
+
+    env = "env"
+
+
+class PrincipalIdSource28(StrEnum):
     """
-    Best-effort approver identity.
+    Derived from the `rocky mcp --profile` the server runs under (`mcp-default`, `mcp-approver`, `mcp-worker`).
     """
-    snapshot_path: str
+
+    mcp_profile = "mcp_profile"
+
+
+class PrincipalIdSource29(StrEnum):
     """
-    Project-root-relative path of the immutable snapshot file.
+    Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].
     """
-    spec_digest: str
+
+    default = "default"
+
+
+class PrincipalIdSource30(StrEnum):
     """
-    The approved `sha256:<hex>` spec digest.
+    `rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.
     """
+
+    serve_token = "serve_token"
 
 
 class ProductBudgetBreachAction(StrEnum):
@@ -311,6 +328,33 @@ class AllocatedUpstreamCost(BaseModel):
     unit: CostUnit
 
 
+class ApprovedBy(BaseModel):
+    """
+    The person an approval record names, in `rocky review --status` and the product commands.
+
+    It is shown, never enforced: no policy rule and no approval gate reads it (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).
+    """
+
+    id: str
+    """
+    The approver's id. `unnamed` when the approval was recorded and nobody named the approver.
+    """
+    source: (
+        PrincipalIdSource26
+        | PrincipalIdSource27
+        | PrincipalIdSource28
+        | PrincipalIdSource29
+        | PrincipalIdSource30
+    )
+    """
+    Where the id came from. `serve_token` means `rocky serve` checked a named token. `flag` and `env` are what the caller said. `default` means that nobody named the approver.
+    """
+    verified: bool | None = False
+    """
+    Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same record.
+    """
+
+
 class CostAmount(BaseModel):
     """
     A whole-number amount in one [`CostUnit`].
@@ -368,6 +412,33 @@ class MoneyPart(BaseModel):
     usd: float | None = None
     """
     USD. Present only when `status` is `priced`.
+    """
+
+
+class ProductApprovalOutput(BaseModel):
+    """
+    The approval record, as echoed by compile/status output.
+    """
+
+    approved_at: str | None = None
+    """
+    RFC3339 approval instant.
+    """
+    approved_by: ApprovedBy | None = None
+    """
+    The person whose `rocky serve` named token approved. Absent when the record names none: the approval was made in a terminal, or by a release that did not record one.
+    """
+    approver: str
+    """
+    Best-effort approver identity.
+    """
+    snapshot_path: str
+    """
+    Project-root-relative path of the immutable snapshot file.
+    """
+    spec_digest: str
+    """
+    The approved `sha256:<hex>` spec digest.
     """
 
 

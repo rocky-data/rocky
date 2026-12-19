@@ -980,6 +980,11 @@ pub struct ProductApprovalOutput {
     pub spec_digest: String,
     /// Best-effort approver identity.
     pub approver: String,
+    /// The person whose `rocky serve` named token approved. Absent when the
+    /// record names none: the approval was made in a terminal, or by a release
+    /// that did not record one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<crate::output::ApprovedBy>,
     /// RFC3339 approval instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<String>,
@@ -1033,6 +1038,11 @@ pub struct ProductApproveOutput {
     pub output_model: String,
     /// Best-effort approver identity recorded on the approval.
     pub approver: String,
+    /// The person whose `rocky serve` named token approved. Absent when the
+    /// record names none: the approval was made in a terminal, or by a release
+    /// that did not record one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<crate::output::ApprovedBy>,
     /// RFC3339 approval instant.
     pub approved_at: String,
     /// Project-root-relative path of the immutable snapshot file.
@@ -2122,6 +2132,7 @@ fn approval_output(record: &ProductApprovalRecord) -> ProductApprovalOutput {
     ProductApprovalOutput {
         spec_digest: record.spec_digest.clone(),
         approver: record.approver.clone(),
+        approved_by: record.actor.clone().map(Into::into),
         approved_at: record.approved_at.clone(),
         snapshot_path: record.snapshot_path.clone(),
     }
@@ -2246,6 +2257,7 @@ fn product_approve_with(
             spec_digest: parsed.digest.clone(),
             output_model: parsed.output_model().to_string(),
             approver: existing.approver.clone(),
+            approved_by: existing.actor.clone().map(Into::into),
             approved_at: existing.approved_at.clone().unwrap_or_default(),
             snapshot_path: existing.snapshot_path.clone(),
             previous_state,
@@ -2357,6 +2369,7 @@ fn product_approve_with(
             output_model: parsed.output_model().to_string(),
             spec_digest: parsed.digest.clone(),
             approver,
+            approved_by: approval.actor.map(Into::into),
             approved_at: now,
             snapshot_path,
             previous_state,
@@ -2957,6 +2970,29 @@ pub(crate) fn attach_cost_month(
     }
 }
 
+/// Who approved a product, for the text form of `rocky product status`.
+///
+/// The record's `approver` is the machine's git identity, so it has its own
+/// labelled line and is never shown as the approver: over the HTTP API it is
+/// the server's.
+fn product_approver_lines(
+    approver: &str,
+    approved_by: Option<&crate::output::ApprovedBy>,
+) -> [String; 2] {
+    let person = match approved_by {
+        Some(person) => super::review::approved_by_line(Some(person)),
+        None => "unknown (the record names no person)".to_string(),
+    };
+    let (email, owner) = match approver.strip_suffix(" (http_api)") {
+        Some(email) => (email, "the server's"),
+        None => (approver, "the terminal user's"),
+    };
+    [
+        format!("approver: {person}"),
+        format!("git identity: {email} ({owner})"),
+    ]
+}
+
 /// Execute `rocky product status <name>`.
 pub fn run_product_status(
     config_path: &Path,
@@ -3009,15 +3045,19 @@ pub fn run_product_status(
         match &output.approval {
             Some(approval) => {
                 println!(
-                    "  approval: {} by {} (snapshot {}, intact: {})",
+                    "  approval: {} (snapshot {}, intact: {})",
                     approval.spec_digest,
-                    approval.approver,
                     approval.snapshot_path,
                     output
                         .snapshot_intact
                         .map(|intact| intact.to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
                 );
+                for line in
+                    product_approver_lines(&approval.approver, approval.approved_by.as_ref())
+                {
+                    println!("  {line}");
+                }
                 if let Some(false) = output.spec_matches_approval {
                     println!("  note: the working spec differs from the approved revision");
                 }
@@ -4686,6 +4726,31 @@ effect = "require_review"
             "dev@example.com (http_api)"
         );
         assert_eq!(approve_as(SessionSource::Cli), "dev@example.com");
+    }
+
+    /// The git identity is labelled with its owner, and never stands in for the
+    /// person.
+    #[test]
+    fn the_status_text_keeps_the_git_identity_apart_from_the_approver() {
+        let carol = crate::output::ApprovedBy {
+            id: "carol".to_string(),
+            source: rocky_core::config::PrincipalIdSource::ServeToken,
+            verified: false,
+        };
+        assert_eq!(
+            product_approver_lines("ops@example.com (http_api)", Some(&carol)),
+            [
+                "approver: carol (rocky serve checked their token)",
+                "git identity: ops@example.com (the server's)",
+            ]
+        );
+        assert_eq!(
+            product_approver_lines("dev@example.com", None),
+            [
+                "approver: unknown (the record names no person)",
+                "git identity: dev@example.com (the terminal user's)",
+            ]
+        );
     }
 
     /// An HTTP API approval whose server has no usable git identity refuses

@@ -61,9 +61,10 @@
 //!   non-loopback  any      none    -             -> refused: a token is required
 //! ```
 //!
-//! Operator mode is a full-scope UI token: the browser can run, plan, approve
-//! and apply, acting as the OS user who started the server, as the VS Code
-//! extension does. A process that can read that token could already run
+//! Operator mode is a full-scope UI token: the browser can run, plan and
+//! apply, acting as the OS user who started the server, as the VS Code
+//! extension does. It can approve only with a person's named token
+//! (`--token-file`), because an approval records who approved. A process that can read that token could already run
 //! `rocky` as that user. A foreign browser tab cannot use it: the token
 //! travels in an `Authorization` header the browser never adds by itself, and
 //! the `Host`/`Origin` guard refuses a foreign origin. The server cannot
@@ -1241,8 +1242,9 @@ const GENERATED_TOKEN_NOTE: &str = "rocky serve --ui: no token was configured, s
 /// The stderr note for operator mode: a full-scope UI token. It names no
 /// secret.
 pub(crate) const OPERATOR_MODE_NOTE: &str = "rocky serve --ui: operator mode. This UI can make \
-     changes (run, plan, approve, apply) as the user running this server. Use --read-only for \
-     a view-only UI, and whenever someone else can reach this port (an SSH tunnel, a \
+     changes (run, plan, apply) as the user running this server. It cannot approve: an approval \
+     needs a person's named token (--token-file), or a terminal. Use --read-only for a \
+     view-only UI, and whenever someone else can reach this port (an SSH tunnel, a \
      port-forward).";
 
 /// Once `ready` is raised, unless `shutdown` comes first: print the address,
@@ -1527,6 +1529,9 @@ mod tests {
         );
         assert_eq!(lines[2], format!("err:{OPERATOR_MODE_NOTE}"));
         assert!(lines[2].contains("--read-only"), "{lines:?}");
+        // The shared token names nobody, so the server refuses its approvals.
+        assert!(lines[2].contains("cannot approve"), "{lines:?}");
+        assert!(lines[2].contains("--token-file"), "{lines:?}");
         assert!(
             lines[1..].iter().all(|l| !l.contains("fullscopesecret")),
             "{lines:?}"
