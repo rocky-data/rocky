@@ -100,7 +100,7 @@ fn record_to_history(run: &RunRecord, audit: bool) -> RunHistoryRecord {
         triggering_identity,
         actor: run.actor.as_ref().filter(|_| audit).map(|actor| JobActor {
             name: actor.id.to_string(),
-            token_id: actor.token_id.clone().unwrap_or_default(),
+            token_id: actor.token_id.clone().filter(|t| !t.is_empty()),
         }),
         session_source,
         git_commit,
@@ -670,10 +670,10 @@ fn print_audit_table(runs: &[RunRecord]) {
     println!();
     println!("Governance audit trail (--audit):");
     println!(
-        "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
-        "RUN ID", "IDENTITY", "SOURCE", "COMMIT", "BRANCH", "CATALOG", "HOST"
+        "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
+        "RUN ID", "IDENTITY", "ACTOR", "SOURCE", "COMMIT", "BRANCH", "CATALOG", "HOST"
     );
-    println!("{}", "-".repeat(112));
+    println!("{}", "-".repeat(131));
     for run in runs {
         let run_id = &run.run_id;
         let identity = run.triggering_identity.as_deref().unwrap_or("-");
@@ -681,6 +681,13 @@ fn print_audit_table(runs: &[RunRecord]) {
             &identity[..17]
         } else {
             identity
+        };
+        let actor_name = run.actor.as_ref().map(|a| a.id.to_string());
+        let actor_full = actor_name.as_deref().unwrap_or("-");
+        let actor = if actor_full.len() > 17 {
+            &actor_full[..17]
+        } else {
+            actor_full
         };
         let source = session_source_str(run.session_source);
         let commit = run
@@ -707,8 +714,8 @@ fn print_audit_table(runs: &[RunRecord]) {
             host_full
         };
         println!(
-            "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
-            run_id, identity, source, commit, branch, catalog, host
+            "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
+            run_id, identity, actor, source, commit, branch, catalog, host
         );
     }
     println!();

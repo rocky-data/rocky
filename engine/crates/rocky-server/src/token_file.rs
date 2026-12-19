@@ -414,9 +414,10 @@ impl RefusalLog {
     /// [`REFUSAL_LOG_INTERVAL`]. A `true` records it as logged.
     ///
     /// Each reason is tracked on its own, so two reasons that alternate are
-    /// each logged once per interval. A good read in between does not reset
-    /// this. Reads that time out under load, between reads that work, must not
-    /// log each time.
+    /// each logged once per interval. A good read in between does not reset a
+    /// timeout: reads that time out under load, between reads that work, must
+    /// not log each time. It does reset every other reason (see
+    /// [`Self::recovered`]).
     fn is_due(&self, message: &str, now: Instant) -> bool {
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Drop expired reasons so the map stays small.
@@ -426,6 +427,16 @@ impl RefusalLog {
         }
         seen.insert(message.to_string(), now);
         true
+    }
+}
+
+impl RefusalLog {
+    /// A good read happened. Forget every reason except a timeout, so a file
+    /// that breaks the same way again within the interval is logged again.
+    fn recovered(&self) {
+        let timeout = TokenFileError::ReadUnfinished.to_string();
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|message, _| *message == timeout);
     }
 }
 
@@ -498,7 +509,10 @@ impl TokenFile {
     /// most once per [`REFUSAL_LOG_INTERVAL`].
     async fn load_or_refuse(&self) -> Option<TokenSet> {
         match self.load().await {
-            Ok(set) => Some(set),
+            Ok(set) => {
+                self.refusals.recovered();
+                Some(set)
+            }
             Err(error) => {
                 if self.refusals.is_due(&error.to_string(), Instant::now()) {
                     tracing::error!(
@@ -882,6 +896,18 @@ mod tests {
         assert!(log.is_due("a", at(60)), "a repeat is logged again");
         assert!(log.is_due("b", at(61)), "a new reason is logged at once");
         assert!(!log.is_due("b", at(62)));
+    }
+
+    #[test]
+    fn a_good_read_lets_the_same_refusal_log_again_but_not_a_timeout() {
+        let log = RefusalLog::default();
+        let at = Instant::now();
+        let timeout = TokenFileError::ReadUnfinished.to_string();
+        assert!(log.is_due("a", at));
+        assert!(log.is_due(&timeout, at));
+        log.recovered();
+        assert!(log.is_due("a", at), "a file that breaks again is logged");
+        assert!(!log.is_due(&timeout, at), "a timeout stays rate limited");
     }
 
     #[test]

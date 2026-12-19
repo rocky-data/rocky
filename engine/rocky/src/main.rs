@@ -3782,7 +3782,15 @@ fn reset_sigpipe() {
 
 /// Take the caller that `rocky serve` wrote to this job's stdin, then point
 /// stdin at `/dev/null`, so nothing this process starts gets the channel.
-fn adopt_serve_caller() -> Result<()> {
+fn adopt_serve_caller(principal_id: Option<&str>) -> Result<()> {
+    // clap checks `conflicts_with` only for a flag given before the
+    // subcommand; one placed after it reaches `cli.principal_id` unchecked.
+    if principal_id.is_some() {
+        anyhow::bail!(
+            "{} cannot be used with --principal-id: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
     if std::env::var_os("ROCKY_PRINCIPAL_ID").is_some() {
         anyhow::bail!(
             "{} cannot be used with ROCKY_PRINCIPAL_ID: they could name two people",
@@ -4122,7 +4130,7 @@ fn main() -> Result<()> {
     let cli = parse_cli();
     // Before anything here can start a process or a thread.
     if cli.caller_from_stdin {
-        adopt_serve_caller()?;
+        adopt_serve_caller(cli.principal_id.as_deref())?;
     }
     // A Pipes writer must receive EPIPE as a Rust error. With SIG_DFL,
     // Dagster closing its stream would kill this process before the run

@@ -20,9 +20,9 @@ class JobActor(BaseModel):
     """
     The person: the entry's `name` in the token file.
     """
-    token_id: str
+    token_id: str | None = None
     """
-    Which of that person's tokens was used.
+    Which of that person's tokens was used. Absent when the record does not say.
     """
 
 
