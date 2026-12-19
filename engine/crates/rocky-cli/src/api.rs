@@ -4366,7 +4366,7 @@ impl From<rocky_core::state::PersistedJobActor> for JobActor {
     fn from(actor: rocky_core::state::PersistedJobActor) -> Self {
         Self {
             name: actor.name,
-            token_id: actor.token_id,
+            token_id: Some(actor.token_id).filter(|t| !t.is_empty()),
         }
     }
 }

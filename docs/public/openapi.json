@@ -11770,13 +11770,15 @@
             "type": "string"
           },
           "token_id": {
-            "description": "Which of that person's tokens was used.",
-            "type": "string"
+            "description": "Which of that person's tokens was used. Absent when the record does not say.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "name",
-          "token_id"
+          "name"
         ],
         "type": "object"
       },

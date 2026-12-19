@@ -15691,8 +15691,10 @@ impl JobState {
 pub struct JobActor {
     /// The person: the entry's `name` in the token file.
     pub name: String,
-    /// Which of that person's tokens was used.
-    pub token_id: String,
+    /// Which of that person's tokens was used. Absent when the record does
+    /// not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
 }
 
 /// Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).

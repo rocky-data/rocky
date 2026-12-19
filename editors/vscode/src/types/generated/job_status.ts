@@ -97,8 +97,8 @@ export interface JobActor {
    */
   name: string;
   /**
-   * Which of that person's tokens was used.
+   * Which of that person's tokens was used. Absent when the record does not say.
    */
-  token_id: string;
+  token_id?: string | null;
   [k: string]: unknown;
 }
