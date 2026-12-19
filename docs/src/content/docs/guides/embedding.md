@@ -98,7 +98,9 @@ Read routes return the same payloads as the matching CLI command, byte for byte.
 | `GET /api/v1/freshness` (`?pipeline=`) | `rocky freshness --output json` | `checked_at`. Error messages are fixed text with no warehouse error, paths are cut, and it creates no DuckDB file. A busy state store is `503 engine_busy`. See below. |
 | `GET /api/v1/estimate` (`?model=`, `?pipeline=`) | `rocky estimate --output json` | `raw_explain` is empty, `explain_failed` reasons are fixed text, and it creates no DuckDB file. See below. |
 
-To approve a plan, use `POST /api/v1/jobs/approve` or `rocky review <plan-id> --approve`.
+To approve a plan, use `POST /api/v1/jobs/approve` with a person's [named token](#named-tokens), or `rocky review <plan-id> --approve` in a terminal.
+
+`can_approve` in `GET /api/v1/meta` says whether the token on the request may approve.
 
 `GET /api/v1/policy` returns the rules in file order with the fields that decide an outcome (scope, effect, `verify_after`, not `conditions`, which the engine parses and never evaluates), and the freezes in force that the read could see. It never writes. On a remote `[state]` backend it does not download the authoritative ledger, because that would replace the local file. It then reports `freeze_sources.ledger` as `local_mirror`, so a caller can tell a complete answer from a possibly stale one. Each rule's `autonomy_budget.used` counts the verify-after failures the rule burned inside its `window`. It is left out when the ledger is `local_mirror`, because a stale or missing local copy would show a count that is too low.
 
@@ -214,7 +216,14 @@ A plan it cannot read goes on to the child, which fails on it. `/jobs/apply` and
 
 **Spec digests.** A plan bound to a data product needs `expect_spec_digest`, passed as `rocky apply --expect-spec-digest <digest>`. The engine's refusals are plain errors, not coded ones. The digest must come from the caller's own record of the approved spec (`approval.spec_digest` in `rocky product status`), never from the plan. The server answers `400 bad_request` before it takes the lock if the value is empty, holds a space or control character, starts with `-`, or is over 200 characters. `/jobs/product_approve` passes the digest as `--expect-digest`. Its `name` is an ASCII letter or `_`, then letters, digits or `_`. The job approves the working spec only if its digest is exactly that value. Otherwise it fails with `approval-digest-mismatch` and writes nothing.
 
-**Approver identity.** An approval records the approver as `<server git email> (http_api)`: the channel, not the person. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. With a [named token](#named-tokens), the ledger row names its holder. Without one, it records an `unnamed` human: the approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
+**Approver identity.** Only a person's [named token](#named-tokens) may approve. This holds for `/jobs/approve` and `/jobs/product_approve`, on loopback too:
+
+| Status | When |
+|---|---|
+| `403 approval_needs_named_token` | The server has no token file, so it cannot say who approved. |
+| `403 agent_token_cannot_approve` | The token has class `agent`. |
+
+The approval names the token's holder. It also records the server's git identity, as `approver`. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. The approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
 
 `POST /api/v1/jobs/{id}/cancel` stops a job this server process started. It takes no body. The first request sends the job's process group `SIGTERM` and answers `202 {"job_id": ..., "signal": "terminate", "terminates_delivered": 1}`. `terminates_delivered` is the server's own count of SIGTERMs delivered to the job, this one included. A run of a replication pipeline handles it like Ctrl-C: it finishes the copies in flight, saves their state and exits. Other jobs stop at once. The second request sends `SIGTERM` again and also answers `"signal": "terminate"`. A run takes it as a forced exit: it cancels the warehouse statements it still waits on, then exits. If the job is still running 15 seconds later, the server sends `SIGKILL`. A third request sends `SIGKILL` at once and answers `"signal": "kill"`. On Windows every request kills the job. The route answers `202` only after the signal reached the job. The job then ends `cancelled`, or `succeeded` if it still exits 0. It keeps the mutation lane until its subprocess has exited. Errors:
 
@@ -331,11 +340,13 @@ The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex di
 |---|---|
 | Policy decision, approval, freeze | `rocky audit`: `principal_id`, with `principal_id_source: "serve_token"` and `principal_token_id` |
 | Run | `rocky history --audit`: `actor` |
-| Plan, product approval | Stored with the record. No command shows it yet |
+| Approval of a plan | `rocky review <plan-id> --status`: `approved_by`, read from the row the review marker points to |
+| Approval of a product | `rocky product status <name>`: `approval.approved_by` |
+| Plan | Stored with the record. No command shows it yet |
 
-The review marker and a product approval's `approver` still hold the server's git user. Scheduled and webhook runs never carry a token holder's name.
+`approved_by` holds `id`, `source` and `verified`. It is absent when the approver is unknown. The `approver` beside it still holds the server's git user. Scheduled and webhook runs never carry a token holder's name.
 
-**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` stays `false`.
+**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` and `approved_by.verified` stay `false`.
 
 ### The webhook route and TLS
 

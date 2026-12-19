@@ -15,7 +15,7 @@
 import { EyeIcon, ShieldExclamationIcon } from "@heroicons/react/20/solid";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { JobKind, JobStatus } from "@rocky-types/job_status";
-import type { MetaTokenScope } from "@rocky-types/meta";
+import type { MetaOutput, MetaTokenScope } from "@rocky-types/meta";
 import { ApiError } from "./api";
 import { JOB_POLL_MS, JobStore, defaultJobClient, idleRecord, jobKey } from "./jobs/store";
 import type { CancelView, JobClient, JobView } from "./jobs/store";
@@ -24,7 +24,12 @@ import { READ_BUTTON } from "./components";
 
 /** What the page may do. */
 export type WriteAccess =
-  | { kind: "operator"; scope: MetaTokenScope | null }
+  | {
+      kind: "operator";
+      scope: MetaTokenScope | null;
+      /** Whether the token names a person, which an approval needs. */
+      canApprove: boolean;
+    }
   | { kind: "read_only"; reason: string };
 
 /** Why a read-only page cannot write, said the same way everywhere. */
@@ -36,16 +41,26 @@ const UNKNOWN: WriteAccess = {
   reason: "The engine has not said yet what this UI may change.",
 };
 
-/** The access the engine's `token_scope` grants. */
-export function accessFromScope(scope: MetaTokenScope | null | undefined): WriteAccess {
-  switch (scope) {
+/** Why an approve button is off while other writes work. */
+export const APPROVE_NEEDS_PERSON =
+  "An approval records who approved, so it needs your own named token (rocky serve --token-file), of class human. Or approve in a terminal.";
+
+/** Why this page cannot approve although it may write, or nothing. */
+export function approveBlockedReason(access: WriteAccess): string | undefined {
+  return access.kind === "operator" && !access.canApprove ? APPROVE_NEEDS_PERSON : undefined;
+}
+
+/** The access the engine's `token_scope` and `can_approve` grant. */
+export function accessFromMeta(meta: Pick<MetaOutput, "token_scope" | "can_approve">): WriteAccess {
+  const canApprove = meta.can_approve === true;
+  switch (meta.token_scope) {
     case "read_only":
       return { kind: "read_only", reason: READ_ONLY_REASON };
     case "full":
-      return { kind: "operator", scope: "full" };
+      return { kind: "operator", scope: "full", canApprove };
     case null:
     case undefined:
-      return { kind: "operator", scope: null };
+      return { kind: "operator", scope: null, canApprove };
   }
 }
 
@@ -307,17 +322,20 @@ export function ConfirmedWrite({
   question,
   confirmLabel,
   busy,
+  disabledReason,
   onConfirm,
 }: {
   label: string;
   question: string;
   confirmLabel: string;
   busy: boolean;
+  /** A reason this action cannot run now, beyond read-only mode. */
+  disabledReason?: string;
   onConfirm: () => void;
 }) {
   const [asking, setAsking] = useState(false);
-  if (!asking || busy) {
-    return <WriteButton label={label} busy={busy} onClick={() => setAsking(true)} />;
+  if (!asking || busy || disabledReason !== undefined) {
+    return <WriteButton label={label} busy={busy} disabledReason={disabledReason} onClick={() => setAsking(true)} />;
   }
   return (
     <div

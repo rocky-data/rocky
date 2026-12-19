@@ -17,21 +17,42 @@
 //!
 //! An approval also records one row in the policy-decision ledger. The
 //! server's `ROCKY_PRINCIPAL_ID` / `ROCKY_PRINCIPAL` name its operator, so the
-//! approve child drops them: the row names an `unnamed` human over `http_api`.
+//! approve child drops them: the row names the holder of the token, a human,
+//! over `http_api`. A server with no named tokens refuses the approval.
 //!
 //! Every other job child drops `ROCKY_PRINCIPAL_ID` too; the freeze job shows
 //! it, since it records a row with no warehouse and no `[policy]` block.
+
+#![cfg(unix)]
 
 mod common;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn rocky() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rocky"))
+}
+
+/// Alice's secret, and its SHA-256 digest.
+const ALICE: &str = "rocky_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ALICE_DIGEST: &str = "108335ded39ded7cd2dfce5598123c80b22d78ced056f8029c1b4a808fcefe7d";
+
+/// A token file with one entry, Alice's.
+fn token_file(dir: &Path) -> std::path::PathBuf {
+    let file = dir.join("tokens.toml");
+    let entry = format!(
+        "[[token]]\ntoken_id = \"alice-1\"\nname = \"alice\"\nclass = \"human\"\n\
+         scope = \"full\"\ndigest = \"sha256:{ALICE_DIGEST}\"\nexpires = \"never\"\n\
+         revoked = false\n"
+    );
+    std::fs::write(&file, entry).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    file
 }
 
 /// A child process that is killed when the test ends, pass or fail.
@@ -44,7 +65,8 @@ impl Drop for Server {
     }
 }
 
-/// One HTTP/1.0 request: the status line and the body.
+/// One HTTP/1.0 request with Alice's token: the status line and the body. A
+/// server with no token file ignores the token.
 fn http(port: u16, method: &str, path: &str, body: &str) -> (String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
@@ -52,7 +74,8 @@ fn http(port: u16, method: &str, path: &str, body: &str) -> (String, String) {
         .expect("read timeout");
     write!(
         stream,
-        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {ALICE}\r\n\
+         Content-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -105,8 +128,9 @@ fn project_with_a_backfill_plan(dir: &Path) -> (std::path::PathBuf, String) {
     (root, plan_id)
 }
 
-/// `rocky serve` on a free loopback port, no token, with `gitconfig` as the
-/// only git configuration the server and its children can see.
+/// `rocky serve` on a free loopback port, with `gitconfig` as the only git
+/// configuration the server and its children can see. No token, unless `env`
+/// names a token file.
 ///
 /// Started from the directory ABOVE the project, with `--config` naming the
 /// project's `rocky.toml`: the approve child must still write its marker in
@@ -224,10 +248,22 @@ fn the_approve_job_stamps_http_api_and_the_identity_or_refuses_without_one() {
         .join("plans")
         .join(format!("{plan_id}.reviewed.json"));
 
-    // No git identity: the job fails with the stable code, and no marker.
+    // No token file: the server cannot say who approves, so it refuses.
     let empty = dir.path().join("empty.gitconfig");
     std::fs::write(&empty, "").unwrap();
     let (server, port) = serve(dir.path(), &root, &empty, &[]);
+    let body = format!(r#"{{"plan_id":"{plan_id}"}}"#);
+    let (status, body) = http(port, "POST", "/api/v1/jobs/approve", &body);
+    assert!(status.contains("403"), "{status}: {body}");
+    assert!(body.contains("approval_needs_named_token"), "{body}");
+    assert!(!marker.exists(), "a refused approval must write no marker");
+    drop(server);
+
+    let tokens = token_file(dir.path());
+    let tokens = ("ROCKY_SERVE_TOKEN_FILE", tokens.to_str().unwrap());
+
+    // No git identity: the job fails with the stable code, and no marker.
+    let (server, port) = serve(dir.path(), &root, &empty, &[tokens]);
     let job = approve(port, &plan_id);
     assert_eq!(job["state"], "failed", "{job}");
     assert!(
@@ -257,6 +293,7 @@ fn the_approve_job_stamps_http_api_and_the_identity_or_refuses_without_one() {
         &root,
         &named,
         &[
+            tokens,
             ("ROCKY_PRINCIPAL_ID", "operator"),
             ("ROCKY_PRINCIPAL", "agent"),
         ],
@@ -289,8 +326,8 @@ fn the_approve_job_stamps_http_api_and_the_identity_or_refuses_without_one() {
     let row = &rows[0];
     assert_eq!(row["plan_id"], plan_id.as_str(), "{row}");
     assert_eq!(row["approval_channel"], "http_api", "{row}");
-    assert_eq!(row["principal_id"], "unnamed", "{row}");
-    assert_eq!(row["principal_id_source"], "default", "{row}");
+    assert_eq!(row["principal_id"], "alice", "{row}");
+    assert_eq!(row["principal_id_source"], "serve_token", "{row}");
     assert_eq!(row["principal"], "human", "{row}");
     assert_eq!(row["capability"], "backfill", "{row}");
     assert_eq!(row["effect"], "allow", "{row}");

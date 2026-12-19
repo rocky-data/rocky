@@ -9226,6 +9226,17 @@ impl StateStore {
         Ok(results)
     }
 
+    /// Read the one policy decision stored under `key`
+    /// ([`policy_decision_key`]). `None` when this store has no such row.
+    pub fn policy_decision(&self, key: &str) -> Result<Option<PolicyDecisionRecord>, StateError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(POLICY_DECISIONS)?;
+        table
+            .get(key)?
+            .map(|value| serde_json::from_slice(value.value()).map_err(StateError::from))
+            .transpose()
+    }
+
     // -----------------------------------------------------------------------
     // Input-match index + provenance (auditable-reuse spine — dormant)
     // -----------------------------------------------------------------------

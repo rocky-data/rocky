@@ -4416,7 +4416,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!("`rocky review --status` needs a <plan-id>");
                 };
-                rocky_cli::commands::run_review_status(&cli.config, &plan_id, json)
+                rocky_cli::commands::run_review_status(&state_path, &plan_id, json)
             } else {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!(

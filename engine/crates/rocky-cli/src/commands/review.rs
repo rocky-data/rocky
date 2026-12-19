@@ -1471,10 +1471,70 @@ pub(crate) fn write_test_review_marker(root: &Path, plan_id: &str) {
 /// that is malformed or names a different plan is an ERROR (the same distinct
 /// refusal the apply gate raises), never a silent `false` a polling runner
 /// would wait on forever.
+///
+/// It opens no state store, so `approved_by` is always absent. The fulfillment
+/// loop calls this one while it holds its own store. To show the approver,
+/// call [`compute_review_status_with_approver`].
 pub fn compute_review_status(
     root: &Path,
     plan_id: &str,
 ) -> Result<crate::output::ReviewStatusOutput> {
+    review_status_and_row_key(root, plan_id).map(|(status, _)| status)
+}
+
+/// [`compute_review_status`], plus the person the approval row names.
+///
+/// Display only. A store or a row that cannot be read leaves `approved_by`
+/// absent and never changes `reviewed`.
+pub fn compute_review_status_with_approver(
+    root: &Path,
+    state_path: &Path,
+    plan_id: &str,
+) -> Result<crate::output::ReviewStatusOutput> {
+    let (mut status, row_key) = review_status_and_row_key(root, plan_id)?;
+    status.approved_by = row_key.and_then(|key| approved_by(state_path, plan_id, &key));
+    Ok(status)
+}
+
+/// The redb cache budget for reading one approval row: open, read, drop.
+const APPROVAL_ROW_CACHE_BYTES: usize = 1 << 20;
+
+/// The person that the approval row under `row_key` names, or `None` when that
+/// is unknown here.
+///
+/// The marker is a project file, so it can hold any key. The row must be an
+/// approval of this plan. There is no fallback to another row of the plan: it
+/// could name someone who did not make the approval the marker stands for.
+fn approved_by(
+    state_path: &Path,
+    plan_id: &str,
+    row_key: &str,
+) -> Option<crate::output::ApprovedBy> {
+    let row = StateStore::open_read_only_or_empty_with_cache(state_path, APPROVAL_ROW_CACHE_BYTES)
+        .and_then(|store| store.policy_decision(row_key));
+    match row {
+        Ok(Some(row)) if row.plan_id == plan_id && row.approval.is_some() => {
+            row.principal_ref.map(Into::into)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                target: "rocky::review",
+                plan_id,
+                %error,
+                "cannot read the approval row, so the approver is unknown"
+            );
+            None
+        }
+    }
+}
+
+/// The status, and the key of the approval row the marker points to. Both come
+/// from one read of the marker.
+fn review_status_and_row_key(
+    root: &Path,
+    plan_id: &str,
+) -> Result<(crate::output::ReviewStatusOutput, Option<String>)> {
     let plan = read_plan(root, plan_id)
         .with_context(|| format!("failed to read plan '{plan_id}' for status"))?;
     let product_id = plan
@@ -1488,14 +1548,15 @@ pub fn compute_review_status(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let (reviewed, reviewed_at, approver, breaking_change_count) =
+    let (reviewed, reviewed_at, approver, breaking_change_count, row_key) =
         match review_marker_state(root, plan_id) {
-            ReviewMarkerState::Absent => (false, None, None, None),
+            ReviewMarkerState::Absent => (false, None, None, None, None),
             ReviewMarkerState::Approved(marker) => (
                 true,
                 Some(marker.reviewed_at),
                 Some(marker.approver),
                 Some(marker.breaking_change_count as u64),
+                marker.decision_ref,
             ),
             ReviewMarkerState::Invalid { reason } => bail!(
                 "review marker for plan '{plan_id}' is invalid: {reason}. A truncated or \
@@ -1504,7 +1565,7 @@ pub fn compute_review_status(
             ),
         };
 
-    Ok(crate::output::ReviewStatusOutput {
+    let status = crate::output::ReviewStatusOutput {
         version: VERSION.to_string(),
         command: "review_status".to_string(),
         plan_id: plan_id.to_string(),
@@ -1512,17 +1573,37 @@ pub fn compute_review_status(
         reviewed,
         reviewed_at,
         approver,
+        approved_by: None,
         breaking_change_count,
         product_id,
         spec_digest,
-    })
+    };
+    Ok((status, row_key))
+}
+
+/// The person behind an approval, in words. An absent person is unknown, and
+/// is never read as the git identity beside it.
+pub(crate) fn approved_by_line(approved_by: Option<&crate::output::ApprovedBy>) -> String {
+    use rocky_core::config::PrincipalIdSource;
+    let Some(person) = approved_by else {
+        return "unknown (no readable approval row)".to_string();
+    };
+    match person.source {
+        PrincipalIdSource::ServeToken => {
+            format!("{} (rocky serve checked their token)", person.id)
+        }
+        PrincipalIdSource::Flag | PrincipalIdSource::Env => {
+            format!("{} (named by the caller, not checked)", person.id)
+        }
+        PrincipalIdSource::McpProfile => format!("{} (an MCP server)", person.id),
+        PrincipalIdSource::Default => "no named person".to_string(),
+    }
 }
 
 /// Execute `rocky review <plan-id> --status`.
-pub fn run_review_status(config_path: &Path, plan_id: &str, output_json: bool) -> Result<()> {
-    let _ = config_path; // status is plan+marker only; kept for CLI symmetry.
+pub fn run_review_status(state_path: &Path, plan_id: &str, output_json: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to get current working directory")?;
-    let output = compute_review_status(&cwd, plan_id)?;
+    let output = compute_review_status_with_approver(&cwd, state_path, plan_id)?;
     if output_json {
         crate::output::print_json(&output)?;
     } else {
@@ -1540,6 +1621,10 @@ pub fn run_review_status(config_path: &Path, plan_id: &str, output_json: bool) -
         println!("plan {} ({}): {state}", output.plan_id, output.kind);
         if let Some(approver) = &output.approver {
             println!("  {}", approver_line(approver));
+            println!(
+                "  approver: {}",
+                approved_by_line(output.approved_by.as_ref())
+            );
         }
         if let (Some(product), Some(digest)) = (&output.product_id, &output.spec_digest) {
             println!("  product: {product} @ {digest}");
@@ -3806,6 +3891,98 @@ mod tests {
             !ai_plan_is_reviewed(dir.path(), &plan_id),
             "a copied marker from another plan never approves this one"
         );
+        Ok(())
+    }
+
+    /// The status names the person from the one row the marker points to. Any
+    /// other row of the plan is never used, and what cannot be read is unknown,
+    /// not an error.
+    #[test]
+    fn the_status_names_only_the_person_on_the_row_the_marker_points_to() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let state = root.join("state.redb");
+        let plan = |n: u32| {
+            crate::plan_store::write_plan(
+                root,
+                PlanKind::AiAuthored,
+                &serde_json::json!({ "parallel": n }),
+            )
+        };
+        let (plan_id, other_plan) = (plan(1)?, plan(2)?);
+        let row = |plan_id: &str, actor: PrincipalRef| {
+            let ctx = ApprovalContext {
+                actor,
+                principal: PolicyPrincipal::Human,
+            };
+            let kind = PlanKind::AiAuthored;
+            approval_record(plan_id, &kind, &ctx, SessionSource::HttpApi, "", 0, vec![])
+        };
+        let flag = |id: &str| PrincipalRef::resolve(Some(id), None, None).unwrap();
+        let alice = PrincipalRef {
+            source: rocky_core::config::PrincipalIdSource::ServeToken,
+            token_id: Some("alice-1".to_string()),
+            ..flag("alice")
+        };
+        let named = row(&plan_id, alice);
+        let unnamed = row(&plan_id, PrincipalRef::unnamed());
+        let later = row(&plan_id, flag("bob"));
+        let other = row(&other_plan, flag("carol"));
+        let mut old = row(&plan_id, flag("dan"));
+        old.principal_ref = None;
+        let mut verdict = row(&plan_id, flag("erin"));
+        verdict.approval = None;
+        let key = |r: &PolicyDecisionRecord| {
+            rocky_core::state::policy_decision_key(&r.timestamp, &r.plan_id, &r.model)
+        };
+        {
+            let store = StateStore::open(&state)?;
+            for r in [&named, &unnamed, &later, &other, &old, &verdict] {
+                store.record_policy_decision(r)?;
+            }
+            assert_eq!(store.list_policy_decisions()?.len(), 6, "six keys");
+        }
+
+        let status = |row_key: Option<String>, state: &Path| {
+            let marker = ReviewMarker {
+                decision_ref: row_key,
+                ..dummy_marker(&plan_id)
+            };
+            write_review_marker(root, &plan_id, &marker).unwrap();
+            let status = compute_review_status_with_approver(root, state, &plan_id).unwrap();
+            assert!(status.reviewed, "the approver never changes the sign-off");
+            status.approved_by.map(|who| {
+                assert!(!who.verified);
+                (who.id, serde_json::to_value(who.source).unwrap())
+            })
+        };
+        let who = |id: &str, source: &str| Some((id.to_string(), source.into()));
+        assert_eq!(
+            status(Some(key(&named)), &state),
+            who("alice", "serve_token")
+        );
+        assert_eq!(status(Some(key(&later)), &state), who("bob", "flag"));
+        assert_eq!(
+            status(Some(key(&unnamed)), &state),
+            who("unnamed", "default")
+        );
+        for (row_key, why) in [
+            (None, "a marker from before the field"),
+            (Some("no such row".to_string()), "a missing row"),
+            (Some(key(&other)), "another plan's row"),
+            (Some(key(&old)), "a row with no person"),
+            (Some(key(&verdict)), "a row that is no approval"),
+        ] {
+            assert_eq!(status(row_key, &state), None, "{why}");
+        }
+        assert_eq!(status(Some(key(&named)), &root.join("none.redb")), None);
+        assert!(!root.join("none.redb").exists(), "a read creates no store");
+        let broken = root.join("broken.redb");
+        std::fs::write(&broken, "not a store")?;
+        assert_eq!(status(Some(key(&named)), &broken), None);
+
+        // The loop's oracle opens no store, so it never names anyone.
+        assert!(compute_review_status(root, &plan_id)?.approved_by.is_none());
         Ok(())
     }
 

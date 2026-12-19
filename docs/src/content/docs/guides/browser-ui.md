@@ -148,13 +148,13 @@ The change screen shows:
 
 Sample rows are masked before they leave the engine. The workspace `[mask]` block decides first: a strategy masks the column, and `none` returns it raw. `[classifications.allow_unmasked]` is only the fallback for a tag that block does not answer. The engine refuses the whole sample when a classified column has no `[mask]` entry and is not in the list, or is answered only under `[mask.<env>]`. The refusal names every column and tag, and both ways out.
 
-In operator mode, the change screen can approve and apply the change. With a read-only token, the buttons are disabled and say why. You can always approve in a terminal:
+In operator mode, the change screen can apply the change. It can approve the change only if you signed in with your own [named token](/guides/embedding/#named-tokens), of class `human`, because the approval records who approved. Otherwise the buttons are disabled and say why. You can always approve in a terminal:
 
 ```bash
 rocky review <plan-id> --approve
 ```
 
-An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api`. If you signed in with a [named token](/guides/embedding/#named-tokens), the row names you. Otherwise the actor is `unnamed`. Every job drops the server's `ROCKY_PRINCIPAL_ID`, and the approve job also drops `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
+An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api`, and the row names you. The page then shows your name, and that the server checked your token. For an approval made elsewhere, it shows the name on that approval's own row. If nobody was named, or the row cannot be read here, the page says so. It shows the git identity beside that, and says whose it is. Every job drops the server's `ROCKY_PRINCIPAL_ID`, and the approve job also drops `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
 
 A change bound to a data product shows a **Spec digest you approved** box instead. It is always empty when the page opens. Type the digest of the spec you approved: it is `approval.spec_digest` in `rocky product status <name>`, never the change's own digest, or the change would be compared with itself. Apply stays off until the change is approved and the box holds a digest. The page asks you to confirm and sends exactly that digest. The engine refuses the apply if the digests differ, and the page shows the engine's last `Error:` lines (paths and secrets removed) naming both. The terminal form:
 
@@ -252,7 +252,7 @@ Two of the thirteen areas open nothing today. The sidebar folds them under **No 
 
 ## Operator mode
 
-Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. The page then shows **Operator mode — changes run as this server's user** at all times.
+Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. To approve a change or a product's spec, you also need your own [named token](/guides/embedding/#named-tokens). The page then shows **Operator mode — changes run as this server's user** at all times.
 
 With a read-only token, the write controls are disabled and say why. While a job runs, its button says `running…`. A failed job shows its errors, or the final `Error:` lines, never the server's log lines.
 
@@ -264,10 +264,10 @@ Know these limits:
 - **A tunnel or local proxy looks local.** An SSH `-L` tunnel, `kubectl port-forward`, or a same-machine proxy (nginx, Caddy) that sends `Host: 127.0.0.1` keeps the server in operator mode. Use `--read-only`, or name the proxy host with `--allowed-host`.
 - **`--open` shows the token** in the opener's command line, which other local users can read with `ps`. On a shared machine, pass `--token` and `--read-only`.
 - **Other local pages get the cookie.** Browsers do not separate cookies by port. A page from another server on this machine receives it but cannot write with it, because a write needs this server's exact origin and `X-Rocky-UI: 1`. Each server uses its own cookie name, so two servers do not end each other's sessions.
-- **One shared token does everything.** It can plan, approve and apply, as the CLI user can. Approving in the UI is not a second person's sign-off.
+- **One shared token does everything but approve.** It can plan and apply, as the CLI user can. It names nobody, so the server refuses an approval with it (`403 approval_needs_named_token`). Approve in a terminal, or start the server with `--token-file`. One entry is enough if you work alone. On Windows, and on a server that is bound to a network or uses `--allowed-host` or `--allowed-origin`, approve in a terminal: a named token with full scope is not accepted there.
 - **The webhook route has its own secret.** `/api/v1/hooks/trigger/{pipeline}` checks an HMAC signature. It is the one write route outside the Bearer token.
 
-An approval from the UI records the approver source `http_api` and the server's git identity. That names the channel. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
+An approval from the UI records your name from the token, the channel `http_api`, and the server's git identity. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
 
 ### Change freeze
 
@@ -313,7 +313,7 @@ The server enforces the same rules for calls that skip the page (`409 branch_app
 
 A product's page shows **Approve spec** when the current spec has no approval, or differs from the approved one. The confirm question names the product, the spec digest the page read, the output model, and the approval it replaces. The server then runs `rocky product approve <name> --expect-digest <digest>`. If the spec on disk changed after the page read it, the command refuses with `approval-digest-mismatch`, names both digests and writes nothing: read the spec again. The result also says when the spec was already approved. The engine refuses a new spec revision while fulfillment work is in flight, and the page shows that refusal.
 
-The approver is stored as `<server git email> (http_api)`. A terminal approval stores the bare email. The label does not prove who was at the page. If the server cannot read `git config user.email`, or it is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing.
+The approval records your name from your [named token](/guides/embedding/#named-tokens), and the product page shows it. Without a named token, the button is disabled and the page shows the terminal command. The record also stores the server's git identity, as `<server git email> (http_api)`. A terminal approval stores the bare email and no name. If the server cannot read `git config user.email`, or it is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing.
 
 ### Optimize tables
 

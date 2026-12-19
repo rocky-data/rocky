@@ -980,6 +980,11 @@ pub struct ProductApprovalOutput {
     pub spec_digest: String,
     /// Best-effort approver identity.
     pub approver: String,
+    /// The person whose `rocky serve` named token approved. Absent when the
+    /// record names none: the approval was made in a terminal, or by a release
+    /// that did not record one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<crate::output::ApprovedBy>,
     /// RFC3339 approval instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<String>,
@@ -1033,6 +1038,11 @@ pub struct ProductApproveOutput {
     pub output_model: String,
     /// Best-effort approver identity recorded on the approval.
     pub approver: String,
+    /// The person whose `rocky serve` named token approved. Absent when the
+    /// record names none: the approval was made in a terminal, or by a release
+    /// that did not record one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<crate::output::ApprovedBy>,
     /// RFC3339 approval instant.
     pub approved_at: String,
     /// Project-root-relative path of the immutable snapshot file.
@@ -2122,6 +2132,7 @@ fn approval_output(record: &ProductApprovalRecord) -> ProductApprovalOutput {
     ProductApprovalOutput {
         spec_digest: record.spec_digest.clone(),
         approver: record.approver.clone(),
+        approved_by: record.actor.clone().map(Into::into),
         approved_at: record.approved_at.clone(),
         snapshot_path: record.snapshot_path.clone(),
     }
@@ -2246,6 +2257,7 @@ fn product_approve_with(
             spec_digest: parsed.digest.clone(),
             output_model: parsed.output_model().to_string(),
             approver: existing.approver.clone(),
+            approved_by: existing.actor.clone().map(Into::into),
             approved_at: existing.approved_at.clone().unwrap_or_default(),
             snapshot_path: existing.snapshot_path.clone(),
             previous_state,
@@ -2357,6 +2369,7 @@ fn product_approve_with(
             output_model: parsed.output_model().to_string(),
             spec_digest: parsed.digest.clone(),
             approver,
+            approved_by: approval.actor.map(Into::into),
             approved_at: now,
             snapshot_path,
             previous_state,
@@ -3018,6 +3031,12 @@ pub fn run_product_status(
                         .map(|intact| intact.to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
                 );
+                if let Some(person) = &approval.approved_by {
+                    println!(
+                        "  approver: {}",
+                        super::review::approved_by_line(Some(person))
+                    );
+                }
                 if let Some(false) = output.spec_matches_approval {
                     println!("  note: the working spec differs from the approved revision");
                 }

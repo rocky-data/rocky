@@ -246,11 +246,11 @@ A crash between step 1 and step 2 leaves only an orphan snapshot file — harmle
 
 The approver identity is the same best-effort git identity the review marker records. It is an attribution, not an authentication.
 
-The command reads the channel from `ROCKY_SESSION_SOURCE`, as `rocky review --approve` does. In a terminal, `approver` is the bare email. In a job that `rocky serve` started (the browser UI, or `POST /api/v1/jobs/product_approve`), `ROCKY_SESSION_SOURCE=http_api` is set and `approver` is `<email> (http_api)`. That job refuses with `approver_identity_unresolved`, and writes nothing, when the git identity cannot be read or is literally `unknown`. The label names the channel, not the person.
+The command reads the channel from `ROCKY_SESSION_SOURCE`, as `rocky review --approve` does. In a terminal, `approver` is the bare email. In a job that `rocky serve` started (the browser UI, or `POST /api/v1/jobs/product_approve`), `ROCKY_SESSION_SOURCE=http_api` is set and `approver` is `<email> (http_api)`. That job refuses with `approver_identity_unresolved`, and writes nothing, when the git identity cannot be read or is literally `unknown`. The label names the channel, not the person. The person is in `approved_by`, from the [named token](/guides/embedding/#named-tokens) that job needs.
 
 ### JSON output
 
-`ProductApproveOutput`: `spec_digest`, `approver`, `approved_at`, `snapshot_path`, `previous_state`, and `already_approved`.
+`ProductApproveOutput`: `spec_digest`, `approver`, `approved_by` (`id`, `source`, `verified`; absent when the record names no person), `approved_at`, `snapshot_path`, `previous_state`, and `already_approved`.
 
 ---
 
@@ -262,7 +262,7 @@ Read-only report. Writes nothing, recovers nothing.
 rocky product status revenue_daily
 ```
 
-Reports: the spec's identity (or its parse error), the committed lowering phase, byte-verification of every committed artifact against the manifest, whether a crashed commit's journal is pending (the next `compile` resolves it), the approval record with snapshot integrity, whether the working spec still matches the approved revision, and the persisted fulfillment state with its journal row count.
+Reports: the spec's identity (or its parse error), the committed lowering phase, byte-verification of every committed artifact against the manifest, whether a crashed commit's journal is pending (the next `compile` resolves it), the approval record with snapshot integrity and, when the record names one, the person who approved (`approval.approved_by`), whether the working spec still matches the approved revision, and the persisted fulfillment state with its journal row count.
 
 When the spec declares `deliver_by`, status also reports `delivery`:
 

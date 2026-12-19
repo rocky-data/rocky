@@ -1135,15 +1135,17 @@ fn http_post(port: u16, path: &str, extra: &str, body: &str) -> (String, String,
 }
 
 /// **The browser's approve path, end to end, over TCP.** A given `--token`
-/// with no scope on loopback is operator mode (stderr says so). The printed
-/// `/login?t=` link trades it for the session cookie. The cookie, with this
-/// server's exact `Origin` and `X-Rocky-UI: 1`, submits
-/// `POST /api/v1/jobs/approve` on a real review-gated plan. The job runs
-/// the real `rocky review --approve` child to success, and the marker says
-/// `http_api`. The same cookie write without `X-Rocky-UI` is refused.
+/// with no scope on loopback is operator mode (stderr says so), but it names
+/// nobody, so its session cannot approve. With `--token-file`, Alice signs in
+/// through the form. Her cookie, with this server's exact `Origin` and
+/// `X-Rocky-UI: 1`, submits `POST /api/v1/jobs/approve` on a real
+/// review-gated plan. The job runs the real `rocky review --approve` child to
+/// success, and the marker says `http_api`. The same cookie write without
+/// `X-Rocky-UI` is refused.
 ///
 /// Needs the embedded page, like the tests above, so it skips without
 /// `engine/ui/dist`.
+#[cfg(unix)]
 #[test]
 fn a_cookie_session_approves_a_real_plan_through_the_approve_job() {
     let dist_index = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/dist/index.html");
@@ -1249,6 +1251,73 @@ fn a_cookie_session_approves_a_real_plan_through_the_approve_job() {
         .to_string();
     let origin = format!("http://127.0.0.1:{port}");
 
+    // The shared token names nobody, so its session cannot approve.
+    let body = format!(r#"{{"plan_id":"{plan_id}"}}"#);
+    let (status, _, refused) = http_post(
+        port,
+        "/api/v1/jobs/approve",
+        &format!("Cookie: {cookie}\r\nOrigin: {origin}\r\nX-Rocky-UI: 1\r\n"),
+        &body,
+    );
+    assert!(status.contains("403"), "{status}: {refused}");
+    assert!(refused.contains("approval_needs_named_token"), "{refused}");
+
+    // A given full-scope token under `--ui` is operator mode, and stderr says
+    // so, without the token.
+    drop(server);
+    let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
+    assert!(stderr.contains("operator mode"), "{stderr}");
+    assert!(!stderr.contains("per-process token"), "{stderr}");
+    assert!(!stderr.contains("s3cret"), "{stderr}");
+
+    // The same project, with Alice's named token.
+    use std::os::unix::fs::PermissionsExt as _;
+    let secret = format!("rocky_{}", "a".repeat(64));
+    let tokens = dir.path().join("tokens.toml");
+    std::fs::write(
+        &tokens,
+        "[[token]]\ntoken_id = \"alice-1\"\nname = \"alice\"\nclass = \"human\"\n\
+         scope = \"full\"\n\
+         digest = \"sha256:108335ded39ded7cd2dfce5598123c80b22d78ced056f8029c1b4a808fcefe7d\"\n\
+         expires = \"never\"\nrevoked = false\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let _server = Server(
+        rocky_here()
+            .current_dir(dir.path())
+            .arg("--config")
+            .arg(root.join("rocky.toml"))
+            .arg("--state-path")
+            .arg(&state)
+            .args(["serve", "--ui", "--port", &port.to_string(), "--token-file"])
+            .arg(&tokens)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rocky serve --ui --token-file"),
+    );
+    wait_for_health(port);
+    let (status, headers, _) = http_post(
+        port,
+        "/login",
+        &format!("Origin: {origin}\r\n"),
+        &format!("t={secret}"),
+    );
+    assert!(status.contains("303"), "{status}");
+    let cookie = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "))
+        .and_then(|v| v.split(';').next())
+        .expect("a session cookie")
+        .to_string();
+
     // Without `X-Rocky-UI`, a cookie write is refused.
     let (status, _, body) = http_post(
         port,
@@ -1301,12 +1370,4 @@ fn a_cookie_session_approves_a_real_plan_through_the_approve_job() {
     assert_eq!(written["plan_id"], plan_id.as_str());
     assert_eq!(written["approver"]["source"], "http_api");
     assert_eq!(written["approver"]["email"], "operator@example.com");
-
-    // A given full-scope token under `--ui` is operator mode, and stderr says
-    // so, without the token.
-    drop(server);
-    let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
-    assert!(stderr.contains("operator mode"), "{stderr}");
-    assert!(!stderr.contains("per-process token"), "{stderr}");
-    assert!(!stderr.contains("s3cret"), "{stderr}");
 }
