@@ -2093,7 +2093,8 @@ enum Command {
         /// `--allowed-origin`. Unix only.
         #[arg(long = "token-file", value_name = "PATH")]
         token_file: Option<PathBuf>,
-        /// What `--token` may do. `full` (the default) reaches every route.
+        /// What `--token` may do. `full` (the default) reaches every route,
+        /// but cannot approve: that needs a named token (see `--token-file`).
         /// `read-only` authenticates the same way but is refused `403` on any
         /// request whose method is not `GET`, `HEAD`, or `OPTIONS`. Falls
         /// back to `ROCKY_SERVE_TOKEN_SCOPE`. Setting a scope without a token
@@ -2118,11 +2119,12 @@ enum Command {
         /// source, build with `--features ui`. On loopback with no token
         /// configured, a per-process token is generated: a new one each time
         /// the server starts. It is full scope (operator mode: the UI can
-        /// run, plan, approve and apply as the user running the server)
-        /// unless `--read-only` is given, or `--allowed-host` /
-        /// `--allowed-origin` mark the server as shared. Operator mode is
-        /// for a single-user machine. On a shared host, or any non-loopback
-        /// host, pass `--token` with `--read-only`. With `--scheduler`,
+        /// run, plan and apply as the user running the server, and cannot
+        /// approve: that needs a named token, see `--token-file`) unless
+        /// `--read-only` is given, or `--allowed-host` / `--allowed-origin`
+        /// mark the server as shared. Operator mode is for a single-user
+        /// machine. On a shared host, or any non-loopback host, pass
+        /// `--token` with `--read-only`. With `--scheduler`,
         /// `ROCKY_WEBHOOK_SECRET` is required. Prints the address to open,
         /// token included.
         #[arg(long)]
@@ -4416,7 +4418,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!("`rocky review --status` needs a <plan-id>");
                 };
-                rocky_cli::commands::run_review_status(&cli.config, &plan_id, json)
+                rocky_cli::commands::run_review_status(&state_path, &plan_id, json)
             } else {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!(

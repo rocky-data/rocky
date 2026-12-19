@@ -391,6 +391,12 @@ fn route_table() -> Vec<Route> {
         description: "The request body or a header could not be parsed.",
         body: Body::Component("ErrorEnvelope"),
     };
+    const APPROVAL_REFUSED: Resp = Resp {
+        status: "403",
+        description: "The request does not carry a person's named token \
+                  (`approval_needs_named_token`, `agent_token_cannot_approve`).",
+        body: Body::Component("ErrorEnvelope"),
+    };
     const MUTATION_IN_PROGRESS: Resp = Resp {
         status: "409",
         description: "Another run/apply job already holds the single-mutating-job permit. \
@@ -831,14 +837,21 @@ fn route_table() -> Vec<Route> {
             description: "Approve a plan: runs `rocky review <plan_id> --approve` as a job. \
                  Takes the single-mutating-job permit (409 while a run, apply, approve, freeze, unfreeze, preview or product approval \
                  holds it). `plan_id` must be 64 lowercase hex characters (400 \
-                 `invalid_plan_id`). The marker records approver source `http_api` and the \
+                 `invalid_plan_id`). Only a person's named token may approve: 403 \
+                 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` \
+                 for an `agent` token. The marker records approver source `http_api` and the \
                  server's git identity; with no git identity the job fails with \
                  `approver_identity_unresolved`.",
             path_params: &[],
             query_params: &[],
             header_params: &["X-Rocky-Principal"],
             request_body: Some("JobRequest"),
-            responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
+            responses: &[
+                JOB_ACCEPTED,
+                BAD_REQUEST,
+                APPROVAL_REFUSED,
+                MUTATION_IN_PROGRESS,
+            ],
             auth_exempt: false,
         },
         Route {
@@ -967,7 +980,9 @@ fn route_table() -> Vec<Route> {
                  <name> --expect-digest <digest>`. Approves the product's working spec, but \
                  only if its digest is exactly `expect_spec_digest` (required; 400 without \
                  it). If the spec on disk has changed, the job fails with \
-                 `approval-digest-mismatch` and writes nothing. When it matches, it writes an immutable snapshot file and records the approval, the \
+                 `approval-digest-mismatch` and writes nothing. Only a person's named token may \
+                 approve: 403 `approval_needs_named_token` without one, 403 \
+                 `agent_token_cannot_approve` for an `agent` token. When it matches, it writes an immutable snapshot file and records the approval, the \
                  loop state and a journal row in one state-store transaction. The record \
                  names the server's git identity with the channel, `<email> (http_api)`; \
                  with no usable git identity the job fails with \
@@ -981,7 +996,12 @@ fn route_table() -> Vec<Route> {
             query_params: &[],
             header_params: &["X-Rocky-Principal"],
             request_body: Some("JobRequest"),
-            responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
+            responses: &[
+                JOB_ACCEPTED,
+                BAD_REQUEST,
+                APPROVAL_REFUSED,
+                MUTATION_IN_PROGRESS,
+            ],
             auth_exempt: false,
         },
         Route {

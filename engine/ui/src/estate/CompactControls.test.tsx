@@ -4,7 +4,7 @@ import type { JobKind, JobStatus } from "@rocky-types/job_status";
 import { READ_ONLY_REASON, WriteAccessProvider, type JobClient, type WriteAccess } from "../operator";
 import { CompactControls, compactPlanSummary } from "./CompactControls";
 
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 const READ_ONLY: WriteAccess = { kind: "read_only", reason: READ_ONLY_REASON };
 const PLAN_ID = "b".repeat(64);
 

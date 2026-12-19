@@ -6,7 +6,7 @@ import { WriteAccessProvider, useJob, type WriteAccess } from "../operator";
 import { JobTray, JobTrayProvider, RunningJobs, shortDuration } from "./JobTray";
 import { JobStore, type JobClient, type JobListClient } from "./store";
 
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 
 function job(kind: JobKind, state: JobState, error: string | null = null): JobStatus {
   return {

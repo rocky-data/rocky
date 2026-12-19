@@ -3,9 +3,10 @@ import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/20/solid";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
 import type { ReviewOutput } from "@rocky-types/review";
 import type { ReviewQueueEntry, ReviewQueueOutput } from "@rocky-types/review_queue";
-import type { ApproverIdentity, ReviewStatusOutput } from "@rocky-types/review_status";
+import type { ReviewStatusOutput } from "@rocky-types/review_status";
 import type { ProjectOutput } from "@rocky-types/project";
 import { apiGet } from "../api";
+import { approverLine } from "../approver";
 import { Clip, StatusCard, ToneDot, type Tone } from "../components";
 import { type Resource, useResource } from "../estate/useResource";
 import { formatInstant } from "../format";
@@ -14,6 +15,7 @@ import {
   ConfirmedWrite,
   JobLine,
   WriteButton,
+  approveBlockedReason,
   defaultJobClient,
   jobBusy,
   useJob,
@@ -319,26 +321,6 @@ function Escalation({ lookup, planId }: { lookup: QueueLookup; planId: string })
   );
 }
 
-/**
- * Who approved, through which channel, said only as far as the marker says.
- * `http_api` names the channel (the server's job API), not the person, and
- * never "the browser": anything holding the token can call that route.
- */
-export function approverLine(approver: ApproverIdentity | null | undefined): string {
-  if (approver === null || approver === undefined) return "approved; the marker names no approver";
-  const who = approver.email;
-  switch (approver.source) {
-    case "http_api":
-      return `approved over the HTTP API by ${who}`;
-    case "local":
-      return `approved locally by ${who}`;
-    case "ci_oidc":
-      return `approved from CI (OIDC) by ${who}`;
-    case "pat":
-      return `approved with a personal access token by ${who}`;
-  }
-}
-
 /** The plan kind the server never applies over the HTTP API. */
 export const ARCHIVE_PLAN_KIND = "archive";
 
@@ -416,12 +398,13 @@ function productApplyCommand(planId: string): string {
  * Approve and Apply, or the reason they are not available.
  *
  * In operator mode the buttons submit `POST /api/v1/jobs/approve` and
- * `/jobs/apply` and follow the job. The terminal command stays visible as a
- * secondary hint. A read-only page draws the buttons disabled with the
- * reason. A plan bound to a data product asks the reader to TYPE the spec
- * digest they approved (`ProductApply`). The page never reads that digest
- * from the plan it is checking, nor from the product status, nor from any
- * response: the input starts empty, always.
+ * `/jobs/apply` and follow the job. Approve also needs a person's named
+ * token (`canApprove`); without one it is disabled. The terminal command
+ * stays visible as a secondary hint. A read-only page draws the buttons
+ * disabled with the reason. A plan bound to a data product asks the reader
+ * to TYPE the spec digest they approved (`ProductApply`). The page never
+ * reads that digest from the plan it is checking, nor from the product
+ * status, nor from any response: the input starts empty, always.
  */
 function Approval({
   status,
@@ -479,7 +462,7 @@ function Approval({
           label="approval"
           value="signed off"
           tone="ok"
-          sub={`${approverLine(status.approver)} on ${formatInstant(
+          sub={`${approverLine(status.approver, status.approved_by)} on ${formatInstant(
             status.reviewed_at ?? null,
           )}. ${status.breaking_change_count ?? 0} breaking finding(s) were signed off.`}
         />
@@ -489,12 +472,13 @@ function Approval({
             label="Approve change"
             primary
             busy={jobBusy(approve.view)}
+            disabledReason={approveBlockedReason(access)}
             onClick={() => approve.start({ plan_id: planId })}
           />
           <JobLine label="Approve change" view={approve.view} cancel={approve.cancel} />
-          {access.kind === "operator" && (
+          {access.kind === "operator" && access.canApprove && (
             <p className="text-xs text-zinc-600 dark:text-zinc-300">
-              Approving records this server's git identity as the approver, over the HTTP API.
+              Approving records the name on your token as the approver, over the HTTP API.
             </p>
           )}
           {entries.length > 1 && (
@@ -801,9 +785,9 @@ function SampleFallback({
  * One plan: what it is, what it would break, why policy stopped it, whether
  * the spec moved under it, a sample of the data, and its approval.
  *
- * In operator mode the approval section can approve and apply; on a
- * read-only page the same buttons are disabled with the reason. The engine
- * enforces that too: a read-only session gets `403` on any job route.
+ * In operator mode the approval section can apply, and approve when the
+ * session's token names a person; otherwise the buttons are disabled with
+ * the reason. The engine enforces that too: it answers `403`.
  */
 export function PlanDetail({
   planId,
