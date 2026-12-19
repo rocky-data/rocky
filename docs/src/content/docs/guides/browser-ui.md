@@ -252,7 +252,7 @@ Two of the thirteen areas open nothing today. The sidebar folds them under **No 
 
 ## Operator mode
 
-Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. To approve a change or a product's spec, you also need your own [named token](/guides/embedding/#named-tokens). The page then shows **Operator mode — changes run as this server's user** at all times.
+Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. The page then shows **Operator mode — changes run as this server's user** at all times. To approve a change or a product's spec, you also need your own [named token](/guides/embedding/#named-tokens).
 
 With a read-only token, the write controls are disabled and say why. While a job runs, its button says `running…`. A failed job shows its errors, or the final `Error:` lines, never the server's log lines.
 

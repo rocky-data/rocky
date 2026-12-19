@@ -398,12 +398,13 @@ function productApplyCommand(planId: string): string {
  * Approve and Apply, or the reason they are not available.
  *
  * In operator mode the buttons submit `POST /api/v1/jobs/approve` and
- * `/jobs/apply` and follow the job. The terminal command stays visible as a
- * secondary hint. A read-only page draws the buttons disabled with the
- * reason. A plan bound to a data product asks the reader to TYPE the spec
- * digest they approved (`ProductApply`). The page never reads that digest
- * from the plan it is checking, nor from the product status, nor from any
- * response: the input starts empty, always.
+ * `/jobs/apply` and follow the job. Approve also needs a person's named
+ * token (`canApprove`); without one it is disabled. The terminal command
+ * stays visible as a secondary hint. A read-only page draws the buttons
+ * disabled with the reason. A plan bound to a data product asks the reader
+ * to TYPE the spec digest they approved (`ProductApply`). The page never
+ * reads that digest from the plan it is checking, nor from the product
+ * status, nor from any response: the input starts empty, always.
  */
 function Approval({
   status,
@@ -784,9 +785,9 @@ function SampleFallback({
  * One plan: what it is, what it would break, why policy stopped it, whether
  * the spec moved under it, a sample of the data, and its approval.
  *
- * In operator mode the approval section can approve and apply; on a
- * read-only page the same buttons are disabled with the reason. The engine
- * enforces that too: a read-only session gets `403` on any job route.
+ * In operator mode the approval section can apply, and approve when the
+ * session's token names a person; otherwise the buttons are disabled with
+ * the reason. The engine enforces that too: it answers `403`.
  */
 export function PlanDetail({
   planId,

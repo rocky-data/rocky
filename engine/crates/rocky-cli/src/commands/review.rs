@@ -1357,18 +1357,29 @@ fn write_review_marker(root: &Path, plan_id: &str, marker: &ReviewMarker) -> Res
     Ok(())
 }
 
-/// One line naming who approved and through which channel, for the text
-/// form of `rocky review --status`. `HttpApi` says "over the HTTP API", never
-/// "from the browser": the source names the channel, not the person.
-pub(crate) fn approver_line(approver: &ApproverIdentity) -> String {
+/// Who approved and through which channel, for the text form of
+/// `rocky review --status`.
+///
+/// The git identity is the machine's, so it has its own labelled line and is
+/// never shown as the approver: over the HTTP API it is the server's. `HttpApi`
+/// says "over the HTTP API", never "from the browser": the source names the
+/// channel, not the person.
+fn approver_lines(
+    approver: &ApproverIdentity,
+    approved_by: Option<&crate::output::ApprovedBy>,
+) -> [String; 3] {
     use crate::output::ApproverSource;
-    let channel = match approver.source {
-        ApproverSource::Local => "locally",
-        ApproverSource::HttpApi => "over the HTTP API",
-        ApproverSource::CiOidc => "from CI (OIDC)",
-        ApproverSource::Pat => "with a personal access token",
+    let (channel, owner) = match approver.source {
+        ApproverSource::Local => ("locally", "the terminal user's"),
+        ApproverSource::HttpApi => ("over the HTTP API", "the server's"),
+        ApproverSource::CiOidc => ("from CI (OIDC)", "the CI job's"),
+        ApproverSource::Pat => ("with a personal access token", "the token user's"),
     };
-    format!("approved {channel} by {}", approver.email)
+    [
+        format!("approved {channel}"),
+        format!("approver: {}", approved_by_line(approved_by)),
+        format!("git identity: {} ({owner})", approver.email),
+    ]
 }
 
 /// The stable code an HTTP-API approval refuses with when the server's git
@@ -1620,11 +1631,9 @@ pub fn run_review_status(state_path: &Path, plan_id: &str, output_json: bool) ->
         };
         println!("plan {} ({}): {state}", output.plan_id, output.kind);
         if let Some(approver) = &output.approver {
-            println!("  {}", approver_line(approver));
-            println!(
-                "  approver: {}",
-                approved_by_line(output.approved_by.as_ref())
-            );
+            for line in approver_lines(approver, output.approved_by.as_ref()) {
+                println!("  {line}");
+            }
         }
         if let (Some(product), Some(digest)) = (&output.product_id, &output.spec_digest) {
             println!("  product: {product} @ {digest}");
@@ -2317,8 +2326,12 @@ mod tests {
         };
         assert_eq!(marker.approver.source, ApproverSource::Local);
         assert_eq!(
-            approver_line(&marker.approver),
-            "approved locally by dev@example.com"
+            approver_lines(&marker.approver, None),
+            [
+                "approved locally",
+                "approver: unknown (no readable approval row)",
+                "git identity: dev@example.com (the terminal user's)",
+            ]
         );
 
         let mut new = old.clone();
@@ -2329,8 +2342,19 @@ mod tests {
         };
         assert_eq!(marker.approver.source, ApproverSource::HttpApi);
         assert_eq!(
-            approver_line(&marker.approver),
-            "approved over the HTTP API by dev@example.com"
+            approver_lines(
+                &marker.approver,
+                Some(&crate::output::ApprovedBy {
+                    id: "alice".to_string(),
+                    source: rocky_core::config::PrincipalIdSource::ServeToken,
+                    verified: false,
+                })
+            ),
+            [
+                "approved over the HTTP API",
+                "approver: alice (rocky serve checked their token)",
+                "git identity: dev@example.com (the server's)",
+            ]
         );
         assert_eq!(
             serde_json::to_value(&marker).unwrap()["approver"]["source"],

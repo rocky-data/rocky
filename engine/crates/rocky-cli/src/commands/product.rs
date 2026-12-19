@@ -2970,6 +2970,29 @@ pub(crate) fn attach_cost_month(
     }
 }
 
+/// Who approved a product, for the text form of `rocky product status`.
+///
+/// The record's `approver` is the machine's git identity, so it has its own
+/// labelled line and is never shown as the approver: over the HTTP API it is
+/// the server's.
+fn product_approver_lines(
+    approver: &str,
+    approved_by: Option<&crate::output::ApprovedBy>,
+) -> [String; 2] {
+    let person = match approved_by {
+        Some(person) => super::review::approved_by_line(Some(person)),
+        None => "unknown (the record names no person)".to_string(),
+    };
+    let (email, owner) = match approver.strip_suffix(" (http_api)") {
+        Some(email) => (email, "the server's"),
+        None => (approver, "the terminal user's"),
+    };
+    [
+        format!("approver: {person}"),
+        format!("git identity: {email} ({owner})"),
+    ]
+}
+
 /// Execute `rocky product status <name>`.
 pub fn run_product_status(
     config_path: &Path,
@@ -3022,20 +3045,18 @@ pub fn run_product_status(
         match &output.approval {
             Some(approval) => {
                 println!(
-                    "  approval: {} by {} (snapshot {}, intact: {})",
+                    "  approval: {} (snapshot {}, intact: {})",
                     approval.spec_digest,
-                    approval.approver,
                     approval.snapshot_path,
                     output
                         .snapshot_intact
                         .map(|intact| intact.to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
                 );
-                if let Some(person) = &approval.approved_by {
-                    println!(
-                        "  approver: {}",
-                        super::review::approved_by_line(Some(person))
-                    );
+                for line in
+                    product_approver_lines(&approval.approver, approval.approved_by.as_ref())
+                {
+                    println!("  {line}");
                 }
                 if let Some(false) = output.spec_matches_approval {
                     println!("  note: the working spec differs from the approved revision");
@@ -4705,6 +4726,31 @@ effect = "require_review"
             "dev@example.com (http_api)"
         );
         assert_eq!(approve_as(SessionSource::Cli), "dev@example.com");
+    }
+
+    /// The git identity is labelled with its owner, and never stands in for the
+    /// person.
+    #[test]
+    fn the_status_text_keeps_the_git_identity_apart_from_the_approver() {
+        let carol = crate::output::ApprovedBy {
+            id: "carol".to_string(),
+            source: rocky_core::config::PrincipalIdSource::ServeToken,
+            verified: false,
+        };
+        assert_eq!(
+            product_approver_lines("ops@example.com (http_api)", Some(&carol)),
+            [
+                "approver: carol (rocky serve checked their token)",
+                "git identity: ops@example.com (the server's)",
+            ]
+        );
+        assert_eq!(
+            product_approver_lines("dev@example.com", None),
+            [
+                "approver: unknown (the record names no person)",
+                "git identity: dev@example.com (the terminal user's)",
+            ]
+        );
     }
 
     /// An HTTP API approval whose server has no usable git identity refuses
