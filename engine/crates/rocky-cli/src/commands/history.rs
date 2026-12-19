@@ -663,6 +663,16 @@ fn print_runs_table(output: &HistoryOutput) {
     }
 }
 
+/// The ACTOR cell of the audit table: the person's name cut to 17 bytes, or `-`.
+/// A `PrincipalId` is checked ASCII, so the cut cannot split a character.
+fn actor_cell(run: &RunRecord) -> String {
+    let full = run
+        .actor
+        .as_ref()
+        .map_or_else(|| "-".to_string(), |a| a.id.to_string());
+    full.chars().take(17).collect()
+}
+
 fn print_audit_table(runs: &[RunRecord]) {
     if runs.is_empty() {
         return;
@@ -682,13 +692,8 @@ fn print_audit_table(runs: &[RunRecord]) {
         } else {
             identity
         };
-        let actor_name = run.actor.as_ref().map(|a| a.id.to_string());
-        let actor_full = actor_name.as_deref().unwrap_or("-");
-        let actor = if actor_full.len() > 17 {
-            &actor_full[..17]
-        } else {
-            actor_full
-        };
+        let actor = actor_cell(run);
+        let actor = actor.as_str();
         let source = session_source_str(run.session_source);
         let commit = run
             .git_commit
@@ -949,6 +954,37 @@ mod tests {
             store.cache_evictions()
         };
         assert_eq!(unbudgeted, 0, "the fixture no longer discriminates");
+    }
+
+    fn named_actor(name: &str, token_id: Option<&str>) -> rocky_core::config::PrincipalRef {
+        rocky_core::config::PrincipalRef {
+            id: rocky_core::config::PrincipalId::try_from(name.to_string()).unwrap(),
+            source: rocky_core::config::PrincipalIdSource::ServeToken,
+            token_id: token_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_actor_shows_in_audit_output_and_the_table_cell() {
+        let mut run = sample_record();
+        assert_eq!(actor_cell(&run), "-");
+        run.actor = Some(named_actor("alice", Some("laptop")));
+        let actor = record_to_history(&run, true).actor.expect("actor");
+        assert_eq!(actor.name, "alice");
+        assert_eq!(actor.token_id.as_deref(), Some("laptop"));
+        assert_eq!(actor_cell(&run), "alice");
+        assert!(record_to_history(&run, false).actor.is_none());
+
+        // No token id, or an empty one, leaves the key out of the JSON.
+        for token in [None, Some("")] {
+            run.actor = Some(named_actor("alice", token));
+            let json = serde_json::to_value(record_to_history(&run, true)).unwrap();
+            assert!(json["actor"].get("token_id").is_none(), "{token:?}");
+            assert_eq!(json["actor"]["name"], "alice");
+        }
+
+        run.actor = Some(named_actor("a-person-with-a-long-name", None));
+        assert_eq!(actor_cell(&run), "a-person-with-a-l");
     }
 
     #[test]

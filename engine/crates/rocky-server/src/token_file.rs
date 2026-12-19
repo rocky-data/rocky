@@ -187,6 +187,24 @@ pub enum TokenFileError {
     ReadUnfinished,
 }
 
+impl TokenFileError {
+    /// Whether the cause comes and goes with load, not with the file: a read
+    /// that timed out, or an I/O error such as too many open files. A caller
+    /// with no valid token can bring these on, so they stay rate limited
+    /// across good reads. A missing file or a refused permission is a real
+    /// break of the file.
+    fn is_temporary(&self) -> bool {
+        match self {
+            Self::ReadUnfinished => true,
+            Self::Io { source, .. } => !matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// One entry as written. Every field is required, so an entry cut off by a
 /// partial write does not parse.
 #[derive(Deserialize)]
@@ -407,7 +425,7 @@ pub struct TokenFile {
 
 /// Each refusal reason logged within [`REFUSAL_LOG_INTERVAL`], and when.
 #[derive(Default)]
-struct RefusalLog(Mutex<HashMap<String, Instant>>);
+struct RefusalLog(Mutex<HashMap<String, (Instant, bool)>>);
 
 impl RefusalLog {
     /// Whether to log `message` at `now`: it was not logged within the last
@@ -415,28 +433,29 @@ impl RefusalLog {
     ///
     /// Each reason is tracked on its own, so two reasons that alternate are
     /// each logged once per interval. A good read in between does not reset a
-    /// timeout: reads that time out under load, between reads that work, must
-    /// not log each time. It does reset every other reason (see
-    /// [`Self::recovered`]).
-    fn is_due(&self, message: &str, now: Instant) -> bool {
+    /// reason with `lasts` set (a temporary error, see
+    /// [`TokenFileError::is_temporary`]): reads that fail under load, between
+    /// reads that work, must not log each time. It does reset every other
+    /// reason (see [`Self::recovered`]).
+    fn is_due(&self, message: &str, lasts: bool, now: Instant) -> bool {
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Drop expired reasons so the map stays small.
-        seen.retain(|_, at| now.saturating_duration_since(*at) < REFUSAL_LOG_INTERVAL);
+        seen.retain(|_, (at, _)| now.saturating_duration_since(*at) < REFUSAL_LOG_INTERVAL);
         if seen.contains_key(message) {
             return false;
         }
-        seen.insert(message.to_string(), now);
+        seen.insert(message.to_string(), (now, lasts));
         true
     }
 }
 
 impl RefusalLog {
-    /// A good read happened. Forget every reason except a timeout, so a file
-    /// that breaks the same way again within the interval is logged again.
+    /// A good read happened. Forget every reason except a temporary error, so
+    /// a file that breaks the same way again within the interval is logged
+    /// again.
     fn recovered(&self) {
-        let timeout = TokenFileError::ReadUnfinished.to_string();
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.retain(|message, _| *message == timeout);
+        seen.retain(|_, (_, lasts)| *lasts);
     }
 }
 
@@ -506,7 +525,9 @@ impl TokenFile {
     /// [`Self::load`], with a refused file logged and answered as "no token
     /// matches". The caller gets the same `401` as for a wrong token; the
     /// reason goes to the operator's log, at once when it is new and then at
-    /// most once per [`REFUSAL_LOG_INTERVAL`].
+    /// most once per [`REFUSAL_LOG_INTERVAL`]. A good read in between lets a
+    /// new break be logged at once, except a temporary error (see
+    /// [`TokenFileError::is_temporary`]).
     async fn load_or_refuse(&self) -> Option<TokenSet> {
         match self.load().await {
             Ok(set) => {
@@ -514,7 +535,10 @@ impl TokenFile {
                 Some(set)
             }
             Err(error) => {
-                if self.refusals.is_due(&error.to_string(), Instant::now()) {
+                if self
+                    .refusals
+                    .is_due(&error.to_string(), error.is_temporary(), Instant::now())
+                {
                     tracing::error!(
                         %error,
                         "the token file was refused; every named token is refused"
@@ -891,23 +915,53 @@ mod tests {
         let log = RefusalLog::default();
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        assert!(log.is_due("a", at(0)));
-        assert!(!log.is_due("a", at(59)));
-        assert!(log.is_due("a", at(60)), "a repeat is logged again");
-        assert!(log.is_due("b", at(61)), "a new reason is logged at once");
-        assert!(!log.is_due("b", at(62)));
+        assert!(log.is_due("a", false, at(0)));
+        assert!(!log.is_due("a", false, at(59)));
+        assert!(log.is_due("a", false, at(60)), "a repeat is logged again");
+        assert!(
+            log.is_due("b", false, at(61)),
+            "a new reason is logged at once"
+        );
+        assert!(!log.is_due("b", false, at(62)));
     }
 
     #[test]
-    fn a_good_read_lets_the_same_refusal_log_again_but_not_a_timeout() {
+    fn a_good_read_lets_the_same_refusal_log_again_but_not_a_temporary_error() {
         let log = RefusalLog::default();
         let at = Instant::now();
-        let timeout = TokenFileError::ReadUnfinished.to_string();
-        assert!(log.is_due("a", at));
-        assert!(log.is_due(&timeout, at));
+        let io = |kind| TokenFileError::Io {
+            path: PathBuf::from("tokens.toml"),
+            source: std::io::Error::from(kind),
+        };
+        // EMFILE has no `ErrorKind` of its own: it is `Uncategorized`/`Other`.
+        let emfile = TokenFileError::Io {
+            path: PathBuf::from("tokens.toml"),
+            source: std::io::Error::from_raw_os_error(24),
+        };
+        let temporary = [
+            TokenFileError::ReadUnfinished,
+            emfile,
+            io(std::io::ErrorKind::TimedOut),
+        ];
+        let real = [
+            io(std::io::ErrorKind::NotFound),
+            io(std::io::ErrorKind::PermissionDenied),
+            TokenFileError::WritableByOthers {
+                path: PathBuf::from("tokens.toml"),
+            },
+        ];
+        for e in temporary.iter().chain(&real) {
+            assert!(log.is_due(&e.to_string(), e.is_temporary(), at));
+        }
         log.recovered();
-        assert!(log.is_due("a", at), "a file that breaks again is logged");
-        assert!(!log.is_due(&timeout, at), "a timeout stays rate limited");
+        for e in &real {
+            assert!(!e.is_temporary(), "{e}");
+            assert!(log.is_due(&e.to_string(), false, at), "{e}: logged again");
+        }
+        for e in &temporary {
+            assert!(e.is_temporary(), "{e}");
+            assert!(!log.is_due(&e.to_string(), true, at), "{e}: rate limited");
+        }
     }
 
     #[test]
