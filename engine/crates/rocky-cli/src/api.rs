@@ -16696,8 +16696,8 @@ mod tests {
         assert!(!body.routes.is_empty());
     }
 
-    /// **Bar item 3.** A full-scope token still reaches the mutating routes —
-    /// the change is opt-in and breaks no existing deployment.
+    /// **Bar item 3.** A full-scope token still reaches the mutating routes,
+    /// except the two that approve.
     ///
     /// The malformed `X-Rocky-Principal` short-circuits `POST /jobs/*` with a
     /// `400` *before* the permit, the persist, and the subprocess spawn, so
@@ -16719,12 +16719,23 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
+            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
+            // The scope lets it through, but this token names nobody, and an
+            // approval needs a person.
+            if matches!(
+                path,
+                "/api/v1/jobs/approve" | "/api/v1/jobs/product_approve"
+            ) {
+                assert_eq!(resp.status(), 403, "{entry}");
+                let envelope: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(envelope.code, "approval_needs_named_token", "{entry}");
+                continue;
+            }
             assert_ne!(
                 resp.status(),
                 403,
                 "{entry}: a full-scope token must keep reaching mutating routes"
             );
-            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
         }
     }
 

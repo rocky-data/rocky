@@ -3910,13 +3910,19 @@ mod tests {
             )
         };
         let (plan_id, other_plan) = (plan(1)?, plan(2)?);
+        // The key holds the time, so each row gets its own.
+        let made = std::cell::Cell::new(0);
         let row = |plan_id: &str, actor: PrincipalRef| {
+            made.set(made.get() + 1);
             let ctx = ApprovalContext {
                 actor,
                 principal: PolicyPrincipal::Human,
             };
             let kind = PlanKind::AiAuthored;
-            approval_record(plan_id, &kind, &ctx, SessionSource::HttpApi, "", 0, vec![])
+            PolicyDecisionRecord {
+                timestamp: Utc::now() + chrono::Duration::seconds(made.get()),
+                ..approval_record(plan_id, &kind, &ctx, SessionSource::HttpApi, "", 0, vec![])
+            }
         };
         let flag = |id: &str| PrincipalRef::resolve(Some(id), None, None).unwrap();
         let alice = PrincipalRef {
