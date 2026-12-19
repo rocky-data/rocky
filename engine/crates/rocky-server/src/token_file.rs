@@ -174,7 +174,9 @@ pub enum TokenFileError {
     #[error(
         "token entry {entry} (`{token_id}`) has scope `full`. A server on a non-loopback --host, \
          or one started with --allowed-host or --allowed-origin, takes only `read-only` named \
-         tokens: this server cannot protect a personal write secret on the network"
+         tokens: this server cannot protect a personal write secret on the network. If a proxy in \
+         front terminates TLS, restart with --tls-terminated and the proxy's name as \
+         --allowed-host"
     )]
     FullScopeOnSharedServer {
         /// The 1-based position of the entry in the file.

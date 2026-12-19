@@ -288,9 +288,9 @@ pub fn router(state: Arc<ServerState>) -> Router {
 
     app
         // The `Host`/`Origin` guard is outermost so it precedes routing for
-        // every request, UI files included. It runs on every loopback bind
-        // and every `--ui` bind; it is a no-op only on a non-loopback bind
-        // without `--ui`.
+        // every request, UI files included. It runs on every loopback bind,
+        // every `--ui` bind and with `--tls-terminated`; it is a no-op only
+        // on a non-loopback bind with neither flag.
         .layer(middleware::from_fn_with_state(
             state,
             rocky_server::auth::require_known_host,
@@ -3805,7 +3805,7 @@ pub(crate) fn settings_output(
     SettingsOutput {
         bind_host: snapshot.bind_host.clone(),
         // What the guard ENFORCES. `--allowed-host` is only wired into a guard
-        // on a loopback or `--ui` bind, so with no guard there is no list --
+        // on a loopback, `--ui` or `--tls-terminated` server, so with no guard there is no list --
         // reporting the flags anyway would claim a check that is not running.
         allowed_hosts: state
             .host_guard
@@ -10908,6 +10908,7 @@ mod tests {
             Some(rocky_server::ui::HostGuard {
                 bind_host: "127.0.0.1".to_string(),
                 allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
+                tls_terminated: false,
             }),
             rocky_server::state::SettingsSnapshot {
                 bind_host: "127.0.0.1".to_string(),
@@ -13448,7 +13449,8 @@ mod tests {
         }
     }
 
-    /// `--allowed-host` only becomes a guard on a loopback or `--ui` bind.
+    /// `--allowed-host` only becomes a guard on a loopback, `--ui` or
+    /// `--tls-terminated` server.
     /// Reporting the flag list without a guard would name a check that is
     /// not running.
     #[tokio::test]
@@ -17314,6 +17316,7 @@ adapter = "db"
             Some(rocky_server::ui::HostGuard {
                 bind_host: "127.0.0.1".to_string(),
                 allowed_hosts: Vec::new(),
+                tls_terminated: false,
             }),
             rocky_server::state::SettingsSnapshot {
                 bind_host: "127.0.0.1".to_string(),
@@ -18012,6 +18015,16 @@ adapter = "db"
     /// full (`c…`).
     #[cfg(unix)]
     async fn named_server() -> NamedServer {
+        named_server_behind(rocky_server::ui::HostGuard {
+            bind_host: "127.0.0.1".to_string(),
+            allowed_hosts: Vec::new(),
+            tls_terminated: false,
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn named_server_behind(guard: rocky_server::ui::HostGuard) -> NamedServer {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("tokens.toml");
@@ -18041,10 +18054,7 @@ adapter = "db"
             Some(rocky_server::ui::UiConfig {
                 assets: Arc::new(rocky_server::ui::InMemoryAssets(files)),
             }),
-            Some(rocky_server::ui::HostGuard {
-                bind_host: "127.0.0.1".to_string(),
-                allowed_hosts: Vec::new(),
-            }),
+            Some(guard),
             rocky_server::state::SettingsSnapshot::default(),
         );
         let base = spawn_router(state.clone()).await;
@@ -18188,6 +18198,75 @@ adapter = "db"
             assert_ne!(status, 403, "{kind}: a human token passes the class check");
             assert_ne!(status, 401, "{kind}");
         }
+    }
+
+    /// **A person writes through a TLS proxy.** The requests are what a proxy
+    /// sends: its own name as `Host`, the page's `https` origin, and no
+    /// `X-Forwarded-Proto`. The session is `Secure`, its write names the
+    /// person, and a page that came over plain http gets neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_person_writes_through_a_tls_proxy() {
+        let server = named_server_behind(rocky_server::ui::HostGuard {
+            bind_host: "0.0.0.0".to_string(),
+            allowed_hosts: vec!["rocky.example.test".to_string()],
+            tls_terminated: true,
+        })
+        .await;
+        let client = no_redirect_client();
+        let post = |path: &str, host: &str, scheme: &str| {
+            client
+                .post(format!("{}{path}", server.base))
+                .header("Host", host)
+                .header("Origin", format!("{scheme}://{host}"))
+        };
+        let sign_in = |scheme: &str| {
+            post("/login", "rocky.example.test", scheme)
+                .body(format!("t={}", named_secret('a')))
+                .send()
+        };
+
+        assert_eq!(sign_in("http").await.unwrap().status(), 403);
+        let resp = sign_in("https").await.unwrap();
+        assert_eq!(resp.status(), 303);
+        let set = resp.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(set.ends_with("; Secure"), "{set}");
+        let cookie = set.split(';').next().unwrap().to_string();
+
+        let write = |host: &str, scheme: &str| {
+            post("/api/v1/jobs/plan", host, scheme)
+                .header("Cookie", &cookie)
+                .header("X-Rocky-UI", "1")
+                .body("{}")
+                .send()
+        };
+        let resp = write("rocky.example.test", "http").await.unwrap();
+        assert_eq!(resp.status(), 403);
+        let envelope: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(envelope.code, "ui_write_not_from_ui");
+        assert_eq!(
+            write("other.example.test", "https").await.unwrap().status(),
+            421
+        );
+
+        let resp = write("rocky.example.test", "https").await.unwrap();
+        assert_eq!(resp.status(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let status: serde_json::Value = client
+            .get(format!(
+                "{}/api/v1/jobs/{}",
+                server.base,
+                body["job_id"].as_str().unwrap()
+            ))
+            .header("Host", "rocky.example.test")
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["actor"]["name"], "alice", "{status}");
     }
 
     /// A server that cannot say who is calling refuses both approve routes,

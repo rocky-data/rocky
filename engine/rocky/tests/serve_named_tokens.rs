@@ -132,6 +132,10 @@ impl Project {
     }
 
     fn serve(&self, env: &[(&str, &str)]) -> Server {
+        self.serve_with(env, &[])
+    }
+
+    fn serve_with(&self, env: &[(&str, &str)], args: &[&str]) -> Server {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -148,6 +152,7 @@ impl Project {
             .arg(self.state())
             .args(["serve", "--port", &port.to_string(), "--token-file"])
             .arg(self.dir.path().join("tokens.toml"))
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -177,13 +182,25 @@ impl Drop for Server {
 
 impl Server {
     fn http(&self, secret: &str, method: &str, path: &str, body: &str) -> (String, String) {
+        self.http_to("127.0.0.1", secret, method, path, body)
+    }
+
+    /// [`Self::http`] with `host` as the `Host` header, as a proxy sends it.
+    fn http_to(
+        &self,
+        host: &str,
+        secret: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         write!(
             stream,
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\n\
+            "{method} {path} HTTP/1.0\r\nHost: {host}\r\nAuthorization: Bearer {secret}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
@@ -299,18 +316,44 @@ fn a_refused_start_names_the_problem_and_no_digest() {
     let project = Project::new("");
     let file = project.dir.path().join("tokens.toml");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
-    let out = refused_start(&project, &file);
+    let out = refused_start(&project, &file, &[]);
     assert!(out.contains("other local users"), "{out}");
     assert!(!out.contains(&digest(ALICE)), "{out}");
 }
 
+/// Two people write through one server behind a proxy, and each run names its
+/// person. Without `--tls-terminated` the same server does not start, and the
+/// refusal names the flag.
+#[test]
+fn two_people_write_through_a_tls_proxy() {
+    const PROXY: &str = "rocky.example.test";
+    let project = Project::new("");
+    let file = project.dir.path().join("tokens.toml");
+    let fronted = ["--allowed-host", PROXY];
+    let out = refused_start(&project, &file, &fronted);
+    assert!(out.contains("--tls-terminated"), "{out}");
+
+    let server = project.serve_with(&[], &[fronted[0], fronted[1], "--tls-terminated"]);
+    for (secret, name) in [(ALICE, "alice"), (CAROL, "carol")] {
+        let (status, body) = server.http_to(PROXY, secret, "POST", "/api/v1/jobs/run", "{}");
+        assert!(status.contains("202"), "{status}: {body}");
+        let accepted: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let job = server.settled(accepted["job_id"].as_str().unwrap());
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(job["actor"]["name"], name, "{job}");
+    }
+    let (status, _) = server.http_to("other.example.test", ALICE, "GET", "/api/v1/meta", "");
+    assert!(status.contains("421"), "{status}");
+}
+
 /// The stderr of a `rocky serve` that must refuse to start. One that starts
 /// is killed at the deadline, so it fails the test and does not hang it.
-fn refused_start(project: &Project, file: &Path) -> String {
+fn refused_start(project: &Project, file: &Path, args: &[&str]) -> String {
     let mut child = rocky()
         .current_dir(&project.root)
         .args(["serve", "--port", "0", "--token-file"])
         .arg(file)
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

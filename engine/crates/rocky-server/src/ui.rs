@@ -54,11 +54,11 @@ impl UiConfig {
 /// The `Host` and `Origin` values a `rocky serve` accepts
 /// (`rocky_server::auth::require_known_host`).
 ///
-/// `rocky serve` installs one on every loopback bind, and on every `--ui`
-/// bind. A loopback server is reachable from a browser on the same machine,
+/// `rocky serve` installs one on every loopback bind, on every `--ui` bind and
+/// with `--tls-terminated`. A loopback server is reachable from a browser on the same machine,
 /// and a name can be pointed at `127.0.0.1` by an attacker's DNS (rebinding),
 /// so the server must answer only requests that name it (#2322). A
-/// non-loopback bind without `--ui` has none: it is reached by names the
+/// non-loopback bind with neither flag has none: it is reached by names the
 /// server cannot know (a container's service name, a pod IP), and it must
 /// carry a token anyway.
 pub struct HostGuard {
@@ -66,9 +66,40 @@ pub struct HostGuard {
     pub bind_host: String,
     /// Extra `Host` values to accept (`--allowed-host`), for a reverse proxy.
     pub allowed_hosts: Vec<String>,
+    /// The operator stated that TLS is terminated in front of this server
+    /// (`--tls-terminated`). The server cannot check it. It makes the session
+    /// cookie `Secure` whatever the proxy sends, and a page loaded over plain
+    /// `http` may not sign in or write ([`Self::write_origin_allowed`]).
+    pub tls_terminated: bool,
 }
 
 impl HostGuard {
+    /// Whether the page at `origin` may sign in, or write with the session
+    /// cookie, on a request that names `host`:
+    /// [`crate::ui_session::write_origin_allowed`], and with
+    /// `--tls-terminated` also an `https` origin. A loopback origin may stay
+    /// `http`: it is a port-forward or the host itself, not a network path.
+    pub fn write_origin_allowed(
+        &self,
+        origin: &str,
+        host: Option<&str>,
+        allowed_origins: &[String],
+    ) -> bool {
+        if !crate::ui_session::write_origin_allowed(origin, host, allowed_origins) {
+            return false;
+        }
+        if !self.tls_terminated {
+            return true;
+        }
+        origin
+            .trim()
+            .split_once("://")
+            .is_some_and(|(scheme, authority)| {
+                scheme.eq_ignore_ascii_case("https")
+                    || is_loopback_name(&host_key(authority.trim_end_matches('/')))
+            })
+    }
+
     /// Whether a `Host` header value names this server: loopback by any of
     /// its names, the bind host, or an `--allowed-host` entry. The port is
     /// ignored; a proxy may rewrite it.
@@ -77,7 +108,7 @@ impl HostGuard {
         if host.is_empty() {
             return false;
         }
-        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        if is_loopback_name(&host) {
             return true;
         }
         if host == host_key(&self.bind_host) {
@@ -116,6 +147,18 @@ impl HostGuard {
         }
         self.host_allowed(authority)
     }
+}
+
+/// Whether a [`host_key`] is one of the loopback names.
+fn is_loopback_name(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Whether an `--allowed-host` entry names something other than this machine,
+/// so it can be the name of a proxy in front.
+pub fn names_another_host(entry: &str) -> bool {
+    let host = host_key(entry);
+    !host.is_empty() && !is_loopback_name(&host)
 }
 
 /// The value two hosts are compared by: the port removed, IPv6 brackets
@@ -230,6 +273,48 @@ mod tests {
         HostGuard {
             bind_host: bind_host.to_string(),
             allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
+            tls_terminated: false,
+        }
+    }
+
+    /// With `--tls-terminated`, a page that came over plain http may not
+    /// write, even when an `--allowed-origin` entry lists it. Loopback may.
+    #[test]
+    fn a_tls_terminated_server_takes_writes_from_https_or_loopback_pages() {
+        let listed = vec!["http://portal.example.test".to_string()];
+        let open = config("0.0.0.0", &["ui.internal"]);
+        let tls = HostGuard {
+            tls_terminated: true,
+            ..config("0.0.0.0", &["ui.internal"])
+        };
+        for (origin, host, with_tls) in [
+            ("https://ui.internal", "ui.internal", true),
+            ("http://ui.internal", "ui.internal", false),
+            ("http://portal.example.test", "ui.internal", false),
+            ("http://localhost:8080", "localhost:8080", true),
+            ("http://[::1]:8080", "[::1]:8080", true),
+        ] {
+            assert!(
+                open.write_origin_allowed(origin, Some(host), &listed),
+                "{origin}"
+            );
+            assert_eq!(
+                tls.write_origin_allowed(origin, Some(host), &listed),
+                with_tls,
+                "{origin}"
+            );
+        }
+        // The exact-origin rule still holds.
+        assert!(!tls.write_origin_allowed("https://evil.example", Some("ui.internal"), &listed));
+    }
+
+    #[test]
+    fn a_blank_or_loopback_entry_names_no_proxy() {
+        for entry in ["", "  ", "localhost", "127.0.0.1:8080", "[::1]", ":443"] {
+            assert!(!names_another_host(entry), "{entry:?}");
+        }
+        for entry in ["rocky.example.test", "10.0.0.5:8443", "[fd00::1]"] {
+            assert!(names_another_host(entry), "{entry:?}");
         }
     }
 

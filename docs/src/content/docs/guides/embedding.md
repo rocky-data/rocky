@@ -271,11 +271,11 @@ Run `rocky serve` next to your application, one process per project.
 | Loopback, no token | No request is asked for a token. Any process on the machine can read model SQL, run history and the governor ledger, and call the mutating routes. A handler's own checks still apply (`400` for an unparseable body, `409` for a second `run`, the webhook HMAC when `ROCKY_WEBHOOK_SECRET` is set). The host check blocks web pages. |
 | Token set | The Bearer check runs on every request whose path is not exempt. |
 | Token file set | As above, and each request is the person whose token it carries. Loopback is no exception. |
-| Non-loopback `--host` | Requires a token or a token file, or `rocky serve` refuses to start. `--ui` also requires a read-only token. |
+| Non-loopback `--host` | Requires a token or a token file, or `rocky serve` refuses to start. With `--ui`, a shared token must be read-only. |
 
 Exempt from the token, whatever the method: `GET /api/v1/health`, and `POST /api/v1/hooks/trigger/{pipeline}` (one path segment), which checks an `X-Rocky-Signature` HMAC instead. A CORS preflight (`OPTIONS`) is answered before the check. The UI's own files under `/ui/` are public: they carry no data.
 
-**Host and origin checks.** On every loopback bind and every `--ui` bind, a request whose `Host` is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, any port), the bind host or an `--allowed-host` entry gets `421 host_not_allowed` before routing. A present `Origin` that is neither the server's own nor an `--allowed-origin` entry gets `403 origin_not_allowed`. The check reads the origin's host, so any port on an allowed host passes. Both stop DNS rebinding, where a web page points its own domain at `127.0.0.1` and calls `POST /api/v1/jobs/run`. `GET /api/v1/health` skips both. A non-loopback bind without `--ui` runs no host check, because names such as a service name or pod IP are unknowable: it must carry a token. Behind a reverse proxy that sends its own name as `Host`, pass it with `--allowed-host`.
+**Host and origin checks.** On every loopback bind, every `--ui` bind and with `--tls-terminated`, a request whose `Host` is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, any port), the bind host or an `--allowed-host` entry gets `421 host_not_allowed` before routing. A present `Origin` that is neither the server's own nor an `--allowed-origin` entry gets `403 origin_not_allowed`. The check reads the origin's host, so any port on an allowed host passes. Both stop DNS rebinding, where a web page points its own domain at `127.0.0.1` and calls `POST /api/v1/jobs/run`. `GET /api/v1/health` skips both. A non-loopback bind runs the host check only with `--ui` or `--tls-terminated`. Otherwise names such as a service name or pod IP are unknowable, so it must carry a token. Behind a reverse proxy that sends its own name as `Host`, pass it with `--allowed-host`.
 
 **CORS** is empty by default. Declare each browser origin with `--allowed-origin <ORIGIN>`. Methods: `GET`, `POST`, `OPTIONS`. Headers: `Authorization`, `Content-Type`. CORS authenticates nothing: it decides what a browser may read.
 
@@ -328,7 +328,12 @@ The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex di
 
 **A token file closes the other ways in.** `--token`, `--token-scope`, `--read-only` and their variables are errors with it. Every API request needs a token, on loopback too, except the [exempt routes](#security-defaults): `GET /api/v1/health` and the signed webhook. With `--scheduler`, `ROCKY_WEBHOOK_SECRET` is required.
 
-**Who may write.** A `full` entry is accepted only on a loopback server with no `--allowed-host` and no `--allowed-origin`. The server has no TLS, so it cannot protect a personal write secret on a network. On any other server, every entry that is neither revoked nor expired must be `read-only`.
+**Who may write.** A `full` entry is accepted in two cases:
+
+- The server is on loopback, with no `--allowed-host` and no `--allowed-origin`.
+- A proxy in front terminates TLS, and you say so with `--tls-terminated`. See [Shared writes](#shared-writes).
+
+The server has no TLS, so it cannot protect a personal write secret on a network by itself. On any other server, every entry that is neither revoked nor expired must be `read-only`.
 
 **To revoke a token**, set `revoked = true`. The server reads the file on each request, so the token and its browser sessions stop at once. Keep the entry: a deleted `token_id` could be given to someone else later. To rotate a token, add an entry with a new `token_id` and the same `name`, then revoke the old one. Replace the file in one step (write a new file, then `mv` it). If the file breaks any rule, the server refuses every token with `401` and logs the reason. It logs a new reason at once and repeats the same one at most once a minute. A file that breaks, reads well, then breaks the same way again is logged again at once. A timeout or a temporary read error, such as too many open files, stays at once a minute.
 
@@ -347,6 +352,39 @@ The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex di
 `approved_by` holds `id`, `source` and `verified`. It is absent when the approver is unknown. The `approver` beside it still holds the server's git user. Scheduled and webhook runs never carry a token holder's name.
 
 **What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` and `approved_by.verified` stay `false`.
+
+### Shared writes
+
+Several people can run, apply and approve on one server, each with a [named token](#named-tokens). Put a proxy that terminates TLS in front, then start the server with its name:
+
+```bash
+rocky serve --ui --token-file /etc/rocky/tokens.toml \
+  --allowed-host rocky.example.com --tls-terminated
+```
+
+```text
+browser or script ──https──▶ proxy (TLS ends here) ──http──▶ rocky serve
+```
+
+**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy.
+
+**What the proxy must do:**
+
+- Send the public name as `Host`. nginx needs `proxy_set_header Host $http_host;`, because it sends the upstream name by default.
+- Leave the `Origin`, `Authorization`, `Cookie` and `X-Rocky-UI` headers as they are.
+- Not log the body of `POST /login` or the `Authorization` header.
+
+**What the server then does:**
+
+| Check | Effect |
+|---|---|
+| `--token-file` is missing | The server refuses to start. A shared `--token` gains nothing from this flag. |
+| `--allowed-host` is missing, blank or a loopback name | The server refuses to start. `--allowed-origin` does not replace it. |
+| `Host` is another name | `421 host_not_allowed`, on every bind and without `--ui` too. |
+| The session cookie | Always `Secure`, whatever the proxy sends. |
+| A sign-in or a UI write from an `http://` page | `403`. A loopback page, such as a port-forward, may still use `http`. |
+
+A `full` token can run any job with the server's warehouse credentials. Its name says who asked. It does not limit what they may do.
 
 ### The webhook route and TLS
 

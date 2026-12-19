@@ -13,7 +13,7 @@
 //! refused `421`, and one whose `Origin` is another site's is refused `403`.
 //! Without it, a web page that rebinds its own name to `127.0.0.1` could
 //! reach a token-less server's writes (#2322). A non-loopback bind runs the
-//! guard only with `--ui`.
+//! guard only with `--ui` or `--tls-terminated`.
 //!
 //! Token sources, in priority order:
 //!
@@ -93,7 +93,8 @@
 //!   --token-scope / ROCKY_SERVE_TOKEN_SCOPE / --read-only -> refused: each entry has a scope
 //!   --scheduler, no ROCKY_WEBHOOK_SECRET           -> refused
 //!   a live `full` entry, on a non-loopback bind or
-//!     with --allowed-host / --allowed-origin       -> refused, with or without --ui
+//!     with --allowed-host / --allowed-origin       -> refused, with or without --ui,
+//!                                                     unless --tls-terminated
 //!   loopback                                       -> a token is needed, as on any bind
 //!                                                     (health and the signed webhook are exempt)
 //!   --ui                                           -> no token generated or printed
@@ -101,6 +102,23 @@
 //!
 //! The last file rule also holds for an edit made while the server runs: the
 //! file is validated on every request.
+//!
+//! # Shared writes (`--tls-terminated`)
+//!
+//! The server speaks plain http. `--tls-terminated` is the operator's
+//! statement that a proxy in front terminates TLS and that nothing else on
+//! the network reaches the port. The server cannot check either half, so it
+//! is a flag of its own, with no variable and no default:
+//!
+//! ```text
+//!   with --tls-terminated                          -> result
+//!   no --token-file                                -> refused: only a person may hold a shared write token
+//!   no --allowed-host that names the proxy         -> refused
+//!   a live `full` entry, on any bind               -> accepted
+//!   Host / Origin guard                            -> on, also on a non-loopback bind without --ui
+//!   session cookie                                 -> always `Secure`
+//!   sign-in or cookie write from an http:// page   -> refused, except from a loopback name
+//! ```
 //!
 //! There is no `[serve]` section in `rocky.toml` — `rocky-core/src/config.rs`
 //! defines none — so flag-plus-env is the idiom `serve` already uses for every
@@ -237,6 +255,9 @@ pub async fn run_serve(
     state_path: Option<&Path>,
     // `--token-file`; `None` falls back to `ROCKY_SERVE_TOKEN_FILE`.
     token_file: Option<std::path::PathBuf>,
+    // `--tls-terminated`: the operator's statement that a proxy in front
+    // terminates TLS. Checked in `validate_tls_terminated`.
+    tls_terminated: bool,
 ) -> Result<()> {
     validate_open_flag(open, ui)?;
     // The whole flags -> token -> ServerState segment lives in
@@ -276,6 +297,7 @@ pub async fn run_serve(
         state_path,
         UiBuild::current(),
         token_file,
+        tls_terminated,
     )?;
 
     // The one address a person needs: the login link, token in the query.
@@ -285,7 +307,14 @@ pub async fn run_serve(
     // (`announce_when_ready`, below), so a script can capture it. The same
     // string is what `--open` hands the opener, so the two cannot drift: the
     // address that opens is the address that printed.
-    let announcement = ui_announcement(ui, &serve_config.host, port, &state.auth, token_origin);
+    let announcement = ui_announcement(
+        ui,
+        &serve_config.host,
+        port,
+        &state.auth,
+        token_origin,
+        proxy_name(state.host_guard.as_ref()),
+    );
 
     // Start filesystem watcher if requested. Without `--models` the compile
     // reads every transformation pipeline's own models directory (#2011), so
@@ -593,8 +622,8 @@ fn merge_read_only_flag(read_only: bool, token_scope: Option<String>) -> Result<
 ///
 /// "Fronted" means `--allowed-host` or `--allowed-origin` was given: some
 /// other name or page reaches this server, a reverse proxy or a second app.
-/// A fronted server is shared, so the UI stays read-only there until writes
-/// carry per-person identity.
+/// A fronted server is shared, so a shared token stays read-only there. Writes
+/// on a shared server need named tokens and `--tls-terminated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UiExposure {
     /// No `--ui`. Nothing is generated and nothing here applies: a loopback
@@ -639,9 +668,10 @@ pub(crate) enum TokenOrigin {
 /// The refusal for a full-scope UI token on a fronted loopback server.
 const FRONTED_FULL_REFUSAL: &str = "rocky serve --ui with --allowed-host or --allowed-origin \
      refuses a full-scope token: a server reached through a proxy or another page is shared, \
-     and writes from a shared UI are not supported yet, with a shared token or a named one. Use \
-     --read-only (or --token-scope read-only), or drop --allowed-host / --allowed-origin to run \
-     the UI in operator mode on your own machine.";
+     and one shared token cannot say who made a change. Use --read-only (or --token-scope \
+     read-only), or drop --allowed-host / --allowed-origin to run the UI in operator mode on your \
+     own machine. For writes from a shared UI, give each person a named token with --token-file, \
+     and pass --tls-terminated with the proxy's name as --allowed-host.";
 
 /// [`pair_token_with_scope`], plus the cases where `--ui` on a loopback bind
 /// generates a token.
@@ -813,6 +843,7 @@ fn build_serve_state(
     state_path: Option<&Path>,
     ui_build: UiBuild,
     token_file: Option<std::path::PathBuf>,
+    tls_terminated: bool,
 ) -> Result<(
     std::sync::Arc<rocky_server::state::ServerState>,
     TokenOrigin,
@@ -838,6 +869,9 @@ fn build_serve_state(
     };
 
     let token_file = resolve_token_file(token_file)?;
+    if tls_terminated {
+        validate_tls_terminated(token_file.is_some(), &allowed_hosts)?;
+    }
     let (auth, token_origin) = match token_file {
         Some(path) => {
             refuse_other_ways_in(secret.is_some(), token_scope.is_some() || read_only)?;
@@ -852,9 +886,10 @@ fn build_serve_state(
                 anyhow::bail!("{NO_UI_FEATURE}");
             }
             // A personal write secret must not cross a path this server cannot
-            // protect. It terminates no TLS, so only a loopback server that no
-            // other name or page reaches may hold a `full` entry.
-            let allow_full = crate::api::is_loopback(host) && !fronted;
+            // protect. It terminates no TLS, so a `full` entry needs a loopback
+            // server that no other name or page reaches, or the operator's
+            // word that a named proxy terminates TLS in front (R4).
+            let allow_full = (crate::api::is_loopback(host) && !fronted) || tls_terminated;
             let file = TokenFile::new(
                 path,
                 project_roots(config_path, models_dir, contracts_dir),
@@ -901,10 +936,16 @@ fn build_serve_state(
     // answers every route, so without the guard a web page that rebinds its
     // own name to 127.0.0.1 could submit jobs. A non-loopback bind without
     // `--ui` is reached by names it cannot know (a container's service name,
-    // a pod IP) and must carry a token, so it keeps no guard.
-    let host_guard = (ui || crate::api::is_loopback(host)).then(|| rocky_server::ui::HostGuard {
-        bind_host: host.to_string(),
-        allowed_hosts,
+    // a pod IP) and must carry a token, so it keeps no guard. With
+    // `--tls-terminated` the operator has named the proxy, so the guard runs
+    // there too: without it, the `--allowed-host` that flag requires would be
+    // checked by nothing.
+    let host_guard = (ui || tls_terminated || crate::api::is_loopback(host)).then(|| {
+        rocky_server::ui::HostGuard {
+            bind_host: host.to_string(),
+            allowed_hosts,
+            tls_terminated,
+        }
     });
 
     // The config file the scheduler reads (falls back to the conventional
@@ -1003,6 +1044,29 @@ fn resolve_token_file(flag: Option<std::path::PathBuf>) -> Result<Option<std::pa
         ),
         path => Ok(path),
     }
+}
+
+/// `--tls-terminated` needs a token file and the proxy's name. Without a token
+/// file it would change nothing, and an operator could read it as permission
+/// for a shared write token.
+fn validate_tls_terminated(has_token_file: bool, allowed_hosts: &[String]) -> Result<()> {
+    if !has_token_file {
+        anyhow::bail!(
+            "--tls-terminated needs --token-file (or ROCKY_SERVE_TOKEN_FILE): it lets people \
+             write through a proxy with their own named tokens. It does not change what a shared \
+             --token may do."
+        );
+    }
+    if !allowed_hosts
+        .iter()
+        .any(|entry| rocky_server::ui::names_another_host(entry))
+    {
+        anyhow::bail!(
+            "--tls-terminated needs --allowed-host <name>: the name people use to reach the proxy \
+             that terminates TLS. A loopback name or a blank value does not count."
+        );
+    }
+    Ok(())
 }
 
 /// With a token file, no shared token and no server-wide scope.
@@ -1114,6 +1178,17 @@ fn login_address(bind_host: &str, port: u16) -> String {
     format!("http://{shown_host}:{port}/login")
 }
 
+/// The name of the proxy in front of a `--tls-terminated` server: its first
+/// `--allowed-host` that is not a loopback name. `None` without the flag.
+fn proxy_name(guard: Option<&rocky_server::ui::HostGuard>) -> Option<&str> {
+    guard
+        .filter(|guard| guard.tls_terminated)?
+        .allowed_hosts
+        .iter()
+        .map(String::as_str)
+        .find(|entry| rocky_server::ui::names_another_host(entry))
+}
+
 /// How `--open` reaches a browser: a seam, so a test can substitute one and
 /// assert the address it receives. Production uses [`SystemOpener`].
 pub(crate) trait BrowserOpener: Send + Sync {
@@ -1184,6 +1259,7 @@ pub(crate) fn ui_announcement(
     port: u16,
     auth: &ServeAuth,
     token_origin: TokenOrigin,
+    proxy: Option<&str>,
 ) -> Option<Announcement> {
     if !ui {
         return None;
@@ -1192,10 +1268,14 @@ pub(crate) fn ui_announcement(
         ServeAuth::Open => return None,
         ServeAuth::Shared(token) => token,
         // Each person signs in with their own token, so nothing is printed
-        // that could act as one.
+        // that could act as one. Behind a TLS proxy, the address is the
+        // proxy's: the one people may send a personal secret to.
         ServeAuth::Named(_) => {
             return Some(Announcement {
-                address: login_address(bind_host, port),
+                address: match proxy {
+                    Some(name) => format!("https://{}/login", name.trim()),
+                    None => login_address(bind_host, port),
+                },
                 token_origin,
                 operator_mode: false,
             });
@@ -1304,8 +1384,9 @@ const NO_UI_FEATURE: &str = "this build of rocky carries no browser UI (built wi
 /// - A full-scope token is operator mode, and only a [`UiExposure::Local`]
 ///   server may hold one: loopback, with no `--allowed-host` and no
 ///   `--allowed-origin`. A fronted server is shared, and a non-loopback bind
-///   is reachable from the network; both need a read-only token until writes
-///   carry per-person identity.
+///   is reachable from the network. Both need a read-only token here: one
+///   shared secret names nobody. Named tokens take the other path, in
+///   [`build_serve_state`].
 /// - With `--scheduler`, `ROCKY_WEBHOOK_SECRET` must be set: a browser can
 ///   reach the webhook route, and without a secret a loopback bind accepts
 ///   unsigned requests.
@@ -1336,9 +1417,9 @@ pub(crate) fn validate_ui_flags(
         (TokenScope::Full, UiExposure::Remote) => anyhow::bail!(
             "rocky serve --ui on a non-loopback bind requires a read-only token \
              (`--read-only`, or `--token-scope read-only`): the server is reachable from the \
-             network, and writes from a shared UI are not supported yet, with a shared token or \
-             a named one. For job submissions run a second sidecar without --ui, or use the CLI. \
-             Operator mode (a UI that can make changes) is for a loopback bind only."
+             network, and one shared token cannot say who made a change. For writes from a \
+             shared UI, give each person a named token with --token-file, and pass \
+             --tls-terminated with the proxy's name as --allowed-host."
         ),
     }
     if scheduler && !webhook_secret_present {
@@ -1451,6 +1532,7 @@ mod tests {
             let guard = rocky_server::ui::HostGuard {
                 bind_host: bind.to_string(),
                 allowed_hosts: Vec::new(),
+                tls_terminated: false,
             };
             assert!(
                 guard.host_allowed(authority),
@@ -1668,7 +1750,8 @@ mod tests {
         assert!(validate_ui_flags(Local, Some(&full), false, false, true).is_ok());
         let err = validate_ui_flags(Fronted, Some(&full), false, false, true).unwrap_err();
         assert!(
-            err.to_string().contains("shared UI are not supported yet"),
+            err.to_string()
+                .contains("one shared token cannot say who made a change"),
             "{err}"
         );
         let err = validate_ui_flags(Remote, Some(&full), false, false, true).unwrap_err();
@@ -2000,6 +2083,7 @@ mod tests {
             None,
             UiBuild::NoFeature,
             None,
+            false,
         )
         .expect("builds");
 
@@ -2061,6 +2145,7 @@ mod tests {
             None,
             UiBuild::NoFeature,
             None,
+            false,
         )
         .expect("builds");
         let outcome = state.recompile().await;
@@ -2113,6 +2198,7 @@ mod tests {
                 None,
                 UiBuild::NoFeature,
                 None,
+                false,
             )
             .expect("a well-formed serve builds a state");
 
@@ -2184,6 +2270,7 @@ mod tests {
                 None,
                 UiBuild::NoFeature,
                 None,
+                false,
             )
             .expect("a well-formed scope builds a state");
             let installed = state.auth.shared().expect("the token reached the state");
@@ -2279,7 +2366,7 @@ mod tests {
         assert!(state.auth.is_open());
         assert_eq!(origin, TokenOrigin::Operator);
         assert!(
-            ui_announcement(false, "127.0.0.1", 8080, &state.auth, origin).is_none(),
+            ui_announcement(false, "127.0.0.1", 8080, &state.auth, origin, None).is_none(),
             "no --ui, nothing to announce"
         );
     }
@@ -2363,6 +2450,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
             ))),
             None,
+            false,
         )
     }
 
@@ -2603,7 +2691,10 @@ mod tests {
                 ..base.clone()
             })
             .unwrap_err();
-            assert!(err.contains("shared UI are not supported yet"), "{err}");
+            assert!(
+                err.contains("one shared token cannot say who made a change"),
+                "{err}"
+            );
             // fronted, given, full (named or defaulted) -> refused.
             for scope in [None, Some("full")] {
                 let err = matrix_outcome(UiCase {
@@ -2612,7 +2703,10 @@ mod tests {
                     ..base.clone()
                 })
                 .unwrap_err();
-                assert!(err.contains("shared UI are not supported yet"), "{err}");
+                assert!(
+                    err.contains("one shared token cannot say who made a change"),
+                    "{err}"
+                );
             }
             // fronted, given, read-only -> accepted.
             let case = UiCase {
@@ -2748,6 +2842,7 @@ mod tests {
         allowed_origins: Vec<String>,
         ui: bool,
         scheduler: bool,
+        tls_terminated: bool,
     }
 
     #[cfg(unix)]
@@ -2775,6 +2870,7 @@ mod tests {
                 allowed_origins: Vec::new(),
                 ui: false,
                 scheduler: false,
+                tls_terminated: false,
             }
         }
 
@@ -2811,6 +2907,7 @@ mod tests {
                     std::collections::BTreeMap::new(),
                 ))),
                 Some(self.file.clone()),
+                self.tls_terminated,
             )
         }
 
@@ -2915,6 +3012,102 @@ mod tests {
         }
     }
 
+    /// **`--tls-terminated` lifts the rule above, and only with the proxy's
+    /// name.** On a shared server of either kind, with or without `--ui`, a
+    /// `full` entry then starts, the named `Host` is enforced, and an edit to
+    /// `full` while the server runs is taken too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tls_terminated_with_a_named_proxy_takes_full_named_tokens() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        for (ui, host) in [
+            (false, "127.0.0.1"),
+            (true, "127.0.0.1"),
+            (false, "0.0.0.0"),
+            (true, "0.0.0.0"),
+        ] {
+            let case = |scope: &str, allowed_hosts: &[&str]| TokenFileCase {
+                ui,
+                host,
+                tls_terminated: true,
+                allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
+                ..TokenFileCase::new(scope)
+            };
+            for allowed_hosts in [
+                &["rocky.example.test"][..],
+                &["localhost", "rocky.example.test"],
+            ] {
+                let (state, origin) = case("full", allowed_hosts).build().expect("starts");
+                let guard = state.host_guard.as_ref().expect("the name is enforced");
+                assert!(guard.tls_terminated, "ui={ui} host={host}");
+                assert!(guard.host_allowed("rocky.example.test"));
+                assert!(!guard.host_allowed("other.example.test"));
+                let announced = ui_announcement(
+                    true,
+                    host,
+                    8080,
+                    &state.auth,
+                    origin,
+                    proxy_name(state.host_guard.as_ref()),
+                )
+                .unwrap();
+                assert_eq!(announced.address, "https://rocky.example.test/login");
+            }
+
+            let read_only = case("read-only", &["rocky.example.test"]);
+            let (state, _) = read_only.build().expect("starts");
+            let ServeAuth::Named(file) = &state.auth else {
+                panic!("named");
+            };
+            std::fs::write(&read_only.file, TokenFileCase::entry("bob", "full", '2')).unwrap();
+            assert!(file.load_now().is_ok(), "ui={ui} host={host}");
+
+            // The flag without the proxy's name is refused, whatever else is
+            // allowed and whatever the file holds.
+            for allowed_hosts in [&[][..], &[" "], &["localhost"]] {
+                for scope in ["full", "read-only"] {
+                    let refused = TokenFileCase {
+                        allowed_origins: vec!["https://portal.example.test".to_string()],
+                        ..case(scope, allowed_hosts)
+                    };
+                    assert!(
+                        refused.refusal().contains("needs --allowed-host"),
+                        "{}",
+                        refused.refusal()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The flag opens nothing for a shared token: without a token file it is
+    /// refused, and beside one `--token` still is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tls_terminated_does_not_lift_a_shared_token() {
+        if serve_token_env_is_set() {
+            return;
+        }
+        let allowed = ["rocky.example.test".to_string()];
+        let err = validate_tls_terminated(false, &allowed).unwrap_err();
+        assert!(err.to_string().contains("needs --token-file"), "{err}");
+        assert!(validate_tls_terminated(true, &allowed).is_ok());
+
+        let case = TokenFileCase {
+            secret: Some("s3cret"),
+            tls_terminated: true,
+            allowed_hosts: allowed.to_vec(),
+            ..TokenFileCase::new("full")
+        };
+        assert!(
+            case.refusal().contains("conflicts with --token"),
+            "{}",
+            case.refusal()
+        );
+    }
+
     /// The file may not sit in the project `build_serve_state` was given.
     #[cfg(unix)]
     #[tokio::test]
@@ -2955,7 +3148,7 @@ mod tests {
         };
         let (state, origin) = case.build().unwrap();
         let announcement =
-            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
+            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin, None).expect("announced");
         assert_eq!(announcement.address, "http://127.0.0.1:8080/login");
         assert!(!announcement.operator_mode);
     }
@@ -2976,7 +3169,7 @@ mod tests {
         let (state, origin) = build_ui_matrix_state(UiCase::local()).expect("operator mode");
         let token = state.auth.shared().unwrap();
         let announcement =
-            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
+            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin, None).expect("announced");
         assert_eq!(
             announcement.address,
             format!("http://127.0.0.1:8080/login?t={}", token.secret)
@@ -2989,7 +3182,8 @@ mod tests {
             ..UiCase::local()
         })
         .expect("read-only");
-        let announcement = ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).unwrap();
+        let announcement =
+            ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin, None).unwrap();
         assert!(!announcement.operator_mode);
         assert!(announcement.address.contains("/login?t="));
     }
@@ -3013,8 +3207,8 @@ mod tests {
             })
             .expect("a given full token on loopback is operator mode");
             assert_eq!(origin, TokenOrigin::Operator);
-            let announcement =
-                ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin).expect("announced");
+            let announcement = ui_announcement(true, "127.0.0.1", 8080, &state.auth, origin, None)
+                .expect("announced");
             assert!(announcement.operator_mode, "{scope:?}");
 
             let ready = rocky_core::schedule::Drain::new();

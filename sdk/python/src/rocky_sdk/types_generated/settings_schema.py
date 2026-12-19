@@ -170,7 +170,7 @@ class SettingsOutput(BaseModel):
     """
     Extra `Host` header values the `Host`/`Origin` guard accepts.
 
-    This is what is **enforced**, not what was typed: the guard runs on a loopback bind and on a `--ui` bind, so this is `[]` on a non-loopback bind without `--ui`, whatever `--allowed-host` said. Reporting the raw flag list would claim a guard that is not running.
+    This is what is **enforced**, not what was typed: the guard runs on a loopback bind, on a `--ui` bind and with `--tls-terminated`, so this is `[]` on a non-loopback bind with neither flag, whatever `--allowed-host` said. Reporting the raw flag list would claim a guard that is not running.
     """
     allowed_origins: list[str]
     """
