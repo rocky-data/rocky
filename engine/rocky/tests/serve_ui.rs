@@ -1263,10 +1263,17 @@ fn a_cookie_session_approves_a_real_plan_through_the_approve_job() {
     assert!(refused.contains("approval_needs_named_token"), "{refused}");
 
     // A given full-scope token under `--ui` is operator mode, and stderr says
-    // so, without the token.
+    // so, without the token. The note comes after the port opens, so wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let stderr = loop {
+        let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
+        if stderr.contains("operator mode") {
+            break stderr;
+        }
+        assert!(std::time::Instant::now() < deadline, "{stderr}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     drop(server);
-    let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
-    assert!(stderr.contains("operator mode"), "{stderr}");
     assert!(!stderr.contains("per-process token"), "{stderr}");
     assert!(!stderr.contains("s3cret"), "{stderr}");
 
