@@ -155,9 +155,10 @@ pub struct ServerState {
     /// routes.
     pub ui: Option<crate::ui::UiConfig>,
     /// The `Host`/`Origin` guard ([`crate::auth::require_known_host`]).
-    /// `rocky serve` sets it on every loopback bind and on every `--ui` bind
-    /// (#2322). `None` means no guard, which `rocky serve` leaves only on a
-    /// non-loopback bind without `--ui`, where a token is required.
+    /// `rocky serve` sets it on every loopback bind (#2322), on every `--ui`
+    /// bind and with `--tls-terminated`. `None` means no guard, which `rocky
+    /// serve` leaves only on a non-loopback bind with neither flag, where a
+    /// token is required.
     pub host_guard: Option<crate::ui::HostGuard>,
     /// Server posture frozen at startup, served by `GET /api/v1/settings`.
     ///

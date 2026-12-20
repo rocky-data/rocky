@@ -461,7 +461,9 @@ impl Credential {
 /// too. Stricter than the `--ui` Origin guard, which accepts any port on a
 /// loopback host: a page served by another local app shares this cookie
 /// (cookies do not separate ports), so only the exact `scheme://Host` the
-/// request names, or an `--allowed-origin` entry, may write.
+/// request names, or an `--allowed-origin` entry, may write. With
+/// `--tls-terminated` the page must also have come over `https`
+/// ([`crate::ui::HostGuard::write_origin_allowed`]).
 fn cookie_write_is_from_this_ui(state: &ServerState, request: &Request) -> bool {
     let host = request
         .headers()
@@ -471,17 +473,16 @@ fn cookie_write_is_from_this_ui(state: &ServerState, request: &Request) -> bool 
         .or_else(|| request.uri().authority().map(|a| a.as_str().to_owned()));
     // A `--ui` server always carries a host guard; a state built with a UI but
     // none names no host, so the write is refused.
-    let origin_ok = state
-        .host_guard
-        .as_ref()
-        .is_some_and(|guard| guard.host_allowed(host.as_deref().unwrap_or("")))
-        && request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|o| o.to_str().ok())
-            .is_some_and(|o| {
-                crate::ui_session::write_origin_allowed(o, host.as_deref(), &state.allowed_origins)
-            });
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok());
+    let origin_ok = state.host_guard.as_ref().is_some_and(|guard| {
+        guard.host_allowed(host.as_deref().unwrap_or(""))
+            && origin.is_some_and(|o| {
+                guard.write_origin_allowed(o, host.as_deref(), &state.allowed_origins)
+            })
+    });
     let marker_ok = request
         .headers()
         .get(crate::ui_session::UI_WRITE_HEADER)
@@ -539,10 +540,11 @@ fn forbidden_read_only_response() -> Response {
 /// the envelope.
 ///
 /// It runs wherever [`ServerState::host_guard`] is set: `rocky serve` sets it
-/// on every loopback bind and on every `--ui` bind. A non-loopback bind
-/// without `--ui` has no guard: it is reached by names the server cannot know
-/// (a container's service name, a pod IP), and it must carry a token. A state
-/// with a UI but no guard is refused outright, so the UI never runs unguarded.
+/// on every loopback bind, on every `--ui` bind and with `--tls-terminated`. A
+/// non-loopback bind with neither flag has no guard: it is reached by names the
+/// server cannot know (a container's service name, a pod IP), and it must carry
+/// a token. A state with a UI but no guard is refused outright, so the UI never
+/// runs unguarded.
 ///
 /// Two edges the first version got wrong. The liveness route
 /// (`AUTH_EXEMPT_PATHS`) is exempt: a kubelet probes it with the pod IP as

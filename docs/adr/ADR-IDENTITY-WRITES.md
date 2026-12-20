@@ -1,6 +1,6 @@
 # ADR-IDENTITY-WRITES — Per-person identity for writes on a shared server
 
-**Status:** Accepted (2026-11-29). Rulings R1 to R11 are accepted as recommended. Phase 0 (R8) has shipped in [#2837](https://github.com/rocky-data/rocky/pull/2837). Phase 1 is built, except three parts that have their own issues: the removal of `X-Rocky-Principal` (R7, [#3119](https://github.com/rocky-data/rocky/issues/3119)), the Helm mount ([#3120](https://github.com/rocky-data/rocky/issues/3120)), and the command that mints a token ([#3121](https://github.com/rocky-data/rocky/issues/3121)). Phase 2 is built: the hand-off is one line on the job's stdin, read when a hidden flag says so. The class is not in that line. It stays in `ROCKY_PRINCIPAL`, which a process the job starts inherits, so an agent's job stays an agent's. `decision_ref`, the actors and the plan author are stored. Phase 3 is built: plan and product status and the UI show `approved_by`, and the server refuses an approval with no named token (R2). `GET /api/v1/meta` also reports `can_approve`, so the UI can disable its approve buttons before the server refuses; it decides nothing. No command shows the plan author yet. Phase 4 is not built.
+**Status:** Accepted (2026-11-29). Rulings R1 to R11 are accepted as recommended. Phase 0 (R8) has shipped in [#2837](https://github.com/rocky-data/rocky/pull/2837). Phase 1 is built, except three parts that have their own issues: the removal of `X-Rocky-Principal` (R7, [#3119](https://github.com/rocky-data/rocky/issues/3119)), the Helm mount ([#3120](https://github.com/rocky-data/rocky/issues/3120)), and the command that mints a token ([#3121](https://github.com/rocky-data/rocky/issues/3121)). Phase 2 is built: the hand-off is one line on the job's stdin, read when a hidden flag says so. The class is not in that line. It stays in `ROCKY_PRINCIPAL`, which a process the job starts inherits, so an agent's job stays an agent's. `decision_ref`, the actors and the plan author are stored. Phase 3 is built: plan and product status and the UI show `approved_by`, and the server refuses an approval with no named token (R2). `GET /api/v1/meta` also reports `can_approve`, so the UI can disable its approve buttons before the server refuses; it decides nothing. No command shows the plan author yet. Phase 4 is built: R4 is lifted by `--tls-terminated` with `--allowed-host` and `--token-file`. The Helm chart does not offer it yet ([#3120](https://github.com/rocky-data/rocky/issues/3120)).
 
 **Tracks:** [#2718](https://github.com/rocky-data/rocky/issues/2718): named tokens per person, and an approval ledger row that records who approved.
 **Builds on:** [`ADR-TRUST.md`](ADR-TRUST.md). It does not edit that ADR's accepted decisions. Where the two conflict, this file raises a ruling.
@@ -160,7 +160,16 @@ Not ruled here, and unchanged: ADR-TRUST's signed approvals, key custody, break-
 | 1 | Token file, auth, cookie binding, sign-in form, actor on job records, `cancelled_by`, **the class rules of §3 (including `ROCKY_PRINCIPAL=agent` on the child of an `agent` token) and the refusal of `agent` approvals** | R3, R4, R6, R7, R11 |
 | 2 | The child hand-off channel; `serve_token` in ledger, product-approval and run records; `PersistedPlan` author; `decision_ref` in the marker; SDK first, then schema bump | R1, R5, R10 |
 | 3 | `approved_by` in plan and product status and UI; refuse unnamed HTTP approval | R2 |
-| 4 | Shared writes on a fronted or non-loopback server | R4 lifted |
+| 4 | Shared writes on a fronted or non-loopback server: `--tls-terminated` (see below) | R4 lifted |
+
+**How phase 4 lifts R4.** `--tls-terminated` is the operator's statement that a proxy terminates TLS in front and that nothing else on the network reaches the port. The server cannot check it, so it is a flag with no variable and no default. It is refused without `--token-file`, and without an `--allowed-host` that names something other than loopback; `--allowed-origin` does not replace that name. With it:
+
+- A `full` entry is accepted on any bind. A shared `--token` gains nothing.
+- The `Host` guard runs on a non-loopback bind without `--ui` too. Otherwise nothing would check the name the flag requires.
+- The session cookie is always `Secure`, even if the proxy sends no `X-Forwarded-Proto`.
+- A sign-in, or a write with the cookie, from an `http` page is refused, except from a loopback origin (a port-forward).
+
+A bearer request sent straight to the port in clear text is not detected.
 
 The class rules ship with the first release that reads `class`. Token class never exists unenforced.
 
@@ -189,6 +198,8 @@ Each test must fail with its change reverted.
 - Cancel by `bob` writes `cancelled_by: bob` on the job record.
 - A truncated token file is refused.
 - The UI shows that person for a plan approval and for a product approval, not the server's git email.
+- `--tls-terminated` with a named proxy: a `full` entry starts on loopback and non-loopback, with and without `--ui`. Without the proxy's name, or without a token file: refused.
+- Through a proxy: a sign-in and a cookie write with the proxy's `Host` and an `https` origin name the person. Another `Host` gets `421`. An `http` page gets `403`.
 - The secret never appears in a log, a job record, the settings route or an error.
 
 ---

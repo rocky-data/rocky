@@ -145,7 +145,10 @@ async fn login_form(
     let origin_ok = headers
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
-        .is_some_and(|o| ui_session::write_origin_allowed(o, host, &state.allowed_origins));
+        .is_some_and(|o| match &state.host_guard {
+            Some(guard) => guard.write_origin_allowed(o, host, &state.allowed_origins),
+            None => ui_session::write_origin_allowed(o, host, &state.allowed_origins),
+        });
     if !origin_ok {
         let body = serde_json::json!({
             "code": "origin_not_allowed",
@@ -173,10 +176,15 @@ async fn login_response(
     // `Secure` when a TLS proxy in front says the browser used https. A
     // spoofed header can only make the browser withhold the cookie over
     // plain http (a failed login), never send it anywhere new.
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    // With `--tls-terminated` it is always set: a proxy may omit the header.
+    let secure = state
+        .host_guard
+        .as_ref()
+        .is_some_and(|guard| guard.tls_terminated)
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
     let key = &state.ui_session_key;
     let (cookie, refused_page) = match (&state.auth, presented) {
         (ServeAuth::Shared(token), Some(presented)) => (

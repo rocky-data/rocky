@@ -256,7 +256,7 @@ Operator mode lets the page make changes: run, plan a change, test, run CI, appr
 
 With a read-only token, the write controls are disabled and say why. While a job runs, its button says `running…`. A failed job shows its errors, or the final `Error:` lines, never the server's log lines.
 
-`rocky serve --ui` turns operator mode on by itself when the bind is loopback, you gave no token, and you gave neither `--allowed-host` nor `--allowed-origin`. The server then prints one note on stderr. A server with `--allowed-host` or `--allowed-origin` is shared: it generates a read-only token and refuses `--token-scope full`.
+`rocky serve --ui` turns operator mode on by itself when the bind is loopback, you gave no token, and you gave neither `--allowed-host` nor `--allowed-origin`. The server then prints one note on stderr. A server with `--allowed-host` or `--allowed-origin` is shared: it generates a read-only token and refuses `--token-scope full`. To let several people make changes there, see [Shared writes](/guides/embedding/#shared-writes).
 
 Know these limits:
 
@@ -264,7 +264,7 @@ Know these limits:
 - **A tunnel or local proxy looks local.** An SSH `-L` tunnel, `kubectl port-forward`, or a same-machine proxy (nginx, Caddy) that sends `Host: 127.0.0.1` keeps the server in operator mode. Use `--read-only`, or name the proxy host with `--allowed-host`.
 - **`--open` shows the token** in the opener's command line, which other local users can read with `ps`. On a shared machine, pass `--token` and `--read-only`.
 - **Other local pages get the cookie.** Browsers do not separate cookies by port. A page from another server on this machine receives it but cannot write with it, because a write needs this server's exact origin and `X-Rocky-UI: 1`. Each server uses its own cookie name, so two servers do not end each other's sessions.
-- **One shared token does everything but approve.** It can plan and apply, as the CLI user can. It names nobody, so the server refuses an approval with it (`403 approval_needs_named_token`). Approve in a terminal, or start the server with `--token-file`. One entry is enough if you work alone. On Windows, and on a server that is bound to a network or uses `--allowed-host` or `--allowed-origin`, approve in a terminal: a named token with full scope is not accepted there.
+- **One shared token does everything but approve.** It can plan and apply, as the CLI user can. It names nobody, so the server refuses an approval with it (`403 approval_needs_named_token`). Approve in a terminal, or start the server with `--token-file`. One entry is enough if you work alone. On Windows, approve in a terminal. On a server that is bound to a network or uses `--allowed-host` or `--allowed-origin`, a named token with full scope needs a [TLS proxy and `--tls-terminated`](/guides/embedding/#shared-writes).
 - **The webhook route has its own secret.** `/api/v1/hooks/trigger/{pipeline}` checks an HMAC signature. It is the one write route outside the Bearer token.
 
 An approval from the UI records your name from the token, the channel `http_api`, and the server's git identity. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
@@ -372,7 +372,7 @@ A plan file cut part-way is refused at apply. Cancel reaches only jobs this serv
 
 ## How the server protects the page
 
-With `--ui`, the server adds the checks in [Security defaults](/guides/embedding/#security-defaults): `--ui` refuses to start on a non-loopback host without a token and refuses a full-scope token there, the host and origin checks run (also on a loopback server without `--ui`), and `--ui --scheduler` refuses to start without `ROCKY_WEBHOOK_SECRET`. Every UI file response carries a Content Security Policy: scripts and fonts from this server only, styles from this server or inline, and no framing.
+With `--ui`, the server adds the checks in [Security defaults](/guides/embedding/#security-defaults): `--ui` refuses to start on a non-loopback host without a token and refuses a full-scope shared token there, the host and origin checks run (also on a loopback server without `--ui`), and `--ui --scheduler` refuses to start without `ROCKY_WEBHOOK_SECRET`. Every UI file response carries a Content Security Policy: scripts and fonts from this server only, styles from this server or inline, and no framing.
 
 Behind a reverse proxy, name the proxy host with `--allowed-host`:
 
@@ -380,5 +380,7 @@ Behind a reverse proxy, name the proxy host with `--allowed-host`:
 rocky serve --ui --host 0.0.0.0 --token "$TOKEN" --read-only \
   --allowed-host rocky.internal
 ```
+
+That UI is view-only. If the proxy terminates TLS, people can also make changes through it, each with a named token. See [Shared writes](/guides/embedding/#shared-writes).
 
 The [`rocky serve` reference](/reference/commands/development/#rocky-serve) lists every flag. The [Embedding guide](/guides/embedding/) covers the HTTP API.

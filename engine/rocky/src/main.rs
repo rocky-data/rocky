@@ -2090,9 +2090,19 @@ enum Command {
         /// with a token, so a revoked token stops at once. It must be outside
         /// the project, and not writable by other local users. A `full` entry
         /// is accepted only on a loopback bind with no `--allowed-host` and no
-        /// `--allowed-origin`. Unix only.
+        /// `--allowed-origin`, or with `--tls-terminated`. Unix only.
         #[arg(long = "token-file", value_name = "PATH")]
         token_file: Option<PathBuf>,
+        /// States that a proxy in front of this server terminates TLS, and
+        /// that nothing else on the network reaches its port. The server
+        /// speaks plain http and cannot check either. It then accepts `full`
+        /// named tokens on a shared server, so people can run, apply and
+        /// approve through the proxy. Needs `--token-file`, and
+        /// `--allowed-host` with the proxy's name. Checks `Host` on every
+        /// bind, marks the session cookie `Secure`, and refuses a sign-in or
+        /// a write from a page loaded over `http` (loopback excepted).
+        #[arg(long = "tls-terminated")]
+        tls_terminated: bool,
         /// What `--token` may do. `full` (the default) reaches every route,
         /// but cannot approve: that needs a named token (see `--token-file`).
         /// `read-only` authenticates the same way but is refused `403` on any
@@ -2133,7 +2143,8 @@ enum Command {
         /// front of the server. Repeat for each. The `Host` check runs on
         /// every loopback bind and on every `--ui` bind: loopback names and
         /// the bind host are always accepted; any other `Host` is refused
-        /// `421`. A non-loopback bind without `--ui` runs no `Host` check.
+        /// `421`. A non-loopback bind runs the check only with `--ui` or
+        /// `--tls-terminated`.
         /// With `--ui`, marks the server as shared, so the UI keeps a
         /// read-only token.
         #[arg(long = "allowed-host", value_name = "HOST")]
@@ -5787,6 +5798,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             watch,
             token,
             token_file,
+            tls_terminated,
             token_scope,
             read_only,
             allowed_origins,
@@ -5853,6 +5865,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 drain_timeout_seconds,
                 serve_state_path.as_deref(),
                 token_file,
+                tls_terminated,
             )
             .await
         }
