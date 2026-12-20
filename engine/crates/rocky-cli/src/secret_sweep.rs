@@ -623,15 +623,10 @@ async fn no_serve_route_renders_a_resolved_secret() {
 
         for entry in &declared {
             let (method, path) = entry.split_once(' ').expect("entries are 'METHOD /path'");
-            let resp = client
-                .request(
-                    reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-                    format!("{base}{}", probe_path(path)),
-                )
-                // Short-circuits the POST /jobs/* routes with a 400 before any
-                // permit, persist or subprocess: the sweep needs "the route
-                // answered", not a submitted job. GET routes ignore it.
-                .header("X-Rocky-Principal", "bad/slash")
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let request = client.request(method.clone(), format!("{base}{}", probe_path(path)));
+            // The sweep needs "the route answered", not a submitted job.
+            let resp = crate::api::without_submitting_a_job(request, &method, path)
                 .send()
                 .await
                 .unwrap_or_else(|e| panic!("{entry} did not answer: {e}"));

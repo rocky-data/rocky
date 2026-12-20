@@ -339,7 +339,7 @@ The server has no TLS, so it cannot protect a personal write secret on a network
 
 **Class.** `agent` makes every job from that token run with `ROCKY_PRINCIPAL=agent`, so your agent `[policy]` rules apply. It cannot approve: `/jobs/approve` and `/jobs/product_approve` answer `403 agent_token_cannot_approve`. A `human` token does not change a server started with `ROCKY_PRINCIPAL=agent`.
 
-**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. The rows the job writes name the person too:
+**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. A job the server's own scheduler started (a scheduled run or a webhook) has `from_scheduler: true` and no `actor`. The rows the job writes name the person too:
 
 | Record | Where the name is |
 |---|---|
@@ -399,7 +399,7 @@ A `full` token can run any job with the server's warehouse credentials. Its name
 
 Script in a page can reach the unsigned path with no token. Set `ROCKY_WEBHOOK_SECRET` whenever a browser or an untrusted process can reach the server. `--ui --scheduler` refuses to start without it.
 
-The server does not terminate TLS. For TLS, rate limiting, single sign-on or a public perimeter, put the sidecar behind your own gateway. `X-Rocky-Principal` is a label the caller chooses. It is recorded as `principal`, is not checked and never authorizes anything. To record a checked name, use [named tokens](#named-tokens).
+The server does not terminate TLS. For TLS, rate limiting, single sign-on or a public perimeter, put the sidecar behind your own gateway. To record who submits a job, use [named tokens](#named-tokens). The server reads no name from a request header.
 
 ### Ask the server what it enforces
 
@@ -409,11 +409,11 @@ The server does not terminate TLS. For TLS, rate limiting, single sign-on or a p
 
 ### Principals, tenancy and load
 
-**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request, with one exception: a [named token](#named-tokens) of class `agent` sets `ROCKY_PRINCIPAL=agent`. The `X-Rocky-Principal` header does not set the principal the policy plane evaluates.
+**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request, with one exception: a [named token](#named-tokens) of class `agent` sets `ROCKY_PRINCIPAL=agent`.
 
 **Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. With a [named token](#named-tokens), the decision rows that a job writes name its holder. Without one, they read `unnamed`. A hook the job starts does not get the holder's name: rows it writes with its own `rocky` command read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
 
-So if agent-scoped `[policy]` rules gate `run` and `apply` in your setup, set `ROCKY_PRINCIPAL=agent` in the sidecar's environment when you launch it. The approve job is the exception: it drops the variable. Without that variable, jobs run as the default `human` principal and the agent-scoped rules never fire, whatever the header says. Run one sidecar per principal class if you need both: one with `ROCKY_PRINCIPAL=agent` for agent traffic, and a separate one for human-driven automation.
+So if agent-scoped `[policy]` rules gate `run` and `apply` in your setup, set `ROCKY_PRINCIPAL=agent` in the sidecar's environment when you launch it. The approve job is the exception: it drops the variable. Without that variable, jobs run as the default `human` principal and the agent-scoped rules never fire. Run one sidecar per principal class if you need both: one with `ROCKY_PRINCIPAL=agent` for agent traffic, and a separate one for human-driven automation.
 
 **Multi-tenancy.** One `rocky serve` process serves one project configuration. For several tenants, run one sidecar per tenant with that tenant's config. This keeps each tenant's state store, compiled graph and credentials apart.
 

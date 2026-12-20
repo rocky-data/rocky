@@ -4329,7 +4329,7 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
         submitted_at: job.submitted_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
-        principal: job.principal,
+        from_scheduler: job.from_scheduler,
         actor: job.actor.map(JobActor::from),
         cancelled_by: job.cancelled_by.map(JobActor::from),
         error: if legacy { None } else { job.error },
@@ -4400,28 +4400,6 @@ impl FromRequestParts<Arc<ServerState>> for RequestCaller {
     }
 }
 
-/// Who submits a job: the checked caller, if any, and the request's headers
-/// (for the unchecked `X-Rocky-Principal` label).
-struct Submitter {
-    caller: Option<Caller>,
-    headers: HeaderMap,
-}
-
-impl FromRequestParts<Arc<ServerState>> for Submitter {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<ServerState>,
-    ) -> Result<Self, Self::Rejection> {
-        let RequestCaller(caller) = RequestCaller::from_request_parts(parts, state).await?;
-        Ok(Self {
-            caller,
-            headers: parts.headers.clone(),
-        })
-    }
-}
-
 /// Only a person's named token may approve (ADR-IDENTITY-WRITES, R2 and R11).
 ///
 /// With no named token the server cannot say who approved, on loopback
@@ -4465,33 +4443,6 @@ fn refuse_approval_without_a_person(
             ),
         )),
     }
-}
-
-/// Read and validate the advisory `X-Rocky-Principal` header.
-///
-/// Spoofable by construction under the single-shared-secret auth ceiling, so it
-/// is recorded for audit only — never an authorization input. Validated against
-/// the engine's principal charset (`^[a-zA-Z0-9_ \-.@]+$`); a malformed value is
-/// a `400`, an absent one is `None`.
-fn principal_from_headers(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(raw) = headers.get("x-rocky-principal") else {
-        return Ok(None);
-    };
-    let value = raw
-        .to_str()
-        .map_err(|_| ApiError::bad_request("X-Rocky-Principal must be valid ASCII"))?;
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let valid = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '-' | '.' | '@'));
-    if !valid {
-        return Err(ApiError::bad_request(
-            "X-Rocky-Principal contains characters outside ^[a-zA-Z0-9_ \\-.@]+$",
-        ));
-    }
-    Ok(Some(value.to_string()))
 }
 
 /// Mark every persisted job stranded [in flight](rocky_core::state::PersistedJob::is_in_flight)
@@ -4571,9 +4522,9 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
         // **WHAT THE STAMP SPEAKS FOR IS `result` AND `error`** — that is the
         // pair `job_status_from` withholds on a legacy record, and the pair
         // this sweep replaces with process-local values. It does NOT speak for
-        // `principal`, which is inherited here: caller-supplied, advisory,
-        // served unconditionally, redacted on the wire by the response filter,
-        // and durable-record exposure disclosed under #1919.
+        // `actor` and `cancelled_by`, which are inherited here: names from the
+        // token file, served unconditionally and redacted on the wire by the
+        // response filter.
         //
         // The literal below is EXPLICIT on every field rather than
         // `..job`/`let mut done = job`, so adding a field to `PersistedJob`
@@ -4590,7 +4541,7 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
             kind: job.kind,
             submitted_at: job.submitted_at,
             started_at: job.started_at,
-            principal: job.principal,
+            from_scheduler: job.from_scheduler,
             // Names from the token file, checked when the job was submitted.
             actor: job.actor,
             cancelled_by: job.cancelled_by,
@@ -4633,20 +4584,19 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
 ///              The raw scan misses it; serializing the record escapes the
 ///              quote and writes exactly the registered bytes.
 ///
-/// other fields `principal` comes from a caller-supplied X-Rocky-Principal
-///              header and was never scanned at all. Nor is any field added
-///              to this struct in future.
+/// other fields `actor` is text from the token file, which the field scrub
+///              never scans. Nor is any field added to this struct in future.
 ///
 /// field seams  a value can span two fields — `null,"result":null` sits
 ///              across the `error` value and the `result` key that follows
 ///              it. No single field contains it; the record does.
 /// ```
 ///
-/// Checking the serialized record catches those three ways a caller-supplied
-/// or job-derived value can survive the field scrub.
+/// Checking the serialized record catches those three ways a value from the
+/// token file or the job can survive the field scrub.
 ///
 /// **Withholding replaces the record, it does not patch it.** Blanking
-/// `result` and `error` would not help when the survivor is in `principal`, so
+/// `result` and `error` would not help when the survivor is in `actor`, so
 /// the fields that are kept are named explicitly and everything else is
 /// dropped. That is also why this is a full literal rather than `..job`: a
 /// field added to `PersistedJob` stops compiling here instead of being
@@ -4656,7 +4606,7 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
 /// value, including the generated `redaction_version` key or a fixed state.
 /// It is not re-scanned: every retained field is generated by this process
 /// (`new_job_id`, fixed kind and state, timestamps, and fixed replacements).
-/// The guarantee is that caller-supplied and job-derived fields are dropped
+/// The guarantee is that token-file and job-derived fields are dropped
 /// when the serialized record matches, not that no registered value survives
 /// in generated fields. Both the cache and durable writers use this scrub.
 pub(crate) fn sanitize_for_storage(job: PersistedJob) -> PersistedJob {
@@ -4685,9 +4635,8 @@ pub(crate) fn sanitize_for_storage(job: PersistedJob) -> PersistedJob {
         submitted_at: job.submitted_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
-        // Dropped: caller-supplied, and advisory rather than load-bearing.
-        principal: None,
-        // Dropped too: they are text from a file, not generated here, and a
+        from_scheduler: job.from_scheduler,
+        // Dropped: they are text from a file, not generated here, and a
         // record that names nobody is better than one that holds a secret.
         actor: None,
         cancelled_by: None,
@@ -4729,28 +4678,28 @@ pub(crate) async fn persist_job(
 /// `POST /api/v1/jobs/run` — submit a run job (mutating; takes the permit).
 async fn submit_run(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Run, state, &submitter, &body).await
+    submit_job(JobKind::Run, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/plan` — submit a plan job (non-mutating; no permit).
 async fn submit_plan(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Plan, state, &submitter, &body).await
+    submit_job(JobKind::Plan, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/apply` — submit an apply job (mutating; takes the permit).
 async fn submit_apply(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Apply, state, &submitter, &body).await
+    submit_job(JobKind::Apply, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/approve` — approve a plan: `rocky review <plan_id>
@@ -4761,30 +4710,30 @@ async fn submit_apply(
 /// refuses (`approver_identity_unresolved`) when that identity cannot be read.
 async fn submit_approve(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Approve, state, &submitter, &body).await
+    submit_job(JobKind::Approve, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/test` — submit a test job: `rocky test` in local
 /// DuckDB (non-mutating; no permit). Body `{"model": "<name>"}` is optional.
 async fn submit_test(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Test, state, &submitter, &body).await
+    submit_job(JobKind::Test, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/ci` — submit a ci job: `rocky ci`, compile + test with
 /// no warehouse credentials (non-mutating; no permit). The body is ignored.
 async fn submit_ci(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Ci, state, &submitter, &body).await
+    submit_job(JobKind::Ci, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/freeze` — submit a freeze job: `rocky policy freeze`,
@@ -4793,10 +4742,10 @@ async fn submit_ci(
 /// every field optional: no principal freezes both, no scope freezes every model.
 async fn submit_freeze(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Freeze, state, &submitter, &body).await
+    submit_job(JobKind::Freeze, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/unfreeze` — submit an unfreeze job: `rocky policy
@@ -4804,10 +4753,10 @@ async fn submit_freeze(
 /// and scope must match the freeze being lifted.
 async fn submit_unfreeze(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Unfreeze, state, &submitter, &body).await
+    submit_job(JobKind::Unfreeze, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/preview` — submit a preview job: `rocky preview create`
@@ -4817,10 +4766,10 @@ async fn submit_unfreeze(
 /// both optional.
 async fn submit_preview(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Preview, state, &submitter, &body).await
+    submit_job(JobKind::Preview, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/promote` — plan a branch promote: `rocky plan promote
@@ -4832,10 +4781,10 @@ async fn submit_preview(
 /// `POST /api/v1/jobs/apply`, behind the same check.
 async fn submit_promote(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Promote, state, &submitter, &body).await
+    submit_job(JobKind::Promote, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/product_approve` — approve a product's working spec:
@@ -4847,10 +4796,10 @@ async fn submit_promote(
 /// approval covers the spec as it is on disk when the job runs.
 async fn submit_product_approve(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::ProductApprove, state, &submitter, &body).await
+    submit_job(JobKind::ProductApprove, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/compact` — plan a compaction: `rocky compact <table>` or
@@ -4860,10 +4809,10 @@ async fn submit_product_approve(
 /// `POST /api/v1/jobs/apply` with the returned `plan_id`.
 async fn submit_compact(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Compact, state, &submitter, &body).await
+    submit_job(JobKind::Compact, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/diff` — the structural model diff: `rocky ci-diff`
@@ -4878,10 +4827,10 @@ async fn submit_compact(
 /// remote (a missing object fails the job and names the partial clone).
 async fn submit_diff(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Diff, state, &submitter, &body).await
+    submit_job(JobKind::Diff, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/lineage_diff` — the model diff with its downstream
@@ -4897,10 +4846,10 @@ async fn submit_diff(
 /// with the running job's id. Seed, git and trace rules are those of `diff`.
 async fn submit_lineage_diff(
     State(state): State<Arc<ServerState>>,
-    submitter: Submitter,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::LineageDiff, state, &submitter, &body).await
+    submit_job(JobKind::LineageDiff, state, caller.as_ref(), &body).await
 }
 
 /// `GET /api/v1/branches` — canonical [`BranchListOutput`].
@@ -4930,10 +4879,9 @@ async fn list_branches(
 async fn submit_job(
     kind: JobKind,
     state: Arc<ServerState>,
-    submitter: &Submitter,
+    caller: Option<&Caller>,
     body: &Bytes,
 ) -> Result<Response, ApiError> {
-    let caller = submitter.caller.as_ref();
     refuse_approval_without_a_person(kind, caller)?;
     let request = parse_job_request(body)?;
     validate_job_plan_id(kind, &request)?;
@@ -4947,7 +4895,6 @@ async fn submit_job(
     // Project-state gates that need a read of the config or the plan: they run
     // before the permit, so a refused job never holds it.
     gate_job_against_project(kind, &state, &request).await?;
-    let principal = principal_from_headers(&submitter.headers)?;
     let job_id = new_job_id();
 
     // Layer 1: the app-level single-mutating-job guard. `plan` never takes it.
@@ -4977,7 +4924,7 @@ async fn submit_job(
         submitted_at: now.clone(),
         started_at: Some(now),
         finished_at: None,
-        principal,
+        from_scheduler: false,
         actor: caller.map(Caller::job_actor),
         cancelled_by: None,
         error: None,
@@ -6848,6 +6795,23 @@ async fn list_jobs(
     Ok(PrettyJson(JobListOutput { jobs, complete }))
 }
 
+/// Stop a probe of `POST /api/v1/jobs/*` before it starts work.
+///
+/// The body is not JSON, so the route answers `400` before the permit, the
+/// record and the subprocess. Requests to other routes are unchanged.
+#[cfg(test)]
+pub(crate) fn without_submitting_a_job(
+    request: reqwest::RequestBuilder,
+    method: &reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    if *method == reqwest::Method::POST && path.starts_with("/api/v1/jobs/") {
+        request.body("not json")
+    } else {
+        request
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7262,38 +7226,38 @@ mod tests {
         );
     }
 
-    /// Codex A, second instance. `principal` comes from a caller-supplied
-    /// header and was never scanned. Withholding the PAYLOAD does not help
+    /// Codex A, second instance. `actor` is text from the token file, which the
+    /// field scrub never scans. Withholding the PAYLOAD does not help
     /// here, which is why the sink replaces the record instead of blanking two
     /// fields.
     #[test]
     fn a_value_in_a_non_outcome_field_is_caught_at_the_sink() {
-        // Inside the header's own charset, so this is a value a caller can send.
-        let secret = "SINKPRINCIPAL-8e26660e";
-        rocky_core::secret_registry::register_substitution("ROCKY_SINK_PRINCIPAL", secret);
+        // Inside the name grammar, so this is a value a token file can hold.
+        let secret = "sinkactor-8e26660e";
+        rocky_core::secret_registry::register_substitution("ROCKY_SINK_ACTOR", secret);
 
-        let mut job = persisted_job("sink-principal", "running");
-        job.principal = Some(secret.to_string());
+        let mut job = persisted_job("sink-actor", "running");
+        job.actor = Some(actor_named(secret));
 
-        // **The survivor must be the principal and nothing else.** The registry
+        // **The survivor must be the actor and nothing else.** The registry
         // is process-global and monotonic, so a value registered by any other
         // test in this binary could trip the sink instead and this test would
         // still pass — it would just be proving something else. Ordering
         // experiments cannot close that; this can. The same record with
-        // `principal` cleared must be clean.
+        // `actor` cleared must be clean.
         let mut without = job.clone();
-        without.principal = None;
+        without.actor = None;
         assert!(
             !crate::secret_filter::any_value_survives(
                 &serde_json::to_string(&without).expect("serializes")
             ),
             "PRECONDITION: this record must trip the sink ONLY through \
-             `principal`. Something else registered in this process is \
-             matching it, so this test is no longer testing principal."
+             `actor`. Something else registered in this process is \
+             matching it, so this test is no longer testing actor."
         );
 
         let held = sanitize_for_storage(job);
-        assert_eq!(held.principal, None, "a caller-supplied field is dropped");
+        assert_eq!(held.actor, None, "a field the scrub never scans is dropped");
         let after = serde_json::to_string(&held).expect("serializes");
         assert!(
             !crate::secret_filter::any_value_survives(&after),
@@ -7304,8 +7268,8 @@ mod tests {
     /// Codex B. A value that no single field contains and the RECORD does,
     /// because serialization composes them.
     ///
-    /// `principal` and `error` are adjacent, so the span below sits across the
-    /// END of the principal value and the `error` key that follows it. A
+    /// `actor` and `error` are adjacent, so the span below sits across the
+    /// END of the actor value and the `error` key that follows it. A
     /// field-level check cannot see it: it is in neither field, nor in the
     /// `(result, error)` tuple the earlier test serializes, which carries
     /// neither field names nor order.
@@ -7314,12 +7278,12 @@ mod tests {
     /// `null,"result":null` would also work here and would be far worse: the
     /// registry is process-global and monotonic, so registering a generic
     /// structural string permanently changes every later test whose record has
-    /// those fields empty — including the principal test above, whose sink
+    /// those fields empty — including the actor test above, whose sink
     /// would then fire for the wrong reason while still passing.
     #[test]
     fn a_value_spanning_two_record_fields_is_caught_at_the_sink() {
-        let principal = "SPANBOUNDARY-4f1a77c3";
-        let span = "4f1a77c3\",\"error\":null";
+        let token_id = "SPANBOUNDARY-4f1a77c3";
+        let span = "4f1a77c3\"},\"error\":null";
         assert!(
             span.len() >= rocky_core::secret_registry::SECRET_LENGTH_FLOOR,
             "PRECONDITION: the span must be registerable"
@@ -7327,10 +7291,13 @@ mod tests {
         rocky_core::secret_registry::register_substitution("ROCKY_SINK_SPAN", span);
 
         let mut job = persisted_job("sink-span", "failed");
-        job.principal = Some(principal.to_string());
+        job.actor = Some(rocky_core::state::PersistedJobActor {
+            name: "an-operator".to_string(),
+            token_id: token_id.to_string(),
+        });
         job.error = None;
         assert!(
-            !principal.contains(span),
+            !token_id.contains(span),
             "PRECONDITION: no single field may contain the span, or this is \
              not testing the seam"
         );
@@ -7354,7 +7321,7 @@ mod tests {
     #[test]
     fn a_clean_record_is_stored_unchanged() {
         let mut job = persisted_job("sink-clean", "succeeded");
-        job.principal = Some("an-operator".to_string());
+        job.actor = Some(actor_named("an-operator"));
         job.result = Some(serde_json::json!({ "tables_copied": 3 }));
 
         assert_eq!(
@@ -7365,7 +7332,7 @@ mod tests {
     }
 
     /// A generated JSON key may equal a registered value. The storage rule
-    /// still withholds caller-supplied and job-derived fields. Run this in a
+    /// still withholds token-file and job-derived fields. Run this in a
     /// child test process: the registry is monotonic, and registering a common
     /// key in the main test process would change unrelated tests.
     #[tokio::test]
@@ -7403,7 +7370,7 @@ mod tests {
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
         let mut raw = persisted_job("collision-record", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         raw.error = Some(supplied.to_string());
         raw.result = Some(serde_json::json!({ "detail": supplied }));
         persist_job(&state, path.clone(), raw).await.unwrap();
@@ -7415,8 +7382,11 @@ mod tests {
             .unwrap();
         let bytes = serde_json::to_string(&stored).unwrap();
         assert!(bytes.contains("redaction_version"), "generated key remains");
-        assert!(!bytes.contains(supplied), "caller payload must be withheld");
-        assert!(stored.principal.is_none());
+        assert!(
+            !bytes.contains(supplied),
+            "supplied payload must be withheld"
+        );
+        assert!(stored.actor.is_none());
         assert_eq!(stored.result, Some(serde_json::json!({ "h": 1 })));
         assert_eq!(stored.state, "failed", "polling must still terminate");
         let redacted = crate::secret_filter::redact(&bytes);
@@ -7576,7 +7546,7 @@ mod tests {
             submitted_at: "2026-09-11T00:00:00Z".to_string(),
             started_at: Some("2026-09-11T00:00:01Z".to_string()),
             finished_at: Some("2026-09-11T00:00:02Z".to_string()),
-            principal: Some("someone".to_string()),
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: Some("PRE-FIX-ERROR-TEXT".to_string()),
@@ -14794,9 +14764,10 @@ mod tests {
         assert_eq!(body.code, "job_not_found");
     }
 
-    /// A malformed `X-Rocky-Principal` is rejected before any work starts.
+    /// The server does not read `X-Rocky-Principal` (#3119): a value it once
+    /// refused is accepted, and no value reaches the job record.
     #[tokio::test]
-    async fn job_invalid_principal_returns_400() {
+    async fn a_principal_header_is_ignored() {
         let base = spawn_router(test_state()).await;
         let client = reqwest::Client::new();
         let resp = client
@@ -14805,9 +14776,28 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 400);
-        let body: ErrorEnvelope = resp.json().await.unwrap();
-        assert_eq!(body.code, "bad_request");
+        assert_eq!(resp.status(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let id = body["job_id"].as_str().unwrap();
+        let status = reqwest::get(format!("{base}/api/v1/jobs/{id}"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!status.contains("bad/slash"), "{status}");
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        for absent in ["principal", "actor", "from_scheduler"] {
+            assert!(status.get(absent).is_none(), "{absent}: {status}");
+        }
+    }
+
+    /// A submitter with the given name, as a job record stores it.
+    fn actor_named(name: &str) -> rocky_core::state::PersistedJobActor {
+        rocky_core::state::PersistedJobActor {
+            name: name.to_string(),
+            token_id: "t-1".to_string(),
+        }
     }
 
     /// A [`PersistedJob`] fixture in the given lifecycle `state`.
@@ -14819,7 +14809,7 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: Some("2026-07-07T00:00:00Z".to_string()),
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -14834,29 +14824,25 @@ mod tests {
 
     #[tokio::test]
     async fn submit_caches_the_scrubbed_running_record() {
-        let supplied = "CACHE-RUNNING-62df184a";
+        let supplied = "cache-running-62df184a";
         rocky_core::secret_registry::register_substitution("ROCKY_CACHE_RUNNING", supplied);
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
-        let mut headers = HeaderMap::new();
-        headers.insert("x-rocky-principal", supplied.parse().unwrap());
+        let caller = Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted(supplied).unwrap(),
+            token_id: "t-1".to_string(),
+            class: PolicyPrincipal::Human,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
 
         // A current-thread runtime does not poll the spawned subprocess task
         // before this handler returns, so this observes the running write.
-        let response = submit_job(
-            JobKind::Plan,
-            state.clone(),
-            &Submitter {
-                caller: None,
-                headers: headers.clone(),
-            },
-            &Bytes::new(),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("job submission failed"));
+        let response = submit_job(JobKind::Plan, state.clone(), Some(&caller), &Bytes::new())
+            .await
+            .unwrap_or_else(|_| panic!("job submission failed"));
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -14868,8 +14854,8 @@ mod tests {
         let cached = state.jobs.get(&id).await.unwrap();
         assert_eq!(cached.state, "running");
         assert!(
-            cached.principal.is_none(),
-            "caller value reached running cache"
+            cached.actor.is_none(),
+            "token-file value reached running cache"
         );
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
@@ -14884,7 +14870,7 @@ mod tests {
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
         let mut record = persisted_job("finished-scrub", "running");
-        record.principal = Some(supplied.to_string());
+        record.actor = Some(actor_named(supplied));
 
         finish_job(
             state.clone(),
@@ -14909,8 +14895,8 @@ mod tests {
             "cache and restart must serve the same record"
         );
         assert!(
-            cached.principal.is_none(),
-            "caller value reached terminal cache"
+            cached.actor.is_none(),
+            "token-file value reached terminal cache"
         );
         assert_eq!(cached.state, "failed");
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
@@ -14925,7 +14911,7 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let mut raw = persisted_job("cold-scrub", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         rocky_core::state::StateStore::open(&path)
             .unwrap()
             .record_job(&raw)
@@ -14936,12 +14922,9 @@ mod tests {
         let response = get_job(State(state.clone()), ApiPath("cold-scrub".to_string()))
             .await
             .unwrap_or_else(|_| panic!("job read failed"));
-        assert!(
-            response.0.principal.is_none(),
-            "cold read must be presentable"
-        );
+        assert!(response.0.actor.is_none(), "cold read must be presentable");
         let cached = state.jobs.get("cold-scrub").await.unwrap();
-        assert!(cached.principal.is_none(), "durable read warmed raw cache");
+        assert!(cached.actor.is_none(), "durable read warmed raw cache");
         assert_eq!(cached.state, "failed");
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
@@ -14960,7 +14943,7 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let mut raw = persisted_job("cold-list", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         raw.submitted_at = "2026-07-07T00:00:02Z".to_string();
         let mut stale = persisted_job("overlaid", "running");
         stale.submitted_at = "2026-07-07T00:00:01Z".to_string();
@@ -14986,10 +14969,7 @@ mod tests {
         assert_eq!(ids, ["cache-only", "cold-list", "overlaid"]);
         assert!(list.complete, "the durable table was read");
         let cold = &list.jobs[1];
-        assert!(
-            cold.principal.is_none(),
-            "a durable record listed unscrubbed"
-        );
+        assert!(cold.actor.is_none(), "a durable record listed unscrubbed");
         assert!(!serde_json::to_string(&list).unwrap().contains(supplied));
         assert!(
             matches!(list.jobs[2].state, JobState::Succeeded),
@@ -15429,13 +15409,9 @@ mod tests {
         let state_path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &state_path);
 
-        let submitter = Submitter {
-            caller: None,
-            headers: HeaderMap::new(),
-        };
         let body = Bytes::new();
         {
-            let future = submit_job(JobKind::Plan, state.clone(), &submitter, &body);
+            let future = submit_job(JobKind::Plan, state.clone(), None, &body);
             let mut future = std::pin::pin!(future);
             let mut cx = Context::from_waker(Waker::noop());
             assert!(
@@ -16255,16 +16231,13 @@ mod tests {
         for entry in api_v1_routes() {
             let (method, path) = entry.split_once(' ').expect("entries are 'METHOD /path'");
             let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            // The malformed principal short-circuits the POST /jobs/* routes
-            // with a 400 BEFORE any permit/persist/subprocess side effect —
-            // the probe needs "the route answered", not a submitted job. GET
-            // routes ignore the header.
-            let resp = client
-                .request(method, probe_url(&base, path))
-                .header("X-Rocky-Principal", "bad/slash")
+            // The probe needs "the route answered", not a submitted job.
+            let request = client.request(method.clone(), probe_url(&base, path));
+            let resp = without_submitting_a_job(request, &method, path)
                 .send()
                 .await
                 .unwrap();
+            assert_ne!(resp.status(), 202, "{entry}: the probe started work");
             assert_ne!(
                 resp.status(),
                 405,
@@ -16701,9 +16674,9 @@ mod tests {
     /// **Bar item 3.** A full-scope token still reaches the mutating routes,
     /// except the two that approve.
     ///
-    /// The malformed `X-Rocky-Principal` short-circuits `POST /jobs/*` with a
-    /// `400` *before* the permit, the persist, and the subprocess spawn, so
-    /// this asserts reachability without actually launching Rocky.
+    /// [`without_submitting_a_job`] stops `POST /jobs/*` with a `400` *before*
+    /// the permit, the persist, and the subprocess spawn, so this asserts
+    /// reachability without actually launching Rocky.
     #[tokio::test]
     async fn full_scope_token_still_reaches_every_mutating_route() {
         let state = test_state_with_scoped_token(ServeToken::full("s3cret"));
@@ -16714,10 +16687,10 @@ mod tests {
         for entry in declared_mutating_routes() {
             let (method, path) = entry.split_once(' ').expect("entries are 'METHOD /path'");
             let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            let resp = client
-                .request(method, probe_url(&base, path))
-                .bearer_auth("s3cret")
-                .header("X-Rocky-Principal", "bad/slash")
+            let request = client
+                .request(method.clone(), probe_url(&base, path))
+                .bearer_auth("s3cret");
+            let resp = without_submitting_a_job(request, &method, path)
                 .send()
                 .await
                 .unwrap();

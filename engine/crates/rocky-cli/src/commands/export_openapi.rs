@@ -308,7 +308,7 @@ struct Route {
     path_params: &'static [&'static str],
     /// Optional query parameters, each with its documented values.
     query_params: &'static [QueryParam],
-    /// Advisory request headers (optional), e.g. `X-Rocky-Principal`.
+    /// Optional request headers the route reads, e.g. `X-Rocky-Delivery`.
     header_params: &'static [&'static str],
     /// Request-body component name, if the route accepts a body.
     request_body: Option<&'static str>,
@@ -786,7 +786,7 @@ fn route_table() -> Vec<Route> {
                  permit; a second run/apply while one is held returns 409.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -801,7 +801,7 @@ fn route_table() -> Vec<Route> {
                  permit, so it is never blocked by a running run/apply.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -823,7 +823,7 @@ fn route_table() -> Vec<Route> {
                  (409 `promote_plan_not_approved`).",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, APPLY_REFUSED],
             auth_exempt: false,
@@ -844,7 +844,7 @@ fn route_table() -> Vec<Route> {
                  `approver_identity_unresolved`.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[
                 JOB_ACCEPTED,
@@ -865,7 +865,7 @@ fn route_table() -> Vec<Route> {
                  run to one model.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -881,7 +881,7 @@ fn route_table() -> Vec<Route> {
                  ignored.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -902,7 +902,7 @@ fn route_table() -> Vec<Route> {
                  validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -919,7 +919,7 @@ fn route_table() -> Vec<Route> {
                  and `scope` `any`. Takes the mutating permit.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -943,7 +943,7 @@ fn route_table() -> Vec<Route> {
                  job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -965,7 +965,7 @@ fn route_table() -> Vec<Route> {
                  optional. All are validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, BRANCH_APPROVAL_NOT_REQUIRED],
             auth_exempt: false,
@@ -994,7 +994,7 @@ fn route_table() -> Vec<Route> {
                  validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[
                 JOB_ACCEPTED,
@@ -1022,7 +1022,7 @@ fn route_table() -> Vec<Route> {
                  `--dry-run` is not offered: it still writes an applicable plan.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -1052,7 +1052,7 @@ fn route_table() -> Vec<Route> {
                  `HEAD` commit: uncommitted edits are not compared.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, DIFF_IN_PROGRESS],
             auth_exempt: false,
@@ -1078,7 +1078,7 @@ fn route_table() -> Vec<Route> {
                  compared.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, DIFF_IN_PROGRESS],
             auth_exempt: false,
@@ -2394,12 +2394,21 @@ fn operation_object(route: &Route) -> Value {
         }));
     }
     for name in route.header_params {
-        let description = if name.eq_ignore_ascii_case("X-Rocky-Allow-Warehouse") {
-            "Per-request consent to query a remote warehouse: the literal `true`. \
-             Without it a remote adapter is refused with `403 warehouse_gated`."
-        } else {
-            "Advisory principal recorded for audit only. Spoofable under \
-             shared-secret auth; never an authorization input."
+        let description = match *name {
+            "X-Rocky-Allow-Warehouse" => {
+                "Per-request consent to query a remote warehouse: the literal `true`. \
+                 Without it a remote adapter is refused with `403 warehouse_gated`."
+            }
+            "X-Rocky-Signature" => {
+                "HMAC-SHA256 (hex) of the raw body, keyed on `ROCKY_WEBHOOK_SECRET`. \
+                 Required when the server has that secret."
+            }
+            "X-Rocky-Delivery" => {
+                "The sender's delivery id. A repeat of the same id within 24 hours \
+                 queues nothing. Without it, the body hash is the id while the \
+                 demand is pending."
+            }
+            other => unreachable!("no description for request header `{other}`"),
         };
         params.push(json!({
             "name": name,

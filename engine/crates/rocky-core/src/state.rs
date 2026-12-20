@@ -5134,12 +5134,14 @@ pub struct PersistedJob {
     /// When the job reached a terminal state (RFC 3339), if it has.
     #[serde(default)]
     pub finished_at: Option<String>,
-    /// Advisory, spoofable `X-Rocky-Principal` recorded for audit (never an
-    /// authorization input under the single-shared-secret auth ceiling).
-    #[serde(default)]
-    pub principal: Option<String>,
+    /// The resident scheduler started the job (a scheduled run or a webhook).
+    /// Set by the server only, never from a request. Older records carried a
+    /// caller-chosen `principal` instead. It is ignored, because a caller could
+    /// write `scheduler` there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_scheduler: bool,
     /// The person whose named token submitted the job (`--token-file`). The
-    /// server checked it, unlike [`Self::principal`]. Absent for a shared
+    /// server checked it. Absent for a shared
     /// token, an open server and the scheduler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<PersistedJobActor>,
@@ -12945,7 +12947,7 @@ mod tests {
             submitted_at: at.to_string(),
             started_at: None,
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -22878,7 +22880,7 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: Some("2026-07-07T00:00:01Z".to_string()),
             finished_at: None,
-            principal: Some("ci@example.com".to_string()),
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -22932,7 +22934,18 @@ mod tests {
         assert_eq!(job.state, "");
         assert_eq!(job.kind, "");
         assert!(job.result.is_none());
-        assert!(job.principal.is_none());
+        assert!(!job.from_scheduler);
+    }
+
+    /// A record from before #3119 holds a caller-chosen `principal`. It still
+    /// reads, it never marks a scheduler job, and a rewrite drops it.
+    #[test]
+    fn persisted_job_ignores_the_old_principal_label() {
+        let job: PersistedJob =
+            serde_json::from_str(r#"{"job_id":"j","principal":"scheduler"}"#).unwrap();
+        assert!(!job.from_scheduler);
+        let rewritten = serde_json::to_string(&job).unwrap();
+        assert!(!rewritten.contains("scheduler"), "{rewritten}");
     }
 
     // -----------------------------------------------------------------------

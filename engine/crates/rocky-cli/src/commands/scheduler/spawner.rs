@@ -24,10 +24,6 @@ use rocky_server::state::ServerState;
 use crate::api::{cache_job, job_state_str, persist_job, state_path_for};
 use crate::output::JobState;
 
-/// The `principal` attributed to scheduler-launched jobs. Advisory attribution
-/// only (like every principal under the v1 auth ceiling, F11 §4.4).
-pub(crate) const SCHEDULER_PRINCIPAL: &str = "scheduler";
-
 /// A [`Spawner`] that brackets each run with a durable [`PersistedJob`] and
 /// delegates execution to a drain-aware [`SubprocessSpawner`].
 pub struct JobsModelSpawner {
@@ -112,7 +108,7 @@ impl Spawner for JobsModelSpawner {
             submitted_at: started.clone(),
             started_at: Some(started),
             finished_at: None,
-            principal: Some(SCHEDULER_PRINCIPAL.to_string()),
+            from_scheduler: true,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -149,7 +145,7 @@ mod tests {
             submitted_at: "2026-09-12T00:00:00Z".to_string(),
             started_at: Some("2026-09-12T00:00:00Z".to_string()),
             finished_at: None,
-            principal: Some(SCHEDULER_PRINCIPAL.to_string()),
+            from_scheduler: true,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -199,7 +195,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_record_scrubs_both_cache_writes() {
         let supplied = "SCHEDULER-CACHE-8c29f1a4";
-        rocky_core::secret_registry::register_substitution("ROCKY_SCHEDULER_PRINCIPAL", supplied);
+        rocky_core::secret_registry::register_substitution("ROCKY_SCHEDULER_ACTOR", supplied);
         let dir = tempfile::tempdir().unwrap();
         let state = ServerState::with_auth(
             dir.path().join("models"),
@@ -211,20 +207,25 @@ mod tests {
         );
         let spawner = JobsModelSpawner::new(state.clone(), Drain::new(), Duration::from_secs(1));
         let mut running = running_record();
-        running.principal = Some(supplied.to_string());
+        running.actor = Some(rocky_core::state::PersistedJobActor {
+            name: supplied.to_string(),
+            token_id: "t-1".to_string(),
+        });
         spawner.record(running.clone()).await;
         let cached = state.jobs.get(&running.job_id).await.unwrap();
         assert!(
-            cached.principal.is_none(),
+            cached.actor.is_none(),
             "scheduler value reached running cache"
         );
+        assert!(cached.from_scheduler, "the scrub keeps who started it");
 
         spawner.record(finish_scheduler_job(running, 1)).await;
         let cached = state.jobs.get("sched-1").await.unwrap();
         assert!(
-            cached.principal.is_none(),
+            cached.actor.is_none(),
             "scheduler value reached terminal cache"
         );
         assert_eq!(cached.state, "failed");
+        assert!(cached.from_scheduler, "the scrub keeps who started it");
     }
 }
