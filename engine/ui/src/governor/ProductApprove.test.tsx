@@ -137,7 +137,7 @@ describe("Approve the spec", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve spec" }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, approve this spec" }));
     await screen.findByText(`Approve: approved ${DIGEST}.`, {}, { timeout: 3000 });
-    expect(screen.getByText("Recorded approver: approved by carol (the server checked their token).")).toBeTruthy();
+    expect(screen.getByText("Approved by carol (the server checked their token).")).toBeTruthy();
     expect(document.body.textContent).not.toContain("dev@example.com");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(onDone).toHaveBeenCalledTimes(1);
@@ -165,7 +165,7 @@ describe("Approve the spec", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve spec" }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, approve this spec" }));
     await screen.findByText(`Approve: ${DIGEST} was already approved. Nothing was written.`, {}, { timeout: 3000 });
-    expect(screen.queryByText(/Recorded approver/)).toBeNull();
+    expect(screen.queryByText(/^Approved by|^The record names/)).toBeNull();
   });
 
   it("shows the refusal, and says nothing was approved, when the spec changed since the page read it", async () => {
