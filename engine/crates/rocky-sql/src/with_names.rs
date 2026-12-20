@@ -129,7 +129,8 @@ impl Name {
     fn parse(read: &str) -> Option<Self> {
         let close = match read.chars().next()? {
             '[' => ']',
-            quote @ ('"' | '`') => quote,
+            // DuckDB reads `FROM 'updates'` as the name `updates`.
+            quote @ ('"' | '`' | '\'') => quote,
             _ => {
                 return (!read.contains('.')).then(|| Self {
                     value: read.to_string(),

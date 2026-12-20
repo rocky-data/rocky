@@ -14505,6 +14505,49 @@ mod tests {
         }
     }
 
+    /// #3038: a rename link through a `WITH` name is followed only when the
+    /// target warehouse reads the `FROM` name as that `WITH` name. On DuckDB
+    /// `"S"` is `s`, a bounded CTE. On PostgreSQL it is not, so the read is an
+    /// unbounded table and E024 fires.
+    #[test]
+    fn test_w024_link_through_a_with_name_follows_the_target_rules() {
+        use crate::operand_check::OperandDialect;
+        let sql = "WITH \"S\" AS (SELECT ts AS x FROM b \
+                   WHERE ts >= @start_date AND ts < @end_date) \
+                   SELECT order_at AS order_date FROM a \
+                   WHERE order_at >= @start_date AND order_at < @end_date \
+                   UNION ALL SELECT x FROM s";
+        let fires = |target: &str| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.into();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            let dialect = OperandDialect::parse_dialect_of(target);
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .any(|d| &*d.code == "E024")
+        };
+        assert!(!fires("duckdb"));
+        assert!(fires("postgres"));
+    }
+
+    /// #3038: DuckDB reads `FROM 'updates'` as the name `updates`, so it reads
+    /// the `WITH` name and E024 stays quiet.
+    #[test]
+    fn test_e024_single_quoted_from_name_reads_the_with_name() {
+        let duckdb = crate::operand_check::OperandDialect::parse_dialect_of("duckdb");
+        let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+        model.sql = "WITH updates AS (SELECT order_date FROM upstream \
+                     WHERE order_date >= @start_date AND order_date < @end_date) \
+                     SELECT order_date FROM 'updates'"
+            .into();
+        let cols = vec![typed_col("order_date", RockyType::Date, false)];
+        assert!(
+            !check_time_interval_strategy(&model, &cols, duckdb)
+                .iter()
+                .any(|d| &*d.code == "E024")
+        );
+    }
+
     /// #3113: a parenthesised branch read inside a later branch is read once,
     /// with the names of the first branch. It gives the same verdict as the
     /// flat form. Read a second time with its own first branch's names, the

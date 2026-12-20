@@ -278,7 +278,12 @@ fn check_model(
         bound,
         out,
     };
-    check.query(query, &Ctes::new(dialect.with_names));
+    // The checks judge what DuckDB binds, and DuckDB reads the CTE whatever
+    // else the model runs on: its rule, not the target's.
+    check.query(
+        query,
+        &Ctes::new(crate::with_names::rules_of(OperandDialect::DuckDb)),
+    );
 }
 
 struct Check<'m, 'a> {

@@ -1035,12 +1035,9 @@ fn a_with_name_is_matched_by_the_target_warehouse() {
     ] {
         assert_eq!(run(with, read, &[DuckDb]), table, "DuckDB {with} / {read}");
     }
-    // A model that also runs on Snowflake reads `"Orders"` as the CTE on one
-    // warehouse and the table on the other: neither relation is named.
+    // The check judges what DuckDB binds, so a model that also runs on
+    // Snowflake is read by DuckDB's rule too.
     assert!(!run("\"Orders\"", "orders", &[DuckDb, Snowflake]));
     assert!(!run("orders", "\"Orders\"", &[DuckDb, Snowflake]));
-    // The same name on both reads the CTE on both.
-    assert!(!run("orders", "orders", &[DuckDb, Snowflake]));
-    // Which reads the table on both? None here; a different name does.
     assert!(run("tbl", "orders", &[DuckDb, Snowflake]));
 }
