@@ -35,8 +35,9 @@ pub struct ModelNotFound(pub String);
 
 /// Why `rocky plan --dag` stores no plan when it builds no run plan.
 const DAG_NEEDS_RUN_PLAN: &str = "rocky plan --dag stores a run plan, and none was built \
-     (no compiled models, or the build failed). A replication plan would run one pipeline, not \
-     the DAG, so no plan is stored. Use `rocky run --dag`, or plan each pipeline without --dag.";
+     (a transformation pipeline has no compiled models, or the build failed). A replication \
+     plan would run one pipeline, not the DAG, so no plan is stored. Use `rocky run --dag`, or \
+     plan each pipeline without --dag.";
 
 /// Bundle of `rocky plan` execution flags persisted into `RunPlan` so
 /// `rocky apply <plan-id>` can honour them. Mirrors the flag surface of
@@ -575,9 +576,39 @@ pub async fn plan(
     // A replication plan has no `--dag` mode: `rocky apply` runs it as one
     // pipeline. That is the same work as the DAG only when the config holds
     // one pipeline and it is a replication pipeline. Otherwise a `--dag` plan
-    // must be a run plan, or nothing is stored.
+    // must be a run plan.
+    //
+    // With no transformation pipeline, the DAG runs no models, so a run plan
+    // with no models is the whole DAG (#3058): `rocky apply` runs it with
+    // `--dag`, as `rocky run --dag` runs it. A project with a transformation
+    // pipeline and no compiled models still stores nothing.
     if !dag_may_store_replication_plan && !run_plan_persisted && !compile_refused {
-        anyhow::bail!("{DAG_NEEDS_RUN_PLAN}");
+        let has_transformation_pipeline = rocky_cfg
+            .pipelines
+            .values()
+            .any(|p| p.as_transformation().is_some());
+        anyhow::ensure!(!has_transformation_pipeline, "{DAG_NEEDS_RUN_PLAN}");
+        let persisted = persist_run_plan(
+            config_path,
+            filter,
+            pipeline_name,
+            env,
+            run_options,
+            base_ref,
+            state_path,
+            Vec::new(),
+            Vec::new(),
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .context("failed to store the --dag run plan")?;
+        output.models.clear();
+        output.execution_layers.clear();
+        output.first_run_fills = persisted.first_run_fills;
+        output.plan_id = Some(persisted.plan_id);
+        output.plan_kind = Some("run".to_string());
+        output.created_at = Some(persisted.persisted_at);
+        run_plan_persisted = true;
     }
 
     // Replication-plan branch — fires when there is no `models/`
@@ -2197,6 +2228,44 @@ async fn build_and_persist_run_plan(
         )
     };
 
+    let persisted = persist_run_plan(
+        config_path,
+        filter,
+        pipeline,
+        env,
+        run_options,
+        base_ref,
+        state_path,
+        models,
+        execution_layers,
+        Some(&config.source_schemas),
+        &described,
+    )?;
+    Ok(Some(RunPlanBuild::Persisted(persisted)))
+}
+
+/// Build the `RunPlan` for `models` and persist it to
+/// `.rocky/plans/<plan_id>.json`, with its embedded capabilities and the
+/// first-run fills its apply would start.
+///
+/// `described` holds the source schemas the contract check described on the
+/// warehouse; they are stored in the plan, never in its fingerprint.
+#[allow(clippy::too_many_arguments)]
+fn persist_run_plan(
+    config_path: &Path,
+    filter: Option<&str>,
+    pipeline: Option<&str>,
+    env: Option<&str>,
+    run_options: &PlanRunOptions,
+    base_ref: &str,
+    state_path: &Path,
+    models: Vec<String>,
+    execution_layers: Vec<Vec<String>>,
+    source_schemas: Option<
+        &std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    >,
+    described: &std::collections::HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+) -> Result<PersistedRunPlan> {
     let partition = &run_options.partition_opts;
     let run_plan = RunPlan {
         filter: filter.map(str::to_string),
@@ -2286,7 +2355,7 @@ async fn build_and_persist_run_plan(
             Some(state_path),
             env,
             bind_masks,
-            Some(&config.source_schemas),
+            source_schemas,
         )?;
         // Name-sorted for a stable `plan_id`; empty is left out of the JSON.
         capabilities.described_source_schemas = described
@@ -2302,13 +2371,13 @@ async fn build_and_persist_run_plan(
     // matter to its apply.
     let first_run_fills_unknown = fill_previews.unknown && !names_partition_flag(&run_plan);
     let fills = first_run_fills_for_output(&run_plan, fill_previews.previews);
-    Ok(Some(RunPlanBuild::Persisted(PersistedRunPlan {
+    Ok(PersistedRunPlan {
         run_plan: Box::new(run_plan),
         plan_id,
         persisted_at,
         first_run_fills: fills,
         first_run_fills_unknown,
-    })))
+    })
 }
 
 /// The first-run fills `rocky apply <plan>` would start, as `PlanOutput`

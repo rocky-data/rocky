@@ -187,6 +187,8 @@ fn plan_without_dag_on_two_pipelines_still_needs_a_pipeline() {
 
 /// A `--dag` plan with no compiled models cannot be stored as a replication
 /// plan on a project with two pipelines: that plan would run one pipeline.
+/// The project has a transformation pipeline, so a run plan with no models
+/// is not the whole DAG either.
 #[test]
 fn plan_dag_without_models_on_two_pipelines_stores_no_plan() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -211,5 +213,139 @@ fn plan_dag_without_models_on_two_pipelines_stores_no_plan() {
                 .next()
                 .is_none(),
         "no plan is stored"
+    );
+}
+
+/// Two replication pipelines and no transformation pipeline.
+const TWO_REPLICATIONS_TOML: &str = r#"
+[adapter]
+type = "duckdb"
+path = "fixture.duckdb"
+
+[pipeline.ingest]
+strategy = "full_refresh"
+timestamp_column = "_updated_at"
+
+[pipeline.ingest.source.discovery]
+adapter = "default"
+
+[pipeline.ingest.source.schema_pattern]
+prefix = "raw__"
+separator = "__"
+components = ["source"]
+
+[pipeline.ingest.target]
+catalog_template = "fixture"
+schema_template = "staging__{source}"
+
+[pipeline.ingest.target.governance]
+auto_create_schemas = true
+
+[pipeline.ingest.execution]
+concurrency = 1
+
+[pipeline.land]
+strategy = "full_refresh"
+timestamp_column = "_updated_at"
+
+[pipeline.land.source.discovery]
+adapter = "default"
+
+[pipeline.land.source.schema_pattern]
+prefix = "land__"
+separator = "__"
+components = ["source"]
+
+[pipeline.land.target]
+catalog_template = "fixture"
+schema_template = "landed__{source}"
+
+[pipeline.land.target.governance]
+auto_create_schemas = true
+
+[pipeline.land.execution]
+concurrency = 1
+"#;
+
+const LAND_SEED_SQL: &str = r#"
+CREATE SCHEMA IF NOT EXISTS land__payments;
+CREATE OR REPLACE TABLE land__payments.payments AS
+SELECT
+    i AS payment_id,
+    CAST(i AS DOUBLE) AS amount,
+    TIMESTAMP '2026-01-01' + INTERVAL (i) SECOND AS _updated_at
+FROM generate_series(1, 5) AS t(i);
+"#;
+
+/// #3058: a project of two replication pipelines and no models stores a
+/// `--dag` run plan with no models, and `rocky apply` of it runs both
+/// pipelines. Before the fix the plan exited 1 and stored nothing.
+#[test]
+fn plan_dag_on_two_replication_pipelines_stores_a_plan_that_runs_both() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let db = dir.join("fixture.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db).expect("open duckdb");
+        conn.execute_batch(SEED_SQL).expect("seed sql");
+        conn.execute_batch(LAND_SEED_SQL).expect("land seed sql");
+    }
+    fs::write(dir.join("rocky.toml"), TWO_REPLICATIONS_TOML).expect("write rocky.toml");
+
+    let plan = rocky(dir, &["plan", "--dag", "--output", "json"]);
+    assert!(plan.status.success(), "plan --dag: {}", describe(&plan));
+    let output: serde_json::Value = serde_json::from_slice(&plan.stdout)
+        .unwrap_or_else(|e| panic!("plan stdout is not JSON: {e}\n{}", describe(&plan)));
+    assert_eq!(
+        output["plan_kind"],
+        serde_json::json!("run"),
+        "{}",
+        describe(&plan)
+    );
+    // Both replication pipelines are previewed.
+    let statements = output["statements"].as_array().expect("statements");
+    for target in ["staging__orders.orders", "landed__payments.payments"] {
+        assert!(
+            statements
+                .iter()
+                .any(|s| s["target"].as_str() == Some(target)),
+            "{target} is previewed: {}",
+            describe(&plan)
+        );
+    }
+    let plan_id = output["plan_id"].as_str().expect("plan_id").to_string();
+    let stored: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            dir.join(".rocky")
+                .join("plans")
+                .join(format!("{plan_id}.json")),
+        )
+        .expect("read stored plan"),
+    )
+    .expect("stored plan is JSON");
+    assert_eq!(
+        stored["payload"]["dag"],
+        serde_json::json!(true),
+        "the stored plan runs the DAG: {stored}"
+    );
+
+    // Nothing ran yet.
+    assert_eq!(table_count(&db, "staging__orders", "orders"), 0);
+    assert_eq!(table_count(&db, "landed__payments", "payments"), 0);
+
+    let apply = rocky(dir, &["apply", &plan_id, "--output", "json"]);
+    assert!(apply.status.success(), "apply: {}", describe(&apply));
+
+    assert_eq!(
+        table_count(&db, "staging__orders", "orders"),
+        1,
+        "ingest ran: {}",
+        describe(&apply)
+    );
+    assert_eq!(
+        table_count(&db, "landed__payments", "payments"),
+        1,
+        "land ran: {}",
+        describe(&apply)
     );
 }
