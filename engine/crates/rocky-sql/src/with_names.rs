@@ -190,6 +190,22 @@ impl<V> WithNames<V> {
         self.entries.push((name, value));
     }
 
+    /// How many names are in scope.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no name is in scope.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop the names brought into scope after the first `len`, as when a
+    /// query ends.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
     /// What the read spelled `read` (as SQL text) reaches: `cte` of the
     /// `WITH` name it reads, or `outer` when it reads none of these names.
     ///

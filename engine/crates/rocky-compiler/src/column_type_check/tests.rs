@@ -104,6 +104,7 @@ struct Setup {
     seeds: SeedFunctions,
     target: OperandTarget,
     written_for: Option<OperandDialect>,
+    dialects: TargetDialects,
 }
 
 impl Setup {
@@ -115,6 +116,7 @@ impl Setup {
             seeds: SeedFunctions::default(),
             target: OperandTarget::from(Some(OperandDialect::DuckDb)),
             written_for: None,
+            dialects: TargetDialects::default(),
         }
     }
 
@@ -132,7 +134,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
-            &TargetDialects::default(),
+            &self.dialects,
         )
     }
 }
@@ -148,7 +150,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
-            &TargetDialects::default(),
+            &self.dialects,
         )
     }
 }
@@ -1003,4 +1005,42 @@ fn an_unopenable_database_turns_e069_but_not_e070_into_e073() {
         unopenable(&mut setup);
         assert_eq!(codes(&setup.run()), ["E070"], "{sql}");
     }
+}
+
+/// #3038: a `FROM` name reads a `WITH` name as the target warehouse matches
+/// them. `main.orders.qty` is an `INTEGER`, so `lower(qty)` is refused when the
+/// read is the table; the CTE's `qty` is not a source column.
+#[test]
+fn a_with_name_is_matched_by_the_target_warehouse() {
+    let run = |with: &str, read: &str, dialects: &[OperandDialect]| {
+        let mut setup = Setup::new(&format!(
+            "WITH {with} AS (SELECT 'a' AS qty) SELECT lower(qty) AS x FROM {read}"
+        ));
+        let target = OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        };
+        setup.target = target.clone();
+        setup.dialects = TargetDialects::uniform(target);
+        !setup.run_uncompiled().is_empty()
+    };
+    use OperandDialect::{DuckDb, Snowflake};
+    // (WITH name, FROM name, DuckDB reads the table)
+    for (with, read, table) in [
+        ("\"Orders\"", "orders", false),
+        ("orders", "\"Orders\"", false),
+        ("orders", "\"ORDERS\"", false),
+        ("orders", "orders", false),
+        ("tbl", "orders", true),
+    ] {
+        assert_eq!(run(with, read, &[DuckDb]), table, "DuckDB {with} / {read}");
+    }
+    // A model that also runs on Snowflake reads `"Orders"` as the CTE on one
+    // warehouse and the table on the other: neither relation is named.
+    assert!(!run("\"Orders\"", "orders", &[DuckDb, Snowflake]));
+    assert!(!run("orders", "\"Orders\"", &[DuckDb, Snowflake]));
+    // The same name on both reads the CTE on both.
+    assert!(!run("orders", "orders", &[DuckDb, Snowflake]));
+    // Which reads the table on both? None here; a different name does.
+    assert!(run("tbl", "orders", &[DuckDb, Snowflake]));
 }
