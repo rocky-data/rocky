@@ -14779,14 +14779,13 @@ mod tests {
         assert_eq!(resp.status(), 202);
         let body: serde_json::Value = resp.json().await.unwrap();
         let id = body["job_id"].as_str().unwrap();
-        let status = reqwest::get(format!("{base}/api/v1/jobs/{id}"))
+        let status: serde_json::Value = reqwest::get(format!("{base}/api/v1/jobs/{id}"))
             .await
             .unwrap()
-            .text()
+            .json()
             .await
             .unwrap();
-        assert!(!status.contains("bad/slash"), "{status}");
-        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert!(!status.to_string().contains("bad/slash"), "{status}");
         for absent in ["principal", "actor", "from_scheduler"] {
             assert!(status.get(absent).is_none(), "{absent}: {status}");
         }
