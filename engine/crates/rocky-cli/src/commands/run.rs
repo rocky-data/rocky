@@ -149,7 +149,9 @@ struct IncrementalRestoreFailedAdvice {
      {backup} still holds the table a staged rebuild moved aside. A previous run rebuilt \
      {target}, but did not record its watermark, so this run would append rows {target} \
      already holds. Rocky refuses to copy it. Drop {target}, not {backup}: the next run \
-     restores {backup} and rebuilds it. That fix assumes {backup} is the table the rebuild \
+     restores {backup} and rebuilds it. Or run rocky state reconcile-watermark --pipeline \
+     <name>: it stores the {target} maximum as the watermark and keeps the rebuilt table, and \
+     the next run copies only newer rows. That fix assumes {backup} is the table the rebuild \
      moved aside. If it is older (a swap that could not drop it, then a copy that failed part \
      way), check both tables before you drop either"
 )]
@@ -1097,7 +1099,7 @@ pub(crate) fn take_record_not_persisted(result: Result<()>) -> (Result<()>, Reco
 /// Added to a run's exit message when a table was refused before any statement
 /// was sent (#2902). A resume refuses it again.
 const APPEND_REFUSED_NOTE: &str = "; at least one table was refused because an earlier copy's \
-    watermark was not stored. Rocky sent no statement for it, and it stays refused until you \
+    watermark was not stored. Rocky sent no write for it, and it stays refused until you \
     follow its error";
 
 const GATED_STATEMENT_WARNING: &str = "; at least one failed table's statement may still be \
