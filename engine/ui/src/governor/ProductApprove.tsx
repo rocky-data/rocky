@@ -78,7 +78,7 @@ function ApproveResult({ summary, shown }: { summary: ProductApproveSummary; sho
       </p>
       {summary.approver !== "" && !summary.alreadyApproved && (
         <p className="break-words text-xs text-zinc-600 dark:text-zinc-300">
-          Recorded approver: {productApproverLine(summary.approver, summary.approvedBy)}.
+          {sentence(productApproverLine(summary.approver, summary.approvedBy))}.
         </p>
       )}
     </div>
@@ -162,4 +162,9 @@ export function ProductApprove({
       )}
     </section>
   );
+}
+
+/** Start a line with a capital letter, so it reads as a sentence. */
+function sentence(line: string): string {
+  return line.charAt(0).toUpperCase() + line.slice(1);
 }

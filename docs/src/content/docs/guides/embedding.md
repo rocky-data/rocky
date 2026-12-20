@@ -349,7 +349,7 @@ The server has no TLS, so it cannot protect a personal write secret on a network
 | Approval of a product | `rocky product status <name>`: `approval.approved_by` |
 | Plan | Stored with the record. No command shows it yet |
 
-`approved_by` holds `id`, `source` and `verified`. It is absent when the approver is unknown. The `approver` beside it still holds the server's git user. Scheduled and webhook runs never carry a token holder's name.
+`approved_by` holds `id`, `source` and `verified`. It is absent when the approver is unknown. It does not say whether the approver was a person or an agent: a terminal approval made with `ROCKY_PRINCIPAL=agent` reads the same as a person's. The `approver` beside it still holds the server's git user. Scheduled and webhook runs never carry a token holder's name.
 
 **What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` and `approved_by.verified` stay `false`.
 
