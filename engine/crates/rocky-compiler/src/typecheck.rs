@@ -14382,6 +14382,37 @@ mod tests {
         assert!(!w024_fires("order_date", &sql), "{sql}");
     }
 
+    /// #3038: a `FROM` name reaches a CTE's positional links only where the
+    /// warehouse reads the name as that CTE. The CTE `"u"` holds the two-hop
+    /// model of #3104: DuckDB reads `FROM u` as it and stays quiet. Snowflake
+    /// reads `u` as `U`, not `"u"`, so the links are not followed.
+    #[test]
+    fn test_w024_with_name_links_follow_the_target_rules() {
+        use crate::operand_check::OperandDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "WITH \"u\" AS (SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s) \
+             SELECT order_date FROM u"
+        );
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let fires = |dialect: ParseDialect| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.clone();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .any(|d| &*d.code == "W024" || &*d.code == "E024")
+        };
+        assert!(!fires(OperandDialect::parse_dialect_of("duckdb")), "DuckDB");
+        assert!(fires(snowflake), "Snowflake");
+    }
+
     /// #3111 review: a rename or a join equality after a positional link must
     /// not carry one branch's column to another's, so both models warn.
     #[test]

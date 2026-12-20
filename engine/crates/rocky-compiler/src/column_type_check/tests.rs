@@ -1041,3 +1041,22 @@ fn a_with_name_is_matched_by_the_target_warehouse() {
     assert!(!run("orders", "\"Orders\"", &[DuckDb, Snowflake]));
     assert!(run("tbl", "orders", &[DuckDb, Snowflake]));
 }
+
+/// #3038: DuckDB reads `FROM orders` as the CTE `"Orders"`, so a wrong use of
+/// the CTE's own column is still refused on a model that also runs on
+/// Snowflake, where the same read is unsure. With the target's rules the CTE
+/// would be opaque and the `E069` lost.
+#[test]
+fn a_true_error_in_a_cte_is_kept_when_the_target_reads_it_differently() {
+    use OperandDialect::{DuckDb, Snowflake};
+    let mut setup = Setup::new(
+        "WITH \"Orders\" AS (SELECT qty FROM main.orders) SELECT lower(qty) AS x FROM orders",
+    );
+    let target = OperandTarget::Targets {
+        dialects: vec![DuckDb, Snowflake],
+        unruled: Vec::new(),
+    };
+    setup.target = target.clone();
+    setup.dialects = TargetDialects::uniform(target);
+    assert_eq!(codes(&setup.run_uncompiled()), ["E069"]);
+}

@@ -145,7 +145,7 @@ struct Rel {
     columns: Option<Columns>,
 }
 
-/// The CTEs in scope, matched by the target warehouse's rules (#3038); `None`
+/// The CTEs in scope, matched by DuckDB's rules (#3038); `None`
 /// is opaque.
 type Ctes = WithNames<Option<Columns>>;
 
