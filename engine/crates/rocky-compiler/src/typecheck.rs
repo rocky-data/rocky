@@ -14505,12 +14505,12 @@ mod tests {
         }
     }
 
-    /// #3038: a rename link through a `WITH` name is followed only when the
+    /// #3038: a union branch over a `WITH` name is bounded only when the
     /// target warehouse reads the `FROM` name as that `WITH` name. On DuckDB
     /// `"S"` is `s`, a bounded CTE. On PostgreSQL it is not, so the read is an
     /// unbounded table and E024 fires.
     #[test]
-    fn test_w024_link_through_a_with_name_follows_the_target_rules() {
+    fn test_e024_union_branch_through_a_with_name_follows_the_target_rules() {
         use crate::operand_check::OperandDialect;
         let sql = "WITH \"S\" AS (SELECT ts AS x FROM b \
                    WHERE ts >= @start_date AND ts < @end_date) \
