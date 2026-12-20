@@ -396,8 +396,6 @@ async fn recovery_never_touches_a_live_target() {
     assert!(wh.log().is_empty(), "probes only: {:?}", wh.log());
 }
 
-/// Run as a plain list (the way quarantine runs it), every prefix of the
-/// statements leaves the old data at the target or at the backup.
 #[tokio::test]
 async fn a_backup_beside_a_live_target_is_named_and_nothing_runs() {
     let wh = Catalog::new(&[("orders", "new"), ("orders__rocky_old", "old")]);
@@ -450,6 +448,8 @@ async fn a_target_with_a_reserved_name_has_no_backup_beside_it() {
     );
 }
 
+/// Run as a plain list (the way quarantine runs it), every prefix of the
+/// statements leaves the old data at the target or at the backup.
 #[tokio::test]
 async fn every_prefix_of_the_plain_statement_list_keeps_the_old_data() {
     let statements = swap().statements();

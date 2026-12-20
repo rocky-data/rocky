@@ -151,9 +151,9 @@ struct IncrementalRestoreFailedAdvice {
      already holds. Rocky refuses to copy it. Drop {target}, not {backup}: the next run \
      restores {backup} and rebuilds it. Or run rocky state reconcile-watermark --pipeline \
      <name>: it stores the {target} maximum as the watermark and keeps the rebuilt table, and \
-     the next run copies only newer rows. That fix assumes {backup} is the table the rebuild \
-     moved aside. If it is older (a swap that could not drop it, then a copy that failed part \
-     way), check both tables before you drop either"
+     the next run copies only newer rows. Then drop {backup}. The drop fix assumes {backup} is \
+     the table the rebuild moved aside. If it is older (a swap that could not drop it, then a \
+     copy that failed part way), check both tables before you drop either"
 )]
 struct UnrecordedSwap {
     target: String,
@@ -59216,6 +59216,8 @@ timestamp_column = "ts"
         let raw = format!("{error:#}");
         assert!(
             raw.contains("newer than its stored watermark")
+                && raw.contains("rocky state reconcile-watermark --pipeline")
+                && raw.contains("Then drop ")
                 && raw.contains(r#""memory"."tgt"."events__rocky_old""#),
             "{raw}"
         );
@@ -59636,7 +59638,7 @@ timestamp_column = "ts"
         }
         .to_string();
         assert!(!message.contains("may still be running"), "{message}");
-        assert!(message.contains("Rocky sent no statement"), "{message}");
+        assert!(message.contains("Rocky sent no write"), "{message}");
     }
 
     /// A flagged watermark for `tgt.events` in a fresh state store.
