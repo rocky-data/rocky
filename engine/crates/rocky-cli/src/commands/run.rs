@@ -20881,12 +20881,11 @@ async fn unrecorded_append(
         &table.timestamp_column,
     )
     .await?;
-    Ok(max
-        .is_some_and(|max| max > stored.last_value)
-        .then(|| WatermarkState {
-            append_unconfirmed: true,
-            ..stored
-        }))
+    let appended = max.is_some_and(|max| max > stored.last_value);
+    Ok(appended.then_some(WatermarkState {
+        append_unconfirmed: true,
+        ..stored
+    }))
 }
 
 /// Reconcile a possibly committed INSERT before another append or prune.
@@ -63971,7 +63970,14 @@ timestamp_column = "ts"
             run(&harness.pod_a.state_path, &run_id).unwrap();
             let after_lost = count();
 
-            rt.block_on(harness.download(&harness.pod_b)).unwrap();
+            let authority = rt.block_on(harness.download(&harness.pod_b)).unwrap();
+            assert!(
+                matches!(
+                    authority,
+                    rocky_core::state_sync::StateAuthority::Authoritative
+                ),
+                "{authority:?}"
+            );
             let next = run(&harness.pod_b.state_path, &format!("next-{appended}"));
             assert_eq!(
                 count(),
