@@ -129,7 +129,8 @@ impl Name {
     fn parse(read: &str) -> Option<Self> {
         let close = match read.chars().next()? {
             '[' => ']',
-            quote @ ('"' | '`') => quote,
+            // DuckDB reads `FROM 'updates'` as the name `updates`.
+            quote @ ('"' | '`' | '\'') => quote,
             _ => {
                 return (!read.contains('.')).then(|| Self {
                     value: read.to_string(),
@@ -188,6 +189,22 @@ impl<V> WithNames<V> {
             quoted: alias.quote_style.is_some(),
         };
         self.entries.push((name, value));
+    }
+
+    /// How many names are in scope.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no name is in scope.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop the names brought into scope after the first `len`, as when a
+    /// query ends.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
     }
 
     /// What the read spelled `read` (as SQL text) reaches: `cte` of the
