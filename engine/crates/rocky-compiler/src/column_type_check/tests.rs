@@ -104,6 +104,7 @@ struct Setup {
     seeds: SeedFunctions,
     target: OperandTarget,
     written_for: Option<OperandDialect>,
+    dialects: TargetDialects,
 }
 
 impl Setup {
@@ -115,6 +116,7 @@ impl Setup {
             seeds: SeedFunctions::default(),
             target: OperandTarget::from(Some(OperandDialect::DuckDb)),
             written_for: None,
+            dialects: TargetDialects::default(),
         }
     }
 
@@ -132,7 +134,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
-            &TargetDialects::default(),
+            &self.dialects,
         )
     }
 }
@@ -148,7 +150,7 @@ impl Setup {
             &self.seeds,
             &|_| self.target.clone(),
             self.written_for,
-            &TargetDialects::default(),
+            &self.dialects,
         )
     }
 }
@@ -1003,4 +1005,58 @@ fn an_unopenable_database_turns_e069_but_not_e070_into_e073() {
         unopenable(&mut setup);
         assert_eq!(codes(&setup.run()), ["E070"], "{sql}");
     }
+}
+
+/// #3038: a `FROM` name reads a `WITH` name as the target warehouse matches
+/// them. `main.orders.qty` is an `INTEGER`, so `lower(qty)` is refused when the
+/// read is the table; the CTE's `qty` is not a source column.
+#[test]
+fn a_with_name_is_matched_by_the_target_warehouse() {
+    let run = |with: &str, read: &str, dialects: &[OperandDialect]| {
+        let mut setup = Setup::new(&format!(
+            "WITH {with} AS (SELECT 'a' AS qty) SELECT lower(qty) AS x FROM {read}"
+        ));
+        let target = OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        };
+        setup.target = target.clone();
+        setup.dialects = TargetDialects::uniform(target);
+        !setup.run_uncompiled().is_empty()
+    };
+    use OperandDialect::{DuckDb, Snowflake};
+    // (WITH name, FROM name, DuckDB reads the table)
+    for (with, read, table) in [
+        ("\"Orders\"", "orders", false),
+        ("orders", "\"Orders\"", false),
+        ("orders", "\"ORDERS\"", false),
+        ("orders", "orders", false),
+        ("tbl", "orders", true),
+    ] {
+        assert_eq!(run(with, read, &[DuckDb]), table, "DuckDB {with} / {read}");
+    }
+    // The check judges what DuckDB binds, so a model that also runs on
+    // Snowflake is read by DuckDB's rule too.
+    assert!(!run("\"Orders\"", "orders", &[DuckDb, Snowflake]));
+    assert!(!run("orders", "\"Orders\"", &[DuckDb, Snowflake]));
+    assert!(run("tbl", "orders", &[DuckDb, Snowflake]));
+}
+
+/// #3038: DuckDB reads `FROM orders` as the CTE `"Orders"`, so a wrong use of
+/// the CTE's own column is still refused on a model that also runs on
+/// Snowflake, where the same read is unsure. With the target's rules the CTE
+/// would be opaque and the `E069` lost.
+#[test]
+fn a_true_error_in_a_cte_is_kept_when_the_target_reads_it_differently() {
+    use OperandDialect::{DuckDb, Snowflake};
+    let mut setup = Setup::new(
+        "WITH \"Orders\" AS (SELECT qty FROM main.orders) SELECT lower(qty) AS x FROM orders",
+    );
+    let target = OperandTarget::Targets {
+        dialects: vec![DuckDb, Snowflake],
+        unruled: Vec::new(),
+    };
+    setup.target = target.clone();
+    setup.dialects = TargetDialects::uniform(target);
+    assert_eq!(codes(&setup.run_uncompiled()), ["E069"]);
 }
