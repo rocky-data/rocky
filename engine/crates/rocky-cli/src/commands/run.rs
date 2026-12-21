@@ -62,6 +62,13 @@ struct MissingTimestampColumn {
     columns: String,
 }
 
+/// Ends each recovery refusal that advises `full_refresh`. Only the copy that
+/// replaces the unconfirmed target stores its newest timestamp; a later
+/// `full_refresh` copy stores the run time.
+const REPEATED_FULL_REFRESH_ADVICE: &str = "if you copy a table with full_refresh more than \
+     once, run rocky state reconcile-watermark --pipeline <name> after the last copy, before \
+     the next incremental run";
+
 /// A refused incremental copy: an earlier copy appended rows after the stored
 /// watermark, and its new watermark was not stored (#2902). Appending again
 /// from the old watermark could add the same rows twice.
@@ -21111,7 +21118,7 @@ async fn reconcile_prior_watermarks(
                         .as_ref()
                         .is_some_and(|old| old.source == scope.source),
                     "cannot recover run '{}': its source contract differs from this invocation; \
-                     run full_refresh for {} without a resume flag first",
+                     run full_refresh for {} without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
                     progress.run_id,
                     table.target.full_name()
                 );
@@ -21120,7 +21127,7 @@ async fn reconcile_prior_watermarks(
                         && current_table.source == table.source,
                     "cannot recover run '{}': source or watermark column for {} changed \
                      (original source {}, column '{}'; current source {}, column '{}'); \
-                     use full_refresh without a resume flag first",
+                     use full_refresh without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
                     progress.run_id,
                     table.target.full_name(),
                     table.source.full_name(),
@@ -21136,7 +21143,7 @@ async fn reconcile_prior_watermarks(
                         || previous.timestamp_column == table.timestamp_column
                             && previous.source == table.source,
                     "conflicting recovery source/timestamp contracts for {}; use full_refresh \
-                     without a resume flag first",
+                     without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
                     table.target.full_name()
                 );
             } else {
