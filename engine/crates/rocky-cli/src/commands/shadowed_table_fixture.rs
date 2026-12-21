@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 pub(crate) struct Fixture {
-    pub dir: tempfile::TempDir,
+    pub _dir: tempfile::TempDir,
     pub config: PathBuf,
     pub models: PathBuf,
     pub state: PathBuf,
@@ -47,7 +47,7 @@ pub(crate) fn fixture() -> Fixture {
     }
     let state = dir.path().join("state.redb");
     Fixture {
-        dir,
+        _dir: dir,
         config,
         models,
         state,
