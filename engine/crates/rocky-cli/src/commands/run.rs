@@ -572,6 +572,9 @@ struct DeferredWatermark {
 struct ReplacementRecovery {
     run_id: String,
     required_targets: Vec<String>,
+    /// `false` when the run left one of the earlier run's targets unchecked,
+    /// so the earlier run stays unconfirmed (#3147).
+    confirm: bool,
 }
 
 /// A successful queue flush cannot certify a MAX capture that never reached
@@ -595,10 +598,11 @@ fn watermark_confirmation_runs(
         replacements
             .iter()
             .filter(|replacement| {
-                replacement
-                    .required_targets
-                    .iter()
-                    .all(|key| queued.contains(key.as_str()))
+                replacement.confirm
+                    && replacement
+                        .required_targets
+                        .iter()
+                        .all(|key| queued.contains(key.as_str()))
             })
             .map(|replacement| replacement.run_id.clone()),
     );
@@ -21075,7 +21079,7 @@ async fn reconcile_prior_watermarks(
         let mut waiting_for_replace = Vec::new();
         // A `Refuse` run checks only the targets it may append to. Another
         // run may be copying the others right now.
-        let mut unchecked = Vec::new();
+        let mut unchecked = false;
         for table in tables {
             if current_replacements.contains(&table.target.full_name()) {
                 waiting_for_replace.push(table.target.state_key());
@@ -21084,7 +21088,7 @@ async fn reconcile_prior_watermarks(
             if prior_appends == PriorAppends::Refuse
                 && !current_incremental.contains_key(&table.target.full_name())
             {
-                unchecked.push(table.target.state_key());
+                unchecked = true;
                 continue;
             }
             if prior_appends == PriorAppends::Rederive
@@ -21135,14 +21139,12 @@ async fn reconcile_prior_watermarks(
             }
         }
         if !waiting_for_replace.is_empty() {
-            // An unchecked key is never queued by this run, so it keeps the
-            // earlier run unconfirmed.
-            waiting_for_replace.append(&mut unchecked);
             replaced.push(ReplacementRecovery {
                 run_id: progress.run_id,
                 required_targets: waiting_for_replace,
+                confirm: !unchecked,
             });
-        } else if unchecked.is_empty() {
+        } else if !unchecked {
             confirmed.push(progress.run_id);
         }
     }
@@ -60877,6 +60879,7 @@ timestamp_column = "ts"
         let old = vec![ReplacementRecovery {
             run_id: "old".into(),
             required_targets: vec![omitted.state_key()],
+            confirm: true,
         }];
         assert_eq!(
             watermark_confirmation_runs("resumed", &[], &old, &queue),
