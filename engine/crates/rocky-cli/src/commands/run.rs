@@ -87,7 +87,7 @@ struct CopyErrorClass {
     /// recovery to see it (#2817). The `table_retries` arm must not resubmit
     /// it: the copy could run twice (#2768).
     may_still_run: bool,
-    /// Rocky refused the copy and sent no statement for it
+    /// Rocky refused the copy and sent no write for it
     /// ([`AppendUnconfirmed`], [`UnrecordedSwap`]). The `table_retries` arm skips
     /// it, and the run's exit message must not say a statement may still run.
     append_refused: bool,
@@ -149,8 +149,10 @@ struct IncrementalRestoreFailedAdvice {
      {backup} still holds the table a staged rebuild moved aside. A previous run rebuilt \
      {target}, but did not record its watermark, so this run would append rows {target} \
      already holds. Rocky refuses to copy it. Drop {target}, not {backup}: the next run \
-     restores {backup} and rebuilds it. Or run rocky state reconcile-watermark --pipeline \
-     <name>: it stores the {target} maximum as the watermark and keeps the rebuilt table, and \
+     restores {backup} and rebuilds it. Or keep the rebuilt table, but first check that {target} \
+     holds every source row up to {target_max}: rows missing below it, for example after a copy \
+     that wrote only some rows, are never copied again. Then run rocky state \
+     reconcile-watermark --pipeline <name>: it stores the {target} maximum as the watermark, and \
      the next run copies only newer rows. Then drop {backup}. The drop fix assumes {backup} is \
      the table the rebuild moved aside. If it is older (a swap that could not drop it, then a \
      copy that failed part way), check both tables before you drop either"
@@ -910,7 +912,7 @@ struct TableError {
     /// recovery for the table, #2817). The `table_retries` arm skips this entry
     /// (see [`auto_retry_indices`]). `false` for every entry no copy produced.
     may_still_run: bool,
-    /// Rocky refused this copy before sending any statement
+    /// Rocky refused this copy before sending any write
     /// ([`AppendUnconfirmed`], [`UnrecordedSwap`]). The retry arm skips it too.
     append_refused: bool,
 }
@@ -1096,8 +1098,8 @@ pub(crate) fn take_record_not_persisted(result: Result<()>) -> (Result<()>, Reco
 /// Added to the check-gate messages when a failed table's statement may still
 /// run or has applied (#2817): the gate advice says to re-run, and a re-run of
 /// that table can add the same rows twice.
-/// Added to a run's exit message when a table was refused before any statement
-/// was sent (#2902). A resume refuses it again.
+/// Added to a run's exit message when a table was refused before any write was
+/// sent (#2902). A resume refuses it again.
 const APPEND_REFUSED_NOTE: &str = "; at least one table was refused because an earlier copy's \
     watermark was not stored. Rocky sent no write for it, and it stays refused until you \
     follow its error";
@@ -1116,7 +1118,7 @@ pub struct PartialFailure {
     /// connector `Timeout` or `Abandoned`), or finished without Rocky reading
     /// its result (a BigQuery `ResultLost`). Changes the resume advice only.
     pub statement_may_still_run: bool,
-    /// Whether at least one table was refused before any statement was sent,
+    /// Whether at least one table was refused before any write was sent,
     /// because an earlier copy's watermark was not stored (#2902). Changes the
     /// resume advice only.
     pub append_refused: bool,
@@ -59035,7 +59037,7 @@ timestamp_column = "ts"
         entry.may_still_run = class.may_still_run;
         entry.append_refused = class.append_refused;
 
-        // #2939: the refusal sent no statement, so none may still run.
+        // #2939: the refusal sent no write, so none may still run.
         assert!(!entry.may_still_run, "{}", entry.error);
         assert!(entry.append_refused, "{}", entry.error);
         assert!(super::auto_retry_indices(std::slice::from_ref(&entry)).is_empty());
@@ -59243,12 +59245,32 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_backup_left_by_a_failed_drop_does_not_block_the_next_copy() {
+        next_copy_beside_a_leftover_backup("id = 1", &["1", "2"]).await;
+    }
+
+    /// #3118: an empty target has no `MAX`, so it holds no row newer than the
+    /// watermark, and the copy goes on.
+    ///
+    /// Fails if the `None` arm of `refuse_unrecorded_swap` refuses.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_backup_beside_an_empty_target_does_not_block_the_next_copy() {
+        next_copy_beside_a_leftover_backup("false", &["2"]).await;
+    }
+
+    /// Run one incremental copy into `tgt.events`, seeded from the source rows
+    /// matching `target_rows`, with `events__rocky_old` beside it. The copy
+    /// must append once and leave `want` in the target.
+    #[cfg(feature = "duckdb")]
+    async fn next_copy_beside_a_leftover_backup(target_rows: &str, want: &[&str]) {
         use chrono::TimeZone;
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
         use rocky_ir::WatermarkState;
 
         let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        let seed_target =
+            format!("CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE {target_rows}");
         for sql in [
             "CREATE SCHEMA src",
             "CREATE SCHEMA tgt",
@@ -59258,7 +59280,7 @@ timestamp_column = "ts"
                 (1, TIMESTAMP '2026-03-01 10:00:00'), \
                 (2, TIMESTAMP '2026-03-02 12:00:00'), \
                 (3, TIMESTAMP '2026-03-03 00:00:00')",
-            "CREATE TABLE tgt.events AS SELECT * FROM src.events WHERE id = 1",
+            seed_target.as_str(),
             "CREATE TABLE tgt.events__rocky_old AS SELECT * FROM src.events WHERE id = 1",
         ] {
             inner.execute_statement(sql).await.unwrap();
@@ -59329,7 +59351,7 @@ timestamp_column = "ts"
             .into_iter()
             .map(|r| r[0].as_str().unwrap_or_default().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["1", "2"]);
+        assert_eq!(ids, want);
     }
 
     /// #2930: an incremental copy with no stored watermark (a lost or new
@@ -59613,7 +59635,7 @@ timestamp_column = "ts"
         assert_eq!(next.refused, None);
     }
 
-    /// #2939: a refused table sent no statement, so it is not reported as one
+    /// #2939: a refused table sent no write, so it is not reported as one
     /// that may still run, and `table_retries` still leaves it alone.
     #[test]
     fn a_refused_append_may_not_still_run_and_is_not_retried() {
