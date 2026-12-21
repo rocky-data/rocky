@@ -823,6 +823,8 @@ A new cursor also clears an unconfirmed mark, which a copy that failed after its
 The remote state upload uses the same authority and CAS rules as a run.
 A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL, Redshift and SQL Server.
 A target that was dropped cannot be read: copy it once with the `full_refresh` strategy.
+That copy stores the run time as the watermark. After you set the strategy back, run this command for the table,
+or a source row that arrives later with an older timestamp is never copied.
 
 ```bash
 rocky state reconcile-watermark --pipeline bronze --dry-run
