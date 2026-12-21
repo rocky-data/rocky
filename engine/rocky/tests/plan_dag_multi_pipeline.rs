@@ -388,3 +388,111 @@ fn plan_and_apply_two_replications(rocky_toml: &str, setup: impl Fn(&Path)) {
         describe(&apply)
     );
 }
+
+/// A project of one replication pipeline, and a seed file beside it.
+fn one_replication_with_a_seed(dir: &Path) {
+    {
+        let conn = duckdb::Connection::open(dir.join("fixture.duckdb")).expect("open duckdb");
+        conn.execute_batch(SEED_SQL).expect("seed sql");
+    }
+    let one = TWO_REPLICATIONS_TOML
+        .split("[pipeline.land]")
+        .next()
+        .expect("the ingest pipeline");
+    fs::write(dir.join("rocky.toml"), one).expect("write rocky.toml");
+    fs::create_dir(dir.join("seeds")).expect("mkdir seeds");
+    fs::write(dir.join("seeds/countries.csv"), "id,name\n1,PT\n").expect("write seed csv");
+    fs::write(
+        dir.join("seeds/countries.toml"),
+        "[target]\ncatalog = \"fixture\"\nschema = \"seeds\"\n",
+    )
+    .expect("write seed toml");
+}
+
+/// `rocky plan --dag` must store a run plan; returns its id.
+fn plan_dag_run_plan(dir: &Path) -> String {
+    let plan = rocky(dir, &["plan", "--dag", "--output", "json"]);
+    assert!(plan.status.success(), "plan --dag: {}", describe(&plan));
+    let output: serde_json::Value = serde_json::from_slice(&plan.stdout)
+        .unwrap_or_else(|e| panic!("plan stdout is not JSON: {e}\n{}", describe(&plan)));
+    assert_eq!(
+        output["plan_kind"],
+        serde_json::json!("run"),
+        "{}",
+        describe(&plan)
+    );
+    output["plan_id"].as_str().expect("plan_id").to_string()
+}
+
+/// #3138 review: a project of one replication pipeline also has a DAG, its
+/// seeds included. A replication plan loads no seed, so `--dag` stores a run
+/// plan, with or without a `models/` directory the DAG never reads.
+#[test]
+fn plan_dag_on_one_replication_pipeline_applies_its_seeds() {
+    for with_models in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let db = dir.join("fixture.duckdb");
+        one_replication_with_a_seed(dir);
+        if with_models {
+            fs::create_dir(dir.join("models")).expect("mkdir models");
+            fs::write(dir.join("models/stg_orders.sql"), MODEL_SQL).expect("write model sql");
+            fs::write(dir.join("models/stg_orders.toml"), MODEL_TOML).expect("write model toml");
+        }
+
+        let plan_id = plan_dag_run_plan(dir);
+        let apply = rocky(dir, &["apply", &plan_id, "--output", "json"]);
+        assert!(apply.status.success(), "apply: {}", describe(&apply));
+
+        for (schema, table, count) in [
+            ("staging__orders", "orders", 1),
+            ("seeds", "countries", 1),
+            ("staging", "stg_orders", 0),
+        ] {
+            assert_eq!(
+                table_count(&db, schema, table),
+                count,
+                "{schema}.{table}, models/ present: {with_models}: {}",
+                describe(&apply)
+            );
+        }
+    }
+}
+
+/// The apply of such a plan loads the seeds the plan was made with. A seed
+/// edited, or added, after the plan refuses it before any write.
+#[test]
+fn apply_refuses_a_one_pipeline_dag_plan_whose_seeds_changed() {
+    for file in ["seeds/countries.csv", "seeds/cities.csv"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let db = dir.join("fixture.duckdb");
+        one_replication_with_a_seed(dir);
+
+        let plan_id = plan_dag_run_plan(dir);
+        fs::write(dir.join(file), "id,name\n2,ES\n").expect("change the seeds");
+
+        let apply = rocky(dir, &["apply", &plan_id, "--output", "json"]);
+        assert!(!apply.status.success(), "{file}: {}", describe(&apply));
+        assert!(
+            String::from_utf8_lossy(&apply.stderr).contains("plan_models_changed"),
+            "{file}: {}",
+            describe(&apply)
+        );
+        assert_eq!(table_count(&db, "staging__orders", "orders"), 0, "{file}");
+        assert_eq!(table_count(&db, "seeds", "countries"), 0, "{file}");
+    }
+}
+
+/// #3138 review: with no transformation pipeline the DAG reads no model, so a
+/// file in `models/` that does not parse fails neither the plan nor its apply,
+/// as it does not fail `rocky run --dag`.
+#[test]
+fn plan_dag_on_two_replication_pipelines_ignores_a_broken_models_dir() {
+    plan_and_apply_two_replications(TWO_REPLICATIONS_TOML, |dir| {
+        let models = dir.join("models");
+        fs::create_dir(&models).expect("mkdir models");
+        fs::write(models.join("bad.sql"), MODEL_SQL).expect("write model sql");
+        fs::write(models.join("bad.toml"), "[target\n").expect("write broken toml");
+    });
+}

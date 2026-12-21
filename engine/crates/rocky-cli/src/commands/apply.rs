@@ -5418,9 +5418,7 @@ async fn run_apply_ai_authored_plan(
     {
         (touched, empty_touched, true)
     } else {
-        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan)
-            || dag_runs_no_models(&loaded.config, &run_plan)
-        {
+        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
             (Vec::new(), EmptyTouched::NoOp)
         } else {
             match run_executable_models(
@@ -5668,8 +5666,8 @@ fn reviewed_dag_plan(plan: &PersistedPlan, run_plan: &RunPlan) -> bool {
 /// Called after the policy and review gates, so their refusals keep their
 /// precedence, and before any warehouse statement. Skipped where nothing
 /// would be re-checked twice or nothing compiled runs: a reviewed `--dag`
-/// plan ([`verify_reviewed_dag_scope`] already ran), a model-less pipeline
-/// (snapshot, load, quality) and a replication-only plan.
+/// plan ([`verify_reviewed_dag_scope`] already ran), and, without `--dag`, a
+/// model-less pipeline (snapshot, load, quality) and a replication-only plan.
 #[allow(clippy::too_many_arguments)]
 fn verify_plan_models_before_execution(
     plan: &PersistedPlan,
@@ -5681,7 +5679,11 @@ fn verify_plan_models_before_execution(
     modelless: bool,
     principal: PolicyPrincipal,
 ) -> Result<()> {
-    if reviewed_dag_plan(plan, run_plan) || modelless || is_replication_only(config, run_plan) {
+    // A `--dag` plan also binds the project's seeds, which its apply loads
+    // even where no compiled model runs, so neither carve-out covers it.
+    if reviewed_dag_plan(plan, run_plan)
+        || (!run_plan.dag && (modelless || is_replication_only(config, run_plan)))
+    {
         return Ok(());
     }
     super::approval_scope::verify_plan_models_for_apply(
