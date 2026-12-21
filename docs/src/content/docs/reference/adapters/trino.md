@@ -107,7 +107,7 @@ A later run of an incremental table checks for this state too. If `t__rocky_old`
 
 An incremental or microbatch table rebuilt by a schema drift holds rows past its stored watermark until the run ends. So, once the new table is in and before step 4, Rocky marks the watermark `append_unconfirmed`. The end of the run writes the new watermark and clears the mark. If the process is killed first, the next run refuses the table. Check `t`, then run `rocky state reconcile-watermark --pipeline <name>` or copy it once with `full_refresh`. A `full_refresh` copy stores the run time as the watermark, not the newest timestamp in `t`. After you set the strategy back, run `rocky state reconcile-watermark --pipeline <name>`. If you do not, a source row that arrives later with an older timestamp is never copied. With a remote `[state]` backend, a killed run does not upload the mark, so this check does not protect the next run.
 
-Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the next rebuild of `t`. Check the table, then drop it.
+Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the next rebuild of `t`. Check the table, then drop it. Before you drop `t__rocky_old`, check that `t` holds the rows you need: if `t` is empty or incomplete, `t__rocky_old` may hold the only copy of the older rows.
 
 - The first run has nothing to swap. It runs one `CREATE TABLE … AS`.
 - Later runs need a connector that can rename tables.
