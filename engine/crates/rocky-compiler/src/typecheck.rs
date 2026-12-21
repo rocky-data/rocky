@@ -114,8 +114,9 @@ pub(crate) struct Relations<'a> {
 enum Reach {
     /// The typed map, under this key.
     Typed(String),
-    /// The source schema the same-named model shadows.
-    Shadowed,
+    /// The source schema of the table: the one a same-named model shadows,
+    /// or the one of that name, or of that name in the default schema.
+    Source,
     /// Nothing the type checker can name: the read is not one the bindings
     /// list.
     Unknown,
@@ -138,6 +139,32 @@ impl<'a> Relations<'a> {
         }
     }
 
+    /// The source schema of the table `read`.
+    fn source(&self, read: &str) -> Option<&'a [TypedColumn]> {
+        let bare = if self.graph.models.contains_key(read) {
+            self.shadowed.get(read)
+        } else {
+            self.typed.get(read)
+        };
+        bare.or_else(|| {
+            // A warehouse schema cache is keyed `<schema>.<table>`.
+            let schema = &self.graph.default_schema.as_ref()?.schema;
+            self.typed.get(&format!("{schema}.{read}")).or_else(|| {
+                let folded = rocky_core::physical_edges::fold_identifier(read);
+                self.typed.get(&format!("{schema}.{folded}"))
+            })
+        })
+        .map(Vec::as_slice)
+    }
+
+    /// The model `reader`'s bare `read` is bound to, when it writes the
+    /// default schema and Rocky knows that schema.
+    fn bound_in_default_schema(&self, reader: &str, read: &str) -> Option<&'a str> {
+        let default = self.graph.default_schema.as_ref()?;
+        let model = self.graph.model_schema(reader)?.bound_model(read)?;
+        default.writers.contains(model).then_some(model)
+    }
+
     fn reach(&self, reader: &str, read: &str) -> Reach {
         let reader_schema = self.graph.model_schema(reader);
         // A qualified read of an upstream model's own target table
@@ -157,22 +184,36 @@ impl<'a> Relations<'a> {
         // connection's default schema. `resolve.rs` never binds a read to its
         // reader, so a self-read binds to no model, or to a sibling that
         // writes a table of that name.
+        let other_model = || {
+            self.bound_in_default_schema(reader, read)
+                .map_or(Reach::Unknown, |model| Reach::Typed(model.to_string()))
+        };
         if read == reader {
             return match named {
-                NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+                NamedRead::OtherModel => other_model(),
+                NamedRead::Local => Reach::Unknown,
                 NamedRead::ThatModel
                 | NamedRead::Source
                 | NamedRead::Unlisted
-                | NamedRead::NotComputed => Reach::Shadowed,
+                | NamedRead::NotComputed => Reach::Source,
             };
         }
         if !self.graph.models.contains_key(read) {
+            if let Some(model) = self.bound_in_default_schema(reader, read) {
+                return Reach::Typed(model.to_string());
+            }
+            if self.graph.default_schema.is_some()
+                && reader_schema.is_some_and(|s| s.reads_table(read))
+            {
+                return Reach::Source;
+            }
             return Reach::Typed(read.to_string());
         }
         match named {
             NamedRead::ThatModel | NamedRead::NotComputed => Reach::Typed(read.to_string()),
-            NamedRead::Source => Reach::Shadowed,
-            NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+            NamedRead::Source => Reach::Source,
+            NamedRead::OtherModel => other_model(),
+            NamedRead::Local => Reach::Unknown,
             NamedRead::Unlisted => {
                 debug_assert!(
                     false,
@@ -188,7 +229,7 @@ impl<'a> Relations<'a> {
     pub(crate) fn get(&self, reader: &str, read: &str) -> Option<&'a [TypedColumn]> {
         match self.reach(reader, read) {
             Reach::Typed(key) => self.typed.get(&key).map(Vec::as_slice),
-            Reach::Shadowed => self.shadowed.get(read).map(Vec::as_slice),
+            Reach::Source => self.source(read),
             Reach::Unknown => None,
         }
     }
@@ -206,17 +247,22 @@ impl<'a> Relations<'a> {
                     None => columns.iter().find(|c| c.name == column),
                 }
             }
-            Reach::Shadowed => self.shadowed.get(read)?.iter().find(|c| c.name == column),
+            Reach::Source => self.source(read)?.iter().find(|c| c.name == column),
             Reach::Unknown => None,
         }
     }
 
     /// The columns of upstream model `upstream`, for checks that walk a
-    /// reader's upstream models (join keys, `E001`): the model's own, as
-    /// before #2674. The walk is keyed by model, not by read, so it cannot
-    /// tell a bare read of the model's name from a read of its target table
-    /// (per-read upstream: #2695).
-    pub(crate) fn upstream(&self, _reader: &str, upstream: &str) -> Option<&'a [TypedColumn]> {
+    /// reader's upstream models (join keys, `E001`): `None` when no read of
+    /// the reader reaches that model (#3059).
+    pub(crate) fn upstream(&self, reader: &str, upstream: &str) -> Option<&'a [TypedColumn]> {
+        if self
+            .graph
+            .model_schema(reader)
+            .is_some_and(|s| !s.reads_model(upstream))
+        {
+            return None;
+        }
         self.typed.get(upstream).map(Vec::as_slice)
     }
 
@@ -225,7 +271,7 @@ impl<'a> Relations<'a> {
     fn reaches_model(&self, reader: &str, read: &str) -> bool {
         match self.reach(reader, read) {
             Reach::Typed(key) => self.graph.model_schema(&key).is_some(),
-            Reach::Shadowed | Reach::Unknown => false,
+            Reach::Source | Reach::Unknown => false,
         }
     }
 }
@@ -1070,6 +1116,13 @@ fn compute_model_typecheck(
                         .find(|(key, _)| key.contains('.') && key.eq_ignore_ascii_case(name))
                         .map(|(_, columns)| columns.as_slice())
                 })
+            } else if model_schema.named_read(name) != NamedRead::Unlisted
+                && (model_schema.upstream.iter().any(|up| up == name)
+                    || relations
+                        .bound_in_default_schema(model_name, name)
+                        .is_some())
+            {
+                relations.get(model_name, name)
             } else if model_schema.upstream.iter().any(|up| up == name) {
                 relations.upstream(model_name, name)
             } else {
@@ -1150,9 +1203,15 @@ fn compute_model_typecheck(
     // Step 3: SELECT * warning
     let schema_incomplete = model_schema.has_star
         && model_schema.upstream.iter().any(|up| {
-            relations
-                .upstream(model_name, up)
-                .is_none_or(<[_]>::is_empty)
+            let columns = if model_schema.reads_model(up) {
+                relations.upstream(model_name, up)
+            } else if model_schema.named_read(up) == NamedRead::Source {
+                // The read spelled with the model's name reaches a table.
+                relations.get(model_name, up)
+            } else {
+                return false;
+            };
+            columns.is_none_or(<[_]>::is_empty)
         });
 
     if model_schema.has_star {
@@ -1298,6 +1357,9 @@ fn check_known_missing_upstream_refs(
         let Some(upstream_model) = model_by_name.get(upstream.as_str()) else {
             continue;
         };
+        if !model_schema.reads_model(upstream) {
+            continue;
+        }
         let Some(upstream_schema) = graph
             .model_schema(upstream)
             .filter(|schema| schema.schema_is_complete())
