@@ -75,7 +75,9 @@ pub enum ReplaceError {
     #[error(
         "a table already exists at the backup name {backup} beside the live {target}. Rocky did \
          not create it in this run, so it will not drop it. A previous replace most likely \
-         finished but could not drop its backup. Check {backup} and drop it: DROP TABLE {backup}"
+         finished but could not drop its backup. First check that {target} holds the rows you need: \
+         if {target} is empty or incomplete, {backup} may hold the only copy of the older rows. \
+         Then drop the backup: DROP TABLE {backup}"
     )]
     LeftoverBackup { target: String, backup: String },
 
@@ -278,6 +280,9 @@ pub struct SwapOutcome {
     pub recovered: Option<String>,
     /// Set when the swap succeeded but the backup could not be dropped.
     pub warning: Option<String>,
+    /// Set by [`StagedSwap::execute_keeping_backup`] when the old table is
+    /// still at the backup name, waiting for [`StagedSwap::drop_backup`].
+    backup_pending: bool,
 }
 
 fn format_ref(dialect: &dyn SqlDialect, table: &TableRef) -> Result<String, AdapterError> {
@@ -371,6 +376,23 @@ impl StagedSwap {
         &self,
         warehouse: &dyn WarehouseAdapter,
     ) -> Result<SwapOutcome, ReplaceError> {
+        let mut outcome = self.execute_keeping_backup(warehouse).await?;
+        self.drop_backup(warehouse, &mut outcome).await;
+        Ok(outcome)
+    }
+
+    /// [`Self::execute`] without its last step: the old table stays at the
+    /// backup name. A caller that must store something once the new table is
+    /// in does it here, while the backup still shows that a swap ran, and then
+    /// calls [`Self::drop_backup`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute`].
+    pub async fn execute_keeping_backup(
+        &self,
+        warehouse: &dyn WarehouseAdapter,
+    ) -> Result<SwapOutcome, ReplaceError> {
         let mut outcome = SwapOutcome::default();
         let mut target_exists = exists(warehouse, &self.names.target).await?;
         if exists(warehouse, &self.names.backup).await? {
@@ -456,18 +478,30 @@ impl StagedSwap {
             };
         }
 
+        outcome.backup_pending = true;
+        Ok(outcome)
+    }
+
+    /// Drop the old table [`Self::execute_keeping_backup`] left at the backup
+    /// name. A failure is a warning on `outcome`: the swap already succeeded.
+    /// It does nothing when that call renamed nothing.
+    pub async fn drop_backup(&self, warehouse: &dyn WarehouseAdapter, outcome: &mut SwapOutcome) {
+        if !std::mem::take(&mut outcome.backup_pending) {
+            return;
+        }
         if let Err(e) = warehouse.execute_statement(&self.drop_backup).await {
             let mut msg = String::new();
             let _ = write!(
                 msg,
                 "{} was replaced, but its old copy {} could not be dropped ({e}). The next \
-                 replace refuses until it is gone: {}",
-                self.target_sql, self.backup_sql, self.drop_backup
+                 replace refuses until it is gone. First check that {} holds the rows you \
+                 need: if it is empty or incomplete, the old copy may hold the only copy of \
+                 the older rows. Then drop the old copy: {}",
+                self.target_sql, self.backup_sql, self.target_sql, self.drop_backup
             );
             tracing::warn!(target = %self.target_sql, "{msg}");
             outcome.warning = Some(msg);
         }
-        Ok(outcome)
     }
 
     async fn restore_backup(
@@ -565,7 +599,7 @@ pub async fn recover_interrupted_swap(
 /// swap whose final rename was applied with its answer lost (#2889, #2919):
 /// the target holds the new table, but the run failed, so nothing it would
 /// record after the swap was recorded. A caller that appends from recorded
-/// state must tell the two apart before it appends.
+/// state must check that the append is safe before it appends.
 ///
 /// Returns `None` on a dialect that replaces atomically, when the target is
 /// missing, and when there is no backup. It never changes a table.
