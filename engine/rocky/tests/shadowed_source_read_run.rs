@@ -65,6 +65,8 @@ fn project(root: &Path) {
         "reader",
         "depends_on = [\"orders\"]\n",
     );
+    // A reader of the model's target table, under another name (#3059).
+    write_model(&models, "rv", "SELECT id FROM orders_v2", "rv", "");
     write_model(
         &models,
         "star",
@@ -153,6 +155,17 @@ fn a_read_of_a_shadowed_source_is_typed_as_the_run_builds_it() {
     let conn = duckdb::Connection::open(tmp.path().join("warehouse.duckdb")).unwrap();
     // The source table's own nullability: what a direct read carries.
     let source: Vec<(String, String, bool)> = describe(&conn, "orders");
+    let rv = ir
+        .models
+        .iter()
+        .find(|m| &*m.name == "rv")
+        .expect("rv is in the IR");
+    assert_eq!(
+        rv.typed_columns[0].data_type,
+        rocky_ir::RockyType::String,
+        "a read of the model's target table is typed from the model"
+    );
+    assert_eq!(describe(&conn, "rv")[0].1, "VARCHAR");
     for reader in ["later_layer", "reader", "star"] {
         let built = describe(&conn, reader);
         let model = ir
@@ -212,13 +225,11 @@ enum Writer {
 ///
 /// - No writer, source: the run reads the source, and Rocky types the reads
 ///   from it (the #2674 bug: before, it took model `orders`' VARCHAR).
-/// - A writer: `resolve.rs` binds the read to `w` by table name, ignoring the
-///   schema. The run reads `w`'s table when `w` writes `main`, and the source
-///   when `w` writes `staging`. Rocky cannot tell which, so the read itself is
-///   Unknown. The upstream-model check still compares model `orders`'s
-///   VARCHAR with `w`'s DOUBLE and refuses the compile (`E001`), as before
-///   #2674: that walk is keyed by model, not by read (#2695). This test pins
-///   that refusal, so the fix for #2695 must update it.
+/// - A writer in `main`: `resolve.rs` binds the read to `w`, the run reads
+///   `w`'s table, and Rocky types the read from `w` (#3059).
+/// - A writer in `staging`: the run reads the source, not `w`'s table, and
+///   Rocky types the read from the source. Before #3059 both writer cases
+///   were refused with a false `E001` against model `orders`.
 /// - No source and no writer: the run fails, and Rocky claims no type.
 ///
 /// In every cell, a type Rocky claims is the type DuckDB built.
@@ -288,37 +299,20 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
                 }
             }
 
-            if schema.is_some() {
-                let compile = rocky(root, &["compile", "--with-seed", "--output", "json"]);
-                let doc: serde_json::Value = serde_json::from_slice(&compile.stdout)
-                    .unwrap_or_else(|e| panic!("{cell}: {e}: {}", text(&compile)));
-                let mut errors: Vec<(String, String)> = doc["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|d| {
-                        d["severity"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
-                    })
-                    .map(|d| {
-                        (
-                            d["code"].as_str().unwrap().to_string(),
-                            d["model"].as_str().unwrap().to_string(),
-                        )
-                    })
-                    .collect();
-                errors.sort();
-                assert_eq!(
-                    errors,
-                    [
-                        ("E001".to_string(), "rc".to_string()),
-                        ("E001".to_string(), "rs".to_string()),
-                    ],
-                    "{cell}"
-                );
-                continue;
-            }
+            let compile = rocky(root, &["compile", "--with-seed", "--output", "json"]);
+            let doc: serde_json::Value = serde_json::from_slice(&compile.stdout)
+                .unwrap_or_else(|e| panic!("{cell}: {e}: {}", text(&compile)));
+            let errors: Vec<&serde_json::Value> = doc["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| {
+                    d["severity"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                })
+                .collect();
+            assert!(errors.is_empty(), "{cell}: {errors:?}");
             let run = rocky(root, &["--output", "json", "run", "--pipeline", "main"]);
             let publish = rocky(
                 root,
@@ -350,7 +344,7 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
 
             // The table the run reads exists unless there is no source and
             // no table `orders` in `main`.
-            let reachable = source;
+            let reachable = source || matches!(writer, Writer::DefaultSchema);
             assert_eq!(run.status.success(), reachable, "{cell}: {}", text(&run));
             if reachable {
                 let conn = duckdb::Connection::open(root.join("warehouse.duckdb")).unwrap();
@@ -373,21 +367,26 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
                 }
             }
 
-            let unknown_id = vec![("id".to_string(), RockyType::Unknown)];
+            let column = |name: &str, ty: RockyType| (name.to_string(), ty);
+            let source_id = vec![column("id", RockyType::Int64)];
+            let writer_id = vec![column("id", RockyType::Float64)];
             match (writer, source) {
-                (Writer::None, true) => {
-                    assert_eq!(rc, vec![("id".to_string(), RockyType::Int64)], "{cell}");
-                    assert_eq!(
-                        rs,
-                        vec![
-                            ("id".to_string(), RockyType::Int64),
-                            ("extra".to_string(), RockyType::String),
-                        ],
-                        "{cell}"
-                    );
+                (Writer::DefaultSchema, _) => assert_eq!(rc, writer_id, "{cell}"),
+                (_, true) => {
+                    assert_eq!(rc, source_id, "{cell}");
+                    if matches!(writer, Writer::None) {
+                        assert_eq!(
+                            rs,
+                            vec![
+                                column("id", RockyType::Int64),
+                                column("extra", RockyType::String),
+                            ],
+                            "{cell}"
+                        );
+                    }
                 }
-                _ => {
-                    assert_eq!(rc, unknown_id, "{cell}");
+                (_, false) => {
+                    assert_eq!(rc, vec![column("id", RockyType::Unknown)], "{cell}");
                     assert!(rs.is_empty(), "{cell}: {rs:?}");
                 }
             }

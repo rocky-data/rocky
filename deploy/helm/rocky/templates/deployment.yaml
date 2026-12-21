@@ -48,12 +48,15 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             {{- include "rocky.serveArgs" . | nindent 12 }}
+          {{- if or (not .Values.existingSecret.tokenFileKey) .Values.existingSecret.webhookSecretKey .Values.extraEnv }}
           env:
+            {{- if not .Values.existingSecret.tokenFileKey }}
             - name: ROCKY_SERVE_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.existingSecret.name }}
                   key: {{ .Values.existingSecret.tokenKey }}
+            {{- end }}
             {{- if .Values.existingSecret.webhookSecretKey }}
             - name: ROCKY_WEBHOOK_SECRET
               valueFrom:
@@ -64,6 +67,7 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -95,10 +99,30 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if .Values.existingSecret.tokenFileKey }}
+            # The whole directory, never subPath: a subPath mount never
+            # updates, so a revoked token would keep working. Outside /data,
+            # because the server refuses a token file inside the project.
+            - name: token-file
+              mountPath: /etc/rocky/tokens
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "rocky.claimName" . }}
+        {{- if .Values.existingSecret.tokenFileKey }}
+        - name: token-file
+          secret:
+            secretName: {{ .Values.existingSecret.name }}
+            # Root owns the file and fsGroup makes its group 65532. The server
+            # refuses a file that group or others can write.
+            defaultMode: 0440
+            # This one key only: the other keys are not mounted as files.
+            items:
+              - key: {{ .Values.existingSecret.tokenFileKey | quote }}
+                path: tokens.toml
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
