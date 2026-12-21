@@ -1037,7 +1037,7 @@ With no `[policy]` block, the gate returns `NotConfigured` and allows the action
 | `capability` | string | Yes | One of the capabilities above. |
 | `effect` | string | Yes | `"allow"`, `"require_review"`, or `"deny"`. |
 | `scope` | table | No | Which models the rule covers. See below. |
-| `verify_after` | list of strings | No | Named checks that must pass after a mutation this rule governed lands. A failing **or absent** check halts the apply and raises an alert. Empty means no post-apply gate. A `run` rule cannot set it (`V046`). |
+| `verify_after` | list of strings | No | Named checks that must pass after a mutation this rule governed lands. A failing **or absent** check halts the apply and raises an alert. Empty means no post-apply gate. A `run` rule cannot set it (`V046`). A `--dag` apply cannot run these checks, so it refuses a matching rule before it writes. |
 | `autonomy_budget` | table | No | `{ failures = <n>, window = "<N>d" \| "<N>h" }`. When verify-after failures inside the rolling window reach `failures`, the rule degrades to `require_review`. It only tightens, and recovers as old failures age out. |
 | `conditions` | table | No | Parsed and ignored. Reserved so a config written against a later version still loads. |
 
