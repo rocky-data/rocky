@@ -119,7 +119,27 @@ impl<'c> ModelTargets<'c> {
         for model in self.by_model.keys() {
             out.set(model.clone(), adapter_target(&self.for_model(model)));
         }
+        if self.runs_on_one_plain_duckdb() {
+            out.set_default_schema(DUCKDB_DEFAULT_SCHEMA);
+        }
         out
+    }
+
+    /// Whether every model runs on the same one DuckDB adapter, with no
+    /// attached catalog. Then a bare table name is read from
+    /// [`DUCKDB_DEFAULT_SCHEMA`] of one database. With a second warehouse or
+    /// an attached catalog the schema cache, keyed without the catalog, can
+    /// hold a same-named table of another database.
+    fn runs_on_one_plain_duckdb(&self) -> bool {
+        let unlisted = self.for_unlisted_model();
+        let [adapter] = unlisted.as_slice() else {
+            return false;
+        };
+        adapter.adapter_type == "duckdb"
+            && adapter.attach.is_empty()
+            && self.by_model.keys().all(|model| {
+                matches!(self.for_model(model).as_slice(), [a] if std::ptr::eq(*a, *adapter))
+            })
     }
 
     fn with_everywhere(&self, mut out: Vec<&'c AdapterConfig>) -> Vec<&'c AdapterConfig> {
@@ -129,6 +149,10 @@ impl<'c> ModelTargets<'c> {
         out
     }
 }
+
+/// The schema DuckDB reads a bare table name from. Rocky sets no `search_path`
+/// and runs no `USE` on a DuckDB connection.
+const DUCKDB_DEFAULT_SCHEMA: &str = "main";
 
 /// [`ModelTargets::target_dialects`] of the project `config`, or no target
 /// for any model when there is no project config.
@@ -998,5 +1022,37 @@ mod tests {
         assert_eq!(regions.sources.len(), 0);
         assert_eq!(regions.for_table("data.orders"), vec![None]);
         assert_eq!(regions.for_table("landing.orders"), vec![label("eu")]);
+    }
+
+    /// #3059: a bare name's schema is known only when every model runs on one
+    /// DuckDB adapter with no attached catalog.
+    #[test]
+    fn the_default_schema_is_known_for_one_plain_duckdb_only() {
+        let schema = |adapters: &str, pipelines: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rocky.toml");
+            std::fs::write(&path, format!("{adapters}{pipelines}")).unwrap();
+            let config = rocky_core::config::load_rocky_config(&path).expect("config");
+            ModelTargets::resolve(&config, &path)
+                .target_dialects()
+                .default_schema()
+                .map(str::to_string)
+        };
+        let pipeline = |name: &str, adapter: &str| {
+            format!(
+                "[pipeline.{name}]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+                 [pipeline.{name}.target]\nadapter = \"{adapter}\"\n"
+            )
+        };
+        let duck = "[adapter.a]\ntype = \"duckdb\"\npath = \"a.duckdb\"\n";
+        assert_eq!(schema(duck, &pipeline("p", "a")).as_deref(), Some("main"));
+        // Two databases.
+        let two = format!("{duck}[adapter.b]\ntype = \"duckdb\"\npath = \"b.duckdb\"\n");
+        let both = pipeline("p", "a") + &pipeline("q", "b");
+        assert_eq!(schema(&two, &both), None);
+        // Another warehouse.
+        let pg = "[adapter.a]\ntype = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\n\
+                  username = \"u\"\npassword = \"p\"\n";
+        assert_eq!(schema(pg, &pipeline("p", "a")), None);
     }
 }
