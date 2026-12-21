@@ -108,8 +108,6 @@ pub(crate) struct Relations<'a> {
     /// upstream model's target. `None`: a qualified read is looked up as
     /// spelled.
     model_by_name: Option<&'a HashMap<&'a str, &'a rocky_core::models::Model>>,
-    /// The schema a bare name is read from, when Rocky knows it (#3059).
-    default_schema: Option<&'a str>,
 }
 
 /// Where a read's columns are.
@@ -138,14 +136,7 @@ impl<'a> Relations<'a> {
             typed_index,
             shadowed,
             model_by_name,
-            default_schema: None,
         }
-    }
-
-    /// Bare names are read from `schema` (#3059).
-    pub(crate) fn with_default_schema(mut self, schema: Option<&'a str>) -> Self {
-        self.default_schema = schema;
-        self
     }
 
     /// The source schema of the table `read`.
@@ -157,7 +148,7 @@ impl<'a> Relations<'a> {
         };
         bare.or_else(|| {
             // A warehouse schema cache is keyed `<schema>.<table>`.
-            let schema = self.default_schema?;
+            let schema = &self.graph.default_schema.as_ref()?.schema;
             self.typed.get(&format!("{schema}.{read}")).or_else(|| {
                 let folded = rocky_core::physical_edges::fold_identifier(read);
                 self.typed.get(&format!("{schema}.{folded}"))
@@ -166,11 +157,12 @@ impl<'a> Relations<'a> {
         .map(Vec::as_slice)
     }
 
-    /// The model `reader`'s bare `read` reaches, when the default schema is
-    /// known: the bindings then list only a model that writes it.
+    /// The model `reader`'s bare `read` is bound to, when it writes the
+    /// default schema and Rocky knows that schema.
     fn bound_in_default_schema(&self, reader: &str, read: &str) -> Option<&'a str> {
-        self.default_schema?;
-        self.graph.model_schema(reader)?.bound_model(read)
+        let default = self.graph.default_schema.as_ref()?;
+        let model = self.graph.model_schema(reader)?.bound_model(read)?;
+        default.writers.contains(model).then_some(model)
     }
 
     fn reach(&self, reader: &str, read: &str) -> Reach {
@@ -210,7 +202,9 @@ impl<'a> Relations<'a> {
             if let Some(model) = self.bound_in_default_schema(reader, read) {
                 return Reach::Typed(model.to_string());
             }
-            if self.default_schema.is_some() && reader_schema.is_some_and(|s| s.reads_table(read)) {
+            if self.graph.default_schema.is_some()
+                && reader_schema.is_some_and(|s| s.reads_table(read))
+            {
                 return Reach::Source;
             }
             return Reach::Typed(read.to_string());
@@ -489,8 +483,7 @@ pub fn typecheck_project_for_targets(
                         Some(col_index_snapshot),
                         &shadowed,
                         Some(&model_by_name),
-                    )
-                    .with_default_schema(targets.default_schema()),
+                    ),
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
@@ -677,8 +670,7 @@ pub fn typecheck_project_incremental(
                         Some(col_index_snapshot),
                         &shadowed,
                         Some(&model_by_name),
-                    )
-                    .with_default_schema(targets.default_schema()),
+                    ),
                     &model_by_name,
                     &model_names,
                     join_keys_acc,
@@ -1124,10 +1116,15 @@ fn compute_model_typecheck(
                         .find(|(key, _)| key.contains('.') && key.eq_ignore_ascii_case(name))
                         .map(|(_, columns)| columns.as_slice())
                 })
-            } else if model_schema.upstream.iter().any(|up| up == name)
-                || relations.reaches_model(model_name, name)
+            } else if model_schema.named_read(name) != NamedRead::Unlisted
+                && (model_schema.upstream.iter().any(|up| up == name)
+                    || relations
+                        .bound_in_default_schema(model_name, name)
+                        .is_some())
             {
                 relations.get(model_name, name)
+            } else if model_schema.upstream.iter().any(|up| up == name) {
+                relations.upstream(model_name, name)
             } else {
                 None
             }?;

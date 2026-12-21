@@ -698,8 +698,7 @@ pub fn check_operand_types_per_model(
     dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     // A qualified read is looked up as spelled here, so no model map.
-    let relations = Relations::new(graph, typed_models, None, shadowed_sources, None)
-        .with_default_schema(dialects.default_schema());
+    let relations = Relations::new(graph, typed_models, None, shadowed_sources, None);
     let mut diagnostics = Vec::new();
     for model in models {
         let target = target_for(&model.config.name);

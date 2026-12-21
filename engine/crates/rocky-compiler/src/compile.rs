@@ -1623,8 +1623,7 @@ fn validate_all_contracts(
             let diags = if strict {
                 let reason = |column: &str| {
                     let relations =
-                        crate::typecheck::Relations::new(graph, typed_models, None, shadowed, None)
-                            .with_default_schema(targets.default_schema());
+                        crate::typecheck::Relations::new(graph, typed_models, None, shadowed, None);
                     unknown_type_reason(graph, relations, model_name, column, target)
                 };
                 contracts::validate_contract_with(model_name, schema, contract, Some(&reason))
