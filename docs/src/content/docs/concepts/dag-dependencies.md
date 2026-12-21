@@ -10,6 +10,8 @@ Rocky builds a DAG from your model dependencies and runs the models in that orde
 - An explicit `depends_on` list in a model's TOML.
 - A bare table name in the model's SQL that another model writes as its `[target]` table. Rocky infers the edge and reports it as `I001`. The read can be anywhere in the query: `FROM`, `JOIN`, a CTE body, or a subquery in `FROM`, the `SELECT` list, `WHERE`, `HAVING`, `QUALIFY`, `GROUP BY`, `ORDER BY` or a join condition. A bare read of a model's name whose target table is spelled differently is not an edge (`D012`). A binding by table alone that would close a cycle is dropped (`D013`).
 
+An edge orders the run. It does not decide which table a bare read reaches: the warehouse reads the connection's default schema. When every model runs on one DuckDB adapter with no `attach`, `rocky compile` knows that schema is `main`. It types a bare read from the model only when the model writes `main` (or is ephemeral), and otherwise from the source table's schema, if it has one. On any other setup it types a read from the model of that name, and leaves a read bound to a model of another name untyped.
+
 Rocky then topologically sorts the merged set into layers that run in parallel.
 
 ## Declaring dependencies
