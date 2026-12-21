@@ -1781,6 +1781,22 @@ pub fn force_schema_version(path: &Path, version: &str) {
     // `store` drops here, releasing the advisory lock.
 }
 
+/// Make every later watermark read and write on `store` fail, for tests of
+/// the failure arms: the table is recreated with other key and value types.
+///
+/// # Panics
+///
+/// Panics if the table cannot be replaced.
+#[cfg(any(test, feature = "test-support"))]
+pub fn force_watermark_write_failure(store: &StateStore) {
+    let txn = store.db.begin_write().expect("begin sabotage txn");
+    txn.delete_table(WATERMARKS)
+        .expect("delete watermarks table");
+    txn.open_table(TableDefinition::<u64, u64>::new("watermarks"))
+        .expect("recreate watermarks table");
+    txn.commit().expect("commit sabotage txn");
+}
+
 /// Seed a legacy or invalid progress header for recovery tests.
 /// Existing per-table entries take precedence over its inline `tables`, so
 /// callers should use a fresh run ID. Production initialization is unchanged.
