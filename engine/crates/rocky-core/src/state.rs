@@ -5055,6 +5055,20 @@ fn recovery_endpoint_matches(
     old == new
 }
 
+/// Two Snowflake endpoints that differ only in whether `database` is set.
+///
+/// Adding or removing the adapter `database` must not hide an unconfirmed
+/// append plan (#3159). The caller cannot know whether the session default
+/// named the same database, so it must only check the targets, never take
+/// their `MAX` as a watermark.
+fn differs_only_by_database_pin(
+    recorded: &crate::config::EndpointIdentity,
+    current: &crate::config::EndpointIdentity,
+) -> bool {
+    recorded.locators.contains_key("database") != current.locators.contains_key("database")
+        && recovery_endpoint_matches(recorded, current, true)
+}
+
 fn watermarks_unconfirmed(confirmed: &bool) -> bool {
     !confirmed
 }
@@ -6708,6 +6722,9 @@ impl StateStore {
     /// The caller uses the saved descriptors to reconcile those targets before
     /// another copy.
     ///
+    /// A Snowflake run recorded with the adapter `database` set, or unset, is
+    /// returned after that setting is added or removed (#3159).
+    ///
     /// Headers without recovery descriptors (written before descriptors
     /// existed) are never returned: they carry no source or timestamp
     /// contract to reconcile against, so recovery ignores them.
@@ -6730,12 +6747,14 @@ impl StateStore {
                 continue;
             };
             let same_endpoint = match (&recorded.target, &scope.target) {
-                (Some(recorded), Some(current)) => Some(recovery_endpoint_matches(
-                    &recorded.endpoint,
-                    &current.endpoint,
-                    !tables.is_empty()
-                        && tables.iter().all(|table| !table.target.catalog.is_empty()),
-                )),
+                (Some(recorded), Some(current)) => Some(
+                    recovery_endpoint_matches(
+                        &recorded.endpoint,
+                        &current.endpoint,
+                        !tables.is_empty()
+                            && tables.iter().all(|table| !table.target.catalog.is_empty()),
+                    ) || differs_only_by_database_pin(&recorded.endpoint, &current.endpoint),
+                ),
                 _ => None,
             };
             let relevant = if recorded.pipeline == scope.pipeline {

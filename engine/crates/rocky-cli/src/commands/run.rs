@@ -21070,6 +21070,21 @@ async fn reconcile_prior_watermarks(
             continue;
         };
         let mut waiting_for_replace = Vec::new();
+        let recorded_target = progress.scope.as_ref().and_then(|old| old.target.as_ref());
+        // A plan recorded under another endpoint may name another database
+        // when its targets carry no catalog. Check it, and never take its
+        // `MAX` as a watermark (#3159).
+        let prior_appends = if tables.iter().any(|table| table.target.catalog.is_empty())
+            && recorded_target.map(|old| &old.endpoint)
+                != scope.target.as_ref().map(|current| &current.endpoint)
+        {
+            PriorAppends::Refuse
+        } else {
+            prior_appends
+        };
+        // A `--shadow` or `--branch` plan is never named by a whole-plan run,
+        // which is unshadowed, and may still be copying (#3159).
+        let shadow_plan = recorded_target.is_some_and(|old| old.shadow.is_some());
         // A `Refuse` run leaves a target it does not plan unchecked: another
         // run may be copying it right now. A run of the whole plan checks it,
         // because no current plan names it (#3155).
@@ -21081,7 +21096,7 @@ async fn reconcile_prior_watermarks(
             }
             let appendable = current_incremental.contains_key(&table.target.full_name());
             if prior_appends == PriorAppends::Refuse
-                && !whole_plan
+                && (!whole_plan || shadow_plan)
                 && !planned.contains(&table.target.full_name())
             {
                 unchecked = true;
@@ -21144,7 +21159,19 @@ async fn reconcile_prior_watermarks(
                                 unchecked = true;
                                 continue;
                             }
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                return Err(error.context(format!(
+                                    "could not check {table}, which an unfinished run of \
+                                     pipeline '{pipeline}' may have appended to. Check it, or \
+                                     copy it once with `strategy = \"full_refresh\"`, which \
+                                     skips this check and rebuilds a dropped table. A \
+                                     full_refresh copy can store the run time as the watermark: \
+                                     after it, run rocky state reconcile-watermark --pipeline \
+                                     {pipeline} before the next incremental run",
+                                    table = table.target.full_name(),
+                                    pipeline = scope.pipeline,
+                                )));
+                            }
                         }
                     }
                 };
@@ -64236,6 +64263,217 @@ timestamp_column = "ts"
                 confirmed,
                 "{rows} {column}"
             );
+        }
+    }
+
+    /// What `reconcile_case` does to a recorded append plan.
+    #[cfg(feature = "duckdb")]
+    struct ReconcileCase {
+        catalog: &'static str,
+        column: &'static str,
+        strategy: &'static str,
+        /// Whether this run plans the recorded table.
+        planned: bool,
+        whole_plan: bool,
+        prior_appends: PriorAppends,
+        recorded: fn(&mut ResumeScope),
+        current: fn(&mut ResumeScope),
+    }
+
+    #[cfg(feature = "duckdb")]
+    impl Default for ReconcileCase {
+        fn default() -> Self {
+            Self {
+                catalog: "memory",
+                column: "ts",
+                strategy: "strategy = \"incremental\"\ntimestamp_column = \"ts\"\n",
+                planned: true,
+                whole_plan: false,
+                prior_appends: PriorAppends::Refuse,
+                recorded: |_| {},
+                current: |_| {},
+            }
+        }
+    }
+
+    /// Reconcile one unfinished run over a target with a row past its stored
+    /// watermark. Returns the result, the stored watermark and whether the
+    /// earlier run was confirmed.
+    #[cfg(feature = "duckdb")]
+    async fn reconcile_case(case: ReconcileCase) -> (Result<()>, WatermarkState, bool) {
+        use rocky_core::traits::WarehouseAdapter;
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE tgt.events AS SELECT TIMESTAMP '2026-03-02' AS ts",
+        ] {
+            warehouse.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        let target = TableRef {
+            catalog: case.catalog.into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let stored = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: stored,
+                    updated_at: stored,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        let mut recorded = test_resume_scope("p1");
+        (case.recorded)(&mut recorded);
+        let mut current = test_resume_scope("p1");
+        (case.current)(&mut current);
+        state
+            .init_run_progress_with_recovery(
+                "run-old",
+                &[target.full_name()],
+                Some(&recorded),
+                &[rocky_core::state::WatermarkRecoveryTable {
+                    source: target.clone(),
+                    target: target.clone(),
+                    timestamp_column: case.column.into(),
+                    prior_watermark: None,
+                }],
+            )
+            .unwrap();
+        let tasks: Vec<TableTask> = case
+            .planned
+            .then(|| TableTask {
+                target_catalog: case.catalog.into(),
+                target_schema: "tgt".into(),
+                ..planned_task("events")
+            })
+            .into_iter()
+            .collect();
+        let result = reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &parse_pipeline(case.strategy),
+            &tasks,
+            &current,
+            case.prior_appends,
+            case.whole_plan,
+        )
+        .await
+        .map(|_| ());
+        let watermark = state.get_watermark(&target.state_key()).unwrap().unwrap();
+        let confirmed = state
+            .get_run_progress("run-old")
+            .unwrap()
+            .unwrap()
+            .watermarks_confirmed;
+        (result, watermark, confirmed)
+    }
+
+    /// #3159: a failed check of a table this run appends to names the way out.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failed_check_names_the_full_refresh_way_out() {
+        let (result, _, confirmed) = reconcile_case(ReconcileCase {
+            column: "gone",
+            ..ReconcileCase::default()
+        })
+        .await;
+        let error = format!("{:#}", result.unwrap_err());
+        for needle in [
+            "could not check memory.tgt.events",
+            "strategy = \"full_refresh\"",
+            "rocky state reconcile-watermark --pipeline p1",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        assert!(!confirmed);
+    }
+
+    /// #3159: a filtered run checks a planned table that it does not append
+    /// to.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_filtered_run_checks_a_planned_table_it_does_not_append_to() {
+        for strategy in [
+            "strategy = \"merge\"\nmerge_keys = [\"ts\"]\ntimestamp_column = \"ts\"\n",
+            "strategy = \"view\"\ntimestamp_column = \"ts\"\n",
+        ] {
+            let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+                strategy,
+                ..ReconcileCase::default()
+            })
+            .await;
+            result.unwrap();
+            assert!(watermark.append_unconfirmed, "{strategy}");
+            assert!(confirmed, "{strategy}");
+        }
+    }
+
+    /// #3159: a whole-plan run leaves a shadow run's targets alone. That run
+    /// may still be copying.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_whole_plan_run_does_not_confirm_a_shadow_run() {
+        let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+            planned: false,
+            whole_plan: true,
+            recorded: |scope| {
+                scope.target.as_mut().unwrap().shadow =
+                    Some(rocky_core::state::ResumeShadow::Suffix("_shadow".into()));
+            },
+            ..ReconcileCase::default()
+        })
+        .await;
+        result.unwrap();
+        assert!(!watermark.append_unconfirmed);
+        assert!(!confirmed);
+    }
+
+    /// #3159: adding or removing the Snowflake `database` does not hide an
+    /// unfinished run. Its targets are checked, never re-derived.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_database_pin_change_does_not_hide_an_unfinished_run() {
+        fn unpinned(scope: &mut ResumeScope) {
+            scope.target.as_mut().unwrap().endpoint = rocky_core::config::EndpointIdentity {
+                adapter_type: "snowflake".into(),
+                locators: [("account".to_string(), "a".to_string())].into(),
+            };
+        }
+        fn pinned(scope: &mut ResumeScope) {
+            unpinned(scope);
+            let target = scope.target.as_mut().unwrap();
+            target
+                .endpoint
+                .locators
+                .insert("database".into(), "db".into());
+        }
+        type Scoped = fn(&mut ResumeScope);
+        for (recorded, current, prior_appends) in [
+            (unpinned as Scoped, pinned as Scoped, PriorAppends::Rederive),
+            (pinned as Scoped, unpinned as Scoped, PriorAppends::Refuse),
+        ] {
+            let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+                catalog: "",
+                prior_appends,
+                recorded,
+                current,
+                ..ReconcileCase::default()
+            })
+            .await;
+            result.unwrap();
+            assert!(watermark.append_unconfirmed, "{prior_appends:?}");
+            assert_eq!(
+                watermark.last_value.to_rfc3339(),
+                "2026-03-01T00:00:00+00:00"
+            );
+            assert!(confirmed, "{prior_appends:?}");
         }
     }
 
