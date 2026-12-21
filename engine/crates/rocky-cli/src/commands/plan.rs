@@ -400,10 +400,19 @@ pub async fn plan(
     }
     let dag_may_store_replication_plan =
         !run_options.dag || (rocky_cfg.pipelines.len() == 1 && replication_pipelines.len() == 1);
+    // `rocky run --dag` loads models only from transformation pipelines, so
+    // with none it runs no compiled model, whatever `models/` holds (#3058).
+    // The plan compiles none either: a `models/` directory there is not part
+    // of the DAG.
+    let dag_runs_no_models = run_options.dag
+        && !rocky_cfg
+            .pipelines
+            .values()
+            .any(|p| p.as_transformation().is_some());
     let mut run_plan_persisted = false;
     let mut compile_refused = false;
     let mut refusal_details = Vec::new();
-    if blueprint_models_dir.exists() {
+    if blueprint_models_dir.exists() && !dag_runs_no_models {
         let built = build_and_persist_run_plan(
             config_path,
             &blueprint_models_dir,
@@ -583,11 +592,7 @@ pub async fn plan(
     // `--dag`, as `rocky run --dag` runs it. A project with a transformation
     // pipeline and no compiled models still stores nothing.
     if !dag_may_store_replication_plan && !run_plan_persisted && !compile_refused {
-        let has_transformation_pipeline = rocky_cfg
-            .pipelines
-            .values()
-            .any(|p| p.as_transformation().is_some());
-        anyhow::ensure!(!has_transformation_pipeline, "{DAG_NEEDS_RUN_PLAN}");
+        anyhow::ensure!(dag_runs_no_models, "{DAG_NEEDS_RUN_PLAN}");
         let persisted = persist_run_plan(
             config_path,
             filter,
@@ -674,6 +679,12 @@ pub async fn plan(
                         "Replication plan persisted — {} statement(s) across {} connector(s)",
                         output.statements.len(),
                         connectors.len(),
+                    );
+                }
+                _ if dag_runs_no_models => {
+                    println!(
+                        "DAG run plan persisted — no compiled models; `rocky apply` runs every \
+                         pipeline and seed of the DAG"
                     );
                 }
                 _ => {

@@ -588,7 +588,9 @@ async fn run_apply_run_plan(
     {
         (touched, empty_touched, true)
     } else {
-        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
+        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan)
+            || dag_runs_no_models(&loaded.config, &run_plan)
+        {
             (Vec::new(), EmptyTouched::NoOp)
         } else {
             match run_executable_models(
@@ -1143,6 +1145,30 @@ pub(crate) fn is_replication_only(
         && !run_plan.run_all
         && run_plan.models_dir.is_none()
         && run_plan.model.is_none()
+}
+
+/// A `--dag` run plan in a config with no transformation pipeline executes
+/// no compiled model (#3058): the DAG loads models only from transformation
+/// pipelines, so a `models/` directory beside such a config is never run.
+///
+/// Read from the apply's fresh config, like [`is_replication_only`]. A config
+/// swapped to add a transformation pipeline after the plan makes this `false`,
+/// so the gate compiles and gates that pipeline's models as for any other
+/// `--dag` plan. Seeds and the replication, snapshot, load and quality writes
+/// are not compiled models, and the apply gate of no `--dag` plan names them:
+/// an agent's `--dag` apply is refused before the gate
+/// ([`refuse_governed_dag_apply`]), and a person's `rocky run --dag` of the
+/// same graph is not gated.
+pub(crate) fn dag_runs_no_models(
+    cfg: &rocky_core::config::RockyConfig,
+    run_plan: &RunPlan,
+) -> bool {
+    run_plan.dag
+        && run_plan.model.is_none()
+        && !cfg
+            .pipelines
+            .values()
+            .any(|p| p.as_transformation().is_some())
 }
 
 /// Fail-closed preflight (finding #2) for a MODEL-EXECUTING governed apply: it
@@ -5392,7 +5418,9 @@ async fn run_apply_ai_authored_plan(
     {
         (touched, empty_touched, true)
     } else {
-        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
+        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan)
+            || dag_runs_no_models(&loaded.config, &run_plan)
+        {
             (Vec::new(), EmptyTouched::NoOp)
         } else {
             match run_executable_models(
@@ -11592,6 +11620,41 @@ schema = "s"
             &cfg("replication"),
             &plan(false, None, Some("a"))
         ));
+    }
+
+    /// #3058: a `--dag` plan runs no compiled model only while the apply's
+    /// config holds no transformation pipeline. One added after the plan was
+    /// made turns the carve-out off, so its models are compiled and gated.
+    #[test]
+    fn dag_runs_no_models_only_without_a_transformation_pipeline() {
+        fn cfg(with_transformation: bool) -> rocky_core::config::RockyConfig {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("rocky.toml");
+            let replication = "[pipeline.r]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\n[pipeline.r.source.schema_pattern]\nprefix = \"raw__\"\nseparator = \"__\"\ncomponents = [\"source\"]\n\n[pipeline.r.target]\nadapter = \"default\"\ncatalog_template = \"c\"\nschema_template = \"s__{source}\"\n";
+            let transformation = if with_transformation {
+                "\n[pipeline.t]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n[pipeline.t.target]\nadapter = \"default\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &p,
+                format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = \"a.duckdb\"\n\n{replication}{transformation}"
+                ),
+            )
+            .unwrap();
+            rocky_core::config::load_rocky_config(&p).unwrap()
+        }
+        let plan = |dag: bool| {
+            let mut rp = minimal_run_plan();
+            rp.dag = dag;
+            rp
+        };
+        assert!(super::dag_runs_no_models(&cfg(false), &plan(true)));
+        // A transformation pipeline: its models run, so they are gated.
+        assert!(!super::dag_runs_no_models(&cfg(true), &plan(true)));
+        // Not a `--dag` plan: the other carve-outs decide.
+        assert!(!super::dag_runs_no_models(&cfg(false), &plan(false)));
     }
 
     #[test]

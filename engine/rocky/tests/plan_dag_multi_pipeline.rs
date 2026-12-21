@@ -277,11 +277,49 @@ SELECT
 FROM generate_series(1, 5) AS t(i);
 "#;
 
+/// A `[policy]` block whose rules never match these pipelines. Its presence
+/// alone turns the apply-time policy gate on.
+const POLICY_TOML: &str = r#"
+[policy]
+version = 1
+
+[[policy.rules]]
+principal = "human"
+capability = "apply"
+scope = { models = ["no_such_model"] }
+effect = "deny"
+"#;
+
 /// #3058: a project of two replication pipelines and no models stores a
 /// `--dag` run plan with no models, and `rocky apply` of it runs both
 /// pipelines. Before the fix the plan exited 1 and stored nothing.
 #[test]
 fn plan_dag_on_two_replication_pipelines_stores_a_plan_that_runs_both() {
+    plan_and_apply_two_replications(TWO_REPLICATIONS_TOML, |_| {});
+}
+
+/// #3058 review: with a `[policy]` block, the apply gate must not read the
+/// plan's empty model set as lost subjects. The DAG runs no compiled model,
+/// so a person's apply goes through, as `rocky run --dag` does.
+#[test]
+fn plan_dag_on_two_replication_pipelines_applies_under_a_policy_block() {
+    let toml = format!("{TWO_REPLICATIONS_TOML}{POLICY_TOML}");
+    plan_and_apply_two_replications(&toml, |_| {});
+}
+
+/// #3058 review: an empty `models/` directory (only `.gitkeep`) beside a
+/// config with no transformation pipeline is not part of the DAG. The plan is
+/// stored, and the apply runs both pipelines.
+#[test]
+fn plan_dag_on_two_replication_pipelines_ignores_an_empty_models_dir() {
+    plan_and_apply_two_replications(TWO_REPLICATIONS_TOML, |dir| {
+        let models = dir.join("models");
+        fs::create_dir(&models).expect("mkdir models");
+        fs::write(models.join(".gitkeep"), "").expect("write .gitkeep");
+    });
+}
+
+fn plan_and_apply_two_replications(rocky_toml: &str, setup: impl Fn(&Path)) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path();
     let db = dir.join("fixture.duckdb");
@@ -290,7 +328,8 @@ fn plan_dag_on_two_replication_pipelines_stores_a_plan_that_runs_both() {
         conn.execute_batch(SEED_SQL).expect("seed sql");
         conn.execute_batch(LAND_SEED_SQL).expect("land seed sql");
     }
-    fs::write(dir.join("rocky.toml"), TWO_REPLICATIONS_TOML).expect("write rocky.toml");
+    fs::write(dir.join("rocky.toml"), rocky_toml).expect("write rocky.toml");
+    setup(dir);
 
     let plan = rocky(dir, &["plan", "--dag", "--output", "json"]);
     assert!(plan.status.success(), "plan --dag: {}", describe(&plan));
