@@ -162,10 +162,12 @@ struct IncrementalRestoreFailedAdvice {
 }
 
 /// A staged-swap backup sits beside an incremental copy's target, and the
-/// target holds rows newer than the stored watermark (#2919). A previous run
-/// rebuilt the target and lost the answer of the final rename, so it failed
-/// before it recorded the new watermark. Appending from the stored watermark
-/// would copy rows the target already holds.
+/// target holds rows newer than the stored watermark (#2919). Most likely a
+/// previous run rebuilt the target and lost the answer of the final rename, so
+/// it failed before it recorded the new watermark. The backup can also be
+/// older: a swap could not drop it, then a copy failed part way. Either way,
+/// appending from the stored watermark could copy rows the target already
+/// holds.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{target} holds rows up to {target_max}, newer than its stored watermark {watermark}, and \
@@ -192,9 +194,10 @@ struct UnrecordedSwap {
 /// staged swap that did not finish cleanly. The target `MAX` decides whether
 /// the copy may go on:
 ///
-/// - Above the stored watermark: the final rename was applied with its
-///   answer lost. The run failed, so the rebuilt table's watermark was never
-///   recorded. Refused with [`UnrecordedSwap`].
+/// - Above the stored watermark: most likely the final rename was applied
+///   with its answer lost, so the run failed and the rebuilt table's watermark
+///   was never recorded. The backup can also be older: a swap could not drop
+///   it, then a copy failed part way. Refused with [`UnrecordedSwap`].
 /// - At or below it: no row is newer than the watermark, so the append adds
 ///   none twice. Most likely the swap succeeded and only the drop of the
 ///   backup failed, but this check does not prove that the target holds every
