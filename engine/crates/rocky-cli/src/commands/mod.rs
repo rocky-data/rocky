@@ -102,6 +102,8 @@ pub mod scheduler;
 mod seed;
 pub(crate) mod serve;
 pub(crate) mod shadow_lifecycle;
+#[cfg(test)]
+pub(crate) mod shadowed_table_fixture;
 mod shell;
 mod skip_gate;
 mod snapshot;

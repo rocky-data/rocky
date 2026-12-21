@@ -477,6 +477,20 @@ impl SemanticGraph {
         self.edge_source_model(edge).unwrap_or(&edge.source.model)
     }
 
+    /// The source name for output that joins edges to nodes by name (JSON,
+    /// DOT): the model `reader`'s read reaches, else the table as spelled.
+    /// `None` when the read reaches a table spelled like a model (#3061):
+    /// naming it would link the read to that model, so the edge is left out.
+    ///
+    /// Text a person reads keeps [`Self::edge_source_name`].
+    #[must_use]
+    pub fn joinable_source_name<'a>(&'a self, reader: &str, read: &'a str) -> Option<&'a str> {
+        match self.read_model(reader, read) {
+            Some(model) => Some(model),
+            None => (!self.models.contains_key(read)).then_some(read),
+        }
+    }
+
     /// Whether the source of `edge` reaches `name`: the project model `name`
     /// when one has that name, else the table `name` (#2695).
     #[must_use]

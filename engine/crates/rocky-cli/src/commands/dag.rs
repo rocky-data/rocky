@@ -519,17 +519,21 @@ fn build_column_lineage_from_models(
     let edges: Vec<LineageEdgeRecord> = graph
         .edges
         .iter()
-        .map(|e| LineageEdgeRecord {
-            source: LineageQualifiedColumn {
-                // What the read reaches, not its spelling (#2695).
-                model: graph.edge_source_name(e).to_string(),
-                column: e.source.column.to_string(),
-            },
-            target: LineageQualifiedColumn {
-                model: e.target.model.to_string(),
-                column: e.target.column.to_string(),
-            },
-            transform: format!("{}", e.transform),
+        .filter_map(|e| {
+            // What the read reaches, not its spelling (#2695). A table
+            // spelled like a model has no edge (#3061).
+            let source = graph.joinable_source_name(&e.target.model, &e.source.model)?;
+            Some(LineageEdgeRecord {
+                source: LineageQualifiedColumn {
+                    model: source.to_string(),
+                    column: e.source.column.to_string(),
+                },
+                target: LineageQualifiedColumn {
+                    model: e.target.model.to_string(),
+                    column: e.target.column.to_string(),
+                },
+                transform: format!("{}", e.transform),
+            })
         })
         .collect();
 
@@ -659,5 +663,27 @@ mod warehouse_reading_tests {
             super::dag_output(&fx.config, &fx.state, None, None, None, true, None).expect("dag");
         assert_eq!(output.column_lineage_unavailable, None);
         assert!(!output.column_lineage.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shadowed_table_tests {
+    use super::super::shadowed_table_fixture::*;
+
+    /// #3061.
+    #[test]
+    fn dag_leaves_out_the_edge_of_a_table_spelled_like_a_model() {
+        let fx = fixture();
+        let output =
+            super::dag_output(&fx.config, &fx.state, None, None, None, true, None).expect("dag");
+        assert_eq!(
+            pairs(
+                output
+                    .column_lineage
+                    .iter()
+                    .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
+            ),
+            expected()
+        );
     }
 }

@@ -139,10 +139,9 @@ pub fn run_docs(
     let index = build_doc_index(&models, &rocky_cfg, column_map.as_ref(), Some(&column_docs));
     let contracts = load_doc_contracts(&all_models, contracts_dir);
     let selected: HashSet<&str> = models.iter().map(|m| m.config.name.as_str()).collect();
-    let all_names: HashSet<&str> = all_models.iter().map(|m| m.config.name.as_str()).collect();
     let lineage = compiled
         .as_ref()
-        .map(|result| lineage_edges_of(result, &selected, &all_names))
+        .map(|result| lineage_edges_of(result, &selected))
         .unwrap_or_default();
     let docs = ProjectDocs::build(
         index,
@@ -344,32 +343,29 @@ fn load_doc_contracts(
 /// either selected or not a project model at all (an external table). Edges
 /// from unselected project models are dropped, so they never show up as
 /// sources.
-fn lineage_edges_of(
-    result: &CompileResult,
-    selected: &HashSet<&str>,
-    all_models: &HashSet<&str>,
-) -> Vec<DocColumnEdge> {
+fn lineage_edges_of(result: &CompileResult, selected: &HashSet<&str>) -> Vec<DocColumnEdge> {
     result
         .semantic_graph
         .edges
         .iter()
-        .filter(|e| {
-            // What the read reaches, not its spelling (#2695).
-            let source = result.semantic_graph.edge_source_name(e);
-            selected.contains(&*e.target.model)
-                && match result.semantic_graph.edge_source_model(e) {
-                    Some(model) => selected.contains(model),
-                    // A table outside the project. One that has a model's
-                    // name would join that model's node, so it is left out.
-                    None => !all_models.contains(source),
-                }
-        })
-        .map(|e| DocColumnEdge {
-            source_model: result.semantic_graph.edge_source_name(e).to_string(),
-            source_column: e.source.column.to_string(),
-            target_model: e.target.model.to_string(),
-            target_column: e.target.column.to_string(),
-            transform: e.transform.to_string(),
+        .filter_map(|e| {
+            let graph = &result.semantic_graph;
+            if !selected.contains(&*e.target.model) {
+                return None;
+            }
+            // What the read reaches, not its spelling (#2695). A table
+            // spelled like a model has no edge (#3061).
+            let source = graph.joinable_source_name(&e.target.model, &e.source.model)?;
+            if graph.edge_source_model(e).is_some() && !selected.contains(source) {
+                return None;
+            }
+            Some(DocColumnEdge {
+                source_model: source.to_string(),
+                source_column: e.source.column.to_string(),
+                target_model: e.target.model.to_string(),
+                target_column: e.target.column.to_string(),
+                transform: e.transform.to_string(),
+            })
         })
         .collect()
 }
@@ -470,4 +466,31 @@ fn column_map_of(result: &CompileResult) -> HashMap<String, Vec<ColumnInfo>> {
             (name.clone(), cols)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod shadowed_table_tests {
+    use super::super::shadowed_table_fixture::*;
+    use super::*;
+
+    /// #3061.
+    #[test]
+    fn docs_leaves_out_the_edge_of_a_table_spelled_like_a_model() {
+        let fx = fixture();
+        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: fx.models.clone(),
+            ..Default::default()
+        })
+        .expect("compile");
+        let selected: HashSet<&str> = ["orders", "src_reader", "model_reader"].into();
+        let edges = lineage_edges_of(&result, &selected);
+        assert_eq!(
+            pairs(
+                edges
+                    .iter()
+                    .map(|e| (e.source_model.as_str(), e.target_model.as_str()))
+            ),
+            expected()
+        );
+    }
 }
