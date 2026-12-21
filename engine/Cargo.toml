@@ -75,10 +75,10 @@ toml = "1"
 chrono = { version = "0.4", features = ["serde"] }
 # IANA timezone database for chrono (schedule cron evaluation in a named tz).
 chrono-tz = "0.10"
-# Cron occurrence math for the schedule reconciler. croner 5.0.2 declares an
+# Cron occurrence math for the schedule reconciler. croner 5.1.0 declares an
 # MSRV of 1.85, under the workspace's 1.88 floor. The version is pinned exactly:
 # a later release could raise the MSRV or change which expressions it accepts.
-croner = "=5.0.2"
+croner = "=5.1.0"
 
 # JSON Schema generation (Phase 2 — codegen source of truth for dagster + vscode types)
 schemars = { version = "1.2", features = ["chrono04", "indexmap2"] }
@@ -119,7 +119,7 @@ tokio = { version = "1", features = ["full"] }
 # and `result_type_reaches_a_2026_07_28_client_and_no_other` green — NOT by
 # narrowing `supported_protocol_versions`, which is the extreme that test was
 # written to distinguish from a real fix.
-rmcp = { version = "=3.13.0", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "=3.16.0", features = ["server", "macros", "transport-io"] }
 
 # HTTP
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form", "gzip", "http2"] }
