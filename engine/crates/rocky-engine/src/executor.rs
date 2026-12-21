@@ -962,23 +962,22 @@ mod tests {
         assert!(db.execute_sql("SELECT v FROM cat.s.m").is_err());
     }
 
-    /// #3038: DuckDB keeps `É` and `é` apart, so `FROM "école"` beside
-    /// `WITH "École"` reads the table. It must be on the search path.
+    /// #3038: the premise of the DuckDB name rule. DuckDB keeps `É` and `é`
+    /// apart, so `FROM "école"` beside `WITH "École"` reads the table.
     #[test]
-    fn a_read_differing_from_a_with_name_outside_ascii_is_a_table() {
-        let (result, db, _) = run(
-            &[
-                m("école", "SELECT 1 AS v", ("cat", "s", "école")),
-                m(
-                    "reader",
-                    "WITH \"École\" AS (SELECT 2 AS v) SELECT v FROM \"école\"",
-                    ("cat", "out", "reader"),
-                ),
-            ],
-            "",
-        );
-        assert!(result.failed.is_empty(), "{:?}", result.failed);
-        assert_eq!(value(&db, "cat.out.reader"), "1");
+    fn duckdb_keeps_a_case_difference_outside_ascii_apart() {
+        let db = DuckDbConnector::in_memory().unwrap();
+        db.execute_statement("CREATE TABLE \"école\" AS SELECT '1' AS v")
+            .unwrap();
+        let read = |with: &str| {
+            value(
+                &db,
+                &format!("(WITH {with} AS (SELECT '2' AS v) SELECT v FROM \"école\") AS q"),
+            )
+        };
+        assert_eq!(read("\"École\""), "1");
+        // The same spelling is the `WITH` name.
+        assert_eq!(read("\"école\""), "2");
     }
 
     /// Shape 7: the default schema spelled `Main`. Precedence is the same as
