@@ -169,8 +169,8 @@ struct UnrecordedSwap {
 
 /// Refuse an incremental copy that would append from a watermark a lost final
 /// rename left behind (#2919). A backup beside the target is the sign of a
-/// staged swap that did not finish cleanly, and the target `MAX` tells the
-/// two causes apart:
+/// staged swap that did not finish cleanly. The target `MAX` decides whether
+/// the copy may go on:
 ///
 /// - Above the stored watermark: the final rename was applied with its
 ///   answer lost. The run failed, so the rebuilt table's watermark was never
