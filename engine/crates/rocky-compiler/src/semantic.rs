@@ -4,8 +4,9 @@
 //! semantic graph tracking which source columns flow through which models to
 //! which final outputs.
 
+use rocky_core::physical_edges::fold_identifier;
 use rocky_sql::dialect::ParseDialect;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -233,12 +234,51 @@ impl ModelSchema {
         }
     }
 
+    /// The model `name`'s bare read is bound to, of any name.
+    pub(crate) fn bound_model(&self, name: &str) -> Option<&str> {
+        match self.reads.as_ref()?.get(&fold_identifier(name))? {
+            ReadTarget::Model(model) => Some(model),
+            ReadTarget::Table | ReadTarget::Local => None,
+        }
+    }
+
+    /// Whether the bare read spelled `name` is listed as a table no model is
+    /// bound to.
+    pub(crate) fn reads_table(&self, name: &str) -> bool {
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.get(&fold_identifier(name)))
+            == Some(&ReadTarget::Table)
+    }
+
+    /// Whether some read of this model reaches the project model `model`
+    /// (#3059). `true` where the bindings do not decide: a mixed-case name
+    /// ([`binding_decides`]), or a schema built without bindings. A model
+    /// only listed in `depends_on` is not reached.
+    pub(crate) fn reads_model(&self, model: &str) -> bool {
+        !binding_decides(model)
+            || self.reads.as_ref().is_none_or(|reads| {
+                reads
+                    .values()
+                    .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
+            })
+    }
+
     #[must_use]
     pub fn lineage_is_incomplete(&self) -> bool {
         self.lineage_gaps
             .as_ref()
             .is_none_or(|gaps| !gaps.is_empty())
     }
+}
+
+/// The schema bare names are read from, and the models that write it.
+#[derive(Debug, Clone)]
+pub(crate) struct DefaultSchema {
+    pub(crate) schema: String,
+    /// The models a bare read reaches: their table is in [`Self::schema`],
+    /// or they are inlined by name (ephemeral).
+    pub(crate) writers: HashSet<String>,
 }
 
 /// The full semantic graph for a project.
@@ -279,6 +319,12 @@ pub struct SemanticGraph {
     /// not serialized.
     #[serde(skip, default)]
     functions: Arc<crate::udf::FunctionRegistry>,
+    /// The schema a bare table name is read from, when the builder knew it
+    /// ([`TargetDialects::default_schema`]); not serialized (#3059).
+    ///
+    /// [`TargetDialects::default_schema`]: crate::operand_check::TargetDialects::default_schema
+    #[serde(skip, default)]
+    pub(crate) default_schema: Option<DefaultSchema>,
     /// Row-selection edges (join keys, filters, group keys, window keys).
     /// Additive: [`Self::edges`] stays value-derivation only, so every
     /// existing value-lineage consumer is unaffected.
@@ -297,6 +343,7 @@ impl SemanticGraph {
             edges_by_source_model: HashMap::new(),
             edges_by_source_table: HashMap::new(),
             functions: Arc::default(),
+            default_schema: None,
             row_selection_edges: Vec::new(),
         };
         graph.rebuild_indices();
@@ -784,6 +831,40 @@ pub fn build_semantic_graph(
         .collect();
 
     // Process models in topological order
+    let default_schema = project.target_dialects.default_schema().map(|schema| {
+        let folded = fold_identifier(schema);
+        DefaultSchema {
+            schema: schema.to_string(),
+            writers: project
+                .models
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.config.strategy,
+                        rocky_core::models::StrategyConfig::Ephemeral
+                    ) || fold_identifier(&m.config.target.schema) == folded
+                })
+                .map(|m| m.config.name.clone())
+                .collect(),
+        }
+    });
+    // Whether a bare `read` bound to model `bound` reaches a source table
+    // instead: `bound` writes another schema, and Rocky knows a table of
+    // that name in the default one (#3059). With no such table the binding
+    // decides as before, so `rocky test` and `rocky ci`, which run models by
+    // name, keep their lineage.
+    let reads_source_instead = |bound: &str, read: &str| {
+        default_schema.as_ref().is_some_and(|d| {
+            !d.writers.contains(bound)
+                && (source_schemas.contains_key(read)
+                    || source_schemas.contains_key(&format!(
+                        "{}.{}",
+                        d.schema,
+                        fold_identifier(read)
+                    )))
+        })
+    };
+
     for model_name in &project.execution_order {
         let model = match model_by_name.get(model_name.as_str()) {
             Some(m) => *m,
@@ -820,7 +901,9 @@ pub fn build_semantic_graph(
             .filter(|name| !name.contains('.'))
             .map(|name| {
                 let target = match bare_reads.bind(name, model) {
-                    crate::resolve::BareBinding::Model(m) if reader_upstream.contains(&m) => {
+                    crate::resolve::BareBinding::Model(m)
+                        if reader_upstream.contains(&m) && !reads_source_instead(&m, name) =>
+                    {
                         ReadTarget::Model(m)
                     }
                     // An ephemeral model writes no table, so it has none
@@ -1418,7 +1501,9 @@ pub fn build_semantic_graph(
         );
     }
 
-    Ok(SemanticGraph::new(models, edges).with_row_selection_edges(row_selection_edges))
+    let mut graph = SemanticGraph::new(models, edges).with_row_selection_edges(row_selection_edges);
+    graph.default_schema = default_schema;
+    Ok(graph)
 }
 
 #[cfg(test)]

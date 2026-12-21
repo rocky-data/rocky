@@ -75,7 +75,9 @@ pub enum ReplaceError {
     #[error(
         "a table already exists at the backup name {backup} beside the live {target}. Rocky did \
          not create it in this run, so it will not drop it. A previous replace most likely \
-         finished but could not drop its backup. Check {backup} and drop it: DROP TABLE {backup}"
+         finished but could not drop its backup. First check that {target} holds the rows you need: \
+         if {target} is empty or incomplete, {backup} may hold the only copy of the older rows. \
+         Then drop the backup: DROP TABLE {backup}"
     )]
     LeftoverBackup { target: String, backup: String },
 
@@ -492,8 +494,10 @@ impl StagedSwap {
             let _ = write!(
                 msg,
                 "{} was replaced, but its old copy {} could not be dropped ({e}). The next \
-                 replace refuses until it is gone: {}",
-                self.target_sql, self.backup_sql, self.drop_backup
+                 replace refuses until it is gone. First check that {} holds the rows you \
+                 need: if it is empty or incomplete, the old copy may hold the only copy of \
+                 the older rows. Then drop the old copy: {}",
+                self.target_sql, self.backup_sql, self.target_sql, self.drop_backup
             );
             tracing::warn!(target = %self.target_sql, "{msg}");
             outcome.warning = Some(msg);
@@ -595,7 +599,7 @@ pub async fn recover_interrupted_swap(
 /// swap whose final rename was applied with its answer lost (#2889, #2919):
 /// the target holds the new table, but the run failed, so nothing it would
 /// record after the swap was recorded. A caller that appends from recorded
-/// state must tell the two apart before it appends.
+/// state must check that the append is safe before it appends.
 ///
 /// Returns `None` on a dialect that replaces atomically, when the target is
 /// missing, and when there is no backup. It never changes a table.
