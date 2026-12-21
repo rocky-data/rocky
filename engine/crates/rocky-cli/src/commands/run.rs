@@ -174,7 +174,10 @@ struct UnrecordedSwap {
 ///   recorded. Refused with [`UnrecordedSwap`].
 /// - At or below it: the swap succeeded and only the drop of the backup
 ///   failed. That run recorded the target `MAX` as the watermark, so the
-///   append is safe. A warning names the backup to drop.
+///   append is safe. A warning names the backup.
+/// - No `MAX` (an empty target, or an all-NULL timestamp column): the copy
+///   goes on too, but the warning says the backup may hold the only copy of
+///   the older rows (#3144).
 ///
 /// A no-op on a dialect that replaces atomically, and when no backup exists.
 async fn refuse_unrecorded_swap(
@@ -221,11 +224,33 @@ async fn refuse_unrecorded_swap(
             warn!(
                 target = %target_table.full_name(),
                 backup = %backup,
-                "a staged replace left its old table beside the target; the target's \
-                 watermark is recorded, so the copy goes on. Drop the old table: the next \
-                 rebuild refuses until it is gone"
+                "{}",
+                leftover_backup_warning(target_max)
             );
             Ok(())
+        }
+    }
+}
+
+/// The warning for a backup beside a target that the copy goes on into.
+///
+/// Neither text says to drop the old table unchecked. A target with no `MAX`
+/// gets rows from this copy, so a later run sees a recorded watermark while
+/// the older rows may still exist only in the backup (#3144).
+fn leftover_backup_warning(target_max: Option<chrono::DateTime<Utc>>) -> &'static str {
+    match target_max {
+        Some(_) => {
+            "a staged replace left its old table beside the target; the target holds no row \
+             newer than the stored watermark, so the copy goes on. Check that the target holds \
+             the rows you need, then drop the old table: the next rebuild refuses until it is \
+             gone"
+        }
+        None => {
+            "a staged replace left its old table beside the target, and the target holds no \
+             timestamp value (it is empty, or the column is all NULL). The copy goes on and \
+             appends only rows newer than the stored watermark, so the old table may hold the \
+             only copy of the older rows. Check both tables before you drop either. The next \
+             rebuild refuses until the old table is gone"
         }
     }
 }
@@ -59256,6 +59281,24 @@ timestamp_column = "ts"
     #[tokio::test]
     async fn a_backup_beside_an_empty_target_does_not_block_the_next_copy() {
         next_copy_beside_a_leftover_backup("false", &["2"]).await;
+    }
+
+    /// #3144: with no `MAX`, the old table may hold the only copy of the older
+    /// rows, so the warning must not say to drop it unchecked.
+    #[test]
+    fn the_leftover_backup_warning_for_an_empty_target_does_not_say_to_drop_the_old_table() {
+        let empty = super::leftover_backup_warning(None);
+        assert!(empty.contains("may hold the only copy"), "{empty}");
+        assert!(empty.contains("Check both tables"), "{empty}");
+        assert!(!empty.contains("then drop the old table"), "{empty}");
+
+        // The copy into an empty target records a watermark, so a later run
+        // gets this text while the older rows may still be only in the backup.
+        let recorded = super::leftover_backup_warning(Some(Utc::now()));
+        assert!(
+            recorded.contains("Check that the target holds"),
+            "{recorded}"
+        );
     }
 
     /// Run one incremental copy into `tgt.events`, seeded from the source rows
