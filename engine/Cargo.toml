@@ -75,7 +75,7 @@ toml = "1"
 chrono = { version = "0.4", features = ["serde"] }
 # IANA timezone database for chrono (schedule cron evaluation in a named tz).
 chrono-tz = "0.10"
-# Cron occurrence math for the schedule reconciler. croner 5.0.2 declares an
+# Cron occurrence math for the schedule reconciler. croner 5.1.0 declares an
 # MSRV of 1.85, under the workspace's 1.88 floor. The version is pinned exactly:
 # a later release could raise the MSRV or change which expressions it accepts.
 croner = "=5.1.0"

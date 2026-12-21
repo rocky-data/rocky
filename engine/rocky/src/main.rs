@@ -7662,6 +7662,9 @@ mod tests {
         // `ClientConfig::builder()` consults the process-level default first
         // and only falls back to the (ambiguous, panicking) crate-feature
         // detection when none is installed. After the install it builds.
+        // rustls 0.23.49 deprecates `builder()`. It stays here because
+        // `builder_with_provider()` would skip the lookup under test.
+        #[allow(deprecated)]
         let _config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
