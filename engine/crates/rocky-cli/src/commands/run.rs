@@ -21065,32 +21065,29 @@ async fn mark_append_unconfirmed(
     let Some(prior) = prior else {
         return err;
     };
-    match store_append_unconfirmed(state, target, prior).await {
-        Ok(()) => err,
-        Err(failure) => unstored_mark(target, &failure, err),
-    }
+    store_mark(target, flag_write(state, target, prior), err).await
 }
 
-/// Store `prior` again with `append_unconfirmed` set, on the blocking pool.
-async fn store_append_unconfirmed(
+/// The write that stores `prior` again with `append_unconfirmed` set.
+fn flag_write(
     state: &Arc<StateStore>,
     target: &TableRef,
     prior: &WatermarkState,
-) -> std::result::Result<(), String> {
+) -> impl FnOnce() -> std::result::Result<(), String> + Send + 'static {
     let flagged = WatermarkState {
         append_unconfirmed: true,
         ..prior.clone()
     };
     let store = Arc::clone(state);
     let key = target.state_key();
-    run_mark_write(move || {
+    move || {
         store
             .set_watermark(&key, &flagged)
             .map_err(|e| e.to_string())
-    })
-    .await
+    }
 }
 
+/// Run a mark's write on the blocking pool.
 async fn run_mark_write(
     write: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
 ) -> std::result::Result<(), String> {
@@ -21107,14 +21104,10 @@ async fn store_mark(
     write: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
     err: anyhow::Error,
 ) -> anyhow::Error {
-    match run_mark_write(write).await {
-        Ok(()) => err,
-        Err(failure) => unstored_mark(target, &failure, err),
-    }
-}
-
-/// `err`, with a note that the mark could not be stored.
-fn unstored_mark(target: &TableRef, failure: &str, err: anyhow::Error) -> anyhow::Error {
+    let failure = match run_mark_write(write).await {
+        Ok(()) => return err,
+        Err(e) => e,
+    };
     warn!(
         table = %target.full_name(),
         error = %failure,
@@ -22011,7 +22004,7 @@ async fn process_table(
             // while the backup is still there: a kill before the mark is
             // caught by `refuse_unrecorded_swap`, a kill after it by the mark.
             if uses_watermark && let Some(prior) = prior_state.as_ref() {
-                store_append_unconfirmed(state, &target_table, prior)
+                run_mark_write(flag_write(state, &target_table, prior))
                     .await
                     .map_err(|failure| {
                         anyhow::anyhow!("could not mark the watermark as unconfirmed: {failure}")
