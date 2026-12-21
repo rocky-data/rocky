@@ -480,7 +480,7 @@ jobs:
       # after the POC smoke tests so run-all-duckdb.sh runs as before.
       - name: Install uv (Python 3.12 for the hash-pinned locks)
         if: ${{ !cancelled() }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: dlt connector shim (real dlt, hash-pinned)
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}/examples/playground/pocs/07-adapters/10-dlt-connector-shim
