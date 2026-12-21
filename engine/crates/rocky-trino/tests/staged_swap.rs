@@ -365,7 +365,8 @@ async fn a_failed_backup_drop_succeeds_with_a_warning() {
 /// #3149: the text says to check the target before it prints the `DROP`.
 fn assert_target_checked_before_drop(text: &str) {
     let check = text.find(&format!("check that {} holds", fq("orders")));
-    let drop = text.find("DROP TABLE");
+    // The last one: a warehouse error quoted earlier may hold the words too.
+    let drop = text.rfind("DROP TABLE");
     assert!(check.is_some() && check < drop, "{text}");
 }
 
