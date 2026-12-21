@@ -62,6 +62,16 @@ loudly as `helm install`.
 {{- if and .Values.serve.ui.enabled (eq .Values.scheduling.mode "resident") (not .Values.existingSecret.webhookSecretKey) -}}
 {{- fail "\nrocky: serve.ui.enabled with scheduling.mode=resident needs\nexistingSecret.webhookSecretKey.\n\nThe UI is handed a read-only token. Without a separate webhook secret the\nscheduler's webhook route would be reachable with it." -}}
 {{- end -}}
+{{- if .Values.existingSecret.tokenFileKey -}}
+{{- if and (eq .Values.scheduling.mode "resident") (not .Values.existingSecret.webhookSecretKey) -}}
+{{- fail "\nrocky: existingSecret.tokenFileKey with scheduling.mode=resident needs\nexistingSecret.webhookSecretKey.\n\nWith a token file the server refuses to start the scheduler without a webhook\nsecret, with the UI on or off." -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if has .name (list "ROCKY_SERVE_TOKEN" "ROCKY_SERVE_TOKEN_SCOPE") -}}
+{{- fail (printf "\nrocky: extraEnv sets %s, and existingSecret.tokenFileKey is set.\n\nThe server refuses a shared token or a token scope beside a token file. Remove\nthe variable: each entry in the file has its own scope." .name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "rocky.guard.storage" -}}

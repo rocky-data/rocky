@@ -3,7 +3,7 @@ Rocky is installed as {{ include "rocky.fullname" . }}.
   image      {{ include "rocky.image" . }}
   volume     {{ include "rocky.claimName" . }} ({{ .Values.persistence.accessMode }}, class {{ .Values.persistence.storageClassName | default "<existing claim>" }})
   scheduler  {{ .Values.scheduling.mode }}
-  browser UI {{ if .Values.serve.ui.enabled }}on, token scope {{ .Values.serve.ui.tokenScope }}{{ else }}off{{ end }}
+  browser UI {{ if .Values.serve.ui.enabled }}on{{ if not .Values.existingSecret.tokenFileKey }}, token scope {{ .Values.serve.ui.tokenScope }}{{ end }}{{ else }}off{{ end }}
 
 {{ if not .Values.serve.ui.enabled -}}
 The UI is off: the API answers, the page does not. Set serve.ui.enabled=true
@@ -37,11 +37,21 @@ for the page; this chart's appVersion carries it.
      # http://localhost:8080/{{ if .Values.serve.ui.enabled }}ui/{{ end }}
 {{- end }}
 
+{{ if .Values.existingSecret.tokenFileKey -}}
+3. Named tokens come from the file in the Secret you named,
+   {{ .Values.existingSecret.name }}, under the key {{ .Values.existingSecret.tokenFileKey }}. The file holds
+   digests only: each person keeps their own secret. Every entry that is neither
+   revoked nor expired must be read-only, or the server refuses the file and the
+   pod does not start ("token entry 1 (...) has scope `full`" in its log). The
+   server reads it on each request, and a change to the Secret reaches the pod
+   when the kubelet syncs it, not at once.
+{{- else -}}
 3. The token is in the Secret you named, {{ .Values.existingSecret.name }}, under
    the key {{ .Values.existingSecret.tokenKey }}. This chart never printed it and
    never held it.
 
      kubectl get secret {{ .Values.existingSecret.name }} -o jsonpath='{.data.{{ .Values.existingSecret.tokenKey }}}' | base64 -d
+{{- end }}
 
 Three things to know before you rely on this:
 

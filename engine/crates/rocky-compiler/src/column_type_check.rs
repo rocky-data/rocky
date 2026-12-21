@@ -62,6 +62,8 @@ use sqlparser::ast::{
     Visitor,
 };
 
+use rocky_sql::with_names::{WithNames, WithRead};
+
 use crate::diagnostic::{Diagnostic, E069, E070, SourceSpan, W069, W070};
 use crate::duckdb_signatures::{self, ArgClass};
 use crate::function_check::{SeedFunctions, seed_name_key};
@@ -143,8 +145,9 @@ struct Rel {
     columns: Option<Columns>,
 }
 
-/// The CTEs in scope, by lower-cased name; `None` is opaque.
-type Ctes = HashMap<String, Option<Columns>>;
+/// The CTEs in scope, matched by DuckDB's rules (#3038); `None`
+/// is opaque.
+type Ctes = WithNames<Option<Columns>>;
 
 struct Sources<'a> {
     by_key: HashMap<String, (&'a [TypedColumn], Origin)>,
@@ -275,7 +278,12 @@ fn check_model(
         bound,
         out,
     };
-    check.query(query, &Ctes::new());
+    // The checks judge what DuckDB binds, and DuckDB reads the CTE whatever
+    // else the model runs on: its rule, not the target's.
+    check.query(
+        query,
+        &Ctes::new(crate::with_names::rules_of(OperandDialect::DuckDb)),
+    );
 }
 
 struct Check<'m, 'a> {
@@ -366,16 +374,13 @@ impl Check<'_, '_> {
             if with.recursive {
                 // A body that reads its own name reads the CTE, not a table.
                 for cte in &with.cte_tables {
-                    ctes.insert(cte.alias.name.value.to_lowercase(), None);
+                    ctes.insert(&cte.alias.name, None);
                 }
             }
             for cte in &with.cte_tables {
                 let columns = self.query(&cte.query, &ctes);
                 let known = !with.recursive && cte.alias.columns.is_empty();
-                ctes.insert(
-                    cte.alias.name.value.to_lowercase(),
-                    columns.filter(|_| known),
-                );
+                ctes.insert(&cte.alias.name, columns.filter(|_| known));
             }
         }
         self.body(&query.body, &ctes)
@@ -505,9 +510,17 @@ impl Check<'_, '_> {
                 && is_table_name(name) =>
             {
                 let parts = name_parts(name).unwrap_or_default();
-                let columns = match parts.as_slice() {
-                    [bare] if ctes.contains_key(bare) => ctes.get(bare).cloned().flatten(),
-                    _ => self.sources.columns(&parts),
+                let with_read = if parts.len() == 1 {
+                    ctes.get(&name.to_string())
+                } else {
+                    WithRead::NotACte
+                };
+                let columns = match with_read {
+                    WithRead::Cte(cte) => cte.clone(),
+                    // The warehouse, or a setting Rocky cannot read, decides
+                    // which one this reads: name neither.
+                    WithRead::Unsure => None,
+                    WithRead::NotACte => self.sources.columns(&parts),
                 };
                 Rel {
                     binding: binding(alias.as_ref()).or_else(|| parts.last().cloned()),

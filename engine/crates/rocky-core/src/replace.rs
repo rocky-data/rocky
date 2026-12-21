@@ -599,7 +599,7 @@ pub async fn recover_interrupted_swap(
 /// swap whose final rename was applied with its answer lost (#2889, #2919):
 /// the target holds the new table, but the run failed, so nothing it would
 /// record after the swap was recorded. A caller that appends from recorded
-/// state must tell the two apart before it appends.
+/// state must check that the append is safe before it appends.
 ///
 /// Returns `None` on a dialect that replaces atomically, when the target is
 /// missing, and when there is no backup. It never changes a table.

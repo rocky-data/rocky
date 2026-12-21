@@ -102,11 +102,26 @@ scheduling:
 #   kubectl create secret generic rocky-serve \
 #     --from-literal=token="$(openssl rand -hex 32)"
 #
+# Or give each person a named token of their own: put a token file in the
+# Secret and name its key in tokenFileKey (below).
+#
 # REQUIRED whenever the server binds a non-loopback host, which it always does
 # in a pod.
 existingSecret:
   name: ""
   tokenKey: token
+  # The key that holds a named-token file (`rocky serve --token-file`). Set it
+  # and the chart mounts that one key read-only and passes --token-file. It then
+  # sets no ROCKY_SERVE_TOKEN and no --token-scope: tokenKey and
+  # serve.ui.tokenScope are not read, because each entry has its own scope.
+  #
+  # The pod binds 0.0.0.0, so every entry that is neither revoked nor expired
+  # must be `scope = "read-only"`, or the server refuses the file. The chart
+  # does not pass --tls-terminated.
+  #
+  # Needs an engine image newer than 1.98.0. With scheduling.mode=resident it
+  # also needs webhookSecretKey, with the UI on or off.
+  tokenFileKey: ""
   # Only read when scheduling.mode is resident and serve.ui.enabled is true:
   # the webhook route must not be reachable with the read-only browser token.
   webhookSecretKey: ""
