@@ -278,6 +278,9 @@ pub struct SwapOutcome {
     pub recovered: Option<String>,
     /// Set when the swap succeeded but the backup could not be dropped.
     pub warning: Option<String>,
+    /// Set by [`StagedSwap::execute_keeping_backup`] when the old table is
+    /// still at the backup name, waiting for [`StagedSwap::drop_backup`].
+    backup_pending: bool,
 }
 
 fn format_ref(dialect: &dyn SqlDialect, table: &TableRef) -> Result<String, AdapterError> {
@@ -371,6 +374,23 @@ impl StagedSwap {
         &self,
         warehouse: &dyn WarehouseAdapter,
     ) -> Result<SwapOutcome, ReplaceError> {
+        let mut outcome = self.execute_keeping_backup(warehouse).await?;
+        self.drop_backup(warehouse, &mut outcome).await;
+        Ok(outcome)
+    }
+
+    /// [`Self::execute`] without its last step: the old table stays at the
+    /// backup name. A caller that must store something once the new table is
+    /// in does it here, while the backup still shows that a swap ran, and then
+    /// calls [`Self::drop_backup`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute`].
+    pub async fn execute_keeping_backup(
+        &self,
+        warehouse: &dyn WarehouseAdapter,
+    ) -> Result<SwapOutcome, ReplaceError> {
         let mut outcome = SwapOutcome::default();
         let mut target_exists = exists(warehouse, &self.names.target).await?;
         if exists(warehouse, &self.names.backup).await? {
@@ -456,6 +476,17 @@ impl StagedSwap {
             };
         }
 
+        outcome.backup_pending = true;
+        Ok(outcome)
+    }
+
+    /// Drop the old table [`Self::execute_keeping_backup`] left at the backup
+    /// name. A failure is a warning on `outcome`: the swap already succeeded.
+    /// It does nothing when that call renamed nothing.
+    pub async fn drop_backup(&self, warehouse: &dyn WarehouseAdapter, outcome: &mut SwapOutcome) {
+        if !std::mem::take(&mut outcome.backup_pending) {
+            return;
+        }
         if let Err(e) = warehouse.execute_statement(&self.drop_backup).await {
             let mut msg = String::new();
             let _ = write!(
@@ -467,7 +498,6 @@ impl StagedSwap {
             tracing::warn!(target = %self.target_sql, "{msg}");
             outcome.warning = Some(msg);
         }
-        Ok(outcome)
     }
 
     async fn restore_backup(

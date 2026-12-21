@@ -21065,22 +21065,36 @@ async fn mark_append_unconfirmed(
     let Some(prior) = prior else {
         return err;
     };
+    store_mark(target, flag_write(state, target, prior), err).await
+}
+
+/// The write that stores `prior` again with `append_unconfirmed` set.
+fn flag_write(
+    state: &Arc<StateStore>,
+    target: &TableRef,
+    prior: &WatermarkState,
+) -> impl FnOnce() -> std::result::Result<(), String> + Send + 'static {
     let flagged = WatermarkState {
         append_unconfirmed: true,
         ..prior.clone()
     };
     let store = Arc::clone(state);
     let key = target.state_key();
-    store_mark(
-        target,
-        move || {
-            store
-                .set_watermark(&key, &flagged)
-                .map_err(|e| e.to_string())
-        },
-        err,
-    )
-    .await
+    move || {
+        store
+            .set_watermark(&key, &flagged)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Run a mark's write on the blocking pool.
+async fn run_mark_write(
+    write: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
+) -> std::result::Result<(), String> {
+    match tokio::task::spawn_blocking(write).await {
+        Ok(result) => result,
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Run `write`, the store of the mark, and return `err`, with a note added if
@@ -21090,10 +21104,9 @@ async fn store_mark(
     write: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
     err: anyhow::Error,
 ) -> anyhow::Error {
-    let failure = match tokio::task::spawn_blocking(write).await {
-        Ok(Ok(())) => return err,
-        Ok(Err(e)) => e,
-        Err(e) => e.to_string(),
+    let failure = match run_mark_write(write).await {
+        Ok(()) => return err,
+        Err(e) => e,
     };
     warn!(
         table = %target.full_name(),
@@ -21967,7 +21980,7 @@ async fn process_table(
                 statements = ?swap.statements(),
                 "staged replace"
             );
-            let outcome = match swap.execute(warehouse).await {
+            let mut outcome = match swap.execute_keeping_backup(warehouse).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     // Only the plain `CREATE` of a missing target is marked
@@ -21986,6 +21999,21 @@ async fn process_table(
                     });
                 }
             };
+            // #3140: the new table is in, and it holds rows past the stored
+            // watermark until the end-of-run write. Mark the watermark now,
+            // while the backup is still there: a kill before the mark is
+            // caught by `refuse_unrecorded_swap`, a kill after it by the mark.
+            if uses_watermark && let Some(prior) = prior_state.as_ref() {
+                run_mark_write(flag_write(state, &target_table, prior))
+                    .await
+                    .map_err(|failure| {
+                        anyhow::anyhow!("could not mark the watermark as unconfirmed: {failure}")
+                            .context(CopyWriteApplied {
+                                table: target_table.full_name(),
+                            })
+                    })?;
+            }
+            swap.drop_backup(warehouse, &mut outcome).await;
             swap_notes.extend(outcome.recovered);
             swap_notes.extend(outcome.warning);
             outcome.stats
@@ -59002,6 +59030,155 @@ timestamp_column = "ts"
         ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
             self.inner.describe_table(table).await
         }
+    }
+
+    /// Passes through to [`LostRenameTrino`] and records whether the stored
+    /// watermark was marked when the swap dropped its backup.
+    #[cfg(feature = "duckdb")]
+    struct MarkAtDropTrino<'a> {
+        inner: LostRenameTrino<'a>,
+        state: &'a StateStore,
+        target: TableRef,
+        marked_at_drop: std::sync::Mutex<Option<bool>>,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for MarkAtDropTrino<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            if sql.starts_with("DROP TABLE") && sql.contains("events__rocky_old") {
+                let marked = self
+                    .state
+                    .get_watermark(&self.target.state_key())
+                    .unwrap()
+                    .unwrap()
+                    .append_unconfirmed;
+                *self.marked_at_drop.lock().unwrap() = Some(marked);
+            }
+            self.inner.execute_statement(sql).await
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            self.inner.execute_statement_with_stats(sql).await
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// #3140: a drift rebuild by staged swap puts rows past the stored
+    /// watermark in the target. A process killed before the end-of-run
+    /// watermark write leaves that watermark, and the next run appended the
+    /// rows again. The swap now marks it before it drops the backup. The
+    /// end-of-run write clears the mark, and the run after it appends.
+    ///
+    /// Fails before the fix: the second run sends an `INSERT`. Fails with the
+    /// mark stored after `drop_backup`: no mark at the drop.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_kill_after_a_staged_swap_does_not_append_twice() {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+        use std::sync::atomic::Ordering;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00'), \
+                (3, TIMESTAMP '2026-03-03 00:00:00')",
+            // `id` as text: a drift that forces the rebuild.
+            "CREATE TABLE tgt.events AS SELECT CAST(id AS VARCHAR) AS id, ts \
+             FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let recorded = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: recorded,
+                    updated_at: recorded,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+        let mut task = events_task();
+        task.source_catalog = "memory".into();
+        task.target_catalog = "memory".into();
+        let warehouse = MarkAtDropTrino {
+            inner: LostRenameTrino {
+                inner: &inner,
+                dialect: rocky_trino::dialect::TrinoDialect::new(),
+                inserts: std::sync::atomic::AtomicU32::new(0),
+                failed_once: std::sync::atomic::AtomicBool::new(true),
+            },
+            state: &state,
+            target: target.clone(),
+            marked_at_drop: std::sync::Mutex::new(None),
+        };
+
+        // The rebuild succeeds; its watermark is not written (the kill).
+        let TableOutcome::Materialized(rebuilt) =
+            process_table(&warehouse, &state, &pipeline, &task, false)
+                .await
+                .expect("the rebuild succeeds")
+        else {
+            panic!("the rebuild copies the table");
+        };
+        assert_eq!(*warehouse.marked_at_drop.lock().unwrap(), Some(true));
+        let next = process_table(&warehouse, &state, &pipeline, &task, false).await;
+        assert!(next.is_err_and(|e| e.is::<AppendUnconfirmed>()));
+        assert_eq!(warehouse.inner.inserts.load(Ordering::SeqCst), 0);
+
+        // The end-of-run write clears the mark, and the next run appends.
+        let watermark = rebuilt.deferred_watermark.expect("a watermark is queued");
+        state
+            .set_watermark(
+                &watermark.state_key,
+                &WatermarkState {
+                    last_value: watermark.timestamp,
+                    updated_at: watermark.timestamp,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .expect("a written watermark clears the refusal");
+        assert_eq!(warehouse.inner.inserts.load(Ordering::SeqCst), 1);
     }
 
     /// #2889: the plain `CREATE` of a missing target is the copy's write.
