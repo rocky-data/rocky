@@ -28,6 +28,29 @@ kubectl port-forward -n rocky svc/rocky 8080:8080
 # http://localhost:8080/login?t=<token>
 ```
 
+## Named tokens
+
+With one shared token, the server cannot tell two people apart. A [token file](/guides/embedding/#named-tokens) gives each person a token of their own. It needs an engine image newer than 1.98.0, so set `image.tag` if the chart's `appVersion` is older.
+
+Put the file in the Secret, and name its key:
+
+```bash
+kubectl create secret generic rocky-serve -n rocky \
+  --from-file=tokens.toml=./tokens.toml
+
+helm install rocky ./deploy/helm/rocky -n rocky \
+  --set existingSecret.name=rocky-serve \
+  --set existingSecret.tokenFileKey=tokens.toml \
+  --set persistence.storageClassName=<a block-backed class>
+```
+
+The chart mounts that one key at `/etc/rocky/tokens/tokens.toml` and passes `--token-file`. It sets no `ROCKY_SERVE_TOKEN` and no `--token-scope`, so `existingSecret.tokenKey` and `serve.ui.tokenScope` are not read.
+
+- **Every live entry must be `scope = "read-only"`.** The pod binds `0.0.0.0`, and the chart does not pass `--tls-terminated`. With a `full` entry the server refuses the file and the pod does not start.
+- **With `scheduling.mode=resident`, set `existingSecret.webhookSecretKey`,** with the UI on or off.
+- **Sign in through the form at `/login`.** A named token is not accepted in the `?t=` link.
+- **A revocation is not instant.** Change the Secret, and the server sees it when the kubelet syncs the volume, which can take a minute or more. The mount uses no `subPath`, which would never update.
+
 ## Put your project on the volume
 
 The chart does not deliver your project. `/data/rocky.toml` and `/data/models/` must exist. The state store (`/data/models/.rocky-state.redb`) and the scheduler's files (`/data/.rocky/`) live on the volume by construction.
@@ -80,6 +103,7 @@ Every refusal prints its reason.
 | `scheduling.mode` | two schedulers at once | It is one value: `resident`, `cron` or `disabled` |
 | `scheduling.cron.concurrencyPolicy` | anything but `Forbid` | A tick that starts while the last one runs is a second scheduler |
 | `existingSecret.name` | empty | The server binds `0.0.0.0` in a pod, and that requires a token |
+| `extraEnv` | `ROCKY_SERVE_TOKEN` or `ROCKY_SERVE_TOKEN_SCOPE` beside `existingSecret.tokenFileKey` | The server refuses a shared token or a scope beside a token file |
 | `ingress.host` | empty when the Ingress is on | The host is passed as `--allowed-host`; without it the page is reachable by a name the server refuses |
 
 ### The stop grace must cover the kill grace
