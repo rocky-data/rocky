@@ -94,10 +94,15 @@ fn catalogless_snowflake_advice(dialect: &str, target: &TableRef) -> Option<Stri
      <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
      If {table} was dropped, only a full_refresh copy rebuilds it. A full_refresh copy can store \
      the run time as the watermark: after the last one, run reconcile-watermark before the next \
-     incremental run"
+     incremental run{}",
+    way_out.as_deref().map(|advice| format!(". {advice}")).unwrap_or_default()
 )]
 struct AppendUnconfirmed {
     table: String,
+    /// [`catalogless_snowflake_advice`], where it applies. Part of the message,
+    /// not an error context: a context prints before the refusal, and alone in
+    /// a `{}` log line.
+    way_out: Option<String>,
 }
 
 /// How a failed replication copy is reported, and whether the auto-retry arm
@@ -21196,41 +21201,45 @@ async fn reconcile_prior_watermarks(
                     table.target.full_name()
                 );
             } else {
-                let watermark = match prior_appends {
+                let checked = match prior_appends {
                     PriorAppends::Rederive => {
-                        recovered_target_watermark(warehouse, state, &table).await?
+                        recovered_target_watermark(warehouse, state, &table).await
                     }
-                    PriorAppends::Refuse => {
-                        match unrecorded_append(warehouse, state, &table).await {
-                            Ok(watermark) => watermark,
-                            // This run does not append to the target, so a
-                            // failed check must not stop it. The plan stays
-                            // unconfirmed.
-                            Err(error) if !appendable => {
-                                warn!(
-                                    table = table.target.full_name().as_str(),
-                                    error = %format!("{error:#}"),
-                                    "could not check a table an unfinished run may have appended to"
-                                );
-                                unchecked = true;
-                                continue;
-                            }
-                            Err(error) => {
-                                let advice = catalogless_snowflake_advice(
-                                    warehouse.dialect().name(),
-                                    &table.target,
-                                )
+                    PriorAppends::Refuse => unrecorded_append(warehouse, state, &table).await,
+                };
+                let watermark = match checked {
+                    Ok(watermark) => watermark,
+                    // This run does not append to the target, so a failed
+                    // check must not stop it. The plan stays unconfirmed.
+                    // A dropped target with no catalog cannot be probed, so
+                    // stopping here would outlast a `catalog_template` change
+                    // (#3176).
+                    Err(error) if !appendable => {
+                        warn!(
+                            table = table.target.full_name().as_str(),
+                            error = %format!("{error:#}"),
+                            "could not check a table an unfinished run may have appended to"
+                        );
+                        unchecked = true;
+                        continue;
+                    }
+                    Err(error) if prior_appends == PriorAppends::Rederive => return Err(error),
+                    Err(error) => {
+                        let advice =
+                            catalogless_snowflake_advice(warehouse.dialect().name(), &table.target)
                                 .unwrap_or_else(|| REPEATED_FULL_REFRESH_ADVICE.to_string());
-                                return Err(error.context(format!(
-                                    "could not check {table}, which an unfinished run of \
-                                     pipeline '{pipeline}' may have appended to. Check it, or \
-                                     copy it once with `strategy = \"full_refresh\"`, which \
-                                     skips this check and rebuilds a dropped table; {advice}",
-                                    table = table.target.full_name(),
-                                    pipeline = scope.pipeline,
-                                )));
-                            }
-                        }
+                        // The unfinished run may belong to a renamed pipeline.
+                        let pipeline = progress
+                            .scope
+                            .as_ref()
+                            .map_or(scope.pipeline.as_str(), |old| old.pipeline.as_str());
+                        return Err(error.context(format!(
+                            "could not check {table}, which an unfinished run of \
+                             pipeline '{pipeline}' may have appended to. Check it, or \
+                             copy it once with `strategy = \"full_refresh\"`, which \
+                             skips this check and rebuilds a dropped table; {advice}",
+                            table = table.target.full_name(),
+                        )));
                     }
                 };
                 recovered.insert(key, (table, watermark));
@@ -21537,15 +21546,10 @@ async fn process_table(
     // Refuse before the prune check: a pruned table carries its prior
     // watermark forward as a fresh deferred write, which would clear the flag.
     if prior_state.as_ref().is_some_and(|wm| wm.append_unconfirmed) {
-        let refusal = anyhow::Error::new(AppendUnconfirmed {
+        return Err(anyhow::Error::new(AppendUnconfirmed {
             table: target_table.full_name(),
-        });
-        return Err(
-            match catalogless_snowflake_advice(dialect.name(), &target_table) {
-                Some(advice) => refusal.context(advice),
-                None => refusal,
-            },
-        );
+            way_out: catalogless_snowflake_advice(dialect.name(), &target_table),
+        }));
     }
     let prior_watermark = prior_state.as_ref().map(|watermark| watermark.last_value);
 
@@ -60307,6 +60311,7 @@ timestamp_column = "ts"
     fn a_refused_append_may_not_still_run_and_is_not_retried() {
         let error = anyhow::Error::new(AppendUnconfirmed {
             table: "tgt.events".into(),
+            way_out: None,
         });
         let class = classify_table_error(&error);
         assert!(!class.may_still_run);
@@ -64459,6 +64464,107 @@ timestamp_column = "ts"
         assert!(!confirmed);
     }
 
+    /// #3176: the failed check names the pipeline of the unfinished run.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failed_check_names_the_pipeline_of_the_unfinished_run() {
+        let (result, _, _) = reconcile_case(ReconcileCase {
+            column: "gone",
+            recorded: |scope| scope.pipeline = "before_rename".into(),
+            ..ReconcileCase::default()
+        })
+        .await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("pipeline 'before_rename'"), "{error}");
+    }
+
+    /// #3176: a failed check of a table this run does not append to does not
+    /// stop it, with or without watermark recovery. A failed check of a table
+    /// it appends to does.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failed_check_stops_only_a_run_that_appends_to_the_table() {
+        for prior_appends in [PriorAppends::Rederive, PriorAppends::Refuse] {
+            let failed = || ReconcileCase {
+                column: "gone",
+                prior_appends,
+                whole_plan: true,
+                ..ReconcileCase::default()
+            };
+            let (appends, _, _) = reconcile_case(failed()).await;
+            assert!(appends.is_err(), "{prior_appends:?}");
+            let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+                planned: false,
+                ..failed()
+            })
+            .await;
+            result.unwrap();
+            assert!(!watermark.append_unconfirmed, "{prior_appends:?}");
+            assert!(!confirmed, "{prior_appends:?}");
+        }
+    }
+
+    /// #3176: the run itself records the plan [`append_plan`] builds, so a
+    /// table it refuses is left out.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_run_leaves_a_refused_table_out_of_its_recorded_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_many_table_project(dir.path(), 1, Some(1)).await;
+        let raw = std::fs::read_to_string(&config).unwrap().replace(
+            "strategy = \"full_refresh\"",
+            "strategy = \"incremental\"\ntimestamp_column = \"ts\"",
+        );
+        std::fs::write(&config, raw).unwrap();
+        {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                &dir.path().join("warehouse.duckdb"),
+            )
+            .unwrap();
+            for sql in [
+                "ALTER TABLE raw__acme.t00 ADD COLUMN ts TIMESTAMP",
+                "UPDATE raw__acme.t00 SET ts = TIMESTAMP '2026-03-01 12:00:00'",
+            ] {
+                warehouse.execute_statement(sql).await.unwrap();
+            }
+        }
+        let state_path = dir.path().join("state.redb");
+        let recorded = |run_id: &str| {
+            StateStore::open(&state_path)
+                .unwrap()
+                .get_run_progress(run_id)
+                .unwrap()
+                .unwrap()
+                .watermark_recovery_tables
+                .unwrap_or_default()
+        };
+        for run_id in ["seed", "append"] {
+            checkpoint_ordering_run(&config, &state_path, run_id, false)
+                .await
+                .unwrap();
+        }
+        let plan = recorded("append");
+        assert_eq!(plan.len(), 1, "control: a run records what it appends to");
+        {
+            let state = StateStore::open(&state_path).unwrap();
+            let key = plan[0].target.state_key();
+            let stored = state.get_watermark(&key).unwrap().unwrap();
+            state
+                .set_watermark(
+                    &key,
+                    &WatermarkState {
+                        append_unconfirmed: true,
+                        ..stored
+                    },
+                )
+                .unwrap();
+        }
+        checkpoint_ordering_run(&config, &state_path, "refused", false)
+            .await
+            .unwrap_err();
+        assert!(recorded("refused").is_empty());
+    }
+
     /// #3159: a filtered run checks a planned table that it does not append
     /// to.
     #[cfg(feature = "duckdb")]
@@ -64755,6 +64861,17 @@ timestamp_column = "ts"
         };
         let advice = catalogless_snowflake_advice("snowflake", &target("")).unwrap();
         assert!(advice.contains("`catalog_template`"), "{advice}");
+        // #3176: a plain `{}` log line shows the refusal first, then the advice.
+        let refusal = anyhow::Error::new(AppendUnconfirmed {
+            table: "tgt.events".into(),
+            way_out: Some(advice.clone()),
+        })
+        .to_string();
+        assert!(
+            refusal.starts_with("an earlier copy of tgt.events"),
+            "{refusal}"
+        );
+        assert!(refusal.ends_with(&format!(". {advice}")), "{refusal}");
         assert!(catalogless_snowflake_advice("snowflake", &target("db")).is_none());
         assert!(catalogless_snowflake_advice("duckdb", &target("")).is_none());
     }
