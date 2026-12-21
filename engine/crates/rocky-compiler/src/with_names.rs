@@ -169,6 +169,8 @@ mod tests {
         assert_eq!(read(&duckdb, "\"a.b\"", "a.b"), NotACte);
         assert_eq!(read(&duckdb, "\"a\"\"b\"", "\"A\"\"B\""), Cte(()));
         assert_eq!(read(&duckdb, "`orders`", "`Orders`"), Cte(()));
+        // DuckDB reads `FROM 'orders'` as the name `orders`.
+        assert_eq!(read(&duckdb, "orders", "'orders'"), Cte(()));
     }
 
     /// The newest name that is not a clear miss decides. An unsure one ends

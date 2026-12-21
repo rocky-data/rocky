@@ -65,7 +65,7 @@ pub(crate) fn check_ambiguous_columns(
         return Vec::new();
     };
     let mut findings = Vec::new();
-    check_query(query, &Env::default(), relation_columns, &mut findings);
+    check_query(query, &Env::new(dialect), relation_columns, &mut findings);
 
     let mut seen = HashSet::new();
     findings
@@ -116,17 +116,16 @@ fn check_query(
     let mut env = outer.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let name = lower(&cte.alias.name);
             let columns = if cte.alias.columns.is_empty() {
                 query_output_names(&cte.query)
             } else {
                 Some(cte.alias.columns.iter().map(|c| lower(&c.name)).collect())
             };
             if with.recursive {
-                env.ctes.push((name.clone(), columns.clone()));
+                env.ctes.insert(&cte.alias.name, columns.clone());
             }
             check_query(&cte.query, &env, relation_columns, findings);
-            env.ctes.push((name, columns));
+            env.ctes.insert(&cte.alias.name, columns);
         }
     }
 
@@ -553,5 +552,57 @@ mod tests {
         let diagnostics =
             check("SELECT customer_id FROM customers c JOIN ltv l ON true WHERE customer_id > 1");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    /// #3038: a `FROM` name reads a `WITH` name as the target warehouse
+    /// matches them. `orders` and `ltv` both have `customer_id`; the CTE has
+    /// not, so E029 fires only when the read is the table.
+    #[test]
+    fn a_with_name_is_matched_by_the_target_warehouse() {
+        use crate::operand_check::OperandDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let duckdb = OperandDialect::parse_dialect_of("duckdb");
+        // Snowflake with the default setting: an unquoted name folds to
+        // upper case, a quoted one stays as written.
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        // The real Snowflake rules also allow `QUOTED_IDENTIFIERS_IGNORE_CASE`.
+        let snowflake_either = OperandDialect::parse_dialect_of("snowflake");
+        let fires = |with: &str, read: &str, dialect: ParseDialect| {
+            let sql = format!(
+                "WITH {with} AS (SELECT 1 AS x) \
+                 SELECT customer_id FROM {read} AS o JOIN ltv AS l ON true"
+            );
+            let lookup = |name: &str| match name.to_lowercase().as_str() {
+                "orders" => Some(vec!["customer_id".to_string()]),
+                "ltv" => Some(vec!["customer_id".to_string()]),
+                _ => None,
+            };
+            !check_ambiguous_columns("m", &sql, &lookup, dialect).is_empty()
+        };
+        // (WITH name, FROM name, DuckDB reads the table, Snowflake reads the table)
+        for (with, read, duck_table, snow_table) in [
+            ("\"Orders\"", "orders", false, true),
+            ("orders", "\"Orders\"", false, true),
+            ("orders", "\"ORDERS\"", false, false),
+            ("\"ORDERS\"", "orders", false, false),
+            ("orders", "orders", false, false),
+            ("\"orders\"", "orders", false, true),
+        ] {
+            assert_eq!(
+                fires(with, read, duckdb),
+                duck_table,
+                "DuckDB {with} / {read}"
+            );
+            assert_eq!(
+                fires(with, read, snowflake),
+                snow_table,
+                "Snowflake {with} / {read}"
+            );
+        }
+        // A read that depends on a setting names no relation.
+        assert!(!fires("\"Orders\"", "orders", snowflake_either));
     }
 }
