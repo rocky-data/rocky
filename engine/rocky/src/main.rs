@@ -2044,6 +2044,12 @@ enum Command {
         pipeline: Option<String>,
     },
 
+    /// Make named tokens for `rocky serve --token-file`
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+
     /// Start HTTP API server exposing the compiler's semantic graph
     Serve {
         /// Models directory (defaults to `models`)
@@ -3621,6 +3627,38 @@ enum StateAction {
     },
 }
 
+/// Subcommands under `rocky token`.
+#[derive(Subcommand)]
+enum TokenAction {
+    /// Make a 256-bit secret and the `[[token]]` entry for it.
+    ///
+    /// The secret goes to stderr, once, and Rocky stores it nowhere. The
+    /// entry goes to stdout and holds a digest, so `>>` to a file saves the
+    /// entry without the secret. A bad value is refused before anything
+    /// prints. Do not run this in CI: a CI log keeps the secret.
+    New {
+        /// This token's own id, such as `alice-laptop`. Never reuse one: this
+        /// command cannot see your file, so it cannot check.
+        #[arg(long)]
+        token_id: String,
+        /// The person who will hold the token, such as `alice`.
+        #[arg(long)]
+        name: String,
+        /// `human`, or `agent` for a token whose jobs follow the agent policy
+        /// rules and which cannot approve.
+        #[arg(long, value_enum)]
+        class: PolicyPrincipalArg,
+        /// What the token may do. `full` runs, applies and approves;
+        /// `read-only` only reads.
+        #[arg(long, value_parser = ["full", "read-only"])]
+        scope: String,
+        /// When the token stops working: an RFC 3339 time in the future, such
+        /// as `2027-06-30T00:00:00Z`, or `never`.
+        #[arg(long)]
+        expires: String,
+    },
+}
+
 /// Subcommands under `rocky state schedule`.
 #[derive(Subcommand)]
 enum ScheduleAction {
@@ -4046,6 +4084,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "Integrations and tooling",
         &[
             "serve",
+            "token",
             "lsp",
             "export-schemas",
             "export-openapi",
@@ -5868,6 +5907,34 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 tls_terminated,
             )
             .await
+        }
+        Command::Token {
+            action:
+                TokenAction::New {
+                    token_id,
+                    name,
+                    class,
+                    scope,
+                    expires,
+                },
+        } => {
+            if matches!(cli.output, Some(OutputFormat::Json | OutputFormat::Md)) {
+                anyhow::bail!(
+                    "rocky token new prints text only, so that its secret does not end up in a \
+                     document that gets logged. Drop --output"
+                );
+            }
+            rocky_cli::commands::run_token_new(
+                &rocky_cli::commands::NewToken {
+                    token_id,
+                    name,
+                    class: class.into(),
+                    scope: scope.parse()?,
+                    expires,
+                },
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }
         Command::Lsp { stdio: _ } => {
             rocky_cli::commands::run_lsp(cli.state_path.clone(), cli.state_namespace.clone()).await

@@ -4542,6 +4542,7 @@ dependencies = [
  "blake3",
  "chrono",
  "futures",
+ "getrandom 0.4.3",
  "indexmap",
  "libc",
  "notify",

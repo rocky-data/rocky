@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rocky_core::config::{PolicyPrincipal, PrincipalId};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -52,6 +52,9 @@ const SECRET_HEX_LEN: usize = 64;
 
 /// The only digest form an entry may carry.
 const DIGEST_PREFIX: &str = "sha256:";
+
+/// The `expires` value of a token with no end.
+const NEVER: &str = "never";
 
 /// The largest token file the server reads.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -282,16 +285,8 @@ impl TokenSet {
                     "digest must be `{DIGEST_PREFIX}` and 64 lowercase hex characters"
                 ))
             })?;
-            let expires = match raw.expires.as_str() {
-                "never" => None,
-                at => Some(
-                    DateTime::parse_from_rfc3339(at)
-                        .map_err(
-                            |_| bad("expires must be `never` or an RFC 3339 time".to_string()),
-                        )?
-                        .with_timezone(&Utc),
-                ),
-            };
+            let expires =
+                parse_expires(&raw.expires).map_err(|reason| bad(format!("expires {reason}")))?;
             if !ids.insert(token_id.clone()) {
                 return Err(bad(format!("token_id `{token_id}` is used twice")));
             }
@@ -367,6 +362,16 @@ fn cookie_value(key: &UiSessionKey, entry: &Entry) -> String {
     crate::ui_session::named_session_value(key, &entry.caller.token_id, &entry.digest)
 }
 
+/// `never` is `None`; anything else must be an RFC 3339 time.
+fn parse_expires(text: &str) -> Result<Option<DateTime<Utc>>, &'static str> {
+    if text == NEVER {
+        return Ok(None);
+    }
+    DateTime::parse_from_rfc3339(text)
+        .map(|at| Some(at.with_timezone(&Utc)))
+        .map_err(|_| "must be `never` or an RFC 3339 time")
+}
+
 fn parse_digest(text: &str) -> Option<[u8; 32]> {
     let hex = text.strip_prefix(DIGEST_PREFIX)?;
     if !is_lower_hex_64(hex) {
@@ -415,6 +420,122 @@ fn is_well_formed_secret(secret: &str) -> bool {
     secret
         .strip_prefix(SECRET_PREFIX)
         .is_some_and(is_lower_hex_64)
+}
+
+/// What a new token is for: the fields of its entry, as the operator gave them.
+#[derive(Debug, Clone)]
+pub struct NewToken {
+    /// This token's own id.
+    pub token_id: String,
+    /// The person.
+    pub name: String,
+    /// Whether the holder is a person or an agent.
+    pub class: PolicyPrincipal,
+    /// What the token may do.
+    pub scope: TokenScope,
+    /// `never`, or an RFC 3339 time.
+    pub expires: String,
+}
+
+/// A new secret and the file entry for it. It has no `Debug` and no
+/// `Serialize`, so the secret cannot reach a log or a record by accident.
+pub struct MintedToken {
+    /// The secret, for the token's owner. Nothing else holds it.
+    pub secret: String,
+    /// The `[[token]]` entry as TOML. It holds the digest, not the secret.
+    pub entry: String,
+}
+
+/// Why no token was made. No message carries the secret.
+#[derive(Debug, thiserror::Error)]
+pub enum MintError {
+    /// A field breaks a rule of the token file.
+    #[error("{field} {reason}")]
+    Field {
+        /// The field's name in the entry.
+        field: &'static str,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The operating system gave no random bits.
+    #[error("the operating system gave no random bits: {0}")]
+    Random(getrandom::Error),
+    /// The server's own reader refused the entry.
+    #[error("the new entry does not read back: {0}")]
+    Unreadable(TokenFileError),
+    /// The entry reads back, but the secret does not match it.
+    #[error("the new entry does not match its secret")]
+    Mismatch,
+}
+
+impl NewToken {
+    /// Make a 256-bit secret and the entry for it. Nothing is stored.
+    ///
+    /// Every field is checked first, by the rules the server applies to the
+    /// file. An `expires` that is not after `now` is refused too: the server
+    /// accepts one, but a new token that is already dead is a mistake.
+    ///
+    /// # Errors
+    ///
+    /// [`MintError`]: no token was made.
+    pub fn mint(&self, now: DateTime<Utc>) -> Result<MintedToken, MintError> {
+        let bad = |field: &'static str, reason: String| MintError::Field {
+            field,
+            reason: redact_hex(&reason),
+        };
+        let token_id = PrincipalId::try_from(self.token_id.clone())
+            .map_err(|e| bad("token_id:", e.to_string()))?;
+        let name =
+            PrincipalId::parse_asserted(&self.name).map_err(|e| bad("name:", e.to_string()))?;
+        let expires = match parse_expires(&self.expires).map_err(|e| bad("expires", e.into()))? {
+            None => NEVER.to_string(),
+            Some(at) if at <= now => {
+                return Err(bad("expires", "must be in the future".to_string()));
+            }
+            Some(at) => at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        };
+        let class = match self.class {
+            PolicyPrincipal::Human => "human",
+            PolicyPrincipal::Agent => "agent",
+        };
+        let scope = match self.scope {
+            TokenScope::Full => "full",
+            TokenScope::ReadOnly => "read-only",
+        };
+
+        let mut bits = [0u8; SECRET_HEX_LEN / 2];
+        getrandom::fill(&mut bits).map_err(MintError::Random)?;
+        let secret = format!("{SECRET_PREFIX}{}", lower_hex(&bits));
+        let digest = lower_hex(&Sha256::digest(secret.as_bytes()));
+        // Every value is checked or fixed above, so none needs escaping.
+        let entry = format!(
+            "[[token]]\n\
+             token_id = \"{token_id}\"\n\
+             name = \"{name}\"\n\
+             class = \"{class}\"\n\
+             scope = \"{scope}\"\n\
+             digest = \"{DIGEST_PREFIX}{digest}\"\n\
+             expires = \"{expires}\"\n\
+             revoked = false\n"
+        );
+
+        // The server's reader has the last word, before anyone sees either.
+        let read = TokenSet::parse(&entry, true, now).map_err(MintError::Unreadable)?;
+        let wanted = Caller {
+            name,
+            token_id: token_id.into(),
+            class: self.class,
+            scope: self.scope,
+        };
+        if !is_well_formed_secret(&secret) || read.by_secret(&secret, now) != Some(wanted) {
+            return Err(MintError::Mismatch);
+        }
+        Ok(MintedToken { secret, entry })
+    }
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The token file of one server: where it is, and what it may hold.
@@ -785,6 +906,95 @@ mod tests {
             digest_of("abc"),
             "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn new_token() -> NewToken {
+        NewToken {
+            token_id: "alice-laptop".to_string(),
+            name: "alice".to_string(),
+            class: PolicyPrincipal::Human,
+            scope: TokenScope::Full,
+            expires: "never".to_string(),
+        }
+    }
+
+    /// The secret opens the entry printed with it, and each field arrives.
+    #[test]
+    fn a_minted_secret_matches_its_entry() {
+        for (class, scope) in [
+            (PolicyPrincipal::Human, TokenScope::Full),
+            (PolicyPrincipal::Agent, TokenScope::ReadOnly),
+        ] {
+            let request = NewToken {
+                class,
+                scope,
+                ..new_token()
+            };
+            let minted = request.mint(Utc::now()).unwrap();
+            assert!(is_well_formed_secret(&minted.secret));
+            assert!(!minted.entry.contains(&minted.secret[SECRET_PREFIX.len()..]));
+            assert!(minted.entry.contains(&digest_of(&minted.secret)));
+            let caller = parse(&minted.entry)
+                .unwrap()
+                .by_secret(&minted.secret, Utc::now())
+                .unwrap();
+            assert_eq!(caller.name.as_str(), "alice");
+            assert_eq!(caller.token_id, "alice-laptop");
+            assert_eq!((caller.class, caller.scope), (class, scope));
+        }
+    }
+
+    #[test]
+    fn two_minted_secrets_differ() {
+        let mint = || new_token().mint(Utc::now()).unwrap().secret;
+        assert_ne!(mint(), mint());
+    }
+
+    /// A time with an offset is written in UTC and means the same instant.
+    #[test]
+    fn a_minted_expiry_is_written_in_utc() {
+        let now: DateTime<Utc> = "2026-12-31T00:00:00Z".parse().unwrap();
+        let request = NewToken {
+            expires: "2027-01-01T02:00:00+02:00".to_string(),
+            ..new_token()
+        };
+        let entry = request.mint(now).unwrap().entry;
+        assert!(
+            entry.contains("expires = \"2027-01-01T00:00:00Z\""),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn a_bad_field_makes_no_token() {
+        let now: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
+        let digest = "a".repeat(64);
+        type Spoil<'a> = Box<dyn Fn(&mut NewToken) + 'a>;
+        let cases: Vec<(&str, Spoil)> = vec![
+            ("name", Box::new(|t| t.name = "Alice".into())),
+            ("name", Box::new(|t| t.name = String::new())),
+            ("name", Box::new(|t| t.name = "unnamed".into())),
+            ("name", Box::new(|t| t.name = "mcp-worker".into())),
+            ("name", Box::new(|t| t.name = "a\"\nrevoked = true".into())),
+            ("name", Box::new(|t| t.name = digest.clone())),
+            ("token_id", Box::new(|t| t.token_id = "a b".into())),
+            ("expires", Box::new(|t| t.expires = "tomorrow".into())),
+            ("expires", Box::new(|t| t.expires = "2027-06-30".into())),
+            (
+                "expires",
+                Box::new(|t| t.expires = "2027-01-01T00:00:00Z".into()),
+            ),
+        ];
+        for (field, spoil) in cases {
+            let mut request = new_token();
+            spoil(&mut request);
+            let error = request.mint(now).map(|_| ()).expect_err("refused");
+            assert!(
+                matches!(&error, MintError::Field { .. }) && error.to_string().starts_with(field),
+                "{request:?}: {error}"
+            );
+            assert!(!error.to_string().contains(&digest), "{error}");
+        }
     }
 
     #[test]

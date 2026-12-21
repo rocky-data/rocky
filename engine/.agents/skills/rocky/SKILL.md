@@ -47,6 +47,7 @@ Concise cheat sheet for the `rocky` binary. For full detail:
 | `rocky lsp` | Language Server Protocol server over stdio (for the VS Code extension) |
 | `rocky mcp` | Model Context Protocol server over stdio (for AI agents) |
 | `rocky serve` | HTTP API mode |
+| `rocky token new` | Make a named token for `rocky serve --token-file` (secret to stderr, entry to stdout) |
 | `rocky export-schemas <dir>` | Export JSON schemas for all `*Output` types (used by `just codegen`) |
 
 ## Flags worth remembering
