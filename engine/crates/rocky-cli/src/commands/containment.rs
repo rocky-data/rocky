@@ -462,6 +462,7 @@ pub(crate) struct ContainmentDecision {
 /// Execution layers over the augmented containment graph, plus any models that
 /// couldn't be ordered because a declared or qualified edge formed a cycle, and
 /// the bare-read edges dropped from the ordering to avoid a cycle.
+#[derive(Debug)]
 pub(crate) struct LayerPlan {
     /// Topological execution layers (longest-path) over ref ∪ physical ∪ bare
     /// edges, minus the dropped bare edges below. A reader is strictly later
