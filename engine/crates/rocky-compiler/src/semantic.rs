@@ -238,17 +238,19 @@ impl ModelSchema {
     pub(crate) fn bound_model(&self, name: &str) -> Option<&str> {
         match self.reads.as_ref()?.get(&fold_identifier(name))? {
             ReadTarget::Model(model) => Some(model),
-            ReadTarget::Table | ReadTarget::Local => None,
+            ReadTarget::Table | ReadTarget::OwnTable | ReadTarget::Local => None,
         }
     }
 
     /// Whether the bare read spelled `name` is listed as a table no model is
-    /// bound to.
+    /// bound to, the reader's own table included.
     pub(crate) fn reads_table(&self, name: &str) -> bool {
-        self.reads
-            .as_ref()
-            .and_then(|reads| reads.get(&fold_identifier(name)))
-            == Some(&ReadTarget::Table)
+        matches!(
+            self.reads
+                .as_ref()
+                .and_then(|reads| reads.get(&fold_identifier(name))),
+            Some(ReadTarget::Table | ReadTarget::OwnTable)
+        )
     }
 
     /// Whether some read of this model reaches the project model `model`
@@ -848,11 +850,12 @@ pub fn build_semantic_graph(
                 .collect(),
         }
     });
-    // Whether a bare `read` bound to model `bound` reaches a source table
-    // instead: `bound` writes another schema, and Rocky knows a table of
-    // that name in the default one (#3059). With no such table the binding
-    // decides as before, so `rocky test` and `rocky ci`, which run models by
-    // name, keep their lineage.
+    // Whether a bare `read` bound to model `bound`, or spelled like the table
+    // the reader `bound` writes, reaches a source table instead: `bound`
+    // writes another schema, and Rocky knows a table of that name in the
+    // default one (#3059). With no such table the binding decides as before,
+    // so `rocky test` and `rocky ci`, which run models by name, keep their
+    // lineage.
     let reads_source_instead = |bound: &str, read: &str| {
         default_schema.as_ref().is_some_and(|d| {
             !d.writers.contains(bound)
@@ -907,7 +910,9 @@ pub fn build_semantic_graph(
                         ReadTarget::Model(m)
                     }
                     // An ephemeral model writes no table, so it has none
-                    // of its own.
+                    // of its own. A model that writes another schema than
+                    // the one bare names are read from does not read its
+                    // own table when a source table of that name is known.
                     crate::resolve::BareBinding::External
                         if rocky_core::physical_edges::fold_identifier(name)
                             == rocky_core::physical_edges::fold_identifier(
@@ -916,7 +921,8 @@ pub fn build_semantic_graph(
                             && !matches!(
                                 model.config.strategy,
                                 rocky_core::models::StrategyConfig::Ephemeral
-                            ) =>
+                            )
+                            && !reads_source_instead(&model.config.name, name) =>
                     {
                         ReadTarget::OwnTable
                     }
@@ -1590,6 +1596,44 @@ mod tests {
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         assert_eq!(graph.read_model("orders", "orders"), None);
         assert_eq!(graph.joinable_source_name("orders", "orders"), None);
+    }
+
+    /// #3061: an ephemeral model writes no table, so a read of its own name
+    /// reaches another table.
+    #[test]
+    fn an_ephemeral_model_has_no_own_table() {
+        let mut models = vec![make_model("counter", "SELECT n FROM counter")];
+        models[0].config.strategy = StrategyConfig::Ephemeral;
+        let project = Project::from_models(models).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        assert_eq!(graph.joinable_source_name("counter", "counter"), None);
+    }
+
+    /// #3061, #3059: bare names are read from `main`. A model that writes
+    /// `silver.counter` reads the source table `main.counter` when Rocky
+    /// knows one, so its edge is left out. With no such table, or when the
+    /// model writes `main`, the read is its own table and the edge stays.
+    #[test]
+    fn an_own_name_read_of_a_known_default_schema_table_is_not_the_own_table() {
+        let joined = |schema: &str, source: Option<&str>| {
+            let mut models = vec![make_model("counter", "SELECT n + 1 AS n FROM counter")];
+            models[0].config.target.schema = schema.to_string();
+            let mut project = Project::from_models(models).unwrap();
+            project.target_dialects.set_default_schema("main");
+            let sources: HashMap<String, Vec<ColumnInfo>> = source
+                .map(|key| (key.to_string(), Vec::new()))
+                .into_iter()
+                .collect();
+            let graph = build_semantic_graph(&project, &sources).unwrap();
+            graph
+                .joinable_source_name("counter", "counter")
+                .map(str::to_string)
+        };
+        let own = Some("counter".to_string());
+        assert_eq!(joined("silver", Some("main.counter")), None);
+        assert_eq!(joined("silver", Some("silver.counter")), own);
+        assert_eq!(joined("silver", None), own);
+        assert_eq!(joined("main", Some("main.counter")), own);
     }
 
     /// #3061: two spellings of one name fold to one binding. The one that
