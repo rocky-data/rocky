@@ -72,9 +72,9 @@ struct MissingTimestampColumn {
      could be added twice. Check that {table} holds every source row up to its maximum: rows \
      missing below it are never copied again. Then run rocky state reconcile-watermark --pipeline \
      <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
-     If {table} was dropped, only a full_refresh copy rebuilds it. A full_refresh copy stores \
-     the run time as the watermark: after you set the strategy back, run reconcile-watermark again \
-     before the next run"
+     If {table} was dropped, only a full_refresh copy rebuilds it. A full_refresh copy can store \
+     the run time as the watermark: after the last one, run reconcile-watermark before the next \
+     incremental run"
 )]
 struct AppendUnconfirmed {
     table: String,
