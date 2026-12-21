@@ -103,7 +103,8 @@
           "description": "A Secret you created. This chart never creates one and accepts no secret value, so nothing secret reaches helm template output or the release state."
         },
         "tokenKey": { "type": "string", "minLength": 1 },
-        "webhookSecretKey": { "type": "string" }
+        "webhookSecretKey": { "type": "string" },
+        "tokenFileKey": { "type": "string" }
       }
     },
     "service": {

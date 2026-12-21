@@ -48,8 +48,14 @@ The serve arguments, defined once so the Deployment and the guide cannot drift.
 - 0.0.0.0
 {{- if .Values.serve.ui.enabled }}
 - --ui
+{{- if not .Values.existingSecret.tokenFileKey }}
 - --token-scope
 - {{ .Values.serve.ui.tokenScope | quote }}
+{{- end }}
+{{- end }}
+{{- if .Values.existingSecret.tokenFileKey }}
+- --token-file
+- /etc/rocky/tokens/tokens.toml
 {{- end }}
 {{- if eq .Values.scheduling.mode "resident" }}
 - --scheduler
