@@ -5055,18 +5055,24 @@ fn recovery_endpoint_matches(
     old == new
 }
 
-/// Two Snowflake endpoints that differ only in whether `database` is set.
+/// Two Snowflake endpoints that differ only in the adapter `database`, with at
+/// least one side naming none. A blank value names none.
 ///
 /// Adding or removing the adapter `database` must not hide an unconfirmed
 /// append plan (#3159). The caller cannot know whether the session default
-/// named the same database, so it must only check the targets, never take
-/// their `MAX` as a watermark.
+/// named the same database, so for a target with no catalog it must check the
+/// target, and not take its `MAX` as a watermark.
 fn differs_only_by_database_pin(
     recorded: &crate::config::EndpointIdentity,
     current: &crate::config::EndpointIdentity,
 ) -> bool {
-    recorded.locators.contains_key("database") != current.locators.contains_key("database")
-        && recovery_endpoint_matches(recorded, current, true)
+    let pinned = |endpoint: &crate::config::EndpointIdentity| {
+        endpoint
+            .locators
+            .get("database")
+            .is_some_and(|database| !database.trim().is_empty())
+    };
+    !(pinned(recorded) && pinned(current)) && recovery_endpoint_matches(recorded, current, true)
 }
 
 fn watermarks_unconfirmed(confirmed: &bool) -> bool {
