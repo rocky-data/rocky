@@ -172,9 +172,10 @@ struct UnrecordedSwap {
 /// - Above the stored watermark: the final rename was applied with its
 ///   answer lost. The run failed, so the rebuilt table's watermark was never
 ///   recorded. Refused with [`UnrecordedSwap`].
-/// - At or below it: the swap succeeded and only the drop of the backup
-///   failed. That run recorded the target `MAX` as the watermark, so the
-///   append is safe. A warning names the backup.
+/// - At or below it: no row is newer than the watermark, so the append adds
+///   none twice. Most likely the swap succeeded and only the drop of the
+///   backup failed, but this check does not prove that the target holds every
+///   row the backup holds. The warning says to check before the drop.
 /// - No `MAX` (an empty target, or an all-NULL timestamp column): the copy
 ///   goes on too, but the warning says the backup may hold the only copy of
 ///   the older rows (#3144).
@@ -59447,7 +59448,8 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_backup_left_by_a_failed_drop_does_not_block_the_next_copy() {
-        next_copy_beside_a_leftover_backup("id = 1", &["1", "2"]).await;
+        // Any `Some` picks the same text: the target has a `MAX`.
+        next_copy_beside_a_leftover_backup("id = 1", &["1", "2"], Some(Utc::now())).await;
     }
 
     /// #3118: an empty target has no `MAX`, so it holds no row newer than the
@@ -59457,7 +59459,7 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_backup_beside_an_empty_target_does_not_block_the_next_copy() {
-        next_copy_beside_a_leftover_backup("false", &["2"]).await;
+        next_copy_beside_a_leftover_backup("false", &["2"], None).await;
     }
 
     /// #3144: with no `MAX`, the old table may hold the only copy of the older
@@ -59482,7 +59484,11 @@ timestamp_column = "ts"
     /// matching `target_rows`, with `events__rocky_old` beside it. The copy
     /// must append once and leave `want` in the target.
     #[cfg(feature = "duckdb")]
-    async fn next_copy_beside_a_leftover_backup(target_rows: &str, want: &[&str]) {
+    async fn next_copy_beside_a_leftover_backup(
+        target_rows: &str,
+        want: &[&str],
+        warns: Option<chrono::DateTime<Utc>>,
+    ) {
         use chrono::TimeZone;
         use rocky_core::traits::WarehouseAdapter;
         use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
@@ -59556,9 +59562,34 @@ timestamp_column = "ts"
             failed_once: std::sync::atomic::AtomicBool::new(true),
         };
 
-        process_table(&warehouse, &state, &pipeline, &task, false)
-            .await
-            .expect("a recorded watermark makes the append safe");
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Capture::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            process_table(&warehouse, &state, &pipeline, &task, false)
+                .await
+                .expect("a recorded watermark makes the append safe");
+        }
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains(super::leftover_backup_warning(warns)),
+            "the run must pick the warning for this target: {logged}"
+        );
         assert_eq!(
             warehouse.inserts.load(std::sync::atomic::Ordering::SeqCst),
             1
