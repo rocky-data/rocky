@@ -69,6 +69,11 @@ const REPEATED_FULL_REFRESH_ADVICE: &str = "if you copy a table with full_refres
      once, run rocky state reconcile-watermark --pipeline <name> after the last copy, before \
      the next incremental run";
 
+/// A `full_refresh` copy does not confirm an unfinished run while another of
+/// its tables cannot be checked, so the same refusal returns (#3176).
+const UNCHECKED_SIBLING_ADVICE: &str = "if this error returns after that copy, the same \
+     unfinished run names a table Rocky could not check; a warning of that copy run names it";
+
 /// What to do instead of `rocky state reconcile-watermark` on a Snowflake target
 /// with no catalog. That command refuses such a target (#3159).
 fn catalogless_snowflake_advice(dialect: &str, target: &TableRef) -> Option<String> {
@@ -20926,7 +20931,8 @@ async fn unrecorded_append(
 
 /// Reconcile a possibly committed INSERT before another append or prune.
 /// Missing state retains the bootstrap replacement path. A proven missing
-/// target clears its old watermark; all other query errors stop the replay.
+/// target clears its old watermark; all other query errors are returned, and
+/// the caller decides whether they stop the run.
 async fn recovered_target_watermark(
     warehouse: &dyn WarehouseAdapter,
     state: &StateStore,
@@ -21173,7 +21179,8 @@ async fn reconcile_prior_watermarks(
                         .as_ref()
                         .is_some_and(|old| old.source == scope.source),
                     "cannot recover run '{}': its source contract differs from this invocation; \
-                     run full_refresh for {} without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
+                     run full_refresh for {} without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     {UNCHECKED_SIBLING_ADVICE}",
                     progress.run_id,
                     table.target.full_name()
                 );
@@ -21182,7 +21189,8 @@ async fn reconcile_prior_watermarks(
                         && current_table.source == table.source,
                     "cannot recover run '{}': source or watermark column for {} changed \
                      (original source {}, column '{}'; current source {}, column '{}'); \
-                     use full_refresh without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
+                     use full_refresh without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     {UNCHECKED_SIBLING_ADVICE}",
                     progress.run_id,
                     table.target.full_name(),
                     table.source.full_name(),
@@ -21197,7 +21205,8 @@ async fn reconcile_prior_watermarks(
                         || previous.timestamp_column == table.timestamp_column
                             && previous.source == table.source,
                     "conflicting recovery source/timestamp contracts for {}; use full_refresh \
-                     without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}",
+                     without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     {UNCHECKED_SIBLING_ADVICE}",
                     table.target.full_name()
                 );
             } else {
@@ -21217,8 +21226,15 @@ async fn reconcile_prior_watermarks(
                     Err(error) if !appendable => {
                         warn!(
                             table = table.target.full_name().as_str(),
+                            run_id = progress.run_id.as_str(),
+                            pipeline = progress
+                                .scope
+                                .as_ref()
+                                .map_or(scope.pipeline.as_str(), |old| old.pipeline.as_str()),
                             error = %format!("{error:#}"),
-                            "could not check a table an unfinished run may have appended to"
+                            "could not check a table an unfinished run may have appended to; \
+                             that run stays unconfirmed until a later check succeeds, or a \
+                             full_refresh copy replaces the table under this name"
                         );
                         unchecked = true;
                         continue;
@@ -62077,6 +62093,7 @@ timestamp_column = "ts"
                 .rows[0][0],
             "2"
         );
+        assert!(format!("{error:#}").contains(UNCHECKED_SIBLING_ADVICE));
     }
 
     #[cfg(feature = "duckdb")]
