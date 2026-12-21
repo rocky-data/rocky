@@ -15591,7 +15591,7 @@ async fn execute_models_phase(
             // included (#2737); otherwise the model fails closed
             // (`reads_complete = false`), so it is withheld once a failure has
             // occurred.
-            let (reads, reads_complete): (Vec<String>, bool) =
+            let (reads, unsure_reads, reads_complete): (Vec<String>, Vec<String>, bool) =
                 match rocky_sql::lineage_complete::containment_read_set(
                     &model.sql,
                     compile_result
@@ -15599,24 +15599,26 @@ async fn execute_models_phase(
                         .target_dialects
                         .parse_dialect(&model.config.name),
                 ) {
-                    Some(reads) => (
-                        reads
-                            .into_iter()
-                            .filter(|read| {
-                                !externalized.is_some_and(|externalized| {
-                                    let resolution = producers.resolve(read);
-                                    let models = resolution.candidates();
-                                    !resolution.is_ambiguous()
-                                        && !models.is_empty()
-                                        && models.into_iter().all(|m| externalized.contains(m))
-                                })
+                    Some(reads) => {
+                        let in_run = |read: &String| {
+                            !externalized.is_some_and(|externalized| {
+                                let resolution = producers.resolve(read);
+                                let models = resolution.candidates();
+                                !resolution.is_ambiguous()
+                                    && !models.is_empty()
+                                    && models.into_iter().all(|m| externalized.contains(m))
                             })
-                            .collect(),
-                        true,
-                    ),
-                    None => (Vec::new(), false),
+                        };
+                        (
+                            reads.tables.into_iter().filter(&in_run).collect(),
+                            reads.unsure.into_iter().filter(&in_run).collect(),
+                            true,
+                        )
+                    }
+                    None => (Vec::new(), Vec::new(), false),
                 };
             containment.add_model(name, ref_deps, &reads, reads_complete, &producers);
+            containment.add_unsure_reads(name, &unsure_reads, &producers);
         }
         // A compile-blocked model is excluded from the layer loop before
         // `evaluate` runs, so it is never poisoned there. Seed it here, so a
@@ -15650,24 +15652,30 @@ async fn execute_models_phase(
         // Render with the derivation's own warning text. On a non-shadow run
         // `augment_physical_read_edges` may already have reported the same
         // pair (a mutual pair in either order), so it is not reported twice.
-        let render = |skipped: &[(String, String)], mutual: &[(String, String)]| {
-            rocky_core::physical_edges::derivation_warnings(
-                &rocky_core::physical_edges::DerivedPhysicalEdges {
-                    skipped_cycle_edges: skipped.to_vec(),
-                    ambiguous_bare_pairs: mutual.to_vec(),
-                    ..Default::default()
-                },
-            )
-        };
+        use rocky_core::physical_edges::{DerivedPhysicalEdges, derivation_warnings};
         let mut new_warnings: Vec<String> = Vec::new();
         for edge in &plan.skipped_bare_edges {
-            new_warnings.extend(render(std::slice::from_ref(edge), &[]));
+            new_warnings.extend(derivation_warnings(&DerivedPhysicalEdges {
+                skipped_cycle_edges: vec![edge.clone()],
+                ..Default::default()
+            }));
         }
-        for (a, b) in &plan.mutual_bare_pairs {
-            if mutual_pair_already_reported(a, b, &output.scheduling_warnings) {
+        let mutual = plan
+            .mutual_bare_pairs
+            .iter()
+            .map(|pair| (pair, false))
+            .chain(plan.mutual_unsure_pairs.iter().map(|pair| (pair, true)));
+        for (pair, unsure) in mutual {
+            if mutual_pair_already_reported(&pair.0, &pair.1, &output.scheduling_warnings) {
                 continue;
             }
-            new_warnings.extend(render(&[], &[(a.clone(), b.clone())]));
+            let mut derived = DerivedPhysicalEdges::default();
+            if unsure {
+                derived.ambiguous_unsure_pairs.push(pair.clone());
+            } else {
+                derived.ambiguous_bare_pairs.push(pair.clone());
+            }
+            new_warnings.extend(derivation_warnings(&derived));
         }
         new_warnings.retain(|w| !output.scheduling_warnings.contains(w));
         // Logged as well, so a text-mode run shows the dropped edge.
@@ -46194,6 +46202,89 @@ auto_create_schemas = true
                 .iter()
                 .any(|m| m.asset_key.last().map(String::as_str) == Some("z_rollup")),
             "the withheld model must not materialize"
+        );
+    }
+
+    /// #3038: a branch run skips the physical-read derivation, so only the
+    /// containment ledger sees a read that may be a `WITH` name. It withholds
+    /// the reader when the producer of that table fails.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unsure_read_is_withheld_on_a_branch_run() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        write_model_with_target(
+            &models_dir,
+            "orders",
+            "SELECT * FROM main.missing_source",
+            "main",
+            "orders",
+        );
+        // Snowflake may read `orders` as the table: `"Orders"` is another name
+        // unless a session setting says otherwise. DuckDB reads the CTE.
+        write_model_with_target(
+            &models_dir,
+            "rollup",
+            "WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders",
+            "main",
+            "rollup",
+        );
+        let adapter =
+            DuckDbWarehouseAdapter::open(&dir.path().join("t.duckdb")).expect("open duckdb");
+        let mut output = RunOutput::new(String::new(), 0, 1);
+        let branch = rocky_core::shadow::ShadowConfig {
+            schema_override: Some("branch_x".to_string()),
+            branch: Some("x".to_string()),
+            ..Default::default()
+        };
+        let result = super::execute_models(
+            &models_dir,
+            None,
+            &adapter as &dyn rocky_core::traits::WarehouseAdapter,
+            None,
+            &PartitionRunOptions::default(),
+            "test-run",
+            None,
+            None,
+            &mut output,
+            None,
+            None,
+            &rocky_core::config::SchemaCacheConfig::default(),
+            true,
+            Some(&branch),
+            &DeferOptions {
+                target_dialects: Some(TargetDialects::uniform(
+                    Some(OperandDialect::Snowflake).into(),
+                )),
+                ..Default::default()
+            },
+            super::SkipGateConfig::off(),
+            false,
+            false,
+            &rocky_core::run_vars::RunVars::new(),
+            rocky_core::config::ResilienceConfig {
+                contain_failures: true,
+                ..Default::default()
+            },
+            false,
+            true,
+            None,
+            None,
+            false,
+            false,
+        )
+        .await;
+
+        result.expect("the run completes");
+        assert!(
+            output.contained.iter().any(|c| c.model == "rollup"),
+            "got contained = {:?}, errors = {:?}",
+            output.contained,
+            output.errors
         );
     }
 

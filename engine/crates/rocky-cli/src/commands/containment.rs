@@ -51,6 +51,9 @@
 //!
 //! # Cycle policy
 //!
+//! A read that may be a table or a `WITH` name, depending on the warehouse,
+//! is ordered like a bare read, one tier below it (#2696, #3038).
+//!
 //! A cycle through declared (`depends_on`) or qualified-name edges cannot be
 //! ordered, so it is contained (fail closed, a `<cycle>` run error). A
 //! **bare-name** read edge is a search-path guess: when it would close a cycle
@@ -365,7 +368,7 @@ impl ProducerIndex {
 /// `"…"` (DuckDB / Snowflake / Postgres), backtick `` `…` `` (BigQuery /
 /// Databricks), bracket `[…]` (T-SQL). Inside a quoted segment a `.` is a
 /// literal, not a separator; a doubled closing quote (`""`, ` `` `) is an
-/// escaped quote character.
+/// escaped quote character, as is `]]` inside brackets.
 ///
 /// Returns `None` — so the caller **fails closed** — on any identity that can't
 /// be unambiguously slotted into the `schema.table` index: unbalanced quotes, an
@@ -386,10 +389,9 @@ fn canonicalize_identifier(read: &str) -> Option<Vec<String>> {
                         // Unbalanced quote — cannot canonicalize.
                         None => return None,
                         Some(c) if c == close => {
-                            // A doubled closing quote (`""` / ` `` `) is an
-                            // escaped literal, not the end of the segment.
-                            // Brackets have no doubling convention.
-                            if close != ']' && chars.peek() == Some(&close) {
+                            // A doubled closing quote (`""`, ` `` `, `]]`) is
+                            // an escaped literal, not the end of the segment.
+                            if chars.peek() == Some(&close) {
                                 chars.next();
                                 cur.push(close);
                             } else {
@@ -428,6 +430,10 @@ pub(crate) struct ContainmentLedger {
     /// `upstreams`. [`Self::augmented_layers`] may drop these from the
     /// ordering when they close a cycle; the closure keeps them.
     bare_upstreams: HashMap<String, BTreeSet<String>>,
+    /// `model name → the upstreams it reaches ONLY by a read that may be a
+    /// `WITH` name` (#2696). A subset of `upstreams`, disjoint from
+    /// `bare_upstreams`. These are the weakest guesses, ordered last.
+    unsure_upstreams: HashMap<String, BTreeSet<String>>,
     /// Models whose read set could not be proven complete / unambiguous — they
     /// fail closed once any failure has occurred.
     uncertain: HashSet<String>,
@@ -465,13 +471,17 @@ pub(crate) struct LayerPlan {
     /// They can't be safely ordered, so the caller contains them (fail
     /// closed). Empty in the common acyclic case.
     pub cyclic: Vec<String>,
-    /// `(reader, producer)` bare-read or `catalog.table` edges skipped because
-    /// each would close a cycle over the edges already placed. Sorted. The reader is still
+    /// `(reader, producer)` bare-read, `catalog.table` or unsure-read edges
+    /// skipped because each would close a cycle over the edges already placed. Sorted. The reader is still
     /// withheld when the producer is poisoned before it runs.
     pub skipped_bare_edges: Vec<(String, String)>,
     /// `(a, b)` pairs, `a < b`, where each model bare-reads the other's table.
     /// Both directions are dropped from the ordering. Sorted.
     pub mutual_bare_pairs: Vec<(String, String)>,
+    /// `(a, b)` pairs, `a < b`, where each model reads the other's table by a
+    /// read that may be a `WITH` name. Both directions are dropped from the
+    /// ordering. Sorted.
+    pub mutual_unsure_pairs: Vec<(String, String)>,
 }
 
 impl ContainmentLedger {
@@ -479,6 +489,7 @@ impl ContainmentLedger {
         Self {
             upstreams: HashMap::new(),
             bare_upstreams: HashMap::new(),
+            unsure_upstreams: HashMap::new(),
             uncertain: HashSet::new(),
             ambiguous_reads: HashMap::new(),
             known: HashSet::new(),
@@ -567,6 +578,7 @@ impl ContainmentLedger {
                 ReadResolution::Ambiguous | ReadResolution::External => {}
             }
         }
+        self.unsure_upstreams.remove(name);
         self.upstreams
             .insert(name.to_string(), ups.into_iter().collect());
         let bare_only: BTreeSet<String> = bare.difference(&strong).cloned().collect();
@@ -582,6 +594,43 @@ impl ContainmentLedger {
             self.ambiguous_reads.remove(name);
         } else {
             self.ambiguous_reads.insert(name.to_string(), ambiguous);
+        }
+    }
+
+    /// Add the reads of an already registered model that may each be a table
+    /// or a `WITH` name (#2696). Call after [`Self::add_model`].
+    ///
+    /// A producer such a read may reach is a containment upstream like any
+    /// other. Its edge is the weakest in the ordering, unless the model also
+    /// reaches that producer by another read or a declared dependency.
+    pub(crate) fn add_unsure_reads(
+        &mut self,
+        name: &str,
+        reads: &[String],
+        producers: &ProducerIndex,
+    ) {
+        let ups = self.upstreams.entry(name.to_string()).or_default();
+        let mut unsure: BTreeSet<String> = BTreeSet::new();
+        for read in reads {
+            let resolution = producers.resolve(read);
+            if resolution.is_ambiguous() {
+                self.uncertain.insert(name.to_string());
+                self.ambiguous_reads
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(read.clone());
+            }
+            unsure.extend(
+                resolution
+                    .candidates()
+                    .into_iter()
+                    .filter(|p| *p != name && !ups.contains(p))
+                    .cloned(),
+            );
+        }
+        if !unsure.is_empty() {
+            ups.extend(unsure.iter().cloned());
+            self.unsure_upstreams.insert(name.to_string(), unsure);
         }
     }
 
@@ -674,7 +723,8 @@ impl ContainmentLedger {
     /// other qualified edges are placed first. Then, if two models bare-read each
     /// other's tables, both directions are dropped
     /// ([`LayerPlan::mutual_bare_pairs`]). Each remaining bare-only edge is
-    /// added in sorted `(reader, producer)` order, and skipped
+    /// added in sorted `(reader, producer)` order, then each unsure-read edge
+    /// the same way ([`LayerPlan::mutual_unsure_pairs`]), and skipped
     /// ([`LayerPlan::skipped_bare_edges`]) when the producer already depends,
     /// directly or transitively, on the reader. The dropped edges stay in
     /// `upstreams`, so [`Self::evaluate`] still withholds the reader of a
@@ -694,8 +744,10 @@ impl ContainmentLedger {
         // choice of skipped bare edge independent of hash order.
         let mut depends_on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut bare_edges: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut unsure_edges: BTreeSet<(String, String)> = BTreeSet::new();
         for model in &self.known {
             let bare = self.bare_upstreams.get(model);
+            let unsure = self.unsure_upstreams.get(model);
             let strong = depends_on.entry(model.clone()).or_default();
             for up in self.upstreams.get(model).into_iter().flatten() {
                 if !self.known.contains(up) {
@@ -703,6 +755,8 @@ impl ContainmentLedger {
                 }
                 if bare.is_some_and(|b| b.contains(up)) {
                     bare_edges.insert((model.clone(), up.clone()));
+                } else if unsure.is_some_and(|u| u.contains(up)) {
+                    unsure_edges.insert((model.clone(), up.clone()));
                 } else {
                     strong.insert(up.clone());
                 }
@@ -710,24 +764,32 @@ impl ContainmentLedger {
         }
 
         let mut mutual_bare_pairs: Vec<(String, String)> = Vec::new();
+        let mut mutual_unsure_pairs: Vec<(String, String)> = Vec::new();
         let mut skipped_bare_edges: Vec<(String, String)> = Vec::new();
-        for (reader, producer) in &bare_edges {
-            if bare_edges.contains(&(producer.clone(), reader.clone())) {
-                if reader < producer {
-                    mutual_bare_pairs.push((reader.clone(), producer.clone()));
+        // Bare guesses are all placed before any unsure one, so the weaker
+        // guess is the one left out when the two contradict.
+        for (edges, mutual) in [
+            (&bare_edges, &mut mutual_bare_pairs),
+            (&unsure_edges, &mut mutual_unsure_pairs),
+        ] {
+            for (reader, producer) in edges {
+                if edges.contains(&(producer.clone(), reader.clone())) {
+                    if reader < producer {
+                        mutual.push((reader.clone(), producer.clone()));
+                    }
+                    continue;
                 }
-                continue;
+                // reader→producer closes a cycle iff producer already reaches
+                // reader over the edges placed so far.
+                if reaches(&depends_on, producer, reader) {
+                    skipped_bare_edges.push((reader.clone(), producer.clone()));
+                    continue;
+                }
+                depends_on
+                    .entry(reader.clone())
+                    .or_default()
+                    .insert(producer.clone());
             }
-            // reader→producer closes a cycle iff producer already reaches
-            // reader over the edges placed so far.
-            if reaches(&depends_on, producer, reader) {
-                skipped_bare_edges.push((reader.clone(), producer.clone()));
-                continue;
-            }
-            depends_on
-                .entry(reader.clone())
-                .or_default()
-                .insert(producer.clone());
         }
 
         let nodes: Vec<DagNode> = depends_on
@@ -744,6 +806,7 @@ impl ContainmentLedger {
                 cyclic: Vec::new(),
                 skipped_bare_edges,
                 mutual_bare_pairs,
+                mutual_unsure_pairs,
             },
             // The stuck set (cycle + downstream) can't be ordered — fail closed:
             // contain it, and layer only the acyclic remainder.
@@ -770,6 +833,7 @@ impl ContainmentLedger {
                     cyclic,
                     skipped_bare_edges,
                     mutual_bare_pairs,
+                    mutual_unsure_pairs,
                 }
             }
             // `UnknownDependency` cannot arise (deps are filtered to known
@@ -782,6 +846,7 @@ impl ContainmentLedger {
                     cyclic,
                     skipped_bare_edges,
                     mutual_bare_pairs,
+                    mutual_unsure_pairs,
                 }
             }
         }
@@ -1546,6 +1611,56 @@ mod tests {
         assert_eq!(layer_of(&plan, "B"), Some(0));
         led.seed_failed(["B".to_string()]);
         assert!(led.evaluate("A").is_some(), "A still reads failed B");
+    }
+
+    /// #3038: an unsure read orders below a bare one, so A-after-B survives
+    /// when B's unsure read may be A's table. Both reads still withhold.
+    #[test]
+    fn an_unsure_read_never_cancels_a_bare_read() {
+        // The producers are listed so the unsure reader sorts first.
+        let producers = [("A", "", "main", "a"), ("B", "", "main", "b")];
+        let index = ProducerIndex::build(producers.iter().copied(), &duckdb(None));
+        for (bare_reader, unsure_reader) in [("A", "B"), ("B", "A")] {
+            let mut led = ledger(
+                &[
+                    (bare_reader, &[], &[&unsure_reader.to_lowercase()], true),
+                    (unsure_reader, &[], &[], true),
+                ],
+                &producers,
+            );
+            led.add_unsure_reads(unsure_reader, &[bare_reader.to_lowercase()], &index);
+            let plan = led.augmented_layers();
+            assert_eq!(layer_of(&plan, unsure_reader), Some(0));
+            assert_eq!(layer_of(&plan, bare_reader), Some(1));
+            assert!(plan.mutual_bare_pairs.is_empty(), "{plan:?}");
+            assert!(plan.mutual_unsure_pairs.is_empty());
+            assert_eq!(
+                plan.skipped_bare_edges,
+                vec![(unsure_reader.to_string(), bare_reader.to_string())]
+            );
+            led.seed_failed([bare_reader.to_string()]);
+            assert!(led.evaluate(unsure_reader).is_some(), "still withheld");
+        }
+    }
+
+    /// Two unsure reads that contradict order neither model. One alone does.
+    #[test]
+    fn mutual_unsure_reads_drop_both_directions() {
+        let producers = [("A", "", "main", "a"), ("B", "", "main", "b")];
+        let index = ProducerIndex::build(producers.iter().copied(), &duckdb(None));
+        let mut led = ledger(&[("A", &[], &[], true), ("B", &[], &[], true)], &producers);
+        led.add_unsure_reads("A", &["b".to_string()], &index);
+        assert_eq!(layer_of(&led.augmented_layers(), "A"), Some(1));
+        led.add_unsure_reads("B", &["a".to_string()], &index);
+        let plan = led.augmented_layers();
+        assert_eq!(
+            plan.mutual_unsure_pairs,
+            vec![("A".to_string(), "B".to_string())]
+        );
+        assert_eq!(layer_of(&plan, "A"), Some(0));
+        assert_eq!(layer_of(&plan, "B"), Some(0));
+        led.seed_failed(["B".to_string()]);
+        assert!(led.evaluate("A").is_some(), "A may read failed B");
     }
 
     /// A bare read that is ALSO a declared dependency is not a bare edge: a

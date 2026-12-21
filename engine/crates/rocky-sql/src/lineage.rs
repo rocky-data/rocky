@@ -1338,7 +1338,9 @@ fn read_through_cte(
                 origins if origins.is_empty() => CteRead::Unknown,
                 origins => CteRead::Origins(origins),
             },
-            WithRead::Cte(None) | WithRead::NotACte | WithRead::Unsure => CteRead::Unknown,
+            WithRead::Cte(None) | WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => {
+                CteRead::Unknown
+            }
         },
     }
 }
@@ -1820,6 +1822,8 @@ fn binding_of(name: &str, ctes: &CteScope) -> (TableBinding, Option<Arc<CteBody>
     match ctes.get(name) {
         WithRead::Cte(body) => (TableBinding::Cte, body.clone()),
         WithRead::NotACte => (TableBinding::Physical, None),
+        // A CTE whichever it is, so never a table; its columns are unknown.
+        WithRead::SomeCte => (TableBinding::Cte, None),
         WithRead::Unsure => (TableBinding::Unsure, None),
     }
 }

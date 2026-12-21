@@ -962,6 +962,25 @@ mod tests {
         assert!(db.execute_sql("SELECT v FROM cat.s.m").is_err());
     }
 
+    /// #3038: DuckDB keeps `É` and `é` apart, so `FROM "école"` beside
+    /// `WITH "École"` reads the table. It must be on the search path.
+    #[test]
+    fn a_read_differing_from_a_with_name_outside_ascii_is_a_table() {
+        let (result, db, _) = run(
+            &[
+                m("école", "SELECT 1 AS v", ("cat", "s", "école")),
+                m(
+                    "reader",
+                    "WITH \"École\" AS (SELECT 2 AS v) SELECT v FROM \"école\"",
+                    ("cat", "out", "reader"),
+                ),
+            ],
+            "",
+        );
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(value(&db, "cat.out.reader"), "1");
+    }
+
     /// Shape 7: the default schema spelled `Main`. Precedence is the same as
     /// for `main`, and the comparison folds case the way DuckDB does.
     #[test]
