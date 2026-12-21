@@ -72,7 +72,9 @@ struct MissingTimestampColumn {
      could be added twice. Check that {table} holds every source row up to its maximum: rows \
      missing below it are never copied again. Then run rocky state reconcile-watermark --pipeline \
      <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
-     If {table} was dropped, only a full_refresh copy rebuilds it"
+     If {table} was dropped, only a full_refresh copy rebuilds it. A full_refresh copy can store \
+     the run time as the watermark: after the last one, run reconcile-watermark before the next \
+     incremental run"
 )]
 struct AppendUnconfirmed {
     table: String,
@@ -22120,8 +22122,11 @@ async fn process_table(
             };
             // #3140: the new table is in, and it holds rows past the stored
             // watermark until the end-of-run write. Mark the watermark now,
-            // while the backup is still there: a kill before the mark is
-            // caught by `refuse_unrecorded_swap`, a kill after it by the mark.
+            // before the backup drop. After a rebuild the backup is still
+            // there, so a kill before the mark is caught by
+            // `refuse_unrecorded_swap`, and a kill after it by the mark. The
+            // plain `CREATE` of a vanished target leaves no backup: a kill
+            // before the mark is left to the recorded append plan (#3147).
             if uses_watermark && let Some(prior) = prior_state.as_ref() {
                 run_mark_write(flag_write(state, &target_table, prior))
                     .await
@@ -59303,6 +59308,202 @@ timestamp_column = "ts"
             .await
             .expect("a written watermark clears the refusal");
         assert_eq!(warehouse.inner.inserts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Passes through to [`LostRenameTrino`] and changes one thing under the
+    /// copy, to reach an arm of the staged swap that a plain run does not.
+    #[cfg(feature = "duckdb")]
+    enum Sabotage {
+        /// Drop the target after the copy has read its columns (its second
+        /// describe, after the swap-recovery probe), so the swap finds none
+        /// and runs its plain `CREATE`.
+        DropTarget,
+        /// Break the watermarks table after the final rename, so the store of
+        /// the mark fails.
+        BreakMarkStore,
+    }
+
+    #[cfg(feature = "duckdb")]
+    struct SabotageTrino<'a> {
+        inner: LostRenameTrino<'a>,
+        state: &'a StateStore,
+        sabotage: Sabotage,
+        target_describes: std::sync::atomic::AtomicU32,
+        /// Every statement the copy sent.
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for SabotageTrino<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.sent.lock().unwrap().push(sql.to_string());
+            self.inner.execute_statement(sql).await?;
+            if matches!(self.sabotage, Sabotage::BreakMarkStore)
+                && sql.starts_with("ALTER TABLE \"memory\".\"tgt\".\"events__rocky_stage\"")
+            {
+                rocky_core::state::force_watermark_write_failure(self.state);
+            }
+            Ok(())
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            self.sent.lock().unwrap().push(sql.to_string());
+            self.inner.execute_statement_with_stats(sql).await
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.inner.execute_query(sql).await
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            let columns = self.inner.describe_table(table).await;
+            if matches!(self.sabotage, Sabotage::DropTarget)
+                && table.schema == "tgt"
+                && table.table == "events"
+                && self
+                    .target_describes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 1
+            {
+                self.inner
+                    .inner
+                    .execute_statement("DROP TABLE tgt.events")
+                    .await?;
+            }
+            columns
+        }
+    }
+
+    /// Runs one copy of a drifted incremental table with a stored watermark
+    /// under `sabotage`, and returns what it did.
+    #[cfg(feature = "duckdb")]
+    async fn run_sabotaged_rebuild(
+        sabotage: Sabotage,
+    ) -> (
+        Result<TableOutcome>,
+        rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        Arc<StateStore>,
+        tempfile::TempDir,
+        Vec<String>,
+    ) {
+        use chrono::TimeZone;
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+        use rocky_ir::WatermarkState;
+
+        let inner = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 12:00:00')",
+            // `id` as text: a drift that forces the rebuild.
+            "CREATE TABLE tgt.events AS SELECT CAST(id AS VARCHAR) AS id, ts \
+             FROM src.events WHERE id = 1",
+        ] {
+            inner.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let recorded = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+        state
+            .set_watermark(
+                &target.state_key(),
+                &WatermarkState {
+                    last_value: recorded,
+                    updated_at: recorded,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+        let mut task = events_task();
+        task.source_catalog = "memory".into();
+        task.target_catalog = "memory".into();
+        let warehouse = SabotageTrino {
+            inner: LostRenameTrino {
+                inner: &inner,
+                dialect: rocky_trino::dialect::TrinoDialect::new(),
+                inserts: std::sync::atomic::AtomicU32::new(0),
+                failed_once: std::sync::atomic::AtomicBool::new(true),
+            },
+            state: &state,
+            sabotage,
+            target_describes: std::sync::atomic::AtomicU32::new(0),
+            sent: std::sync::Mutex::new(Vec::new()),
+        };
+        let outcome = process_table(&warehouse, &state, &pipeline, &task, false).await;
+        let sent = warehouse.sent.into_inner().unwrap();
+        (outcome, inner, state, dir, sent)
+    }
+
+    /// #3150: the target vanished, so the swap runs a plain `CREATE`. Its rows
+    /// are past the stored watermark too, so it is marked. Fails with the mark
+    /// removed.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_staged_swap_that_created_a_vanished_target_marks_the_watermark() {
+        let (outcome, _inner, state, _dir, sent) =
+            run_sabotaged_rebuild(Sabotage::DropTarget).await;
+        assert!(matches!(outcome, Ok(TableOutcome::Materialized(_))));
+        // The plain `CREATE` ran: no stage was built and no backup was made.
+        assert!(
+            sent.iter()
+                .any(|s| s.starts_with("CREATE TABLE") && s.contains("events")),
+            "{sent:#?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|s| s.contains("__rocky_stage") || s.contains("__rocky_old")),
+            "{sent:#?}"
+        );
+        let mark = state.get_watermark("memory.tgt.events").unwrap().unwrap();
+        assert!(mark.append_unconfirmed);
+    }
+
+    /// #3150: the store of the mark fails after the new table is in. The table
+    /// fails as applied, and the backup stays, so the next run still sees the
+    /// swap. Fails with the failure ignored or the backup dropped first.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failed_mark_store_keeps_the_backup_and_fails_the_table() {
+        use rocky_core::traits::WarehouseAdapter;
+        let (outcome, inner, _state, _dir, _sent) =
+            run_sabotaged_rebuild(Sabotage::BreakMarkStore).await;
+        let Err(err) = outcome else {
+            panic!("a failed mark store fails the table");
+        };
+        assert!(err.is::<CopyWriteApplied>(), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("could not mark the watermark as unconfirmed"),
+            "{err:#}"
+        );
+        inner
+            .execute_query("SELECT * FROM tgt.events__rocky_old")
+            .await
+            .expect("the backup is kept");
     }
 
     /// #2889: the plain `CREATE` of a missing target is the copy's write.
