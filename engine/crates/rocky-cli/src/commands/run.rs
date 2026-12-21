@@ -21171,10 +21171,8 @@ async fn reconcile_prior_watermarks(
                                     "could not check {table}, which an unfinished run of \
                                      pipeline '{pipeline}' may have appended to. Check it, or \
                                      copy it once with `strategy = \"full_refresh\"`, which \
-                                     skips this check and rebuilds a dropped table. A \
-                                     full_refresh copy can store the run time as the watermark: \
-                                     after it, run rocky state reconcile-watermark --pipeline \
-                                     {pipeline} before the next incremental run",
+                                     skips this check and rebuilds a dropped table; \
+                                     {REPEATED_FULL_REFRESH_ADVICE}",
                                     table = table.target.full_name(),
                                     pipeline = scope.pipeline,
                                 )));
@@ -64395,7 +64393,7 @@ timestamp_column = "ts"
         for needle in [
             "could not check memory.tgt.events",
             "strategy = \"full_refresh\"",
-            "rocky state reconcile-watermark --pipeline p1",
+            "rocky state reconcile-watermark --pipeline <name>",
         ] {
             assert!(error.contains(needle), "{needle}: {error}");
         }
