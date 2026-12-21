@@ -846,14 +846,20 @@ pub fn build_semantic_graph(
         // Two spellings of one name fold to one key, and they reach one
         // table. `bind` matches an ephemeral model's name exactly, and lineage
         // lowercases a nested read, so a binding to a model wins over a
-        // spelling that missed it.
+        // spelling that missed it, one that reads as the model's own table
+        // included.
         for (key, target) in bound {
             match reads.entry(key) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(target);
                 }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if *slot.get() == ReadTarget::Table {
+                    let replace = match slot.get() {
+                        ReadTarget::Table => true,
+                        ReadTarget::OwnTable => matches!(target, ReadTarget::Model(_)),
+                        ReadTarget::Model(_) | ReadTarget::Local => false,
+                    };
+                    if replace {
                         slot.insert(target);
                     }
                 }
@@ -1485,6 +1491,46 @@ mod tests {
                 .unwrap()
                 .lineage_is_incomplete()
         );
+    }
+
+    /// #3061: a model's own name is its own table only when it writes a
+    /// table of that name. Model `orders` writes `orders_v2`, so its read of
+    /// `orders` reaches another table, and joinable output leaves the edge
+    /// out.
+    #[test]
+    fn a_read_of_the_own_name_is_left_out_when_the_model_writes_another_table() {
+        let mut models = vec![make_model("orders", "SELECT id FROM orders")];
+        models[0].config.target.table = "orders_v2".to_string();
+        let project = Project::from_models(models).unwrap();
+        let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+        assert_eq!(graph.read_model("orders", "orders"), None);
+        assert_eq!(graph.joinable_source_name("orders", "orders"), None);
+    }
+
+    /// #3061: two spellings of one name fold to one binding. The one that
+    /// reaches the ephemeral model wins over the one that looks like the
+    /// model's own table, in either order.
+    #[test]
+    fn a_model_binding_wins_over_an_own_table_spelling() {
+        for sql in [
+            "SELECT b.id FROM ORDERS a JOIN orders b ON a.id = b.id",
+            "SELECT b.id FROM orders b JOIN ORDERS a ON a.id = b.id",
+        ] {
+            let mut models = vec![
+                make_model("orders", "SELECT id FROM raw.ord"),
+                make_model("report", sql),
+            ];
+            models[0].config.strategy = StrategyConfig::Ephemeral;
+            models[1].config.target.table = "orders".to_string();
+            models[1].config.depends_on = vec!["orders".to_string()];
+            let project = Project::from_models(models).unwrap();
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            assert_eq!(
+                graph.read_model("report", "orders"),
+                Some("orders"),
+                "{sql}"
+            );
+        }
     }
 
     /// HARD RULE (#2377): a `ModelSchema` serialized before the field

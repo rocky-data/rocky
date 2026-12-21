@@ -362,14 +362,15 @@ fn build_catalog_output(
     let mut orphan_columns: usize = 0;
 
     // Track all (model, column) pairs that have a producing edge for
-    // orphan detection.
-    let mut produced: HashSet<(String, String)> = HashSet::new();
-    for edge in &result.semantic_graph.edges {
-        produced.insert((
-            edge.target.model.to_string(),
-            edge.target.column.to_string(),
-        ));
-    }
+    // orphan detection. An edge the output leaves out (#3061) produces
+    // nothing a reader of the catalog can see.
+    let produced: HashSet<(String, String)> = result
+        .semantic_graph
+        .edges
+        .iter()
+        .filter_map(|edge| edge_to_catalog_edge(&result.semantic_graph, edge))
+        .map(|edge| (edge.target_model, edge.target_column))
+        .collect();
 
     for (name, schema) in &result.semantic_graph.models {
         let kind = if model_names.contains(name) {
@@ -945,6 +946,8 @@ mod tests {
             expected()
         );
         assert_eq!(output.stats.edge_count, output.edges.len());
+        // `src_reader.id`: its only edge is left out, so it has no link.
+        assert_eq!(output.stats.orphan_columns, 1);
         Ok(())
     }
 
