@@ -1822,8 +1822,18 @@ fn binding_of(name: &str, ctes: &CteScope) -> (TableBinding, Option<Arc<CteBody>
     match ctes.get(name) {
         WithRead::Cte(body) => (TableBinding::Cte, body.clone()),
         WithRead::NotACte => (TableBinding::Physical, None),
-        // A CTE whichever it is, so never a table; its columns are unknown.
-        WithRead::SomeCte => (TableBinding::Cte, None),
+        // A CTE whichever it is, so never a table. Its columns are unknown,
+        // so a star over it is unresolved.
+        WithRead::SomeCte => {
+            let body = CteBody {
+                star_modifiers: StarModifiers {
+                    unmodelled: true,
+                    ..StarModifiers::default()
+                },
+                ..CteBody::default()
+            };
+            (TableBinding::Cte, Some(Arc::new(body)))
+        }
         WithRead::Unsure => (TableBinding::Unsure, None),
     }
 }
@@ -4684,6 +4694,20 @@ mod tests {
             assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
             assert!(r.source_tables[0].star_modifiers.unmodelled);
             assert_eq!(reads(sql, SNOWFLAKE).unsure, names(&["orders"]));
+        }
+
+        /// #3038: a `WITH` name under every rule, but not which one: no table
+        /// is read, and a star over it is unresolved.
+        #[test]
+        fn a_star_over_some_with_name_is_unresolved() {
+            let sql = "WITH orders AS (SELECT 1 AS a) SELECT * FROM \
+                       (WITH \"Orders\" AS (SELECT 2 AS b) SELECT * FROM orders) AS d";
+            let found = reads(sql, SNOWFLAKE);
+            assert!(found.tables.is_empty(), "{found:?}");
+            assert!(found.unsure.is_empty(), "{found:?}");
+            let result = extract_lineage_with(sql, SNOWFLAKE).unwrap();
+            let read = &result.source_tables[0];
+            assert!(read.star_modifiers.unmodelled, "{read:?}");
         }
 
         /// An unsure read is listed at any depth, and never as a table.
