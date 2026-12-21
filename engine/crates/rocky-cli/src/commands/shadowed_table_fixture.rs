@@ -4,6 +4,9 @@
 //! table `orders`. `src_reader` reads that table. `model_reader` reads
 //! `orders_v2`, so it reads model `orders`. Each output that joins edges to
 //! nodes by name keeps the second edge and leaves the first one out.
+//!
+//! Model `counter` reads the table it writes. That table is its own, so its
+//! edge onto itself stays.
 
 use std::path::PathBuf;
 
@@ -34,6 +37,11 @@ pub(crate) fn fixture() -> Fixture {
             "SELECT id FROM orders WHERE id > 0",
         ),
         ("model_reader", "model_reader", "SELECT id FROM orders_v2"),
+        (
+            "counter",
+            "counter",
+            "SELECT n + 1 AS n FROM counter WHERE n > 0",
+        ),
     ] {
         std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
         std::fs::write(
@@ -63,7 +71,11 @@ pub(crate) fn pairs<'a>(edges: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<
 
 /// What [`pairs`] must give for the whole project: no edge into `src_reader`.
 pub(crate) fn expected() -> Vec<(String, String)> {
-    [("orders", "model_reader"), ("source.raw.ord", "orders")]
-        .map(|(s, t)| (s.to_string(), t.to_string()))
-        .to_vec()
+    [
+        ("counter", "counter"),
+        ("orders", "model_reader"),
+        ("source.raw.ord", "orders"),
+    ]
+    .map(|(s, t)| (s.to_string(), t.to_string()))
+    .to_vec()
 }

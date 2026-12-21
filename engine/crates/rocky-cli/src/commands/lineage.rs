@@ -1100,6 +1100,24 @@ mod tests {
             row_selection_for_trace(&result.semantic_graph, "src_reader", "id", false, false);
         assert!(text.iter().any(|r| r.source.model == "orders"), "{text:?}");
 
+        // A model reading the table it writes keeps the edge onto itself.
+        let own = column_lineage_output(&result, "counter", "n", false).unwrap();
+        assert_eq!(
+            pairs(
+                own.trace
+                    .iter()
+                    .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
+            ),
+            [("counter".to_string(), "counter".to_string())]
+        );
+        assert!(
+            own.row_selection
+                .iter()
+                .any(|r| r.source.model == "counter"),
+            "{:?}",
+            own.row_selection
+        );
+
         let view = lineage_output(&result, "orders").unwrap();
         assert_eq!(
             pairs(
@@ -1107,7 +1125,11 @@ mod tests {
                     .iter()
                     .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
             ),
+            // `counter` is not connected to `orders`.
             super::super::shadowed_table_fixture::expected()
+                .into_iter()
+                .filter(|(source, _)| source != "counter")
+                .collect::<Vec<_>>()
         );
     }
 }

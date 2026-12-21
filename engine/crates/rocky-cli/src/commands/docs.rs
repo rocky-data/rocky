@@ -482,7 +482,7 @@ mod shadowed_table_tests {
             ..Default::default()
         })
         .expect("compile");
-        let selected: HashSet<&str> = ["orders", "src_reader", "model_reader"].into();
+        let selected: HashSet<&str> = ["orders", "src_reader", "model_reader", "counter"].into();
         let edges = lineage_edges_of(&result, &selected);
         assert_eq!(
             pairs(

@@ -134,6 +134,9 @@ pub enum ReadTarget {
     /// A table no model of the project is bound to: external, ambiguous
     /// (`E056`), or a binding whose edge was dropped.
     Table,
+    /// The table this model itself writes, read under the model's own name:
+    /// the table as it was before the run. It binds to no model.
+    OwnTable,
     /// A `WITH` name of the query, not a table.
     Local,
 }
@@ -224,7 +227,7 @@ impl ModelSchema {
         match reads.get(&rocky_core::physical_edges::fold_identifier(name)) {
             Some(ReadTarget::Model(model)) if model == name => NamedRead::ThatModel,
             Some(ReadTarget::Model(_)) => NamedRead::OtherModel,
-            Some(ReadTarget::Table) => NamedRead::Source,
+            Some(ReadTarget::Table | ReadTarget::OwnTable) => NamedRead::Source,
             Some(ReadTarget::Local) => NamedRead::Local,
             None => NamedRead::Unlisted,
         }
@@ -417,7 +420,7 @@ impl SemanticGraph {
                 .models
                 .get_key_value(model.as_str())
                 .map(|(name, _)| name.as_str()),
-            Some(ReadTarget::Table | ReadTarget::Local) => None,
+            Some(ReadTarget::Table | ReadTarget::OwnTable | ReadTarget::Local) => None,
             None => by_name(),
         }
     }
@@ -481,14 +484,28 @@ impl SemanticGraph {
     /// DOT): the model `reader`'s read reaches, else the table as spelled.
     /// `None` when the read reaches a table spelled like a model (#3061):
     /// naming it would link the read to that model, so the edge is left out.
+    /// A model that reads the table it writes, under its own name, keeps the
+    /// edge: that table is the model's own.
     ///
     /// Text a person reads keeps [`Self::edge_source_name`].
     #[must_use]
     pub fn joinable_source_name<'a>(&'a self, reader: &str, read: &'a str) -> Option<&'a str> {
         match self.read_model(reader, read) {
             Some(model) => Some(model),
-            None => (!self.models.contains_key(read)).then_some(read),
+            None => (!self.models.contains_key(read) || self.reads_own_table(reader, read))
+                .then_some(read),
         }
+    }
+
+    /// Whether `read` is `reader`'s own name and the table `reader` writes.
+    fn reads_own_table(&self, reader: &str, read: &str) -> bool {
+        read == reader
+            && self
+                .models
+                .get(reader)
+                .and_then(|s| s.reads.as_ref())
+                .and_then(|r| r.get(&rocky_core::physical_edges::fold_identifier(read)))
+                == Some(&ReadTarget::OwnTable)
     }
 
     /// Whether the source of `edge` reaches `name`: the project model `name`
@@ -805,6 +822,20 @@ pub fn build_semantic_graph(
                 let target = match bare_reads.bind(name, model) {
                     crate::resolve::BareBinding::Model(m) if reader_upstream.contains(&m) => {
                         ReadTarget::Model(m)
+                    }
+                    // An ephemeral model writes no table, so it has none
+                    // of its own.
+                    crate::resolve::BareBinding::External
+                        if rocky_core::physical_edges::fold_identifier(name)
+                            == rocky_core::physical_edges::fold_identifier(
+                                &model.config.target.table,
+                            )
+                            && !matches!(
+                                model.config.strategy,
+                                rocky_core::models::StrategyConfig::Ephemeral
+                            ) =>
+                    {
+                        ReadTarget::OwnTable
                     }
                     crate::resolve::BareBinding::Model(_)
                     | crate::resolve::BareBinding::External
