@@ -69,7 +69,8 @@ struct MissingTimestampColumn {
 #[error(
     "an earlier copy of {table} applied, or may have applied, its rows, but its watermark was \
      not stored; Rocky refuses to append again from the old watermark, because the same rows \
-     could be added twice. Check {table}, then run rocky state reconcile-watermark --pipeline \
+     could be added twice. Check that {table} holds every source row up to its maximum: rows \
+     missing below it are never copied again. Then run rocky state reconcile-watermark --pipeline \
      <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
      If {table} was dropped, only a full_refresh copy rebuilds it"
 )]
@@ -621,6 +622,13 @@ fn watermark_flush_exit_result(
 #[cfg(test)]
 pub(crate) static FAIL_WATERMARK_FLUSH_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// State paths whose replication run acts as on an adapter with no watermark
+/// recovery (#3147), so DuckDB can stand in for Trino.
+#[cfg(test)]
+pub(crate) static NO_WATERMARK_RECOVERY_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 #[cfg(test)]
@@ -7447,7 +7455,13 @@ pub(crate) async fn run_with_direct_gate(
     // see the `governed_ctx` gate ahead of `governance_setup` — so no warehouse
     // statement executes for a denied / unreviewed agent replication.)
 
-    let recovery_enabled = if supports_watermark_recovery(target_adapter) {
+    let supports_recovery = supports_watermark_recovery(target_adapter);
+    #[cfg(test)]
+    let supports_recovery = supports_recovery
+        && !NO_WATERMARK_RECOVERY_FOR_TEST
+            .lock()
+            .is_ok_and(|paths| paths.contains(state_path));
+    let recovery_enabled = if supports_recovery {
         match ensure_resume_namespace_is_pinned(&pipeline.target, target_adapter) {
             Ok(()) => true,
             Err(error) => {
@@ -7478,16 +7492,30 @@ pub(crate) async fn run_with_direct_gate(
     } else {
         false
     };
-    let replaced_recovery_runs = if recovery_enabled {
-        reconcile_prior_watermarks(
-            warehouse_adapter.as_ref(),
-            &state_store,
-            pipeline,
-            &tables_to_process,
-            &resume_scope,)
-        .await?
+    // #3147: without recovery, a run cannot tell from the target whether an
+    // append committed in full. It records the same plan, and the next run
+    // refuses a table that holds rows past its stored watermark. A Snowflake
+    // target with an unpinned namespace supports recovery and gets neither.
+    let prior_appends = if recovery_enabled {
+        Some(PriorAppends::Rederive)
+    } else if !supports_recovery {
+        Some(PriorAppends::Refuse)
     } else {
-        Vec::new()
+        None
+    };
+    let replaced_recovery_runs = match prior_appends {
+        Some(prior_appends) => {
+            reconcile_prior_watermarks(
+                warehouse_adapter.as_ref(),
+                &state_store,
+                pipeline,
+                &tables_to_process,
+                &resume_scope,
+                prior_appends,
+            )
+            .await?
+        }
+        None => Vec::new(),
     };
     let replacement_targets: std::collections::HashSet<String> = replaced_recovery_runs
         .iter()
@@ -7588,7 +7616,9 @@ pub(crate) async fn run_with_direct_gate(
         &output.excluded_tables,
     )?;
     output.scheduling_warnings.extend(owed_check_warnings);
-    let recovery_tables = if recovery_enabled {
+    // The append plan this run records. `recovery_tables` is the part that
+    // recovery covers: all of it, or nothing.
+    let recorded_tables = if prior_appends.is_some() {
         tables_to_process
             .iter()
             .map(|task| watermark_recovery_table(pipeline, task, &state_store))
@@ -7599,18 +7629,23 @@ pub(crate) async fn run_with_direct_gate(
     } else {
         Vec::new()
     };
+    let recovery_tables = if recovery_enabled {
+        recorded_tables.clone()
+    } else {
+        Vec::new()
+    };
     state_store
         .init_run_progress_with_recovery(
             &run_id,
             &planned_table_keys,
             Some(&resume_scope),
-            &recovery_tables,
+            &recorded_tables,
         )
         .context("failed to initialize run progress")?;
     // Publish intent before an INSERT can commit. This closes the first-upload
     // crash window on authoritative remote state. Default skip remains best
     // effort and cannot promise cross-pod recovery after an unavailable upload.
-    if !recovery_tables.is_empty() {
+    if !recorded_tables.is_empty() {
         let published = session
             .publish_checkpoint(
                 &state_store,
@@ -7939,6 +7974,7 @@ pub(crate) async fn run_with_direct_gate(
                     Some(&InterruptFlush {
                         cancel: &cancel,
                         recovery_tables: &recovery_tables,
+                        recorded_tables: &recorded_tables,
                         replacements: &replaced_recovery_runs,
                     }),
                 )
@@ -8046,7 +8082,7 @@ pub(crate) async fn run_with_direct_gate(
             && flush_interrupted_watermarks(
                 &shared_state,
                 &run_id,
-                &recovery_tables,
+                &recorded_tables,
                 &replaced_recovery_runs,
                 &deferred_watermarks,
             )
@@ -8123,6 +8159,7 @@ pub(crate) async fn run_with_direct_gate(
                     Some(&InterruptFlush {
                         cancel: &cancel,
                         recovery_tables: &recovery_tables,
+                        recorded_tables: &recorded_tables,
                         replacements: &replaced_recovery_runs,
                     }),
                 )
@@ -8335,7 +8372,7 @@ pub(crate) async fn run_with_direct_gate(
         let _ = flush_interrupted_watermarks(
             &shared_state,
             &run_id,
-            &recovery_tables,
+            &recorded_tables,
             &replaced_recovery_runs,
             &deferred_watermarks,
         );
@@ -8639,6 +8676,7 @@ pub(crate) async fn run_with_direct_gate(
                             Some(&InterruptFlush {
                                 cancel: &cancel,
                                 recovery_tables: &recovery_tables,
+                                recorded_tables: &recorded_tables,
                                 replacements: &replaced_recovery_runs,
                             }),
                         )
@@ -8702,7 +8740,7 @@ pub(crate) async fn run_with_direct_gate(
     // §P1.6: single redb transaction for every deferred watermark, run on the
     // blocking pool so the commit fsync doesn't stall the async task.
     let confirmed_runs = watermark_confirmation_runs(
-        &run_id, &recovery_tables, &replaced_recovery_runs, &deferred_watermarks,
+        &run_id, &recorded_tables, &replaced_recovery_runs, &deferred_watermarks,
     );
     let store = Arc::clone(&shared_state);
     let owned: Vec<(String, WatermarkState)> = deferred_watermarks
@@ -20778,6 +20816,75 @@ fn replaces_target(pipeline: &ReplicationPipelineConfig, task: &TableTask) -> Re
     ))
 }
 
+/// Whether the recorded target is there. A failed probe is an error: it is not
+/// proof that the target is missing.
+async fn recovery_target_exists(
+    warehouse: &dyn WarehouseAdapter,
+    table: &WatermarkRecoveryTable,
+) -> Result<bool> {
+    let error = match warehouse.describe_table(&table.target).await {
+        Ok(columns) => return Ok(!columns.is_empty()),
+        Err(error) => error,
+    };
+    // DESCRIBE alone cannot distinguish absence from a failed probe.
+    // A successful listing is required before choosing bootstrap.
+    let tables = warehouse
+        .list_tables(&table.target.catalog, &table.target.schema)
+        .await
+        .map_err(anyhow::Error::from)
+        .context("could not establish whether the recovery target exists")?;
+    if !tables
+        .iter()
+        .any(|name| column_map::CiStr::new(name) == column_map::CiStr::new(&table.target.table))
+    {
+        return Ok(false);
+    }
+    Err(anyhow::Error::from(error).context(format!(
+        "could not inspect recovery target {}",
+        table.target.full_name()
+    )))
+}
+
+/// What a run does with an append plan that was never confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorAppends {
+    /// The adapter commits an append whole or not at all: take the target
+    /// `MAX` as the watermark.
+    Rederive,
+    /// It may not: refuse the table if it holds rows past the watermark
+    /// (#3147).
+    Refuse,
+}
+
+/// The stored watermark of `table`, flagged `append_unconfirmed`, when its
+/// target holds rows past it (#3147): an earlier run appended them and did not
+/// store the new watermark. `None` leaves the stored watermark as it is.
+async fn unrecorded_append(
+    warehouse: &dyn WarehouseAdapter,
+    state: &StateStore,
+    table: &WatermarkRecoveryTable,
+) -> Result<Option<WatermarkState>> {
+    let Some(stored) = state.get_watermark(&table.target.state_key())? else {
+        return Ok(None);
+    };
+    if stored.append_unconfirmed || !recovery_target_exists(warehouse, table).await? {
+        return Ok(None);
+    }
+    let max = query_target_max_timestamp(
+        warehouse,
+        warehouse.dialect(),
+        &table.target,
+        &table.timestamp_column,
+    )
+    .await?;
+    Ok(max
+        .is_some_and(|max| max > stored.last_value)
+        .then(|| WatermarkState {
+            append_unconfirmed: true,
+            ..stored
+        }))
+}
+
 /// Reconcile a possibly committed INSERT before another append or prune.
 /// Missing state retains the bootstrap replacement path. A proven missing
 /// target clears its old watermark; all other query errors stop the replay.
@@ -20789,31 +20896,9 @@ async fn recovered_target_watermark(
     let Some(prior) = state.get_watermark(&table.target.state_key())? else {
         return Ok(None);
     };
-    match warehouse.describe_table(&table.target).await {
-        Ok(columns) if columns.is_empty() => {
-            state.delete_watermark(&table.target.state_key())?;
-            return Ok(None);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            // DESCRIBE alone cannot distinguish absence from a failed probe.
-            // A successful listing is required before choosing bootstrap.
-            let tables = warehouse
-                .list_tables(&table.target.catalog, &table.target.schema)
-                .await
-                .map_err(anyhow::Error::from)
-                .context("could not establish whether the recovery target exists")?;
-            if !tables.iter().any(|name| {
-                column_map::CiStr::new(name) == column_map::CiStr::new(&table.target.table)
-            }) {
-                state.delete_watermark(&table.target.state_key())?;
-                return Ok(None);
-            }
-            return Err(anyhow::Error::from(error).context(format!(
-                "could not inspect recovery target {}",
-                table.target.full_name()
-            )));
-        }
+    if !recovery_target_exists(warehouse, table).await? {
+        state.delete_watermark(&table.target.state_key())?;
+        return Ok(None);
     }
     let timestamp = query_target_max_timestamp(
         warehouse,
@@ -20958,6 +21043,7 @@ async fn reconcile_prior_watermarks(
     pipeline: &ReplicationPipelineConfig,
     tasks: &[TableTask],
     scope: &ResumeScope,
+    prior_appends: PriorAppends,
 ) -> Result<Vec<ReplacementRecovery>> {
     let mut current_incremental = HashMap::new();
     let mut current_replacements = std::collections::HashSet::new();
@@ -20987,12 +21073,23 @@ async fn reconcile_prior_watermarks(
             continue;
         };
         let mut waiting_for_replace = Vec::new();
+        // A `Refuse` run checks only the targets it may append to. Another
+        // run may be copying the others right now.
+        let mut unchecked = Vec::new();
         for table in tables {
             if current_replacements.contains(&table.target.full_name()) {
                 waiting_for_replace.push(table.target.state_key());
                 continue;
             }
-            if let Some(current_table) = current_incremental.get(&table.target.full_name()) {
+            if prior_appends == PriorAppends::Refuse
+                && !current_incremental.contains_key(&table.target.full_name())
+            {
+                unchecked.push(table.target.state_key());
+                continue;
+            }
+            if prior_appends == PriorAppends::Rederive
+                && let Some(current_table) = current_incremental.get(&table.target.full_name())
+            {
                 anyhow::ensure!(
                     progress
                         .scope
@@ -21020,23 +21117,32 @@ async fn reconcile_prior_watermarks(
             let key = table.target.state_key();
             if let Some((previous, _)) = recovered.get(&key) {
                 anyhow::ensure!(
-                    previous.timestamp_column == table.timestamp_column
-                        && previous.source == table.source,
+                    prior_appends == PriorAppends::Refuse
+                        || previous.timestamp_column == table.timestamp_column
+                            && previous.source == table.source,
                     "conflicting recovery source/timestamp contracts for {}; use full_refresh \
                      without a resume flag first",
                     table.target.full_name()
                 );
             } else {
-                let watermark = recovered_target_watermark(warehouse, state, &table).await?;
+                let watermark = match prior_appends {
+                    PriorAppends::Rederive => {
+                        recovered_target_watermark(warehouse, state, &table).await?
+                    }
+                    PriorAppends::Refuse => unrecorded_append(warehouse, state, &table).await?,
+                };
                 recovered.insert(key, (table, watermark));
             }
         }
         if !waiting_for_replace.is_empty() {
+            // An unchecked key is never queued by this run, so it keeps the
+            // earlier run unconfirmed.
+            waiting_for_replace.append(&mut unchecked);
             replaced.push(ReplacementRecovery {
                 run_id: progress.run_id,
                 required_targets: waiting_for_replace,
             });
-        } else {
+        } else if unchecked.is_empty() {
             confirmed.push(progress.run_id);
         }
     }
@@ -22516,6 +22622,8 @@ struct TableHookContext<'a> {
 struct InterruptFlush<'a> {
     cancel: &'a tokio_util::sync::CancellationToken,
     recovery_tables: &'a [WatermarkRecoveryTable],
+    /// The recorded append plan, for confirming the run (#3147).
+    recorded_tables: &'a [WatermarkRecoveryTable],
     replacements: &'a [ReplacementRecovery],
 }
 
@@ -22602,7 +22710,7 @@ async fn collect_materialized_table(
         let _ = flush_interrupted_watermarks(
             state,
             run_id,
-            flush.recovery_tables,
+            flush.recorded_tables,
             flush.replacements,
             sinks.deferred_watermarks,
         );
@@ -57705,6 +57813,7 @@ timestamp_column = "ts"
                 Some(&InterruptFlush {
                     cancel: &cancel,
                     recovery_tables: &[],
+                    recorded_tables: &[],
                     replacements: &[],
                 }),
             ),
@@ -58583,6 +58692,7 @@ timestamp_column = "ts"
                 &pipeline,
                 std::slice::from_ref(&task),
                 &scope,
+                PriorAppends::Rederive,
             )
             .await
             .unwrap();
@@ -60290,6 +60400,7 @@ timestamp_column = "ts"
             let flush = InterruptFlush {
                 cancel: &cancel,
                 recovery_tables: &recovery,
+                recorded_tables: &[],
                 replacements: &[],
             };
 
@@ -60899,9 +61010,16 @@ timestamp_column = "ts"
         let (_dir, warehouse, state, pipeline, task, mut scope, descriptor) =
             checkpoint_recovery_boundary_fixture().await;
         scope.filter = Some("another_connector".into());
-        reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[], &scope)
-            .await
-            .unwrap();
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         assert!(
             state
                 .get_run_progress("old")
@@ -60936,10 +61054,17 @@ timestamp_column = "ts"
             } else {
                 task.effective_override.timestamp_column = Some("different_ts".into());
             }
-            let error = reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-                .await
-                .err()
-                .unwrap();
+            let error = reconcile_prior_watermarks(
+                &warehouse,
+                &state,
+                &pipeline,
+                &[task],
+                &scope,
+                PriorAppends::Rederive,
+            )
+            .await
+            .err()
+            .unwrap();
             assert!(format!("{error:#}").contains("source or watermark column"));
             assert!(
                 !state
@@ -60976,9 +61101,16 @@ timestamp_column = "ts"
             pattern_separator: "__".into(),
             pattern_components: vec![],
         });
-        reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-            .await
-            .unwrap();
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[task],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         assert!(
             state
                 .get_run_progress("old")
@@ -61002,9 +61134,16 @@ timestamp_column = "ts"
         let (_dir, warehouse, state, mut pipeline, task, scope, descriptor) =
             checkpoint_recovery_boundary_fixture().await;
         pipeline.strategy = "full_refresh".into();
-        let replaced = reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-            .await
-            .unwrap();
+        let replaced = reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[task],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         assert_eq!(replaced.len(), 1);
         assert_eq!(
             replaced[0].required_targets,
@@ -61044,6 +61183,7 @@ timestamp_column = "ts"
             &pipeline,
             std::slice::from_ref(&task),
             &scope,
+            PriorAppends::Rederive,
         )
         .await
         .unwrap();
@@ -61149,6 +61289,7 @@ timestamp_column = "ts"
                 &pipeline,
                 std::slice::from_ref(&task),
                 &scope,
+                PriorAppends::Rederive,
             )
             .await
             .unwrap();
@@ -61279,6 +61420,7 @@ timestamp_column = "ts"
                 &pipeline,
                 std::slice::from_ref(&task),
                 &scope,
+                PriorAppends::Rederive,
             )
             .await
             .unwrap_or_else(|error| panic!("{case}: must not refuse: {error:#}"));
@@ -61321,9 +61463,16 @@ timestamp_column = "ts"
         renamed.pipeline = "p1_renamed".into();
 
         // A renamed run that plans other targets leaves the intent alone.
-        reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[], &renamed)
-            .await
-            .unwrap();
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[],
+            &renamed,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         let progress = state.get_run_progress("old").unwrap().unwrap();
         assert!(!progress.watermarks_confirmed);
         assert_eq!(
@@ -61337,6 +61486,7 @@ timestamp_column = "ts"
             &pipeline,
             std::slice::from_ref(&task),
             &renamed,
+            PriorAppends::Rederive,
         )
         .await
         .unwrap();
@@ -61441,6 +61591,7 @@ timestamp_column = "ts"
             &pipeline,
             std::slice::from_ref(&task),
             &scope,
+            PriorAppends::Rederive,
         )
         .await
         .unwrap();
@@ -61502,10 +61653,17 @@ timestamp_column = "ts"
                 &[descriptor],
             )
             .unwrap();
-        let error = reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[], &scope)
-            .await
-            .err()
-            .unwrap();
+        let error = reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(format!("{error:#}").contains("conflicting recovery source/timestamp contracts"));
         assert_eq!(
             state.get_watermark(&key).unwrap().unwrap().last_value,
@@ -61535,10 +61693,17 @@ timestamp_column = "ts"
             pattern_separator: "__".into(),
             pattern_components: vec![],
         });
-        let error = reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-            .await
-            .err()
-            .unwrap();
+        let error = reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[task],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             format!("{error:#}").contains("cannot recover run 'old': its source contract differs"),
             "{error:#}"
@@ -61609,6 +61774,7 @@ timestamp_column = "ts"
             &pipeline,
             std::slice::from_ref(&task),
             &scope,
+            PriorAppends::Rederive,
         )
         .await
         .unwrap();
@@ -61671,6 +61837,7 @@ timestamp_column = "ts"
             &pipeline,
             std::slice::from_ref(&task),
             &scope,
+            PriorAppends::Rederive,
         )
         .await
         .unwrap();
@@ -61935,9 +62102,16 @@ timestamp_column = "ts"
         let (_dir, warehouse, state, pipeline, task, mut scope, descriptor) =
             checkpoint_recovery_boundary_fixture().await;
         scope.target.as_mut().unwrap().adapter = "renamed-target".into();
-        reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-            .await
-            .unwrap();
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[task],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         assert!(
             state
                 .get_run_progress("old")
@@ -61972,9 +62146,16 @@ timestamp_column = "ts"
         );
         assert_eq!(state.sweep_retention(&policy).unwrap().runs_deleted, 0);
         assert!(state.get_run_progress("old").unwrap().is_some());
-        reconcile_prior_watermarks(&warehouse, &state, &pipeline, &[task], &scope)
-            .await
-            .unwrap();
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[task],
+            &scope,
+            PriorAppends::Rederive,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             state.sweep_retention_dry_run(&policy).unwrap().runs_deleted,
             1
@@ -63687,6 +63868,159 @@ timestamp_column = "ts"
                 .is_some(),
             "the interrupted checkpoint must reach the remote state"
         );
+    }
+
+    /// #3147: a run that will not append to a recorded target does not check
+    /// it, and leaves the earlier run unconfirmed for one that will.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_target_outside_the_run_keeps_the_earlier_run_unconfirmed() {
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        let target = TableRef {
+            catalog: "memory".into(),
+            schema: "tgt".into(),
+            table: "events".into(),
+        };
+        let scope = test_resume_scope("p1");
+        state
+            .init_run_progress_with_recovery(
+                "run-old",
+                &[target.full_name()],
+                Some(&scope),
+                &[rocky_core::state::WatermarkRecoveryTable {
+                    source: target.clone(),
+                    target: target.clone(),
+                    timestamp_column: "ts".into(),
+                    prior_watermark: None,
+                }],
+            )
+            .unwrap();
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[],
+            &scope,
+            PriorAppends::Refuse,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !state
+                .get_run_progress("run-old")
+                .unwrap()
+                .unwrap()
+                .watermarks_confirmed
+        );
+    }
+
+    /// #3147: on an adapter with no watermark recovery, a run that appends and
+    /// never stores the new watermark leaves the old one in the remote state.
+    /// Another pod appended the same rows again. The run records its append
+    /// plan, and the next run refuses a table with rows past the watermark.
+    /// A plan whose copy appended nothing refuses nothing.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_lost_watermark_without_recovery_does_not_append_twice_from_remote_state() {
+        use rocky_core::test_harness::CrossPodHarness;
+        use rocky_core::traits::WarehouseAdapter;
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        for appended in [true, false] {
+            let harness = CrossPodHarness::new_s3_like();
+            let config = rt.block_on(checkpoint_ordering_project(
+                harness.pod_a.dir.path(),
+                "skip",
+            ));
+            for pod in [&harness.pod_a, &harness.pod_b] {
+                super::NO_WATERMARK_RECOVERY_FOR_TEST
+                    .lock()
+                    .unwrap()
+                    .insert(pod.state_path.clone());
+            }
+            let run = |state: &std::path::Path, run_id: &str| {
+                rt.block_on(checkpoint_ordering_run(&config, state, run_id, false))
+            };
+            run(&harness.pod_a.state_path, "seed").unwrap();
+            let db_path = harness.pod_a.dir.path().join("warehouse.duckdb");
+            let execute = |sql: &str| {
+                let warehouse =
+                    rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db_path).unwrap();
+                rt.block_on(warehouse.execute_query(sql)).unwrap()
+            };
+            let count = || {
+                execute("SELECT COUNT(*) FROM staging__acme.t00").rows[0][0]
+                    .to_string()
+                    .trim_matches('"')
+                    .to_string()
+            };
+            if appended {
+                execute("INSERT INTO raw__acme.t00 VALUES (1, TIMESTAMP '2026-03-02 12:00:00')");
+            }
+            let run_id = format!("lost-{appended}");
+            super::FAIL_WATERMARK_FLUSH_FOR_TEST
+                .lock()
+                .unwrap()
+                .insert(run_id.clone());
+            run(&harness.pod_a.state_path, &run_id).unwrap();
+            let after_lost = count();
+
+            rt.block_on(harness.download(&harness.pod_b)).unwrap();
+            let next = run(&harness.pod_b.state_path, &format!("next-{appended}"));
+            assert_eq!(
+                count(),
+                after_lost,
+                "appended={appended}: the rows must not be appended again"
+            );
+            assert_eq!(next.is_err(), appended, "appended={appended}: {next:?}");
+            let store = harness.open_store(&harness.pod_b);
+            assert_eq!(
+                store.list_watermarks().unwrap()[0].1.append_unconfirmed,
+                appended
+            );
+        }
+    }
+
+    /// #3147: the plan is uploaded before the first copy, so a killed run
+    /// leaves it behind. A strict publication failure stops the copy.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn without_recovery_the_append_plan_is_published_before_the_copy() {
+        use rocky_core::fault_store::{FaultMode, FaultOp};
+        use rocky_core::test_harness::CrossPodHarness;
+        let _serial = rocky_core::state_sync::remote_testing::serial_guard();
+        let rt = remote_state_test_runtime();
+        let harness = CrossPodHarness::new_s3_like();
+        let config = rt.block_on(checkpoint_ordering_project(
+            harness.pod_a.dir.path(),
+            "fail",
+        ));
+        super::NO_WATERMARK_RECOVERY_FOR_TEST
+            .lock()
+            .unwrap()
+            .insert(harness.pod_a.state_path.clone());
+        harness.faults.arm(FaultOp::Put, FaultMode::FailAll);
+        let error = rt
+            .block_on(checkpoint_ordering_run(
+                &config,
+                &harness.pod_a.state_path,
+                "unpublished",
+                false,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("could not publish replication recovery intent before copying"),
+            "{error:#}"
+        );
+        assert!(!rt.block_on(target_table_exists(
+            &harness.pod_a.dir.path().join("warehouse.duckdb"),
+            "staging__acme",
+            "t00",
+        )));
     }
 
     #[cfg(feature = "duckdb")]
