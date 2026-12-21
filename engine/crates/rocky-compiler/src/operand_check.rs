@@ -560,6 +560,9 @@ impl OperandTarget {
 pub struct TargetDialects {
     by_model: std::collections::HashMap<String, OperandTarget>,
     otherwise: OperandTarget,
+    /// The schema a bare table name is read from on every warehouse of the
+    /// project, when Rocky can know it (#3059).
+    default_schema: Option<String>,
 }
 
 impl TargetDialects {
@@ -568,12 +571,24 @@ impl TargetDialects {
         Self {
             by_model: std::collections::HashMap::new(),
             otherwise: target,
+            default_schema: None,
         }
     }
 
     /// `model` runs on `target`, whatever the default says.
     pub fn set(&mut self, model: impl Into<String>, target: OperandTarget) {
         self.by_model.insert(model.into(), target);
+    }
+
+    /// Every model reads a bare table name from `schema`.
+    pub fn set_default_schema(&mut self, schema: impl Into<String>) {
+        self.default_schema = Some(schema.into());
+    }
+
+    /// The schema a bare table name is read from, or `None` when Rocky cannot
+    /// know it.
+    pub fn default_schema(&self) -> Option<&str> {
+        self.default_schema.as_deref()
     }
 
     /// The target of `model`.
