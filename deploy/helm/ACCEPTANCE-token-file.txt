@@ -1,0 +1,58 @@
+
+== 0  Provenance
+2026-12-21T14:30:36Z
+v4.3.3+gcd79a89
+Client Version: v1.37.4
+image: rocky:token-file
+commit: 0b56cd67e
+
+== 1  Render
+  PASS  --token-file is passed  (1)
+  PASS  no subPath  (0)
+  PASS  no ROCKY_SERVE_TOKEN  (0)
+  PASS  no --token-scope  (0)
+  PASS  extraEnv ROCKY_SERVE_TOKEN is refused
+  PASS  extraEnv ROCKY_SERVE_TOKEN_SCOPE is refused
+  PASS  resident without a webhook secret, UI off
+
+== 2  Install
+Waiting for deployment "rocky-tok" rollout to finish: 0 of 1 updated replicas are available...
+deployment "rocky-tok" successfully rolled out
+  PASS  the pod starts with the token file  (0)
+
+== 3  Owner and mode of the mount
+drwxr-xr-x    1 0        0             4096 Dec 21 14:30 /
+drwxr-xr-x    1 0        0             4096 Dec 21 14:30 /etc
+drwxr-xr-x    3 0        0             4096 Dec 21 14:30 /etc/rocky
+drwxrwsrwt    3 0        65532          100 Dec 21 14:30 /etc/rocky/tokens
+/etc/rocky/tokens:
+total 4
+drwxrwsrwt    3 0        65532          100 Dec 21 14:30 .
+drwxr-xr-x    3 0        0             4096 Dec 21 14:30 ..
+drwxr-sr-x    2 0        65532           60 Dec 21 14:30 ..2026_12_21_14_30_48.599871310
+lrwxrwxrwx    1 0        65532           31 Dec 21 14:30 ..data -> ..2026_12_21_14_30_48.599871310
+lrwxrwxrwx    1 0        65532           18 Dec 21 14:30 tokens.toml -> ..data/tokens.toml
+
+/etc/rocky/tokens/..2026_12_21_14_30_48.599871310:
+total 4
+drwxr-sr-x    2 0        65532           60 Dec 21 14:30 .
+drwxrwsrwt    3 0        65532          100 Dec 21 14:30 ..
+-r--r-----    1 0        65532          207 Dec 21 14:30 tokens.toml
+
+== 4  The server reads it
+  PASS  the named token reads the API  (200)
+  PASS  a token that is not in the file  (401)
+  PASS  no token  (401)
+  PASS  a read-only entry cannot write  (403)
+
+== 5  A revocation reaches the running pod
+  PASS  the revoked token is refused  (401)
+  after 67s
+  PASS  without a restart  (35ba1d31-85b0-4c5f-9c47-96b732ce089b)
+
+== 6  Control: a group-writable mount is refused
+    /etc/rocky/tokens/..2026_12_21_14_32_00.3844167699/tokens.toml can be changed by other local users. It must belong to the user running the server (or root) and must not be writable by group or others (`chmod go-w`)
+  PASS  the server refuses mode 0660  (yes)
+
+== Result
+15 passed, 0 failed
