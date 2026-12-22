@@ -4741,6 +4741,10 @@ fn edge_input_is_known(edge: &crate::semantic::LineageEdge, relations: Relations
 /// guessed nullable bit (nullable, the safe answer for a contract or a
 /// `NOT NULL` check, but not evidence). A check that would refuse a model
 /// because the column "is nullable" must ask this first.
+///
+/// A read through a name that two relations share has an edge from each, and
+/// only one of them is the read (#3183). Its nullable bit is proven when the
+/// column is nullable in every one.
 fn nullability_is_proven(
     graph: &SemanticGraph,
     relations: Relations<'_>,
@@ -4765,9 +4769,13 @@ fn nullability_is_proven(
                 .is_none()
     });
     !reaches_edgeless_column
-        && edges
-            .into_iter()
-            .all(|edge| edge_input_is_known(edge, relations))
+        && edges.into_iter().all(|edge| {
+            edge_input_is_known(edge, relations)
+                && (!graph.is_shared_name_read(&edge.target.model, &edge.source.column)
+                    || relations
+                        .column(&edge.target.model, &edge.source.model, &edge.source.column)
+                        .is_some_and(|input| input.nullable))
+        })
 }
 
 /// Refine explicit casts by parsing their target types from the model SQL.
@@ -7452,16 +7460,27 @@ pub(crate) fn select_type_scope(
             .and_modify(|ty| *ty = (RockyType::Unknown, true))
             .or_insert_with(|| (col.data_type.clone(), col.nullable));
     }
-    for relation in &from_scope.relations {
+    for (i, relation) in from_scope.relations.iter().enumerate() {
+        // `t1 AS "O" JOIN t2 AS o`: a qualifier has lost its quotes here, so
+        // it may name either one. A column is then non-null only when it is so
+        // in both, and has a type only when both agree (#3183).
+        let shares_name = from_scope.relations[..i].iter().any(|earlier| {
+            earlier.qualifier != relation.qualifier
+                && CiStr::new(&earlier.qualifier) == CiStr::new(&relation.qualifier)
+        });
+        let columns = type_scope
+            .qualified
+            .entry(CiKey::owned(relation.qualifier.clone()))
+            .or_default();
         for col in &relation.columns {
-            type_scope
-                .qualified
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .insert(
-                    CiKey::owned(col.name.clone()),
-                    (col.data_type.clone(), col.nullable),
-                );
+            let mut ty = (col.data_type.clone(), col.nullable);
+            if shares_name && let Some(earlier) = columns.get(CiStr::new(&col.name)) {
+                ty.1 |= earlier.1;
+                if ty.0 != earlier.0 {
+                    ty.0 = RockyType::Unknown;
+                }
+            }
+            columns.insert(CiKey::owned(col.name.clone()), ty);
         }
     }
     (from_scope, type_scope)
@@ -17316,6 +17335,86 @@ mod tests {
         )]);
         let result = time_interval_compile(sql, sources);
         assert!(has_code(&result, "E022"), "{:?}", result.diagnostics);
+    }
+
+    /// #3183: `t1 AS "O" JOIN t2 AS o`. A qualifier has lost its quotes, so
+    /// either relation may be the one read. A column is non-null only when it
+    /// is so in both, and `E022` needs it to be nullable in both.
+    #[test]
+    fn a_time_column_read_through_a_shared_name_takes_both_nullable_bits() {
+        let sources = || {
+            let dates = |nullable| {
+                source_schema(&[
+                    ("order_date", RockyType::Date, nullable),
+                    ("ts", RockyType::Timestamp, false),
+                ])
+            };
+            HashMap::from([
+                ("raw.nullable".to_string(), dates(true)),
+                ("raw.nullable2".to_string(), dates(true)),
+                ("raw.required".to_string(), dates(false)),
+                ("raw.required2".to_string(), dates(false)),
+            ])
+        };
+        for (first, second, nullable, e022) in [
+            ("nullable", "required", true, false),
+            ("required", "nullable", true, false),
+            ("required", "required2", false, false),
+            ("nullable", "nullable2", true, true),
+        ] {
+            for qualifier in ["\"O\"", "o"] {
+                let sql = format!(
+                    "SELECT CAST({qualifier}.order_date AS DATE) AS order_date \
+                     FROM raw.{first} AS \"O\" JOIN raw.{second} AS o ON TRUE \
+                     WHERE {qualifier}.ts >= @start_date AND {qualifier}.ts < @end_date"
+                );
+                let result = time_interval_compile(&sql, sources());
+                let col = column(&result, "m", "order_date");
+                assert_eq!(col.data_type, RockyType::Date, "{sql}");
+                assert_eq!(col.nullable, nullable, "{sql}");
+                assert_eq!(
+                    has_code(&result, "E022"),
+                    e022,
+                    "{sql}: {:?}",
+                    result.diagnostics
+                );
+            }
+        }
+    }
+
+    /// #3183: through a shared name, a bare read has no known type (the two
+    /// tables may differ), `COUNT` stays a non-null integer, and `TRY_CAST`
+    /// stays nullable.
+    #[test]
+    fn a_read_through_a_shared_name_keeps_only_what_both_tables_agree_on() {
+        let sources = || {
+            HashMap::from([
+                (
+                    "raw.a".to_string(),
+                    source_schema(&[("order_date", RockyType::Date, false)]),
+                ),
+                (
+                    "raw.b".to_string(),
+                    source_schema(&[("order_date", RockyType::String, false)]),
+                ),
+            ])
+        };
+        for (projection, data_type, nullable) in [
+            ("o.order_date", RockyType::Unknown, true),
+            ("COUNT(o.order_date)", RockyType::Int64, false),
+            ("TRY_CAST(o.order_date AS DATE)", RockyType::Date, true),
+        ] {
+            let sql = format!(
+                "SELECT {projection} AS order_date FROM raw.a AS \"O\" JOIN raw.b AS o ON TRUE"
+            );
+            let result = time_interval_compile(&sql, sources());
+            let col = column(&result, "m", "order_date");
+            assert_eq!(
+                (&col.data_type, col.nullable),
+                (&data_type, nullable),
+                "{sql}"
+            );
+        }
     }
 
     /// `raw.orders` with a nullable `order_date`, a NOT NULL `fallback_date`,

@@ -6,7 +6,7 @@
 
 use rocky_core::physical_edges::fold_identifier;
 use rocky_sql::dialect::ParseDialect;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -104,6 +104,12 @@ pub struct ModelSchema {
     /// as fully understood). Read it through [`Self::lineage_is_incomplete`].
     #[serde(default)]
     pub lineage_gaps: Option<Vec<LineageGap>>,
+    /// The columns, lower-cased, this model may read through a name that two
+    /// of its relations share, carried through from
+    /// [`rocky_sql::lineage::LineageResult::shared_name_columns`] (#3183). An
+    /// edge of such a column is a possible read, not a certain one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_name_columns: BTreeSet<String>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -596,6 +602,16 @@ impl SemanticGraph {
         self.edge_by_target_column
             .get(&key)
             .map(|&idx| &self.edges[idx])
+    }
+
+    /// Whether `model` may read a source column named `column` through a name
+    /// that two of its relations share. See
+    /// [`ModelSchema::shared_name_columns`].
+    pub fn is_shared_name_read(&self, model: &str, column: &str) -> bool {
+        self.models.get(model).is_some_and(|schema| {
+            !schema.shared_name_columns.is_empty()
+                && schema.shared_name_columns.contains(&column.to_lowercase())
+        })
     }
 
     /// Trace a column backward to its ultimate sources.
@@ -1493,6 +1509,7 @@ pub fn build_semantic_graph(
                 unresolved_projections,
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
+                shared_name_columns: lineage_result.shared_name_columns.clone(),
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())

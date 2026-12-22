@@ -328,17 +328,6 @@ fn reads_upstream_unsure(head: &CompileResult, model: &str, sql: &str, upstream:
     })
 }
 
-/// Whether `model` reads `column` through a name that two relations share
-/// ignoring case (`other AS "O" JOIN orders AS o`, #3183). Lineage then has an
-/// edge from each of them, so an edge does not prove the read.
-fn reads_through_shared_name(head: &CompileResult, model: &str, column: &str) -> bool {
-    let dialect = head.project.target_dialects.parse_dialect(model);
-    head.project.model(model).is_some_and(|m| {
-        rocky_sql::lineage::extract_lineage_with(&m.sql, dialect)
-            .is_ok_and(|l| l.shared_name_columns.contains(&column.to_lowercase()))
-    })
-}
-
 fn sorted(set: &BTreeSet<String>) -> Vec<String> {
     set.iter().cloned().collect()
 }
@@ -406,7 +395,10 @@ fn classify_removed_column_consumers(
             reason,
         };
 
-        if !now.is_empty() && head.is_some_and(|h| reads_through_shared_name(h, &consumer, column))
+        // Lineage has an edge from each relation such a name can mean, so an
+        // edge does not prove the read (#3183).
+        if !now.is_empty()
+            && head.is_some_and(|h| h.semantic_graph.is_shared_name_read(&consumer, column))
         {
             out.push(impact(
                 ConsumerImpactStatus::Unknown,
