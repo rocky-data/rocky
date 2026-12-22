@@ -65374,8 +65374,12 @@ timestamp_column = "ts"
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn a_failed_recovery_check_names_the_unfinished_run() {
-        let (_dir, warehouse, state, pipeline, task, scope, mut descriptor) =
+        let (_dir, warehouse, state, _, task, scope, mut descriptor) =
             checkpoint_recovery_boundary_fixture().await;
+        // The run appends to the table under the recorded contract, so only
+        // the failed check can stop it (#3176).
+        let pipeline =
+            parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"no_such_column\"\n");
         descriptor.timestamp_column = "no_such_column".into();
         state
             .init_run_progress_with_recovery(
@@ -65389,7 +65393,7 @@ timestamp_column = "ts"
             &warehouse,
             &state,
             &pipeline,
-            &[],
+            &[task],
             &scope,
             PriorAppends::Rederive,
             true,
@@ -65398,7 +65402,12 @@ timestamp_column = "ts"
         .err()
         .unwrap();
         let message = format!("{error:#}");
-        for part in ["unfinished run 'old'", "pipeline 'p1'", "full_refresh"] {
+        for part in [
+            "could not check",
+            "unfinished run 'old'",
+            "pipeline 'p1'",
+            "full_refresh",
+        ] {
             assert!(message.contains(part), "{part}: {message}");
         }
     }
