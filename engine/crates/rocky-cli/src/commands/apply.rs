@@ -12936,6 +12936,11 @@ mode = "tag"
             narrow_pipeline_globs(root, &config)?;
             std::fs::create_dir_all(root.join("seeds"))?;
             std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+            std::fs::write(
+                root.join("seeds/countries.toml"),
+                "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+                 schema = \"seeds\"\ntable = \"countries\"\n",
+            )?;
             deny_human_apply(&config, target)?;
             let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
 
