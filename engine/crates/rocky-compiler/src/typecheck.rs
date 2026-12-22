@@ -6,6 +6,7 @@
 //! incompatibilities, and provides diagnostics with suggestions.
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
+use rocky_sql::lineage::calls_expanding_function;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -150,8 +151,8 @@ impl<'a> Relations<'a> {
             // A warehouse schema cache is keyed `<schema>.<table>`.
             let schema = &self.graph.default_schema.as_ref()?.schema;
             self.typed.get(&format!("{schema}.{read}")).or_else(|| {
-                let folded = rocky_core::physical_edges::fold_identifier(read);
-                self.typed.get(&format!("{schema}.{folded}"))
+                self.typed
+                    .get(&rocky_core::schema_cache::bare_read_cache_key(schema, read))
             })
         })
         .map(Vec::as_slice)
@@ -1523,41 +1524,6 @@ pub(crate) fn has_provably_fixed_output_names(
             item if plain_star_is_known => crate::semantic::is_plain_star(item),
             _ => false,
         })
-}
-
-/// Whether `expr` calls a function that can return several columns.
-fn calls_expanding_function(expr: &Expr) -> bool {
-    use std::ops::ControlFlow;
-    ast::visit_expressions(expr, |e| match e {
-        Expr::Function(function)
-            if function
-                .name
-                .0
-                .last()
-                .and_then(ast::ObjectNamePart::as_ident)
-                .is_some_and(|ident| {
-                    matches!(
-                        ident.value.to_ascii_lowercase().as_str(),
-                        "unnest"
-                            | "explode"
-                            | "explode_outer"
-                            | "posexplode"
-                            | "posexplode_outer"
-                            | "inline"
-                            | "inline_outer"
-                            | "json_tuple"
-                            | "stack"
-                            | "columns"
-                            | "unpack"
-                            | "flatten"
-                    )
-                }) =>
-        {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
 }
 
 /// Validate a model's `time_interval` strategy against its typed output schema.
@@ -7570,9 +7536,10 @@ fn table_factor_alias(factor: &TableFactor) -> Option<&ast::TableAlias> {
 }
 
 /// Whether `sql` renames columns with a column-list alias: a table or
-/// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage does not
-/// apply such a rename, so the model needs inference to check its types
-/// (#2572). A query that does not parse answers `false`.
+/// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage applies
+/// such a rename only where it knows the output positions (#3187), so the
+/// model needs inference to check its types (#2572). A query that does not
+/// parse answers `false`.
 fn sql_has_column_list_alias(sql: &str, dialect: ParseDialect) -> bool {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;

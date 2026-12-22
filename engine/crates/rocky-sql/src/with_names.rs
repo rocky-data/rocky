@@ -203,6 +203,19 @@ impl UnderRule {
     }
 }
 
+/// Whether the single identifier `reference` names the relation bound as
+/// `binding`, under every rule in `rules`. `None` when it depends on the
+/// warehouse, or on a setting Rocky does not read (#3183).
+pub fn same_name(rules: NameRules, binding: &ast::Ident, reference: &ast::Ident) -> Option<bool> {
+    let mut names = WithNames::new(rules);
+    names.insert(binding, ());
+    match names.get(&reference.to_string()) {
+        WithRead::Cte(&()) => Some(true),
+        WithRead::NotACte => Some(false),
+        WithRead::SomeCte | WithRead::Unsure => None,
+    }
+}
+
 /// The `WITH` names in scope of one query, and what each holds (#2674).
 #[derive(Debug, Clone)]
 pub struct WithNames<V> {

@@ -279,6 +279,172 @@ fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
     );
 }
 
+/// A `SELECT *` expands what the read reaches (#3059): the model a bare read
+/// is bound to when it writes the default schema, and the `main.<name>` cache
+/// entry of a source table. With no default schema, neither is expanded. A
+/// qualified read of an upstream model's target takes that model's columns.
+#[test]
+fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "dim_customers",
+        "customers",
+        "SELECT CAST(1 AS BIGINT) AS id",
+        "",
+    );
+    write_model(dir.path(), "bound", "bound", "SELECT * FROM customers", "");
+    write_model(
+        dir.path(),
+        "in_cte",
+        "in_cte",
+        "WITH c AS (SELECT * FROM orders) SELECT * FROM c",
+        "",
+    );
+    write_model(dir.path(), "src", "src", "SELECT * FROM orders", "");
+    write_model(
+        dir.path(),
+        "by_schema",
+        "by_schema",
+        "SELECT * FROM main.customers",
+        "depends_on = [\"dim_customers\"]",
+    );
+    write_model(
+        dir.path(),
+        "by_catalog",
+        "by_catalog",
+        "SELECT * FROM warehouse.main.customers",
+        "depends_on = [\"dim_customers\"]",
+    );
+    let columns = |default_schema: Option<&str>, reader: &str| {
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            source_schemas: HashMap::from([(
+                "main.orders".to_string(),
+                vec![column("status", RockyType::String)],
+            )]),
+            target_dialects: duckdb(default_schema),
+            ..Default::default()
+        })
+        .expect("compile");
+        result.type_check.typed_models[reader]
+            .iter()
+            .map(|c| (c.name.clone(), c.data_type.clone()))
+            .collect::<Vec<_>>()
+    };
+    let id = vec![("id".to_string(), RockyType::Int64)];
+    let status = vec![("status".to_string(), RockyType::String)];
+    assert_eq!(columns(Some("main"), "bound"), id);
+    assert_eq!(columns(Some("main"), "src"), status);
+    assert_eq!(columns(Some("main"), "in_cte"), status);
+    assert_eq!(columns(Some("main"), "by_schema"), id);
+    assert_eq!(columns(Some("main"), "by_catalog"), id);
+    for reader in ["bound", "src", "in_cte"] {
+        assert!(columns(None, reader).is_empty(), "{reader}");
+    }
+}
+
+/// A star spelled exactly like a mixed-case model name is typed by that name
+/// (`binding_decides`), so it must not take columns from the table the read
+/// reaches: names and types would come from two tables. Model `Customers`
+/// writes `customers_v2` and model `dim_customers` writes `customers`. Model
+/// `Orders` writes `orders_v2` and `main.orders` is a source table. A spelling
+/// that names no model still expands.
+#[test]
+fn a_star_over_a_mixed_case_model_name_is_not_expanded_from_another_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = [
+        (
+            "Customers",
+            "customers_v2",
+            "SELECT CAST(1 AS VARCHAR) AS id",
+        ),
+        (
+            "dim_customers",
+            "customers",
+            "SELECT CAST(1 AS BIGINT) AS id, 2 AS x",
+        ),
+        ("Orders", "orders_v2", "SELECT CAST(1 AS VARCHAR) AS id"),
+        ("k", "k", "SELECT 1 AS n"),
+        ("k2", "k2", "SELECT n FROM k"),
+        ("star", "star", "SELECT * FROM Customers"),
+        (
+            "in_cte",
+            "in_cte",
+            "WITH c AS (SELECT * FROM Customers) SELECT * FROM c",
+        ),
+        ("src", "src", "SELECT * FROM Orders CROSS JOIN k2"),
+        (
+            "other_spelling",
+            "other_spelling",
+            "SELECT * FROM CUSTOMERS",
+        ),
+    ];
+    for (name, table, sql) in models {
+        write_model(dir.path(), name, table, sql, "");
+    }
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.orders".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = |reader: &str| {
+        result.type_check.typed_models[reader]
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert!(columns("star").is_empty(), "{:?}", columns("star"));
+    assert!(columns("in_cte").is_empty(), "{:?}", columns("in_cte"));
+    // Only `k2`'s column: nothing from the source table `orders`.
+    assert_eq!(columns("src"), ["n"]);
+    assert_eq!(columns("other_spelling"), ["id", "x"]);
+}
+
+/// #3183: the schema cache lower-cases ASCII letters only, so a bare read of a
+/// table outside ASCII is looked up that way too.
+#[test]
+fn a_bare_read_outside_ascii_is_typed_from_the_default_schema_cache() {
+    let key = rocky_core::schema_cache::schema_cache_key("c", "main", "CAF\u{c9}");
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "menu",
+        "menu",
+        "SELECT status FROM \"CAF\u{c9}\"",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "star",
+        "star",
+        "SELECT * FROM \"CAF\u{c9}\"",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            key.strip_prefix("c.").unwrap().to_string(),
+            vec![column("status", RockyType::String)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    for reader in ["menu", "star"] {
+        let columns: Vec<_> = result.type_check.typed_models[reader]
+            .iter()
+            .map(|c| (c.name.as_str(), &c.data_type))
+            .collect();
+        assert_eq!(columns, [("status", &RockyType::String)], "{reader}");
+    }
+}
+
 /// DuckDB, reading bare names from `default_schema` when one is given.
 fn duckdb(default_schema: Option<&str>) -> TargetDialects {
     let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
@@ -366,4 +532,174 @@ fn a_qualified_read_of_a_model_target_keeps_the_model_in_the_read_list() {
     assert_eq!(graph.read_model("mixed", "orders"), None);
     assert!(graph.may_read_model("mixed", "orders"));
     assert_eq!(graph.read_upstream("mixed"), vec!["orders"]);
+}
+
+/// The typed column names of `time_interval` model `ti` over `up (id, ts, s)`,
+/// and whether `E020` (time column missing) fires for it (#3187).
+fn column_list_model(sql: &str) -> (Vec<String>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "up",
+        "up",
+        "SELECT id, ts, s FROM raw.events",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "ti",
+        "ti",
+        &format!("{sql} WHERE ts >= @start_date AND ts < @end_date"),
+        "[strategy]\ntype = \"time_interval\"\ntime_column = \"ts\"\ngranularity = \"day\"\n",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![
+                column("id", RockyType::Int64),
+                column("ts", RockyType::Date),
+                column("s", RockyType::String),
+            ],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = result.semantic_graph.model_schema("ti").map(|schema| {
+        schema
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    });
+    let missing = result
+        .diagnostics
+        .iter()
+        .any(|d| &*d.model == "ti" && &*d.code == "E020");
+    (columns.unwrap_or_default(), missing)
+}
+
+/// A column list over items with no name of their own keeps every listed name
+/// and the names it does not reach, so a valid model is not refused (#3187).
+#[test]
+fn a_column_list_keeps_the_time_column_of_a_time_interval_model() {
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (SELECT COUNT(*), ts FROM up GROUP BY ts) AS d(n, ts)",
+            ["n", "ts"],
+        ),
+        (
+            "SELECT * FROM (SELECT id + 1, ts FROM up) AS d(id2, ts)",
+            ["id2", "ts"],
+        ),
+        (
+            "SELECT * FROM (SELECT id + 1, ts FROM up) AS d(id2)",
+            ["id2", "ts"],
+        ),
+        (
+            "WITH i(id2) AS (SELECT id + 1, ts FROM up) SELECT * FROM i",
+            ["id2", "ts"],
+        ),
+        (
+            "WITH i(n, ts) AS (SELECT COUNT(*), ts FROM up GROUP BY ts) SELECT * FROM i",
+            ["n", "ts"],
+        ),
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (expected.map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// A list over a star or a multi-column function is ignored: the time column
+/// it does not reach stays, as it did before #3187.
+#[test]
+fn a_column_list_over_a_star_loses_no_column() {
+    for sql in [
+        "SELECT * FROM (SELECT * FROM up) AS d(id, ts)",
+        "SELECT * FROM (SELECT * FROM up) AS d(id)",
+        "WITH i(id) AS (SELECT * FROM up) SELECT * FROM i",
+        "WITH i AS (SELECT * FROM up) SELECT * FROM i AS k(id)",
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (["id", "ts", "s"].map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// A star in a derived table claims no column of a `WITH` name (#3187). The
+/// known columns can be only a part of the model's, and a `MERGE` from
+/// `rocky emit-sql` would then update only those (#3192).
+#[test]
+fn a_derived_star_over_a_with_name_claims_no_column() {
+    for sql in [
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
+        "WITH i AS (SELECT id, ts FROM up) \
+         SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
+        "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
+         SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d",
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) AS d(a, ts)",
+    ] {
+        assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+    }
+}
+
+/// The columns that reach the model without the `WITH` name stay, so a valid
+/// `time_interval` model is not refused (#3187).
+#[test]
+fn a_with_name_in_a_derived_table_hides_no_time_column() {
+    for (sql, expected) in [
+        // A `WITH` name over the table of the same name.
+        (
+            "WITH up AS (SELECT *, id * 2 AS total FROM up) SELECT * FROM (SELECT * FROM up) d",
+            &["id", "ts", "s"][..],
+        ),
+        // A join with a table.
+        (
+            "WITH i AS (SELECT 1 AS k) SELECT * FROM (SELECT * FROM i JOIN up ON true) d",
+            &["id", "ts", "s"],
+        ),
+        // A list over items read from a body with no lineage.
+        (
+            "WITH i AS (VALUES (1, DATE '2026-01-01')) \
+             SELECT * FROM (SELECT col0, col1 FROM i) AS d(n, ts)",
+            &["n", "ts"],
+        ),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(column_list_model(sql), (expected, false), "{sql}");
+    }
+}
+
+/// A `WITH` body whose derived star leaves a `WITH` name out keeps the
+/// model's lineage gap (#3187).
+#[test]
+fn a_left_out_with_name_keeps_the_lineage_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", "SELECT id FROM raw.events", "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "WITH i AS (SELECT id FROM up), \
+         x AS (SELECT * FROM (SELECT * FROM i JOIN up ON true) d) SELECT * FROM x",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let schema = result.semantic_graph.model_schema("reader").unwrap();
+    let gaps = schema.lineage_gaps.as_deref().unwrap_or_default();
+    assert!(
+        gaps.contains(&rocky_sql::lineage::LineageGap::UnresolvedStar),
+        "{gaps:?}"
+    );
 }
