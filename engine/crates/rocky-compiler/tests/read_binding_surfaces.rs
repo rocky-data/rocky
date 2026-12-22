@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
-use rocky_compiler::operand_check::{OperandDialect, TargetDialects, check_operand_types};
+use rocky_compiler::operand_check::{
+    OperandDialect, TargetDialects, check_operand_types_per_model,
+};
 use rocky_compiler::types::{RockyType, TypedColumn};
 
 fn write_model(dir: &Path, name: &str, table: &str, sql: &str, extra: &str) {
@@ -192,11 +194,12 @@ fn the_e059_reason_reads_the_schema_the_read_reaches() {
 /// Model `orders` writes `orders` and sums its own `status`. The cache says
 /// `status` is a string; the model's output says it is an integer. `SUM`
 /// over a string is refused on DuckDB (`E042`), so the refusal shows which
-/// type the self-read took. Only a cache entry keyed by the bare name types
-/// it: the DuckDB seed path of `rocky test` and `rocky ci` writes those.
+/// type the self-read took. A cache entry keyed by the bare name types it
+/// (the DuckDB seed path of `rocky test` and `rocky ci` writes those), and so
+/// does a `<default schema>.<name>` entry when the default schema is known.
 #[test]
 fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
-    let run = |cache_key: Option<&str>| {
+    let run = |cache_key: Option<&str>, default_schema: Option<&str>| {
         let dir = tempfile::tempdir().unwrap();
         write_model(
             dir.path(),
@@ -211,7 +214,7 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
         let result = compile(&CompilerConfig {
             models_dir: dir.path().to_path_buf(),
             source_schemas,
-            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            target_dialects: duckdb(default_schema),
             ..Default::default()
         })
         .expect("compile");
@@ -220,12 +223,13 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
             RockyType::Int32,
             "the CAST types the output"
         );
-        let operands = check_operand_types(
+        let operands = check_operand_types_per_model(
             &result.project.models,
             &result.semantic_graph,
             &result.type_check.typed_models,
             &result.type_check.shadowed_sources,
-            Some(OperandDialect::DuckDb),
+            &|_| Some(OperandDialect::DuckDb).into(),
+            &duckdb(default_schema),
         );
         operands
             .iter()
@@ -234,18 +238,54 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
     };
     // Cached as a string: refused. Before, the operand check took the
     // model's own `status INTEGER` and passed it.
-    assert_eq!(run(Some("orders")), vec!["E042"]);
+    assert_eq!(run(Some("orders"), None), vec!["E042"]);
     // No cache entry: unknown, not refused.
-    assert!(run(None).is_empty(), "{:?}", run(None));
+    assert!(run(None, None).is_empty(), "{:?}", run(None, None));
     // A warehouse schema cache is keyed `<schema>.<table>`. A bare read
-    // names no schema, and the compiler does not know the connection's
-    // default schema, so the self-read is unknown, as any bare read of a
-    // source table is. The operand check on it does not fire.
-    assert!(
-        run(Some("main.orders")).is_empty(),
-        "{:?}",
-        run(Some("main.orders"))
+    // names no schema, so the entry types it only when Rocky knows the
+    // default schema (#3059).
+    assert!(run(Some("main.orders"), None).is_empty());
+    assert_eq!(run(Some("main.orders"), Some("main")), vec!["E042"]);
+    assert!(run(Some("staging.orders"), Some("main")).is_empty());
+}
+
+/// A model that reads its target table, spelled unlike the model, gets the
+/// type the `<default schema>.<table>` cache entry gives (#3059). The read is
+/// listed as the model's own table (#3061), which is still a table no model is
+/// bound to.
+#[test]
+fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "orders",
+        "orders_v2",
+        "SELECT status FROM orders_v2",
+        "",
     );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.orders_v2".to_string(),
+            vec![column("status", RockyType::String)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    assert_eq!(
+        result.type_check.typed_models["orders"][0].data_type,
+        RockyType::String
+    );
+}
+
+/// DuckDB, reading bare names from `default_schema` when one is given.
+fn duckdb(default_schema: Option<&str>) -> TargetDialects {
+    let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+    if let Some(schema) = default_schema {
+        dialects.set_default_schema(schema);
+    }
+    dialects
 }
 
 /// `E022` asks whether a `time_interval` model's time column is proven

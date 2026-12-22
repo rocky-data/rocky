@@ -28,6 +28,100 @@ kubectl port-forward -n rocky svc/rocky 8080:8080
 # http://localhost:8080/login?t=<token>
 ```
 
+## Named tokens
+
+With one shared token, the server cannot tell two people apart. A [token file](/guides/embedding/#named-tokens) gives each person a token of their own. It needs an engine image newer than 1.98.0, so set `image.tag` if the chart's `appVersion` is older.
+
+Put the file in the Secret, and name its key:
+
+```bash
+kubectl create secret generic rocky-serve -n rocky \
+  --from-file=tokens.toml=./tokens.toml
+
+helm install rocky ./deploy/helm/rocky -n rocky \
+  --set existingSecret.name=rocky-serve \
+  --set existingSecret.tokenFileKey=tokens.toml \
+  --set persistence.storageClassName=<a block-backed class>
+```
+
+The chart mounts that one key at `/etc/rocky/tokens/tokens.toml` and passes `--token-file`. It sets no `ROCKY_SERVE_TOKEN` and no `--token-scope`, so `existingSecret.tokenKey` and `serve.ui.tokenScope` are not read.
+
+- **Every live entry must be `scope = "read-only"`,** unless you turn on [shared writes](#shared-writes). The pod binds `0.0.0.0`, and the server refuses a file with a `full` entry there:
+  - At start-up, the pod does not start.
+  - While the pod runs, it does not stop. The server answers `401` to **every** named token, and the pod stays `Ready`, because the health route needs no token. The log says which entry it refused. Correct the Secret, and the tokens work again after the next sync.
+- **With `scheduling.mode=resident`, set `existingSecret.webhookSecretKey`,** with the UI on or off.
+- **Sign in through the form at `/login`.** A named token is not accepted in the `?t=` link.
+- **A revocation is not instant.** Change the Secret, and the server sees it when the kubelet syncs the volume, which can take a minute or more. The mount uses no `subPath`, which would never update.
+
+### Shared writes
+
+By default nobody can run or apply through the chart. To let people with a `full` named token do so, put TLS on the Ingress and turn on `serve.tlsTerminated`. The chart then passes [`--tls-terminated`](/guides/embedding/#shared-writes). It needs an engine image newer than 1.98.0.
+
+```yaml
+existingSecret:
+  name: rocky-serve
+  tokenFileKey: tokens.toml
+ingress:
+  enabled: true
+  className: nginx
+  host: rocky.example.com
+  tls:
+    - hosts: [rocky.example.com]
+      secretName: rocky-tls
+serve:
+  tlsTerminated:
+    enabled: true
+    acknowledge: the proxy terminates TLS and nothing else on the network reaches the port
+    ingressController:
+      namespaceLabels: {kubernetes.io/metadata.name: ingress-nginx}
+      podLabels: {app.kubernetes.io/name: ingress-nginx}
+```
+
+```text
+browser ──https──▶ ingress controller (TLS ends here) ──http──▶ Rocky pod
+other pods ─────────────────────────────────────────────── ✗ ─▶ Rocky pod
+```
+
+The chart renders a NetworkPolicy that admits only the pods with those labels, in a namespace with those labels. Other clients in the cluster, such as an orchestrator that calls the Service, must then go through the Ingress too.
+
+**`acknowledge` is your statement, and nothing checks it.** A request that goes straight to the port carries its token in clear text, and the server accepts it. Before you set the value, make sure that:
+
+- **The cluster's network plugin enforces NetworkPolicy.** Some do not, and then the policy does nothing. Check it after the install: from another pod, `wget -T 5 -O- http://rocky:8080/api/v1/health` must time out.
+- **No other NetworkPolicy admits more to the pod.** Policies add up.
+- **The controller redirects or refuses plain `http` for the host.** ingress-nginx redirects by default when the Ingress has TLS.
+
+**The pod's own node still reaches the port.** Kubernetes always admits that traffic, so the probes work without a rule. A process or a host-network pod on that node reaches the port too. So does `kubectl port-forward`, for anyone with the right to use it.
+
+**A controller on the host network does not match.** It has no pod address of its own, so most network plugins refuse it and the Ingress answers with a gateway error.
+
+#### Approvals need `git` in the image
+
+An approval over HTTP also records the server's git identity. The published image has no `git`, so with it `/jobs/approve` and `/jobs/product_approve` fail with `approver_identity_unresolved`. Plan, run and apply work. To approve through the chart, build an image that has `git`:
+
+```dockerfile
+FROM ghcr.io/rocky-data/rocky:<tag> AS rocky
+FROM debian:bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates git \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=rocky /usr/local/bin/rocky /usr/local/bin/rocky
+COPY --from=rocky --chown=65532:65532 /data /data
+WORKDIR /data
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/rocky"]
+```
+
+Set `image.repository` and `image.tag` to it, and name the server:
+
+```yaml
+extraEnv:
+  - {name: GIT_CONFIG_COUNT, value: "1"}
+  - {name: GIT_CONFIG_KEY_0, value: user.email}
+  - {name: GIT_CONFIG_VALUE_0, value: rocky-server@example.com}
+```
+
+This address names the server. The approval still names the person, from their token.
+
 ## Put your project on the volume
 
 The chart does not deliver your project. `/data/rocky.toml` and `/data/models/` must exist. The state store (`/data/models/.rocky-state.redb`) and the scheduler's files (`/data/.rocky/`) live on the volume by construction.
@@ -80,6 +174,8 @@ Every refusal prints its reason.
 | `scheduling.mode` | two schedulers at once | It is one value: `resident`, `cron` or `disabled` |
 | `scheduling.cron.concurrencyPolicy` | anything but `Forbid` | A tick that starts while the last one runs is a second scheduler |
 | `existingSecret.name` | empty | The server binds `0.0.0.0` in a pod, and that requires a token |
+| `extraEnv` | `ROCKY_SERVE_TOKEN` or `ROCKY_SERVE_TOKEN_SCOPE` beside `existingSecret.tokenFileKey` | The server refuses a shared token or a scope beside a token file |
+| `serve.tlsTerminated.enabled` | without a token file, an Ingress whose `tls` lists the host, a `ClusterIP` Service, the controller's labels and the exact `acknowledge` sentence | A `full` token would cross the network in clear text, or the port would be open to more than the proxy. See [Shared writes](#shared-writes) |
 | `ingress.host` | empty when the Ingress is on | The host is passed as `--allowed-host`; without it the page is reachable by a name the server refuses |
 
 ### The stop grace must cover the kill grace
@@ -110,7 +206,7 @@ Both probes use `/api/v1/health`, exempt from the bearer token and the host chec
 
 `serve.ui.enabled` defaults to `true` and serves the page at `/ui/` (the default image is the chart's `appVersion`). Set it to `false` for the API alone. With `scheduling.mode=resident` the UI also needs `existingSecret.webhookSecretKey`, so the scheduler's webhook route is not reachable with the page's read-only token.
 
-With the UI on, the Ingress host is passed as `--allowed-host` and any other `Host` is refused `421`. A foreign host usually never reaches Rocky: it matches no Ingress rule and the controller's default backend answers `404`.
+With the UI or `serve.tlsTerminated` on, the Ingress host is passed as `--allowed-host` and any other `Host` is refused `421`. A foreign host usually never reaches Rocky: it matches no Ingress rule and the controller's default backend answers `404`.
 
 ## Upgrade and roll back
 

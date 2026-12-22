@@ -13,7 +13,7 @@ use crate::operand_check::OperandDialect;
 ///
 /// | Warehouse | Rule | Source |
 /// |---|---|---|
-/// | DuckDB | ignores case | run on DuckDB 2.0 |
+/// | DuckDB | ignores ASCII case only | run on DuckDB 2.0 |
 /// | Databricks, Trino | ignores case | the identifier docs |
 /// | BigQuery | ignores case | GoogleSQL's resolver keeps `WITH` names in a case-insensitive map; the docs do not say |
 /// | SQL Server | ignores case | the default collations; a `_CS_` or `_BIN2` database does not |
@@ -22,8 +22,8 @@ use crate::operand_check::OperandDialect;
 /// | Redshift | ignores case; with `enable_case_sensitive_identifier`, as PostgreSQL | the names docs |
 pub(crate) fn rules_of(dialect: OperandDialect) -> NameRules {
     match dialect {
-        OperandDialect::DuckDb
-        | OperandDialect::Databricks
+        OperandDialect::DuckDb => NameRules::only(NameRule::IgnoreAsciiCase),
+        OperandDialect::Databricks
         | OperandDialect::BigQuery
         | OperandDialect::Trino
         | OperandDialect::SqlServer => NameRules::IGNORE_CASE,
@@ -51,7 +51,7 @@ mod tests {
     use crate::operand_check::OperandTarget;
     use rocky_sql::with_names::{
         NameRules, WithNames,
-        WithRead::{self, Cte, NotACte, Unsure},
+        WithRead::{self, Cte, NotACte, SomeCte, Unsure},
     };
     use sqlparser::ast::{self, Statement, TableFactor};
 
@@ -83,6 +83,7 @@ mod tests {
         match names.get(&name.to_string()) {
             Cte(()) => Cte(()),
             NotACte => NotACte,
+            SomeCte => SomeCte,
             Unsure => Unsure,
         }
     }
@@ -152,14 +153,21 @@ mod tests {
         }
     }
 
-    /// Whether `É` and `é` are one letter depends on the warehouse (DuckDB:
-    /// no), so a match that rests on it is not claimed.
+    /// Whether `É` and `é` are one letter depends on the warehouse. DuckDB
+    /// keeps them apart; elsewhere a match that rests on it is not claimed.
     #[test]
-    fn a_case_difference_outside_ascii_is_not_claimed() {
+    fn a_case_difference_outside_ascii_follows_the_warehouse() {
         let duckdb = on(&[D::DuckDb], &[]);
-        assert_eq!(read(&duckdb, "\"École\"", "\"école\""), Unsure);
+        assert_eq!(read(&duckdb, "\"École\"", "\"école\""), NotACte);
         assert_eq!(read(&duckdb, "\"École\"", "\"ÉCOLE\""), Cte(()));
         assert_eq!(read(&duckdb, "\"École\"", "\"Lycée\""), NotACte);
+        for target in [
+            on(&[D::Databricks], &[]),
+            on(&[D::DuckDb, D::Databricks], &[]),
+            OperandTarget::Unconfigured,
+        ] {
+            assert_eq!(read(&target, "\"École\"", "\"école\""), Unsure);
+        }
     }
 
     #[test]
@@ -169,10 +177,12 @@ mod tests {
         assert_eq!(read(&duckdb, "\"a.b\"", "a.b"), NotACte);
         assert_eq!(read(&duckdb, "\"a\"\"b\"", "\"A\"\"B\""), Cte(()));
         assert_eq!(read(&duckdb, "`orders`", "`Orders`"), Cte(()));
+        // DuckDB reads `FROM 'orders'` as the name `orders`.
+        assert_eq!(read(&duckdb, "orders", "'orders'"), Cte(()));
     }
 
-    /// The newest name that is not a clear miss decides. An unsure one ends
-    /// the search: no older name and no table stands in for it.
+    /// A newer name the warehouses disagree on leaves the value unknown: no
+    /// older name and no table stands in for it.
     #[test]
     fn an_unsure_name_ends_the_search() {
         let ident = ast::Ident::new;
@@ -194,5 +204,23 @@ mod tests {
         let both_miss = [quoted("Orders"), ident("other")];
         assert_eq!(find(&postgres, both_miss.clone()), Some(0));
         assert_eq!(find(&snowflake, both_miss), None);
+    }
+
+    /// #3038: a newer name that only some rules match, over an older one that
+    /// all of them match, is a `WITH` name under every rule, never a table.
+    #[test]
+    fn a_shadowed_name_that_always_matches_is_never_a_table() {
+        let ident = ast::Ident::new;
+        let quoted = |name| ast::Ident::with_quote('"', name);
+        let mut with = WithNames::new(rules(&on(&[D::Snowflake], &[])));
+        with.insert(&ident("orders"), 1);
+        with.insert(&quoted("Orders"), 2);
+        assert_eq!(with.get("orders"), SomeCte);
+        // No rule needs the older name: the newest one is read either way.
+        assert_eq!(with.get("\"Orders\""), Cte(&2));
+        // A table under one rule: still unsure.
+        let mut alone = WithNames::new(rules(&on(&[D::Snowflake], &[])));
+        alone.insert(&quoted("Orders"), 1);
+        assert_eq!(alone.get("orders"), Unsure);
     }
 }

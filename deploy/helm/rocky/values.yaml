@@ -68,6 +68,34 @@ serve:
   # Extra Host values to accept beyond the Ingress host, for another proxy in
   # front. The Ingress host is added automatically when ingress.enabled is true.
   extraAllowedHosts: []
+  # Shared writes: people with a `full` entry in the token file can plan, run and
+  # apply through the Ingress. It passes --tls-terminated. Off means every live
+  # entry must be read-only.
+  #
+  # An approval also needs `git` in the image, and the published image has none.
+  # docs/guides/kubernetes/ shows an image that has it.
+  #
+  # It needs existingSecret.tokenFileKey, the Ingress with ingress.tls covering
+  # ingress.host, and service.type ClusterIP. The chart then also renders a
+  # NetworkPolicy that admits only the ingress controller to the pod.
+  #
+  # Needs an engine image newer than 1.98.0.
+  tlsTerminated:
+    enabled: false
+    # The server cannot check this statement, so you make it. Set it to exactly:
+    #   the proxy terminates TLS and nothing else on the network reaches the port
+    # It is true only if the cluster's network plugin enforces NetworkPolicy and
+    # no other policy admits more to this pod. The chart cannot see either.
+    acknowledge: ""
+    # The labels of the ingress controller's namespace and of its pods. Both are
+    # required, and a peer must carry all of them. For ingress-nginx:
+    #   namespaceLabels: {kubernetes.io/metadata.name: ingress-nginx}
+    #   podLabels: {app.kubernetes.io/name: ingress-nginx}
+    # A controller on the host network has no pod address to match, so the
+    # policy does not admit it.
+    ingressController:
+      namespaceLabels: {}
+      podLabels: {}
 
 # ---------------------------------------------------------------------------
 # Scheduling — ONE value, never two schedulers.
@@ -102,13 +130,30 @@ scheduling:
 #   kubectl create secret generic rocky-serve \
 #     --from-literal=token="$(openssl rand -hex 32)"
 #
+# Or give each person a named token of their own: put a token file in the
+# Secret and name its key in tokenFileKey (below).
+#
 # REQUIRED whenever the server binds a non-loopback host, which it always does
 # in a pod.
 existingSecret:
   name: ""
   tokenKey: token
-  # Only read when scheduling.mode is resident and serve.ui.enabled is true:
-  # the webhook route must not be reachable with the read-only browser token.
+  # The key that holds a named-token file (`rocky serve --token-file`). Set it
+  # and the chart mounts that one key read-only and passes --token-file. It then
+  # sets no ROCKY_SERVE_TOKEN and no --token-scope: tokenKey and
+  # serve.ui.tokenScope are not read, because each entry has its own scope.
+  #
+  # The pod binds 0.0.0.0, so every entry that is neither revoked nor expired
+  # must be `scope = "read-only"`, or the server refuses the file. To use `full`
+  # entries, see serve.tlsTerminated.
+  #
+  # Needs an engine image newer than 1.98.0. With scheduling.mode=resident it
+  # also needs webhookSecretKey, with the UI on or off.
+  tokenFileKey: ""
+  # The key that holds the webhook secret. Set it and the pod gets
+  # ROCKY_WEBHOOK_SECRET. Required when scheduling.mode is resident and either
+  # serve.ui.enabled is true or tokenFileKey is set: the webhook route must not
+  # be open to a caller without the secret.
   webhookSecretKey: ""
 
 # ---------------------------------------------------------------------------
@@ -128,8 +173,9 @@ ingress:
   path: /
   pathType: Prefix
   # Publish an Ingress with the UI off. --allowed-host is passed only with
-  # --ui, so the server then accepts any Host that reaches it. The bearer token
-  # still gates every route. Say it on purpose or not at all.
+  # --ui or --tls-terminated, so without both the server accepts any Host that
+  # reaches it. The bearer token still gates every route. Say it on purpose or
+  # not at all. Not needed with serve.tlsTerminated.enabled.
   acknowledgeNoHostCheck: false
   tls: []
 

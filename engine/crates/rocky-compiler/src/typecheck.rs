@@ -28,7 +28,7 @@ use crate::types::{
 };
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
-use rocky_sql::with_names::WithNames;
+use rocky_sql::with_names::{NameRules, WithNames, WithRead};
 
 /// A reference location: which file and where in the source.
 #[derive(Debug, Clone)]
@@ -114,8 +114,9 @@ pub(crate) struct Relations<'a> {
 enum Reach {
     /// The typed map, under this key.
     Typed(String),
-    /// The source schema the same-named model shadows.
-    Shadowed,
+    /// The source schema of the table: the one a same-named model shadows,
+    /// or the one of that name, or of that name in the default schema.
+    Source,
     /// Nothing the type checker can name: the read is not one the bindings
     /// list.
     Unknown,
@@ -138,6 +139,32 @@ impl<'a> Relations<'a> {
         }
     }
 
+    /// The source schema of the table `read`.
+    fn source(&self, read: &str) -> Option<&'a [TypedColumn]> {
+        let bare = if self.graph.models.contains_key(read) {
+            self.shadowed.get(read)
+        } else {
+            self.typed.get(read)
+        };
+        bare.or_else(|| {
+            // A warehouse schema cache is keyed `<schema>.<table>`.
+            let schema = &self.graph.default_schema.as_ref()?.schema;
+            self.typed.get(&format!("{schema}.{read}")).or_else(|| {
+                let folded = rocky_core::physical_edges::fold_identifier(read);
+                self.typed.get(&format!("{schema}.{folded}"))
+            })
+        })
+        .map(Vec::as_slice)
+    }
+
+    /// The model `reader`'s bare `read` is bound to, when it writes the
+    /// default schema and Rocky knows that schema.
+    fn bound_in_default_schema(&self, reader: &str, read: &str) -> Option<&'a str> {
+        let default = self.graph.default_schema.as_ref()?;
+        let model = self.graph.model_schema(reader)?.bound_model(read)?;
+        default.writers.contains(model).then_some(model)
+    }
+
     fn reach(&self, reader: &str, read: &str) -> Reach {
         let reader_schema = self.graph.model_schema(reader);
         // A qualified read of an upstream model's own target table
@@ -157,22 +184,36 @@ impl<'a> Relations<'a> {
         // connection's default schema. `resolve.rs` never binds a read to its
         // reader, so a self-read binds to no model, or to a sibling that
         // writes a table of that name.
+        let other_model = || {
+            self.bound_in_default_schema(reader, read)
+                .map_or(Reach::Unknown, |model| Reach::Typed(model.to_string()))
+        };
         if read == reader {
             return match named {
-                NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+                NamedRead::OtherModel => other_model(),
+                NamedRead::Local => Reach::Unknown,
                 NamedRead::ThatModel
                 | NamedRead::Source
                 | NamedRead::Unlisted
-                | NamedRead::NotComputed => Reach::Shadowed,
+                | NamedRead::NotComputed => Reach::Source,
             };
         }
         if !self.graph.models.contains_key(read) {
+            if let Some(model) = self.bound_in_default_schema(reader, read) {
+                return Reach::Typed(model.to_string());
+            }
+            if self.graph.default_schema.is_some()
+                && reader_schema.is_some_and(|s| s.reads_table(read))
+            {
+                return Reach::Source;
+            }
             return Reach::Typed(read.to_string());
         }
         match named {
             NamedRead::ThatModel | NamedRead::NotComputed => Reach::Typed(read.to_string()),
-            NamedRead::Source => Reach::Shadowed,
-            NamedRead::OtherModel | NamedRead::Local => Reach::Unknown,
+            NamedRead::Source => Reach::Source,
+            NamedRead::OtherModel => other_model(),
+            NamedRead::Local => Reach::Unknown,
             NamedRead::Unlisted => {
                 debug_assert!(
                     false,
@@ -188,7 +229,7 @@ impl<'a> Relations<'a> {
     pub(crate) fn get(&self, reader: &str, read: &str) -> Option<&'a [TypedColumn]> {
         match self.reach(reader, read) {
             Reach::Typed(key) => self.typed.get(&key).map(Vec::as_slice),
-            Reach::Shadowed => self.shadowed.get(read).map(Vec::as_slice),
+            Reach::Source => self.source(read),
             Reach::Unknown => None,
         }
     }
@@ -206,17 +247,22 @@ impl<'a> Relations<'a> {
                     None => columns.iter().find(|c| c.name == column),
                 }
             }
-            Reach::Shadowed => self.shadowed.get(read)?.iter().find(|c| c.name == column),
+            Reach::Source => self.source(read)?.iter().find(|c| c.name == column),
             Reach::Unknown => None,
         }
     }
 
     /// The columns of upstream model `upstream`, for checks that walk a
-    /// reader's upstream models (join keys, `E001`): the model's own, as
-    /// before #2674. The walk is keyed by model, not by read, so it cannot
-    /// tell a bare read of the model's name from a read of its target table
-    /// (per-read upstream: #2695).
-    pub(crate) fn upstream(&self, _reader: &str, upstream: &str) -> Option<&'a [TypedColumn]> {
+    /// reader's upstream models (join keys, `E001`): `None` when no read of
+    /// the reader reaches that model (#3059).
+    pub(crate) fn upstream(&self, reader: &str, upstream: &str) -> Option<&'a [TypedColumn]> {
+        if self
+            .graph
+            .model_schema(reader)
+            .is_some_and(|s| !s.reads_model(upstream))
+        {
+            return None;
+        }
         self.typed.get(upstream).map(Vec::as_slice)
     }
 
@@ -225,7 +271,7 @@ impl<'a> Relations<'a> {
     fn reaches_model(&self, reader: &str, read: &str) -> bool {
         match self.reach(reader, read) {
             Reach::Typed(key) => self.graph.model_schema(&key).is_some(),
-            Reach::Shadowed | Reach::Unknown => false,
+            Reach::Source | Reach::Unknown => false,
         }
     }
 }
@@ -1070,6 +1116,13 @@ fn compute_model_typecheck(
                         .find(|(key, _)| key.contains('.') && key.eq_ignore_ascii_case(name))
                         .map(|(_, columns)| columns.as_slice())
                 })
+            } else if model_schema.named_read(name) != NamedRead::Unlisted
+                && (model_schema.upstream.iter().any(|up| up == name)
+                    || relations
+                        .bound_in_default_schema(model_name, name)
+                        .is_some())
+            {
+                relations.get(model_name, name)
             } else if model_schema.upstream.iter().any(|up| up == name) {
                 relations.upstream(model_name, name)
             } else {
@@ -1150,9 +1203,15 @@ fn compute_model_typecheck(
     // Step 3: SELECT * warning
     let schema_incomplete = model_schema.has_star
         && model_schema.upstream.iter().any(|up| {
-            relations
-                .upstream(model_name, up)
-                .is_none_or(<[_]>::is_empty)
+            let columns = if model_schema.reads_model(up) {
+                relations.upstream(model_name, up)
+            } else if model_schema.named_read(up) == NamedRead::Source {
+                // The read spelled with the model's name reaches a table.
+                relations.get(model_name, up)
+            } else {
+                return false;
+            };
+            columns.is_none_or(<[_]>::is_empty)
         });
 
     if model_schema.has_star {
@@ -1298,6 +1357,9 @@ fn check_known_missing_upstream_refs(
         let Some(upstream_model) = model_by_name.get(upstream.as_str()) else {
             continue;
         };
+        if !model_schema.reads_model(upstream) {
+            continue;
+        }
         let Some(upstream_schema) = graph
             .model_schema(upstream)
             .filter(|schema| schema.schema_is_complete())
@@ -2184,33 +2246,41 @@ fn check_time_interval_placeholders(
             ),
         ];
     };
-    let bound = emitted_rows_window_bound(&statements);
+    let rules = dialect.with_names;
+    let bound = emitted_rows_window_bound(&statements, rules);
     let mut diags = Vec::new();
     match (bound.start, bound.end) {
         (true, true) => {
-            let names = time_column_names(&statements, time_column, Some(grain));
-            let on_time_column =
-                emitted_rows_window_bound_on(&statements, &names, Some(grain), Judge::default());
+            let names = time_column_names(&statements, time_column, Some(grain), rules);
+            let on_time_column = emitted_rows_window_bound_on(
+                &statements,
+                &names,
+                Some(grain),
+                Judge::default(),
+                rules,
+            );
             let bounds = |b: WindowBound| b.start && b.end;
             if bounds(on_time_column) {
                 // The window bounds time_column.
             } else if bounds(emitted_rows_window_bound_on(
                 &statements,
-                &time_column_names(&statements, time_column, None),
+                &time_column_names(&statements, time_column, None, rules),
                 None,
                 Judge::default(),
+                rules,
             )) {
                 // The filter reaches time_column only through a rename or a
                 // filter term that moves the value off the window, or its
                 // placeholder side widens the window. Name the cause the
                 // model has.
-                let free_names = time_column_names(&statements, time_column, None);
+                let free_names = time_column_names(&statements, time_column, None, rules);
                 let passes = |judge: Judge| {
                     bounds(emitted_rows_window_bound_on(
                         &statements,
                         &free_names,
                         None,
                         judge,
+                        rules,
                     ))
                 };
                 let shift_cause = !passes(Judge {
@@ -2229,6 +2299,7 @@ fn check_time_interval_placeholders(
                         grain_only: true,
                         ..Judge::default()
                     },
+                    rules,
                 ));
                 let mut causes: Vec<String> = Vec::new();
                 let mut fixes: Vec<&str> = Vec::new();
@@ -2306,6 +2377,15 @@ fn check_time_interval_placeholders(
             }
         }
         (false, false) => {
+            let hint = unsure_read_spellings(&statements, rules).map_or_else(
+                String::new,
+                |(read, with)| {
+                    format!(
+                        ". `FROM {read}` may read the `WITH` name `{with}` or a table, depending \
+                     on the warehouse or a setting: spell the two alike"
+                    )
+                },
+            );
             diags.push(
                 Diagnostic::error(
                     E024,
@@ -2316,9 +2396,9 @@ fn check_time_interval_placeholders(
                      reads; a comment, a string literal, an unused CTE or the SELECT list \
                      does not count)",
                 )
-                .with_suggestion(
-                    "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL",
-                ),
+                .with_suggestion(format!(
+                    "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL{hint}"
+                )),
             );
         }
         (true, false) => {
@@ -2343,6 +2423,45 @@ fn check_time_interval_placeholders(
         }
     }
     diags
+}
+
+/// The first read, as written, that may be a table or a `WITH` name (#2696),
+/// with that `WITH` name. Names are not scoped here, so it is only a hint.
+fn unsure_read_spellings(statements: &[Statement], rules: NameRules) -> Option<(String, String)> {
+    struct Names {
+        withs: Vec<ast::Ident>,
+        reads: Vec<String>,
+    }
+    impl ast::Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &ast::Query) -> std::ops::ControlFlow<()> {
+            if let Some(with) = &query.with {
+                self.withs
+                    .extend(with.cte_tables.iter().map(|cte| cte.alias.name.clone()));
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &ast::ObjectName) -> std::ops::ControlFlow<()> {
+            self.reads.push(name.to_string());
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names {
+        withs: Vec::new(),
+        reads: Vec::new(),
+    };
+    for statement in statements {
+        let _ = ast::Visit::visit(statement, &mut names);
+    }
+    names.reads.iter().find_map(|read| {
+        names.withs.iter().find_map(|alias| {
+            let mut one = WithNames::new(rules);
+            one.insert(alias, ());
+            (one.get(read) == WithRead::Unsure).then(|| (read.clone(), alias.to_string()))
+        })
+    })
 }
 
 /// The lowercased names a [`W024`] window comparison may use for
@@ -2387,6 +2506,7 @@ fn time_column_names(
     statements: &[Statement],
     time_column: &str,
     grain: Option<rocky_ir::TimeGrain>,
+    rules: NameRules,
 ) -> HashSet<String> {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
@@ -2403,7 +2523,6 @@ fn time_column_names(
         branch: *const ast::Select,
     }
 
-    #[derive(Default)]
     struct Renames {
         /// When any name in the first list is in the set, add every name in
         /// the second.
@@ -2417,16 +2536,16 @@ fn time_column_names(
         /// positional links inside it, and the length of [`Self::ctes`] when
         /// it opened.
         open: Vec<(HashSet<usize>, usize)>,
-        /// The CTEs visible here, innermost last: lowercased name and the
+        /// The CTEs visible here, innermost last: name as written and the
         /// queries with positional links inside it. A CTE is listed only
         /// after its body, so a recursive reference adds nothing.
-        ctes: Vec<(String, HashSet<usize>)>,
+        ctes: WithNames<HashSet<usize>>,
         /// The parenthesised branches of a set operation, by address. The
         /// operation above them has read each one with its own names, so
         /// the walk must not read it again as a query of its own.
         branch_queries: HashSet<*const ast::Query>,
-        /// The lowercased name of each CTE whose body is not visited yet.
-        cte_bodies: HashMap<*const ast::Query, String>,
+        /// The name of each CTE whose body is not visited yet, as written.
+        cte_bodies: HashMap<*const ast::Query, ast::Ident>,
         /// The queries with positional links inside each `SELECT` that has
         /// any.
         inside: HashMap<*const ast::Select, HashSet<usize>>,
@@ -2579,7 +2698,7 @@ fn time_column_names(
                     self.add_alias_columns(&cte.alias, &cte.query.body);
                     self.cte_bodies.insert(
                         std::ptr::from_ref(cte.query.as_ref()),
-                        cte.alias.name.value.to_lowercase(),
+                        cte.alias.name.clone(),
                     );
                 }
             }
@@ -2590,7 +2709,7 @@ fn time_column_names(
                 self.ctes.truncate(visible);
                 // A CTE counts only where it is read.
                 if let Some(name) = self.cte_bodies.remove(&std::ptr::from_ref(query)) {
-                    self.ctes.push((name, inside));
+                    self.ctes.insert(&name, inside);
                 } else if let Some((outer, _)) = self.open.last_mut() {
                     outer.extend(inside);
                 }
@@ -2613,13 +2732,13 @@ fn time_column_names(
             ControlFlow::Continue(())
         }
         fn pre_visit_relation(&mut self, relation: &ast::ObjectName) -> ControlFlow<()> {
-            if let [ast::ObjectNamePart::Identifier(ident)] = relation.0.as_slice() {
-                let name = ident.value.to_lowercase();
-                if let Some((_, inside)) = self.ctes.iter().rev().find(|(cte, _)| *cte == name)
-                    && let Some((outer, _)) = self.open.last_mut()
-                {
-                    outer.extend(inside);
-                }
+            // An `Unsure` read adds nothing: the link set may then be too
+            // small, as for any link this walk cannot see.
+            if let [ast::ObjectNamePart::Identifier(_)] = relation.0.as_slice()
+                && let WithRead::Cte(inside) = self.ctes.get(&relation.to_string())
+                && let Some((outer, _)) = self.open.last_mut()
+            {
+                outer.extend(inside);
             }
             ControlFlow::Continue(())
         }
@@ -2673,8 +2792,15 @@ fn time_column_names(
     }
 
     let mut renames = Renames {
+        links: Vec::new(),
         grain,
-        ..Renames::default()
+        positional: Vec::new(),
+        queries: 0,
+        open: Vec::new(),
+        ctes: WithNames::new(rules),
+        branch_queries: HashSet::new(),
+        cte_bodies: HashMap::new(),
+        inside: HashMap::new(),
     };
     for statement in statements {
         let _ = statement.visit(&mut renames);
@@ -2745,11 +2871,10 @@ impl WindowBound {
 }
 
 /// What the window walk knows at a point in the query.
-#[derive(Default)]
 struct CteScope<'c> {
-    /// The CTEs visible here, innermost last: lowercased name and the bound
-    /// of the rows it holds.
-    ctes: Vec<(String, WindowBound)>,
+    /// The CTEs visible here, matched as the target warehouse matches them
+    /// (#3038): the bound of the rows each holds.
+    ctes: WithNames<WindowBound>,
     /// When set, a placeholder comparison counts only when its column side
     /// names one of these lowercased columns ([`W024`]). `None` counts a
     /// comparison on any column ([`E024`]).
@@ -2835,9 +2960,18 @@ impl CteScope<'_> {
 ///   spill into the next partition; filter it with a `WHERE` instead.
 ///
 /// Anything but a single query statement is unbounded (fail closed).
-fn emitted_rows_window_bound(statements: &[Statement]) -> WindowBound {
+fn emitted_rows_window_bound(statements: &[Statement], rules: NameRules) -> WindowBound {
     match statements {
-        [Statement::Query(query)] => query_window_bound(query, &mut CteScope::default()),
+        [Statement::Query(query)] => query_window_bound(
+            query,
+            &mut CteScope {
+                ctes: WithNames::new(rules),
+                columns: None,
+                grain: None,
+                judge_shift: false,
+                judge_inclusive: false,
+            },
+        ),
         _ => WindowBound::default(),
     }
 }
@@ -2861,12 +2995,13 @@ fn emitted_rows_window_bound_on(
     columns: &HashSet<String>,
     grain: Option<rocky_ir::TimeGrain>,
     judge: Judge,
+    rules: NameRules,
 ) -> WindowBound {
     match statements {
         [Statement::Query(query)] => query_window_bound(
             query,
             &mut CteScope {
-                ctes: Vec::new(),
+                ctes: WithNames::new(rules),
                 columns: Some(columns),
                 grain,
                 judge_shift: judge.shift || (grain.is_some() && !judge.grain_only),
@@ -2898,9 +3033,7 @@ fn query_window_bound_as(
             // unbounded unless filtered.
             let list = lowercase_column_list(&cte.alias);
             let bound = query_window_bound_as(&cte.query, &list, scope);
-            scope
-                .ctes
-                .push((cte.alias.name.value.to_lowercase(), bound));
+            scope.ctes.insert(&cte.alias.name, bound);
         }
     }
     let bound = set_expr_window_bound(&query.body, list, scope);
@@ -3180,16 +3313,12 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -
         TableFactor::Table {
             name, args: None, ..
         } => match name.0.as_slice() {
-            [ast::ObjectNamePart::Identifier(ident)] => {
-                let key = ident.value.to_lowercase();
-                scope
-                    .ctes
-                    .iter()
-                    .rev()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, bound)| *bound)
-                    .unwrap_or_default()
-            }
+            // A name the warehouse may read as a CTE or as a table
+            // (`Unsure`) is unbounded: fail closed.
+            [ast::ObjectNamePart::Identifier(_)] => match scope.ctes.get(&name.to_string()) {
+                WithRead::Cte(bound) => *bound,
+                WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => WindowBound::default(),
+            },
             _ => WindowBound::default(),
         },
         TableFactor::Derived {
@@ -13954,6 +14083,87 @@ mod tests {
             .any(|d| &*d.code == "E024" && d.is_error())
     }
 
+    /// #3038: a `FROM` name reads a `WITH` name as the target warehouse
+    /// matches them. The CTE is bounded by the window; the table `updates` is
+    /// not, so E024 fires only when the read is the table.
+    #[test]
+    fn test_e024_matches_with_names_by_the_target_warehouse() {
+        use crate::operand_check::OperandDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let duckdb = OperandDialect::parse_dialect_of("duckdb");
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let snowflake_either = OperandDialect::parse_dialect_of("snowflake");
+        let fires = |with: &str, read: &str, dialect: ParseDialect| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = format!(
+                "WITH {with} AS (SELECT order_date FROM upstream \
+                 WHERE order_date >= @start_date AND order_date < @end_date) \
+                 SELECT order_date FROM {read}"
+            );
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .any(|d| &*d.code == "E024" && d.is_error())
+        };
+        for (with, read, duck_table, snow_table) in [
+            ("\"Updates\"", "updates", false, true),
+            ("updates", "\"Updates\"", false, true),
+            ("updates", "\"UPDATES\"", false, false),
+            ("\"UPDATES\"", "updates", false, false),
+            ("updates", "updates", false, false),
+            ("\"updates\"", "updates", false, true),
+        ] {
+            assert_eq!(
+                fires(with, read, duckdb),
+                duck_table,
+                "DuckDB {with} / {read}"
+            );
+            assert_eq!(
+                fires(with, read, snowflake),
+                snow_table,
+                "Snowflake {with} / {read}"
+            );
+        }
+        // A read that depends on a setting fails closed.
+        assert!(fires("\"Updates\"", "updates", snowflake_either));
+    }
+
+    /// #3038: `E024` names the two spellings, as written, when a `FROM` name
+    /// may be a table or a `WITH` name, and only then.
+    #[test]
+    fn test_e024_names_the_spellings_of_an_unsure_read() {
+        use crate::operand_check::OperandDialect;
+        let suggestion = |with: &str, read: &str, warehouse: &str| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = format!(
+                "WITH {with} AS (SELECT order_date FROM upstream) SELECT order_date FROM {read}"
+            );
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            let dialect = OperandDialect::parse_dialect_of(warehouse);
+            check_time_interval_strategy(&model, &cols, dialect)
+                .into_iter()
+                .find(|d| &*d.code == "E024")
+                .and_then(|d| d.suggestion)
+                .expect("E024 with a suggestion")
+        };
+        let plain = "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL";
+        for (with, read) in [("\"Updates\"", "updates"), ("updates", "\"Updates\"")] {
+            assert_eq!(
+                suggestion(with, read, "snowflake"),
+                format!(
+                    "{plain}. `FROM {read}` may read the `WITH` name `{with}` or a table, \
+                     depending on the warehouse or a setting: spell the two alike"
+                )
+            );
+            // DuckDB ignores the case: the read is the `WITH` name.
+            assert_eq!(suggestion(with, read, "duckdb"), plain);
+        }
+        assert_eq!(suggestion("updates", "updates", "snowflake"), plain);
+    }
+
     /// #2233: placeholders that bound nothing must not satisfy E024. Each of
     /// these bodies copies every source row on every partition run.
     #[test]
@@ -14315,6 +14525,68 @@ mod tests {
         assert!(!w024_fires("order_date", &sql), "{sql}");
     }
 
+    /// #3038: the rename walk follows a `FROM` name into a CTE only where the
+    /// warehouse reads it as that CTE. Every row here is filtered, so `E024`
+    /// passes on both, and only the links decide `W024`: `y` reaches
+    /// `order_date` only through the positional link inside the CTE `"u"`.
+    #[test]
+    fn test_w024_alone_follows_the_target_rules_for_with_links() {
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let x = "WHERE x >= @start_date AND x < @end_date";
+        let sql = format!(
+            "WITH \"u\" AS (SELECT x FROM b UNION ALL SELECT y FROM c) \
+             SELECT order_date FROM a WHERE y >= @start_date AND y < @end_date \
+             UNION ALL SELECT x FROM u {x}"
+        );
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let codes = |dialect: ParseDialect| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.clone();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .map(|d| d.code.to_string())
+                .filter(|code| code == "W024" || code == "E024")
+                .collect::<Vec<_>>()
+        };
+        assert!(codes(ParseDialect::UNTARGETED).is_empty());
+        assert_eq!(codes(snowflake), ["W024"]);
+    }
+
+    /// #3038: a `FROM` name reaches a CTE's positional links only where the
+    /// warehouse reads the name as that CTE. The CTE `"u"` holds the two-hop
+    /// model of #3104: DuckDB reads `FROM u` as it and stays quiet. Snowflake
+    /// reads `u` as `U`, not `"u"`, so the links are not followed.
+    #[test]
+    fn test_w024_with_name_links_follow_the_target_rules() {
+        use crate::operand_check::OperandDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let w = "WHERE order_at >= @start_date AND order_at < @end_date";
+        let sql = format!(
+            "WITH \"u\" AS (SELECT order_at AS order_date FROM a {w} UNION ALL SELECT x FROM \
+             (SELECT ts AS x FROM b WHERE ts >= @start_date AND ts < @end_date \
+              UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s) \
+             SELECT order_date FROM u"
+        );
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let fires = |dialect: ParseDialect| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.clone();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .any(|d| &*d.code == "W024" || &*d.code == "E024")
+        };
+        assert!(!fires(OperandDialect::parse_dialect_of("duckdb")), "DuckDB");
+        assert!(fires(snowflake), "Snowflake");
+    }
+
     /// #3111 review: a rename or a join equality after a positional link must
     /// not carry one branch's column to another's, so both models warn.
     #[test]
@@ -14436,6 +14708,49 @@ mod tests {
         ] {
             assert!(!w024_fires("order_date", &sql), "{sql}");
         }
+    }
+
+    /// #3038: a union branch over a `WITH` name is bounded only when the
+    /// target warehouse reads the `FROM` name as that `WITH` name. On DuckDB
+    /// `"S"` is `s`, a bounded CTE. On PostgreSQL it is not, so the read is an
+    /// unbounded table and E024 fires.
+    #[test]
+    fn test_e024_union_branch_through_a_with_name_follows_the_target_rules() {
+        use crate::operand_check::OperandDialect;
+        let sql = "WITH \"S\" AS (SELECT ts AS x FROM b \
+                   WHERE ts >= @start_date AND ts < @end_date) \
+                   SELECT order_at AS order_date FROM a \
+                   WHERE order_at >= @start_date AND order_at < @end_date \
+                   UNION ALL SELECT x FROM s";
+        let fires = |target: &str| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.into();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            let dialect = OperandDialect::parse_dialect_of(target);
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .any(|d| &*d.code == "E024")
+        };
+        assert!(!fires("duckdb"));
+        assert!(fires("postgres"));
+    }
+
+    /// #3038: DuckDB reads `FROM 'updates'` as the name `updates`, so it reads
+    /// the `WITH` name and E024 stays quiet.
+    #[test]
+    fn test_e024_single_quoted_from_name_reads_the_with_name() {
+        let duckdb = crate::operand_check::OperandDialect::parse_dialect_of("duckdb");
+        let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+        model.sql = "WITH updates AS (SELECT order_date FROM upstream \
+                     WHERE order_date >= @start_date AND order_date < @end_date) \
+                     SELECT order_date FROM 'updates'"
+            .into();
+        let cols = vec![typed_col("order_date", RockyType::Date, false)];
+        assert!(
+            !check_time_interval_strategy(&model, &cols, duckdb)
+                .iter()
+                .any(|d| &*d.code == "E024")
+        );
     }
 
     /// #3113: a parenthesised branch read inside a later branch is read once,

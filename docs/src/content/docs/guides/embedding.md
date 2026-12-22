@@ -310,13 +310,17 @@ expires = "2027-06-30T00:00:00Z"   # or "never"
 revoked = false
 ```
 
-To make a token, run this and give the secret to its owner. Put the digest in the file:
+To make a token, run [`rocky token new`](/reference/commands/development/#rocky-token-new). It works on a copy of the file here, because the server reads the live one on each request:
 
 ```bash
-secret="rocky_$(openssl rand -hex 32)"
-echo "secret: $secret"
-echo "digest: sha256:$(printf %s "$secret" | openssl dgst -sha256 -r | cut -d' ' -f1)"
+cd /etc/rocky
+cp -p tokens.toml tokens.new
+rocky token new --token-id alice-laptop --name alice \
+  --class human --scope full --expires 2027-06-30T00:00:00Z >> tokens.new
+mv tokens.new tokens.toml
 ```
+
+The entry goes to the file. The secret appears on your terminal once. Give it to its owner: Rocky does not store it. Do not run this in CI, where the log keeps the secret.
 
 The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex digits. Every field is required. `name` and `token_id` take lowercase letters, digits, `.`, `_` and `-`, at most 63 characters.
 
@@ -366,7 +370,7 @@ rocky serve --ui --token-file /etc/rocky/tokens.toml \
 browser or script ──https──▶ proxy (TLS ends here) ──http──▶ rocky serve
 ```
 
-**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy.
+**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy. The [Helm chart](/guides/kubernetes/#shared-writes) can render that policy.
 
 **What the proxy must do:**
 

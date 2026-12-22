@@ -1781,6 +1781,22 @@ pub fn force_schema_version(path: &Path, version: &str) {
     // `store` drops here, releasing the advisory lock.
 }
 
+/// Make every later watermark read and write on `store` fail, for tests of
+/// the failure arms: the table is recreated with other key and value types.
+///
+/// # Panics
+///
+/// Panics if the table cannot be replaced.
+#[cfg(any(test, feature = "test-support"))]
+pub fn force_watermark_write_failure(store: &StateStore) {
+    let txn = store.db.begin_write().expect("begin sabotage txn");
+    txn.delete_table(WATERMARKS)
+        .expect("delete watermarks table");
+    txn.open_table(TableDefinition::<u64, u64>::new("watermarks"))
+        .expect("recreate watermarks table");
+    txn.commit().expect("commit sabotage txn");
+}
+
 /// Seed a legacy or invalid progress header for recovery tests.
 /// Existing per-table entries take precedence over its inline `tables`, so
 /// callers should use a fresh run ID. Production initialization is unchanged.
@@ -2772,7 +2788,20 @@ impl StateStore {
         entries: &[(&str, &WatermarkState)],
         run_ids: &[&str],
     ) -> Result<usize, StateError> {
-        if entries.is_empty() && run_ids.is_empty() {
+        self.batch_set_watermarks_and_settle_runs(entries, run_ids, &[])
+    }
+
+    /// [`StateStore::batch_set_watermarks_and_confirm_runs`], and also drops
+    /// settled tables from the recovery plan of runs that stay unconfirmed
+    /// (#3185). Each `settled` pair is a run id and the state keys of targets
+    /// that need no recovery any more.
+    pub fn batch_set_watermarks_and_settle_runs(
+        &self,
+        entries: &[(&str, &WatermarkState)],
+        run_ids: &[&str],
+        settled: &[(&str, &[&str])],
+    ) -> Result<usize, StateError> {
+        if entries.is_empty() && run_ids.is_empty() && settled.is_empty() {
             return Ok(0);
         }
         let txn = self.db.begin_write()?;
@@ -2795,6 +2824,21 @@ impl StateStore {
                     }
                 };
                 progress.watermarks_confirmed = true;
+                let bytes = serde_json::to_vec(&progress)?;
+                table.insert(*run_id, bytes.as_slice())?;
+            }
+            for (run_id, targets) in settled {
+                let mut progress: RunProgress = match table.get(*run_id)? {
+                    Some(value) => serde_json::from_slice(value.value())?,
+                    None => {
+                        return Err(StateError::MissingRunProgress {
+                            run_id: (*run_id).to_string(),
+                        });
+                    }
+                };
+                if let Some(tables) = progress.watermark_recovery_tables.as_mut() {
+                    tables.retain(|t| !targets.contains(&t.target.state_key().as_str()));
+                }
                 let bytes = serde_json::to_vec(&progress)?;
                 table.insert(*run_id, bytes.as_slice())?;
             }
@@ -4756,8 +4800,9 @@ pub struct TableProgress {
     /// The source `MAX(timestamp_column)` an incremental copy held back
     /// (#2376): the copy took only rows below it, plus NULL-timestamp rows.
     /// A resume that skips this table runs its `row_count` check against
-    /// the same cutoff. `None` means the copy had no cutoff, which is also
-    /// how a row written before this field existed reads.
+    /// the same cutoff. `None` means the copy had no cutoff, or the target
+    /// already held the newest batch (#3205). A row written before this field
+    /// existed reads the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_max: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -5037,6 +5082,38 @@ fn recovery_endpoint_matches(
     old.remove("database");
     new.remove("database");
     old == new
+}
+
+/// Whether `key`, a state key recorded under `recorded`, is listed for
+/// `current`. A key with no catalog (a leading `.`) also survives adding or
+/// removing the adapter `database`.
+fn recorded_key_matches_endpoint(
+    recorded: &crate::config::EndpointIdentity,
+    current: &crate::config::EndpointIdentity,
+    key: &str,
+) -> bool {
+    recovery_endpoint_matches(recorded, current, !key.starts_with('.'))
+        || differs_only_by_database_pin(recorded, current)
+}
+
+/// Two Snowflake endpoints that differ only in the adapter `database`, with at
+/// least one side naming none. A blank value names none.
+///
+/// Adding or removing the adapter `database` must not hide an unconfirmed
+/// append plan (#3159). The caller cannot know whether the session default
+/// named the same database, so for a target with no catalog it must check the
+/// target, and not take its `MAX` as a watermark.
+fn differs_only_by_database_pin(
+    recorded: &crate::config::EndpointIdentity,
+    current: &crate::config::EndpointIdentity,
+) -> bool {
+    let pinned = |endpoint: &crate::config::EndpointIdentity| {
+        endpoint
+            .locators
+            .get("database")
+            .is_some_and(|database| !database.trim().is_empty())
+    };
+    !(pinned(recorded) && pinned(current)) && recovery_endpoint_matches(recorded, current, true)
 }
 
 fn watermarks_unconfirmed(confirmed: &bool) -> bool {
@@ -6499,6 +6576,9 @@ impl StateStore {
 
     /// Physical targets recorded for a named pipeline. A resumed run records
     /// only the tables it still has to copy, so collect all its checkpoints.
+    ///
+    /// Setting or removing the Snowflake adapter `database` keeps a target
+    /// with no catalog listed, so the caller can refuse it by name (#3170).
     pub fn recorded_pipeline_targets(
         &self,
         pipeline: &str,
@@ -6527,11 +6607,7 @@ impl StateStore {
             }
             if let Some(plan) = progress.planned_tables {
                 targets.extend(plan.into_iter().filter(|key| {
-                    recovery_endpoint_matches(
-                        &recorded_target.endpoint,
-                        endpoint,
-                        !key.starts_with('.'),
-                    )
+                    recorded_key_matches_endpoint(&recorded_target.endpoint, endpoint, key)
                 }));
             } else {
                 let recorded_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
@@ -6545,11 +6621,7 @@ impl StateStore {
                         .into_iter()
                         .map(|entry| entry.table_key)
                         .filter(|key| {
-                            recovery_endpoint_matches(
-                                &recorded_target.endpoint,
-                                endpoint,
-                                !key.starts_with('.'),
-                            )
+                            recorded_key_matches_endpoint(&recorded_target.endpoint, endpoint, key)
                         }),
                 );
             }
@@ -6694,6 +6766,9 @@ impl StateStore {
     /// The caller uses the saved descriptors to reconcile those targets before
     /// another copy.
     ///
+    /// A Snowflake run recorded with the adapter `database` set, or unset, is
+    /// returned after that setting is added or removed (#3159).
+    ///
     /// Headers without recovery descriptors (written before descriptors
     /// existed) are never returned: they carry no source or timestamp
     /// contract to reconcile against, so recovery ignores them.
@@ -6716,12 +6791,14 @@ impl StateStore {
                 continue;
             };
             let same_endpoint = match (&recorded.target, &scope.target) {
-                (Some(recorded), Some(current)) => Some(recovery_endpoint_matches(
-                    &recorded.endpoint,
-                    &current.endpoint,
-                    !tables.is_empty()
-                        && tables.iter().all(|table| !table.target.catalog.is_empty()),
-                )),
+                (Some(recorded), Some(current)) => Some(
+                    recovery_endpoint_matches(
+                        &recorded.endpoint,
+                        &current.endpoint,
+                        !tables.is_empty()
+                            && tables.iter().all(|table| !table.target.catalog.is_empty()),
+                    ) || differs_only_by_database_pin(&recorded.endpoint, &current.endpoint),
+                ),
                 _ => None,
             };
             let relevant = if recorded.pipeline == scope.pipeline {
@@ -6931,11 +7008,14 @@ impl StateStore {
                     .iter()
                     .all(|table| !table.target.catalog.is_empty())
             });
+        // Setting or removing the adapter `database` must not hide owed checks
+        // either (#3170). Owed checks never refuse a run.
         if !recovery_endpoint_matches(
             &recorded_target.endpoint,
             &current_target.endpoint,
             explicit,
-        ) {
+        ) && !differs_only_by_database_pin(&recorded_target.endpoint, &current_target.endpoint)
+        {
             return Ok(None);
         }
         if let Some(listed) = &progress.owed_check_targets {
@@ -17037,6 +17117,73 @@ mod tests {
             1,
             "a session-default target must stay excluded"
         );
+    }
+
+    fn pin_scope(database: Option<&str>) -> ResumeScope {
+        let mut scope = progress_scope("p");
+        let endpoint = &mut scope.target.as_mut().unwrap().endpoint;
+        endpoint.adapter_type = "snowflake".into();
+        endpoint.locators = [("account".to_string(), "acct".to_string())]
+            .into_iter()
+            .collect();
+        if let Some(database) = database {
+            endpoint.locators.insert("database".into(), database.into());
+        }
+        scope
+    }
+
+    /// #3170: adding or removing the adapter `database` hides neither a
+    /// recorded target with no catalog nor its owed checks. A blank value
+    /// names none, and two named databases stay separate.
+    #[test]
+    fn a_database_pin_change_keeps_targets_and_owed_checks() {
+        for (recorded, current, visible) in [
+            (None, Some("db"), true),
+            (Some(" "), Some("db"), true),
+            (Some("db"), None, true),
+            (Some("db"), Some(" "), true),
+            (None, Some(" "), true),
+            (Some("other"), Some("db"), false),
+        ] {
+            // A plan with descriptors, and a `full_refresh` plan with none.
+            for with_descriptor in [true, false] {
+                let case = format!("{recorded:?} -> {current:?}, {with_descriptor}");
+                let (store, _dir) = temp_store();
+                let mut descriptor = recovery_table(None);
+                descriptor.target.catalog.clear();
+                let key = descriptor.target.full_name();
+                let descriptors: Vec<_> =
+                    with_descriptor.then_some(descriptor).into_iter().collect();
+                store
+                    .init_run_progress_with_recovery(
+                        "old",
+                        std::slice::from_ref(&key),
+                        Some(&pin_scope(recorded)),
+                        &descriptors,
+                    )
+                    .unwrap();
+                store
+                    .mark_owed_check_targets("old", std::slice::from_ref(&key))
+                    .unwrap();
+                let now = pin_scope(current);
+                let endpoint = &now.target.as_ref().unwrap().endpoint;
+                let listed = store.recorded_pipeline_targets("p", endpoint).unwrap();
+                assert_eq!(listed.contains(&key), visible, "{case}");
+                let planned = [key.clone()].into_iter().collect();
+                let owed = store.owed_check_targets(&now, &planned).unwrap();
+                assert_eq!(owed.contains(&key), visible, "{case}");
+
+                // A checked run under the new setting retires the debt.
+                store.record_run(&run_at("later", Utc::now())).unwrap();
+                store
+                    .retire_owed_check_targets("later", &now, &planned)
+                    .unwrap();
+                assert!(
+                    store.owed_check_targets(&now, &planned).unwrap().is_empty(),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

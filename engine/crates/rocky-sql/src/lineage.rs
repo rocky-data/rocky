@@ -516,12 +516,13 @@ pub fn relation_names(t: &TableReference) -> Vec<&str> {
 }
 
 /// Whether a star of `result` expands a relation Rocky cannot name (#2696):
-/// its columns are then unknown, never those of the table or the `WITH` name.
+/// a table or a `WITH` name, or one of several `WITH` names (#3038). Its
+/// columns are then unknown, never those of one candidate.
 fn reads_unsure_relation(result: &LineageResult) -> bool {
     result
         .source_tables
         .iter()
-        .any(|t| t.binding == TableBinding::Unsure)
+        .any(|t| t.binding == TableBinding::Unsure || t.some_cte)
 }
 
 /// The modifiers that apply to the star sources of a derived table's inner
@@ -753,6 +754,11 @@ pub struct TableReference {
     /// [`StarModifiers::unmodelled`] set, `derived_sources` is empty.
     #[serde(default, skip_serializing_if = "StarModifiers::is_empty")]
     pub star_modifiers: StarModifiers,
+    /// A [`TableBinding::Cte`] reference to one of several `WITH` names, not
+    /// known which ([`WithRead::SomeCte`]). Read during extraction only; not
+    /// serialized. [`Self::star_modifiers`] is then unmodelled.
+    #[serde(skip)]
+    some_cte: bool,
 }
 
 impl TableReference {
@@ -1099,7 +1105,10 @@ struct CteBody {
 }
 
 impl CteBody {
-    fn from_result(result: &LineageResult, ctes: &CteScope) -> Self {
+    /// Reads each relation as `result` resolved it, never by name again: the
+    /// body may have a `WITH` clause of its own, which the scope around the
+    /// body does not hold (#3038).
+    fn from_result(result: &LineageResult) -> Self {
         let mut body = CteBody::default();
         for (i, col) in result.columns.iter().enumerate() {
             let origin = result.column_origins.get(i).cloned().flatten();
@@ -1136,14 +1145,20 @@ impl CteBody {
                 let own_t = own.for_relation(&relation_names(t));
                 match t.binding {
                     TableBinding::Cte => {
-                        let WithRead::Cte(Some(inner)) = ctes.get(&t.name) else {
-                            continue;
-                        };
-                        for (name, origin) in &inner.columns {
-                            pass(&mut body, &own_t, name, origin);
+                        // One entry per origin of a column: the ones after
+                        // the first have `extra_source` set.
+                        for column in t.cte_columns.chunk_by(|_, next| next.extra_source) {
+                            let origins: Vec<ColumnOrigin> = column
+                                .iter()
+                                .filter_map(|c| {
+                                    let table = c.source_table.clone()?;
+                                    Some((table, c.source_column.clone(), c.transform.clone()))
+                                })
+                                .collect();
+                            pass(&mut body, &own_t, &column[0].target_column, &origins);
                         }
-                        body.star_sources.extend(inner.star_sources.iter().cloned());
-                        carried.push(inner.star_modifiers.clone());
+                        body.star_sources.extend(t.derived_sources.iter().cloned());
+                        carried.push(t.star_modifiers.clone());
                     }
                     TableBinding::Physical if t.name == "(subquery)" => {
                         for name in t.derived_columns.iter().flatten() {
@@ -1338,7 +1353,9 @@ fn read_through_cte(
                 origins if origins.is_empty() => CteRead::Unknown,
                 origins => CteRead::Origins(origins),
             },
-            WithRead::Cte(None) | WithRead::NotACte | WithRead::Unsure => CteRead::Unknown,
+            WithRead::Cte(None) | WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => {
+                CteRead::Unknown
+            }
         },
     }
 }
@@ -1494,7 +1511,7 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
         let body = match extract_query_lineage(&cte.query, &body_scope) {
             Ok(inner) => {
                 collect_nested(&inner, &mut found);
-                Some(Arc::new(CteBody::from_result(&inner, &body_scope)))
+                Some(Arc::new(CteBody::from_result(&inner)))
             }
             Err(_) => None,
         };
@@ -1820,6 +1837,18 @@ fn binding_of(name: &str, ctes: &CteScope) -> (TableBinding, Option<Arc<CteBody>
     match ctes.get(name) {
         WithRead::Cte(body) => (TableBinding::Cte, body.clone()),
         WithRead::NotACte => (TableBinding::Physical, None),
+        // A CTE whichever it is, so never a table. Its columns are unknown,
+        // so a star over it is unresolved.
+        WithRead::SomeCte => {
+            let body = CteBody {
+                star_modifiers: StarModifiers {
+                    unmodelled: true,
+                    ..StarModifiers::default()
+                },
+                ..CteBody::default()
+            };
+            (TableBinding::Cte, Some(Arc::new(body)))
+        }
         WithRead::Unsure => (TableBinding::Unsure, None),
     }
 }
@@ -1834,6 +1863,7 @@ fn extract_table_factor(
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
             let (binding, body) = binding_of(&name, ctes);
+            let some_cte = matches!(ctes.get(&name), WithRead::SomeCte);
             let cte_columns = body
                 .as_ref()
                 .map(|body| {
@@ -1884,6 +1914,7 @@ fn extract_table_factor(
                 derived_sources,
                 cte_columns,
                 star_modifiers,
+                some_cte,
             });
         }
         TableFactor::Derived {
@@ -1945,6 +1976,7 @@ fn extract_table_factor(
                 derived_sources,
                 cte_columns: Vec::new(),
                 star_modifiers,
+                some_cte: false,
             });
         }
         // A derived table with no alias, `FROM (SELECT … FROM t)`, which
@@ -4680,6 +4712,88 @@ mod tests {
             assert_eq!(r.source_tables[0].binding, TableBinding::Cte);
             assert!(r.source_tables[0].star_modifiers.unmodelled);
             assert_eq!(reads(sql, SNOWFLAKE).unsure, names(&["orders"]));
+        }
+
+        /// #3038: a `WITH` name under every rule, but not which one: no table
+        /// is read, and a star over it is unresolved.
+        #[test]
+        fn a_star_over_some_with_name_is_unresolved() {
+            let sql = "WITH orders AS (SELECT 1 AS a) SELECT * FROM \
+                       (WITH \"Orders\" AS (SELECT 2 AS b) SELECT * FROM orders) AS d";
+            let found = reads(sql, SNOWFLAKE);
+            assert!(found.tables.is_empty(), "{found:?}");
+            assert!(found.unsure.is_empty(), "{found:?}");
+            let result = extract_lineage_with(sql, SNOWFLAKE).unwrap();
+            let read = &result.source_tables[0];
+            assert!(read.star_modifiers.unmodelled, "{read:?}");
+        }
+
+        /// #3038: the same read inside a `WITH` body leaves that body's star
+        /// unresolved, and no candidate's column is claimed: not with both
+        /// names in one clause, not with the newer one in a nested clause,
+        /// and not beside a relation whose columns are known.
+        #[test]
+        fn a_with_body_star_over_some_with_name_is_unresolved() {
+            for body in [
+                "SELECT * FROM orders",
+                "SELECT * FROM (SELECT * FROM orders) AS d",
+                "SELECT * FROM orders CROSS JOIN k",
+            ] {
+                for with in [
+                    format!("\"Orders\" AS (SELECT b AS id FROM u), b AS ({body})"),
+                    format!("b AS (WITH \"Orders\" AS (SELECT b AS id FROM u) {body})"),
+                ] {
+                    let sql = |select: &str| {
+                        format!(
+                            "WITH k AS (SELECT id FROM w), \
+                             orders AS (SELECT a AS id FROM t), {with} SELECT {select} FROM b"
+                        )
+                    };
+                    let star = lineage(&sql("*"), SNOWFLAKE);
+                    let read = &star.source_tables[0];
+                    assert_eq!(read.binding, TableBinding::Cte, "{with}");
+                    assert!(read.star_modifiers.unmodelled, "{with}: {read:?}");
+                    assert!(read.cte_columns.is_empty(), "{with}: {read:?}");
+                    assert!(read.derived_sources.is_empty(), "{with}: {read:?}");
+                    let named = lineage(&sql("id"), SNOWFLAKE);
+                    assert_eq!(named.columns[0].source_table, None, "{with}");
+                }
+            }
+        }
+
+        /// A `WITH` body's star reads the body's own `WITH` name, not an
+        /// outer one of the same name, and one only the body declares.
+        #[test]
+        fn a_with_body_star_reads_the_bodys_own_with_name() {
+            let own = "b AS (WITH x AS (SELECT p + q AS id, 1 AS one FROM u) SELECT * FROM x)";
+            for sql in [
+                format!("WITH x AS (SELECT a AS id FROM t), {own} SELECT * FROM b"),
+                format!("WITH {own} SELECT * FROM b"),
+            ] {
+                let r = lineage(&sql, DUCKDB);
+                let read = &r.source_tables[0];
+                assert!(!read.star_modifiers.unmodelled, "{sql}");
+                let columns: Vec<_> = read
+                    .cte_columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.target_column.as_str(),
+                            c.source_table.as_deref(),
+                            c.source_column.as_str(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    columns,
+                    [
+                        ("id", Some("u"), "p"),
+                        ("id", Some("u"), "q"),
+                        ("one", None, "one")
+                    ],
+                    "{sql}"
+                );
+            }
         }
 
         /// An unsure read is listed at any depth, and never as a table.

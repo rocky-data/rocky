@@ -46,6 +46,8 @@ chrono = { workspace = true }
 # The named-token file (`token_file`): TOML entries holding SHA-256 digests.
 toml = { workspace = true }
 sha2 = { workspace = true }
+# The random bits of a new named token.
+getrandom = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # `geteuid` and the open flags of the token-file checks.
