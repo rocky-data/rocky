@@ -279,6 +279,54 @@ fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
     );
 }
 
+/// A `SELECT *` expands what the read reaches (#3059): the model a bare read
+/// is bound to when it writes the default schema, and the `main.<name>` cache
+/// entry of a source table. With no default schema, neither is expanded.
+#[test]
+fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "dim_customers",
+        "customers",
+        "SELECT CAST(1 AS BIGINT) AS id",
+        "",
+    );
+    write_model(dir.path(), "bound", "bound", "SELECT * FROM customers", "");
+    write_model(
+        dir.path(),
+        "in_cte",
+        "in_cte",
+        "WITH c AS (SELECT * FROM orders) SELECT * FROM c",
+        "",
+    );
+    write_model(dir.path(), "src", "src", "SELECT * FROM orders", "");
+    let columns = |default_schema: Option<&str>, reader: &str| {
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            source_schemas: HashMap::from([(
+                "main.orders".to_string(),
+                vec![column("status", RockyType::String)],
+            )]),
+            target_dialects: duckdb(default_schema),
+            ..Default::default()
+        })
+        .expect("compile");
+        result.type_check.typed_models[reader]
+            .iter()
+            .map(|c| (c.name.clone(), c.data_type.clone()))
+            .collect::<Vec<_>>()
+    };
+    let id = vec![("id".to_string(), RockyType::Int64)];
+    let status = vec![("status".to_string(), RockyType::String)];
+    assert_eq!(columns(Some("main"), "bound"), id);
+    assert_eq!(columns(Some("main"), "src"), status);
+    assert_eq!(columns(Some("main"), "in_cte"), status);
+    for reader in ["bound", "src", "in_cte"] {
+        assert!(columns(None, reader).is_empty(), "{reader}");
+    }
+}
+
 /// DuckDB, reading bare names from `default_schema` when one is given.
 fn duckdb(default_schema: Option<&str>) -> TargetDialects {
     let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
