@@ -344,14 +344,14 @@ fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
     }
 }
 
-/// A star spelled exactly like a mixed-case model name is typed by that name
-/// (`binding_decides`), so it must not take columns from the table the read
-/// reaches: names and types would come from two tables. Model `Customers`
-/// writes `customers_v2` and model `dim_customers` writes `customers`. Model
-/// `Orders` writes `orders_v2` and `main.orders` is a source table. A spelling
-/// that names no model still expands.
+/// A star over a mixed-case model name takes the columns of the table the
+/// read reaches, as for any other name (#3059). Model `Customers` writes
+/// `customers_v2` and model `dim_customers` writes `customers`, so
+/// `FROM Customers` reads the latter. Model `Orders` writes `orders_v2`, so
+/// `FROM Orders` reads the source table `main.orders`. A spelling that names no
+/// model behaves the same way.
 #[test]
-fn a_star_over_a_mixed_case_model_name_is_not_expanded_from_another_table() {
+fn a_star_over_a_mixed_case_model_name_expands_the_table_the_read_reaches() {
     let dir = tempfile::tempdir().unwrap();
     let models = [
         (
@@ -399,11 +399,20 @@ fn a_star_over_a_mixed_case_model_name_is_not_expanded_from_another_table() {
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
     };
-    assert!(columns("star").is_empty(), "{:?}", columns("star"));
-    assert!(columns("in_cte").is_empty(), "{:?}", columns("in_cte"));
-    // Only `k2`'s column: nothing from the source table `orders`.
-    assert_eq!(columns("src"), ["n"]);
-    assert_eq!(columns("other_spelling"), ["id", "x"]);
+    for reader in ["star", "in_cte", "other_spelling"] {
+        assert_eq!(columns(reader), ["id", "x"], "{reader}");
+        assert_eq!(
+            result.type_check.typed_models[reader][0].data_type,
+            RockyType::Int64,
+            "{reader}"
+        );
+    }
+    // The source table `orders`, then `k2`'s column.
+    assert_eq!(columns("src"), ["id", "n"]);
+    assert_eq!(
+        result.type_check.typed_models["src"][0].data_type,
+        RockyType::Int64
+    );
 }
 
 /// #3183: the schema cache lower-cases ASCII letters only, so a bare read of a
