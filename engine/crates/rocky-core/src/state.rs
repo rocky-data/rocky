@@ -4800,8 +4800,9 @@ pub struct TableProgress {
     /// The source `MAX(timestamp_column)` an incremental copy held back
     /// (#2376): the copy took only rows below it, plus NULL-timestamp rows.
     /// A resume that skips this table runs its `row_count` check against
-    /// the same cutoff. `None` means the copy had no cutoff, which is also
-    /// how a row written before this field existed reads.
+    /// the same cutoff. `None` means the copy had no cutoff, or the target
+    /// already held the newest batch (#3205). A row written before this field
+    /// existed reads the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_max: Option<chrono::DateTime<chrono::Utc>>,
 }

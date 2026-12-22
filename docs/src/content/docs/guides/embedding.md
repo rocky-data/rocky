@@ -370,7 +370,7 @@ rocky serve --ui --token-file /etc/rocky/tokens.toml \
 browser or script ──https──▶ proxy (TLS ends here) ──http──▶ rocky serve
 ```
 
-**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy.
+**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy. The [Helm chart](/guides/kubernetes/#shared-writes) can render that policy.
 
 **What the proxy must do:**
 
