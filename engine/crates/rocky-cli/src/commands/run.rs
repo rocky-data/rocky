@@ -33112,6 +33112,18 @@ timestamp_column = "ts"
         sql: &str,
         typed: &[&str],
     ) -> MaterializationOutput {
+        try_run_merge_model(adapter, sql, typed)
+            .await
+            .expect("the merge run succeeds")
+    }
+
+    /// [`run_merge_model`], keeping the run's error.
+    #[cfg(feature = "duckdb")]
+    async fn try_run_merge_model(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        sql: &str,
+        typed: &[&str],
+    ) -> anyhow::Result<MaterializationOutput> {
         use rocky_core::models::load_model_pair;
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -33161,7 +33173,6 @@ timestamp_column = "ts"
             exec_ctx,
         )
         .await
-        .expect("the merge run succeeds")
     }
 
     #[cfg(feature = "duckdb")]
@@ -33254,7 +33265,7 @@ timestamp_column = "ts"
         assert!(stale_notes(&output).is_empty(), "{:?}", output.notes);
     }
 
-    /// How [`ProbeFault`] answers the stale-column check's zero-row query.
+    /// How [`ProbeFault`] answers a zero-row output query.
     #[cfg(feature = "duckdb")]
     #[derive(Clone, Copy)]
     enum ProbeFaultMode {
@@ -33264,12 +33275,15 @@ timestamp_column = "ts"
         NoColumns,
     }
 
-    /// DuckDB, except for the zero-row output probe (`_rocky_probe`), which
-    /// answers as `mode` says. Counts the probes it intercepted.
+    /// DuckDB, except for the zero-row output probe (`_rocky_probe`): the first
+    /// `pass` probes run, the rest answer as `mode` says. A merge run probes
+    /// once for its column list, then once for the stale-column check. Counts
+    /// every probe.
     #[cfg(feature = "duckdb")]
     struct ProbeFault<'a> {
         inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
         mode: ProbeFaultMode,
+        pass: usize,
         probes: std::sync::atomic::AtomicUsize,
     }
 
@@ -33298,8 +33312,12 @@ timestamp_column = "ts"
             if !sql.contains("_rocky_probe") {
                 return self.inner.execute_query(sql).await;
             }
-            self.probes
+            let earlier = self
+                .probes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if earlier < self.pass {
+                return self.inner.execute_query(sql).await;
+            }
             match self.mode {
                 ProbeFaultMode::Fail => Err(rocky_core::traits::AdapterError::msg(
                     "injected probe failure",
@@ -33356,6 +33374,7 @@ timestamp_column = "ts"
             let faulty = ProbeFault {
                 inner: &adapter,
                 mode,
+                pass: 1,
                 probes: std::sync::atomic::AtomicUsize::new(0),
             };
             // `run_merge_model` panics if the run fails.
@@ -33363,10 +33382,48 @@ timestamp_column = "ts"
                 run_merge_model(&faulty, "SELECT id, ts FROM src.events", &["id", "ts"]).await;
             assert_eq!(
                 faulty.probes.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "the check must reach the probe"
+                2,
+                "the check must reach its own probe"
             );
             assert!(stale_notes(&output).is_empty(), "{:?}", output.notes);
+        }
+    }
+
+    /// #3191: a merge that updates every column does not fall back to the
+    /// compiler's typed list when it cannot read the model's columns. The run
+    /// fails and the target keeps its rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn merge_without_a_column_list_fails_instead_of_updating_some_columns() {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let sql = "SELECT id, legacy, ts FROM src.events";
+        for (mode, expected) in [
+            (ProbeFaultMode::Fail, "injected probe failure"),
+            (ProbeFaultMode::NoColumns, "UPDATE SET *"),
+        ] {
+            let adapter = merge_fixture().await;
+            run_merge_model(&adapter, sql, &["id", "legacy", "ts"]).await;
+            adapter
+                .execute_statement("UPDATE src.events SET legacy = 'z'")
+                .await
+                .unwrap();
+            let faulty = ProbeFault {
+                inner: &adapter,
+                mode,
+                pass: 0,
+                probes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let error = match try_run_merge_model(&faulty, sql, &["id"]).await {
+                Ok(_) => panic!("the run must fail"),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            let rows = adapter
+                .execute_query("SELECT legacy FROM tgt.mrg")
+                .await
+                .unwrap();
+            assert_eq!(rows.rows, vec![vec![serde_json::json!("a")]]);
         }
     }
 
