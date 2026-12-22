@@ -650,6 +650,13 @@ pub struct LineageResult {
     /// way leave it `None`.
     #[serde(default)]
     pub lineage_gaps: Option<Vec<LineageGap>>,
+    /// Whether some `SELECT` in the statement, at any depth, has two relations
+    /// whose names differ only in case (`t1 AS "O" JOIN t2 AS o`). A column
+    /// qualified by such a name has no source table here (#3183), so a
+    /// consumer that looks for reads of a table must not take a missing edge
+    /// as proof. Set by [`extract_lineage_with`]; not serialized.
+    #[serde(skip)]
+    pub has_shared_names: bool,
     /// Where each entry of [`Self::columns`] really comes from, by position:
     /// a physical table and column, or `None` when unknown. Built during
     /// extraction to resolve reads through a CTE (#2307); not serialized.
@@ -677,6 +684,7 @@ impl LineageResult {
             unsure_sources: Vec::new(),
             row_selection: Vec::new(),
             lineage_gaps: None,
+            has_shared_names: false,
             column_origins: Vec::new(),
         }
     }
@@ -1600,6 +1608,8 @@ struct NestedReads {
     tables: Vec<String>,
     /// See [`LineageResult::unsure_sources`].
     unsure: Vec<String>,
+    /// See [`LineageResult::has_shared_names`].
+    has_shared_names: bool,
 }
 
 impl NestedReads {
@@ -1615,12 +1625,14 @@ impl NestedReads {
     fn extend(&mut self, other: Self) {
         self.tables.extend(other.tables);
         self.unsure.extend(other.unsure);
+        self.has_shared_names |= other.has_shared_names;
     }
 }
 
 impl LineageResult {
     /// Add `reads` to the nested ones, each list sorted and without repeats.
     fn add_nested(&mut self, reads: NestedReads) {
+        self.has_shared_names |= reads.has_shared_names;
         for (own, more) in [
             (&mut self.nested_sources, reads.tables),
             (&mut self.unsure_sources, reads.unsure),
@@ -1643,6 +1655,7 @@ fn collect_nested(inner: &LineageResult, out: &mut NestedReads) {
     }
     out.tables.extend(inner.nested_sources.iter().cloned());
     out.unsure.extend(inner.unsure_sources.iter().cloned());
+    out.has_shared_names |= inner.has_shared_names;
 }
 
 fn extract_query_lineage(query: &Query, outer_ctes: &CteScope) -> Result<LineageResult, String> {
@@ -1787,6 +1800,7 @@ fn extract_set_expr_lineage(
                 unsure_sources: Vec::new(),
                 row_selection,
                 lineage_gaps: None,
+                has_shared_names: !shared.is_empty(),
                 column_origins: Vec::new(),
             };
             result.add_nested(nested);
@@ -2467,6 +2481,8 @@ struct ColumnRefCollector {
     /// Collect references inside nested queries too.
     include_nested: bool,
     refs: Vec<ColumnRef>,
+    /// The `query_depth` each entry of `refs` was found at.
+    depths: Vec<usize>,
 }
 
 impl Visitor for ColumnRefCollector {
@@ -2484,6 +2500,7 @@ impl Visitor for ColumnRefCollector {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         if self.query_depth == 0 || self.include_nested {
+            let found = self.refs.len();
             match expr {
                 Expr::Identifier(ident) => self.refs.push((None, ident.value.clone())),
                 Expr::CompoundIdentifier(parts) if parts.len() >= 2 => self.refs.push((
@@ -2491,6 +2508,9 @@ impl Visitor for ColumnRefCollector {
                     parts[parts.len() - 1].value.clone(),
                 )),
                 _ => {}
+            }
+            if self.refs.len() > found {
+                self.depths.push(self.query_depth);
             }
         }
         ControlFlow::Continue(())
@@ -2512,6 +2532,11 @@ pub struct ColumnReference {
     pub qualifier: Option<String>,
     /// The column name as written.
     pub column: String,
+    /// Whether the reference is outside the statement's one top-level
+    /// `SELECT`: in a subquery, a `WITH` body or a derived table, or anywhere
+    /// in a set operation. Its qualifier may then name a relation that
+    /// [`LineageResult::source_tables`] does not list.
+    pub nested: bool,
 }
 
 /// Every column reference in `sql`, **including** references inside
@@ -2531,12 +2556,17 @@ pub fn all_column_references(
             ..Default::default()
         };
         let _ = stmt.visit(&mut collector);
-        out.extend(
-            collector
-                .refs
-                .into_iter()
-                .map(|(qualifier, column)| ColumnReference { qualifier, column }),
+        let one_select = matches!(
+            stmt,
+            Statement::Query(query) if matches!(*query.body, SetExpr::Select(_))
         );
+        out.extend(collector.refs.into_iter().zip(collector.depths).map(
+            |((qualifier, column), depth)| ColumnReference {
+                qualifier,
+                column,
+                nested: !one_select || depth > 1,
+            },
+        ));
     }
     Ok(out)
 }
@@ -4334,6 +4364,36 @@ mod tests {
         assert!(has(Some("v"), "id"));
         assert!(has(None, "x"));
         assert!(!refs.iter().any(|r| r.column == "amount_alias"));
+        let nested = |c: &str| refs.iter().find(|r| r.column == c).unwrap().nested;
+        assert!(nested("amount"));
+        assert!(!nested("order_id"));
+        assert!(!nested("x"));
+        let union = all_column_references(
+            "SELECT a.x FROM a UNION ALL SELECT b.y FROM b",
+            ParseDialect::UNTARGETED,
+        )
+        .unwrap();
+        assert!(union.iter().all(|r| r.nested), "{union:?}");
+    }
+
+    /// #3183: a shared name is reported from whatever depth it is at, and
+    /// one name used in two scopes is not shared.
+    #[test]
+    fn has_shared_names_covers_every_scope() {
+        let clash = "SELECT o.id FROM t1 AS \"O\" JOIN t2 AS o ON TRUE";
+        for sql in [
+            clash.to_string(),
+            format!("WITH c AS ({clash}) SELECT id FROM c"),
+            format!("SELECT d.id FROM ({clash}) AS d"),
+            format!("SELECT id FROM t WHERE id IN ({clash})"),
+            format!("SELECT id FROM t ORDER BY ({clash})"),
+            format!("SELECT id FROM t UNION ALL {clash}"),
+            format!("{clash} UNION ALL SELECT id FROM t"),
+        ] {
+            assert!(extract_lineage(&sql).unwrap().has_shared_names, "{sql}");
+        }
+        let apart = "WITH c AS (SELECT \"O\".id FROM t1 AS \"O\") SELECT o.id FROM c AS o";
+        assert!(!extract_lineage(apart).unwrap().has_shared_names);
     }
 
     #[test]
