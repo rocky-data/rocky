@@ -21236,6 +21236,17 @@ async fn reconcile_prior_watermarks(
         let Some(tables) = progress.watermark_recovery_tables.clone() else {
             continue;
         };
+        // The targets this plan alone may keep marked: see below.
+        let holds: Vec<String> = tables
+            .iter()
+            .filter(|table| elsewhere && !current_replacements.contains(&table.target.full_name()))
+            .map(|table| table.target.state_key())
+            .filter(|key| moved.contains(key))
+            .collect();
+        let targets: Vec<String> = tables
+            .iter()
+            .map(|table| table.target.state_key())
+            .collect();
         let mut waiting_for_replace = Vec::new();
         // A `--shadow` or `--branch` plan is never named by a whole-plan run,
         // which is unshadowed, and may still be copying (#3159).
@@ -21354,19 +21365,9 @@ async fn reconcile_prior_watermarks(
                 recovered.insert(key, (table, watermark));
             }
         }
-        // The targets this plan alone may keep marked: see below.
-        let holds: Vec<String> = tables
-            .iter()
-            .filter(|table| elsewhere && !current_replacements.contains(&table.target.full_name()))
-            .map(|table| table.target.state_key())
-            .filter(|key| moved.contains(key))
-            .collect();
         settled.push(SettledPlan {
             run_id: progress.run_id,
-            targets: tables
-                .iter()
-                .map(|table| table.target.state_key())
-                .collect(),
+            targets,
             holds,
             waiting_for_replace,
             unchecked,
