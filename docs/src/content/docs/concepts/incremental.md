@@ -64,6 +64,7 @@ The hold-back applies to `strategy = "incremental"` on a replication pipeline. `
 - **The newest batch lands one run later.** This includes the first run, and a rebuild after schema drift.
 - **A source that stops changing keeps its last batch.** The batch lands when a row with a newer timestamp arrives. A run that copied nothing says so in its materialization note: `N rows held back until newer data arrives`.
 - **`row_count` counts the source rows below the cutoff,** plus the rows whose timestamp is NULL. Those are the rows the copy could land, so a real mismatch still fails the check.
+- **A target that already holds the newest batch has nothing held back.** This happens after a `full_refresh` copy. `row_count` then counts the whole source, and the run writes no held-back note.
 - **NULL timestamps behave as before.** A full copy keeps them. An incremental copy skips them, because `ts > watermark` is not true for NULL.
 - **`freshness` and `row_count_anomaly` lag one run.** Both read the target, which does not have the newest batch yet.
 - **Each incremental table costs one to three more queries per run:** the source `MAX`, a count of the held-back rows for the note, and a source count for `row_count` when that check is on. This matters on a warehouse that bills per query or per byte scanned, such as BigQuery.
