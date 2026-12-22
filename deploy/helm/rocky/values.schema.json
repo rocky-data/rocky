@@ -60,7 +60,24 @@
           }
         },
         "allowedOrigins": { "type": "array", "items": { "type": "string" } },
-        "extraAllowedHosts": { "type": "array", "items": { "type": "string" } }
+        "extraAllowedHosts": { "type": "array", "items": { "type": "string" } },
+        "tlsTerminated": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Pass --tls-terminated, so `full` entries in the token file work. _guards.tpl refuses it without the token file, the Ingress with TLS, the acknowledgement and the controller's labels.",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "acknowledge": { "type": "string" },
+            "ingressController": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "namespaceLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "podLabels": { "type": "object", "additionalProperties": { "type": "string" } }
+              }
+            }
+          }
+        }
       }
     },
     "scheduling": {
@@ -128,7 +145,7 @@
         "tls": { "type": "array" },
         "acknowledgeNoHostCheck": {
           "type": "boolean",
-          "description": "Publish an Ingress with the UI off, accepting that no --allowed-host guard is passed. The bearer token still gates every route."
+          "description": "Publish an Ingress with the UI off, accepting that no --allowed-host guard is passed. Not needed with serve.tlsTerminated.enabled. The bearer token still gates every route."
         }
       }
     },
