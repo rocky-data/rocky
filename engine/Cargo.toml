@@ -272,6 +272,10 @@ trybuild = "1"
 # astronomical.
 uuid = { version = "1", features = ["v4", "fast-rng"] }
 
+# The operating system's random generator, for the secret `rocky token new`
+# makes. The version `uuid` already pulls in.
+getrandom = "0.4"
+
 # OpenTelemetry (feature-gated in rocky-observe).
 # `tracing-opentelemetry` major versions track `opentelemetry` minor
 # versions: 0.34 pairs with opentelemetry 0.33 — pin the pair together.

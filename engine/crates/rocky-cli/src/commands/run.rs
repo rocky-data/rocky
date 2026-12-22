@@ -21081,7 +21081,9 @@ fn recovery_target_names(tasks: &[TableTask]) -> std::collections::HashSet<Strin
 }
 
 /// Repair every unresolved header, including older runs, other filters and
-/// a renamed pipeline that wrote the same targets. Headers written before
+/// a renamed pipeline that wrote the same targets. A target this run does not
+/// plan is checked only by an unshadowed run of the whole plan: another run
+/// may still be copying it (#3155, #3170). Headers written before
 /// recovery descriptors existed are ignored: they carry no source/timestamp
 /// contract, so they keep the behaviour of the release that wrote them.
 /// Returns headers that can be retired after this run replaces their targets.
@@ -21144,9 +21146,10 @@ async fn reconcile_prior_watermarks(
             .as_ref()
             .and_then(|old| old.target.as_ref())
             .is_some_and(|old| old.shadow.is_some());
-        // A `Refuse` run leaves a target it does not plan unchecked: another
-        // run may be copying it right now. A run of the whole plan checks it,
-        // because no current plan names it (#3155).
+        // A target this run does not plan is left unchecked: another run may be
+        // copying it right now, and confirming its plan would leave nothing
+        // to recover from (#3170). A run of the whole plan checks it, because
+        // no current plan names it (#3155).
         let mut unchecked = false;
         for table in tables {
             if current_replacements.contains(&table.target.full_name()) {
@@ -21160,10 +21163,7 @@ async fn reconcile_prior_watermarks(
             } else {
                 prior_appends
             };
-            if prior_appends == PriorAppends::Refuse
-                && (!whole_plan || shadow_plan)
-                && !planned.contains(&table.target.full_name())
-            {
+            if (!whole_plan || shadow_plan) && !planned.contains(&table.target.full_name()) {
                 unchecked = true;
                 continue;
             }
@@ -61438,11 +61438,31 @@ timestamp_column = "ts"
         let (_dir, warehouse, state, pipeline, task, mut scope, descriptor) =
             checkpoint_recovery_boundary_fixture().await;
         scope.filter = Some("another_connector".into());
+        // A run that does not plan the target leaves it alone (#3170).
         reconcile_prior_watermarks(
             &warehouse,
             &state,
             &pipeline,
             &[],
+            &scope,
+            PriorAppends::Rederive,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !state
+                .get_run_progress("old")
+                .unwrap()
+                .unwrap()
+                .watermarks_confirmed
+        );
+        // The filter change does not hide the run once the target is planned.
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            std::slice::from_ref(&task),
             &scope,
             PriorAppends::Rederive,
             false,
@@ -61538,7 +61558,7 @@ timestamp_column = "ts"
             &[task],
             &scope,
             PriorAppends::Rederive,
-            false,
+            true,
         )
         .await
         .unwrap();
@@ -62098,7 +62118,7 @@ timestamp_column = "ts"
             &[],
             &scope,
             PriorAppends::Rederive,
-            false,
+            true,
         )
         .await
         .err()
@@ -64568,6 +64588,66 @@ timestamp_column = "ts"
             assert!(watermark.append_unconfirmed, "{strategy}");
             assert!(confirmed, "{strategy}");
         }
+    }
+
+    /// #3170: on an adapter with recovery too, a run leaves a target it does
+    /// not plan alone, and a whole-plan run leaves a shadow run's targets
+    /// alone. That run may still be copying.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_recovering_run_does_not_confirm_a_run_that_may_still_be_copying() {
+        fn shadow(scope: &mut ResumeScope) {
+            scope.target.as_mut().unwrap().shadow =
+                Some(rocky_core::state::ResumeShadow::Suffix("_shadow".into()));
+        }
+        type Scoped = fn(&mut ResumeScope);
+        for (name, whole_plan, recorded) in [
+            ("filtered", false, (|_| {}) as Scoped),
+            ("shadow", true, shadow as Scoped),
+        ] {
+            let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+                planned: false,
+                whole_plan,
+                recorded,
+                prior_appends: PriorAppends::Rederive,
+                ..ReconcileCase::default()
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(
+                watermark.last_value.to_rfc3339(),
+                "2026-03-01T00:00:00+00:00",
+                "{name}"
+            );
+            assert!(!confirmed, "{name}");
+        }
+        // An unshadowed whole-plan run, and a run that plans the target, still
+        // recover.
+        let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+            planned: false,
+            whole_plan: true,
+            prior_appends: PriorAppends::Rederive,
+            ..ReconcileCase::default()
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            watermark.last_value.to_rfc3339(),
+            "2026-03-02T00:00:00+00:00"
+        );
+        assert!(confirmed);
+
+        let killed = KilledAppend::new().await;
+        let scope = KilledAppend::scope(Some("db"));
+        killed.record("run-a", &scope);
+        killed.reconcile(&[killed.task()], &scope).await;
+        let stored = killed.state.get_watermark(&killed.target.state_key());
+        assert_eq!(
+            stored.unwrap().unwrap().last_value.to_rfc3339(),
+            "2026-03-02T00:00:00+00:00"
+        );
+        let progress = killed.state.get_run_progress("run-a").unwrap().unwrap();
+        assert!(progress.watermarks_confirmed);
     }
 
     /// #3159: a whole-plan run leaves a shadow run's targets alone. That run
