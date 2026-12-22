@@ -501,8 +501,8 @@ impl SqlDialect for BigQueryDialect {
 mod tests {
     use super::*;
 
-    /// #2376: the hold-back bound reuses `watermark_where`'s column and
-    /// literal, so the two bounds compare the same way.
+    /// #3191: a zero-row wrap carries a constant-false filter; any other limit
+    /// does not.
     #[test]
     fn a_zero_row_wrap_filters_every_row_out() {
         let d = BigQueryDialect;
@@ -516,6 +516,8 @@ mod tests {
         );
     }
 
+    /// #2376: the hold-back bound reuses `watermark_where`'s column and
+    /// literal, so the two bounds compare the same way.
     #[test]
     fn watermark_hold_back_matches_the_watermark_literal() {
         use chrono::TimeZone;
