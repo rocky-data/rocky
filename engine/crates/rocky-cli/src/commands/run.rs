@@ -22367,6 +22367,11 @@ async fn process_table(
         Err(e) => return Err(e),
     };
 
+    // #3205: a target that already holds the newest batch (a `full_refresh`
+    // copy lands it) has nothing held back. The check counts the whole source,
+    // and no note says rows are waiting.
+    let hold_back = hold_back.filter(|cutoff| !holds_newest_batch(target_max, cutoff.held_max));
+
     let mut notes = swap_notes;
     if let Some(cutoff) = &hold_back {
         // Every row a full copy lands is in the target; every row an
@@ -22526,6 +22531,17 @@ async fn process_table(
         deferred_watermark,
         hold_back,
     })))
+}
+
+/// Whether the target already holds rows at or above the hold-back cutoff.
+///
+/// A held-back copy lands only rows below it, so this means an earlier copy,
+/// such as a `full_refresh`, brought the newest batch.
+fn holds_newest_batch(
+    target_max: Option<chrono::DateTime<Utc>>,
+    held_max: chrono::DateTime<Utc>,
+) -> bool {
+    target_max.is_some_and(|max| max >= held_max)
 }
 
 /// The `MaterializationOutput.notes` line for a held-back copy (#2376).
@@ -23064,6 +23080,34 @@ async fn collect_resumed_table_checks(
             }
         }
         None => None,
+    };
+    // #3205: the same rule as a copied table. A resume reads the target MAX,
+    // since this run copied nothing into it.
+    let held_max = match held_max {
+        Some(held_max) if task.check_row_count => {
+            match query_target_max_timestamp(
+                warehouse,
+                warehouse.dialect(),
+                &target_table,
+                &timestamp_column,
+            )
+            .await
+            {
+                Ok(target_max) => {
+                    Some(held_max).filter(|held_max| !holds_newest_batch(target_max, *held_max))
+                }
+                Err(e) => {
+                    warn!(
+                        table = target_table.full_name(),
+                        error = %e,
+                        "could not read the target MAX for a resumed table's row_count; \
+                         counting the source below the hold-back cutoff"
+                    );
+                    Some(held_max)
+                }
+            }
+        }
+        other => other,
     };
     let hold_back = held_max.map(|held_max| HoldBackCutoff {
         timestamp_column,
@@ -37606,6 +37650,50 @@ row_count = true
             .collect()
     }
 
+    /// #3205: a `full_refresh` copy lands the newest source rows. The
+    /// incremental run after it holds nothing back, so `row_count` passes on a
+    /// quiet source. A lost row still fails it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_count_passes_on_the_incremental_run_after_a_full_refresh() {
+        use rocky_core::traits::WarehouseAdapter;
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_hold_back_project(dir.path()).await;
+        let state_path = dir.path().join("state.redb");
+        let incremental = std::fs::read_to_string(&config).unwrap();
+
+        let (result, _) = drive_run_for_record(&config, &state_path, "first").await;
+        result.expect("first run");
+        std::fs::write(
+            &config,
+            incremental.replace("strategy = \"incremental\"", "strategy = \"full_refresh\""),
+        )
+        .unwrap();
+        let (result, _) = drive_run_for_record(&config, &state_path, "full").await;
+        result.expect("full_refresh run");
+        std::fs::write(&config, &incremental).unwrap();
+
+        let (result, record) = drive_run_for_record(&config, &state_path, "quiet").await;
+        result.expect("row_count passes on a quiet source after a full_refresh");
+        assert_eq!(row_count_outcomes(&record), [true, true]);
+
+        {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                &dir.path().join("warehouse.duckdb"),
+            )
+            .unwrap();
+            warehouse
+                .execute_statement("DELETE FROM staging__acme.t00 WHERE id = 1")
+                .await
+                .unwrap();
+        }
+        let (result, record) = drive_run_for_record(&config, &state_path, "lost").await;
+        assert!(result.is_err(), "the lost row must fail the check gate");
+        let mut outcomes = row_count_outcomes(&record);
+        outcomes.sort();
+        assert_eq!(outcomes, [false, true], "{:?}", record.check_outcomes);
+    }
+
     /// #2376: `row_count` counts the source rows the copy did not hold back,
     /// so it passes under the hold-back. It stays strict: a target that
     /// really lost a row still fails it.
@@ -37937,6 +38025,39 @@ row_count = true
             }),
             "{row_count_cutoffs:?}"
         );
+
+        // #3205: once the target holds the newest batch, nothing is held back,
+        // with or without a stored cutoff.
+        adapter
+            .execute_statement("INSERT INTO tgt.events SELECT * FROM src.events WHERE id = 2")
+            .await
+            .unwrap();
+        for stored in [
+            None,
+            Some(Utc.with_ymd_and_hms(2026, 3, 2, 10, 0, 0).unwrap()),
+        ] {
+            row_count_cutoffs.clear();
+            collect_resumed_table_checks(
+                &adapter,
+                &pipeline,
+                &task,
+                stored,
+                &mut CheckSinks {
+                    pending_checks: &mut pending_checks,
+                    source_batch_refs: &mut source_batch_refs,
+                    target_batch_refs: &mut target_batch_refs,
+                    freshness_batch_refs: &mut freshness_batch_refs,
+                    batch_asset_keys: &mut batch_asset_keys,
+                    assertion_targets: &mut assertion_targets,
+                    row_count_cutoffs: &mut row_count_cutoffs,
+                },
+            )
+            .await;
+            assert!(
+                row_count_cutoffs.is_empty(),
+                "{stored:?}: {row_count_cutoffs:?}"
+            );
+        }
     }
 
     /// Regression for #1410: a sibling failure under `fail_fast` must not
@@ -65181,12 +65302,7 @@ timestamp_column = "ts"
                 warehouse.execute_statement(sql).await.unwrap();
             }
         }
-        // Without `row_count`: on a quiet source it counts below the hold-back
-        // cutoff, which a full copy does not apply. Not what this test is about.
-        let original = std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("row_count = true", "row_count = false");
-        std::fs::write(&config, &original).unwrap();
+        let original = std::fs::read_to_string(&config).unwrap();
         checkpoint_ordering_run(&config, &state_path, "old-3185", false)
             .await
             .expect_err("t01 cannot copy");
