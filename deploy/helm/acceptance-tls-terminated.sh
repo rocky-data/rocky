@@ -162,6 +162,8 @@ revoked = false
 TOML
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$HOST" \
   -addext "subjectAltName=DNS:$HOST" -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
+# Its admission webhook refuses the Ingress until the controller is up.
+kubectl rollout status -n ingress-nginx deploy/ingress-nginx-controller --timeout=180s || exit 1
 kubectl create namespace "$NS" >/dev/null || exit 1
 kubectl create namespace "$OTHER_NS" >/dev/null || exit 1
 kubectl create secret generic rocky-tokens -n "$NS" --from-file=tokens.toml="$WORK/tokens.toml" >/dev/null || exit 1
