@@ -33485,6 +33485,107 @@ timestamp_column = "ts"
         .await
     }
 
+    /// A warehouse whose every table stores `Id`, `Name` and `ts`. It keeps
+    /// the statements it is given instead of running them.
+    #[cfg(feature = "duckdb")]
+    #[derive(Default)]
+    struct MixedCaseWarehouse {
+        dialect: rocky_postgres::dialect::PostgresDialect,
+        statements: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "duckdb")]
+    impl MixedCaseWarehouse {
+        fn the_merge(&self) -> String {
+            let statements = self.statements.lock().unwrap();
+            statements
+                .iter()
+                .find(|s| s.contains("MERGE INTO"))
+                .unwrap_or_else(|| panic!("no MERGE in {statements:?}"))
+                .clone()
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for MixedCaseWarehouse {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            Ok(rocky_core::traits::QueryResult {
+                columns: vec!["Id".into(), "Name".into(), "ts".into()],
+                rows: vec![],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            _table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            Ok([("Id", "integer"), ("Name", "text"), ("ts", "timestamp")]
+                .map(|(name, data_type)| ColumnInfo {
+                    name: name.into(),
+                    data_type: data_type.into(),
+                    nullable: true,
+                })
+                .to_vec())
+        }
+    }
+
+    /// #3201: a `merge` model writes the stored spelling of the target's
+    /// columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_model_writes_the_stored_column_spelling() {
+        let warehouse = MixedCaseWarehouse::default();
+        try_run_merge_model_on(
+            &warehouse,
+            &warehouse.dialect,
+            "",
+            "SELECT \"Id\", \"Name\", ts FROM src.events",
+            &["Id", "Name", "ts"],
+        )
+        .await
+        .expect("the merge run succeeds");
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+    }
+
+    /// #3201: so does a replication `merge` table.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_writes_the_stored_column_spelling() {
+        let warehouse = MixedCaseWarehouse::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            Arc::new(rocky_core::state::StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline(
+            r#"strategy = "merge"
+merge_keys = ["id"]
+timestamp_column = "ts"
+"#,
+        );
+        let task = column_match_task(vec![], vec![]);
+
+        process_table(&warehouse, &state, &pipeline, &task, false)
+            .await
+            .expect("the merge run succeeds");
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+    }
+
     #[cfg(feature = "duckdb")]
     async fn merge_fixture() -> rocky_duckdb::adapter::DuckDbWarehouseAdapter {
         use rocky_core::traits::WarehouseAdapter;

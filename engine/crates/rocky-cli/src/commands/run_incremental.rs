@@ -289,7 +289,16 @@ pub(super) fn needs_stored_spelling(model_ir: &ModelIr, dialect: &dyn SqlDialect
         && match &model_ir.materialization {
             MaterializationStrategy::Merge { .. } => true,
             MaterializationStrategy::Incremental { unique_key, .. } => !unique_key.is_empty(),
-            _ => false,
+            MaterializationStrategy::FullRefresh
+            | MaterializationStrategy::View
+            | MaterializationStrategy::MaterializedView
+            | MaterializationStrategy::DynamicTable { .. }
+            | MaterializationStrategy::TimeInterval { .. }
+            | MaterializationStrategy::Ephemeral
+            | MaterializationStrategy::DeleteInsert { .. }
+            | MaterializationStrategy::Microbatch { .. }
+            | MaterializationStrategy::ContentAddressed { .. }
+            | MaterializationStrategy::Snapshot(..) => false,
         }
 }
 
@@ -357,7 +366,16 @@ pub(super) fn with_stored_spelling(
         MaterializationStrategy::Incremental { unique_key, .. } => {
             unique_key.iter_mut().for_each(spell);
         }
-        _ => return spelled,
+        MaterializationStrategy::FullRefresh
+        | MaterializationStrategy::View
+        | MaterializationStrategy::MaterializedView
+        | MaterializationStrategy::DynamicTable { .. }
+        | MaterializationStrategy::TimeInterval { .. }
+        | MaterializationStrategy::Ephemeral
+        | MaterializationStrategy::DeleteInsert { .. }
+        | MaterializationStrategy::Microbatch { .. }
+        | MaterializationStrategy::ContentAddressed { .. }
+        | MaterializationStrategy::Snapshot(..) => return spelled,
     }
     for column in &mut spelled.typed_columns {
         if let Some(spelling) = dialect.stored_column_spelling(&column.name, &stored) {

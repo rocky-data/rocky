@@ -389,6 +389,49 @@ async fn mixed_case_merge_round_trip(mode: MergeMode, schema: &str) {
     assert_eq!(got.as_deref(), Some("1a,2B,3c"));
 }
 
+/// Two columns that differ only in case are both written (#3201).
+async fn case_twin_merge_round_trip(mode: MergeMode, schema: &str) {
+    let Some(a) = setup(schema, mode).await else {
+        return;
+    };
+    a.execute_statement(&format!(
+        "CREATE TABLE {schema}.tgt (id INTEGER, \"Name\" TEXT, \"NAME\" TEXT); \
+         INSERT INTO {schema}.tgt VALUES (1, 'a', 'x')"
+    ))
+    .await
+    .unwrap();
+    let stored = ["id", "Name", "NAME"];
+    let d = a.dialect();
+    let spell = |name: &str| -> Arc<str> {
+        d.stored_column_spelling(name, &stored)
+            .unwrap_or_else(|| name.to_string())
+            .into()
+    };
+    let tgt = d.format_table_ref("", schema, "tgt").unwrap();
+    let keys = vec![spell("id")];
+    let cols = ColumnSelection::Explicit(stored.iter().map(|c| spell(c)).collect());
+    let src = "SELECT 1 AS id, 'b' AS \"Name\", 'y' AS \"NAME\" \
+               UNION ALL SELECT 2, 'c', 'z'";
+    let sql = d.merge_into(&tgt, src, &keys, &cols).unwrap();
+    a.execute_statement(&sql).await.unwrap();
+    let got = scalar(
+        &a,
+        &format!("SELECT string_agg(\"Name\" || \"NAME\", ',' ORDER BY id) FROM {tgt}"),
+    )
+    .await;
+    assert_eq!(got.as_deref(), Some("by,cz"));
+}
+
+#[tokio::test]
+async fn merge_writes_columns_that_differ_only_in_case() {
+    case_twin_merge_round_trip(MergeMode::Merge, "rocky_live_twins").await;
+}
+
+#[tokio::test]
+async fn on_conflict_writes_columns_that_differ_only_in_case() {
+    case_twin_merge_round_trip(MergeMode::OnConflict, "rocky_live_twins_oc").await;
+}
+
 #[tokio::test]
 async fn merge_reaches_mixed_case_columns() {
     mixed_case_merge_round_trip(MergeMode::Merge, "rocky_live_mixed").await;

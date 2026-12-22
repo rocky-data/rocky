@@ -304,6 +304,12 @@ fn merge_column(name: &str) -> String {
     format!("\"{}\"", name.to_ascii_lowercase())
 }
 
+/// Whether two names render as the same column: bare names fold to lower
+/// case, stored spellings keep theirs.
+fn same_merge_column(a: &str, b: &str) -> bool {
+    merge_column(a) == merge_column(b)
+}
+
 /// `name` without the quotes [`stored_column_spelling`] added.
 fn stored_name(name: &str) -> &str {
     name.strip_prefix('"')
@@ -313,21 +319,25 @@ fn stored_name(name: &str) -> &str {
 
 /// [`SqlDialect::stored_column_spelling`] for PostgreSQL and Redshift.
 ///
-/// `None` while the lower-cased name is a column, so a MERGE that works today
-/// renders unchanged. Otherwise the column stored as `name`, or the only one
-/// that differs from it in case, quoted.
+/// The column stored exactly as `name` wins, so `"Name"` and `"NAME"` stay
+/// two columns. Otherwise `None` while the lower-cased name is a column, and
+/// else the only column that differs from `name` in case. A stored spelling
+/// is quoted unless it is already lower case, so a MERGE that works today
+/// renders unchanged.
 fn stored_column_spelling(name: &str, stored: &[&str]) -> Option<String> {
     let folded = name.to_ascii_lowercase();
-    if stored.contains(&folded.as_str()) {
+    let hit = if stored.contains(&name) {
+        name
+    } else if stored.contains(&folded.as_str()) {
         return None;
-    }
-    let mut found = stored.iter().filter(|c| c.eq_ignore_ascii_case(name));
-    let hit = match (stored.contains(&name), found.next(), found.next()) {
-        (true, ..) => name,
-        (false, Some(only), None) => only,
-        _ => return None,
+    } else {
+        let mut found = stored.iter().filter(|c| c.eq_ignore_ascii_case(name));
+        match (found.next(), found.next()) {
+            (Some(only), None) => only,
+            _ => return None,
+        }
     };
-    Some(format!("\"{hit}\""))
+    (hit != folded).then(|| format!("\"{hit}\""))
 }
 
 /// The MERGE column plan shared by every rendering: the INSERT list is every
@@ -363,16 +373,16 @@ fn merge_columns(
     let mut update = Vec::with_capacity(cols.len());
     for col in cols {
         check_identifier(stored_name(col), max_bytes, dialect)?;
-        let is_key = keys.iter().any(|k| k.eq_ignore_ascii_case(col));
-        if !insert.iter().any(|c: &String| c.eq_ignore_ascii_case(col)) {
+        let is_key = keys.iter().any(|k| same_merge_column(k, col));
+        if !insert.iter().any(|c: &String| same_merge_column(c, col)) {
             insert.push(col.to_string());
         }
-        if !is_key && !update.iter().any(|c: &String| c.eq_ignore_ascii_case(col)) {
+        if !is_key && !update.iter().any(|c: &String| same_merge_column(c, col)) {
             update.push(col.to_string());
         }
     }
     for key in keys {
-        if !insert.iter().any(|c| c.eq_ignore_ascii_case(key)) {
+        if !insert.iter().any(|c| same_merge_column(c, key)) {
             insert.push(key.to_string());
         }
     }
@@ -793,6 +803,14 @@ impl SqlDialect for RedshiftDialect {
         format!("INSERT INTO {target}\n{select_sql}")
     }
 
+    fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
+        stored_column_spelling(name, stored)
+    }
+
+    fn needs_stored_column_spelling(&self) -> bool {
+        true
+    }
+
     /// Redshift MERGE: `MERGE INTO target USING source [AS alias] ON …` with
     /// no target alias, and BOTH `WHEN MATCHED` and `WHEN NOT MATCHED`
     /// required. With no non-key column to update there is no valid matched
@@ -810,14 +828,6 @@ impl SqlDialect for RedshiftDialect {
     /// `DROP`: with no temporary table of that name, `DROP TABLE IF EXISTS`
     /// would resolve the name on the search path and could drop a permanent
     /// table.
-    fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
-        stored_column_spelling(name, stored)
-    }
-
-    fn needs_stored_column_spelling(&self) -> bool {
-        true
-    }
-
     fn merge_into(
         &self,
         target: &str,
@@ -1623,7 +1633,9 @@ mod tests {
             let spell = |n: &str, stored: &[&str]| dialect.stored_column_spelling(n, stored);
             // The lower-cased name is a column: unchanged.
             assert_eq!(spell("ID", &["id"]), None);
-            assert_eq!(spell("Id", &["id", "Id"]), None);
+            assert_eq!(spell("id", &["id", "Id"]), None);
+            // A column stored exactly as the name is that column.
+            assert_eq!(spell("Id", &["id", "Id"]).as_deref(), Some("\"Id\""));
             // Only the mixed-case column exists, typed in any case.
             assert_eq!(spell("name", &["Name"]).as_deref(), Some("\"Name\""));
             assert_eq!(spell("Name", &["Name"]).as_deref(), Some("\"Name\""));
@@ -1635,6 +1647,46 @@ mod tests {
             assert_eq!(spell("name", &["Name", "NAME"]), None);
             // No such column: left for the server to refuse.
             assert_eq!(spell("gone", &["Name"]), None);
+        }
+    }
+
+    /// Columns that differ only in case are two columns: neither may drop out
+    /// of the MERGE (#3201).
+    #[test]
+    fn columns_that_differ_only_in_case_all_reach_the_merge() {
+        for stored in [["Name", "NAME"], ["name", "Name"]] {
+            for dialect in [
+                &PostgresDialect::new() as &dyn SqlDialect,
+                &RedshiftDialect::new(),
+            ] {
+                let names: Vec<String> = stored
+                    .iter()
+                    .map(|c| {
+                        dialect
+                            .stored_column_spelling(c, &stored)
+                            .unwrap_or_else(|| (*c).to_string())
+                    })
+                    .collect();
+                let mut cols: Vec<Arc<str>> = vec!["id".into()];
+                cols.extend(names.into_iter().map(Arc::from));
+                let merge = dialect
+                    .merge_into(
+                        "s.t",
+                        "SELECT 1",
+                        &["id".into()],
+                        &ColumnSelection::Explicit(cols),
+                    )
+                    .unwrap();
+                for column in stored {
+                    assert!(
+                        merge.contains(&format!("SET \"{}\" = ", stored[0]))
+                            && merge.contains(&format!("\"{column}\" = ")),
+                        "{column}: {merge}"
+                    );
+                }
+                let insert = format!("\"id\", \"{}\", \"{}\"", stored[0], stored[1]);
+                assert!(merge.contains(&insert), "{merge}");
+            }
         }
     }
 
