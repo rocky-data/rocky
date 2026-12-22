@@ -105,7 +105,10 @@ impl SqlDialect for BigQueryDialect {
 
         let join_cond = keys
             .iter()
-            .map(|k| format!("target.{k} = source.{k}"))
+            .map(|k| {
+                let q = self.quote_identifier(k);
+                format!("target.{q} = source.{q}")
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
 
@@ -125,8 +128,14 @@ impl SqlDialect for BigQueryDialect {
             }
             ColumnSelection::Explicit(cols) => cols
                 .iter()
-                .map(|c| format!("target.{c} = source.{c}"))
-                .collect::<Vec<_>>()
+                .map(|c| {
+                    // `quote_identifier` wraps without escaping, and BigQuery
+                    // reads backslash escapes inside backticks.
+                    validation::validate_identifier(c).map_err(AdapterError::new)?;
+                    let q = self.quote_identifier(c);
+                    Ok(format!("target.{q} = source.{q}"))
+                })
+                .collect::<AdapterResult<Vec<_>>>()?
                 .join(", "),
         };
 
@@ -588,9 +597,36 @@ mod tests {
             .unwrap();
         assert!(sql.contains("MERGE INTO"));
         assert!(sql.contains(
-            "WHEN MATCHED THEN UPDATE SET target.status = source.status, target.amount = source.amount"
+            "WHEN MATCHED THEN UPDATE SET target.`status` = source.`status`, target.`amount` = source.`amount`"
         ));
         assert!(sql.contains("WHEN NOT MATCHED THEN INSERT ROW"));
+    }
+
+    /// #3194: column names are backtick-quoted, and an update column is
+    /// validated before it goes inside the backticks.
+    #[test]
+    fn merge_quotes_reserved_columns_and_validates_them() {
+        let keys: [std::sync::Arc<str>; 1] = ["order".into()];
+        let sql = BigQueryDialect
+            .merge_into(
+                "`p`.`d`.`t`",
+                "SELECT 1",
+                &keys,
+                &ColumnSelection::Explicit(vec!["select".into()]),
+            )
+            .unwrap();
+        assert!(sql.contains("ON target.`order` = source.`order`"), "{sql}");
+        assert!(sql.contains("target.`select` = source.`select`"), "{sql}");
+        assert!(
+            BigQueryDialect
+                .merge_into(
+                    "`p`.`d`.`t`",
+                    "SELECT 1",
+                    &keys,
+                    &ColumnSelection::Explicit(vec!["a` = 1, `b".into()]),
+                )
+                .is_err()
+        );
     }
 
     #[test]

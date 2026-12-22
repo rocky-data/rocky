@@ -7476,7 +7476,9 @@ api_secret = "s"
         );
         let duckdb = plan_preview_output(Some(&duck_cfg), &duck_models, None, None).unwrap();
         assert!(
-            duckdb.statements[0].sql.contains("UPDATE SET id = s.id")
+            duckdb.statements[0]
+                .sql
+                .contains(r#"UPDATE SET "id" = s."id""#)
                 && !duckdb.statements[0].sql.contains("UPDATE SET t.id"),
             "DuckDB leaves the SET target unqualified, got: {}",
             duckdb.statements[0].sql
@@ -7529,7 +7531,9 @@ api_secret = "s"
             .expect("a missing rocky.toml must not refuse the preview");
         assert_eq!(out.statements.len(), 1);
         assert!(
-            out.statements[0].sql.contains("UPDATE SET id = s.id"),
+            out.statements[0]
+                .sql
+                .contains(r#"UPDATE SET "id" = s."id""#),
             "no config → default dialect, unchanged: {}",
             out.statements[0].sql
         );
