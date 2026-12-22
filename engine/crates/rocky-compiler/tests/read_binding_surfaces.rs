@@ -367,3 +367,101 @@ fn a_qualified_read_of_a_model_target_keeps_the_model_in_the_read_list() {
     assert!(graph.may_read_model("mixed", "orders"));
     assert_eq!(graph.read_upstream("mixed"), vec!["orders"]);
 }
+
+/// The typed column names of `time_interval` model `ti` over `up (id, ts, s)`,
+/// and whether `E020` (time column missing) fires for it (#3187).
+fn column_list_model(sql: &str) -> (Vec<String>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "up",
+        "up",
+        "SELECT id, ts, s FROM raw.events",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "ti",
+        "ti",
+        &format!("{sql} WHERE ts >= @start_date AND ts < @end_date"),
+        "[strategy]\ntype = \"time_interval\"\ntime_column = \"ts\"\ngranularity = \"day\"\n",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![
+                column("id", RockyType::Int64),
+                column("ts", RockyType::Date),
+                column("s", RockyType::String),
+            ],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = result.semantic_graph.model_schema("ti").map(|schema| {
+        schema
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    });
+    let missing = result
+        .diagnostics
+        .iter()
+        .any(|d| &*d.model == "ti" && &*d.code == "E020");
+    (columns.unwrap_or_default(), missing)
+}
+
+/// A column list over items with no name of their own keeps every listed name
+/// and the names it does not reach, so a valid model is not refused (#3187).
+#[test]
+fn a_column_list_keeps_the_time_column_of_a_time_interval_model() {
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (SELECT COUNT(*), ts FROM up GROUP BY ts) AS d(n, ts)",
+            ["n", "ts"],
+        ),
+        (
+            "SELECT * FROM (SELECT id + 1, ts FROM up) AS d(id2, ts)",
+            ["id2", "ts"],
+        ),
+        (
+            "SELECT * FROM (SELECT id + 1, ts FROM up) AS d(id2)",
+            ["id2", "ts"],
+        ),
+        (
+            "WITH i(id2) AS (SELECT id + 1, ts FROM up) SELECT * FROM i",
+            ["id2", "ts"],
+        ),
+        (
+            "WITH i(n, ts) AS (SELECT COUNT(*), ts FROM up GROUP BY ts) SELECT * FROM i",
+            ["n", "ts"],
+        ),
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (expected.map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// A list over a star or a multi-column function is ignored: the time column
+/// it does not reach stays, as it did before #3187.
+#[test]
+fn a_column_list_over_a_star_loses_no_column() {
+    for sql in [
+        "SELECT * FROM (SELECT * FROM up) AS d(id, ts)",
+        "SELECT * FROM (SELECT * FROM up) AS d(id)",
+        "WITH i(id) AS (SELECT * FROM up) SELECT * FROM i",
+        "WITH i AS (SELECT * FROM up) SELECT * FROM i AS k(id)",
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (["id", "ts", "s"].map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}

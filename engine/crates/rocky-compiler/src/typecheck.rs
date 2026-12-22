@@ -6,6 +6,7 @@
 //! incompatibilities, and provides diagnostics with suggestions.
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
+use rocky_sql::lineage::calls_expanding_function;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1523,41 +1524,6 @@ pub(crate) fn has_provably_fixed_output_names(
             item if plain_star_is_known => crate::semantic::is_plain_star(item),
             _ => false,
         })
-}
-
-/// Whether `expr` calls a function that can return several columns.
-fn calls_expanding_function(expr: &Expr) -> bool {
-    use std::ops::ControlFlow;
-    ast::visit_expressions(expr, |e| match e {
-        Expr::Function(function)
-            if function
-                .name
-                .0
-                .last()
-                .and_then(ast::ObjectNamePart::as_ident)
-                .is_some_and(|ident| {
-                    matches!(
-                        ident.value.to_ascii_lowercase().as_str(),
-                        "unnest"
-                            | "explode"
-                            | "explode_outer"
-                            | "posexplode"
-                            | "posexplode_outer"
-                            | "inline"
-                            | "inline_outer"
-                            | "json_tuple"
-                            | "stack"
-                            | "columns"
-                            | "unpack"
-                            | "flatten"
-                    )
-                }) =>
-        {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
 }
 
 /// Validate a model's `time_interval` strategy against its typed output schema.
