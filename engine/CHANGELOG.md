@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **run:** recovery messages now name `--table` in the `rocky state reconcile-watermark` command they advise, and the `full_refresh` advice names `--no-prune` (#3174). Without `--table` the command sets the watermark of every recorded table in the pipeline, not only the refused one.
 - **run:** on a shadow or branch run with `[resilience] contain_failures`, a read that may be a table or a `WITH` name no longer cancels the ordering of another model's bare read (#3038). Such a read is now ordered one tier below a bare read, as a normal run orders it. Two of them that contradict each other order neither model and are reported, which `strict_scheduling` refuses. A failed producer still withholds both readers.
 - **compile:** a `FROM` name that one `WITH` name matches under only some of a warehouse's rules, over an older one it matches under all of them, is now read as a `WITH` name instead of "a table or a `WITH` name" (#3038). It adds no run-order edge and no ambiguity warning.
 - **compile:** on DuckDB, a `FROM` name that differs from a `WITH` name only in the case of a letter outside ASCII is now read as a table, as DuckDB reads it (#3038).
