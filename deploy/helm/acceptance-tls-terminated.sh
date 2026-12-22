@@ -10,7 +10,9 @@
 # What it needs: helm, openssl, curl, jq, and a cluster kubectl points at with
 #   - a network plugin that ENFORCES NetworkPolicy,
 #   - ingress-nginx in the ingress-nginx namespace,
-#   - an engine image newer than 1.98.0, already loaded.
+#   - an engine image newer than 1.98.0 that has `git`, already loaded. The
+#     published image has none, and an approval needs it: build one as
+#     docs/guides/kubernetes/ shows under "Approvals need git in the image".
 # With minikube:
 #   minikube start --cni=calico
 #   minikube addons enable ingress
@@ -80,6 +82,10 @@ serve:
     ingressController:
       namespaceLabels: {kubernetes.io/metadata.name: ingress-nginx}
       podLabels: {app.kubernetes.io/name: ingress-nginx}
+extraEnv:
+  - {name: GIT_CONFIG_COUNT, value: "1"}
+  - {name: GIT_CONFIG_KEY_0, value: user.email}
+  - {name: GIT_CONFIG_VALUE_0, value: rocky-server@example.com}
 initContainers:
   - name: project
     image: $BUSYBOX
@@ -104,6 +110,9 @@ initContainers:
         schema_template = "staging__{source}"
         [pipeline.p.target.governance]
         auto_create_schemas = true
+        [policy]
+        version = 1
+        default_agent_effect = "require_review"
         TOML
         printf 'id\n1\n2\n' > /data/seeds/t.csv
         printf '[target]\nschema = "raw__a"\ntable = "t"\n' > /data/seeds/t.toml
@@ -249,6 +258,10 @@ ui() {
   ing -b "$WORK/jar" -H "Origin: https://$HOST" -H 'X-Rocky-UI: 1' -H 'Content-Type: application/json' "$@"
 }
 submit() { finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/$1")"; }
+# The gate is real: the same apply is refused before the approval.
+JOB="$(submit apply)"
+check "apply fails before the approval" failed "$(jq -r '.state // .error' <<<"$JOB")"
+check "and asks for a review" yes "$(jq -r '.error | tostring | if test("rocky review") then "yes" else . end' <<<"$JOB")"
 JOB="$(submit approve)"
 check "a person approves it from the browser session" succeeded "$(jq -r '.state // .error' <<<"$JOB")"
 check "the approval names the person" alice "$(jq -r .actor.name <<<"$JOB")"

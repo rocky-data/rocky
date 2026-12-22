@@ -55,7 +55,7 @@ The chart mounts that one key at `/etc/rocky/tokens/tokens.toml` and passes `--t
 
 ### Shared writes
 
-By default nobody can run, apply or approve through the chart. To let people with a `full` named token do so, put TLS on the Ingress and turn on `serve.tlsTerminated`. The chart then passes [`--tls-terminated`](/guides/embedding/#shared-writes). It needs an engine image newer than 1.98.0.
+By default nobody can run or apply through the chart. To let people with a `full` named token do so, put TLS on the Ingress and turn on `serve.tlsTerminated`. The chart then passes [`--tls-terminated`](/guides/embedding/#shared-writes). It needs an engine image newer than 1.98.0.
 
 ```yaml
 existingSecret:
@@ -93,6 +93,34 @@ The chart renders a NetworkPolicy that admits only the pods with those labels, i
 **The pod's own node still reaches the port.** Kubernetes always admits that traffic, so the probes work without a rule. A process or a host-network pod on that node reaches the port too. So does `kubectl port-forward`, for anyone with the right to use it.
 
 **A controller on the host network does not match.** It has no pod address of its own, so most network plugins refuse it and the Ingress answers with a gateway error.
+
+#### Approvals need `git` in the image
+
+An approval over HTTP also records the server's git identity. The published image has no `git`, so with it `/jobs/approve` and `/jobs/product_approve` fail with `approver_identity_unresolved`. Plan, run and apply work. To approve through the chart, build an image that has `git`:
+
+```dockerfile
+FROM ghcr.io/rocky-data/rocky:<tag> AS rocky
+FROM debian:bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates git \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=rocky /usr/local/bin/rocky /usr/local/bin/rocky
+COPY --from=rocky --chown=65532:65532 /data /data
+WORKDIR /data
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/rocky"]
+```
+
+Set `image.repository` and `image.tag` to it, and name the server:
+
+```yaml
+extraEnv:
+  - {name: GIT_CONFIG_COUNT, value: "1"}
+  - {name: GIT_CONFIG_KEY_0, value: user.email}
+  - {name: GIT_CONFIG_VALUE_0, value: rocky-server@example.com}
+```
+
+This address names the server. The approval still names the person, from their token.
 
 ## Put your project on the volume
 

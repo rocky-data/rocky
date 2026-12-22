@@ -58,7 +58,9 @@ for the page; this chart's appVersion carries it.
 {{- if .Values.serve.tlsTerminated.enabled }}
 
    An entry with scope `full` can run any job with the server's warehouse
-   credentials, and a person's can approve.
+   credentials. A person can also approve, if the image has `git`. The published
+   image has none, and the approve job then fails with
+   approver_identity_unresolved. See docs/guides/kubernetes/.
 {{- else }}
 
    Every entry that is neither revoked nor expired must be read-only, or the

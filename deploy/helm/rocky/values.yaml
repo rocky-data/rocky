@@ -68,9 +68,12 @@ serve:
   # Extra Host values to accept beyond the Ingress host, for another proxy in
   # front. The Ingress host is added automatically when ingress.enabled is true.
   extraAllowedHosts: []
-  # Shared writes: people with a `full` entry in the token file can run, apply
-  # and approve through the Ingress. It passes --tls-terminated. Off means every
-  # live entry must be read-only.
+  # Shared writes: people with a `full` entry in the token file can plan, run and
+  # apply through the Ingress. It passes --tls-terminated. Off means every live
+  # entry must be read-only.
+  #
+  # An approval also needs `git` in the image, and the published image has none.
+  # docs/guides/kubernetes/ shows an image that has it.
   #
   # It needs existingSecret.tokenFileKey, the Ingress with ingress.tls covering
   # ingress.host, and service.type ClusterIP. The chart then also renders a
