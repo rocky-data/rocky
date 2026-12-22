@@ -522,6 +522,13 @@ Full-refresh models emit a complete `CREATE OR REPLACE TABLE … AS …` that ru
 
 An `ephemeral` model gets no file of its own and is reported as skipped. Each consumer's statement carries it as a `__rocky_ephemeral__<model>` CTE.
 
+A `merge` model with no `update_columns`, and an `incremental` model with a `unique_key`, update every column. `rocky run` reads that column list from the warehouse, and `emit-sql` has no warehouse:
+
+- On Databricks and Spark, the statement says `UPDATE SET *`, as `rocky run` does.
+- On the other dialects, the statement lists the columns. When the compiler does not know them all, the model is reported as skipped. A `SELECT *` over a source Rocky has not described is one cause. Set `update_columns` on the `merge` model, or name every column in the `SELECT`.
+
+The offline SQL preview in `rocky plan` does the same.
+
 A model whose SQL cannot be rendered offline is reported on stderr rather than silently dropped. So you never mistake the emitted set for the complete project. A Snowflake dynamic table is one: it needs a live compute-warehouse name.
 
 ### Examples

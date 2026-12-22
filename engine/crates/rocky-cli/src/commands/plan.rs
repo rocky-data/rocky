@@ -1865,8 +1865,21 @@ fn plan_preview_output_for_pipeline(
         // ContentAddressed models route through the iceberg writer rather than
         // SQL gen. Both surface as `SqlGenError::InvalidRequest` — skip them
         // with a note rather than failing the whole preview.
-        match sql_gen::generate_transformation_sql_with_warehouse(model_ir, dialect.as_ref(), None)
-        {
+        let sql_ir = match super::run_incremental::offline_merge_ir(
+            model_ir,
+            result.semantic_graph.model_schema(model_name),
+            dialect.as_ref(),
+        ) {
+            Ok(ir) => ir,
+            Err(reason) => {
+                output.skipped.push(crate::output::SkippedModel {
+                    model: model_name.to_string(),
+                    reason,
+                });
+                continue;
+            }
+        };
+        match sql_gen::generate_transformation_sql_with_warehouse(&sql_ir, dialect.as_ref(), None) {
             Ok(stmts) => {
                 if let Some(model) = result
                     .project

@@ -23,6 +23,11 @@
 //! own: compile inlines it as a CTE into each consumer, so the consumer's file
 //! carries it, and the model is listed as skipped.
 //!
+//! A `merge` with no `update_columns`, and a keyed `incremental` model, update
+//! every column. Databricks and Spark render `UPDATE SET *`. Other dialects
+//! list the columns, so a model whose columns are not all known offline is
+//! listed as skipped.
+//!
 //! The dialect is the adapter `rocky run --model` selects from `rocky.toml`
 //! without credentials. With no project file it defaults to DuckDB. A
 //! `rocky.toml` that exists but does not load is an error. All models render
@@ -380,8 +385,18 @@ fn emit_models_selected(
             rocky_core::models::apply_surrogate_keys(&mut model_ir, specs, dialect.as_ref())?;
         }
 
-        match sql_gen::generate_transformation_sql_with_warehouse(&model_ir, dialect.as_ref(), None)
-        {
+        let sql_ir = match super::run_incremental::offline_merge_ir(
+            &model_ir,
+            result.semantic_graph.model_schema(model_name),
+            dialect.as_ref(),
+        ) {
+            Ok(ir) => ir,
+            Err(reason) => {
+                skipped.push(format!("{model_name} (cannot render offline: {reason})"));
+                continue;
+            }
+        };
+        match sql_gen::generate_transformation_sql_with_warehouse(&sql_ir, dialect.as_ref(), None) {
             Ok(stmts) => {
                 let drop_note = result
                     .project
@@ -1238,6 +1253,145 @@ mod tests {
         .err()
         .expect("missing required @var must error");
         assert!(err.to_string().contains("compilation failed"), "{err}");
+    }
+
+    const MERGE_ALL: &str = "[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n\n\
+                             [target]\ncatalog = \"\"\nschema = \"main\"\n";
+
+    /// Render `dir` with `emit-sql` and with the `plan` preview, and require
+    /// that the two agree on every model (#3192). Returns the `emit-sql` SQL
+    /// by model and the skip lines.
+    fn render_offline(config: Option<&Path>, dir: &Path) -> (HashMap<String, String>, Vec<String>) {
+        let result = emit_models(config, dir, None, &rocky_core::run_vars::RunVars::new()).unwrap();
+        let preview = crate::commands::plan_preview_output(config, dir, None, None).unwrap();
+        let emitted: HashMap<String, String> =
+            result.models.into_iter().map(|m| (m.name, m.sql)).collect();
+
+        assert_eq!(preview.statements.len(), emitted.len());
+        for statement in &preview.statements {
+            let sql = format!("{};", statement.sql.trim_end_matches(';'));
+            assert!(emitted.values().any(|e| *e == sql), "{sql}");
+        }
+        assert_eq!(preview.skipped.len(), result.skipped.len());
+        for skipped in &preview.skipped {
+            assert!(
+                result.skipped.contains(&format!(
+                    "{} (cannot render offline: {})",
+                    skipped.model, skipped.reason
+                )),
+                "{skipped:?} not in {:?}",
+                result.skipped
+            );
+        }
+        (emitted, result.skipped)
+    }
+
+    fn write_merge_all(dir: &Path, name: &str, sql: &str) {
+        std::fs::write(dir.join(format!("{name}.sql")), sql).unwrap();
+        std::fs::write(dir.join(format!("{name}.toml")), MERGE_ALL).unwrap();
+    }
+
+    /// #3192: the compiler types only `flag` here, so a column list would
+    /// leave every other column stale. The model is skipped, not emitted.
+    #[test]
+    fn merge_with_unknown_columns_is_skipped_not_partly_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_merge_all(dir.path(), "m", "SELECT *, 1 AS flag FROM raw.c");
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].starts_with("m ("), "{skipped:?}");
+        assert!(skipped[0].contains("update_columns"), "{skipped:?}");
+    }
+
+    /// A keyed `incremental` model lists the columns too. It has no
+    /// `update_columns`, so the note names a different remedy.
+    #[test]
+    fn keyed_incremental_with_unknown_columns_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("i.sql"),
+            "SELECT *, 1 AS flag FROM raw.c WHERE @incremental_filter",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("i.toml"),
+            "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+             unique_key = [\"id\"]\n\n[target]\ncatalog = \"\"\nschema = \"main\"\n",
+        )
+        .unwrap();
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert!(
+            skipped[0].contains("name every output column"),
+            "{skipped:?}"
+        );
+    }
+
+    /// Complete schemas still render the whole list: a named projection, a
+    /// star over an in-project model, and the `[[surrogate_key]]` column.
+    #[test]
+    fn merge_with_known_columns_lists_every_one() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "base", "SELECT 1 AS id, 2 AS v", "");
+        write_merge_all(dir.path(), "named", "SELECT id, v FROM base");
+        write_merge_all(dir.path(), "starred", "SELECT * FROM base");
+        write_merge_all(dir.path(), "keyed", "SELECT id, v FROM base");
+        let mut toml = MERGE_ALL.to_string();
+        toml.push_str("\n[[surrogate_key]]\nname = \"row_key\"\ncolumns = [\"id\"]\n");
+        std::fs::write(dir.path().join("keyed.toml"), toml).unwrap();
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert!(skipped.is_empty(), "{skipped:?}");
+        for name in ["named", "starred", "keyed"] {
+            let sql = &emitted[name];
+            assert!(sql.contains(r#""id" = s."id""#), "{sql}");
+            assert!(sql.contains(r#""v" = s."v""#), "{sql}");
+        }
+        assert!(
+            emitted["keyed"].contains(r#""row_key" = s."row_key""#),
+            "{}",
+            emitted["keyed"]
+        );
+    }
+
+    /// A dialect with `UPDATE SET *` renders it, as `rocky run` does, whether
+    /// or not the compiler knows the columns.
+    #[test]
+    fn merge_on_databricks_renders_update_set_star() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql) in [
+            ("unknown", "SELECT *, 1 AS flag FROM raw.c"),
+            ("known", "SELECT 1 AS id, 2 AS v"),
+        ] {
+            write_merge_all(&models, name, sql);
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                MERGE_ALL.replace("catalog = \"\"", "catalog = \"c\""),
+            )
+            .unwrap();
+        }
+        let cfg = dir.path().join("rocky.toml");
+        std::fs::write(
+            &cfg,
+            "[adapter.default]\ntype = \"databricks\"\nhost = \"h\"\n\
+             http_path = \"/sql/1.0/warehouses/abc\"\ntoken = \"pat\"\n",
+        )
+        .unwrap();
+
+        let (emitted, skipped) = render_offline(Some(&cfg), &models);
+
+        assert!(skipped.is_empty(), "{skipped:?}");
+        for name in ["unknown", "known"] {
+            assert!(emitted[name].contains("UPDATE SET *"), "{}", emitted[name]);
+        }
     }
 
     #[test]
