@@ -57,6 +57,9 @@ The serve arguments, defined once so the Deployment and the guide cannot drift.
 - --token-file
 - /etc/rocky/tokens/tokens.toml
 {{- end }}
+{{- if .Values.serve.tlsTerminated.enabled }}
+- --tls-terminated
+{{- end }}
 {{- if eq .Values.scheduling.mode "resident" }}
 - --scheduler
 - --poll-interval-seconds
@@ -64,7 +67,8 @@ The serve arguments, defined once so the Deployment and the guide cannot drift.
 - --drain-timeout-seconds
 - {{ .Values.scheduling.resident.drainTimeoutSeconds | quote }}
 {{- end }}
-{{- if .Values.serve.ui.enabled }}
+{{- /* The server checks Host only with --ui or --tls-terminated on this bind. */}}
+{{- if or .Values.serve.ui.enabled .Values.serve.tlsTerminated.enabled }}
 {{- if and .Values.ingress.enabled .Values.ingress.host }}
 - --allowed-host
 - {{ .Values.ingress.host | quote }}
