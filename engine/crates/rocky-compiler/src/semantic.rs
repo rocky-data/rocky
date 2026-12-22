@@ -957,9 +957,9 @@ pub fn build_semantic_graph(
         // A qualified read of an upstream model's target table binds to that
         // model, as the type checker types it (`qualified_upstream_model`).
         // Listed so `may_read_model` keeps the model among what the reader
-        // reads (#2695). No lookup by a read's spelling sees these keys: a
-        // bare name has no dot, and `read_model` resolves a dotted read by
-        // name.
+        // reads (#2695). Under these dotted keys a bare name finds nothing and
+        // `read_model` resolves by name; only the star expansion below looks
+        // one up (#3059).
         let qualified = lineage_result
             .source_tables
             .iter()
@@ -1013,14 +1013,22 @@ pub fn build_semantic_graph(
             }
         };
 
+        // Whether `name` is a model's exact name that the binding does not
+        // decide. The type checker types it from that model, so a star must
+        // not take its names from the table the bare read reaches.
+        let typed_by_spelling = |name: &str| !binding_decides(name) && model_names.contains(name);
+
         // The model whose columns a star over `name` takes: the model of that
         // name when the read reaches it, else, when Rocky knows the default
         // schema, the model the bare read is bound to if it writes that
-        // schema. Same answer as the type checker's `bound_in_default_schema`
-        // (#3059).
+        // schema. Same answer as the type checker (`named_read`, then
+        // `bound_in_default_schema`) (#3059).
         let star_model = |name: &str| -> Option<String> {
             if star_reads_model(name) && models.contains_key(name) {
                 return Some(name.to_string());
+            }
+            if typed_by_spelling(name) {
+                return None;
             }
             let default = default_schema.as_ref()?;
             match reads.get(&fold_identifier(name))? {
@@ -1041,10 +1049,12 @@ pub fn build_semantic_graph(
             source_schemas.get(name).or_else(|| {
                 let schema = &default_schema.as_ref()?.schema;
                 let key = fold_identifier(name);
-                if !matches!(
-                    reads.get(&key),
-                    Some(ReadTarget::Table | ReadTarget::OwnTable)
-                ) {
+                if typed_by_spelling(name)
+                    || !matches!(
+                        reads.get(&key),
+                        Some(ReadTarget::Table | ReadTarget::OwnTable)
+                    )
+                {
                     return None;
                 }
                 source_schemas

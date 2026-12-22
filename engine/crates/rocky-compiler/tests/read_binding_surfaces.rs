@@ -281,7 +281,8 @@ fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
 
 /// A `SELECT *` expands what the read reaches (#3059): the model a bare read
 /// is bound to when it writes the default schema, and the `main.<name>` cache
-/// entry of a source table. With no default schema, neither is expanded.
+/// entry of a source table. With no default schema, neither is expanded. A
+/// qualified read of an upstream model's target takes that model's columns.
 #[test]
 fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
     let dir = tempfile::tempdir().unwrap();
@@ -301,6 +302,20 @@ fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
         "",
     );
     write_model(dir.path(), "src", "src", "SELECT * FROM orders", "");
+    write_model(
+        dir.path(),
+        "by_schema",
+        "by_schema",
+        "SELECT * FROM main.customers",
+        "depends_on = [\"dim_customers\"]",
+    );
+    write_model(
+        dir.path(),
+        "by_catalog",
+        "by_catalog",
+        "SELECT * FROM warehouse.main.customers",
+        "depends_on = [\"dim_customers\"]",
+    );
     let columns = |default_schema: Option<&str>, reader: &str| {
         let result = compile(&CompilerConfig {
             models_dir: dir.path().to_path_buf(),
@@ -322,9 +337,73 @@ fn a_star_expands_the_table_the_read_reaches_in_the_default_schema() {
     assert_eq!(columns(Some("main"), "bound"), id);
     assert_eq!(columns(Some("main"), "src"), status);
     assert_eq!(columns(Some("main"), "in_cte"), status);
+    assert_eq!(columns(Some("main"), "by_schema"), id);
+    assert_eq!(columns(Some("main"), "by_catalog"), id);
     for reader in ["bound", "src", "in_cte"] {
         assert!(columns(None, reader).is_empty(), "{reader}");
     }
+}
+
+/// A star spelled exactly like a mixed-case model name is typed by that name
+/// (`binding_decides`), so it must not take columns from the table the read
+/// reaches: names and types would come from two tables. Model `Customers`
+/// writes `customers_v2` and model `dim_customers` writes `customers`. Model
+/// `Orders` writes `orders_v2` and `main.orders` is a source table. A spelling
+/// that names no model still expands.
+#[test]
+fn a_star_over_a_mixed_case_model_name_is_not_expanded_from_another_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = [
+        (
+            "Customers",
+            "customers_v2",
+            "SELECT CAST(1 AS VARCHAR) AS id",
+        ),
+        (
+            "dim_customers",
+            "customers",
+            "SELECT CAST(1 AS BIGINT) AS id, 2 AS x",
+        ),
+        ("Orders", "orders_v2", "SELECT CAST(1 AS VARCHAR) AS id"),
+        ("k", "k", "SELECT 1 AS n"),
+        ("k2", "k2", "SELECT n FROM k"),
+        ("star", "star", "SELECT * FROM Customers"),
+        (
+            "in_cte",
+            "in_cte",
+            "WITH c AS (SELECT * FROM Customers) SELECT * FROM c",
+        ),
+        ("src", "src", "SELECT * FROM Orders CROSS JOIN k2"),
+        (
+            "other_spelling",
+            "other_spelling",
+            "SELECT * FROM CUSTOMERS",
+        ),
+    ];
+    for (name, table, sql) in models {
+        write_model(dir.path(), name, table, sql, "");
+    }
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.orders".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = |reader: &str| {
+        result.type_check.typed_models[reader]
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert!(columns("star").is_empty(), "{:?}", columns("star"));
+    assert!(columns("in_cte").is_empty(), "{:?}", columns("in_cte"));
+    // Only `k2`'s column: nothing from the source table `orders`.
+    assert_eq!(columns("src"), ["n"]);
+    assert_eq!(columns("other_spelling"), ["id", "x"]);
 }
 
 /// DuckDB, reading bare names from `default_schema` when one is given.
