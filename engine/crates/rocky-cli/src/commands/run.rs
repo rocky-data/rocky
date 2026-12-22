@@ -70,9 +70,12 @@ const REPEATED_FULL_REFRESH_ADVICE: &str = "if you copy a table with full_refres
      the next incremental run";
 
 /// A `full_refresh` copy does not confirm an unfinished run while another of
-/// its tables cannot be checked, so the same refusal returns (#3176).
+/// its tables is neither replaced nor checked, so the same refusal can return
+/// (#3170, #3176).
 const UNCHECKED_SIBLING_ADVICE: &str = "if this error returns after that copy, the same \
-     unfinished run names a table Rocky could not check; a warning of that copy run names it";
+     unfinished run names a table that copy did not replace or check; run the full_refresh copy \
+     for the whole pipeline, with no filter, and a warning of that run names any table Rocky \
+     could not check";
 
 /// What to do instead of `rocky state reconcile-watermark` on a Snowflake target
 /// with no catalog. That command refuses such a target (#3159).
@@ -21084,7 +21087,9 @@ fn recovery_target_names(tasks: &[TableTask]) -> std::collections::HashSet<Strin
 }
 
 /// Repair every unresolved header, including older runs, other filters and
-/// a renamed pipeline that wrote the same targets. Headers written before
+/// a renamed pipeline that wrote the same targets. A target this run does not
+/// plan is checked only by an unshadowed run of the whole plan: another run
+/// may still be copying it (#3155, #3170). Headers written before
 /// recovery descriptors existed are ignored: they carry no source/timestamp
 /// contract, so they keep the behaviour of the release that wrote them.
 /// Returns headers that can be retired after this run replaces their targets.
@@ -21147,9 +21152,10 @@ async fn reconcile_prior_watermarks(
             .as_ref()
             .and_then(|old| old.target.as_ref())
             .is_some_and(|old| old.shadow.is_some());
-        // A `Refuse` run leaves a target it does not plan unchecked: another
-        // run may be copying it right now. A run of the whole plan checks it,
-        // because no current plan names it (#3155).
+        // A target this run does not plan is left unchecked: another run may be
+        // copying it right now, and confirming its plan would leave nothing
+        // to recover from (#3170). A run of the whole plan checks it, because
+        // no current plan names it (#3155).
         let mut unchecked = false;
         for table in tables {
             if current_replacements.contains(&table.target.full_name()) {
@@ -21163,10 +21169,7 @@ async fn reconcile_prior_watermarks(
             } else {
                 prior_appends
             };
-            if prior_appends == PriorAppends::Refuse
-                && (!whole_plan || shadow_plan)
-                && !planned.contains(&table.target.full_name())
-            {
+            if (!whole_plan || shadow_plan) && !planned.contains(&table.target.full_name()) {
                 unchecked = true;
                 continue;
             }
@@ -21239,7 +21242,6 @@ async fn reconcile_prior_watermarks(
                         unchecked = true;
                         continue;
                     }
-                    Err(error) if prior_appends == PriorAppends::Rederive => return Err(error),
                     Err(error) => {
                         let advice =
                             catalogless_snowflake_advice(warehouse.dialect().name(), &table.target)
@@ -21250,11 +21252,12 @@ async fn reconcile_prior_watermarks(
                             .as_ref()
                             .map_or(scope.pipeline.as_str(), |old| old.pipeline.as_str());
                         return Err(error.context(format!(
-                            "could not check {table}, which an unfinished run of \
+                            "could not check {table}, which unfinished run '{run_id}' of \
                              pipeline '{pipeline}' may have appended to. Check it, or \
                              copy it once with `strategy = \"full_refresh\"`, which \
                              skips this check and rebuilds a dropped table; {advice}",
                             table = table.target.full_name(),
+                            run_id = progress.run_id,
                         )));
                     }
                 };
@@ -61368,11 +61371,31 @@ timestamp_column = "ts"
         let (_dir, warehouse, state, pipeline, task, mut scope, descriptor) =
             checkpoint_recovery_boundary_fixture().await;
         scope.filter = Some("another_connector".into());
+        // A run that does not plan the target leaves it alone (#3170).
         reconcile_prior_watermarks(
             &warehouse,
             &state,
             &pipeline,
             &[],
+            &scope,
+            PriorAppends::Rederive,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !state
+                .get_run_progress("old")
+                .unwrap()
+                .unwrap()
+                .watermarks_confirmed
+        );
+        // The filter change does not hide the run once the target is planned.
+        reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            std::slice::from_ref(&task),
             &scope,
             PriorAppends::Rederive,
             false,
@@ -61468,7 +61491,7 @@ timestamp_column = "ts"
             &[task],
             &scope,
             PriorAppends::Rederive,
-            false,
+            true,
         )
         .await
         .unwrap();
@@ -62028,7 +62051,7 @@ timestamp_column = "ts"
             &[],
             &scope,
             PriorAppends::Rederive,
-            false,
+            true,
         )
         .await
         .err()
@@ -64425,7 +64448,7 @@ timestamp_column = "ts"
                 &[target.full_name()],
                 Some(&recorded),
                 &[rocky_core::state::WatermarkRecoveryTable {
-                    source: target.clone(),
+                    source: copy_endpoints(&planned_task("events")).0,
                     target: target.clone(),
                     timestamp_column: case.column.into(),
                     prior_watermark: None,
@@ -64502,14 +64525,27 @@ timestamp_column = "ts"
     #[tokio::test]
     async fn a_failed_check_stops_only_a_run_that_appends_to_the_table() {
         for prior_appends in [PriorAppends::Rederive, PriorAppends::Refuse] {
+            // The run's contract matches the recorded one, so only the failed
+            // check can stop it.
             let failed = || ReconcileCase {
                 column: "gone",
+                strategy: "strategy = \"incremental\"\ntimestamp_column = \"gone\"\n",
                 prior_appends,
                 whole_plan: true,
                 ..ReconcileCase::default()
             };
             let (appends, _, _) = reconcile_case(failed()).await;
-            assert!(appends.is_err(), "{prior_appends:?}");
+            let error = format!("{:#}", appends.unwrap_err());
+            for needle in [
+                "could not check memory.tgt.events",
+                "unfinished run 'run-old' of pipeline 'p1'",
+                "strategy = \"full_refresh\"",
+            ] {
+                assert!(
+                    error.contains(needle),
+                    "{prior_appends:?} {needle}: {error}"
+                );
+            }
             let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
                 planned: false,
                 ..failed()
@@ -64600,6 +64636,66 @@ timestamp_column = "ts"
             assert!(watermark.append_unconfirmed, "{strategy}");
             assert!(confirmed, "{strategy}");
         }
+    }
+
+    /// #3170: on an adapter with recovery too, a run leaves a target it does
+    /// not plan alone, and a whole-plan run leaves a shadow run's targets
+    /// alone. That run may still be copying.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_recovering_run_does_not_confirm_a_run_that_may_still_be_copying() {
+        fn shadow(scope: &mut ResumeScope) {
+            scope.target.as_mut().unwrap().shadow =
+                Some(rocky_core::state::ResumeShadow::Suffix("_shadow".into()));
+        }
+        type Scoped = fn(&mut ResumeScope);
+        for (name, whole_plan, recorded) in [
+            ("filtered", false, (|_| {}) as Scoped),
+            ("shadow", true, shadow as Scoped),
+        ] {
+            let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+                planned: false,
+                whole_plan,
+                recorded,
+                prior_appends: PriorAppends::Rederive,
+                ..ReconcileCase::default()
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(
+                watermark.last_value.to_rfc3339(),
+                "2026-03-01T00:00:00+00:00",
+                "{name}"
+            );
+            assert!(!confirmed, "{name}");
+        }
+        // An unshadowed whole-plan run, and a run that plans the target, still
+        // recover.
+        let (result, watermark, confirmed) = reconcile_case(ReconcileCase {
+            planned: false,
+            whole_plan: true,
+            prior_appends: PriorAppends::Rederive,
+            ..ReconcileCase::default()
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            watermark.last_value.to_rfc3339(),
+            "2026-03-02T00:00:00+00:00"
+        );
+        assert!(confirmed);
+
+        let killed = KilledAppend::new().await;
+        let scope = KilledAppend::scope(Some("db"));
+        killed.record("run-a", &scope);
+        killed.reconcile(&[killed.task()], &scope).await;
+        let stored = killed.state.get_watermark(&killed.target.state_key());
+        assert_eq!(
+            stored.unwrap().unwrap().last_value.to_rfc3339(),
+            "2026-03-02T00:00:00+00:00"
+        );
+        let progress = killed.state.get_run_progress("run-a").unwrap().unwrap();
+        assert!(progress.watermarks_confirmed);
     }
 
     /// #3159: a whole-plan run leaves a shadow run's targets alone. That run
