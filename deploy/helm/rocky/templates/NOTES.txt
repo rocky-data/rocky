@@ -28,9 +28,21 @@ for the page; this chart's appVersion carries it.
 
      http{{ if .Values.ingress.tls }}s{{ end }}://{{ .Values.ingress.host }}{{ .Values.ingress.path }}{{ if .Values.serve.ui.enabled }}ui/{{ end }}
 
+{{- if or .Values.serve.ui.enabled .Values.serve.tlsTerminated.enabled }}
+
    Only that host works. The server is started with --allowed-host
    {{ .Values.ingress.host }}, and a request carrying any other Host is
    refused 421.
+{{- end }}
+{{- if .Values.serve.tlsTerminated.enabled }}
+
+   The NetworkPolicy {{ include "rocky.fullname" . }} admits only the ingress controller to the
+   pod. It works only if the cluster's network plugin enforces NetworkPolicy.
+   Check it from another pod, which must time out:
+
+     kubectl run probe -n {{ .Release.Namespace }} --rm -it --restart=Never --image=busybox:1.36 -- \
+       wget -T 5 -O- http://{{ include "rocky.fullname" . }}:{{ .Values.service.port }}/api/v1/health
+{{- end }}
 {{- else }}
 
      kubectl port-forward svc/{{ include "rocky.fullname" . }} 8080:{{ .Values.service.port }}
@@ -40,11 +52,22 @@ for the page; this chart's appVersion carries it.
 {{ if .Values.existingSecret.tokenFileKey -}}
 3. Named tokens come from the file in the Secret you named,
    {{ .Values.existingSecret.name }}, under the key {{ .Values.existingSecret.tokenFileKey }}. The file holds
-   digests only: each person keeps their own secret. Every entry that is neither
-   revoked nor expired must be read-only, or the server refuses the file and the
-   pod does not start ("token entry 1 (...) has scope `full`" in its log). The
-   server reads it on each request, and a change to the Secret reaches the pod
-   when the kubelet syncs it, not at once.
+   digests only: each person keeps their own secret. The server reads it on each
+   request, and a change to the Secret reaches the pod when the kubelet syncs it,
+   not at once.
+{{- if .Values.serve.tlsTerminated.enabled }}
+
+   An entry with scope `full` can run any job with the server's warehouse
+   credentials. A person can also approve, if the image has `git`. The published
+   image has none, and the approve job then fails with
+   approver_identity_unresolved. See docs/guides/kubernetes/.
+{{- else }}
+
+   Every entry that is neither revoked nor expired must be read-only, or the
+   server refuses the whole file. At start-up the pod then does not start ("token
+   entry 1 (...) has scope `full`" in its log). While it runs, the pod stays Ready
+   and every named token gets 401.
+{{- end }}
 {{- else -}}
 3. The token is in the Secret you named, {{ .Values.existingSecret.name }}, under
    the key {{ .Values.existingSecret.tokenKey }}. This chart never printed it and
