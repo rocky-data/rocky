@@ -115,7 +115,7 @@ function notify(output: string, fallback: string): void {
   void vscode.window.showInformationMessage(output.trim() || fallback);
 }
 
-/** Draft a data-grounded contract for `model` and open it for review. */
+/** Draft a data-grounded contract and its checks for `model` and open them for review. */
 async function draftContract(model: string): Promise<void> {
   const result = await runRockyJsonWithProgress<AiContractOutput>(
     `Drafting contract for ${model}…`,
@@ -126,7 +126,15 @@ async function draftContract(model: string): Promise<void> {
     content: result.contract_toml,
     language: "toml",
   });
-  await vscode.window.showTextDocument(doc);
+  await vscode.window.showTextDocument(doc, { preview: false });
+  const notes = (result.check_notes ?? []).map((note) => `# ${note}\n`).join("");
+  const checks = result.checks_toml ?? "";
+  if (!notes && !checks) return;
+  const checksDoc = await vscode.workspace.openTextDocument({
+    content: `# Checks for the model's sidecar\n${notes}\n${checks}`,
+    language: "toml",
+  });
+  await vscode.window.showTextDocument(checksDoc, { preview: false });
 }
 
 /** Prompt for an intent, then generate a model that builds on `model`. */

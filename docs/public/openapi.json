@@ -448,7 +448,7 @@
             "type": "integer"
           },
           "observed_values": {
-            "description": "Observed low-cardinality domain. Empty above the cardinality cap. This is reported as evidence; it is not encoded into the contract file.",
+            "description": "Observed low-cardinality domain. Empty above the cardinality cap. It is not encoded into the contract file. A drafted `accepted_values` check may hold it.",
             "items": {
               "type": "string"
             },
@@ -484,6 +484,20 @@
             "minimum": 0.0,
             "type": "integer"
           },
+          "check_notes": {
+            "description": "What to know when you review the checks, one message each: no unique key was found, a check already exists, or a check could not be drafted or saved.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checks_toml": {
+            "description": "The drafted data checks, as `[[tests]]` blocks for the model's sidecar.\n\nThey come from the same profile as the contract, so the two cannot disagree. Left out when the profile supports no check; `check_notes` then says why.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "command": {
             "type": "string"
           },
@@ -502,8 +516,15 @@
             },
             "type": "array"
           },
+          "saved_checks_path": {
+            "description": "Path of the sidecar the checks were added to, when `--save` was passed.\n\nLeft out when there was no check to add, or the model has no sidecar.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "saved_path": {
-            "description": "Path the contract was written to, when `--save` was passed.",
+            "description": "Path the contract was written to, beside the model file, when `--save` was passed.",
             "type": [
               "string",
               "null"

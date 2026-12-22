@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `AiContractOutput` has the new fields `checks_toml`, `saved_checks_path` and `check_notes`: the data checks that `rocky ai-contract` drafts with the contract (#3215). An older engine leaves them out.
 - The generated audit models gain `principal_token_id`, and `principal_id_source` accepts `serve_token`. A run in the generated history model gains `actor`.
 - `ReviewStatusOutput` and a product's approval gain `approved_by` (`id`, `source`, `verified`): the person the approval record names. `ProductApproveOutput` gains it too, and the generated `/meta` model gains `can_approve`.
 

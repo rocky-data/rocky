@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Drafting a contract from the Rocky AI actions also opens the matching data checks, with their notes, in a second editor (#3215). An older engine returns no checks, and only the contract opens.
+
 ### Changed
 
 - The lineage canvas follows `@xyflow/react` 13. Its re-fit when you switch to the Lineage tab keeps its margin: the padding is now `"8%"`, because v13 reads a bare number as pixels.

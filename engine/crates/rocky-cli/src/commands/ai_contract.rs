@@ -4,12 +4,16 @@
 //! asks the LLM to propose a `.contract.toml` grounded in that profile. The
 //! proposal is compile-verified against the model before it's accepted, so the
 //! reported contract is one `rocky compile` will accept.
+//!
+//! The matching data checks (`[[tests]]` blocks) come from the same profile and
+//! the accepted contract. `--save` writes both beside the model file.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use rocky_ai::checks::{DraftedChecks, append_checks, draft_checks};
 use rocky_ai::client::{AiConfig, DEFAULT_MAX_TOKENS, LlmClient};
 use rocky_ai::contract::{ColumnProfile, TableProfile, contract_type_name, draft_contract};
 use rocky_ai::residency::AiResidency;
@@ -905,15 +909,37 @@ pub async fn run_ai_contract(
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Optionally persist as `<model>.contract.toml` next to the models dir.
-    let saved_path = if save {
-        let path = PathBuf::from(models_dir).join(format!("{model_name}.contract.toml"));
-        std::fs::write(&path, &drafted.toml)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Some(path.display().to_string())
+    // The checks come from the same profile and the accepted contract.
+    let model = compile_result
+        .project
+        .models
+        .iter()
+        .find(|m| m.config.name == model_name)
+        .ok_or_else(|| anyhow::anyhow!("model '{model_name}' not found in project"))?;
+    let mut checks = draft_checks(
+        &table_profile,
+        &drafted,
+        &model.config.strategy,
+        &model.config.tests,
+        prepared.adapter.dialect(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let saved = if save {
+        save_drafts(&model.file_path, &drafted.toml, &checks)?
     } else {
-        None
+        SavedDrafts::default()
     };
+    checks.notes.extend(saved.note);
+    if let Some(winner) = project_contract_file(Path::new(models_dir), model_name) {
+        checks.notes.push(format!(
+            "{} also holds a contract for this model, and `rocky compile` uses that file, not the \
+             one beside the model",
+            winner.display()
+        ));
+    }
+    let saved_path = saved.contract;
+    let saved_checks_path = saved.sidecar;
 
     let profile_out: Vec<AiContractColumnProfile> = table_profile
         .columns
@@ -944,6 +970,9 @@ pub async fn run_ai_contract(
             unmatched_columns: drafted.unmatched_columns.clone(),
             unproven_non_null: drafted.unproven_non_null.clone(),
             unresolved_sources: live.unresolved.clone(),
+            checks_toml: (!checks.tests.is_empty()).then(|| checks.toml.clone()),
+            saved_checks_path,
+            check_notes: checks.notes,
         };
         print_json(&output)?;
     } else {
@@ -951,6 +980,9 @@ pub async fn run_ai_contract(
         println!("Attempts: {}", drafted.attempts);
         if let Some(path) = &saved_path {
             println!("Wrote: {path}");
+        }
+        if let Some(path) = &saved_checks_path {
+            println!("Added {} check(s) to: {path}", checks.tests.len());
         }
         // Said out loud, because the draft otherwise reads as verified.
         if !drafted.unmatched_columns.is_empty() {
@@ -997,9 +1029,111 @@ pub async fn run_ai_contract(
         }
         println!();
         println!("{}", drafted.toml);
+        println!(
+            "{} drafted check(s) for the model's sidecar:",
+            checks.tests.len()
+        );
+        for note in &checks.notes {
+            println!("  - {note}");
+        }
+        if !checks.tests.is_empty() {
+            println!();
+            println!("{}", checks.toml);
+        }
     }
 
     Ok(())
+}
+
+/// Where `--save` put the drafts.
+#[derive(Debug, Default)]
+struct SavedDrafts {
+    contract: Option<String>,
+    sidecar: Option<String>,
+    /// Why the checks were not saved, when they were not.
+    note: Option<String>,
+}
+
+/// Write the contract beside `model_file` and append the checks to its
+/// sidecar.
+///
+/// Both paths come from the model file, because that is where the loaders
+/// look: a contract named for a model whose file has another name, or left at
+/// the top of the models directory for a model in a subdirectory, is never
+/// read.
+///
+/// A model with no sidecar keeps its settings in frontmatter, or takes them
+/// all from defaults. A new sidecar would replace the frontmatter, so none is
+/// created: the contract is saved and the checks are only printed.
+///
+/// The merged sidecar is checked before anything is written, and the contract
+/// is put back as it was when the sidecar write fails.
+fn save_drafts(
+    model_file: &Path,
+    contract_toml: &str,
+    checks: &DraftedChecks,
+) -> Result<SavedDrafts> {
+    let contract_path = model_file.with_extension("contract.toml");
+    let sidecar_path = model_file.with_extension("toml");
+    let mut out = SavedDrafts::default();
+
+    let sidecar = if checks.tests.is_empty() {
+        None
+    } else if rocky_core::path_presence::entry_is_present(&sidecar_path) {
+        let text = std::fs::read_to_string(&sidecar_path)
+            .with_context(|| format!("reading {}", sidecar_path.display()))?;
+        let merged = append_checks(&text, checks).map_err(|e| {
+            anyhow::anyhow!(
+                "nothing was saved: the drafted checks cannot be added to {}: {e}",
+                sidecar_path.display()
+            )
+        })?;
+        Some(merged)
+    } else {
+        out.note = Some(format!(
+            "the checks were not saved: the model has no sidecar ({}), and creating one could \
+             change its settings. Add the blocks by hand",
+            sidecar_path.display()
+        ));
+        None
+    };
+
+    let prior_contract = match std::fs::read(&contract_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", contract_path.display()));
+        }
+    };
+    std::fs::write(&contract_path, contract_toml)
+        .with_context(|| format!("writing {}", contract_path.display()))?;
+    if let Some(merged) = sidecar {
+        if let Err(e) = std::fs::write(&sidecar_path, merged) {
+            let restored = match prior_contract {
+                Some(bytes) => std::fs::write(&contract_path, bytes),
+                None => std::fs::remove_file(&contract_path),
+            };
+            let state = match restored {
+                Ok(()) => "the contract file was put back as it was".to_string(),
+                Err(r) => format!(
+                    "{} holds the new draft and could not be put back: {r}",
+                    contract_path.display()
+                ),
+            };
+            return Err(e).with_context(|| format!("writing {} ({state})", sidecar_path.display()));
+        }
+        out.sidecar = Some(sidecar_path.display().to_string());
+    }
+    out.contract = Some(contract_path.display().to_string());
+    Ok(out)
+}
+
+/// The file for `model_name` in the project's `contracts/` directory, which
+/// wins over the one beside the model.
+fn project_contract_file(models_dir: &Path, model_name: &str) -> Option<PathBuf> {
+    let dir = rocky_compiler::contracts::project_contracts_dir_for(models_dir)?;
+    let file = rocky_compiler::contracts::contract_file_in(&dir, model_name);
+    rocky_core::path_presence::entry_is_present(&file).then_some(file)
 }
 
 #[cfg(test)]

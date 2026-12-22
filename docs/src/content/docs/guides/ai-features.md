@@ -13,7 +13,7 @@ Rocky's AI commands call Claude to help you write models. Rocky does not call Cl
 | `rocky ai-explain` | Writes an intent description for existing models. `--save` stores it in the sidecar. |
 | `rocky ai-sync` | Proposes updates to models that carry intent, as a diff. `--apply` writes it. |
 | `rocky ai-test` | Writes SQL assertions from intent, column schema and target table. |
-| `rocky ai-contract` | Drafts a `.contract.toml` from the profile of the target table. |
+| `rocky ai-contract` | Drafts a `.contract.toml` and matching data checks from one profile of the target table. |
 
 Flags and JSON output: [AI Commands](/reference/commands/ai/). To let an agent drive Rocky instead, see [Operating Rocky with Agents](/concepts/operating-rocky-with-agents/) and [MCP Authoring](/concepts/mcp-authoring/).
 
@@ -203,14 +203,34 @@ HAVING n > 1
 
 `rocky test` and `rocky ci` do **not** pick these files up. `rocky test` runs your models on DuckDB and the `[[tests]]` in model sidecars, and never reads `tests/`. Run the assertions yourself against DuckDB, wire them into your own CI step, or rewrite them as `[[tests]]` blocks.
 
-## 7. Draft a data contract
+## 7. Draft a data contract and its checks
 
-`rocky ai-contract` profiles a model's target table, on any configured warehouse, and drafts a contract from what it sees. It compiles the draft to check it.
+`rocky ai-contract` profiles a model's target table, on any configured warehouse, and drafts a contract from what it sees. It compiles the draft to check it. From the same profile it also drafts the matching data checks, as `[[tests]]` blocks.
 
 ```bash
-rocky ai-contract fct_daily_revenue          # print
-rocky ai-contract fct_daily_revenue --save   # write <model>.contract.toml
+rocky ai-contract fct_daily_revenue          # print both drafts
+rocky ai-contract fct_daily_revenue --save   # write the contract, add the checks to the sidecar
 ```
+
+```
+                     ┌──▶ contract ──▶ <model>.contract.toml   (rocky compile)
+  one table profile ─┤       │
+                     └───────┴──▶ checks ──▶ [[tests]] in <model>.toml   (rocky run, rocky test --declarative)
+```
+
+The checks follow fixed rules, with no second AI request. Rocky drafts a check only for a claim the contract or the model makes, and only when every profiled row passes it. So the two drafts cannot disagree.
+
+| Check | Drafted when | Severity |
+|---|---|---|
+| `not_null` | The column has no NULLs, and the draft claims it is never NULL or it is the model's `unique_key`. | `error` |
+| `not_null` | The column has no NULLs, and the contract lists it as `required` or `protected`. | `warning` |
+| `unique` | Every row is distinct, and the column is the model's `unique_key`. | `error` |
+| `unique` | Every row is distinct, and the contract lists the column as `required` or `protected`. | `warning` |
+| `accepted_values` | With `--with-data` only: a text column with at most 25 values, each standing for 10 rows or more on average. | `warning` |
+
+A contract may say `nullable = true` for a column that has a `not_null` check. That is not a conflict. `nullable = true` says the SQL does not prove the column is never NULL. The check looks at the rows.
+
+Review both drafts before you save them. `rocky run` runs the saved checks by default, and a failed `error` check stops the models downstream. Rocky tells you when it finds no unique key. It never drafts a check the model already has. A model with no sidecar gets no checks saved: copy the printed blocks by hand.
 
 By default only the schema and aggregate counts (rows, nulls, distinct values) leave the machine. `--with-data` also sends min and max values, and samples of columns with few distinct values.
 
