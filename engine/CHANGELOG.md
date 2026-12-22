@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **lineage:** a column list now renames columns by position: `WITH i(z) AS (...)`, `FROM i AS k(z)` on a `WITH` name and `(SELECT ...) AS d(z)` (#3187). When the positions cannot be known, such as a `*` in the body, the listed columns get no source instead of the body's own names. A `SELECT *` inside a derived table no longer lists a `WITH` name as a source table.
 - **run:** on a shadow or branch run with `[resilience] contain_failures`, a read that may be a table or a `WITH` name no longer cancels the ordering of another model's bare read (#3038). Such a read is now ordered one tier below a bare read, as a normal run orders it. Two of them that contradict each other order neither model and are reported, which `strict_scheduling` refuses. A failed producer still withholds both readers.
 - **compile:** a `FROM` name that one `WITH` name matches under only some of a warehouse's rules, over an older one it matches under all of them, is now read as a `WITH` name instead of "a table or a `WITH` name" (#3038). It adds no run-order edge and no ambiguity warning.
 - **compile:** on DuckDB, a `FROM` name that differs from a `WITH` name only in the case of a letter outside ASCII is now read as a table, as DuckDB reads it (#3038).

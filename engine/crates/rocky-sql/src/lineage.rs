@@ -8,8 +8,8 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
-    Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value, Visit, Visitor,
-    WildcardAdditionalOptions, WindowSpec, WindowType,
+    Select, SelectItem, SetExpr, Statement, TableAliasColumnDef, TableFactor, TableWithJoins,
+    Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 
 use crate::dialect::ParseDialect;
@@ -759,6 +759,10 @@ pub struct TableReference {
     /// serialized. [`Self::star_modifiers`] is then unmodelled.
     #[serde(skip)]
     some_cte: bool,
+    /// The `WITH` body this relation reads, its columns renamed by a table
+    /// alias list (`FROM i AS k(z)`, #3187). Read during extraction only.
+    #[serde(skip)]
+    renamed: Option<Arc<CteBody>>,
 }
 
 impl TableReference {
@@ -1102,9 +1106,44 @@ struct CteBody {
     /// What the body's star does to the columns of [`Self::star_sources`]
     /// (#2618).
     star_modifiers: StarModifiers,
+    /// Whether [`Self::columns`] holds every output column, in output order,
+    /// so that a column list can rename them by position (#3187).
+    positional: bool,
 }
 
 impl CteBody {
+    /// The body as a column list names it: `WITH i(z)`, `FROM i AS k(z)` or
+    /// `(SELECT …) AS d(z)` (#3187). The list renames columns by position. A
+    /// shorter list leaves the rest of the names as they are.
+    ///
+    /// When the positions are not known (a star, or a projection item with no
+    /// entry) or the list is longer than the output, the listed names are kept
+    /// with no origin and the star is unmodelled. The body's own names are
+    /// never used.
+    fn renamed(&self, list: &[TableAliasColumnDef]) -> CteBody {
+        let names = list.iter().map(|column| column.name.value.clone());
+        if self.positional && list.len() <= self.columns.len() {
+            let mut columns = self.columns.clone();
+            for (column, name) in columns.iter_mut().zip(names) {
+                column.0 = name;
+            }
+            return CteBody {
+                columns,
+                star_sources: self.star_sources.clone(),
+                star_modifiers: self.star_modifiers.clone(),
+                positional: true,
+            };
+        }
+        CteBody {
+            columns: names.map(|name| (name, Vec::new())).collect(),
+            star_modifiers: StarModifiers {
+                unmodelled: true,
+                ..StarModifiers::default()
+            },
+            ..CteBody::default()
+        }
+    }
+
     /// Reads each relation as `result` resolved it, never by name again: the
     /// body may have a `WITH` clause of its own, which the scope around the
     /// body does not hold (#3038).
@@ -1348,15 +1387,19 @@ fn read_through_cte(
     match relation.binding {
         TableBinding::Physical => CteRead::NotCte,
         TableBinding::Unsure => CteRead::Unknown,
-        TableBinding::Cte => match ctes.get(&relation.name) {
-            WithRead::Cte(Some(body)) => match body.origins_of(column) {
-                origins if origins.is_empty() => CteRead::Unknown,
-                origins => CteRead::Origins(origins),
-            },
-            WithRead::Cte(None) | WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => {
-                CteRead::Unknown
+        TableBinding::Cte => {
+            let body = relation
+                .renamed
+                .as_ref()
+                .or(match ctes.get(&relation.name) {
+                    WithRead::Cte(body) => body.as_ref(),
+                    WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => None,
+                });
+            match body.map(|body| body.origins_of(column)) {
+                Some(origins) if !origins.is_empty() => CteRead::Origins(origins),
+                _ => CteRead::Unknown,
             }
-        },
+        }
     }
 }
 
@@ -1511,13 +1554,39 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
         let body = match extract_query_lineage(&cte.query, &body_scope) {
             Ok(inner) => {
                 collect_nested(&inner, &mut found);
-                Some(Arc::new(CteBody::from_result(&inner)))
+                let mut body = CteBody::from_result(&inner);
+                body.positional = is_positional(&cte.query.body, &inner);
+                if !cte.alias.columns.is_empty() {
+                    body = body.renamed(&cte.alias.columns);
+                }
+                Some(Arc::new(body))
             }
             Err(_) => None,
         };
         visible.insert(own_name, body);
     }
     (found, visible)
+}
+
+/// Whether `result`, the lineage of `body`, has exactly one column group per
+/// output column, in order. The leftmost `SELECT` names the outputs. A star
+/// adds no entry, and nor does an unnamed expression over several columns.
+fn is_positional(body: &SetExpr, result: &LineageResult) -> bool {
+    match body {
+        SetExpr::Select(select) => {
+            let plain = select.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            });
+            let entries = result.columns.iter().filter(|c| !c.extra_source).count();
+            plain && entries == select.projection.len()
+        }
+        SetExpr::Query(inner) => is_positional(&inner.body, result),
+        SetExpr::SetOperation { left, .. } => is_positional(left, result),
+        _ => false,
+    }
 }
 
 /// The tables read inside expression sub-queries of `select`: a scalar
@@ -1864,6 +1933,12 @@ fn extract_table_factor(
             let name = name.to_string();
             let (binding, body) = binding_of(&name, ctes);
             let some_cte = matches!(ctes.get(&name), WithRead::SomeCte);
+            let renamed = alias
+                .as_ref()
+                .filter(|a| !a.columns.is_empty())
+                .zip(body.as_ref())
+                .map(|(a, body)| Arc::new(body.renamed(&a.columns)));
+            let body = renamed.clone().or(body);
             let cte_columns = body
                 .as_ref()
                 .map(|body| {
@@ -1915,6 +1990,7 @@ fn extract_table_factor(
                 cte_columns,
                 star_modifiers,
                 some_cte,
+                renamed,
             });
         }
         TableFactor::Derived {
@@ -1963,10 +2039,44 @@ fn extract_table_factor(
             };
             let derived_sources = if derived_columns.is_none() && !star_modifiers.unmodelled {
                 inner
-                    .map(|inner| inner.source_tables.into_iter().map(|t| t.name).collect())
+                    .as_ref()
+                    .map(|inner| inner.source_tables.iter().map(|t| t.name.clone()).collect())
                     .unwrap_or_default()
             } else {
                 Vec::new()
+            };
+            // A column list on the alias renames the outputs, and a star over
+            // a `WITH` name or another derived table must be resolved through
+            // it, never listed by that name (#3187). Both read the subquery
+            // the way a `WITH` body is read.
+            let resolved = inner.as_ref().filter(|inner| {
+                !a.columns.is_empty()
+                    || (inner.has_star
+                        && inner
+                            .source_tables
+                            .iter()
+                            .any(|t| t.binding != TableBinding::Physical || t.name == "(subquery)"))
+            });
+            let resolved = resolved.map(|inner| {
+                let mut body = CteBody::from_result(inner);
+                body.positional = is_positional(&subquery.body, inner);
+                if a.columns.is_empty() {
+                    body
+                } else {
+                    body.renamed(&a.columns)
+                }
+            });
+            let (derived_columns, derived_sources, star_modifiers) = match resolved {
+                Some(body)
+                    if !body.star_modifiers.unmodelled
+                        && body.star_sources.is_empty()
+                        && !body.columns.is_empty() =>
+                {
+                    let names = body.columns.into_iter().map(|(name, _)| name).collect();
+                    (Some(names), Vec::new(), StarModifiers::default())
+                }
+                Some(body) => (None, body.star_sources, body.star_modifiers),
+                None => (derived_columns, derived_sources, star_modifiers),
             };
             tables.push(TableReference {
                 name: "(subquery)".to_string(),
@@ -1977,6 +2087,7 @@ fn extract_table_factor(
                 cte_columns: Vec::new(),
                 star_modifiers,
                 some_cte: false,
+                renamed: None,
             });
         }
         // A derived table with no alias, `FROM (SELECT … FROM t)`, which
@@ -2814,6 +2925,131 @@ mod tests {
     /// #2771: an unaliased derived table and a `TABLE t` right branch no
     /// longer drop their reads. A `TABLE` name a `WITH` clause binds stays
     /// the CTE.
+    /// Each output column of `sql` as `(name, source table, source column)`,
+    /// with the columns a star takes from a derived table or `WITH` name.
+    fn read_columns(sql: &str) -> Vec<(String, Option<String>, String)> {
+        let result = extract_lineage(sql).expect(sql);
+        let columns = result.columns.iter().map(|c| {
+            (
+                c.target_column.clone(),
+                c.source_table.clone(),
+                c.source_column.clone(),
+            )
+        });
+        let starred = result
+            .source_tables
+            .iter()
+            .filter(|_| result.has_star)
+            .flat_map(|t| &t.cte_columns)
+            .map(|c| {
+                (
+                    c.target_column.clone(),
+                    c.source_table.clone(),
+                    c.source_column.clone(),
+                )
+            });
+        columns.chain(starred).collect()
+    }
+
+    fn edge(name: &str, table: &str, column: &str) -> (String, Option<String>, String) {
+        (name.into(), Some(table.into()), column.into())
+    }
+
+    /// #3187: a `WITH` column list and a table alias list rename by position.
+    #[test]
+    fn test_column_list_renames_with_body_columns() {
+        for sql in [
+            "WITH i(z) AS (SELECT p FROM u), x AS (SELECT * FROM i) SELECT * FROM x",
+            "WITH x AS (WITH i(z) AS (SELECT p FROM u) SELECT * FROM i) SELECT * FROM x",
+            "WITH i AS (SELECT p FROM u) SELECT * FROM i AS k(z)",
+            "WITH i AS (SELECT p FROM u), x AS (SELECT * FROM i AS k(z)) SELECT * FROM x",
+            "WITH i(z) AS (SELECT p FROM u) SELECT z FROM i",
+            "WITH i AS (SELECT p FROM u) SELECT k.z FROM i AS k(z)",
+        ] {
+            assert_eq!(read_columns(sql), [edge("z", "u", "p")], "{sql}");
+        }
+        // A shorter list leaves the other names.
+        assert_eq!(
+            read_columns("WITH i(z) AS (SELECT p, q FROM u) SELECT * FROM i"),
+            [edge("z", "u", "p"), edge("q", "u", "q")]
+        );
+    }
+
+    /// #3187: when positions are not known, the listed names have no origin and
+    /// the star is unmodelled. No body name and no shifted origin is claimed.
+    #[test]
+    fn test_column_list_over_unknown_positions_claims_no_origin() {
+        for sql in [
+            "WITH i(z, w) AS (SELECT a + b, c FROM u) SELECT * FROM i",
+            "WITH i(z) AS (SELECT * FROM u) SELECT * FROM i",
+            "WITH i(z, w) AS (SELECT p FROM u) SELECT * FROM i",
+            "WITH i AS (SELECT * FROM u) SELECT * FROM i AS k(z)",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            let read = &result.source_tables[0];
+            assert!(read.star_modifiers.unmodelled, "{sql}: {read:?}");
+            assert!(read.derived_sources.is_empty(), "{sql}: {read:?}");
+            assert!(
+                read.cte_columns.iter().all(|c| c.source_table.is_none()),
+                "{sql}: {read:?}"
+            );
+            assert_eq!(read.cte_columns[0].target_column, "z", "{sql}");
+        }
+        for sql in [
+            "WITH i AS (SELECT p FROM u) SELECT k.p FROM i AS k(z)",
+            "WITH i(z) AS (SELECT p FROM u) SELECT p FROM i",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            assert_eq!(result.columns[0].source_table, None, "{sql}");
+            assert!(
+                result
+                    .lineage_gaps
+                    .expect(sql)
+                    .contains(&LineageGap::UnattributedColumn),
+                "{sql}"
+            );
+        }
+    }
+
+    /// #3187: a column list on a derived table's alias renames its columns.
+    #[test]
+    fn test_column_list_renames_derived_table_columns() {
+        let result = extract_lineage("SELECT * FROM (SELECT p FROM u) AS d(z)").unwrap();
+        assert_eq!(
+            result.source_tables[0].derived_columns,
+            Some(vec!["z".to_string()])
+        );
+        let result = extract_lineage("SELECT * FROM (SELECT * FROM u) AS d(z)").unwrap();
+        let read = &result.source_tables[0];
+        assert_eq!(read.derived_columns, None);
+        assert!(read.derived_sources.is_empty(), "{read:?}");
+        assert!(read.star_modifiers.unmodelled, "{read:?}");
+    }
+
+    /// #3187: a star in a derived table is resolved through a `WITH` name or
+    /// another derived table; neither is listed as a table.
+    #[test]
+    fn test_derived_star_over_with_name_lists_no_with_name() {
+        for sql in [
+            "WITH i AS (SELECT a FROM u) SELECT * FROM (SELECT * FROM i) d",
+            "WITH i AS (SELECT a FROM u) \
+             SELECT * FROM (SELECT * FROM (SELECT * FROM i) e) d",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            let read = &result.source_tables[0];
+            assert_eq!(read.derived_columns, Some(vec!["a".to_string()]), "{sql}");
+            assert!(read.derived_sources.is_empty(), "{sql}: {read:?}");
+            assert_eq!(result.nested_sources, ["u"], "{sql}");
+        }
+        for sql in [
+            "WITH i AS (SELECT * FROM u) SELECT * FROM (SELECT * FROM i) d",
+            "SELECT * FROM (SELECT * FROM (SELECT * FROM u) a) b",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            assert_eq!(result.source_tables[0].derived_sources, ["u"], "{sql}");
+        }
+    }
+
     #[test]
     fn referenced_tables_reads_unaliased_derived_tables_and_table_branches() {
         assert_eq!(
