@@ -149,6 +149,39 @@ fn star_over_a_model_updates_every_column() {
     assert_updated(dir.path(), "fixture.marts.m");
 }
 
+/// A column list names an output that has no name of its own (#3187), and the
+/// star next to an undescribed table drops the other listed column. `n` is then
+/// the only column the compiler knows. The MERGE still updates `status`.
+#[test]
+fn a_column_list_beside_an_undescribed_star_updates_every_column() {
+    const DAILY: &str = "SELECT COUNT(*), day FROM raw.up GROUP BY day";
+    for sql in [
+        format!(
+            "WITH daily(n, day) AS ({DAILY}) \
+             SELECT r.*, daily.* EXCLUDE (day) FROM raw.c r JOIN daily ON r.id >= daily.day\n"
+        ),
+        format!(
+            "WITH daily(n, day) AS ({DAILY}) \
+             SELECT * EXCLUDE (day) FROM daily JOIN raw.c r ON r.id >= daily.day\n"
+        ),
+        format!(
+            "SELECT * EXCLUDE (day) FROM ({DAILY}) AS d(n, day) \
+             JOIN raw.c r ON r.id >= d.day\n"
+        ),
+    ] {
+        let dir = project();
+        exec(
+            dir.path(),
+            "CREATE TABLE raw.up (day BIGINT); INSERT INTO raw.up VALUES (0);",
+        );
+        write_model(dir.path(), "m", "marts", MERGE, "", &sql);
+        run(dir.path());
+        change_source(dir.path());
+        run(dir.path());
+        assert_updated(dir.path(), "fixture.marts.m");
+    }
+}
+
 /// `incremental` with a `unique_key` merges through the same column list.
 #[test]
 fn keyed_incremental_over_an_undescribed_star_updates_every_column() {
