@@ -258,15 +258,18 @@ ui() {
   ing -b "$WORK/jar" -H "Origin: https://$HOST" -H 'X-Rocky-UI: 1' -H 'Content-Type: application/json' "$@"
 }
 submit() { finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/$1")"; }
-# The gate is real: the same apply is refused before the approval.
-JOB="$(submit apply)"
-check "apply fails before the approval" failed "$(jq -r '.state // .error' <<<"$JOB")"
-check "and asks for a review" yes "$(jq -r '.error | tostring | if test("rocky review") then "yes" else . end' <<<"$JOB")"
+# The project's [policy] makes an agent's apply wait for a review.
+agent_apply() {
+  finish "$(as "$AGENT" -H 'Content-Type: application/json' -d "$BODY" "https://$HOST/api/v1/jobs/apply")"
+}
+JOB="$(agent_apply)"
+check "the agent's apply is refused before the approval" failed "$(jq -r '.state // .error' <<<"$JOB")"
+check "for the review it lacks" yes "$(jq -r '.error | tostring | if test("requires human review") then "yes" else . end' <<<"$JOB")"
 JOB="$(submit approve)"
 check "a person approves it from the browser session" succeeded "$(jq -r '.state // .error' <<<"$JOB")"
 check "the approval names the person" alice "$(jq -r .actor.name <<<"$JOB")"
-JOB="$(submit apply)"
-check "and applies it" succeeded "$(jq -r '.state // .error' <<<"$JOB")"
+check "the agent's apply then works" succeeded "$(agent_apply | jq -r '.state // .error')"
+check "a person applies from the browser session" succeeded "$(submit apply | jq -r '.state // .error')"
 
 say "4  Nothing else reaches the port"
 # Each pod asks the health route, which needs no token and accepts any Host. So
