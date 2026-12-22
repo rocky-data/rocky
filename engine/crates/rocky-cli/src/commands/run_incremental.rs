@@ -17,7 +17,9 @@
 use anyhow::{Context, Result};
 use rocky_core::models::StrategyConfig;
 use rocky_core::traits::{SqlDialect, WarehouseAdapter};
-use rocky_ir::{ColumnInfo, MaterializationStrategy, ModelIr, OnSchemaChange, TableRef};
+use rocky_ir::{
+    ColumnInfo, ColumnSelection, MaterializationStrategy, ModelIr, OnSchemaChange, TableRef,
+};
 
 /// What [`prepare`] decided for one incremental run against an existing target.
 #[derive(Debug)]
@@ -194,6 +196,144 @@ pub(super) async fn prepare(
     }))
 }
 
+/// What [`merge_columns_ir`] read for a MERGE that updates every column.
+pub(super) struct MergeColumns {
+    /// The IR to generate SQL from.
+    pub ir: ModelIr,
+    /// An output column that is not a plain identifier, which left the list
+    /// empty. A dialect without `UPDATE SET *` then refuses, and the run names
+    /// this column.
+    pub unlisted: Option<String>,
+    /// The MERGE renders `UPDATE SET *`, which can skip a model column the target
+    /// lacks. [`refuse_unstored_merge_columns`] then checks for one.
+    pub update_star: bool,
+}
+
+/// The IR to generate SQL from when a MERGE updates every column, or `None`
+/// for every other model.
+///
+/// A `merge` model with no `update_columns`, and an `incremental` model with a
+/// `unique_key`, list the columns to update. The compiler's `typed_columns`
+/// can be incomplete (a star over a source it has not described), and a column
+/// missing from the list is never updated (#3191). So the list is read from
+/// the warehouse with a zero-row query of the model.
+///
+/// A dialect that renders `UPDATE SET *` (Databricks, Spark) keeps it and is
+/// not queried. The returned IR then has no `typed_columns`, so a partial list
+/// cannot replace the `*`. `*` can also skip a source column that the target
+/// lacks, where an explicit list makes the warehouse reject the MERGE. For a
+/// column the compiler typed, [`refuse_unstored_merge_columns`] keeps that
+/// failure.
+///
+/// Otherwise the returned IR carries those names in `typed_columns`. It is for
+/// SQL generation only: the recipe identity keeps the compiler's IR. When the
+/// adapter reports no names, or one that is not a plain identifier, the list
+/// is left empty and the MERGE updates `*`, which a dialect without
+/// `UPDATE SET *` refuses.
+///
+/// # Errors
+///
+/// The zero-row query of the model failed.
+pub(super) async fn merge_columns_ir(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<Option<MergeColumns>> {
+    let unique_key = match &model_ir.materialization {
+        MaterializationStrategy::Merge {
+            unique_key,
+            update_columns: ColumnSelection::All,
+        } => unique_key,
+        MaterializationStrategy::Incremental { unique_key, .. } if !unique_key.is_empty() => {
+            unique_key
+        }
+        _ => return Ok(None),
+    };
+    // Rendering a MERGE is how a dialect says whether it has `UPDATE SET *`.
+    let update_star = dialect
+        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
+        .is_ok();
+    let mut names = if update_star {
+        Vec::new()
+    } else {
+        probe_output_columns(model_ir, warehouse, dialect, target_ref).await?
+    };
+    let unlisted = names
+        .iter()
+        .find(|name| rocky_sql::validation::validate_identifier(name).is_err())
+        .cloned();
+    if unlisted.is_some() {
+        names.clear();
+    }
+    let mut with_columns = model_ir.clone();
+    with_columns.typed_columns = names
+        .into_iter()
+        .map(|name| rocky_ir::TypedColumn {
+            name,
+            data_type: rocky_ir::RockyType::Unknown,
+            nullable: true,
+        })
+        .collect();
+    Ok(Some(MergeColumns {
+        ir: with_columns,
+        unlisted,
+        update_star,
+    }))
+}
+
+/// Refuses a `merge` that renders `UPDATE SET *` when the existing target
+/// lacks a column the compiler typed for the model.
+///
+/// `UPDATE SET *` with `INSERT *` can skip such a column: the MERGE succeeds
+/// and the column is never stored (per the Databricks docs; not run live). An
+/// explicit column list makes the warehouse reject the MERGE instead, so this
+/// check keeps that failure.
+///
+/// `target_columns` is the existence probe's describe of the target, so a
+/// target that holds every typed column costs no query. The compiler can name
+/// an unaliased expression differently from the warehouse, so a zero-row query
+/// of the model confirms a missing column before the run is refused. A column
+/// the compiler did not type (a star over a source it has not described) is
+/// not checked.
+///
+/// # Errors
+///
+/// The target lacks a typed column that the model outputs, or the zero-row
+/// query failed.
+pub(super) async fn refuse_unstored_merge_columns(
+    model_ir: &ModelIr,
+    target_columns: &[ColumnInfo],
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<()> {
+    let typed: Vec<String> = model_ir
+        .typed_columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let mut missing = ColumnDiff::new(&typed, target_columns).added;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let model_columns = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
+    // No reported names confirm nothing: keep the compiler's answer.
+    if !model_columns.is_empty() {
+        missing.retain(|name| model_columns.iter().any(|m| m.eq_ignore_ascii_case(name)));
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "model '{}': the model outputs column(s) {} that the target {target_ref} lacks. The \
+         MERGE can skip them, so their values are not stored. Add them to the table in the \
+         warehouse (ALTER TABLE ... ADD COLUMN); `--full-refresh` does not rebuild a merge model",
+        model_ir.name,
+        missing.join(", ")
+    )
+}
+
 /// A warning for a `merge` model whose existing target still has columns the
 /// model no longer outputs (#2707), or `None`.
 ///
@@ -304,7 +444,7 @@ async fn probe_output_columns(
         .map_err(anyhow::Error::from)
         .with_context(|| {
             format!(
-                "model '{}': reading its output columns to compare with {target_ref} failed",
+                "model '{}': reading its output columns for {target_ref} failed",
                 model_ir.name
             )
         })?;
@@ -402,6 +542,75 @@ mod tests {
             name: name.into(),
             data_type: "INTEGER".into(),
             nullable: true,
+        }
+    }
+
+    /// Databricks and Spark keep `UPDATE SET *` and are not queried: the
+    /// compiler's partial list must not replace the `*`. The adapter here
+    /// would fail any query of the model, whose source does not exist.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_dialect_with_update_star_keeps_it_without_a_query() {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
+        let spark = rocky_spark::dialect::SparkDialect::default();
+        let dialects: [&dyn SqlDialect; 2] = [&databricks, &spark];
+        let strategies = [
+            MaterializationStrategy::Merge {
+                unique_key: vec!["id".into()],
+                update_columns: ColumnSelection::All,
+            },
+            MaterializationStrategy::Incremental {
+                timestamp_column: "updated_at".into(),
+                unique_key: vec!["id".into()],
+                lookback: None,
+                filter_column: None,
+            },
+        ];
+        for dialect in dialects {
+            for strategy in &strategies {
+                let mut ir = ModelIr::transformation(
+                    TargetRef {
+                        catalog: "cat".into(),
+                        schema: "silver".into(),
+                        table: "fct".into(),
+                    },
+                    strategy.clone(),
+                    vec![],
+                    "SELECT *, 1 AS flag FROM cat.raw.missing WHERE @incremental_filter".into(),
+                    GovernanceConfig {
+                        permissions_file: None,
+                        auto_create_catalogs: false,
+                        auto_create_schemas: false,
+                    },
+                    None,
+                    None,
+                );
+                ir.typed_columns = vec![rocky_ir::TypedColumn {
+                    name: "flag".into(),
+                    data_type: rocky_ir::RockyType::Unknown,
+                    nullable: true,
+                }];
+                let columns = merge_columns_ir(&ir, &warehouse, dialect, "cat.silver.fct")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let sql = match strategy {
+                    MaterializationStrategy::Incremental { .. } => {
+                        rocky_core::sql_gen::generate_incremental_transformation_sql(
+                            &columns.ir,
+                            dialect,
+                            None,
+                        )
+                    }
+                    _ => rocky_core::sql_gen::generate_transformation_sql(&columns.ir, dialect),
+                }
+                .unwrap()
+                .join("\n");
+                assert!(sql.contains("UPDATE SET *"), "{}: {sql}", dialect.name());
+            }
         }
     }
 

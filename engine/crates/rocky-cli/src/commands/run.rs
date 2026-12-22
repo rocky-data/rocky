@@ -18771,11 +18771,31 @@ async fn execute_one_plain_model(
     // `INSERT`/`MERGE` into it); `MaterializedView`/`DynamicTable` are a
     // third and fourth object kind this binary check does not model.
     // Generate every statement before a permitted destructive change.
+    // A MERGE that updates every column takes its column list from the
+    // warehouse, not from the compiler's possibly incomplete types (#3191).
+    let merge_ir =
+        super::run_incremental::merge_columns_ir(&model_ir, warehouse, dialect, &target_ref)
+            .await
+            .with_context(|| format!("model '{model_name}' failed"))?;
+    let sql_ir = merge_ir.as_ref().map_or(&model_ir, |columns| &columns.ir);
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
-        &model_ir,
+        sql_ir,
         dialect,
         warehouse.warehouse_name(),
-    )?;
+    )
+    .map_err(|error| {
+        let error = anyhow::Error::from(error);
+        match merge_ir
+            .as_ref()
+            .and_then(|columns| columns.unlisted.as_ref())
+        {
+            Some(column) => error.context(format!(
+                "model '{model_name}': output column '{column}' is not a plain identifier, so \
+                 the MERGE cannot list the columns to update. Alias it in the model's SELECT"
+            )),
+            None => error,
+        }
+    })?;
     // An `incremental` model against an existing target: check its columns
     // against the target (`on_schema_change`), pick a positional or named
     // INSERT, and read the watermark it starts from. `None` leaves the target
@@ -18784,7 +18804,7 @@ async fn execute_one_plain_model(
         model_ir.materialization,
         rocky_ir::MaterializationStrategy::Incremental { .. }
     ) {
-        super::run_incremental::prepare(model, &model_ir, warehouse, dialect).await?
+        super::run_incremental::prepare(model, sql_ir, warehouse, dialect).await?
     } else {
         None
     };
@@ -19037,6 +19057,22 @@ async fn execute_one_plain_model(
             skip_strategy_exec = bootstrap_is_the_load;
             bootstrapped = true;
         }
+    }
+    // `UPDATE SET *` can skip a model column the target lacks. Refuse, before
+    // any write, when the compiler typed that column. `model_ir` still holds
+    // the typed list; the IR the SQL came from does not.
+    if merge_ir.as_ref().is_some_and(|columns| columns.update_star)
+        && let rocky_ir::MaterializationStrategy::Merge { .. } = &model_ir.materialization
+        && let Some(columns) = &existing_target_columns
+    {
+        super::run_incremental::refuse_unstored_merge_columns(
+            &model_ir,
+            columns,
+            warehouse,
+            dialect,
+            &target_ref,
+        )
+        .await?;
     }
     // A `merge` keeps a column its SQL stopped selecting (#2707). Warn and
     // name it; never refuse, since `--full-refresh` does not rebuild a merge.
@@ -33250,13 +33286,41 @@ timestamp_column = "ts"
         sql: &str,
         typed: &[&str],
     ) -> MaterializationOutput {
+        try_run_merge_model(adapter, sql, typed)
+            .await
+            .expect("the merge run succeeds")
+    }
+
+    /// [`run_merge_model`], keeping the run's error.
+    #[cfg(feature = "duckdb")]
+    async fn try_run_merge_model(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        sql: &str,
+        typed: &[&str],
+    ) -> anyhow::Result<MaterializationOutput> {
+        let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        try_run_merge_model_on(adapter, &dialect, "", sql, typed).await
+    }
+
+    /// [`try_run_merge_model`] with SQL rendered by `dialect` and the target
+    /// in `catalog`.
+    #[cfg(feature = "duckdb")]
+    async fn try_run_merge_model_on(
+        adapter: &dyn rocky_core::traits::WarehouseAdapter,
+        dialect: &dyn rocky_core::traits::SqlDialect,
+        catalog: &str,
+        sql: &str,
+        typed: &[&str],
+    ) -> anyhow::Result<MaterializationOutput> {
         use rocky_core::models::load_model_pair;
 
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("mrg.toml"),
-            "name = \"mrg\"\n\n[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n\n\
-             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"mrg\"\n",
+            format!(
+                "name = \"mrg\"\n\n[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n\n\
+                 [target]\ncatalog = \"{catalog}\"\nschema = \"tgt\"\ntable = \"mrg\"\n"
+            ),
         )
         .unwrap();
         std::fs::write(dir.path().join("mrg.sql"), sql).unwrap();
@@ -33289,17 +33353,15 @@ timestamp_column = "ts"
             surrogate_keys: &surrogate_keys,
             full_refresh: false,
         };
-        let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
         super::execute_one_plain_model(
             &model,
             adapter,
-            &dialect as &dyn rocky_core::traits::SqlDialect,
+            dialect,
             "mrg",
             std::time::Instant::now(),
             exec_ctx,
         )
         .await
-        .expect("the merge run succeeds")
     }
 
     #[cfg(feature = "duckdb")]
@@ -33392,7 +33454,7 @@ timestamp_column = "ts"
         assert!(stale_notes(&output).is_empty(), "{:?}", output.notes);
     }
 
-    /// How [`ProbeFault`] answers the stale-column check's zero-row query.
+    /// How [`ProbeFault`] answers a zero-row output query.
     #[cfg(feature = "duckdb")]
     #[derive(Clone, Copy)]
     enum ProbeFaultMode {
@@ -33402,12 +33464,15 @@ timestamp_column = "ts"
         NoColumns,
     }
 
-    /// DuckDB, except for the zero-row output probe (`_rocky_probe`), which
-    /// answers as `mode` says. Counts the probes it intercepted.
+    /// DuckDB, except for the zero-row output probe (`_rocky_probe`): the first
+    /// `pass` probes run, the rest answer as `mode` says. A merge run probes
+    /// once for its column list, then once for the stale-column check. Counts
+    /// every probe.
     #[cfg(feature = "duckdb")]
     struct ProbeFault<'a> {
         inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
         mode: ProbeFaultMode,
+        pass: usize,
         probes: std::sync::atomic::AtomicUsize,
     }
 
@@ -33436,8 +33501,12 @@ timestamp_column = "ts"
             if !sql.contains("_rocky_probe") {
                 return self.inner.execute_query(sql).await;
             }
-            self.probes
+            let earlier = self
+                .probes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if earlier < self.pass {
+                return self.inner.execute_query(sql).await;
+            }
             match self.mode {
                 ProbeFaultMode::Fail => Err(rocky_core::traits::AdapterError::msg(
                     "injected probe failure",
@@ -33494,6 +33563,7 @@ timestamp_column = "ts"
             let faulty = ProbeFault {
                 inner: &adapter,
                 mode,
+                pass: 1,
                 probes: std::sync::atomic::AtomicUsize::new(0),
             };
             // `run_merge_model` panics if the run fails.
@@ -33501,10 +33571,232 @@ timestamp_column = "ts"
                 run_merge_model(&faulty, "SELECT id, ts FROM src.events", &["id", "ts"]).await;
             assert_eq!(
                 faulty.probes.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "the check must reach the probe"
+                2,
+                "the check must reach its own probe"
             );
             assert!(stale_notes(&output).is_empty(), "{:?}", output.notes);
+        }
+    }
+
+    /// #3191: a merge that updates every column does not fall back to the
+    /// compiler's typed list when it cannot read the model's columns. The run
+    /// fails and the target keeps its rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn merge_without_a_column_list_fails_instead_of_updating_some_columns() {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let sql = "SELECT id, legacy, ts FROM src.events";
+        for (mode, expected) in [
+            (ProbeFaultMode::Fail, "injected probe failure"),
+            (ProbeFaultMode::NoColumns, "UPDATE SET *"),
+        ] {
+            let adapter = merge_fixture().await;
+            run_merge_model(&adapter, sql, &["id", "legacy", "ts"]).await;
+            adapter
+                .execute_statement("UPDATE src.events SET legacy = 'z'")
+                .await
+                .unwrap();
+            let faulty = ProbeFault {
+                inner: &adapter,
+                mode,
+                pass: 0,
+                probes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let error = match try_run_merge_model(&faulty, sql, &["id"]).await {
+                Ok(_) => panic!("the run must fail"),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            let rows = adapter
+                .execute_query("SELECT legacy FROM tgt.mrg")
+                .await
+                .unwrap();
+            assert_eq!(rows.rows, vec![vec![serde_json::json!("a")]]);
+        }
+    }
+
+    /// DuckDB, except that a MERGE is recorded, not run: the star dialects
+    /// render MERGE text for another warehouse. Counts the `_rocky_probe`
+    /// queries.
+    #[cfg(feature = "duckdb")]
+    struct MergeRecorder<'a> {
+        inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
+        merges: std::sync::Mutex<Vec<String>>,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "duckdb")]
+    impl MergeRecorder<'_> {
+        fn record(&self, sql: &str) -> bool {
+            let is_merge = sql.trim_start().starts_with("MERGE");
+            if is_merge {
+                self.merges.lock().unwrap().push(sql.to_string());
+            }
+            is_merge
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for MergeRecorder<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.inner.dialect()
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            if self.record(sql) {
+                return Ok(());
+            }
+            self.inner.execute_statement(sql).await
+        }
+
+        async fn execute_statement_with_stats(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::ExecutionStats> {
+            if self.record(sql) {
+                return Ok(rocky_core::traits::ExecutionStats::default());
+            }
+            self.inner.execute_statement_with_stats(sql).await
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            if sql.contains("_rocky_probe") {
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.execute_query(sql).await
+        }
+
+        fn classify_failure(
+            &self,
+            err: &rocky_core::traits::AdapterError,
+        ) -> rocky_core::failure_class::FailureClass {
+            self.inner.classify_failure(err)
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.inner.describe_table(table).await
+        }
+    }
+
+    /// Run the model once per star dialect (Databricks, Spark) against a
+    /// target with columns `id`, `legacy` and `ts`. Returns, per dialect, the
+    /// run's error text if it failed, the MERGE statements it sent, and the
+    /// count of `_rocky_probe` queries.
+    #[cfg(feature = "duckdb")]
+    async fn run_merge_on_star_dialects(
+        sql: &str,
+        typed: &[&str],
+    ) -> Vec<(Option<String>, Vec<String>, usize)> {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
+        let spark = rocky_spark::dialect::SparkDialect::default();
+        let dialects: [&dyn rocky_core::traits::SqlDialect; 2] = [&databricks, &spark];
+        let mut runs = Vec::new();
+        for dialect in dialects {
+            let adapter = merge_fixture().await;
+            for setup in [
+                "CREATE TABLE tgt.mrg AS SELECT * FROM src.events",
+                "ALTER TABLE src.events ADD COLUMN note VARCHAR",
+            ] {
+                adapter.execute_statement(setup).await.unwrap();
+            }
+            let recorder = MergeRecorder {
+                inner: &adapter,
+                merges: std::sync::Mutex::new(Vec::new()),
+                probes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let error = try_run_merge_model_on(&recorder, dialect, "memory", sql, typed)
+                .await
+                .err()
+                .map(|e| format!("{e:#}"));
+            runs.push((
+                error,
+                recorder.merges.into_inner().unwrap(),
+                recorder.probes.into_inner(),
+            ));
+        }
+        runs
+    }
+
+    /// #3191: on a dialect with `UPDATE SET *`, a typed column that the target
+    /// lacks refuses the run before the MERGE, which can skip the column.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn star_merge_refuses_a_typed_column_the_target_lacks() {
+        for (sql, typed) in [
+            // Every column typed.
+            (
+                "SELECT id, legacy, ts, note FROM src.events",
+                &["id", "legacy", "ts", "note"][..],
+            ),
+            // A star the compiler could not type, plus a typed column.
+            ("SELECT *, 1 AS note_flag FROM src.events", &["note_flag"]),
+        ] {
+            let added = *typed.last().unwrap();
+            for (error, merges, _) in run_merge_on_star_dialects(sql, typed).await {
+                let error = error.expect("the run must fail");
+                assert!(
+                    error.contains(&format!(
+                        "outputs column(s) {added} that the target memory.tgt.mrg lacks"
+                    )),
+                    "{error}"
+                );
+                assert!(merges.is_empty(), "{merges:?}");
+            }
+        }
+    }
+
+    /// #3191: a typed model whose columns are all in the target merges with
+    /// `UPDATE SET *` and sends no zero-row query.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn star_merge_runs_when_the_target_has_every_typed_column() {
+        let sql = "SELECT id, legacy, ts FROM src.events";
+        // The target's case differs from the model's: still the same column.
+        for (error, merges, probes) in
+            run_merge_on_star_dialects(sql, &["ID", "legacy", "ts"]).await
+        {
+            assert_eq!(error, None);
+            assert_eq!(merges.len(), 1, "{merges:?}");
+            assert!(merges[0].contains("UPDATE SET *"), "{merges:?}");
+            assert_eq!(probes, 0);
+        }
+    }
+
+    /// #3191: a new column under a star the compiler could not type does not
+    /// refuse the run: `UPDATE SET *` handles it, as before.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn star_merge_does_not_refuse_an_untyped_new_column() {
+        for (error, merges, _) in run_merge_on_star_dialects("SELECT * FROM src.events", &[]).await
+        {
+            assert_eq!(error, None);
+            assert_eq!(merges.len(), 1, "{merges:?}");
+            assert!(merges[0].contains("UPDATE SET *"), "{merges:?}");
+        }
+    }
+
+    /// #3191: the compiler can name an unaliased expression after its source
+    /// column. The model does not output that name, so the run is not refused.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn star_merge_does_not_refuse_a_name_the_model_does_not_output() {
+        let sql = "SELECT id, legacy, ts, UPPER(note) FROM src.events";
+        for (error, merges, _) in
+            run_merge_on_star_dialects(sql, &["id", "legacy", "ts", "note"]).await
+        {
+            assert_eq!(error, None);
+            assert_eq!(merges.len(), 1, "{merges:?}");
         }
     }
 
