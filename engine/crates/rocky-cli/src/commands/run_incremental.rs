@@ -282,6 +282,91 @@ pub(super) async fn merge_columns_ir(
     }))
 }
 
+/// Whether the model's run renders a MERGE that needs the target's stored
+/// column spellings ([`SqlDialect::stored_column_spelling`]).
+pub(super) fn needs_stored_spelling(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
+    dialect.needs_stored_column_spelling()
+        && match &model_ir.materialization {
+            MaterializationStrategy::Merge { .. } => true,
+            MaterializationStrategy::Incremental { unique_key, .. } => !unique_key.is_empty(),
+            _ => false,
+        }
+}
+
+/// [`with_stored_spelling`] against the model's target.
+///
+/// A target that does not exist yet has no columns. The run creates it from
+/// the model's SELECT and then merges into it, so the model's output columns,
+/// read with a zero-row query, are the spellings it will store.
+///
+/// # Errors
+///
+/// A retryable describe failure, or a failed zero-row query of the model.
+pub(super) async fn spell_for_target(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<ModelIr> {
+    let table = TableRef {
+        catalog: model_ir.target.catalog.clone(),
+        schema: model_ir.target.schema.clone(),
+        table: model_ir.target.table.clone(),
+    };
+    let mut stored: Vec<String> = match warehouse.describe_table(&table).await {
+        Ok(columns) => columns.into_iter().map(|c| c.name).collect(),
+        Err(e) if warehouse.classify_failure(&e).is_retryable() => {
+            return Err(anyhow::Error::from(e)
+                .context("describing the target failed with a retryable error"));
+        }
+        Err(_) => Vec::new(),
+    };
+    if stored.is_empty() {
+        stored = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
+    }
+    Ok(with_stored_spelling(model_ir, &stored, dialect))
+}
+
+/// `model_ir` with each MERGE column name (keys, `update_columns`, and the
+/// typed columns `UPDATE SET` lists come from) in the spelling `dialect` needs
+/// to reach the column among `stored`, the target's column names.
+///
+/// For SQL generation only: the recipe identity keeps the compiler's IR.
+pub(super) fn with_stored_spelling(
+    model_ir: &ModelIr,
+    stored: &[String],
+    dialect: &dyn SqlDialect,
+) -> ModelIr {
+    let stored: Vec<&str> = stored.iter().map(String::as_str).collect();
+    let spell = |name: &mut std::sync::Arc<str>| {
+        if let Some(spelling) = dialect.stored_column_spelling(name, &stored) {
+            *name = spelling.into();
+        }
+    };
+    let mut spelled = model_ir.clone();
+    match &mut spelled.materialization {
+        MaterializationStrategy::Merge {
+            unique_key,
+            update_columns,
+        } => {
+            unique_key.iter_mut().for_each(spell);
+            if let ColumnSelection::Explicit(columns) = update_columns {
+                columns.iter_mut().for_each(spell);
+            }
+        }
+        MaterializationStrategy::Incremental { unique_key, .. } => {
+            unique_key.iter_mut().for_each(spell);
+        }
+        _ => return spelled,
+    }
+    for column in &mut spelled.typed_columns {
+        if let Some(spelling) = dialect.stored_column_spelling(&column.name, &stored) {
+            column.name = spelling;
+        }
+    }
+    spelled
+}
+
 /// Refuses a `merge` that renders `UPDATE SET *` when the existing target
 /// lacks a column the compiler typed for the model.
 ///
@@ -543,6 +628,53 @@ mod tests {
             data_type: "INTEGER".into(),
             nullable: true,
         }
+    }
+
+    /// The first run merges into the table it creates from the model, so the
+    /// model's output columns are the stored spellings (#3201). DuckDB stands
+    /// in for the warehouse; the SQL is PostgreSQL's.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_missing_target_takes_the_spelling_of_the_model_output() {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        let dialect = rocky_postgres::dialect::PostgresDialect::new();
+        let ir = ModelIr::transformation(
+            TargetRef {
+                catalog: String::new(),
+                schema: "out".into(),
+                table: "m".into(),
+            },
+            MaterializationStrategy::Merge {
+                unique_key: vec!["id".into()],
+                update_columns: ColumnSelection::Explicit(vec!["name".into(), "ts".into()]),
+            },
+            vec![],
+            "SELECT 1 AS \"Id\", 'a' AS \"Name\", 2 AS ts".into(),
+            GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+            None,
+            None,
+        );
+        let spelled = spell_for_target(&ir, &warehouse, &dialect, "out.m")
+            .await
+            .unwrap();
+        let MaterializationStrategy::Merge {
+            unique_key,
+            update_columns: ColumnSelection::Explicit(columns),
+        } = &spelled.materialization
+        else {
+            panic!("still an explicit merge");
+        };
+        assert_eq!(unique_key, &[std::sync::Arc::<str>::from("\"Id\"")]);
+        assert_eq!(
+            columns.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            ["\"Name\"", "ts"]
+        );
     }
 
     /// Databricks and Spark keep `UPDATE SET *` and are not queried: the

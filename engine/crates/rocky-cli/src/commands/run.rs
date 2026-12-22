@@ -18777,6 +18777,18 @@ async fn execute_one_plain_model(
             .await
             .with_context(|| format!("model '{model_name}' failed"))?;
     let sql_ir = merge_ir.as_ref().map_or(&model_ir, |columns| &columns.ir);
+    // PostgreSQL and Redshift reach a column stored in mixed case only by its
+    // stored spelling (#3201).
+    let spelled_ir;
+    let sql_ir = if super::run_incremental::needs_stored_spelling(sql_ir, dialect) {
+        spelled_ir =
+            super::run_incremental::spell_for_target(sql_ir, warehouse, dialect, &target_ref)
+                .await
+                .with_context(|| format!("model '{model_name}' failed"))?;
+        &spelled_ir
+    } else {
+        sql_ir
+    };
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
         sql_ir,
         dialect,
@@ -22142,7 +22154,7 @@ async fn process_table(
         None
     };
 
-    let model_ir = replication_model_ir(
+    let mut model_ir = replication_model_ir(
         task,
         resolved_strategy.clone(),
         GovernanceConfig {
@@ -22151,6 +22163,13 @@ async fn process_table(
             auto_create_schemas: pipeline.target.governance.auto_create_schemas,
         },
     );
+
+    // PostgreSQL and Redshift reach a column stored in mixed case only by its
+    // stored spelling (#3201).
+    if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
+        let stored: Vec<String> = target_cols.iter().map(|c| c.name.clone()).collect();
+        model_ir = super::run_incremental::with_stored_spelling(&model_ir, &stored, dialect);
+    }
 
     // ADR-ICEBERG-DUCKDB D4: on an attached Iceberg catalog, only the
     // strategies v1 writes there pass, before any SQL runs.

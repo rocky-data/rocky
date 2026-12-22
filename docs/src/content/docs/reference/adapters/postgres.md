@@ -64,7 +64,7 @@ Rocky writes every table name bare: `marts.fct_orders`, not `"marts"."fct_orders
 
 Rocky refuses a name longer than 63 bytes. PostgreSQL would cut it short without an error, and two long names could become one table.
 
-A name that is also a reserved word, such as `order`, fails at the server. The column names a `merge` writes are the exception: Rocky quotes them, in lower case.
+A name that is also a reserved word, such as `order`, fails at the server. The column names a `merge` writes are the exception: Rocky quotes them, in lower case. For a column stored in mixed case, such as `"Name"`, Rocky reads the target's columns and writes the stored spelling. The model must output the column in that same spelling.
 
 ## How each strategy runs
 
