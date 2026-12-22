@@ -67,6 +67,7 @@ fn project(root: &Path) {
     );
     // A reader of the model's target table, under another name (#3059).
     write_model(&models, "rv", "SELECT id FROM orders_v2", "rv", "");
+    write_model(&models, "rv_star", "SELECT * FROM orders_v2", "rv_star", "");
     write_model(
         &models,
         "star",
@@ -166,6 +167,20 @@ fn a_read_of_a_shadowed_source_is_typed_as_the_run_builds_it() {
         "a read of the model's target table is typed from the model"
     );
     assert_eq!(describe(&conn, "rv")[0].1, "VARCHAR");
+    let rv_star = ir
+        .models
+        .iter()
+        .find(|m| &*m.name == "rv_star")
+        .expect("rv_star is in the IR");
+    assert_eq!(
+        rv_star
+            .typed_columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.clone()))
+            .collect::<Vec<_>>(),
+        [("id", rocky_ir::RockyType::String)],
+        "a star over the model's target table expands the model"
+    );
     for reader in ["later_layer", "reader", "star"] {
         let built = describe(&conn, reader);
         let model = ir
@@ -371,19 +386,28 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
             let source_id = vec![column("id", RockyType::Int64)];
             let writer_id = vec![column("id", RockyType::Float64)];
             match (writer, source) {
-                (Writer::DefaultSchema, _) => assert_eq!(rc, writer_id, "{cell}"),
+                (Writer::DefaultSchema, _) => {
+                    assert_eq!(rc, writer_id, "{cell}");
+                    // The star expands `w`, the model the read is bound to.
+                    assert_eq!(
+                        rs,
+                        vec![
+                            column("id", RockyType::Float64),
+                            column("wcol", RockyType::String),
+                        ],
+                        "{cell}"
+                    );
+                }
                 (_, true) => {
                     assert_eq!(rc, source_id, "{cell}");
-                    if matches!(writer, Writer::None) {
-                        assert_eq!(
-                            rs,
-                            vec![
-                                column("id", RockyType::Int64),
-                                column("extra", RockyType::String),
-                            ],
-                            "{cell}"
-                        );
-                    }
+                    assert_eq!(
+                        rs,
+                        vec![
+                            column("id", RockyType::Int64),
+                            column("extra", RockyType::String),
+                        ],
+                        "{cell}"
+                    );
                 }
                 (_, false) => {
                     assert_eq!(rc, vec![column("id", RockyType::Unknown)], "{cell}");
