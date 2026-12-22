@@ -519,7 +519,7 @@ impl Check<'_, '_> {
                     WithRead::Cte(cte) => cte.clone(),
                     // The warehouse, or a setting Rocky cannot read, decides
                     // which one this reads: name neither.
-                    WithRead::Unsure => None,
+                    WithRead::SomeCte | WithRead::Unsure => None,
                     WithRead::NotACte => self.sources.columns(&parts),
                 };
                 Rel {

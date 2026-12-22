@@ -2081,6 +2081,42 @@ mod tests {
         );
     }
 
+    /// #3038: on Snowflake `orders` may be either of two `WITH` names. A star
+    /// over it inside a third `WITH` body is a lineage gap, and neither one's
+    /// column is claimed. DuckDB reads the newer name.
+    #[test]
+    fn a_with_body_star_over_some_with_name_is_a_lineage_gap() {
+        use crate::operand_check::{OperandDialect, TargetDialects};
+        for with in [
+            "\"Orders\" AS (SELECT b FROM raw.u), c AS (SELECT * FROM orders)",
+            "c AS (WITH \"Orders\" AS (SELECT b FROM raw.u) SELECT * FROM orders)",
+        ] {
+            let sql = format!("WITH orders AS (SELECT a FROM raw.t), {with} SELECT * FROM c");
+            let on = |dialect: OperandDialect| {
+                let project = Project::from_models_for_targets(
+                    vec![make_model("reader", &sql)],
+                    &std::collections::BTreeSet::new(),
+                    &TargetDialects::uniform(Some(dialect).into()),
+                )
+                .unwrap();
+                let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+                let schema = graph.model_schema("reader").unwrap();
+                let names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+                (names, schema.lineage_gaps.clone())
+            };
+            assert_eq!(
+                on(OperandDialect::Snowflake),
+                (Vec::new(), Some(vec![LineageGap::UnresolvedStar])),
+                "{sql}"
+            );
+            assert_eq!(
+                on(OperandDialect::DuckDb),
+                (vec!["b".to_string()], Some(Vec::new())),
+                "{sql}"
+            );
+        }
+    }
+
     /// A star does not take a model's columns when no DAG edge reaches it
     /// (#1631), and `source_schemas` answers instead.
     ///

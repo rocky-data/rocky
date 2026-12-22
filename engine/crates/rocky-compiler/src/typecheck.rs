@@ -2377,6 +2377,15 @@ fn check_time_interval_placeholders(
             }
         }
         (false, false) => {
+            let hint = unsure_read_spellings(&statements, rules).map_or_else(
+                String::new,
+                |(read, with)| {
+                    format!(
+                        ". `FROM {read}` may read the `WITH` name `{with}` or a table, depending \
+                     on the warehouse or a setting: spell the two alike"
+                    )
+                },
+            );
             diags.push(
                 Diagnostic::error(
                     E024,
@@ -2387,9 +2396,9 @@ fn check_time_interval_placeholders(
                      reads; a comment, a string literal, an unused CTE or the SELECT list \
                      does not count)",
                 )
-                .with_suggestion(
-                    "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL",
-                ),
+                .with_suggestion(format!(
+                    "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL{hint}"
+                )),
             );
         }
         (true, false) => {
@@ -2414,6 +2423,45 @@ fn check_time_interval_placeholders(
         }
     }
     diags
+}
+
+/// The first read, as written, that may be a table or a `WITH` name (#2696),
+/// with that `WITH` name. Names are not scoped here, so it is only a hint.
+fn unsure_read_spellings(statements: &[Statement], rules: NameRules) -> Option<(String, String)> {
+    struct Names {
+        withs: Vec<ast::Ident>,
+        reads: Vec<String>,
+    }
+    impl ast::Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &ast::Query) -> std::ops::ControlFlow<()> {
+            if let Some(with) = &query.with {
+                self.withs
+                    .extend(with.cte_tables.iter().map(|cte| cte.alias.name.clone()));
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &ast::ObjectName) -> std::ops::ControlFlow<()> {
+            self.reads.push(name.to_string());
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names {
+        withs: Vec::new(),
+        reads: Vec::new(),
+    };
+    for statement in statements {
+        let _ = ast::Visit::visit(statement, &mut names);
+    }
+    names.reads.iter().find_map(|read| {
+        names.withs.iter().find_map(|alias| {
+            let mut one = WithNames::new(rules);
+            one.insert(alias, ());
+            (one.get(read) == WithRead::Unsure).then(|| (read.clone(), alias.to_string()))
+        })
+    })
 }
 
 /// The lowercased names a [`W024`] window comparison may use for
@@ -2488,7 +2536,7 @@ fn time_column_names(
         /// positional links inside it, and the length of [`Self::ctes`] when
         /// it opened.
         open: Vec<(HashSet<usize>, usize)>,
-        /// The CTEs visible here, innermost last: lowercased name and the
+        /// The CTEs visible here, innermost last: name as written and the
         /// queries with positional links inside it. A CTE is listed only
         /// after its body, so a recursive reference adds nothing.
         ctes: WithNames<HashSet<usize>>,
@@ -2496,7 +2544,7 @@ fn time_column_names(
         /// operation above them has read each one with its own names, so
         /// the walk must not read it again as a query of its own.
         branch_queries: HashSet<*const ast::Query>,
-        /// The lowercased name of each CTE whose body is not visited yet.
+        /// The name of each CTE whose body is not visited yet, as written.
         cte_bodies: HashMap<*const ast::Query, ast::Ident>,
         /// The queries with positional links inside each `SELECT` that has
         /// any.
@@ -3269,7 +3317,7 @@ fn table_factor_window_bound(relation: &TableFactor, scope: &mut CteScope<'_>) -
             // (`Unsure`) is unbounded: fail closed.
             [ast::ObjectNamePart::Identifier(_)] => match scope.ctes.get(&name.to_string()) {
                 WithRead::Cte(bound) => *bound,
-                WithRead::NotACte | WithRead::Unsure => WindowBound::default(),
+                WithRead::NotACte | WithRead::SomeCte | WithRead::Unsure => WindowBound::default(),
             },
             _ => WindowBound::default(),
         },
@@ -14083,6 +14131,39 @@ mod tests {
         assert!(fires("\"Updates\"", "updates", snowflake_either));
     }
 
+    /// #3038: `E024` names the two spellings, as written, when a `FROM` name
+    /// may be a table or a `WITH` name, and only then.
+    #[test]
+    fn test_e024_names_the_spellings_of_an_unsure_read() {
+        use crate::operand_check::OperandDialect;
+        let suggestion = |with: &str, read: &str, warehouse: &str| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = format!(
+                "WITH {with} AS (SELECT order_date FROM upstream) SELECT order_date FROM {read}"
+            );
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            let dialect = OperandDialect::parse_dialect_of(warehouse);
+            check_time_interval_strategy(&model, &cols, dialect)
+                .into_iter()
+                .find(|d| &*d.code == "E024")
+                .and_then(|d| d.suggestion)
+                .expect("E024 with a suggestion")
+        };
+        let plain = "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL";
+        for (with, read) in [("\"Updates\"", "updates"), ("updates", "\"Updates\"")] {
+            assert_eq!(
+                suggestion(with, read, "snowflake"),
+                format!(
+                    "{plain}. `FROM {read}` may read the `WITH` name `{with}` or a table, \
+                     depending on the warehouse or a setting: spell the two alike"
+                )
+            );
+            // DuckDB ignores the case: the read is the `WITH` name.
+            assert_eq!(suggestion(with, read, "duckdb"), plain);
+        }
+        assert_eq!(suggestion("updates", "updates", "snowflake"), plain);
+    }
+
     /// #2233: placeholders that bound nothing must not satisfy E024. Each of
     /// these bodies copies every source row on every partition run.
     #[test]
@@ -14442,6 +14523,37 @@ mod tests {
               UNION ALL SELECT y FROM c WHERE y >= @start_date AND y < @end_date) s"
         );
         assert!(!w024_fires("order_date", &sql), "{sql}");
+    }
+
+    /// #3038: the rename walk follows a `FROM` name into a CTE only where the
+    /// warehouse reads it as that CTE. Every row here is filtered, so `E024`
+    /// passes on both, and only the links decide `W024`: `y` reaches
+    /// `order_date` only through the positional link inside the CTE `"u"`.
+    #[test]
+    fn test_w024_alone_follows_the_target_rules_for_with_links() {
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let x = "WHERE x >= @start_date AND x < @end_date";
+        let sql = format!(
+            "WITH \"u\" AS (SELECT x FROM b UNION ALL SELECT y FROM c) \
+             SELECT order_date FROM a WHERE y >= @start_date AND y < @end_date \
+             UNION ALL SELECT x FROM u {x}"
+        );
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let codes = |dialect: ParseDialect| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = sql.clone();
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            check_time_interval_strategy(&model, &cols, dialect)
+                .iter()
+                .map(|d| d.code.to_string())
+                .filter(|code| code == "W024" || code == "E024")
+                .collect::<Vec<_>>()
+        };
+        assert!(codes(ParseDialect::UNTARGETED).is_empty());
+        assert_eq!(codes(snowflake), ["W024"]);
     }
 
     /// #3038: a `FROM` name reaches a CTE's positional links only where the

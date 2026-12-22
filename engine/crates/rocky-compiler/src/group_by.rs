@@ -506,7 +506,7 @@ pub(crate) fn collect_bindings(
             } else {
                 match with_read {
                     WithRead::Cte(cte) => cte.clone(),
-                    WithRead::Unsure => None,
+                    WithRead::SomeCte | WithRead::Unsure => None,
                     WithRead::NotACte => relation_columns(&parts.join(".")).map(|columns| {
                         columns
                             .into_iter()
