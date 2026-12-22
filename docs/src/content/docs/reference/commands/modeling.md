@@ -529,6 +529,8 @@ A `merge` model with no `update_columns`, and an `incremental` model with a `uni
 
 A `snapshot` model lists the columns it inserts, on every dialect. It is skipped the same way, and the remedy is to name every column in the `SELECT`.
 
+One case can still give a short list. The compiler reads the columns of a `SELECT *` over a model from that model's SQL, not from its table. A `merge` model's table keeps a column after you remove it from the SQL. `rocky run` still copies that column into a model that reads it with `SELECT *`, and the offline list leaves it out. Name every column in the reading model's `SELECT` to fix which columns it returns.
+
 The offline SQL preview in `rocky plan` does the same, without the comment.
 
 A model whose SQL cannot be rendered offline is reported on stderr rather than silently dropped. So you never mistake the emitted set for the complete project. A Snowflake dynamic table is one: it needs a live compute-warehouse name.

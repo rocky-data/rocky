@@ -153,8 +153,8 @@ impl<'a> Relations<'a> {
             // A warehouse schema cache is keyed `<schema>.<table>`.
             let schema = &self.graph.default_schema.as_ref()?.schema;
             self.typed.get(&format!("{schema}.{read}")).or_else(|| {
-                let folded = rocky_core::physical_edges::fold_identifier(read);
-                self.typed.get(&format!("{schema}.{folded}"))
+                self.typed
+                    .get(&rocky_core::schema_cache::bare_read_cache_key(schema, read))
             })
         })
         .map(Vec::as_slice)

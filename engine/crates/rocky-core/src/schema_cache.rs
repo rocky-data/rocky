@@ -89,6 +89,15 @@ pub fn schema_cache_key(catalog: &str, schema: &str, table: &str) -> String {
     )
 }
 
+/// `<schema>.<read>`: the form [`schema_cache_key`] takes without its catalog,
+/// for a bare table name as a query spells it. It lower-cases as that key does
+/// (ASCII letters only), which is not what
+/// [`crate::physical_edges::fold_identifier`] does (#3183).
+pub fn bare_read_cache_key(schema: &str, read: &str) -> String {
+    let table = crate::physical_edges::unquote_identifier(read);
+    format!("{schema}.{}", table.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
