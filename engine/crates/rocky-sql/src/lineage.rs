@@ -623,6 +623,8 @@ pub struct LineageResult {
     /// table factors the extractor does not read. `crate::lineage_complete` is the
     /// only correct answer to "is this set exhaustive", and it stays exactly as
     /// strict — do not read a non-empty value here as completeness.
+    ///
+    /// Each name is kept as the query spells it: compare them case-folded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nested_sources: Vec<String>,
     /// Names read at any depth that are a table on some of the warehouses the
@@ -833,7 +835,7 @@ pub fn table_reads_with(sql: &str, dialect: ParseDialect) -> Result<TableReads, 
         .filter(|t| t.binding == TableBinding::Physical)
         .map(|t| t.name.to_lowercase())
         .filter(|n| n != "(subquery)")
-        .chain(result.nested_sources.iter().cloned())
+        .chain(result.nested_sources.iter().map(|n| n.to_lowercase()))
         .collect();
     names.sort();
     names.dedup();
@@ -1606,7 +1608,7 @@ impl NestedReads {
     /// Record the read of a relation spelled `name`.
     fn push(&mut self, name: &str, binding: TableBinding) {
         match binding {
-            TableBinding::Physical if name != "(subquery)" => self.tables.push(name.to_lowercase()),
+            TableBinding::Physical if name != "(subquery)" => self.tables.push(name.to_string()),
             TableBinding::Unsure => self.unsure.push(name.to_lowercase()),
             TableBinding::Physical | TableBinding::Cte => {}
         }

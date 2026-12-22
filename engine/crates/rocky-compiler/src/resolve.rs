@@ -615,8 +615,9 @@ fn extract_deps_from_lineage(
 
     // Reads that live inside a derived table or a `WITH` body (#1867) are
     // dependencies too, and derive edges exactly like a top-level read. They
-    // are already lower-cased and stripped of `WITH`-bound names by
-    // `extract_lineage`, so the CTE-shadowing rule (#1892) holds for them.
+    // keep their spelling, so an ephemeral model's exact name still binds, and
+    // are stripped of `WITH`-bound names by `extract_lineage`, so the
+    // CTE-shadowing rule (#1892) holds for them.
     let top_level = lineage_result.source_tables.iter().filter_map(|table_ref| {
         // A CTE is local to the query and names no object outside it, so a CTE
         // that happens to share a model's name must not derive an edge to it

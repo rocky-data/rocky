@@ -169,17 +169,6 @@ pub enum NamedRead {
     NotComputed,
 }
 
-/// Whether the read binding decides what a bare read spelled with model
-/// `name` reaches (#2674). Only for a name with no upper-case letter: lineage
-/// lowercases a nested read, so a mixed-case name's nested reads bind under
-/// another spelling, and an exact-name binding (such as an ephemeral model's)
-/// can be missed. A read of a mixed-case model name is typed as before #2674:
-/// from the model, and a star expands it when the reader depends on it.
-#[must_use]
-pub fn binding_decides(name: &str) -> bool {
-    !name.bytes().any(|b| b.is_ascii_uppercase())
-}
-
 impl ModelSchema {
     /// Whether [`Self::columns`] is provably the model's **entire** output
     /// schema, so that "column X is absent" is a fact rather than a gap in
@@ -219,9 +208,6 @@ impl ModelSchema {
     /// without rewriting a read, so the name alone never says.
     #[must_use]
     pub fn named_read(&self, name: &str) -> NamedRead {
-        if !binding_decides(name) {
-            return NamedRead::ThatModel;
-        }
         let Some(reads) = &self.reads else {
             return NamedRead::NotComputed;
         };
@@ -254,16 +240,14 @@ impl ModelSchema {
     }
 
     /// Whether some read of this model reaches the project model `model`
-    /// (#3059). `true` where the bindings do not decide: a mixed-case name
-    /// ([`binding_decides`]), or a schema built without bindings. A model
-    /// only listed in `depends_on` is not reached.
+    /// (#3059). `true` for a schema built without bindings. A model only
+    /// listed in `depends_on` is not reached.
     pub(crate) fn reads_model(&self, model: &str) -> bool {
-        !binding_decides(model)
-            || self.reads.as_ref().is_none_or(|reads| {
-                reads
-                    .values()
-                    .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
-            })
+        self.reads.as_ref().is_none_or(|reads| {
+            reads
+                .values()
+                .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
+        })
     }
 
     #[must_use]
@@ -448,9 +432,8 @@ impl SemanticGraph {
     /// binding, as the DAG does.
     ///
     /// Looked up by name, as before #2674, where the bindings do not decide:
-    /// a qualified read, a mixed-case model name ([`binding_decides`]), a read
-    /// the bindings do not list, or a schema built without them (a graph read
-    /// back from JSON).
+    /// a qualified read, a read the bindings do not list, or a schema built
+    /// without them (a graph read back from JSON).
     #[must_use]
     pub fn read_model(&self, reader: &str, read: &str) -> Option<&str> {
         let by_name = || {
@@ -458,7 +441,7 @@ impl SemanticGraph {
                 .get_key_value(read)
                 .map(|(name, _)| name.as_str())
         };
-        if read.contains('.') || (self.models.contains_key(read) && !binding_decides(read)) {
+        if read.contains('.') {
             return by_name();
         }
         let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
@@ -485,9 +468,6 @@ impl SemanticGraph {
     /// prompts) filter the reader's upstream models with this.
     #[must_use]
     pub fn may_read_model(&self, reader: &str, model: &str) -> bool {
-        if !binding_decides(model) {
-            return true;
-        }
         let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
             return true;
         };
@@ -933,10 +913,9 @@ pub fn build_semantic_graph(
                 (rocky_core::physical_edges::fold_identifier(name), target)
             });
         // Two spellings of one name fold to one key, and they reach one
-        // table. `bind` matches an ephemeral model's name exactly, and lineage
-        // lowercases a nested read, so a binding to a model wins over a
-        // spelling that missed it, one that reads as the model's own table
-        // included.
+        // table. `bind` matches an ephemeral model's name exactly, so a
+        // binding to a model wins over a spelling that missed it, one that
+        // reads as the model's own table included.
         for (key, target) in bound {
             match reads.entry(key) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -992,31 +971,17 @@ pub fn build_semantic_graph(
         // writes (see `NamedRead::OtherModel`), so a star over it stays
         // unexpanded: neither that model's columns nor the source's (#2674).
         let star_reads_other_model = |name: &str| {
-            binding_decides(name)
-                && model_names.contains(name)
+            model_names.contains(name)
                 && matches!(
                     reads.get(&rocky_core::physical_edges::fold_identifier(name)),
                     Some(ReadTarget::Model(m)) if m != name
                 )
         };
         // Whether this model's star over `name` reads the model of that name.
-        // For a mixed-case name, the rule before #2674: the reader depends on
-        // the model.
         let star_reads_model = |name: &str| {
-            if binding_decides(name) {
-                reads.get(&rocky_core::physical_edges::fold_identifier(name))
-                    == Some(&ReadTarget::Model(name.to_string()))
-            } else {
-                upstream_map
-                    .get(model_name.as_str())
-                    .is_some_and(|deps| deps.iter().any(|dep| dep == name))
-            }
+            reads.get(&rocky_core::physical_edges::fold_identifier(name))
+                == Some(&ReadTarget::Model(name.to_string()))
         };
-
-        // Whether `name` is a model's exact name that the binding does not
-        // decide. The type checker types it from that model, so a star must
-        // not take its names from the table the bare read reaches.
-        let typed_by_spelling = |name: &str| !binding_decides(name) && model_names.contains(name);
 
         // The model whose columns a star over `name` takes: the model of that
         // name when the read reaches it, else, when Rocky knows the default
@@ -1026,9 +991,6 @@ pub fn build_semantic_graph(
         let star_model = |name: &str| -> Option<String> {
             if star_reads_model(name) && models.contains_key(name) {
                 return Some(name.to_string());
-            }
-            if typed_by_spelling(name) {
-                return None;
             }
             let default = default_schema.as_ref()?;
             match reads.get(&fold_identifier(name))? {
@@ -1049,12 +1011,10 @@ pub fn build_semantic_graph(
             source_schemas.get(name).or_else(|| {
                 let schema = &default_schema.as_ref()?.schema;
                 let key = fold_identifier(name);
-                if typed_by_spelling(name)
-                    || !matches!(
-                        reads.get(&key),
-                        Some(ReadTarget::Table | ReadTarget::OwnTable)
-                    )
-                {
+                if !matches!(
+                    reads.get(&key),
+                    Some(ReadTarget::Table | ReadTarget::OwnTable)
+                ) {
                     return None;
                 }
                 source_schemas
@@ -1411,8 +1371,7 @@ pub fn build_semantic_graph(
                             break;
                         }
                         let via = through.for_relation(&source_names(inner_name));
-                        let inner_model = star_model(inner_name)
-                            .or_else(|| (!binding_decides(inner_name)).then(|| inner_name.clone()));
+                        let inner_model = star_model(inner_name);
                         if let Some(upstream_schema) =
                             inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
