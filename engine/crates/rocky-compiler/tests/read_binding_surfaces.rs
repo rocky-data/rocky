@@ -801,3 +801,124 @@ fn a_renamed_column_traces_to_the_column_at_its_position() {
         vec![("a", &RockyType::Int64), ("ts", &RockyType::Date)]
     );
 }
+
+/// Compile `up` and `reader`, with `raw.events` and `raw.other` known.
+fn compile_reader(up: &str, reader: &str, extra: &str) -> CompileResult {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", up, "");
+    write_model(dir.path(), "reader", "reader", reader, extra);
+    let columns = || {
+        vec![
+            column("id", RockyType::Int64),
+            column("ts", RockyType::Date),
+        ]
+    };
+    compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.events".to_string(), columns()),
+            ("raw.other".to_string(), columns()),
+        ]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile")
+}
+
+/// A `*` over two relations is not the `WITH` name's positions, also when
+/// only one of them is a table (#3197).
+#[test]
+fn a_star_over_a_join_with_a_derived_table_has_no_known_positions() {
+    for from in [
+        "(SELECT 1 AS v) CROSS JOIN i",
+        "(SELECT 1 AS v), i",
+        "i CROSS JOIN (SELECT 1 AS v)",
+    ] {
+        let sql = format!(
+            "WITH i(ts) AS (SELECT ts FROM up), x AS (SELECT * FROM {from}) \
+             SELECT * FROM x AS k(d)"
+        );
+        assert!(!column_list_model(&sql).1, "{sql}");
+    }
+}
+
+/// A watermark renamed by an alias column list is still a column passed
+/// straight through from one table (#3197).
+#[test]
+fn a_watermark_named_by_a_column_list_passes_through_a_join() {
+    let result = compile_reader(
+        "SELECT id, ts FROM raw.events",
+        "SELECT k.wm, o.id FROM raw.events AS k(key, wm) JOIN raw.other AS o ON o.id = k.key",
+        "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"wm\"\n",
+    );
+    let errors: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == "reader" && &*d.code == "E046")
+        .map(|d| &*d.message)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A listed name is never claimed non-null when the upstream's positions are
+/// not known: the column there may be another one (#3197).
+#[test]
+fn a_listed_name_over_unknown_positions_stays_nullable() {
+    let up = "SELECT x.*, e.id AS one FROM raw.unknown AS x CROSS JOIN raw.events AS e";
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "WITH x AS (SELECT * FROM up) SELECT k.a FROM x AS k(a)",
+        "SELECT k.a FROM (SELECT * FROM up) AS k(a)",
+    ] {
+        let result = compile_reader(up, reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert!(columns.iter().all(|c| c.nullable), "{reader}: {columns:?}");
+    }
+}
+
+/// Over a table of known positions a listed name keeps its non-null answer
+/// (#3197).
+#[test]
+fn a_listed_name_over_known_positions_keeps_its_nullability() {
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "SELECT k.a FROM raw.events AS k(a)",
+    ] {
+        let result = compile_reader("SELECT id, ts FROM raw.events", reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert_eq!(
+            (&columns[0].data_type, columns[0].nullable),
+            (&RockyType::Int64, false),
+            "{reader}"
+        );
+    }
+}
+
+/// A star over a model whose positions are not known keeps every listed and
+/// known name, and traces none (#3197).
+#[test]
+fn a_column_list_over_unknown_positions_traces_nothing() {
+    let result = compile_reader(
+        "SELECT *, 1 AS one FROM raw.unknown",
+        "SELECT * FROM up AS k(a)",
+        "",
+    );
+    let names: Vec<&str> = result
+        .semantic_graph
+        .model_schema("reader")
+        .expect("schema")
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "one"]);
+    assert!(
+        result
+            .semantic_graph
+            .edges
+            .iter()
+            .all(|edge| &*edge.target.model != "reader"),
+        "{:?}",
+        result.semantic_graph.edges
+    );
+}

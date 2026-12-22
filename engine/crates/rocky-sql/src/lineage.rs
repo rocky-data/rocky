@@ -1659,6 +1659,18 @@ fn star_positions(query: &SetExpr, result: &LineageResult, body: &CteBody) -> Op
         && options.opt_rename.is_none()
         && select.value_table_mode.is_none()
         && select.exclude.is_none();
+    // `FROM` must hold that name and nothing else. A derived table that reads
+    // no table adds no entry to `source_tables`, but its columns are in the
+    // star.
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    if !from.joins.is_empty()
+        || !matches!(from.relation, TableFactor::Table { args: None, .. })
+        || !select.lateral_views.is_empty()
+    {
+        return None;
+    }
     let [only] = result.source_tables.as_slice() else {
         return None;
     };
