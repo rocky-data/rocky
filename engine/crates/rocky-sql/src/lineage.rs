@@ -1136,8 +1136,9 @@ impl CteBody {
     /// `None` when the list must be ignored, so the body's own names stay
     /// (#3197): the positions are not known (see [`positions`]), the list is
     /// longer than the output, or the body has no known column. In the last
-    /// case the names would be new columns, not renamed ones, and a `merge`
-    /// that joins an undescribed table would update only those.
+    /// case the names would be new columns, not renamed ones. Next to an
+    /// undescribed table, a `MERGE` written without a warehouse, as
+    /// `rocky emit-sql` does, would then update only those (#3192).
     fn renamed(&self, list: &[TableAliasColumnDef]) -> Option<CteBody> {
         let slots = self.slots.as_ref()?;
         if list.is_empty() || list.len() > slots.len() || self.columns.is_empty() {
@@ -2117,8 +2118,9 @@ fn extract_table_factor(
             // A `WITH` name is no table, so it is left out and its columns
             // stay unknown (#3187). Listing them would not be safe: next to an
             // undescribed table they are only a part of the model's columns,
-            // and a `merge` would update only that part. When a table of that
-            // name is read too, the name stays: it names that table.
+            // and a `MERGE` from `rocky emit-sql` would update only that part
+            // (#3192). When a table of that name is read too, the name stays:
+            // it names that table.
             let (with_names, sources): (Vec<_>, Vec<_>) = inner
                 .iter()
                 .filter(|_| derived_columns.is_none())

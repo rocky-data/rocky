@@ -467,8 +467,8 @@ fn a_column_list_over_a_star_loses_no_column() {
 }
 
 /// A star in a derived table claims no column of a `WITH` name (#3187). The
-/// known columns can be only a part of the model's, and a `merge` would then
-/// update only those.
+/// known columns can be only a part of the model's, and a `MERGE` from
+/// `rocky emit-sql` would then update only those (#3192).
 #[test]
 fn a_derived_star_over_a_with_name_claims_no_column() {
     for sql in [
