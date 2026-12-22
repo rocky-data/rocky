@@ -1753,9 +1753,27 @@ fn extract_set_expr_lineage(
                 nested.push(&t.name, t.binding);
             }
             let alias_map = early_alias_map(&source_tables);
-            let (columns, has_star, unresolved_projections) =
+            let (mut columns, has_star, unresolved_projections) =
                 extract_select_columns(&select.projection, &alias_map, &source_tables);
-            let row_selection = extract_row_selection(select, &alias_map, &source_tables);
+            let mut row_selection = extract_row_selection(select, &alias_map, &source_tables);
+            // `t1 AS "O" JOIN t2 AS o`: a column qualifier has lost its
+            // quotes, so it cannot say which of the two it names (#3183).
+            let shared = names_differing_only_in_case(&source_tables);
+            let is_shared = |table: &Option<String>| {
+                table
+                    .as_ref()
+                    .is_some_and(|t| shared.contains(&t.to_lowercase()))
+            };
+            for column in &mut columns {
+                if is_shared(&column.source_table) {
+                    column.source_table = None;
+                }
+            }
+            for edge in &mut row_selection {
+                if is_shared(&edge.source_table) {
+                    edge.source_table = None;
+                }
+            }
 
             let mut result = LineageResult {
                 source_tables,
@@ -2006,6 +2024,32 @@ fn extract_table_factor(
         }
         _ => {}
     }
+}
+
+/// The lower-cased names that two relations of one `FROM` go by, at least one
+/// of them an alias. Lower-casing is how a column qualifier is read, so such a
+/// qualifier names no one relation.
+fn names_differing_only_in_case(tables: &[TableReference]) -> HashSet<String> {
+    let exposed: Vec<(String, bool)> = tables
+        .iter()
+        .filter_map(|t| match &t.alias {
+            Some(alias) => Some((alias.to_lowercase(), true)),
+            None => {
+                let last = t.name.rsplit('.').next()?;
+                Some((crate::with_names::unquoted(last)?.to_lowercase(), false))
+            }
+        })
+        .collect();
+    let mut shared = HashSet::new();
+    for (i, (name, aliased)) in exposed.iter().enumerate() {
+        if exposed[i + 1..]
+            .iter()
+            .any(|(other, other_aliased)| other == name && (*aliased || *other_aliased))
+        {
+            shared.insert(name.clone());
+        }
+    }
+    shared
 }
 
 /// The map a column qualifier goes through while one `SELECT`'s columns are
@@ -4933,5 +4977,29 @@ mod tests {
                 .collect();
             assert_eq!(origins, [(Some("u"), "n")], "{:?}", r.columns);
         }
+    }
+
+    /// #3183: two aliases that differ only in case are not one name. A column
+    /// qualifier has lost its quotes, so its source is unknown, not guessed.
+    #[test]
+    fn aliases_differing_only_in_case_give_no_source_table() {
+        let sql = "SELECT \"O\".id AS a, o.id AS b FROM t1 AS \"O\" JOIN t2 AS o ON TRUE \
+                   WHERE o.x = 1";
+        let result = extract_lineage(sql).expect(sql);
+        assert!(result.columns.iter().all(|c| c.source_table.is_none()));
+        assert!(
+            result
+                .row_selection
+                .iter()
+                .all(|r| r.source_table.is_none())
+        );
+        assert!(
+            result
+                .lineage_gaps
+                .is_some_and(|gaps| gaps.contains(&LineageGap::UnattributedColumn))
+        );
+
+        let other = extract_lineage("SELECT a.id FROM t1 AS a JOIN t2 AS o ON TRUE").expect("sql");
+        assert_eq!(other.columns[0].source_table.as_deref(), Some("t1"));
     }
 }

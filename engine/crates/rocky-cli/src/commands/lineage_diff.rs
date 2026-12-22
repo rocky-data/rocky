@@ -224,7 +224,7 @@ fn unattributed_mention(
         Ok(l) => l,
         Err(e) => return Some(format!("lineage could not parse the HEAD SQL ({e})")),
     };
-    let names_upstream = |name: &str| name.eq_ignore_ascii_case(upstream);
+    let names_upstream = |name: &str| name.to_lowercase() == upstream.to_lowercase();
     let top_level_reads = lineage.source_tables.iter().any(|t| {
         t.binding == rocky_sql::lineage::TableBinding::Physical && names_upstream(&t.name)
     });
@@ -310,7 +310,7 @@ fn reads_upstream_unsure(head: &CompileResult, model: &str, sql: &str, upstream:
     rocky_sql::lineage::extract_lineage_with(sql, dialect).is_ok_and(|l| {
         l.unsure_sources
             .iter()
-            .any(|n| rocky_core::physical_edges::fold_identifier(n).eq_ignore_ascii_case(upstream))
+            .any(|n| rocky_core::physical_edges::fold_identifier(n) == upstream.to_lowercase())
     })
 }
 
