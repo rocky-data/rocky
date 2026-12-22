@@ -268,6 +268,12 @@ pub enum UnboundReason {
 /// (#3183).
 #[must_use]
 pub fn fold_identifier(s: &str) -> String {
+    unquote_identifier(s).to_lowercase()
+}
+
+/// One part of a name without its quotes, in the case it is written in.
+#[must_use]
+pub fn unquote_identifier(s: &str) -> String {
     let s = s.trim();
     // One quoted name: `[orders]`, or `"a""b"` with its own quote doubled.
     let quoted = ['"', '`', '['].into_iter().find_map(|open| {
@@ -276,10 +282,10 @@ pub fn fold_identifier(s: &str) -> String {
         Some(inner.replace(&format!("{close}{close}"), &close.to_string()))
     });
     match quoted {
-        Some(name) => name.to_lowercase(),
+        Some(name) => name,
         // A part split out of a longer quoted name (BigQuery's
         // `` `proj.ds.table` ``) keeps only one of its quotes.
-        None => s.trim_matches('"').trim_matches('`').to_lowercase(),
+        None => s.trim_matches('"').trim_matches('`').to_string(),
     }
 }
 

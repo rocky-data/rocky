@@ -177,7 +177,7 @@ pub enum NamedRead {
 /// from the model, and a star expands it when the reader depends on it.
 #[must_use]
 pub fn binding_decides(name: &str) -> bool {
-    !name.bytes().any(|b| b.is_ascii_uppercase())
+    name == name.to_lowercase()
 }
 
 impl ModelSchema {
@@ -860,10 +860,8 @@ pub fn build_semantic_graph(
         default_schema.as_ref().is_some_and(|d| {
             !d.writers.contains(bound)
                 && (source_schemas.contains_key(read)
-                    || source_schemas.contains_key(&format!(
-                        "{}.{}",
-                        d.schema,
-                        fold_identifier(read)
+                    || source_schemas.contains_key(&rocky_core::schema_cache::bare_read_cache_key(
+                        &d.schema, read,
                     )))
         })
     };
@@ -1634,6 +1632,34 @@ mod tests {
         assert_eq!(joined("silver", Some("silver.counter")), own);
         assert_eq!(joined("silver", None), own);
         assert_eq!(joined("main", Some("main.counter")), own);
+    }
+
+    /// #3183: the source table is found under the key the schema cache writes,
+    /// which lower-cases ASCII letters only.
+    #[test]
+    fn an_own_table_read_outside_ascii_finds_the_cached_source() {
+        let mut models = vec![make_model("menu", "SELECT n + 1 AS n FROM \"CAF\u{c9}\"")];
+        models[0].config.target.schema = "silver".to_string();
+        models[0].config.target.table = "CAF\u{c9}".to_string();
+        let mut project = Project::from_models(models).unwrap();
+        project.target_dialects.set_default_schema("main");
+        let key = rocky_core::schema_cache::schema_cache_key("c", "main", "CAF\u{c9}");
+        let sources = HashMap::from([(key["c.".len()..].to_string(), Vec::new())]);
+        let read = |sources: &HashMap<String, Vec<ColumnInfo>>| {
+            let graph = build_semantic_graph(&project, sources).unwrap();
+            graph.models["menu"].reads.clone().unwrap()["caf\u{e9}"].clone()
+        };
+        assert_eq!(read(&sources), ReadTarget::Table);
+        assert_eq!(read(&HashMap::new()), ReadTarget::OwnTable);
+    }
+
+    /// A nested read is lower-cased on every letter, so a name with any
+    /// upper-case letter is not decided by its binding.
+    #[test]
+    fn binding_decides_only_for_a_name_with_no_upper_case_letter() {
+        assert!(binding_decides("caf\u{e9}"));
+        assert!(!binding_decides("caf\u{c9}"));
+        assert!(!binding_decides("Cafe"));
     }
 
     /// #3061: two spellings of one name fold to one binding. The one that

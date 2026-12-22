@@ -279,6 +279,35 @@ fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
     );
 }
 
+/// #3183: the schema cache lower-cases ASCII letters only, so a bare read of a
+/// table outside ASCII is looked up that way too.
+#[test]
+fn a_bare_read_outside_ascii_is_typed_from_the_default_schema_cache() {
+    let key = rocky_core::schema_cache::schema_cache_key("c", "main", "CAF\u{c9}");
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "menu",
+        "menu",
+        "SELECT status FROM \"CAF\u{c9}\"",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            key.strip_prefix("c.").unwrap().to_string(),
+            vec![column("status", RockyType::String)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    assert_eq!(
+        result.type_check.typed_models["menu"][0].data_type,
+        RockyType::String
+    );
+}
+
 /// DuckDB, reading bare names from `default_schema` when one is given.
 fn duckdb(default_schema: Option<&str>) -> TargetDialects {
     let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
