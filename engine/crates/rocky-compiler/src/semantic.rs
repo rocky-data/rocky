@@ -957,9 +957,9 @@ pub fn build_semantic_graph(
         // A qualified read of an upstream model's target table binds to that
         // model, as the type checker types it (`qualified_upstream_model`).
         // Listed so `may_read_model` keeps the model among what the reader
-        // reads (#2695). No lookup by a read's spelling sees these keys: a
-        // bare name has no dot, and `read_model` resolves a dotted read by
-        // name.
+        // reads (#2695). Under these dotted keys a bare name finds nothing and
+        // `read_model` resolves by name; only the star expansion below looks
+        // one up (#3059).
         let qualified = lineage_result
             .source_tables
             .iter()
@@ -1011,6 +1011,56 @@ pub fn build_semantic_graph(
                     .get(model_name.as_str())
                     .is_some_and(|deps| deps.iter().any(|dep| dep == name))
             }
+        };
+
+        // Whether `name` is a model's exact name that the binding does not
+        // decide. The type checker types it from that model, so a star must
+        // not take its names from the table the bare read reaches.
+        let typed_by_spelling = |name: &str| !binding_decides(name) && model_names.contains(name);
+
+        // The model whose columns a star over `name` takes: the model of that
+        // name when the read reaches it, else, when Rocky knows the default
+        // schema, the model the bare read is bound to if it writes that
+        // schema. Same answer as the type checker (`named_read`, then
+        // `bound_in_default_schema`) (#3059).
+        let star_model = |name: &str| -> Option<String> {
+            if star_reads_model(name) && models.contains_key(name) {
+                return Some(name.to_string());
+            }
+            if typed_by_spelling(name) {
+                return None;
+            }
+            let default = default_schema.as_ref()?;
+            match reads.get(&fold_identifier(name))? {
+                ReadTarget::Model(m) if default.writers.contains(m) && models.contains_key(m) => {
+                    Some(m.clone())
+                }
+                _ => None,
+            }
+        };
+        // The known columns of the source table a star over `name` reads. A
+        // warehouse schema cache is keyed `<schema>.<table>`, so a read listed
+        // as a table is also looked up in the default schema, as the type
+        // checker does (#3059).
+        let star_source = |name: &str| -> Option<&Vec<ColumnInfo>> {
+            if star_reads_other_model(name) {
+                return None;
+            }
+            source_schemas.get(name).or_else(|| {
+                let schema = &default_schema.as_ref()?.schema;
+                let key = fold_identifier(name);
+                if typed_by_spelling(name)
+                    || !matches!(
+                        reads.get(&key),
+                        Some(ReadTarget::Table | ReadTarget::OwnTable)
+                    )
+                {
+                    return None;
+                }
+                source_schemas
+                    .get(&format!("{schema}.{name}"))
+                    .or_else(|| source_schemas.get(&format!("{schema}.{key}")))
+            })
         };
 
         // Build table alias → resolved name map for this model's SQL
@@ -1184,20 +1234,16 @@ pub fn build_semantic_graph(
                     for inner_name in &table_ref.derived_sources {
                         // Same rule as a direct star: a model's columns only
                         // when the read reaches that model (#1631, #2674).
-                        let reader_depends_on_it = star_reads_model(inner_name);
-                        let inner_columns: Vec<&str> = if let Some(upstream_schema) = models
-                            .get(inner_name.as_str())
-                            .filter(|_| reader_depends_on_it)
+                        let inner_model = star_model(inner_name);
+                        let inner_columns: Vec<&str> = if let Some(upstream_schema) =
+                            inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
                             upstream_schema
                                 .columns
                                 .iter()
                                 .map(|c| c.name.as_str())
                                 .collect()
-                        } else if let Some(source_cols) = source_schemas
-                            .get(inner_name.as_str())
-                            .filter(|_| !star_reads_other_model(inner_name))
-                        {
+                        } else if let Some(source_cols) = star_source(inner_name) {
                             source_cols.iter().map(|c| c.name.as_str()).collect()
                         } else {
                             star_unresolved = true;
@@ -1263,36 +1309,34 @@ pub fn build_semantic_graph(
                 // `orders_v2`, still reads a table called `orders`. The
                 // star takes the model's columns only when the read binds to
                 // it.
-                let reader_depends_on_it = star_reads_model(table_name);
-                if let Some(upstream_schema) = models
-                    .get(table_name.as_str())
-                    .filter(|_| reader_depends_on_it)
+                let bound = star_model(table_name);
+                if let Some((bound, upstream_schema)) =
+                    bound.as_deref().and_then(|m| Some((m, models.get(m)?)))
                 {
                     let is_snapshot = model_by_name
-                        .get(table_name.as_str())
+                        .get(bound)
                         .is_some_and(|m| m.config.strategy.snapshot_lowered().is_some());
                     // The upstream's names must be fixed by its own SQL too: a
                     // complete schema can still hide columns a set operation
                     // or an expanding function adds (`UNION BY NAME`,
                     // `unnest`), and the star would pass them on.
-                    let names_fixed = model_by_name.get(table_name.as_str()).is_some_and(|m| {
+                    let names_fixed = model_by_name.get(bound).is_some_and(|m| {
                         crate::typecheck::has_provably_fixed_output_names(
                             &m.sql,
                             upstream_schema.star_columns_complete,
-                            project.target_dialects.parse_dialect(table_name),
+                            project.target_dialects.parse_dialect(bound),
                         )
                     });
                     // A dependency can be declared while the bare read reaches
                     // another table of that name: the star then expands that
                     // table, not this model. Same rule as E039's bare binding.
-                    let bare_read_reaches_it =
-                        model_by_name.get(table_name.as_str()).is_some_and(|m| {
-                            matches!(
-                                m.config.strategy,
-                                rocky_core::models::StrategyConfig::Ephemeral
-                            ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
-                                == rocky_core::physical_edges::fold_identifier(table_name)
-                        });
+                    let bare_read_reaches_it = model_by_name.get(bound).is_some_and(|m| {
+                        matches!(
+                            m.config.strategy,
+                            rocky_core::models::StrategyConfig::Ephemeral
+                        ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
+                            == rocky_core::physical_edges::fold_identifier(table_name)
+                    });
                     if !upstream_schema.schema_is_complete()
                         || is_snapshot
                         || !names_fixed
@@ -1367,10 +1411,10 @@ pub fn build_semantic_graph(
                             break;
                         }
                         let via = through.for_relation(&source_names(inner_name));
+                        let inner_model = star_model(inner_name)
+                            .or_else(|| (!binding_decides(inner_name)).then(|| inner_name.clone()));
                         if let Some(upstream_schema) =
-                            models.get(inner_name.as_str()).filter(|_| {
-                                !binding_decides(inner_name) || star_reads_model(inner_name)
-                            })
+                            inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
                             for col in &upstream_schema.columns {
                                 if via.column(&col.name) == StarColumn::Excluded {
@@ -1382,10 +1426,7 @@ pub fn build_semantic_graph(
                                     });
                                 }
                             }
-                        } else if let Some(source_cols) = source_schemas
-                            .get(inner_name.as_str())
-                            .filter(|_| !star_reads_other_model(inner_name))
-                        {
+                        } else if let Some(source_cols) = star_source(inner_name) {
                             for col in source_cols {
                                 if via.column(&col.name) == StarColumn::Excluded {
                                     continue;
@@ -1398,10 +1439,7 @@ pub fn build_semantic_graph(
                             }
                         }
                     }
-                } else if let Some(source_cols) = source_schemas
-                    .get(table_name.as_str())
-                    .filter(|_| !star_reads_other_model(table_name))
-                {
+                } else if let Some(source_cols) = star_source(table_name) {
                     // A source schema lists what Rocky was told, which may be
                     // fewer columns than the table has.
                     star_complete = false;
