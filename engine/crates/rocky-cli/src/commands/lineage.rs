@@ -16,14 +16,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Convert a borrowed `LineageEdge` into a serializable record. The source
 /// names what the read reaches (#2695): the model it binds to, else the
-/// table as spelled.
+/// table as spelled. `None` for a read of a table spelled like a model: the
+/// record would join that model, so the edge is left out (#3061).
 fn to_edge_record(
     graph: &rocky_compiler::semantic::SemanticGraph,
     edge: &rocky_compiler::semantic::LineageEdge,
-) -> LineageEdgeRecord {
-    LineageEdgeRecord {
+) -> Option<LineageEdgeRecord> {
+    let source = graph.joinable_source_name(&edge.target.model, &edge.source.model)?;
+    Some(LineageEdgeRecord {
         source: LineageQualifiedColumn {
-            model: graph.edge_source_name(edge).to_string(),
+            model: source.to_string(),
             column: edge.source.column.to_string(),
         },
         target: LineageQualifiedColumn {
@@ -31,7 +33,7 @@ fn to_edge_record(
             column: edge.target.column.to_string(),
         },
         transform: edge.transform.to_string(),
-    }
+    })
 }
 
 /// Row-selection edges relevant to a column trace.
@@ -40,11 +42,15 @@ fn to_edge_record(
 /// through, the edges that select that column's model rows. Downstream: the
 /// edges sourced from the focal column or any column derived from it. Sorted
 /// and deduplicated so the output is deterministic.
+///
+/// `joins_by_name` is true for JSON: a source table spelled like a model is
+/// left out (#3061). Text a person reads keeps it as written.
 pub(crate) fn row_selection_for_trace(
     graph: &rocky_compiler::semantic::SemanticGraph,
     model_name: &str,
     column: &str,
     downstream: bool,
+    joins_by_name: bool,
 ) -> Vec<RowSelectionEdgeRecord> {
     let mut points: Vec<(String, String)> = vec![(model_name.to_string(), column.to_string())];
     if downstream {
@@ -71,14 +77,19 @@ pub(crate) fn row_selection_for_trace(
             graph.row_selection_into(model, col)
         };
         for edge in edges {
+            let reader = &edge.target_model;
+            let read = &edge.source.model;
+            let source = if joins_by_name {
+                graph.joinable_source_name(reader, read)
+            } else {
+                Some(graph.read_model(reader, read).unwrap_or(read))
+            };
+            let Some(source) = source else { continue };
             seen.insert((
                 edge.target_model.to_string(),
                 edge.target_column.as_deref().map(str::to_string),
                 edge.kind.to_string(),
-                graph
-                    .read_model(&edge.target_model, &edge.source.model)
-                    .unwrap_or(&edge.source.model)
-                    .to_string(),
+                source.to_string(),
                 edge.source.column.to_string(),
             ));
         }
@@ -290,13 +301,13 @@ pub fn run_lineage(
                 .collect()
         };
 
-        for edge in &edges {
+        for edge in edges
+            .iter()
+            .filter_map(|e| to_edge_record(&result.semantic_graph, e))
+        {
             println!(
                 "  \"{}.{}\" -> \"{}.{}\";",
-                result.semantic_graph.edge_source_name(edge),
-                edge.source.column,
-                edge.target.model,
-                edge.target.column
+                edge.source.model, edge.source.column, edge.target.model, edge.target.column
             );
         }
         println!("}}");
@@ -357,6 +368,7 @@ pub fn run_lineage(
                 model_name,
                 col,
                 downstream,
+                false,
             ));
             print_incomplete_lineage(&column_view_models(&result.semantic_graph, model_name));
         } else {
@@ -419,7 +431,7 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
         .filter(|e| {
             &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
         })
-        .map(|e| to_edge_record(&result.semantic_graph, e))
+        .filter_map(|e| to_edge_record(&result.semantic_graph, e))
         .collect();
     // Look up typed columns for this model from the typecheck pass so each
     // `LineageColumnDef` can carry its inferred `data_type`. The typed schema
@@ -451,16 +463,10 @@ pub fn lineage_output(result: &compile::CompileResult, model_name: &str) -> Resu
     if seen_nodes.insert(model_name.to_string()) {
         node_ids.push(model_name.to_string());
     }
-    for edge in result.semantic_graph.edges.iter().filter(|e| {
-        &*e.target.model == model_name || result.semantic_graph.edge_source_is(e, model_name)
-    }) {
-        for endpoint in [
-            result.semantic_graph.edge_source_name(edge),
-            &edge.target.model,
-        ] {
-            let name = endpoint.to_string();
+    for edge in &edges {
+        for name in [&edge.source.model, &edge.target.model] {
             if seen_nodes.insert(name.clone()) {
-                node_ids.push(name);
+                node_ids.push(name.clone());
             }
         }
     }
@@ -576,7 +582,7 @@ pub fn column_lineage_output(
     };
     let trace: Vec<LineageEdgeRecord> = trace_edges
         .iter()
-        .map(|e| to_edge_record(&result.semantic_graph, e))
+        .filter_map(|e| to_edge_record(&result.semantic_graph, e))
         .collect();
 
     // Author-time downstream-impact preview: every column that transitively
@@ -614,6 +620,7 @@ pub fn column_lineage_output(
             model_name,
             column,
             downstream,
+            true,
         ),
         incomplete_lineage: Some(column_view_models(&result.semantic_graph, model_name)),
     })
@@ -1060,6 +1067,69 @@ mod tests {
                 .any(|e| e.source.model == "orders" && e.target.model == "model_reader"),
             "{:?}",
             view.edges
+        );
+    }
+
+    /// #3061: a source table spelled like a model has no edge in the model
+    /// view, the column trace or its row selection; the read of model
+    /// `orders` keeps its edge.
+    #[test]
+    fn a_table_spelled_like_a_model_has_no_lineage_edge() {
+        use super::super::shadowed_table_fixture::{fixture, pairs};
+
+        let fx = fixture();
+        let result = compile_chain(&fx.models);
+
+        let view = lineage_output(&result, "src_reader").unwrap();
+        assert!(view.edges.is_empty(), "{:?}", view.edges);
+        let nodes: Vec<&str> = view.nodes.iter().map(|n| n.model.as_str()).collect();
+        assert_eq!(nodes, ["src_reader"]);
+
+        let trace = column_lineage_output(&result, "src_reader", "id", false).unwrap();
+        assert!(trace.trace.is_empty(), "{:?}", trace.trace);
+        assert!(
+            trace
+                .row_selection
+                .iter()
+                .all(|r| r.source.model != "orders"),
+            "{:?}",
+            trace.row_selection
+        );
+        // Text a person reads keeps the read as written.
+        let text =
+            row_selection_for_trace(&result.semantic_graph, "src_reader", "id", false, false);
+        assert!(text.iter().any(|r| r.source.model == "orders"), "{text:?}");
+
+        // A model reading the table it writes keeps the edge onto itself.
+        let own = column_lineage_output(&result, "counter", "n", false).unwrap();
+        assert_eq!(
+            pairs(
+                own.trace
+                    .iter()
+                    .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
+            ),
+            [("counter".to_string(), "counter".to_string())]
+        );
+        assert!(
+            own.row_selection
+                .iter()
+                .any(|r| r.source.model == "counter"),
+            "{:?}",
+            own.row_selection
+        );
+
+        let view = lineage_output(&result, "orders").unwrap();
+        assert_eq!(
+            pairs(
+                view.edges
+                    .iter()
+                    .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
+            ),
+            // `counter` is not connected to `orders`.
+            super::super::shadowed_table_fixture::expected()
+                .into_iter()
+                .filter(|(source, _)| source != "counter")
+                .collect::<Vec<_>>()
         );
     }
 }

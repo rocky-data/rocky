@@ -249,6 +249,36 @@ fn a_self_read_is_typed_from_the_schema_cache_in_every_check() {
     assert!(run(Some("staging.orders"), Some("main")).is_empty());
 }
 
+/// A model that reads its target table, spelled unlike the model, gets the
+/// type the `<default schema>.<table>` cache entry gives (#3059). The read is
+/// listed as the model's own table (#3061), which is still a table no model is
+/// bound to.
+#[test]
+fn a_read_of_the_own_target_table_is_typed_from_the_default_schema_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "orders",
+        "orders_v2",
+        "SELECT status FROM orders_v2",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.orders_v2".to_string(),
+            vec![column("status", RockyType::String)],
+        )]),
+        target_dialects: duckdb(Some("main")),
+        ..Default::default()
+    })
+    .expect("compile");
+    assert_eq!(
+        result.type_check.typed_models["orders"][0].data_type,
+        RockyType::String
+    );
+}
+
 /// DuckDB, reading bare names from `default_schema` when one is given.
 fn duckdb(default_schema: Option<&str>) -> TargetDialects {
     let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());

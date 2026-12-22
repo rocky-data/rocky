@@ -362,14 +362,15 @@ fn build_catalog_output(
     let mut orphan_columns: usize = 0;
 
     // Track all (model, column) pairs that have a producing edge for
-    // orphan detection.
-    let mut produced: HashSet<(String, String)> = HashSet::new();
-    for edge in &result.semantic_graph.edges {
-        produced.insert((
-            edge.target.model.to_string(),
-            edge.target.column.to_string(),
-        ));
-    }
+    // orphan detection. An edge the output leaves out (#3061) produces
+    // nothing a reader of the catalog can see.
+    let produced: HashSet<(String, String)> = result
+        .semantic_graph
+        .edges
+        .iter()
+        .filter_map(|edge| edge_to_catalog_edge(&result.semantic_graph, edge))
+        .map(|edge| (edge.target_model, edge.target_column))
+        .collect();
 
     for (name, schema) in &result.semantic_graph.models {
         let kind = if model_names.contains(name) {
@@ -452,7 +453,7 @@ fn build_catalog_output(
         .semantic_graph
         .edges
         .iter()
-        .map(|e| edge_to_catalog_edge(&result.semantic_graph, e))
+        .filter_map(|e| edge_to_catalog_edge(&result.semantic_graph, e))
         .collect();
     edges.sort_by(|a, b| {
         a.source_model
@@ -654,10 +655,12 @@ pub(crate) fn filter_to_catalog_scope(output: &mut CatalogOutput, tables: &[Stri
 /// surfacing partially-recovered constructs.
 ///
 /// The source names what the read reaches (#2695): the model it binds to,
-/// else the table as spelled.
-fn edge_to_catalog_edge(graph: &SemanticGraph, edge: &LineageEdge) -> CatalogEdge {
-    CatalogEdge {
-        source_model: graph.edge_source_name(edge).to_string(),
+/// else the table as spelled. `None` for a table spelled like a model: the
+/// edge is left out (#3061).
+fn edge_to_catalog_edge(graph: &SemanticGraph, edge: &LineageEdge) -> Option<CatalogEdge> {
+    let source = graph.joinable_source_name(&edge.target.model, &edge.source.model)?;
+    Some(CatalogEdge {
+        source_model: source.to_string(),
         source_column: edge.source.column.to_string(),
         target_model: edge.target.model.to_string(),
         target_column: edge.target.column.to_string(),
@@ -668,7 +671,7 @@ fn edge_to_catalog_edge(graph: &SemanticGraph, edge: &LineageEdge) -> CatalogEdg
         // flag lives on the target model). Re-grade in the assembler
         // once we cross-reference targets.
         confidence: EdgeConfidence::High,
-    }
+    })
 }
 
 /// Re-grade edges whose target model uses `SELECT *` to `Medium`.
@@ -925,6 +928,28 @@ fn asset_kind_label(k: &AssetKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3061.
+    #[test]
+    fn catalog_leaves_out_the_edge_of_a_table_spelled_like_a_model() -> Result<()> {
+        use super::super::shadowed_table_fixture::*;
+
+        let fx = fixture();
+        let output = compute_catalog_output(&fx.config, &fx.state, &fx.models, None)?;
+        assert_eq!(
+            pairs(
+                output
+                    .edges
+                    .iter()
+                    .map(|e| (e.source_model.as_str(), e.target_model.as_str()))
+            ),
+            expected()
+        );
+        assert_eq!(output.stats.edge_count, output.edges.len());
+        // `src_reader.id`: its only edge is left out, so it has no link.
+        assert_eq!(output.stats.orphan_columns, 1);
+        Ok(())
+    }
 
     /// Smoke-test the catalog assembler against the playground POC,
     /// which ships in the repo and needs no warehouse credentials.

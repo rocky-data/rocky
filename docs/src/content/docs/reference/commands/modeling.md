@@ -271,6 +271,8 @@ When a model uses one of the constructs above, its lineage is missing edges, and
 
 `gaps` names each construct: `natural_join`, `group_by_all`, `set_operation`, `cte_body_row_selection`, `derived_table_row_selection`, `subquery_expression`, `nested_named_window`, `unmodelled_relation` (`PIVOT`, `UNNEST`, a table function, `VALUES`), `unattributed_column` (an unqualified column in a multi-table query), `unresolved_projection`, and `unresolved_star` (a `SELECT *` over a relation with unknown columns). An empty list (`[]`) means no model in scope has a known gap. A missing field, or `gaps: null`, means Rocky did not compute it: treat that as possibly incomplete, never as complete.
 
+The list does not cover an edge that is left out on purpose. When a read is spelled like a model but does not bind to it, Rocky takes it to reach a table of that name, so JSON and DOT output draw no edge for it. That adds nothing to `incomplete_lineage`, and a column that only such a read feeds has an empty trace. A model that reads the table it writes, under its own name, keeps its edge. The exception needs a project whose models all run on one DuckDB adapter with no `attach`. When the model writes a schema other than `main` and the schema cache holds a `main` table of that name, the read reaches that table, so its edge is left out. A model name with an upper-case letter is still matched by spelling: a table read spelled exactly like it keeps the edge to the model.
+
 ### Related Commands
 
 - [`rocky compile`](#rocky-compile) -- build the semantic graph that lineage reads
