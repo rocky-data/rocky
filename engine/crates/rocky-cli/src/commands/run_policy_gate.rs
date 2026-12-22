@@ -575,16 +575,19 @@ pub(crate) async fn gate_dag<'a>(
 /// The DAG graph's pre-discovery writes, grouped by the transformation
 /// pipeline whose models directory holds their attributes (`None` for seeds
 /// and model-less writes).
-///
-/// A model-less node whose write set cannot be derived is gated under its
-/// own label, so an unknown write is evaluated (and denied under a deny)
-/// instead of skipped.
-fn dag_subjects<'a>(
+pub(super) struct DagWrites {
+    pub(super) groups: BTreeMap<Option<String>, BTreeSet<String>>,
+    /// Labels of model-less nodes whose write set cannot be derived.
+    pub(super) unknown: BTreeSet<String>,
+}
+
+pub(super) fn dag_writes<'a>(
     cfg: &RockyConfig,
     nodes: impl IntoIterator<Item = (rocky_core::unified_dag::NodeKind, &'a str, Option<&'a str>)>,
-) -> BTreeMap<Option<String>, BTreeMap<String, PolicyCapability>> {
+) -> DagWrites {
     use rocky_core::unified_dag::NodeKind;
     let mut groups: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+    let mut unknown = BTreeSet::new();
     for (kind, label, pipeline) in nodes {
         match kind {
             NodeKind::Transformation => {
@@ -600,20 +603,38 @@ fn dag_subjects<'a>(
             // sub-run gates the discovered tables.
             NodeKind::Load if pipeline_is_replication(cfg, pipeline) => {}
             NodeKind::Quality | NodeKind::Snapshot | NodeKind::Load => {
-                let entry = groups.entry(None).or_default();
                 match pipeline.and_then(|p| modelless_pipeline_writes(cfg, Some(p))) {
                     Some((writes, EmptyTouched::Refuse)) if writes.is_empty() => {
-                        entry.insert(label.to_string());
+                        unknown.insert(label.to_string());
                     }
-                    Some((writes, _)) => entry.extend(writes),
+                    Some((writes, _)) => groups.entry(None).or_default().extend(writes),
                     None => {
-                        entry.insert(label.to_string());
+                        unknown.insert(label.to_string());
                     }
                 }
             }
             // Read-only, or gated in-run after discovery.
             NodeKind::Source | NodeKind::Replication | NodeKind::Test => {}
         }
+    }
+    DagWrites { groups, unknown }
+}
+
+/// [`dag_writes`] as the subjects of `rocky run --dag`.
+///
+/// A model-less node whose write set cannot be derived is gated under its
+/// own label, so an unknown write is evaluated (and denied under a deny)
+/// instead of skipped.
+fn dag_subjects<'a>(
+    cfg: &RockyConfig,
+    nodes: impl IntoIterator<Item = (rocky_core::unified_dag::NodeKind, &'a str, Option<&'a str>)>,
+) -> BTreeMap<Option<String>, BTreeMap<String, PolicyCapability>> {
+    let DagWrites {
+        mut groups,
+        unknown,
+    } = dag_writes(cfg, nodes);
+    if !unknown.is_empty() {
+        groups.entry(None).or_default().extend(unknown);
     }
     groups
         .into_iter()
