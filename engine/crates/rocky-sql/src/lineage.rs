@@ -650,6 +650,15 @@ pub struct LineageResult {
     /// way leave it `None`.
     #[serde(default)]
     pub lineage_gaps: Option<Vec<LineageGap>>,
+    /// The columns, lower-cased, that some `SELECT` in the statement reads
+    /// through a name that two of its relations share ignoring case
+    /// (`t1 AS "O" JOIN t2 AS o`, #3183). [`Self::columns`] and
+    /// [`Self::row_selection`] then list every relation the name can mean, so
+    /// an edge from one of them is a possible read, not a certain one. Holds
+    /// the name as written and the name in each source. Set by
+    /// [`extract_lineage_with`]; not serialized.
+    #[serde(skip)]
+    pub shared_name_columns: BTreeSet<String>,
     /// Where each entry of [`Self::columns`] really comes from, by position:
     /// a physical table and column, or `None` when unknown. Built during
     /// extraction to resolve reads through a CTE (#2307); not serialized.
@@ -677,6 +686,7 @@ impl LineageResult {
             unsure_sources: Vec::new(),
             row_selection: Vec::new(),
             lineage_gaps: None,
+            shared_name_columns: BTreeSet::new(),
             column_origins: Vec::new(),
         }
     }
@@ -871,7 +881,8 @@ pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageR
                 || result
                     .row_selection
                     .iter()
-                    .any(|r| r.source_table.is_none());
+                    .any(|r| r.source_table.is_none())
+                || !result.shared_name_columns.is_empty();
             if unattributed {
                 gaps.insert(LineageGap::UnattributedColumn);
             }
@@ -1345,6 +1356,11 @@ fn read_through_cte(
             }
         }
     };
+    read_through_relation(relation, column, ctes)
+}
+
+/// How a read of `column` of `relation` resolves.
+fn read_through_relation(relation: &TableReference, column: &str, ctes: &CteScope) -> CteRead {
     match relation.binding {
         TableBinding::Physical => CteRead::NotCte,
         TableBinding::Unsure => CteRead::Unknown,
@@ -1367,10 +1383,31 @@ fn resolve_row_selection(
     rs: RowSelectionLineage,
     source_tables: &[TableReference],
     ctes: &CteScope,
+    shared_reads: &mut BTreeSet<String>,
 ) -> Vec<RowSelectionLineage> {
     let Some(table) = rs.source_table.clone() else {
         return vec![rs];
     };
+    let sharing = relations_sharing(&table, source_tables);
+    if !sharing.is_empty() {
+        let sources = shared_name_sources(&rs.source_column, &sharing, ctes);
+        note_shared_read(shared_reads, &rs.source_column, &sources);
+        if sources.is_empty() {
+            return vec![RowSelectionLineage {
+                source_table: None,
+                ..rs
+            }];
+        }
+        return sources
+            .into_iter()
+            .map(|(t, c)| RowSelectionLineage {
+                source_table: Some(t),
+                source_column: c,
+                physical: true,
+                ..rs.clone()
+            })
+            .collect();
+    }
     match read_through_cte(&table, &rs.source_column, source_tables, ctes) {
         CteRead::NotCte => vec![RowSelectionLineage {
             source_table: Some(renamed_qualifier(table, source_tables)),
@@ -1410,6 +1447,34 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
             origins.push(None);
             continue;
         };
+        let sharing = relations_sharing(&table, &result.source_tables);
+        if !sharing.is_empty() {
+            let sources = shared_name_sources(&col.source_column, &sharing, ctes);
+            note_shared_read(
+                &mut result.shared_name_columns,
+                &col.source_column,
+                &sources,
+            );
+            let transform = compose_multi_origin_transform(&col.transform);
+            if sources.is_empty() {
+                col.source_table = None;
+                col.transform = transform;
+                columns.push(col);
+                origins.push(None);
+                continue;
+            }
+            for (i, (t, c)) in sources.into_iter().enumerate() {
+                let mut entry = col.clone();
+                entry.extra_source |= i > 0;
+                entry.transform = transform.clone();
+                entry.source_table = Some(t.clone());
+                entry.source_column = c.clone();
+                entry.physical = true;
+                origins.push(Some((t, c, transform.clone())));
+                columns.push(entry);
+            }
+            continue;
+        }
         match read_through_cte(&table, &col.source_column, &result.source_tables, ctes) {
             CteRead::NotCte => {
                 let origin = match find_relation(&table, &result.source_tables) {
@@ -1473,10 +1538,11 @@ fn resolve_through_ctes(result: &mut LineageResult, ctes: &CteScope) {
     result.columns = columns;
     result.column_origins = origins;
     let source_tables = &result.source_tables;
+    let shared_reads = &mut result.shared_name_columns;
     let mut seen = HashSet::new();
     result.row_selection = std::mem::take(&mut result.row_selection)
         .into_iter()
-        .flat_map(|rs| resolve_row_selection(rs, source_tables, ctes))
+        .flat_map(|rs| resolve_row_selection(rs, source_tables, ctes, shared_reads))
         .filter(|rs| seen.insert(rs.clone()))
         .collect();
 }
@@ -1600,6 +1666,8 @@ struct NestedReads {
     tables: Vec<String>,
     /// See [`LineageResult::unsure_sources`].
     unsure: Vec<String>,
+    /// See [`LineageResult::shared_name_columns`].
+    shared_name_columns: BTreeSet<String>,
 }
 
 impl NestedReads {
@@ -1615,12 +1683,14 @@ impl NestedReads {
     fn extend(&mut self, other: Self) {
         self.tables.extend(other.tables);
         self.unsure.extend(other.unsure);
+        self.shared_name_columns.extend(other.shared_name_columns);
     }
 }
 
 impl LineageResult {
     /// Add `reads` to the nested ones, each list sorted and without repeats.
     fn add_nested(&mut self, reads: NestedReads) {
+        self.shared_name_columns.extend(reads.shared_name_columns);
         for (own, more) in [
             (&mut self.nested_sources, reads.tables),
             (&mut self.unsure_sources, reads.unsure),
@@ -1643,6 +1713,8 @@ fn collect_nested(inner: &LineageResult, out: &mut NestedReads) {
     }
     out.tables.extend(inner.nested_sources.iter().cloned());
     out.unsure.extend(inner.unsure_sources.iter().cloned());
+    out.shared_name_columns
+        .extend(inner.shared_name_columns.iter().cloned());
 }
 
 fn extract_query_lineage(query: &Query, outer_ctes: &CteScope) -> Result<LineageResult, String> {
@@ -1660,7 +1732,12 @@ fn extract_query_lineage(query: &Query, outer_ctes: &CteScope) -> Result<Lineage
     if let SetExpr::Select(select) = query.body.as_ref() {
         let edges = extract_order_limit(query, select, &result.source_tables);
         for edge in edges {
-            for edge in resolve_row_selection(edge, &result.source_tables, &ctes) {
+            for edge in resolve_row_selection(
+                edge,
+                &result.source_tables,
+                &ctes,
+                &mut result.shared_name_columns,
+            ) {
                 if !result.row_selection.contains(&edge) {
                     result.row_selection.push(edge);
                 }
@@ -1756,7 +1833,6 @@ fn extract_set_expr_lineage(
             let (columns, has_star, unresolved_projections) =
                 extract_select_columns(&select.projection, &alias_map, &source_tables);
             let row_selection = extract_row_selection(select, &alias_map, &source_tables);
-
             let mut result = LineageResult {
                 source_tables,
                 columns,
@@ -1767,6 +1843,7 @@ fn extract_set_expr_lineage(
                 unsure_sources: Vec::new(),
                 row_selection,
                 lineage_gaps: None,
+                shared_name_columns: BTreeSet::new(),
                 column_origins: Vec::new(),
             };
             result.add_nested(nested);
@@ -2006,6 +2083,69 @@ fn extract_table_factor(
         }
         _ => {}
     }
+}
+
+/// The relations of one `FROM` that `qualifier` can name, when there are
+/// several and at least one goes by an alias (`t1 AS "O" JOIN t2 AS o`,
+/// #3183). A qualifier has lost its quotes here, so it cannot say which.
+/// Empty when it names one relation, or aliases of one table.
+fn relations_sharing<'a>(qualifier: &str, tables: &'a [TableReference]) -> Vec<&'a TableReference> {
+    let qualifier = qualifier.to_lowercase();
+    let sharing: Vec<&TableReference> = tables
+        .iter()
+        .filter(|t| match &t.alias {
+            Some(alias) => alias.to_lowercase() == qualifier,
+            None => t
+                .name
+                .rsplit('.')
+                .next()
+                .and_then(crate::with_names::unquoted)
+                .is_some_and(|last| last.to_lowercase() == qualifier),
+        })
+        .collect();
+    let one_relation = sharing.iter().all(|t| {
+        t.name != "(subquery)" && t.name == sharing[0].name && t.binding == sharing[0].binding
+    });
+    if sharing.len() < 2 || one_relation || sharing.iter().all(|t| t.alias.is_none()) {
+        return Vec::new();
+    }
+    sharing
+}
+
+/// The table and column that `column` comes from in each of `sharing`, without
+/// repeats. A relation that cannot say (a derived table, an untraced `WITH`
+/// column) adds none.
+fn shared_name_sources(
+    column: &str,
+    sharing: &[&TableReference],
+    ctes: &CteScope,
+) -> Vec<(String, String)> {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for t in sharing {
+        let found = match read_through_relation(t, column, ctes) {
+            CteRead::NotCte if t.name == "(subquery)" => Vec::new(),
+            CteRead::NotCte => vec![(t.name.clone(), column.to_string())],
+            CteRead::Origins(origins) => origins.into_iter().map(|(t, c, _)| (t, c)).collect(),
+            CteRead::Unknown => Vec::new(),
+        };
+        for source in found {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    sources
+}
+
+/// Record a read of `column` through a shared name. See
+/// [`LineageResult::shared_name_columns`].
+fn note_shared_read(
+    shared_reads: &mut BTreeSet<String>,
+    column: &str,
+    sources: &[(String, String)],
+) {
+    shared_reads.insert(column.to_lowercase());
+    shared_reads.extend(sources.iter().map(|(_, c)| c.to_lowercase()));
 }
 
 /// The map a column qualifier goes through while one `SELECT`'s columns are
@@ -4290,6 +4430,35 @@ mod tests {
         assert!(!refs.iter().any(|r| r.column == "amount_alias"));
     }
 
+    /// #3183: a shared name is reported from whatever depth it is at, and
+    /// one name used in two scopes is not shared.
+    #[test]
+    fn shared_name_columns_cover_every_scope() {
+        let clash = "SELECT o.id FROM t1 AS \"O\" JOIN t2 AS o ON TRUE";
+        for sql in [
+            clash.to_string(),
+            format!("WITH c AS ({clash}) SELECT id FROM c"),
+            format!("SELECT d.id FROM ({clash}) AS d"),
+            format!("SELECT id FROM t WHERE id IN ({clash})"),
+            format!("SELECT id FROM t ORDER BY ({clash})"),
+            format!("SELECT id FROM t UNION ALL {clash}"),
+            format!("{clash} UNION ALL SELECT id FROM t"),
+        ] {
+            let result = extract_lineage(&sql).unwrap();
+            assert!(result.shared_name_columns.contains("id"), "{sql}");
+            assert!(
+                result
+                    .lineage_gaps
+                    .is_some_and(|gaps| gaps.contains(&LineageGap::UnattributedColumn)),
+                "{sql}"
+            );
+        }
+        let apart = "WITH c AS (SELECT \"O\".id FROM t1 AS \"O\") SELECT o.id FROM c AS o";
+        let result = extract_lineage(apart).unwrap();
+        assert!(result.shared_name_columns.is_empty());
+        assert_eq!(result.lineage_gaps, Some(Vec::new()));
+    }
+
     #[test]
     fn plain_select_has_no_row_selection_and_serializes_without_the_field() {
         let result = extract_lineage("SELECT order_id FROM raw.orders").unwrap();
@@ -4933,5 +5102,86 @@ mod tests {
                 .collect();
             assert_eq!(origins, [(Some("u"), "n")], "{:?}", r.columns);
         }
+    }
+
+    /// #3183: two aliases that differ only in case are not one name. A column
+    /// qualifier has lost its quotes, so each relation it can name is a
+    /// source, and none of them gives the column its type.
+    #[test]
+    fn aliases_differing_only_in_case_give_every_source_table() {
+        let sources = |sql: &str| {
+            let result = extract_lineage(sql).expect(sql);
+            let columns: Vec<_> = result
+                .columns
+                .iter()
+                .map(|c| {
+                    let table = c.source_table.clone().unwrap_or_default();
+                    (table, c.source_column.clone(), c.extra_source)
+                })
+                .collect();
+            let rows: BTreeSet<_> = result
+                .row_selection
+                .iter()
+                .map(|r| (r.source_table.clone().unwrap_or_default(), r.kind))
+                .collect();
+            (columns, rows, result)
+        };
+        let column = |t: &str, c: &str, extra| (t.to_string(), c.to_string(), extra);
+        let both = |kind| BTreeSet::from([("t1".to_string(), kind), ("t2".to_string(), kind)]);
+
+        let (columns, rows, result) = sources(
+            "SELECT \"O\".id AS a, CAST(o.id AS INT) AS b, COUNT(o.id) AS c \
+             FROM t1 AS \"O\" JOIN t2 AS o ON TRUE WHERE o.x = 1",
+        );
+        let pair = [column("t1", "id", false), column("t2", "id", true)];
+        assert_eq!(columns, [pair.clone(), pair.clone(), pair].concat());
+        assert_eq!(rows, both(RowSelectionKind::Filter));
+        let transforms: Vec<_> = result.columns.iter().map(|c| c.transform.clone()).collect();
+        assert_eq!(transforms[0], TransformKind::Expression);
+        assert_eq!(transforms[2], TransformKind::Expression);
+        assert_eq!(transforms[4], TransformKind::Aggregation("COUNT".into()));
+
+        for (sql, kind) in [
+            (
+                "SELECT 1 AS a FROM t1 AS \"O\" JOIN t2 AS o ON TRUE ORDER BY \"O\".x LIMIT 1",
+                RowSelectionKind::OrderLimit,
+            ),
+            (
+                "SELECT DISTINCT ON (\"O\".k) 1 AS a FROM t1 AS \"O\" JOIN t2 AS o ON TRUE \
+                 ORDER BY \"O\".k",
+                RowSelectionKind::DistinctOn,
+            ),
+            (
+                "SELECT 1 AS a FROM t1 AS \"O\" JOIN t2 AS o USING (k)",
+                RowSelectionKind::JoinKey,
+            ),
+        ] {
+            assert_eq!(sources(sql).1, both(kind), "{sql}");
+        }
+
+        // A `WITH` name gives the columns its body reads; a derived table and a
+        // `WITH` column with no known source give none.
+        let (columns, ..) = sources(
+            "WITH c AS (SELECT k AS id FROM t1) \
+             SELECT o.id AS a FROM c AS \"O\" JOIN t2 AS o ON TRUE",
+        );
+        assert_eq!(
+            columns,
+            [column("t1", "k", false), column("t2", "id", true)]
+        );
+        let (columns, _, result) =
+            sources("SELECT o.id AS a FROM (SELECT id FROM t1) AS \"O\" JOIN t2 AS o ON TRUE");
+        assert_eq!(columns, [column("t2", "id", false)]);
+        assert_eq!(result.columns[0].transform, TransformKind::Expression);
+
+        // One table under both names has one source, so nothing is unsure.
+        let (columns, _, result) =
+            sources("SELECT o.id AS a FROM t1 AS \"O\" JOIN t1 AS o ON TRUE");
+        assert_eq!(columns, [column("t1", "id", false)]);
+        assert_eq!(result.columns[0].transform, TransformKind::Direct);
+        assert!(result.shared_name_columns.is_empty());
+
+        let (columns, ..) = sources("SELECT a.id FROM t1 AS a JOIN t2 AS o ON TRUE");
+        assert_eq!(columns, [column("t1", "id", false)]);
     }
 }

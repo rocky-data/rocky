@@ -269,17 +269,31 @@ fn unattributed_mention(
     // A reference qualified by a top-level alias that resolves to some
     // *other* physical relation is provably not the removed column. Anything
     // else with the column's name is a mention lineage did not attribute.
+    // A qualifier has lost its quotes, so several relations may answer to it
+    // (`other AS "O" JOIN c AS o`). It proves something only when each of them
+    // is another table: a `WITH` name or a subquery may read the upstream
+    // (#3183).
     let other_relation = |qualifier: &str| {
-        lineage.source_tables.iter().any(|t| {
+        let qualifier = qualifier.to_lowercase();
+        let is_other = |t: &rocky_sql::lineage::TableReference| {
             t.binding == rocky_sql::lineage::TableBinding::Physical
                 && t.name != "(subquery)"
-                && !names_upstream(&t.name)
-                && (t
-                    .alias
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
-                    || (t.alias.is_none() && t.name.eq_ignore_ascii_case(qualifier)))
-        })
+                && !names_upstream(&rocky_core::physical_edges::fold_identifier(&t.name))
+        };
+        let answers = |t: &rocky_sql::lineage::TableReference| {
+            t.alias.as_ref().unwrap_or(&t.name).to_lowercase() == qualifier
+        };
+        // Without an alias, also by the last part of the name, unquoted.
+        let may_answer = |t: &rocky_sql::lineage::TableReference| {
+            answers(t)
+                || (t.alias.is_none()
+                    && t.name.rsplit('.').next().is_some_and(|last| {
+                        rocky_core::physical_edges::fold_identifier(last) == qualifier
+                    }))
+        };
+        let tables = &lineage.source_tables;
+        tables.iter().any(|t| is_other(t) && answers(t))
+            && !tables.iter().any(|t| !is_other(t) && may_answer(t))
     };
     let ambiguous = refs.iter().find(|r| {
         r.column.eq_ignore_ascii_case(column) && !r.qualifier.as_deref().is_some_and(other_relation)
@@ -314,6 +328,17 @@ fn reads_upstream_unsure(head: &CompileResult, model: &str, sql: &str, upstream:
     })
 }
 
+/// Whether `model` reads `column` through a name that two relations share
+/// ignoring case (`other AS "O" JOIN orders AS o`, #3183). Lineage then has an
+/// edge from each of them, so an edge does not prove the read.
+fn reads_through_shared_name(head: &CompileResult, model: &str, column: &str) -> bool {
+    let dialect = head.project.target_dialects.parse_dialect(model);
+    head.project.model(model).is_some_and(|m| {
+        rocky_sql::lineage::extract_lineage_with(&m.sql, dialect)
+            .is_ok_and(|l| l.shared_name_columns.contains(&column.to_lowercase()))
+    })
+}
+
 fn sorted(set: &BTreeSet<String>) -> Vec<String> {
     set.iter().cloned().collect()
 }
@@ -329,7 +354,8 @@ fn sorted(set: &BTreeSet<String>) -> Vec<String> {
 /// - `repaired` — the consumer exists on HEAD and provably no longer reads
 ///   the column;
 /// - `unknown` — HEAD did not compile, or the consumer mentions the column
-///   somewhere lineage cannot attribute.
+///   somewhere lineage cannot attribute, or reads it through a name that two
+///   of its relations share.
 ///
 /// HEAD models that read `upstream` and mention the column ambiguously are
 /// reported as `unknown` even when the base never read it, so a new silent
@@ -380,6 +406,17 @@ fn classify_removed_column_consumers(
             reason,
         };
 
+        if !now.is_empty() && head.is_some_and(|h| reads_through_shared_name(h, &consumer, column))
+        {
+            out.push(impact(
+                ConsumerImpactStatus::Unknown,
+                now,
+                format!(
+                    "HEAD may read `{upstream}.{column}`, which no longer exists, through a name that two of its relations share ignoring case"
+                ),
+            ));
+            continue;
+        }
         if !now.is_empty() {
             let reason = if before.is_empty() {
                 format!("HEAD now reads `{upstream}.{column}`, which no longer exists")
@@ -845,6 +882,307 @@ mod tests {
                 }
             } else {
                 assert!(impacts.is_empty(), "{dialect:?}: {impacts:?}");
+            }
+        }
+    }
+
+    /// #3183: `other AS "O" JOIN orders AS o`. The qualifier `o` has lost its
+    /// quotes, so it does not prove the read is of `other`.
+    #[test]
+    fn aliases_differing_only_in_case_give_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let value = "SELECT o.status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE";
+        let reversed = "SELECT o.status AS s FROM orders AS o JOIN other AS \"O\" ON TRUE";
+        let filter = "SELECT o.id FROM other AS \"O\" JOIN orders AS o ON TRUE \
+                      WHERE o.status = 'x'";
+        let plain = "SELECT o.status AS s FROM other AS p JOIN orders AS o ON TRUE";
+        let tmp = TempDir::new().unwrap();
+        let compile = |side: &str, orders: &str, repaired: &str| {
+            compile_on(
+                &tmp.path().join(side),
+                &[
+                    ("orders", orders),
+                    ("other", "SELECT 1 AS id, 'x' AS status"),
+                    ("value", value),
+                    ("reversed", reversed),
+                    ("filter", filter),
+                    ("repaired", repaired),
+                ],
+                OperandDialect::Snowflake,
+            )
+        };
+        let base = compile("base", "SELECT 1 AS id, 'x' AS status", plain);
+        let head = compile(
+            "head",
+            "SELECT 1 AS id",
+            "SELECT \"O\".status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE",
+        );
+        let impacts =
+            classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+        for model in ["value", "reversed", "filter", "repaired"] {
+            let found = impacts.iter().find(|i| i.model == model);
+            assert!(
+                found.is_some_and(|i| i.status == ConsumerImpactStatus::Unknown),
+                "{model}: {impacts:?}"
+            );
+        }
+    }
+
+    /// #3183: a relation that answers to the qualifier ignoring case and may
+    /// read the upstream (a `WITH` name, a subquery, another spelling of the
+    /// upstream) leaves the read undecided, in every place it can be written.
+    #[test]
+    fn a_shared_name_never_hides_a_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let undecided = [
+            (
+                "cte_value",
+                "WITH c AS (SELECT * FROM orders) \
+                 SELECT o.status AS s FROM c AS o JOIN other AS \"O\" ON TRUE",
+            ),
+            (
+                "cte_reversed",
+                "WITH c AS (SELECT * FROM orders) \
+                 SELECT o.status AS s FROM other AS \"O\" JOIN c AS o ON TRUE",
+            ),
+            (
+                "cte_filter",
+                "WITH c AS (SELECT * FROM orders) \
+                 SELECT o.id FROM c AS o JOIN other AS \"O\" ON TRUE WHERE o.status = 'x'",
+            ),
+            (
+                "cte_unaliased",
+                "WITH o AS (SELECT * FROM orders) \
+                 SELECT o.status AS s FROM o JOIN other AS \"O\" ON TRUE",
+            ),
+            (
+                "cte_unaliased_quoted",
+                "WITH \"C\" AS (SELECT * FROM orders) \
+                 SELECT c.status AS s FROM \"C\" JOIN other AS c ON TRUE",
+            ),
+            (
+                "subquery",
+                "SELECT o.status AS s FROM (SELECT * FROM orders) AS o \
+                 JOIN other AS \"O\" ON TRUE",
+            ),
+            (
+                "subquery_reversed",
+                "SELECT o.status AS s FROM other AS \"O\" \
+                 JOIN (SELECT * FROM orders) AS o ON TRUE",
+            ),
+            (
+                "using_key",
+                "SELECT o.id FROM orders AS o JOIN other AS \"O\" USING (status)",
+            ),
+            (
+                "quoted_upstream",
+                "SELECT o.status AS s FROM \"orders\" AS o JOIN other AS \"O\" ON TRUE",
+            ),
+            // The shared name is in the `WITH` body; `o` outside is another
+            // relation.
+            (
+                "shared_in_with_body",
+                "WITH c AS (SELECT o.status AS st FROM orders AS o JOIN other AS \"O\" ON TRUE) \
+                 SELECT c.st AS s FROM c JOIN third AS o ON TRUE",
+            ),
+            // The shared name is outside; the mention is in the `WITH` body.
+            (
+                "renamed_in_with_body",
+                "WITH c AS (SELECT o.status AS st FROM orders AS o) \
+                 SELECT x.st AS s FROM c AS x JOIN other AS \"X\" ON TRUE \
+                 JOIN third AS o ON TRUE",
+            ),
+            (
+                "right_branch",
+                "SELECT p.id FROM other AS p UNION ALL \
+                 SELECT p.id FROM orders AS p JOIN other AS \"P\" ON TRUE WHERE p.status = 'x'",
+            ),
+        ];
+        // No shared name: lineage still attributes the read.
+        let attributed = "WITH c AS (SELECT * FROM orders) \
+                          SELECT o.status AS s FROM c AS o JOIN other AS p ON TRUE";
+        // Every relation the qualifier can name is a table other than the
+        // upstream: not a consumer.
+        let elsewhere = [
+            (
+                "other_alias",
+                "SELECT x.id, p.status AS s FROM orders AS x JOIN other AS p ON TRUE \
+                 JOIN third AS \"P\" ON TRUE",
+            ),
+            (
+                "distinct_alias",
+                "SELECT o.id, p.status AS s FROM orders AS o JOIN third AS \"O\" ON TRUE \
+                 JOIN other AS p ON TRUE",
+            ),
+        ];
+        for dialect in [OperandDialect::Snowflake, OperandDialect::Postgres] {
+            let tmp = TempDir::new().unwrap();
+            let compile = |side: &str, orders: &str, was_plain: &str| {
+                let mut models = vec![
+                    ("orders", orders),
+                    ("other", "SELECT 1 AS id, 'x' AS status"),
+                    ("third", "SELECT 1 AS id, 'x' AS status"),
+                    ("attributed", attributed),
+                    ("was_plain", was_plain),
+                ];
+                models.extend(undecided);
+                models.extend(elsewhere);
+                compile_on(&tmp.path().join(side), &models, dialect)
+            };
+            let base = compile("base", "SELECT 1 AS id, 'x' AS status", attributed);
+            let head = compile("head", "SELECT 1 AS id", undecided[0].1);
+            let impacts =
+                classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+            let status = |model: &str| impacts.iter().find(|i| i.model == model).map(|i| i.status);
+            let wrong: Vec<_> = undecided
+                .iter()
+                .map(|(model, _)| (*model, Some(ConsumerImpactStatus::Unknown)))
+                .chain([
+                    ("was_plain", Some(ConsumerImpactStatus::Unknown)),
+                    ("attributed", Some(ConsumerImpactStatus::NewlyBroken)),
+                ])
+                .chain(elsewhere.iter().map(|(model, _)| (*model, None)))
+                .filter(|(model, expected)| status(model) != *expected)
+                .map(|(model, expected)| (model, expected, status(model)))
+                .collect();
+            assert!(wrong.is_empty(), "{dialect:?}: {wrong:#?}");
+        }
+    }
+
+    /// #3183: the upstream read under the name of the table it writes.
+    #[test]
+    fn a_shared_name_over_the_upstreams_own_table_name_is_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let tmp = TempDir::new().unwrap();
+        let compile = |side: &str, orders: &str| {
+            let dir = tmp.path().join(side);
+            fs::create_dir_all(&dir).unwrap();
+            write_model(&dir, "stg_orders", orders);
+            fs::write(
+                dir.join("stg_orders.toml"),
+                "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"poc\"\n\
+                 schema = \"marts\"\ntable = \"orders_v2\"\n",
+            )
+            .unwrap();
+            compile_on(
+                &dir,
+                &[
+                    ("other", "SELECT 1 AS id, 'x' AS status"),
+                    (
+                        "mart",
+                        "SELECT o.status AS s FROM orders_v2 AS o JOIN other AS \"O\" ON TRUE",
+                    ),
+                ],
+                OperandDialect::Snowflake,
+            )
+        };
+        let base = compile("base", "SELECT 1 AS id, 'x' AS status");
+        let head = compile("head", "SELECT 1 AS id");
+        let impacts =
+            classify_removed_column_consumers("stg_orders", "status", Some(&base), Some(&head));
+        assert_eq!(impacts.len(), 1, "{impacts:?}");
+        assert_eq!(impacts[0].model, "mart");
+        assert_eq!(impacts[0].status, ConsumerImpactStatus::Unknown);
+    }
+
+    /// #3183: a consumer that reads the upstream through a shared name is
+    /// listed when HEAD deletes the upstream or does not compile, or when only
+    /// the base reads it so.
+    #[test]
+    fn a_shared_name_on_the_base_side_is_still_a_consumer() {
+        use ConsumerImpactStatus::{Deleted, Repaired, Unknown};
+        use rocky_compiler::operand_check::OperandDialect;
+        let shared = "SELECT o.status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE";
+        let gone = "SELECT 1 AS s";
+        let orders = "SELECT 1 AS id, 'x' AS status";
+        let tmp = TempDir::new().unwrap();
+        let compile = |side: &str, models: &[(&str, &str)]| {
+            compile_on(&tmp.path().join(side), models, OperandDialect::Snowflake)
+        };
+        let status = |impacts: &[LineageConsumerImpact], model: &str| {
+            impacts.iter().find(|i| i.model == model).map(|i| i.status)
+        };
+        let base = compile(
+            "base",
+            &[
+                ("orders", orders),
+                ("other", orders),
+                ("kept", shared),
+                ("fixed", shared),
+                ("dropped", shared),
+            ],
+        );
+        let head = compile(
+            "head",
+            &[("other", orders), ("kept", shared), ("fixed", gone)],
+        );
+        let impacts =
+            classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+        assert_eq!(status(&impacts, "kept"), Some(Unknown), "{impacts:?}");
+        assert_eq!(status(&impacts, "fixed"), Some(Repaired), "{impacts:?}");
+        assert_eq!(status(&impacts, "dropped"), Some(Deleted), "{impacts:?}");
+
+        let impacts = classify_removed_column_consumers("orders", "status", Some(&base), None);
+        for model in ["kept", "fixed", "dropped"] {
+            assert_eq!(status(&impacts, model), Some(Unknown), "{impacts:?}");
+        }
+    }
+
+    /// #3183: a changed column lists the consumer that reads it through a
+    /// shared name, whichever relation comes first. Lineage cannot say which
+    /// of the two is read, so both list it, and its lineage is incomplete.
+    #[test]
+    fn a_shared_name_keeps_the_downstream_consumers_of_a_changed_column() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let two_columns = "SELECT 1 AS id, 'x' AS status";
+        for dialect in [
+            OperandDialect::Postgres,
+            OperandDialect::Snowflake,
+            OperandDialect::DuckDb,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let head = compile_on(
+                &tmp.path().join("head"),
+                &[
+                    ("orders", two_columns),
+                    ("other", two_columns),
+                    (
+                        "after",
+                        "SELECT o.status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE",
+                    ),
+                    (
+                        "before",
+                        "SELECT o.status AS s FROM orders AS o JOIN other AS \"O\" ON TRUE",
+                    ),
+                    (
+                        "in_with",
+                        "WITH c AS (SELECT o.status AS st FROM orders AS o \
+                         JOIN other AS \"O\" ON TRUE) SELECT * FROM c",
+                    ),
+                ],
+                dialect,
+            );
+            for upstream in ["orders", "other"] {
+                let consumers: BTreeSet<String> = head
+                    .semantic_graph
+                    .trace_column_downstream(upstream, "status")
+                    .iter()
+                    .map(|e| e.target.model.to_string())
+                    .collect();
+                assert_eq!(
+                    consumers.iter().collect::<Vec<_>>(),
+                    ["after", "before", "in_with"],
+                    "{dialect:?} {upstream}"
+                );
+            }
+            for reader in ["after", "before", "in_with"] {
+                let gaps = head.semantic_graph.models[reader].lineage_gaps.clone();
+                assert!(
+                    gaps.is_some_and(
+                        |g| g.contains(&rocky_sql::lineage::LineageGap::UnattributedColumn)
+                    ),
+                    "{dialect:?} {reader}"
+                );
             }
         }
     }
