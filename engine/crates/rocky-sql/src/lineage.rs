@@ -772,6 +772,12 @@ pub struct TableReference {
     /// alias list (`FROM i AS k(z)`, #3187). Read during extraction only.
     #[serde(skip)]
     body: Option<Arc<CteBody>>,
+    /// The column list of a table alias, `FROM u AS k(z)`, on a table read
+    /// (#3197). It renames the first columns of the table by position. The
+    /// lineage pass does not know that order, so a listed name traces to no
+    /// source; a consumer that knows the columns renames them by position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_list: Vec<String>,
 }
 
 impl TableReference {
@@ -1405,6 +1411,16 @@ fn read_through_cte(table: &str, column: &str, source_tables: &[TableReference])
         }
     };
     match relation.binding {
+        // `FROM u AS k(z)`: `z` is a column of `u` under another name, and
+        // which one is not known here (#3197).
+        TableBinding::Physical
+            if relation
+                .column_list
+                .iter()
+                .any(|listed| listed.eq_ignore_ascii_case(column)) =>
+        {
+            CteRead::Unknown
+        }
         TableBinding::Physical => CteRead::NotCte,
         TableBinding::Unsure => CteRead::Unknown,
         TableBinding::Cte => match relation.body.as_ref().map(|body| body.origins_of(column)) {
@@ -1565,7 +1581,8 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
             Ok(inner) => {
                 collect_nested(&inner, &mut found);
                 let mut body = CteBody::from_result(&inner);
-                body.slots = positions(&cte.query.body, &inner);
+                body.slots = positions(&cte.query.body, &inner)
+                    .or_else(|| star_positions(&cte.query.body, &inner, &body));
                 body.hides_table = found.reads_table(&own_name.value)
                     || body
                         .columns
@@ -1620,6 +1637,32 @@ fn positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<bool>> {
         }
         _ => None,
     }
+}
+
+/// The positions of a bare `SELECT *` over one `WITH` name, which are that
+/// name's own (#3197): `x AS (SELECT * FROM i)`. `None` for any other body,
+/// and when `body` does not hold one column per position, as after a repeated
+/// name.
+fn star_positions(query: &SetExpr, result: &LineageResult, body: &CteBody) -> Option<Vec<bool>> {
+    let SetExpr::Select(select) = query else {
+        return None;
+    };
+    let [SelectItem::Wildcard(options)] = select.projection.as_slice() else {
+        return None;
+    };
+    let plain = options.opt_ilike.is_none()
+        && options.opt_exclude.is_none()
+        && options.opt_except.is_none()
+        && options.opt_replace.is_none()
+        && options.opt_rename.is_none()
+        && select.value_table_mode.is_none()
+        && select.exclude.is_none();
+    let [only] = result.source_tables.as_slice() else {
+        return None;
+    };
+    let slots = only.body.as_ref()?.slots.as_ref()?;
+    (plain && slots.iter().filter(|&&named| named).count() == body.columns.len())
+        .then(|| slots.clone())
 }
 
 /// Whether the table name `table` is the one-part name `name`, quotes and case
@@ -2060,8 +2103,15 @@ fn extract_table_factor(
                 .as_ref()
                 .map(|body| body.star_modifiers.clone())
                 .unwrap_or_default();
+            let column_list = match (binding, alias) {
+                (TableBinding::Physical, Some(a)) => {
+                    a.columns.iter().map(|c| c.name.value.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
             tables.push(TableReference {
                 name,
+                column_list,
                 alias: alias.as_ref().map(|a| a.name.value.clone()),
                 binding,
                 derived_columns: None,
@@ -2147,6 +2197,7 @@ fn extract_table_factor(
                 some_cte: false,
                 star_reads_with_name,
                 body: None,
+                column_list: Vec::new(),
             });
         }
         // A derived table with no alias, `FROM (SELECT … FROM t)`, which
@@ -5308,5 +5359,30 @@ mod tests {
                 .collect();
             assert_eq!(origins, [(Some("u"), "n")], "{:?}", r.columns);
         }
+    }
+
+    /// `FROM u AS k(z)` renames a column of `u` that lineage cannot name, so
+    /// `z` traces to no source. A name the list leaves alone still does
+    /// (#3197).
+    #[test]
+    fn a_listed_name_of_a_table_alias_traces_to_no_source() {
+        let sql = "SELECT k.z, k.w, Z AS up FROM u AS k(z) WHERE k.z > 0 AND k.w > 0 \
+                   ORDER BY z LIMIT 1";
+        let r = extract_lineage(sql).unwrap();
+        let origins: Vec<_> = r
+            .columns
+            .iter()
+            .map(|c| (c.source_table.as_deref(), c.target_column.as_str()))
+            .collect();
+        assert_eq!(origins, [(None, "z"), (Some("u"), "w"), (None, "up")]);
+        assert_eq!(r.source_tables[0].column_list, ["z"]);
+        assert!(
+            r.row_selection
+                .iter()
+                .filter(|edge| edge.source_column.eq_ignore_ascii_case("z"))
+                .all(|edge| edge.source_table.is_none()),
+            "{:?}",
+            r.row_selection
+        );
     }
 }

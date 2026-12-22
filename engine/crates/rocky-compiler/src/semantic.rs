@@ -713,6 +713,39 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
     }
 }
 
+/// The columns a star returns over a table read with a column list on its
+/// alias, `FROM u AS k(z)` (#3197), as `(output name, table column)`. The
+/// list renames the first of `names`, the table's columns, by position. With
+/// `positions_known` unset, `names` may miss columns or be out of order, so
+/// which were renamed is unknown: every listed and every known name is
+/// returned, none traced. With no known column the list claims none either, as
+/// a partial list would narrow a `MERGE` (#3192). An empty `list` returns
+/// `names` unchanged.
+fn through_column_list<'a>(
+    names: impl Iterator<Item = &'a str>,
+    list: &'a [String],
+    positions_known: bool,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let names: Vec<&str> = names.collect();
+    if list.is_empty() {
+        return names.into_iter().map(|n| (n, Some(n))).collect();
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let listed = list.iter().map(String::as_str);
+    if positions_known {
+        let rest = names.iter().skip(list.len()).map(|&n| (n, Some(n)));
+        listed
+            .enumerate()
+            .map(|(i, out)| (out, names.get(i).copied()))
+            .chain(rest)
+            .collect()
+    } else {
+        listed.chain(names).map(|n| (n, None)).collect()
+    }
+}
+
 /// Whether `sql` has the one shape whose star Rocky can expand exactly
 /// (#2701): one `SELECT` with exactly one plain `*` and no qualified star,
 /// no lateral view and no pipe operator, reading only named tables (no
@@ -1343,28 +1376,42 @@ pub fn build_semantic_graph(
                     {
                         star_complete = false;
                     }
-                    for col in &upstream_schema.columns {
-                        let effect = rel.column(&col.name);
+                    // An alias column list renames by position (#3197),
+                    // so it needs the table's exact columns in order.
+                    let positions_known =
+                        upstream_schema.schema_is_complete() && names_fixed && bare_read_reaches_it;
+                    if !table_ref.column_list.is_empty() {
+                        star_complete = false;
+                        star_unresolved |= !positions_known;
+                    }
+                    let names = upstream_schema.columns.iter().map(|c| c.name.as_str());
+                    for (name, source) in
+                        through_column_list(names, &table_ref.column_list, positions_known)
+                    {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if star_complete && !star_names.insert(col.name.to_lowercase()) {
+                        if star_complete && !star_names.insert(name.to_lowercase()) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        if output_names.insert(name.to_string()) {
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc
@@ -1443,23 +1490,27 @@ pub fn build_semantic_graph(
                     // fewer columns than the table has.
                     star_complete = false;
                     // External source with known schema
-                    for col in source_cols {
-                        let effect = rel.column(&col.name);
+                    let names = source_cols.iter().map(|c| c.name.as_str());
+                    for (name, source) in through_column_list(names, &table_ref.column_list, true) {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        if output_names.insert(name.to_string()) {
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc

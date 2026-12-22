@@ -990,6 +990,12 @@ fn compute_model_typecheck(
                 if coalesce_non_null || exact_non_null {
                     col.nullable = false;
                 }
+                // A name a column list gave traces to no source (#3197).
+                // Inference renames by position, so its exact answer stands.
+                if renames_columns && exact_type && inferred_col.data_type != RockyType::Unknown {
+                    col.data_type = inferred_col.data_type.clone();
+                    col.nullable = inferred_col.nullable;
+                }
                 continue;
             };
             match &edge.transform {
