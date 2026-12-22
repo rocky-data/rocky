@@ -21143,6 +21143,18 @@ fn recovery_target_names(tasks: &[TableTask]) -> std::collections::HashSet<Strin
         .collect()
 }
 
+/// One unfinished append plan, after its targets were checked.
+struct SettledPlan {
+    run_id: String,
+    /// Every target the plan names.
+    targets: Vec<String>,
+    /// Targets whose `MAX` is not taken because of this plan's endpoint.
+    holds: Vec<String>,
+    waiting_for_replace: Vec<String>,
+    /// The run left one of the plan's targets unchecked.
+    unchecked: bool,
+}
+
 /// What to say when the check of a table in an unfinished append plan fails
 /// and stops the run.
 fn unchecked_append_context(
@@ -21168,6 +21180,8 @@ fn unchecked_append_context(
 /// may still be copying it (#3155, #3170). Headers written before
 /// recovery descriptors existed are ignored: they carry no source/timestamp
 /// contract, so they keep the behaviour of the release that wrote them.
+/// A plan of another endpoint stays unconfirmed while it keeps a marked
+/// target from another open plan (#3186).
 /// Returns headers that can be retired after this run replaces their targets.
 async fn reconcile_prior_watermarks(
     warehouse: &dyn WarehouseAdapter,
@@ -21199,22 +21213,24 @@ async fn reconcile_prior_watermarks(
     let mut confirmed = Vec::new();
     let mut replaced = Vec::new();
     let unconfirmed = state.list_unconfirmed_run_progress_for_recovery_scope(scope, &planned)?;
+    let recorded_elsewhere = |progress: &rocky_core::state::RunProgress| {
+        let recorded = progress.scope.as_ref().and_then(|old| old.target.as_ref());
+        recorded.map(|old| &old.endpoint) != scope.target.as_ref().map(|current| &current.endpoint)
+    };
     // A target with no catalog may name another database in a plan recorded
     // under another endpoint. Check such a target, and do not take its `MAX`
     // as a watermark, whichever plan names it (#3159).
     let moved: std::collections::HashSet<String> = unconfirmed
         .iter()
-        .filter(|progress| {
-            let recorded = progress.scope.as_ref().and_then(|old| old.target.as_ref());
-            recorded.map(|old| &old.endpoint)
-                != scope.target.as_ref().map(|current| &current.endpoint)
-        })
+        .filter(|progress| recorded_elsewhere(progress))
         .filter_map(|progress| progress.watermark_recovery_tables.as_ref())
         .flatten()
         .filter(|table| table.target.catalog.is_empty())
         .map(|table| table.target.state_key())
         .collect();
+    let mut settled = Vec::new();
     for progress in unconfirmed {
+        let elsewhere = recorded_elsewhere(&progress);
         // The listing skips headers without descriptors; this guard keeps that
         // contract local in case the listing changes.
         let Some(tables) = progress.watermark_recovery_tables.clone() else {
@@ -21338,14 +21354,66 @@ async fn reconcile_prior_watermarks(
                 recovered.insert(key, (table, watermark));
             }
         }
-        if !waiting_for_replace.is_empty() {
+        // The targets this plan alone may keep marked: see below.
+        let holds: Vec<String> = tables
+            .iter()
+            .filter(|table| elsewhere && !current_replacements.contains(&table.target.full_name()))
+            .map(|table| table.target.state_key())
+            .filter(|key| moved.contains(key))
+            .collect();
+        settled.push(SettledPlan {
+            run_id: progress.run_id,
+            targets: tables
+                .iter()
+                .map(|table| table.target.state_key())
+                .collect(),
+            holds,
+            waiting_for_replace,
+            unchecked,
+        });
+    }
+    // A plan of another endpoint is what stops the `MAX` of its target from
+    // being taken. Confirming it while another plan that names the target
+    // stays open would let the next run clear the mark, with no check by a
+    // person (#3186).
+    let mut marked = std::collections::HashSet::new();
+    for key in settled.iter().flat_map(|plan| &plan.holds) {
+        let newly = recovered
+            .get(key)
+            .and_then(|(_, wm)| wm.as_ref())
+            .is_some_and(|wm| wm.append_unconfirmed);
+        if newly
+            || state
+                .get_watermark(key)?
+                .is_some_and(|stored| stored.append_unconfirmed)
+        {
+            marked.insert(key.clone());
+        }
+    }
+    let held: Vec<bool> = settled
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            plan.holds.iter().any(|key| {
+                marked.contains(key)
+                    && settled.iter().enumerate().any(|(other_index, other)| {
+                        other_index != index
+                            && (other.unchecked || !other.waiting_for_replace.is_empty())
+                            && other.targets.contains(key)
+                    })
+            })
+        })
+        .collect();
+    for (plan, held) in settled.into_iter().zip(held) {
+        let confirm = !plan.unchecked && !held;
+        if !plan.waiting_for_replace.is_empty() {
             replaced.push(ReplacementRecovery {
-                run_id: progress.run_id,
-                required_targets: waiting_for_replace,
-                confirm: !unchecked,
+                run_id: plan.run_id,
+                required_targets: plan.waiting_for_replace,
+                confirm,
             });
-        } else if !unchecked {
-            confirmed.push(progress.run_id);
+        } else if confirm {
+            confirmed.push(plan.run_id);
         }
     }
     let entries: Vec<_> = recovered
@@ -65475,6 +65543,46 @@ timestamp_column = "ts"
             }
             assert_eq!(confirmed("run-a"), planned);
             assert_eq!(confirmed("run-b"), planned);
+        }
+    }
+
+    /// #3186: a plan of another endpoint stays unfinished while another open
+    /// plan names the same marked target, so no later run takes its `MAX`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_marked_moved_target_keeps_its_plan_while_another_plan_stays_open() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        // The open plan names `events` and a target this run does not plan.
+        let both = append_plan(
+            &killed.pipeline,
+            &[
+                killed.task(),
+                TableTask {
+                    source_table_name: "other".into(),
+                    target_table_name: "other".into(),
+                    ..killed.task()
+                },
+            ],
+            &killed.state,
+        )
+        .unwrap();
+        assert_eq!(both.len(), 2);
+        killed
+            .state
+            .init_run_progress_with_recovery("run-p", &[], Some(&pinned), &both)
+            .unwrap();
+        killed.record("run-moved", &KilledAppend::scope(None));
+        let confirmed = |run: &str| {
+            let progress = killed.state.get_run_progress(run).unwrap().unwrap();
+            progress.watermarks_confirmed
+        };
+
+        for step in ["run c", "run d"] {
+            killed.reconcile(&[killed.task()], &pinned).await;
+            killed.assert_still_refused(step);
+            assert!(!confirmed("run-p"), "{step}");
+            assert!(!confirmed("run-moved"), "{step}");
         }
     }
 
