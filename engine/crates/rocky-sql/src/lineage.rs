@@ -2105,6 +2105,16 @@ fn extract_table_factor(
                             .iter()
                             .any(|t| t.binding != TableBinding::Physical || t.name == "(subquery)"))
             });
+            // A `WITH` relation that gives no column and no source, such as a
+            // `VALUES` body, leaves the set of columns incomplete.
+            let opaque = resolved.is_some_and(|inner| {
+                inner.source_tables.iter().any(|t| {
+                    t.binding == TableBinding::Cte
+                        && t.cte_columns.is_empty()
+                        && t.derived_sources.is_empty()
+                        && !t.star_modifiers.unmodelled
+                })
+            });
             let resolved = resolved.map(|inner| {
                 let mut body = CteBody::from_result(inner);
                 body.slots = slots.clone();
@@ -2116,7 +2126,8 @@ fn extract_table_factor(
             });
             let (derived_columns, derived_sources, star_modifiers) = match resolved {
                 Some(body)
-                    if !body.star_modifiers.unmodelled
+                    if !opaque
+                        && !body.star_modifiers.unmodelled
                         && body.star_sources.is_empty()
                         && !body.columns.is_empty() =>
                 {
@@ -3068,6 +3079,16 @@ mod tests {
             result.source_tables[0].derived_columns,
             Some(vec!["n".to_string(), "ts".to_string()])
         );
+    }
+
+    /// A star over a `WITH` body the extractor refuses does not list the other
+    /// columns as the whole set.
+    #[test]
+    fn test_derived_star_over_values_is_not_enumerated() {
+        let result =
+            extract_lineage("WITH i AS (VALUES (1)) SELECT * FROM (SELECT *, 1 AS b FROM i) d")
+                .unwrap();
+        assert_eq!(result.source_tables[0].derived_columns, None);
     }
 
     /// A derived table's mixed star lists only its tables (#3187).
