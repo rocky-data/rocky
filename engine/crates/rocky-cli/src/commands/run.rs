@@ -986,6 +986,8 @@ impl CopyFailure {
             } else {
                 Vec::new()
             },
+            // The copy path does not classify a failure into a retry class.
+            failure_class: None,
         }
     }
 }
@@ -16671,6 +16673,14 @@ async fn execute_models_phase(
                         if let Some(failed) = resilience_plan.take_failed(name) {
                             output.failed_attempts.insert(name.to_string(), failed);
                         }
+                        note_failed_recipe(output, name, || {
+                            typed_model_ir(
+                                matched[idx].2,
+                                exec_ctx.typed_models,
+                                exec_ctx.surrogate_keys,
+                                dialect,
+                            )
+                        });
                         // Containment: record + poison EVERY failure in the
                         // layer (two models in one layer can have disjoint
                         // downstream closures — poisoning only the first would
@@ -16701,6 +16711,17 @@ async fn execute_models_phase(
                             }
                             output.fail_fast_model = Some(name.to_string());
                             first_error = Some(e);
+                        } else {
+                            // The run reports its first failure only; the run
+                            // record keeps this one too.
+                            let (failure_kind, _) = classify_anyhow_error_with_cooldown(&e);
+                            output
+                                .unreported_failures
+                                .push(crate::output::UnreportedFailure {
+                                    model: name.to_string(),
+                                    error: format!("{e:#}"),
+                                    failure_kind,
+                                });
                         }
                     }
                 }
@@ -17295,6 +17316,7 @@ async fn execute_models_phase(
                                 ))
                                 .await;
                         }
+                        note_failed_recipe(output, model_name, || Ok(model_ir.clone()));
                         // The retry loop does not run a content-addressed
                         // model: its one attempt's time is the record's
                         // duration, with no trail (#2470).
@@ -17381,6 +17403,7 @@ async fn execute_models_phase(
                     // A failed partition left its own time on the output. A
                     // failure before any partition ran (planning, bootstrap)
                     // did not, so the model's elapsed time stands in (#2470).
+                    note_failed_recipe(output, model_name, || Ok(model.to_model_ir()));
                     output.record_unretried_failure(
                         model_name,
                         model_start.elapsed().as_millis() as u64,
@@ -17596,6 +17619,14 @@ async fn execute_models_phase(
                             .failed_attempts
                             .insert(model_name.to_string(), failed);
                     }
+                    note_failed_recipe(output, model_name, || {
+                        typed_model_ir(
+                            model,
+                            exec_ctx.typed_models,
+                            exec_ctx.surrogate_keys,
+                            dialect,
+                        )
+                    });
                     if let (Some(reg), Some(pipe)) = (hook_registry, pipeline_name) {
                         let _ = reg
                             .fire(&HookContext::model_error(
@@ -18568,6 +18599,24 @@ fn typed_model_ir(
         rocky_core::models::apply_surrogate_keys(&mut ir, specs, dialect)?;
     }
     Ok(ir)
+}
+
+/// Keep the recipe hash of a model that failed, for its run record's
+/// `FailureRecord`. `ir` builds the same IR a success hashes. Nothing is kept
+/// when the IR cannot be built: that is then the failure itself.
+fn note_failed_recipe(
+    output: &mut RunOutput,
+    model_name: &str,
+    ir: impl FnOnce() -> Result<rocky_ir::ModelIr>,
+) {
+    if let Ok(ir) = ir() {
+        output.failed_recipe_hashes.insert(
+            model_name.to_string(),
+            rocky_core::recipe_identity::recipe_hash(&ir)
+                .to_hex()
+                .to_string(),
+        );
+    }
 }
 
 /// The warehouse-visible [`rocky_core::traits::ObjectKind`] a
@@ -29923,6 +29972,8 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            failed_recipe_hashes: Default::default(),
+            unreported_failures: Default::default(),
             reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
@@ -40259,6 +40310,7 @@ backend = "local"
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms: 999,
                 attempts: Vec::new(),
+                failure_class: None,
             },
         );
 
@@ -43126,6 +43178,50 @@ backend = "local"
             assert_eq!(record.models_executed[0].status, "failed");
             assert_eq!(record.models_executed[0].duration_ms, 1234);
             assert_eq!(record.models_executed[0].model_name, "bad");
+        }
+    }
+
+    /// #3214: two models of one parallel layer fail. The run reports the first
+    /// one only, and the run record stores both, each with its own error.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn fail_fast_stores_every_failure_of_a_parallel_layer() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        write_plain_model(&models_dir, "bad_a", "SELECT * FROM main.missing_a");
+        write_plain_model(&models_dir, "bad_b", "SELECT * FROM main.missing_b");
+        let db = tmp.path().join("ff.duckdb");
+        let (mut out, result) = run_models_fail_fast(&models_dir, &db, 2).await;
+        let err = result.err().expect("fail-fast surfaces the error");
+        out.tables_failed += 1;
+        out.push_fail_fast_error(crate::output::TableErrorOutput {
+            asset_key: vec!["<runtime>".to_string()],
+            error: format!("{err:#}"),
+            failure_kind: crate::output::FailureKind::Unknown,
+            cooldown_seconds: None,
+        });
+        assert_eq!(out.errors.len(), 1, "the JSON keeps one entry");
+        let record = record_after(&mut out, false);
+        let stored: Vec<_> = record
+            .models_executed
+            .iter()
+            .map(|e| {
+                let failure = e.failure.as_ref().expect("a stored reason");
+                assert_eq!(e.status, "failed");
+                assert!(failure.failure_class.is_some(), "{failure:?}");
+                assert!(failure.recipe_hash.is_some(), "{failure:?}");
+                (e.model_name.as_str(), failure.error.as_str())
+            })
+            .collect();
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        for (model, table) in [("bad_a", "missing_a"), ("bad_b", "missing_b")] {
+            assert!(
+                stored
+                    .iter()
+                    .any(|(name, error)| *name == model && error.contains(table)),
+                "{model}: {stored:?}"
+            );
         }
     }
 
@@ -49214,6 +49310,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
@@ -52637,6 +52734,7 @@ auto_create_schemas = true
         .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -52865,6 +52963,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -53020,6 +53119,7 @@ auto_create_schemas = true
         .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -53179,6 +53279,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
@@ -54201,6 +54302,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
@@ -54530,6 +54632,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),

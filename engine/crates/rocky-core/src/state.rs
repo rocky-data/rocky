@@ -1346,6 +1346,15 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   if the adapter now has a marker, because there is no baseline to
 ///   compare. Guarded by
 ///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
+///
+/// - **[`ModelExecution::failure`]** (#3214, at v37). Why a failed execution
+///   failed. No gate or write decision reads it, so a binary that ignores it
+///   acts the same. It is omitted when `None`, so a row without it is
+///   byte-identical to an older row. A row from an older binary reads back
+///   `None`, which means "not recorded". It is read leniently.
+///   **A change that makes a gate read it MUST bump.** Guarded by
+///   `test_pre_failure_model_execution_forward_deserializes_to_none` and
+///   `test_an_unreadable_failure_reads_as_none`.
 const CURRENT_SCHEMA_VERSION: u32 = 37;
 
 /// Errors from the embedded redb state store.
@@ -3683,6 +3692,66 @@ pub struct ModelExecution {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from_run_id: Option<String>,
+
+    // --- Failure reason (no schema bump) -----------------------------------
+    /// Why this execution failed. See [`FailureRecord`].
+    ///
+    /// `None` for a successful execution, and for a failed one written before
+    /// this field ("not recorded", never "no reason"). Added without a schema
+    /// bump, like [`Self::due_at`]. Omitted when `None`, so the
+    /// `ledger_record_serialization_pinned` golden stays byte-identical. Read
+    /// leniently: a value this binary cannot parse reads as `None` instead of
+    /// failing the whole run-history read. State-internal: not part of any
+    /// `*Output` JSON schema.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_failure_lenient"
+    )]
+    pub failure: Option<FailureRecord>,
+}
+
+/// Why one model execution failed.
+///
+/// The label fields are plain strings, so a label a later binary adds still
+/// reads here.
+///
+/// `error` is untrusted text: a warehouse or a user's SQL chose most of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailureRecord {
+    /// What failed the model: `"error"` (it did not compile, did not run, or
+    /// was withheld), `"volume"` (its table was written, and a product volume
+    /// range failed it) or `"test"` (its table was written, and an enforced
+    /// test failed it).
+    pub cause: String,
+    /// The `failure_kind` label of the run's JSON `errors[]` entry, such as
+    /// `"query-rejected"`. `"unknown"` when the error could not be classified.
+    /// `None` for a `"volume"` or `"test"` cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    /// The [`FailureClass`](crate::failure_class::FailureClass) label of the
+    /// last attempt. `None` when the retry layer did not classify the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    /// The error text. Resolved `${VAR}` values are replaced by `${NAME}`
+    /// before the text is stored, and a long text keeps its start and its end.
+    pub error: String,
+    /// The recipe hash of the model that failed, when it compiled and its
+    /// build was attempted or refused. It is kept here, not on
+    /// [`ModelExecution::recipe_hash`], because nothing was built from it.
+    /// `None` for a `"volume"` or `"test"` cause: the execution has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_hash: Option<String>,
+}
+
+/// Lenient reader for [`ModelExecution::failure`]: any value that does not
+/// parse as a [`FailureRecord`] reads as `None` ("not recorded").
+fn deserialize_failure_lenient<'de, D>(deserializer: D) -> Result<Option<FailureRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl ModelExecution {
@@ -12289,6 +12358,7 @@ pub fn run_with_output_versions(
         models_executed: models
             .iter()
             .map(|(model, version)| ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: (*model).to_string(),
@@ -14371,6 +14441,7 @@ mod tests {
     fn model_history_matching_filters_runs_before_the_cap() {
         let (store, _dir) = temp_store();
         let exec = |run: &str| ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             sql_hash: run.to_string(),
             ..model_execution("m")
@@ -14827,6 +14898,7 @@ mod tests {
         let run = minimal_run_record(
             "run-001",
             vec![ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
@@ -15070,6 +15142,7 @@ mod tests {
         let base = Utc::now();
         let models: Vec<ModelExecution> = (0..40)
             .map(|i| ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: format!("model_{i:03}"),
@@ -15376,6 +15449,7 @@ mod tests {
     /// A minimal `ModelExecution` for the named model.
     fn model_execution(model_name: &str) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: model_name.to_string(),
@@ -15608,6 +15682,7 @@ mod tests {
             "run-001",
             vec![
                 ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
@@ -15638,6 +15713,7 @@ mod tests {
                     wait_for_upstream_ms: None,
                 },
                 ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "customers".to_string(),
@@ -15683,6 +15759,7 @@ mod tests {
             let run = minimal_run_record(
                 &format!("run-{i}"),
                 vec![ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
@@ -15899,6 +15976,66 @@ mod tests {
         assert_eq!(back.due_at, exec.due_at);
         assert_eq!(back.wait_for_upstream_ms, Some(750));
         assert_eq!(back.late_by_seconds(), Some(2));
+    }
+
+    /// A failed row from before #3214 reads back with no reason, a row without
+    /// one adds no key, and a stored reason survives the round trip.
+    #[test]
+    fn test_pre_failure_model_execution_forward_deserializes_to_none() {
+        let blob = br#"{
+            "model_name": "orders",
+            "started_at": "2024-01-01T12:00:00Z",
+            "finished_at": "2024-01-01T12:00:02Z",
+            "duration_ms": 2000,
+            "rows_affected": null,
+            "status": "failed",
+            "sql_hash": "",
+            "bytes_scanned": null,
+            "bytes_written": null
+        }"#;
+        let mut exec: ModelExecution =
+            serde_json::from_slice(blob).expect("pre-field record must read");
+        assert_eq!(exec.failure, None);
+        let written = serde_json::to_string(&exec).unwrap();
+        assert!(!written.contains("\"failure\""), "{written}");
+
+        exec.failure = Some(FailureRecord {
+            cause: "error".to_string(),
+            failure_kind: Some("query-rejected".to_string()),
+            failure_class: Some("permanent".to_string()),
+            error: "no such table".to_string(),
+            recipe_hash: Some("abc".to_string()),
+        });
+        let back: ModelExecution =
+            serde_json::from_str(&serde_json::to_string(&exec).unwrap()).unwrap();
+        assert_eq!(back.failure, exec.failure);
+    }
+
+    /// A label from a later binary is kept, and a `failure` of another shape
+    /// reads as `None` without failing the row.
+    #[test]
+    fn test_an_unreadable_failure_reads_as_none() {
+        let row = |failure: serde_json::Value| -> ModelExecution {
+            serde_json::from_value(serde_json::json!({
+                "model_name": "orders",
+                "started_at": "2024-01-01T12:00:00Z",
+                "finished_at": "2024-01-01T12:00:02Z",
+                "duration_ms": 2000,
+                "rows_affected": null,
+                "status": "failed",
+                "sql_hash": "",
+                "bytes_scanned": null,
+                "bytes_written": null,
+                "failure": failure,
+            }))
+            .expect("the row must read")
+        };
+        let newer = row(serde_json::json!({
+            "cause": "later-cause", "failure_kind": "later-kind", "error": "e", "extra": 1
+        }));
+        assert_eq!(newer.failure.expect("kept").cause, "later-cause");
+        assert_eq!(row(serde_json::json!("not an object")).failure, None);
+        assert_eq!(row(serde_json::json!({"cause": 7})).failure, None);
     }
 
     /// A record from before #2759 reads back with no decisions, and a record
@@ -16292,6 +16429,7 @@ mod tests {
     #[test]
     fn test_v11_model_execution_round_trips_recipe_identity() {
         let exec = ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),
@@ -16356,6 +16494,7 @@ mod tests {
         let ts: chrono::DateTime<chrono::Utc> = "2024-01-01T12:00:00Z".parse().unwrap();
 
         let exec = ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),

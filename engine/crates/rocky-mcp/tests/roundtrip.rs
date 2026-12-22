@@ -5645,6 +5645,7 @@ fn seed_run_history(models_dir: &Path) {
         finished_at: now + chrono::Duration::seconds(2),
         status: RunStatus::Success,
         models_executed: vec![ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),

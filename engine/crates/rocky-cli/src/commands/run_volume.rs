@@ -1027,6 +1027,21 @@ fn describe_breach(check: &VolumeCheckOutput, partition: Option<&str>) -> Option
     ))
 }
 
+/// Why a check that failed its build did so, for the run record: its own
+/// breach, or the open breach of an earlier run that holds the model.
+pub(crate) fn failure_summary(check: &VolumeCheckOutput, partition: Option<&str>) -> String {
+    Some(check)
+        .filter(|c| c.fails_the_model())
+        .and_then(|c| describe_breach(c, partition))
+        .or_else(|| check.reason.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "{}: an open volume breach holds the model failed",
+                subject(&check.model, partition)
+            )
+        })
+}
+
 /// `SELECT COUNT(*)` on a written table, over the rows `filter` selects
 /// when given. The error is the reason the verdict is `not_evaluated`.
 pub(crate) async fn count_rows(
@@ -3181,6 +3196,15 @@ mod tests {
                 .map(|(e, _)| e.status.as_str())
                 .collect();
             assert_eq!(statuses, ["success", "failed"], "{by_partition:?}");
+            assert_eq!(by_partition[0].0.failure, None);
+            let failure = by_partition[1].0.failure.as_ref().expect("a reason");
+            assert_eq!(failure.cause, "volume");
+            assert_eq!(failure.failure_kind, None);
+            assert!(
+                failure.error.contains("partition '2024-01-02'")
+                    && failure.error.contains("above max_rows = 2"),
+                "{failure:?}"
+            );
             assert_eq!(by_partition[0].1["verdict"], "in_range");
             assert_eq!(by_partition[1].1["verdict"], "above_max");
             assert!(by_partition[1].0.due_at.is_none());
@@ -3433,6 +3457,10 @@ mod tests {
             assert_eq!(executions.len(), 1, "{executions:?}");
             assert_eq!(executions[0].status, "failed");
             assert_eq!(executions[0].due_at, None, "no delivery over a breach");
+            // This load is in range: the reason is the open breach's, not its own.
+            let failure = executions[0].failure.as_ref().expect("a reason");
+            assert_eq!(failure.cause, "volume");
+            assert_eq!(Some(failure.error.as_str()), volume["reason"].as_str());
             assert!(
                 executions_of(&record, "down")
                     .iter()
