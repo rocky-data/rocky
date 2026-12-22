@@ -17,7 +17,9 @@
 use anyhow::{Context, Result};
 use rocky_core::models::StrategyConfig;
 use rocky_core::traits::{SqlDialect, WarehouseAdapter};
-use rocky_ir::{ColumnInfo, MaterializationStrategy, ModelIr, OnSchemaChange, TableRef};
+use rocky_ir::{
+    ColumnInfo, ColumnSelection, MaterializationStrategy, ModelIr, OnSchemaChange, TableRef,
+};
 
 /// What [`prepare`] decided for one incremental run against an existing target.
 #[derive(Debug)]
@@ -194,6 +196,59 @@ pub(super) async fn prepare(
     }))
 }
 
+/// The IR to generate SQL from when a MERGE updates every column, or `None`
+/// for every other model.
+///
+/// A `merge` model with no `update_columns`, and an `incremental` model with a
+/// `unique_key`, list the columns to update. The compiler's `typed_columns`
+/// can be incomplete (a star over a source it has not described), and a column
+/// missing from the list is never updated (#3191). So the
+/// list is read from the warehouse with a zero-row query of the model.
+///
+/// The returned IR carries those names in `typed_columns`. It is for SQL
+/// generation only: the recipe identity keeps the compiler's IR. When the
+/// adapter reports no names, or one that is not a plain identifier, the list
+/// is left empty and the MERGE updates `*`, which a dialect without
+/// `UPDATE SET *` refuses.
+///
+/// # Errors
+///
+/// The zero-row query of the model failed.
+pub(super) async fn merge_columns_ir(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<Option<ModelIr>> {
+    let updates_every_column = match &model_ir.materialization {
+        MaterializationStrategy::Merge { update_columns, .. } => {
+            matches!(update_columns, ColumnSelection::All)
+        }
+        MaterializationStrategy::Incremental { unique_key, .. } => !unique_key.is_empty(),
+        _ => false,
+    };
+    if !updates_every_column {
+        return Ok(None);
+    }
+    let mut names = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
+    if names
+        .iter()
+        .any(|name| rocky_sql::validation::validate_identifier(name).is_err())
+    {
+        names.clear();
+    }
+    let mut with_columns = model_ir.clone();
+    with_columns.typed_columns = names
+        .into_iter()
+        .map(|name| rocky_ir::TypedColumn {
+            name,
+            data_type: rocky_ir::RockyType::Unknown,
+            nullable: true,
+        })
+        .collect();
+    Ok(Some(with_columns))
+}
+
 /// A warning for a `merge` model whose existing target still has columns the
 /// model no longer outputs (#2707), or `None`.
 ///
@@ -304,7 +359,7 @@ async fn probe_output_columns(
         .map_err(anyhow::Error::from)
         .with_context(|| {
             format!(
-                "model '{}': reading its output columns to compare with {target_ref} failed",
+                "model '{}': reading its output columns for {target_ref} failed",
                 model_ir.name
             )
         })?;

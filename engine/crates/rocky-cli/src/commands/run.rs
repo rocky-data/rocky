@@ -18708,8 +18708,15 @@ async fn execute_one_plain_model(
     // `INSERT`/`MERGE` into it); `MaterializedView`/`DynamicTable` are a
     // third and fourth object kind this binary check does not model.
     // Generate every statement before a permitted destructive change.
+    // A MERGE that updates every column takes its column list from the
+    // warehouse, not from the compiler's possibly incomplete types (#3191).
+    let merge_ir =
+        super::run_incremental::merge_columns_ir(&model_ir, warehouse, dialect, &target_ref)
+            .await
+            .with_context(|| format!("model '{model_name}' failed"))?;
+    let sql_ir = merge_ir.as_ref().unwrap_or(&model_ir);
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
-        &model_ir,
+        sql_ir,
         dialect,
         warehouse.warehouse_name(),
     )?;
@@ -18721,7 +18728,7 @@ async fn execute_one_plain_model(
         model_ir.materialization,
         rocky_ir::MaterializationStrategy::Incremental { .. }
     ) {
-        super::run_incremental::prepare(model, &model_ir, warehouse, dialect).await?
+        super::run_incremental::prepare(model, sql_ir, warehouse, dialect).await?
     } else {
         None
     };
