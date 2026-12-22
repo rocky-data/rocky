@@ -22370,7 +22370,9 @@ async fn process_table(
     // #3205: a target that already holds the newest batch (a `full_refresh`
     // copy lands it) has nothing held back. The check counts the whole source,
     // and no note says rows are waiting.
-    let hold_back = hold_back.filter(|cutoff| !holds_newest_batch(target_max, cutoff.held_max));
+    let target_holds_newest = hold_back
+        .as_ref()
+        .is_some_and(|cutoff| holds_newest_batch(target_max, cutoff.held_max));
 
     let mut notes = swap_notes;
     if let Some(cutoff) = &hold_back {
@@ -22382,18 +22384,20 @@ async fn process_table(
             None => true,
             Some(max) => !use_full_refresh && Some(max) == prior_watermark,
         };
-        notes.push(
+        notes.extend(
             held_back_note(
                 warehouse,
                 dialect,
                 &model_ir,
                 cutoff,
                 landed_nothing,
+                target_holds_newest,
                 &target_table,
             )
             .await,
         );
     }
+    let hold_back = hold_back.filter(|_| !target_holds_newest);
 
     let deferred_watermark = Some(DeferredWatermark {
         state_key: target_table.state_key(),
@@ -22536,7 +22540,9 @@ async fn process_table(
 /// Whether the target already holds rows at or above the hold-back cutoff.
 ///
 /// A held-back copy lands only rows below it, so this means an earlier copy,
-/// such as a `full_refresh`, brought the newest batch.
+/// such as a `full_refresh`, brought the newest batch. It also reads this way
+/// when the cutoff literal is too high and the copy itself landed the batch;
+/// [`held_back_note`] warns about that case.
 fn holds_newest_batch(
     target_max: Option<chrono::DateTime<Utc>>,
     held_max: chrono::DateTime<Utc>,
@@ -22550,14 +22556,18 @@ fn holds_newest_batch(
 /// (<bound>)`. A copy that landed nothing gets its own wording, so an
 /// operator can tell a held-back table from a broken one. A failed count is
 /// a warning, never a table failure: the copy itself already succeeded.
+///
+/// The count runs even when the target already holds the newest batch, so a
+/// cutoff no source row reaches is still warned about. There is no note then.
 async fn held_back_note(
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn rocky_core::traits::SqlDialect,
     model_ir: &ModelIr,
     cutoff: &HoldBackCutoff,
     landed_nothing: bool,
+    target_holds_newest: bool,
     target_table: &TableRef,
-) -> String {
+) -> Option<String> {
     let HoldBackCutoff {
         timestamp_column,
         held_max,
@@ -22571,7 +22581,7 @@ async fn held_back_note(
         },
         Err(e) => Err(format!("could not build the count query: {e}")),
     };
-    match count {
+    let note = match count {
         Ok(n) => {
             if n == 0 {
                 // The source held a row at `held_max` when it was read, so
@@ -22616,7 +22626,8 @@ async fn held_back_note(
                 )
             }
         }
-    }
+    };
+    (!target_holds_newest).then_some(note)
 }
 
 /// The check inputs one replication target contributes after its copy.
@@ -23028,7 +23039,7 @@ struct CheckSinks<'a> {
 /// `held_max` is the hold-back cutoff the checkpoint row stored (#2376).
 /// The copy held back the source rows at or above it, so `row_count` counts
 /// the source below it, as it would have on the run that copied it. `None`
-/// means that copy had no cutoff.
+/// means that copy had no cutoff, or the target already held the newest batch.
 async fn collect_resumed_table_checks(
     warehouse: &dyn WarehouseAdapter,
     pipeline: &ReplicationPipelineConfig,
@@ -23046,8 +23057,8 @@ async fn collect_resumed_table_checks(
         .clone()
         .unwrap_or_else(|| pipeline.timestamp_column.clone());
     // A checkpoint row with no cutoff is a table the run pruned as unchanged
-    // (it never read the source MAX), or one whose source had no MAX when it
-    // was copied. A pruned source is unchanged since the held-back copy that
+    // (it never read the source MAX), one whose source had no MAX when it was
+    // copied, or one whose target already held the newest batch. A pruned source is unchanged since the held-back copy that
     // filled the target, so its MAX now is that copy's cutoff. Read it, for an
     // incremental table with a `row_count` check only. A failed read counts
     // the whole source, as before.
@@ -37192,6 +37203,124 @@ backend = "local"
             .into_iter()
             .map(|row| row[0].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// DuckDB whose `MAX` reads round up past the newest row, standing in for
+    /// an adapter that parses a cutoff above the true maximum.
+    #[cfg(feature = "duckdb")]
+    struct RoundedUpMax<'a>(&'a rocky_duckdb::adapter::DuckDbWarehouseAdapter);
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl rocky_core::traits::WarehouseAdapter for RoundedUpMax<'_> {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            self.0.dialect()
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.0.execute_statement(sql).await
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            let mut result = self.0.execute_query(sql).await?;
+            if sql.starts_with("SELECT MAX(") {
+                for cell in result.rows.iter_mut().flatten() {
+                    if !cell.is_null() {
+                        *cell = "2026-03-02 11:00:00".into();
+                    }
+                }
+            }
+            Ok(result)
+        }
+
+        async fn describe_table(
+            &self,
+            table: &rocky_ir::TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<rocky_ir::ColumnInfo>> {
+            self.0.describe_table(table).await
+        }
+    }
+
+    /// #3205: a target that holds the newest batch gets no held-back note. A
+    /// cutoff above every source row looks the same from the target, so it
+    /// must still be warned about.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_cutoff_above_every_source_row_is_warned_about() {
+        use rocky_core::traits::WarehouseAdapter;
+        use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const WARNING: &str = "no source row is at or above the hold-back cutoff";
+
+        let adapter = DuckDbWarehouseAdapter::in_memory().unwrap();
+        for sql in [
+            "CREATE SCHEMA src",
+            "CREATE SCHEMA tgt",
+            "CREATE TABLE src.events (id INTEGER, ts TIMESTAMP)",
+            "INSERT INTO src.events VALUES \
+                (1, TIMESTAMP '2026-03-01 10:00:00'), \
+                (2, TIMESTAMP '2026-03-02 10:00:00')",
+        ] {
+            adapter.execute_statement(sql).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline("strategy = \"incremental\"\ntimestamp_column = \"ts\"\n");
+
+        let captured = Capture::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let outcome = process_table(
+            &RoundedUpMax(&adapter),
+            &state,
+            &pipeline,
+            &hold_back_task(),
+            false,
+        )
+        .await
+        .expect("the copy succeeds");
+        let TableOutcome::Materialized(first) = outcome else {
+            panic!("the table must materialize");
+        };
+        assert_eq!(target_ids(&adapter).await, ["1", "2"]);
+        assert!(first.hold_back.is_none(), "{:?}", first.hold_back);
+        assert!(
+            first.materialization.notes.is_empty(),
+            "{:?}",
+            first.materialization.notes
+        );
+        let logged = String::from_utf8(std::mem::take(&mut *captured.0.lock().unwrap())).unwrap();
+        assert!(logged.contains(WARNING), "{logged}");
+
+        // A true cutoff over the same target: no note and no warning.
+        let next = hold_back_copy(&adapter, &state).await;
+        assert!(next.hold_back.is_none(), "{:?}", next.hold_back);
+        assert!(
+            next.materialization.notes.is_empty(),
+            "{:?}",
+            next.materialization.notes
+        );
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains(WARNING), "{logged}");
     }
 
     /// #2376, the bug and the fix across three runs.
