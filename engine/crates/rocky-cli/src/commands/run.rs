@@ -43193,7 +43193,7 @@ backend = "local"
         write_plain_model(&models_dir, "bad_b", "SELECT * FROM main.missing_b");
         let db = tmp.path().join("ff.duckdb");
         let (mut out, result) = run_models_fail_fast(&models_dir, &db, 2).await;
-        let err = result.err().expect("fail-fast surfaces the error");
+        let err = result.expect_err("fail-fast surfaces the error");
         out.tables_failed += 1;
         out.push_fail_fast_error(crate::output::TableErrorOutput {
             asset_key: vec!["<runtime>".to_string()],
