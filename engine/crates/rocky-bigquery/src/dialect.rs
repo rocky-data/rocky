@@ -32,6 +32,20 @@ impl SqlDialect for BigQueryDialect {
         "bigquery"
     }
 
+    /// A zero-row wrap reads column names only. `LIMIT` alone does not cut
+    /// the bytes BigQuery reads from an unclustered table, so a zero-row
+    /// wrap also carries a constant-false filter.
+    fn wrap_select_limited(
+        &self,
+        inner: &str,
+        alias: &str,
+        select_list: &str,
+        limit: u64,
+    ) -> String {
+        let filter = if limit == 0 { " WHERE FALSE" } else { "" };
+        format!("SELECT {select_list} FROM ({inner}) AS {alias}{filter} LIMIT {limit}")
+    }
+
     /// GoogleSQL's `'…'` literal processes backslash escapes; a quote is
     /// `\'` and a backslash is `\\`.
     ///
@@ -486,6 +500,21 @@ impl SqlDialect for BigQueryDialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3191: a zero-row wrap carries a constant-false filter; any other limit
+    /// does not.
+    #[test]
+    fn a_zero_row_wrap_filters_every_row_out() {
+        let d = BigQueryDialect;
+        assert_eq!(
+            d.wrap_select_limited("SELECT 1", "p", "*", 0),
+            "SELECT * FROM (SELECT 1) AS p WHERE FALSE LIMIT 0"
+        );
+        assert_eq!(
+            d.wrap_select_limited("SELECT 1", "p", "*", 5),
+            "SELECT * FROM (SELECT 1) AS p LIMIT 5"
+        );
+    }
 
     /// #2376: the hold-back bound reuses `watermark_where`'s column and
     /// literal, so the two bounds compare the same way.
