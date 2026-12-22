@@ -4315,7 +4315,7 @@ pub(crate) fn scrub_job_outcome(
     (result, error, rocky_core::state::CURRENT_REDACTION_VERSION)
 }
 
-fn job_status_from(job: PersistedJob) -> JobStatus {
+pub(crate) fn job_status_from(job: PersistedJob) -> JobStatus {
     // A record written before the scrub existed may hold an unredacted result
     // or error, and nothing distinguishes a safe legacy string from one
     // carrying a resolved value. Lifecycle fields still answer — a poller

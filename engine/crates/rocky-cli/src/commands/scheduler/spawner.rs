@@ -59,6 +59,35 @@ impl JobsModelSpawner {
     }
 }
 
+/// The `running` record of a run the scheduler starts.
+///
+/// Extracted for the same reason [`finish_scheduler_job`] is: the tests
+/// cannot reach the body of `run`.
+///
+/// The job id IS the submission id: `GET /api/v1/jobs/{submission_id}` and
+/// the run's `run_history` entry share one key.
+fn running_job_record(submission_id: String) -> PersistedJob {
+    let started = chrono::Utc::now().to_rfc3339();
+    PersistedJob {
+        job_id: submission_id,
+        kind: "run".to_string(),
+        state: job_state_str(JobState::Running).to_string(),
+        submitted_at: started.clone(),
+        started_at: Some(started),
+        finished_at: None,
+        from_scheduler: true,
+        actor: None,
+        cancelled_by: None,
+        error: None,
+        result: None,
+        // The SECOND writer of a job record. Without this stamp every
+        // scheduler-run job would read as pre-redaction forever, and
+        // `GET /api/v1/jobs/{id}` would withhold its error for a record
+        // this binary wrote (#1897).
+        redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
+    }
+}
+
 /// Apply a finished run's outcome to its job record.
 ///
 /// Pure, and extracted for the same reason [`crate::api::scrub_job_outcome`]
@@ -98,27 +127,7 @@ fn finish_scheduler_job(mut record: PersistedJob, exit_code: i32) -> PersistedJo
 #[async_trait]
 impl Spawner for JobsModelSpawner {
     async fn run(&self, request: &SpawnRequest) -> RunOutcome {
-        let started = chrono::Utc::now().to_rfc3339();
-        // The job id IS the submission id: `GET /api/v1/jobs/{submission_id}`
-        // and the run's `run_history` entry share one key.
-        let mut record = PersistedJob {
-            job_id: request.submission_id.clone(),
-            kind: "run".to_string(),
-            state: job_state_str(JobState::Running).to_string(),
-            submitted_at: started.clone(),
-            started_at: Some(started),
-            finished_at: None,
-            from_scheduler: true,
-            actor: None,
-            cancelled_by: None,
-            error: None,
-            result: None,
-            // The SECOND writer of a job record. Without this stamp every
-            // scheduler-run job would read as pre-redaction forever, and
-            // `GET /api/v1/jobs/{id}` would withhold its error for a record
-            // this binary wrote (#1897).
-            redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
-        };
+        let mut record = running_job_record(request.submission_id.clone());
         // Record `running` BEFORE spawning so a crash mid-run still reports honest
         // status on restart. The reconciler has already released the state store
         // (it closes around every spawn), so this open never self-contends.
@@ -152,6 +161,16 @@ mod tests {
             result: None,
             redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
         }
+    }
+
+    /// The record the scheduler writes says who started the run, and the API
+    /// answer keeps that (#3119).
+    #[test]
+    fn a_scheduler_job_reports_from_scheduler() {
+        let running = running_job_record("sched-1".to_string());
+        assert!(running.from_scheduler);
+        let status = crate::api::job_status_from(finish_scheduler_job(running, 0));
+        assert!(status.from_scheduler);
     }
 
     /// #1897. The writer nobody was looking for stamps its records.

@@ -2408,6 +2408,8 @@ fn operation_object(route: &Route) -> Value {
                  queues nothing. Without it, the body hash is the id while the \
                  demand is pending."
             }
+            // Deliberate: a header added to the route table without a
+            // description stops the export.
             other => unreachable!("no description for request header `{other}`"),
         };
         params.push(json!({
