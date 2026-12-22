@@ -660,3 +660,73 @@ fn a_principal_id_after_the_subcommand_is_refused_beside_the_caller_flag() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--principal-id"), "{stderr}");
 }
+
+/// `rocky token new` with `overrides` in place of the good values.
+fn token_new(overrides: &[(&str, &str)], extra: &[&str]) -> Output {
+    let mut command = rocky();
+    command.env("RUST_LOG", "trace").args(["token", "new"]);
+    for (flag, good) in [
+        ("--token-id", "dana-1"),
+        ("--name", "dana"),
+        ("--class", "human"),
+        ("--scope", "full"),
+        ("--expires", "never"),
+    ] {
+        let value = overrides.iter().find(|(f, _)| *f == flag);
+        command.args([flag, value.map_or(good, |(_, v)| v)]);
+    }
+    command.args(extra).output().unwrap()
+}
+
+/// The entry goes to stdout and the secret to stderr, once. Appended to a
+/// token file, even one with no final newline, the entry lets the secret in.
+#[test]
+fn a_new_token_works_once_its_entry_is_in_the_file() {
+    let out = ok(token_new(&[], &[]));
+    let entry = String::from_utf8(out.stdout).unwrap();
+    let shown = String::from_utf8(out.stderr).unwrap();
+    let secret = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("secret: "))
+        .expect("the secret on stderr");
+    let hex = secret.strip_prefix("rocky_").unwrap();
+    assert_eq!(hex.len(), 64);
+    assert_eq!(shown.matches(hex).count(), 1, "printed more than once");
+    assert!(!entry.contains(hex), "the secret is on stdout");
+    assert!(entry.contains(&format!("digest = \"sha256:{}\"", digest(secret))));
+
+    let project = Project::new("");
+    let file = project.dir.path().join("tokens.toml");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{}{entry}", before.trim_end())).unwrap();
+    let server = project.serve(&[]);
+    let id = server.submit(secret, "run", "{}");
+    let job = server.settled(&id);
+    assert_eq!(job["actor"]["name"], "dana", "{job}");
+    assert_eq!(job["actor"]["token_id"], "dana-1", "{job}");
+}
+
+/// A refused value prints no entry and no secret.
+#[test]
+fn a_refused_new_token_prints_nothing_to_use() {
+    /// Replaced flags, extra arguments, and a word of the refusal.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
+    let cases: [Case; 8] = [
+        (&[("--name", "Dana")], &[], "name"),
+        (&[("--name", "unnamed")], &[], "name"),
+        (&[("--token-id", "dana 1")], &[], "token_id"),
+        (&[("--expires", "tomorrow")], &[], "expires"),
+        (&[("--expires", "2020-01-01T00:00:00Z")], &[], "future"),
+        (&[("--scope", "admin")], &[], "scope"),
+        (&[], &["--output", "json"], "text only"),
+        (&[], &["--output", "md"], "text only"),
+    ];
+    for (overrides, extra, reason) in cases {
+        let out = token_new(overrides, extra);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{overrides:?} {extra:?}");
+        assert!(out.stdout.is_empty(), "{overrides:?} {extra:?}");
+        assert!(!err.contains("rocky_"), "{err}");
+        assert!(err.contains(reason), "{err}");
+    }
+}

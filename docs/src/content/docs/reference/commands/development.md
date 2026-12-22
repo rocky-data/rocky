@@ -338,6 +338,65 @@ rocky serve --host 0.0.0.0 --token "$ROCKY_SERVE_TOKEN" --allowed-origin https:/
 
 ---
 
+## `rocky token new`
+
+Make a [named token](/guides/embedding/#named-tokens) for `rocky serve --token-file`: a 256-bit secret, and the `[[token]]` entry to add to the file. Rocky stores neither.
+
+```bash
+rocky token new --token-id <ID> --name <NAME> --class <CLASS> --scope <SCOPE> --expires <TIME>
+```
+
+### Flags
+
+Every flag is required. There are no defaults, so the command line states what the token may do.
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--token-id <ID>` | `String` | This token's own id. Never reuse one. The command does not read your file, so it cannot check. |
+| `--name <NAME>` | `String` | The person who holds the token. `unnamed`, `unrecorded` and names that start with `mcp-` are reserved. |
+| `--class <CLASS>` | `human` \| `agent` | An `agent` token's jobs follow the agent policy rules, and it cannot approve. |
+| `--scope <SCOPE>` | `full` \| `read-only` | What the token may do. |
+| `--expires <TIME>` | `String` | An RFC 3339 time in the future, such as `2027-06-30T00:00:00Z`, or `never`. |
+
+A bad value is refused before anything prints.
+
+### Output
+
+```text
+stderr:  secret: rocky_<64 hex digits>     for the token's owner, shown once
+stdout:  [[token]] ...                     for the token file, digest only
+```
+
+`>> file` therefore saves the entry without the secret. The output is always text: `--output json` and `--output md` are refused.
+
+Do not run the command in CI, and do not redirect stderr to a file. Both keep the secret. A terminal's scrollback keeps it too.
+
+### Example
+
+```bash
+rocky token new --token-id alice-laptop --name alice \
+  --class human --scope full --expires 2027-06-30T00:00:00Z
+```
+
+```toml
+[[token]]
+token_id = "alice-laptop"
+name = "alice"
+class = "human"
+scope = "full"
+digest = "sha256:<64 hex digits>"
+expires = "2027-06-30T00:00:00Z"
+revoked = false
+```
+
+To add an entry while the server runs, append to a copy and `mv` it into place. See [Named tokens](/guides/embedding/#named-tokens).
+
+### Related Commands
+
+- [`rocky serve`](#rocky-serve) -- `--token-file` reads the entry
+
+---
+
 ## `rocky lsp`
 
 Start the language server for editors. It gives diagnostics, completions, hover information and go-to-definition for Rocky models. It talks over stdin and stdout. An editor starts it; you rarely run it by hand.
