@@ -66,8 +66,8 @@ struct MissingTimestampColumn {
 /// replaces the unconfirmed target stores its newest timestamp; a later
 /// `full_refresh` copy stores the run time.
 const REPEATED_FULL_REFRESH_ADVICE: &str = "if you copy a table with full_refresh more than \
-     once, run rocky state reconcile-watermark --pipeline <name> after the last copy, before \
-     the next incremental run";
+     once, run rocky state reconcile-watermark --pipeline <name> --table <catalog.schema.table> \
+     for that table after the last copy, before the next incremental run";
 
 /// A `full_refresh` copy settles only the tables it replaces (#3185), so this
 /// refusal can return for another table of the same run (#3170, #3176). A
@@ -99,9 +99,10 @@ fn catalogless_snowflake_advice(dialect: &str, target: &TableRef) -> Option<Stri
      not stored; Rocky refuses to append again from the old watermark, because the same rows \
      could be added twice. Check that {table} holds every source row up to its maximum: rows \
      missing below it are never copied again. Then run rocky state reconcile-watermark --pipeline \
-     <name> to store its watermark from the target, or copy it once with the full_refresh strategy. \
-     If {table} was dropped, only a full_refresh copy rebuilds it. A full_refresh copy can store \
-     the run time as the watermark: after the last one, run reconcile-watermark before the next \
+     <name> --table {table} to store its watermark from the target, or copy it once with the \
+     full_refresh strategy (add --no-prune if prune_unchanged is on). If {table} was dropped, \
+     only a full_refresh copy rebuilds it. A full_refresh copy can store the run time as the \
+     watermark: after the last one, run that reconcile-watermark command before the next \
      incremental run{}",
     way_out.as_deref().map(|advice| format!(". {advice}")).unwrap_or_default()
 )]
@@ -190,7 +191,7 @@ struct IncrementalRestoreFailedAdvice {
      restores {backup} and rebuilds it. Or keep the rebuilt table, but first check that {target} \
      holds every source row up to {target_max}: rows missing below it, for example after a copy \
      that wrote only some rows, are never copied again. Then run rocky state \
-     reconcile-watermark --pipeline <name>: it stores the {target} maximum as the watermark, and \
+     reconcile-watermark --pipeline <name> --table {target}: it stores the {target} maximum as the watermark, and \
      the next run copies only newer rows. Then drop {backup}. The drop fix assumes {backup} is \
      the table the rebuild moved aside. If it is older (a swap that could not drop it, then a \
      copy that failed part way), check both tables before you drop either"
@@ -3868,7 +3869,8 @@ fn ensure_run_is_resumable(state_store: &StateStore, progress: &RunProgress) -> 
                  watermarks were saved. Run the affected tables with the full_refresh \
                  strategy and --no-prune, without a resume flag, to replace their \
                  data and re-run checks. Then run rocky state reconcile-watermark \
-                 --pipeline <name> before returning to incremental."
+                 --pipeline <name> --table <catalog.schema.table> for each affected \
+                 table before returning to incremental."
             } else if progress
                 .watermark_recovery_tables
                 .as_ref()
@@ -3890,7 +3892,8 @@ fn ensure_run_is_resumable(state_store: &StateStore, progress: &RunProgress) -> 
                  without a resume flag, to replace their data and re-run checks. \
                  Keep full_refresh until the \
                  saved incremental cursor is reconciled with rocky state \
-                 reconcile-watermark --pipeline <name>; \
+                 reconcile-watermark --pipeline <name> --table <catalog.schema.table> \
+                 for each affected table; \
                  do not return to incremental with a wall-clock refresh cursor."
             };
             anyhow::bail!(
@@ -3898,7 +3901,8 @@ fn ensure_run_is_resumable(state_store: &StateStore, progress: &RunProgress) -> 
                  record is missing; resuming would skip the post-copy checks and report a \
                  false success. Affected tables: {tables}. {guidance} \
                  Manual recovery: rocky state reconcile-watermark --pipeline <name> \
-                 repairs cursors from target data. A full_refresh run with --no-prune \
+                 --table <catalog.schema.table>, once per affected table, repairs cursors \
+                 from target data. A full_refresh run with --no-prune \
                  is an alternative; reconcile the cursor before returning to incremental.",
                 progress.run_id
             );
@@ -21152,7 +21156,8 @@ fn unchecked_append_context(
     format!(
         "could not check {table}, which unfinished run '{run_id}' of pipeline '{pipeline}' may \
          have appended to. Check it, or copy it once with `strategy = \"full_refresh\"`, which \
-         skips this check and rebuilds a dropped table; {advice}",
+         skips this check and rebuilds a dropped table (add --no-prune if prune_unchanged is \
+         on); {advice}",
         table = target.full_name(),
     )
 }
@@ -21253,7 +21258,8 @@ async fn reconcile_prior_watermarks(
                         .as_ref()
                         .is_some_and(|old| old.source == scope.source),
                     "cannot recover run '{}': its source contract differs from this invocation; \
-                     run full_refresh for {} without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     run full_refresh for {} without a resume flag first (add --no-prune if \
+                     prune_unchanged is on); {REPEATED_FULL_REFRESH_ADVICE}; \
                      {UNCHECKED_SIBLING_ADVICE}",
                     progress.run_id,
                     table.target.full_name()
@@ -21263,7 +21269,8 @@ async fn reconcile_prior_watermarks(
                         && current_table.source == table.source,
                     "cannot recover run '{}': source or watermark column for {} changed \
                      (original source {}, column '{}'; current source {}, column '{}'); \
-                     use full_refresh without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     use full_refresh without a resume flag first (add --no-prune if \
+                     prune_unchanged is on); {REPEATED_FULL_REFRESH_ADVICE}; \
                      {UNCHECKED_SIBLING_ADVICE}",
                     progress.run_id,
                     table.target.full_name(),
@@ -21279,7 +21286,8 @@ async fn reconcile_prior_watermarks(
                         || previous.timestamp_column == table.timestamp_column
                             && previous.source == table.source,
                     "conflicting recovery source/timestamp contracts for {}; use full_refresh \
-                     without a resume flag first; {REPEATED_FULL_REFRESH_ADVICE}; \
+                     without a resume flag first (add --no-prune if prune_unchanged is on); \
+                     {REPEATED_FULL_REFRESH_ADVICE}; \
                      {UNCHECKED_SIBLING_ADVICE}",
                     table.target.full_name()
                 );
@@ -60272,7 +60280,9 @@ timestamp_column = "ts"
         let raw = format!("{error:#}");
         assert!(
             raw.contains("newer than its stored watermark")
-                && raw.contains("rocky state reconcile-watermark --pipeline")
+                && raw.contains(
+                    "rocky state reconcile-watermark --pipeline <name> --table memory.tgt.events:"
+                )
                 && raw.contains("Then drop ")
                 && raw.contains(r#""memory"."tgt"."events__rocky_old""#),
             "{raw}"
@@ -64476,7 +64486,7 @@ timestamp_column = "ts"
             assert!(message.contains("without a resume flag"), "{message}");
             assert!(message.contains("full_refresh"), "{message}");
             assert!(
-                message.contains("rocky state reconcile-watermark"),
+                message.contains("--table <catalog.schema.table>, once per affected table"),
                 "{message}"
             );
 
@@ -64505,6 +64515,10 @@ timestamp_column = "ts"
             );
             assert!(message.contains("Keep full_refresh until"), "{message}");
             assert!(
+                message.contains("--table <catalog.schema.table> for each affected table"),
+                "{message}"
+            );
+            assert!(
                 message.contains("do not return to incremental"),
                 "{message}"
             );
@@ -64518,6 +64532,10 @@ timestamp_column = "ts"
             assert!(message.contains("predates recovery records"), "{message}");
             assert!(message.contains("full_refresh"), "{message}");
             assert!(message.contains("--no-prune"), "{message}");
+            assert!(
+                message.contains("--table <catalog.schema.table> for each affected"),
+                "{message}"
+            );
         }
         let error = rt
             .block_on(drive_resume_test_run(
@@ -64993,7 +65011,8 @@ timestamp_column = "ts"
         for needle in [
             "could not check memory.tgt.events",
             "strategy = \"full_refresh\"",
-            "rocky state reconcile-watermark --pipeline <name>",
+            "rocky state reconcile-watermark --pipeline <name> --table <catalog.schema.table>",
+            "--no-prune",
         ] {
             assert!(error.contains(needle), "{needle}: {error}");
         }
@@ -65481,6 +65500,8 @@ timestamp_column = "ts"
             "{refusal}"
         );
         assert!(refusal.ends_with(&format!(". {advice}")), "{refusal}");
+        assert!(refusal.contains("--table tgt.events "), "{refusal}");
+        assert!(refusal.contains("--no-prune"), "{refusal}");
         assert!(catalogless_snowflake_advice("snowflake", &target("db")).is_none());
         assert!(catalogless_snowflake_advice("duckdb", &target("")).is_none());
     }
