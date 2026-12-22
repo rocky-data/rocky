@@ -37747,7 +37747,7 @@ row_count = true
         drop(run);
         sink.settle_all().await.unwrap();
 
-        let store = StateStore::open(&state_path).unwrap();
+        let store = open_after_drop(&state_path).await;
         assert!(
             store
                 .get_watermark("warehouse.staging__acme.t00")
@@ -37808,7 +37808,7 @@ row_count = true
         drop(run);
         sink.settle_all().await.unwrap();
 
-        let store = StateStore::open(&state_path).unwrap();
+        let store = open_after_drop(&state_path).await;
         assert!(
             store
                 .get_watermark("warehouse.staging__acme.t00")
@@ -62760,6 +62760,34 @@ timestamp_column = "ts"
             .unwrap();
     }
 
+    /// Open the state store once every dropped run task has let go of it.
+    ///
+    /// Dropping a run aborts its copy tasks, but the runtime releases them,
+    /// and their store handles, after `drop` returns (#3209). Waits for the
+    /// writer lock itself; the deadline only stops a hang.
+    #[cfg(feature = "duckdb")]
+    async fn open_after_drop(state_path: &std::path::Path) -> StateStore {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match rocky_core::state::try_acquire_writer_lock(state_path) {
+                // Released at once: `open` takes the lock itself.
+                Ok(lock) => {
+                    drop(lock);
+                    return StateStore::open(state_path).unwrap();
+                }
+                Err(rocky_core::state::StateError::LockHeldByOther { .. }) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "a dropped run still holds {}",
+                        state_path.display()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
     #[cfg(feature = "duckdb")]
     async fn checkpoint_ordering_run(
         config: &std::path::Path,
@@ -65282,7 +65310,7 @@ timestamp_column = "ts"
                     sink.settle_all().await.unwrap();
                 }
             }
-            let store = StateStore::open(&state_path).unwrap();
+            let store = open_after_drop(&state_path).await;
             assert!(
                 store
                     .get_watermark("warehouse.staging__acme.t00")
