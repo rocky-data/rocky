@@ -2788,7 +2788,20 @@ impl StateStore {
         entries: &[(&str, &WatermarkState)],
         run_ids: &[&str],
     ) -> Result<usize, StateError> {
-        if entries.is_empty() && run_ids.is_empty() {
+        self.batch_set_watermarks_and_settle_runs(entries, run_ids, &[])
+    }
+
+    /// [`StateStore::batch_set_watermarks_and_confirm_runs`], and also drops
+    /// settled tables from the recovery plan of runs that stay unconfirmed
+    /// (#3185). Each `settled` pair is a run id and the state keys of targets
+    /// that need no recovery any more.
+    pub fn batch_set_watermarks_and_settle_runs(
+        &self,
+        entries: &[(&str, &WatermarkState)],
+        run_ids: &[&str],
+        settled: &[(&str, &[&str])],
+    ) -> Result<usize, StateError> {
+        if entries.is_empty() && run_ids.is_empty() && settled.is_empty() {
             return Ok(0);
         }
         let txn = self.db.begin_write()?;
@@ -2811,6 +2824,21 @@ impl StateStore {
                     }
                 };
                 progress.watermarks_confirmed = true;
+                let bytes = serde_json::to_vec(&progress)?;
+                table.insert(*run_id, bytes.as_slice())?;
+            }
+            for (run_id, targets) in settled {
+                let mut progress: RunProgress = match table.get(*run_id)? {
+                    Some(value) => serde_json::from_slice(value.value())?,
+                    None => {
+                        return Err(StateError::MissingRunProgress {
+                            run_id: (*run_id).to_string(),
+                        });
+                    }
+                };
+                if let Some(tables) = progress.watermark_recovery_tables.as_mut() {
+                    tables.retain(|t| !targets.contains(&t.target.state_key().as_str()));
+                }
                 let bytes = serde_json::to_vec(&progress)?;
                 table.insert(*run_id, bytes.as_slice())?;
             }
