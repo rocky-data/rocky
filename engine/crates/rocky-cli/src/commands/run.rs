@@ -37312,6 +37312,20 @@ backend = "local"
         assert!(logged.contains(WARNING), "{logged}");
 
         // A true cutoff over the same target: no note and no warning.
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-03-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let key = &first.deferred_watermark.as_ref().unwrap().state_key;
+        state
+            .set_watermark(
+                key,
+                &rocky_ir::WatermarkState {
+                    last_value: t2,
+                    updated_at: t2,
+                    append_unconfirmed: false,
+                },
+            )
+            .unwrap();
         let next = hold_back_copy(&adapter, &state).await;
         assert!(next.hold_back.is_none(), "{:?}", next.hold_back);
         assert!(
