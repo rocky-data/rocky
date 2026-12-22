@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 const CONFIG: &str = r#"
 [adapter]
@@ -64,7 +64,17 @@ fn change_source(dir: &Path) {
 }
 
 fn run(dir: &Path) {
-    let out = Command::new(env!("CARGO_BIN_EXE_rocky"))
+    let out = try_run(dir);
+    assert!(
+        out.status.success(),
+        "rocky run failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+fn try_run(dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rocky"))
         .args(["--output", "json"])
         .arg("--config")
         .arg(dir.join("rocky.toml"))
@@ -74,13 +84,7 @@ fn run(dir: &Path) {
         .current_dir(dir)
         .env("RUST_LOG", "error")
         .output()
-        .expect("spawn rocky");
-    assert!(
-        out.status.success(),
-        "rocky run failed: {}\nstdout: {}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
+        .expect("spawn rocky")
 }
 
 fn statuses(dir: &Path, table: &str) -> Vec<(i64, String)> {
@@ -161,4 +165,35 @@ fn keyed_incremental_over_an_undescribed_star_updates_every_column() {
     change_source(dir.path());
     run(dir.path());
     assert_updated(dir.path(), "fixture.marts.m");
+}
+
+/// A column name the MERGE cannot list refuses the run and names the column.
+#[test]
+fn a_column_name_that_cannot_be_listed_is_named_in_the_refusal() {
+    let strategies = [
+        (MERGE, "SELECT *, 1 AS flag FROM raw.c\n"),
+        (
+            "type = \"incremental\"\ntimestamp_column = \"updated_at\"\nunique_key = [\"id\"]",
+            "SELECT *, 1 AS flag FROM raw.c WHERE @incremental_filter\n",
+        ),
+    ];
+    for (strategy, sql) in strategies {
+        let dir = project();
+        exec(
+            dir.path(),
+            "ALTER TABLE raw.c ADD COLUMN \"order total\" INTEGER",
+        );
+        write_model(dir.path(), "m", "marts", strategy, "", sql);
+        let out = try_run(dir.path());
+        assert!(!out.status.success(), "{strategy}");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            printed.contains("output column 'order total' is not a plain identifier"),
+            "{strategy}: {printed}"
+        );
+    }
 }

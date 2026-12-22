@@ -18714,12 +18714,25 @@ async fn execute_one_plain_model(
         super::run_incremental::merge_columns_ir(&model_ir, warehouse, dialect, &target_ref)
             .await
             .with_context(|| format!("model '{model_name}' failed"))?;
-    let sql_ir = merge_ir.as_ref().unwrap_or(&model_ir);
+    let sql_ir = merge_ir.as_ref().map_or(&model_ir, |columns| &columns.ir);
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
         sql_ir,
         dialect,
         warehouse.warehouse_name(),
-    )?;
+    )
+    .map_err(|error| {
+        let error = anyhow::Error::from(error);
+        match merge_ir
+            .as_ref()
+            .and_then(|columns| columns.unlisted.as_ref())
+        {
+            Some(column) => error.context(format!(
+                "model '{model_name}': output column '{column}' is not a plain identifier, so \
+                 the MERGE cannot list the columns to update. Alias it in the model's SELECT"
+            )),
+            None => error,
+        }
+    })?;
     // An `incremental` model against an existing target: check its columns
     // against the target (`on_schema_change`), pick a positional or named
     // INSERT, and read the watermark it starts from. `None` leaves the target

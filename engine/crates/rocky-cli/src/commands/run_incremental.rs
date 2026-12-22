@@ -196,6 +196,16 @@ pub(super) async fn prepare(
     }))
 }
 
+/// What [`merge_columns_ir`] read for a MERGE that updates every column.
+pub(super) struct MergeColumns {
+    /// The IR to generate SQL from.
+    pub ir: ModelIr,
+    /// An output column that is not a plain identifier, which left the list
+    /// empty. A dialect without `UPDATE SET *` then refuses, and the run names
+    /// this column.
+    pub unlisted: Option<String>,
+}
+
 /// The IR to generate SQL from when a MERGE updates every column, or `None`
 /// for every other model.
 ///
@@ -219,7 +229,7 @@ pub(super) async fn merge_columns_ir(
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
     target_ref: &str,
-) -> Result<Option<ModelIr>> {
+) -> Result<Option<MergeColumns>> {
     let updates_every_column = match &model_ir.materialization {
         MaterializationStrategy::Merge { update_columns, .. } => {
             matches!(update_columns, ColumnSelection::All)
@@ -231,10 +241,11 @@ pub(super) async fn merge_columns_ir(
         return Ok(None);
     }
     let mut names = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
-    if names
+    let unlisted = names
         .iter()
-        .any(|name| rocky_sql::validation::validate_identifier(name).is_err())
-    {
+        .find(|name| rocky_sql::validation::validate_identifier(name).is_err())
+        .cloned();
+    if unlisted.is_some() {
         names.clear();
     }
     let mut with_columns = model_ir.clone();
@@ -246,7 +257,10 @@ pub(super) async fn merge_columns_ir(
             nullable: true,
         })
         .collect();
-    Ok(Some(with_columns))
+    Ok(Some(MergeColumns {
+        ir: with_columns,
+        unlisted,
+    }))
 }
 
 /// A warning for a `merge` model whose existing target still has columns the
