@@ -14131,6 +14131,39 @@ mod tests {
         assert!(fires("\"Updates\"", "updates", snowflake_either));
     }
 
+    /// #3038: `E024` names the two spellings, as written, when a `FROM` name
+    /// may be a table or a `WITH` name, and only then.
+    #[test]
+    fn test_e024_names_the_spellings_of_an_unsure_read() {
+        use crate::operand_check::OperandDialect;
+        let suggestion = |with: &str, read: &str, warehouse: &str| {
+            let mut model = make_time_interval_model("m", "order_date", TimeGrain::Day, None);
+            model.sql = format!(
+                "WITH {with} AS (SELECT order_date FROM upstream) SELECT order_date FROM {read}"
+            );
+            let cols = vec![typed_col("order_date", RockyType::Date, false)];
+            let dialect = OperandDialect::parse_dialect_of(warehouse);
+            check_time_interval_strategy(&model, &cols, dialect)
+                .into_iter()
+                .find(|d| &*d.code == "E024")
+                .and_then(|d| d.suggestion)
+                .expect("E024 with a suggestion")
+        };
+        let plain = "Add `WHERE <ts_col> >= @start_date AND <ts_col> < @end_date` to the model SQL";
+        for (with, read) in [("\"Updates\"", "updates"), ("updates", "\"Updates\"")] {
+            assert_eq!(
+                suggestion(with, read, "snowflake"),
+                format!(
+                    "{plain}. `FROM {read}` may read the `WITH` name `{with}` or a table, \
+                     depending on the warehouse or a setting: spell the two alike"
+                )
+            );
+            // DuckDB ignores the case: the read is the `WITH` name.
+            assert_eq!(suggestion(with, read, "duckdb"), plain);
+        }
+        assert_eq!(suggestion("updates", "updates", "snowflake"), plain);
+    }
+
     /// #2233: placeholders that bound nothing must not satisfy E024. Each of
     /// these bodies copies every source row on every partition run.
     #[test]
