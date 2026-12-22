@@ -36,8 +36,8 @@ pub struct ModelNotFound(pub String);
 /// Why `rocky plan --dag` stores no plan when it builds no run plan.
 const DAG_NEEDS_RUN_PLAN: &str = "rocky plan --dag stores a run plan, and none was built \
      (a transformation pipeline has no compiled models, or the build failed). A replication \
-     plan would run one pipeline, not the DAG, so no plan is stored. Use `rocky run --dag`, or \
-     plan each pipeline without --dag.";
+     plan would run one pipeline, not the DAG, so no plan is stored. Use `rocky run --dag`. \
+     Without --dag, a replication pipeline can still be planned on its own.";
 
 /// Bundle of `rocky plan` execution flags persisted into `RunPlan` so
 /// `rocky apply <plan-id>` can honour them. Mirrors the flag surface of

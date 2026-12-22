@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **run:** the agent policy gate of `rocky run` and `rocky run --dag` now reads only the files the pipeline's `models` glob selects (#3207). A broken file the run never loads no longer refuses it. `--dag` no longer reads `<config>/models` for seeds and for snapshot, load and quality writes. As in `rocky apply`, a `max_downstreams` count now covers only the pipeline's own files.
+- **apply:** the policy gate of a `--dag` run or plan now compiles models with the names the DAG provides (seeds, load pipelines), so a model that depends on a seed is no longer refused with "unknown dependency" (#3207).
+- **plan:** the refusal of `rocky plan --dag` no longer advises planning every pipeline without `--dag`; only a replication pipeline can be planned that way (#3207).
 - **run:** on a shadow or branch run with `[resilience] contain_failures`, a read that may be a table or a `WITH` name no longer cancels the ordering of another model's bare read (#3038). Such a read is now ordered one tier below a bare read, as a normal run orders it. Two of them that contradict each other order neither model and are reported, which `strict_scheduling` refuses. A failed producer still withholds both readers.
 - **compile:** a `FROM` name that one `WITH` name matches under only some of a warehouse's rules, over an older one it matches under all of them, is now read as a `WITH` name instead of "a table or a `WITH` name" (#3038). It adds no run-order edge and no ambiguity warning.
 - **compile:** on DuckDB, a `FROM` name that differs from a `WITH` name only in the case of a letter outside ASCII is now read as a table, as DuckDB reads it (#3038).

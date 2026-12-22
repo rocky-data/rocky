@@ -38,7 +38,7 @@ use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
-    EmptyTouched, GateSubjects, PolicyGate, evaluate_apply_policy_durable,
+    EmptyTouched, GateSubjects, PolicyGate, evaluate_apply_policy_durable_over,
     evaluate_apply_policy_with_store, is_replication_only, marker_freezes_before_gate,
     modelless_pipeline_writes, pipeline_is_replication, resolve_config_models_glob,
     resolve_confined_config_models_dir, run_model_selection,
@@ -124,6 +124,15 @@ impl RunSelection<'_> {
     }
 }
 
+/// The subjects of a direct run, and the models directory and file glob the
+/// gate reads their attributes from.
+type PreRunSubjects = (
+    BTreeMap<String, PolicyCapability>,
+    EmptyTouched,
+    PathBuf,
+    Option<String>,
+);
+
 /// The subjects a run will write before discovery: the compiled models it
 /// executes, or a model-less pipeline's write set. Replication targets are
 /// known only after discovery and are gated in-run by
@@ -138,13 +147,13 @@ fn pre_run_subjects(
     config_path: &Path,
     selection: &RunSelection<'_>,
     branch: bool,
-) -> Result<(BTreeMap<String, PolicyCapability>, EmptyTouched, PathBuf)> {
+) -> Result<PreRunSubjects> {
     let plan = selection_plan(selection);
     let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
     if !selection.model_only() {
         if let Some((writes, empty_touched)) = modelless_pipeline_writes(cfg, selection.pipeline) {
-            return Ok((run_subjects(writes), empty_touched, models_dir));
+            return Ok((run_subjects(writes), empty_touched, models_dir, models_glob));
         }
         if pipeline_is_replication(cfg, selection.pipeline) {
             // The tables are known only after discovery, and the run starts
@@ -160,7 +169,7 @@ fn pre_run_subjects(
                 touched.insert(label, PolicyCapability::Run);
             }
             if is_replication_only(cfg, &plan) {
-                return Ok((touched, EmptyTouched::NoOp, models_dir));
+                return Ok((touched, EmptyTouched::NoOp, models_dir, models_glob));
             }
             // `--all` / `--models`: the model leg runs too.
             let (models, empty_touched) = selected_models(
@@ -170,7 +179,7 @@ fn pre_run_subjects(
                 target_dialects,
             );
             touched.extend(run_subjects(models));
-            return Ok((touched, empty_touched, models_dir));
+            return Ok((touched, empty_touched, models_dir, models_glob));
         }
     }
     let (models, empty_touched) = selected_models(
@@ -179,7 +188,7 @@ fn pre_run_subjects(
         selection,
         target_dialects,
     );
-    Ok((run_subjects(models), empty_touched, models_dir))
+    Ok((run_subjects(models), empty_touched, models_dir, models_glob))
 }
 
 /// The compiled models the run executes, or `Refuse` when the compile fails
@@ -340,7 +349,7 @@ pub(crate) async fn gate_pre_run(
     let Some(gate) = gate.filter(|g| !g.pregated && g.applies(cfg)) else {
         return Ok(());
     };
-    let (touched, empty_touched, models_dir) =
+    let (touched, empty_touched, models_dir, models_glob) =
         pre_run_subjects(cfg, config_path, selection, branch)?;
     gate_subjects(
         gate,
@@ -349,14 +358,17 @@ pub(crate) async fn gate_pre_run(
         run_id,
         &touched,
         empty_touched,
-        &models_dir,
+        Some((&models_dir, models_glob.as_deref())),
+        &BTreeSet::new(),
         branch,
         &super::compile::target_dialects(Some(cfg), config_path),
     )
     .await
 }
 
-/// Gate an explicit subject set (the `--dag` runner's whole graph).
+/// Gate an explicit subject set (a direct run, or one group of a `--dag`
+/// graph). See [`evaluate_apply_policy_durable_over`] for `attributes` and
+/// `external_dependencies`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn gate_subjects(
     gate: &DirectRunGate,
@@ -365,7 +377,8 @@ pub(crate) async fn gate_subjects(
     run_id: &str,
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
-    models_dir: &Path,
+    attributes: Option<(&Path, Option<&str>)>,
+    external_dependencies: &BTreeSet<String>,
     branch: bool,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
@@ -375,14 +388,15 @@ pub(crate) async fn gate_subjects(
     let plan_id = ledger_id(run_id);
     let eval_cfg = evaluation_config(cfg, branch);
     let marker_freezes = marker_freezes_before_gate(&eval_cfg, touched).await?;
-    let verdict = evaluate_apply_policy_durable(
+    let verdict = evaluate_apply_policy_durable_over(
         &eval_cfg,
         &plan_id,
         gate.principal,
         &gate.actor,
         touched,
         empty_touched,
-        models_dir,
+        attributes,
+        external_dependencies,
         target_dialects,
         state_path,
         &marker_freezes,
@@ -540,32 +554,54 @@ pub(crate) async fn gate_dag<'a>(
     if !gate.applies(cfg) {
         return Ok(());
     }
-    for (pipeline, touched) in dag_subjects(cfg, nodes) {
-        let models_dir = match pipeline.as_deref() {
-            Some(name) => {
-                let plan = selection_plan(&RunSelection {
-                    pipeline: Some(name),
-                    model: None,
-                    selected: None,
-                    models_dir: None,
-                    run_all: false,
-                    run_vars: &rocky_core::run_vars::RunVars::new(),
-                });
-                run_model_selection(cfg, config_path, &plan)?.0
-            }
-            None => resolve_confined_config_models_dir(config_path, Some(cfg))?,
-        };
+    let nodes: Vec<_> = nodes.into_iter().collect();
+    let external = super::run_dag_exec::dag_external_names(nodes.iter().copied());
+    let mut groups = dag_subjects(cfg, nodes.iter().copied());
+    // As in the apply gate, a name a transformation group holds is evaluated
+    // there, with that model's attributes.
+    let mut tables = groups.remove(&None).unwrap_or_default();
+    tables.retain(|name, _| !groups.values().any(|models| models.contains_key(name)));
+    let dialects = super::compile::target_dialects(Some(cfg), config_path);
+    for (pipeline, touched) in &groups {
+        // The directory and file glob the pipeline's nodes are loaded from.
+        let plan = selection_plan(&RunSelection {
+            pipeline: pipeline.as_deref(),
+            model: None,
+            selected: None,
+            models_dir: None,
+            run_all: false,
+            run_vars: &rocky_core::run_vars::RunVars::new(),
+        });
+        let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
         gate_subjects(
             gate,
             cfg,
             state_path,
             dag_id,
-            &touched,
+            touched,
             EmptyTouched::NoOp,
-            &models_dir,
+            Some((&models_dir, models_glob.as_deref())),
+            &external,
             // `--dag` refuses `--branch`.
             false,
-            &super::compile::target_dialects(Some(cfg), config_path),
+            &dialects,
+        )
+        .await?;
+    }
+    // No model the DAG runs describes the names left, so no models directory
+    // is read for them.
+    if !tables.is_empty() {
+        gate_subjects(
+            gate,
+            cfg,
+            state_path,
+            dag_id,
+            &tables,
+            EmptyTouched::NoOp,
+            None,
+            &external,
+            false,
+            &dialects,
         )
         .await?;
     }
@@ -800,8 +836,135 @@ mod warehouse_reading_tests {
             run_all: false,
             run_vars: &run_vars,
         };
-        let (touched, _, _) =
+        let (touched, _, _, _) =
             super::pre_run_subjects(&fx.config(), &fx.config, &selection, false).expect("subjects");
         assert!(touched.contains_key("down"), "{touched:?}");
+    }
+}
+
+/// #3207: the direct-run gates read the files the run loads.
+#[cfg(test)]
+mod loaded_files_tests {
+    use std::path::{Path, PathBuf};
+
+    use rocky_core::config::{PolicyPrincipal, PrincipalRef};
+
+    use super::DirectRunGate;
+
+    /// One transformation pipeline whose glob selects `orders`, a broken file
+    /// beside it, and a seed `orders` depends on.
+    fn project(root: &Path, denied: &str) -> PathBuf {
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("silver/orders.sql", "SELECT 1 AS v\n");
+        write(
+            "silver/orders.toml",
+            "depends_on = [\"countries\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+             [target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"orders\"\n",
+        );
+        write("silver/wip.sql", "SELECT 1\n");
+        write("silver/wip.toml", "not toml [");
+        write("seeds/countries.csv", "code\nPT\n");
+        write(
+            "seeds/countries.toml",
+            "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+             schema = \"seeds\"\ntable = \"countries\"\n",
+        );
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter.local]\ntype = \"duckdb\"\npath = \"{}\"\n\n\
+                 [pipeline.silver]\ntype = \"transformation\"\nmodels = \"silver/orders*\"\n\n\
+                 [pipeline.silver.target]\nadapter = \"local\"\n\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n\n\
+                 [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = {{ models = [\"{denied}\"] }}\neffect = \"deny\"\n",
+                root.join("proj.duckdb").display(),
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    fn agent() -> DirectRunGate {
+        DirectRunGate::new(PolicyPrincipal::Agent, PrincipalRef::unnamed())
+    }
+
+    fn assert_outcome(result: anyhow::Result<()>, denied: &str) {
+        match result {
+            Ok(()) => assert_eq!(denied, "nothing", "must have refused '{denied}'"),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                assert!(
+                    denied != "nothing" && msg.contains(&format!("'{denied}'")),
+                    "{denied}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dag_run_gate_ignores_unloaded_files_and_knows_the_seeds() {
+        for denied in ["nothing", "orders", "countries"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = project(dir.path(), denied);
+            let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+            let nodes = crate::commands::run_dag_exec::dag_gate_nodes(
+                &config,
+                &cfg,
+                &rocky_core::run_vars::RunVars::new(),
+            )
+            .unwrap();
+            let result = super::gate_dag(
+                &agent(),
+                &cfg,
+                &config,
+                &dir.path().join("state.redb"),
+                "dag-test",
+                nodes
+                    .iter()
+                    .map(|(kind, label, pipeline)| (*kind, label.as_str(), pipeline.as_deref())),
+            )
+            .await;
+            assert_outcome(result, denied);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plain_run_gate_reads_only_the_pipelines_files() {
+        for denied in ["nothing", "orders"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = project(dir.path(), denied);
+            // A plain run has no graph to name the seed.
+            std::fs::write(
+                dir.path().join("silver/orders.toml"),
+                "depends_on = []\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"orders\"\n",
+            )
+            .unwrap();
+            let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+            let run_vars = rocky_core::run_vars::RunVars::new();
+            let selection = super::RunSelection {
+                pipeline: Some("silver"),
+                model: None,
+                selected: None,
+                models_dir: None,
+                run_all: false,
+                run_vars: &run_vars,
+            };
+            let result = super::gate_pre_run(
+                Some(&agent()),
+                &cfg,
+                &config,
+                &dir.path().join("state.redb"),
+                "run-test",
+                &selection,
+                false,
+            )
+            .await;
+            assert_outcome(result, denied);
+        }
     }
 }
