@@ -635,6 +635,31 @@ fn watermark_confirmation_runs(
     runs
 }
 
+/// The tables a run replaced in an earlier plan that stays unconfirmed: each
+/// plan's run id and the queued targets to drop from it (#3185). Without this,
+/// the advised `full_refresh` would leave the old source and timestamp
+/// contract in the plan, and the next incremental run would refuse again.
+fn settled_replacements<'a>(
+    replacements: &'a [ReplacementRecovery],
+    watermarks: &[DeferredWatermark],
+) -> Vec<(&'a str, Vec<&'a str>)> {
+    let queued: std::collections::HashSet<&str> =
+        watermarks.iter().map(|wm| wm.state_key.as_str()).collect();
+    replacements
+        .iter()
+        .filter_map(|replacement| {
+            let done: Vec<&str> = replacement
+                .required_targets
+                .iter()
+                .map(String::as_str)
+                .filter(|key| queued.contains(key))
+                .collect();
+            let confirms = replacement.confirm && done.len() == replacement.required_targets.len();
+            (!confirms && !done.is_empty()).then_some((replacement.run_id.as_str(), done))
+        })
+        .collect()
+}
+
 fn watermark_flush_exit_result(
     failed: bool,
     governed: bool,
@@ -685,6 +710,7 @@ fn flush_run_watermarks(
     _run_id: &str,
     entries: &[(&str, &WatermarkState)],
     confirmed: &[&str],
+    settled: &[(&str, Vec<&str>)],
 ) -> Result<usize, StateError> {
     #[cfg(test)]
     if FAIL_WATERMARK_FLUSH_FOR_TEST
@@ -696,7 +722,11 @@ fn flush_run_watermarks(
             run_id: "injected watermark flush failure".to_string(),
         });
     }
-    state.batch_set_watermarks_and_confirm_runs(entries, confirmed)
+    let settled: Vec<(&str, &[&str])> = settled
+        .iter()
+        .map(|(run, targets)| (*run, targets.as_slice()))
+        .collect();
+    state.batch_set_watermarks_and_settle_runs(entries, confirmed, &settled)
 }
 
 /// `run_id/table` keys whose replication copy cancels the run and then never
@@ -859,7 +889,8 @@ fn flush_interrupted_watermarks(
         .collect();
     let confirmed = watermark_confirmation_runs(run_id, recovery_tables, replacements, deferred);
     let runs: Vec<_> = confirmed.iter().map(String::as_str).collect();
-    match flush_run_watermarks(state, run_id, &entries, &runs) {
+    let settled = settled_replacements(replacements, deferred);
+    match flush_run_watermarks(state, run_id, &entries, &runs, &settled) {
         Ok(_) => true,
         Err(e) => {
             tracing::warn!(
@@ -8729,6 +8760,16 @@ pub(crate) async fn run_with_direct_gate(
     let confirmed_runs = watermark_confirmation_runs(
         &run_id, &recorded_tables, &replaced_recovery_runs, &deferred_watermarks,
     );
+    let settled: Vec<(String, Vec<String>)> =
+        settled_replacements(&replaced_recovery_runs, &deferred_watermarks)
+            .into_iter()
+            .map(|(run, targets)| {
+                (
+                    run.to_string(),
+                    targets.into_iter().map(str::to_string).collect(),
+                )
+            })
+            .collect();
     let store = Arc::clone(&shared_state);
     let owned: Vec<(String, WatermarkState)> = deferred_watermarks
         .iter()
@@ -8751,7 +8792,11 @@ pub(crate) async fn run_with_direct_gate(
             .map(|(k, v)| (k.as_str(), v))
             .collect();
         let runs: Vec<_> = confirmed_runs.iter().map(String::as_str).collect();
-        flush_run_watermarks(&store, &flush_run_id, &entries, &runs)
+        let settled: Vec<(&str, Vec<&str>)> = settled
+            .iter()
+            .map(|(run, targets)| (run.as_str(), targets.iter().map(String::as_str).collect()))
+            .collect();
+        flush_run_watermarks(&store, &flush_run_id, &entries, &runs, &settled)
     })
     .await;
     let watermark_flush_failed = match res {
@@ -21116,6 +21161,24 @@ fn recovery_target_names(tasks: &[TableTask]) -> std::collections::HashSet<Strin
         .collect()
 }
 
+/// What to say when the check of a table in an unfinished append plan fails
+/// and stops the run.
+fn unchecked_append_context(
+    dialect: &str,
+    target: &TableRef,
+    run_id: &str,
+    pipeline: &str,
+) -> String {
+    let advice = catalogless_snowflake_advice(dialect, target)
+        .unwrap_or_else(|| REPEATED_FULL_REFRESH_ADVICE.to_string());
+    format!(
+        "could not check {table}, which unfinished run '{run_id}' of pipeline '{pipeline}' may \
+         have appended to. Check it, or copy it once with `strategy = \"full_refresh\"`, which \
+         skips this check and rebuilds a dropped table; {advice}",
+        table = target.full_name(),
+    )
+}
+
 /// Repair every unresolved header, including older runs, other filters and
 /// a renamed pipeline that wrote the same targets. A target this run does not
 /// plan is checked only by an unshadowed run of the whole plan: another run
@@ -21241,9 +21304,16 @@ async fn reconcile_prior_watermarks(
                 );
             } else {
                 let watermark = match prior_appends {
-                    PriorAppends::Rederive => {
-                        recovered_target_watermark(warehouse, state, &table).await?
-                    }
+                    PriorAppends::Rederive => recovered_target_watermark(warehouse, state, &table)
+                        .await
+                        .with_context(|| {
+                            unchecked_append_context(
+                                warehouse.dialect().name(),
+                                &table.target,
+                                &progress.run_id,
+                                &scope.pipeline,
+                            )
+                        })?,
                     PriorAppends::Refuse => {
                         match unrecorded_append(warehouse, state, &table).await {
                             Ok(watermark) => watermark,
@@ -21260,18 +21330,11 @@ async fn reconcile_prior_watermarks(
                                 continue;
                             }
                             Err(error) => {
-                                let advice = catalogless_snowflake_advice(
+                                return Err(error.context(unchecked_append_context(
                                     warehouse.dialect().name(),
                                     &table.target,
-                                )
-                                .unwrap_or_else(|| REPEATED_FULL_REFRESH_ADVICE.to_string());
-                                return Err(error.context(format!(
-                                    "could not check {table}, which an unfinished run of \
-                                     pipeline '{pipeline}' may have appended to. Check it, or \
-                                     copy it once with `strategy = \"full_refresh\"`, which \
-                                     skips this check and rebuilds a dropped table; {advice}",
-                                    table = table.target.full_name(),
-                                    pipeline = scope.pipeline,
+                                    &progress.run_id,
+                                    &scope.pipeline,
                                 )));
                             }
                         }
@@ -61612,6 +61675,20 @@ timestamp_column = "ts"
             watermark_confirmation_runs("current", &recovery, &old, &all),
             vec!["current", "old"]
         );
+        // #3185: a plan that stays unconfirmed drops what was replaced.
+        let partial = vec![ReplacementRecovery {
+            run_id: "old".into(),
+            required_targets: vec![target.state_key(), omitted.state_key()],
+            confirm: false,
+        }];
+        assert_eq!(
+            settled_replacements(&partial, &all),
+            vec![(
+                "old",
+                vec![target.state_key().as_str(), omitted.state_key().as_str()]
+            )]
+        );
+        assert!(settled_replacements(&old, &all).is_empty());
     }
 
     #[test]
@@ -63002,6 +63079,47 @@ timestamp_column = "ts"
             &rocky_core::run_vars::RunVars::new(),
             Some(run_id),
             if governed { Some(&ctx) } else { None },
+            false,
+            None,
+            &rocky_core::config::PrincipalRef::unnamed(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// [`checkpoint_ordering_run`], ungoverned, with a `--filter`.
+    #[cfg(feature = "duckdb")]
+    async fn run_filtered(
+        config: &std::path::Path,
+        state: &std::path::Path,
+        run_id: &str,
+        filter: &str,
+    ) -> anyhow::Result<()> {
+        super::run(
+            config,
+            std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(config).unwrap(),
+            ),
+            Some(filter),
+            Some("rep"),
+            state,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            None,
+            &PartitionRunOptions::default(),
+            None,
+            None,
+            None,
+            None,
+            &DeferOptions::default(),
+            &SkipRunOptions::default(),
+            &rocky_core::run_vars::RunVars::new(),
+            Some(run_id),
+            None,
             false,
             None,
             &rocky_core::config::PrincipalRef::unnamed(),
@@ -65327,6 +65445,108 @@ timestamp_column = "ts"
                     .watermarks_confirmed,
                 "{path:?}"
             );
+        }
+    }
+
+    /// #3185: after a partial run, the advised `full_refresh` of one table
+    /// clears the refusal even while the unfinished plan still waits on
+    /// another table. Fails before the fix: the last run refuses again.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_refresh_of_one_table_clears_its_part_of_an_unfinished_plan() {
+        use rocky_core::traits::WarehouseAdapter;
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_hold_back_project(dir.path()).await;
+        let state_path = dir.path().join("state.redb");
+        {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(
+                &dir.path().join("warehouse.duckdb"),
+            )
+            .unwrap();
+            for sql in [
+                "ALTER TABLE raw__acme.t00 ADD COLUMN ts2 TIMESTAMP",
+                "UPDATE raw__acme.t00 SET ts2 = ts",
+                // `t01` cannot be replaced by a table, so its copy fails.
+                "CREATE SCHEMA staging__acme",
+                "CREATE VIEW staging__acme.t01 AS SELECT 1 AS id",
+            ] {
+                warehouse.execute_statement(sql).await.unwrap();
+            }
+        }
+        // Without `row_count`: on a quiet source it counts below the hold-back
+        // cutoff, which a full copy does not apply. Not what this test is about.
+        let original = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("row_count = true", "row_count = false");
+        std::fs::write(&config, &original).unwrap();
+        checkpoint_ordering_run(&config, &state_path, "old-3185", false)
+            .await
+            .expect_err("t01 cannot copy");
+
+        let changed = original.replace("timestamp_column = \"ts\"", "timestamp_column = \"ts2\"");
+        let run = |run_id: &'static str, toml: String| {
+            std::fs::write(&config, toml).unwrap();
+            run_filtered(&config, &state_path, run_id, "table=t00")
+        };
+        let refused = run("refused-3185", changed.clone())
+            .await
+            .expect_err("the recorded column changed");
+        assert!(
+            format!("{refused:#}").contains("source or watermark column"),
+            "{refused:#}"
+        );
+        run(
+            "replace-3185",
+            changed.replace("strategy = \"incremental\"", "strategy = \"full_refresh\""),
+        )
+        .await
+        .unwrap();
+        {
+            let store = StateStore::open(&state_path).unwrap();
+            let old = store.get_run_progress("old-3185").unwrap().unwrap();
+            assert!(!old.watermarks_confirmed, "t01 is still unchecked");
+            let left: Vec<_> = old
+                .watermark_recovery_tables
+                .unwrap()
+                .into_iter()
+                .map(|t| t.target.table)
+                .collect();
+            assert_eq!(left, vec!["t01".to_string()]);
+        }
+        run("incremental-3185", changed).await.unwrap();
+    }
+
+    /// #3185: with recovery, a failed check of a recorded table names the
+    /// unfinished run, the pipeline and the way out.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_failed_recovery_check_names_the_unfinished_run() {
+        let (_dir, warehouse, state, pipeline, task, scope, mut descriptor) =
+            checkpoint_recovery_boundary_fixture().await;
+        descriptor.timestamp_column = "no_such_column".into();
+        state
+            .init_run_progress_with_recovery(
+                "old",
+                &[table_key(&task)],
+                Some(&scope),
+                std::slice::from_ref(&descriptor),
+            )
+            .unwrap();
+        let error = reconcile_prior_watermarks(
+            &warehouse,
+            &state,
+            &pipeline,
+            &[],
+            &scope,
+            PriorAppends::Rederive,
+            true,
+        )
+        .await
+        .err()
+        .unwrap();
+        let message = format!("{error:#}");
+        for part in ["unfinished run 'old'", "pipeline 'p1'", "full_refresh"] {
+            assert!(message.contains(part), "{part}: {message}");
         }
     }
 
