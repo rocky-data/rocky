@@ -269,17 +269,26 @@ fn unattributed_mention(
     // A reference qualified by a top-level alias that resolves to some
     // *other* physical relation is provably not the removed column. Anything
     // else with the column's name is a mention lineage did not attribute.
+    // A qualifier has lost its quotes: where the upstream also answers to it
+    // ignoring case (`other AS "O" JOIN orders AS o`), it proves nothing
+    // (#3183).
     let other_relation = |qualifier: &str| {
-        lineage.source_tables.iter().any(|t| {
-            t.binding == rocky_sql::lineage::TableBinding::Physical
-                && t.name != "(subquery)"
-                && !names_upstream(&t.name)
-                && (t
-                    .alias
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
-                    || (t.alias.is_none() && t.name.eq_ignore_ascii_case(qualifier)))
-        })
+        let qualifier = qualifier.to_lowercase();
+        let answers = |t: &rocky_sql::lineage::TableReference| match &t.alias {
+            Some(alias) => alias.to_lowercase() == qualifier,
+            None => t.name.to_lowercase() == qualifier,
+        };
+        let upstream_answers = lineage
+            .source_tables
+            .iter()
+            .any(|t| names_upstream(&t.name) && answers(t));
+        !upstream_answers
+            && lineage.source_tables.iter().any(|t| {
+                t.binding == rocky_sql::lineage::TableBinding::Physical
+                    && t.name != "(subquery)"
+                    && !names_upstream(&t.name)
+                    && answers(t)
+            })
     };
     let ambiguous = refs.iter().find(|r| {
         r.column.eq_ignore_ascii_case(column) && !r.qualifier.as_deref().is_some_and(other_relation)
@@ -846,6 +855,48 @@ mod tests {
             } else {
                 assert!(impacts.is_empty(), "{dialect:?}: {impacts:?}");
             }
+        }
+    }
+
+    /// #3183: `other AS "O" JOIN orders AS o`. The qualifier `o` has lost its
+    /// quotes, so it does not prove the read is of `other`.
+    #[test]
+    fn aliases_differing_only_in_case_give_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let value = "SELECT o.status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE";
+        let reversed = "SELECT o.status AS s FROM orders AS o JOIN other AS \"O\" ON TRUE";
+        let filter = "SELECT o.id FROM other AS \"O\" JOIN orders AS o ON TRUE \
+                      WHERE o.status = 'x'";
+        let plain = "SELECT o.status AS s FROM other AS p JOIN orders AS o ON TRUE";
+        let tmp = TempDir::new().unwrap();
+        let compile = |side: &str, orders: &str, repaired: &str| {
+            compile_on(
+                &tmp.path().join(side),
+                &[
+                    ("orders", orders),
+                    ("other", "SELECT 1 AS id, 'x' AS status"),
+                    ("value", value),
+                    ("reversed", reversed),
+                    ("filter", filter),
+                    ("repaired", repaired),
+                ],
+                OperandDialect::Snowflake,
+            )
+        };
+        let base = compile("base", "SELECT 1 AS id, 'x' AS status", plain);
+        let head = compile(
+            "head",
+            "SELECT 1 AS id",
+            "SELECT \"O\".status AS s FROM other AS \"O\" JOIN orders AS o ON TRUE",
+        );
+        let impacts =
+            classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+        for model in ["value", "reversed", "filter", "repaired"] {
+            let found = impacts.iter().find(|i| i.model == model);
+            assert!(
+                found.is_some_and(|i| i.status == ConsumerImpactStatus::Unknown),
+                "{model}: {impacts:?}"
+            );
         }
     }
 

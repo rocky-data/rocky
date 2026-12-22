@@ -884,7 +884,7 @@ impl<'s, 'a> Binder<'s, 'a> {
                     .collect();
                 let binding = match alias {
                     Some(alias) => Some(alias.name.clone()),
-                    None => parts.as_ref().and(last),
+                    None => parts.as_ref().and(last.clone()),
                 };
                 let plain = args.is_none()
                     && with_hints.is_empty()
@@ -905,7 +905,12 @@ impl<'s, 'a> Binder<'s, 'a> {
                     {
                         None
                     } else if parts.len() == 1 {
-                        self.bare.get(&dotted)
+                        // `"Orders"` is not the model `orders` where the
+                        // target keeps a quoted name's case (#3183).
+                        let other_name = last.as_ref().is_some_and(|read| {
+                            same_name(self.rules, &Ident::new(dotted.as_str()), read) == Some(false)
+                        });
+                        self.bare.get(&dotted).filter(|_| !other_name)
                     } else {
                         self.sources.get(&dotted)
                     }
@@ -2224,6 +2229,15 @@ pub(crate) mod tests {
         assert_eq!(columns(with, ParseDialect::UNTARGETED), 0);
         assert_eq!(columns(with, postgres), 1);
         assert_eq!(columns(with, snowflake), 0);
+
+        // `"Orders"` is neither the `WITH` name `orders` nor the model on
+        // PostgreSQL.
+        let quoted = "WITH orders AS (SELECT 1 AS nope) SELECT nope FROM \"Orders\"";
+        assert_eq!(columns(quoted, ParseDialect::UNTARGETED), 0);
+        assert_eq!(columns(quoted, postgres), 0);
+        assert_eq!(columns(quoted, snowflake), 0);
+        assert_eq!(columns("SELECT nope FROM \"Orders\"", postgres), 0);
+        assert_eq!(columns("SELECT nope FROM \"orders\"", postgres), 1);
 
         let sources = |sql: &str, dialect: ParseDialect| {
             let schemas = schemas();

@@ -1700,11 +1700,13 @@ fn extract_order_limit(
         return Vec::new();
     }
     let alias_map = early_alias_map(source_tables);
+    let shared = names_differing_only_in_case(source_tables);
     let projection = projection_exprs(&select.projection);
     let mut out: Vec<RowSelectionLineage> = Vec::new();
     for key in keys {
         for (qualifier, column) in refs_with_projection_substitution(&key.expr, &projection, true) {
-            let source_table = resolve_ref_table(qualifier.as_deref(), &alias_map, source_tables);
+            let source_table = resolve_ref_table(qualifier.as_deref(), &alias_map, source_tables)
+                .filter(|table| !shared.contains(&table.to_lowercase()));
             for kind in &kinds {
                 let edge = RowSelectionLineage {
                     source_table: source_table.clone(),
@@ -4998,6 +5000,23 @@ mod tests {
                 .lineage_gaps
                 .is_some_and(|gaps| gaps.contains(&LineageGap::UnattributedColumn))
         );
+
+        for sql in [
+            "SELECT \"O\".id AS a FROM t1 AS \"O\" JOIN t2 AS o ON TRUE ORDER BY \"O\".x LIMIT 1",
+            "SELECT DISTINCT ON (\"O\".k) o.id AS a FROM t1 AS \"O\" JOIN t2 AS o ON TRUE \
+             ORDER BY \"O\".k",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            assert!(!result.row_selection.is_empty(), "{sql}");
+            assert!(
+                result
+                    .row_selection
+                    .iter()
+                    .all(|r| r.source_table.is_none()),
+                "{sql}: {:?}",
+                result.row_selection
+            );
+        }
 
         let other = extract_lineage("SELECT a.id FROM t1 AS a JOIN t2 AS o ON TRUE").expect("sql");
         assert_eq!(other.columns[0].source_table.as_deref(), Some("t1"));
