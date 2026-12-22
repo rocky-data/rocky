@@ -763,6 +763,22 @@ fn refuse_missing_models_dirs(
     Ok(())
 }
 
+/// Kind, label and owning pipeline of every node the graph holds, for the
+/// apply's policy gate.
+pub(super) fn dag_gate_nodes(
+    config_path: &Path,
+    cfg: &rocky_core::config::RockyConfig,
+    run_vars: &rocky_core::run_vars::RunVars,
+) -> Result<Vec<(unified_dag::NodeKind, String, Option<String>)>> {
+    Ok(plan_runtime_dag(config_path, cfg, run_vars)?
+        .runtime
+        .dag
+        .nodes
+        .into_iter()
+        .map(|n| (n.kind, n.label, n.pipeline))
+        .collect())
+}
+
 /// Load the project's models and seeds and build the graph `--dag` executes.
 ///
 /// Everything [`run_with_dag`] does before it dispatches a node, split out so
