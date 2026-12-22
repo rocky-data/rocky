@@ -414,8 +414,9 @@ mod stored_error_tests {
         let near_cut = "x".repeat(STORED_ERROR_END_LEN - 10);
         let text = format!("{near_cut}{secret}{}{secret}{near_cut}", "y".repeat(3_000));
         let stored = stored_failure_error(&text);
-        assert!(!stored.contains("s3cr3t"), "{stored}");
-        assert!(!stored.contains("3214-value"), "{stored}");
+        // No message: a failed assert must not print the value.
+        assert!(!stored.contains("s3cr3t"));
+        assert!(!stored.contains("3214-value"));
 
         let short = stored_failure_error(&format!("login failed for {secret}"));
         assert_eq!(short, "login failed for ${FAILURE_MEMORY_SECRET}");

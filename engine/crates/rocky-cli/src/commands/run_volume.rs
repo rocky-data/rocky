@@ -3318,6 +3318,52 @@ mod tests {
             );
         }
 
+        /// #3214: the run record keeps both failures of that run. 2024-01-02
+        /// breaches its range and 2024-01-03 fails in the warehouse; each has
+        /// its own failed execution and its own reason.
+        #[tokio::test]
+        async fn a_failed_partition_beside_a_breaching_one_keeps_both_reasons() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            write_project(
+                tmp.path(),
+                &spec("max_rows = 2\nseverity = \"error\""),
+                &borrowed(&failing_partition_models()),
+                "",
+            );
+            let (result, record, _) =
+                run_in(tmp.path(), None, &days("2024-01-01", "2024-01-03")).await;
+            assert!(result.is_err());
+            let executions = executions_of(&record, "vol");
+            let causes: Vec<_> = executions
+                .iter()
+                .map(|e| {
+                    let cause = e.failure.as_ref().map(|f| f.cause.as_str());
+                    (e.status.as_str(), cause)
+                })
+                .collect();
+            assert_eq!(
+                causes,
+                [
+                    ("success", None),
+                    ("failed", Some("volume")),
+                    ("failed", Some("error")),
+                ],
+                "{executions:?}"
+            );
+            let breach = executions[1].failure.as_ref().unwrap();
+            assert!(
+                breach.error.contains("partition '2024-01-02'")
+                    && breach.error.contains("above max_rows = 2"),
+                "{breach:?}"
+            );
+            let failed = executions[2].failure.as_ref().unwrap();
+            // `6z` is the value the 2024-01-03 cast cannot read.
+            assert!(failed.error.contains("6z"), "{failed:?}");
+            assert!(!failed.error.contains("max_rows"), "{failed:?}");
+            assert!(failed.failure_kind.is_some(), "{failed:?}");
+            assert!(failed.recipe_hash.is_some(), "{failed:?}");
+        }
+
         /// Every partition over max at `error` fails: all are marked failed
         /// and the one error names both.
         #[tokio::test]
