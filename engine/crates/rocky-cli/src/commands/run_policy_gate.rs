@@ -419,6 +419,8 @@ pub(crate) fn enforce_replication_targets(
     ledger: &StateStore,
     run_id: &str,
     targets: &BTreeSet<String>,
+    // The names a `--dag` sub-run compiles with; empty for a plain run.
+    external_dependencies: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
     gate_rows: &mut Vec<PolicyDecisionRecord>,
@@ -449,7 +451,7 @@ pub(crate) fn enforce_replication_targets(
         target_dialects,
         ledger,
         marker_freezes,
-        GateSubjects::ReplicationTargets,
+        GateSubjects::ReplicationTargets(external_dependencies),
         &mut recorded,
     );
     let outcome = enforce(verdict, &plan_id, branch);
@@ -562,6 +564,22 @@ pub(crate) async fn gate_dag<'a>(
     let mut tables = groups.remove(&None).unwrap_or_default();
     tables.retain(|name, _| !groups.values().any(|models| models.contains_key(name)));
     let dialects = super::compile::target_dialects(Some(cfg), config_path);
+    // A replication sub-run gates its tables after discovery, against the
+    // config's models directory, and earlier nodes have written by then.
+    // With a replication pipeline in the graph, the names below are therefore
+    // evaluated against that directory, so a broken file there refuses the
+    // run before any write.
+    let replicates = nodes.iter().any(|(kind, _, pipeline)| {
+        *kind == rocky_core::unified_dag::NodeKind::Load && pipeline_is_replication(cfg, *pipeline)
+    });
+    let replication_models = if replicates && !tables.is_empty() {
+        Some((
+            resolve_confined_config_models_dir(config_path, Some(cfg))?,
+            resolve_config_models_glob(config_path, Some(cfg)),
+        ))
+    } else {
+        None
+    };
     for (pipeline, touched) in &groups {
         // The directory and file glob the pipeline's nodes are loaded from.
         let plan = selection_plan(&RunSelection {
@@ -589,7 +607,7 @@ pub(crate) async fn gate_dag<'a>(
         .await?;
     }
     // No model the DAG runs describes the names left, so no models directory
-    // is read for them.
+    // is read for them, unless a replication sub-run will read one.
     if !tables.is_empty() {
         gate_subjects(
             gate,
@@ -598,7 +616,9 @@ pub(crate) async fn gate_dag<'a>(
             dag_id,
             &tables,
             EmptyTouched::NoOp,
-            None,
+            replication_models
+                .as_ref()
+                .map(|(dir, glob)| (dir.as_path(), glob.as_deref())),
             &external,
             false,
             &dialects,
@@ -966,5 +986,232 @@ mod loaded_files_tests {
             .await;
             assert_outcome(result, denied);
         }
+    }
+
+    /// A `max_downstreams` ceiling counts a reader the pipeline's glob does
+    /// not select, and an unreadable file there makes the count unknown.
+    #[tokio::test]
+    async fn a_run_gate_ceiling_counts_the_whole_models_directory() {
+        #[derive(Debug, Clone, Copy)]
+        enum Beside {
+            Nothing,
+            Reader,
+            Broken,
+        }
+        for beside in [Beside::Nothing, Beside::Reader, Beside::Broken] {
+            for dag in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = project(dir.path(), "nobody");
+                std::fs::remove_file(dir.path().join("silver/wip.sql")).unwrap();
+                std::fs::remove_file(dir.path().join("silver/wip.toml")).unwrap();
+                if !dag {
+                    // A plain run has no graph to name the seed.
+                    let sidecar = dir.path().join("silver/orders.toml");
+                    let body = std::fs::read_to_string(&sidecar).unwrap();
+                    std::fs::write(
+                        &sidecar,
+                        body.replace("depends_on = [\"countries\"]", "depends_on = []"),
+                    )
+                    .unwrap();
+                }
+                let (sql, toml) = match beside {
+                    Beside::Nothing => ("", None),
+                    Beside::Reader => (
+                        "SELECT v FROM orders\n",
+                        Some(
+                            "depends_on = [\"orders\"]\n\n[target]\ncatalog = \"proj\"\n\
+                             schema = \"gold\"\ntable = \"report\"\n",
+                        ),
+                    ),
+                    Beside::Broken => ("SELECT 1\n", Some("not toml [")),
+                };
+                if let Some(toml) = toml {
+                    std::fs::write(dir.path().join("silver/report.sql"), sql).unwrap();
+                    std::fs::write(dir.path().join("silver/report.toml"), toml).unwrap();
+                }
+                let raw = std::fs::read_to_string(&config).unwrap().replace(
+                    "scope = { models = [\"nobody\"] }\neffect = \"deny\"",
+                    "scope = { models = [\"orders\"], max_downstreams = 0 }\neffect = \"allow\"",
+                );
+                std::fs::write(&config, raw).unwrap();
+                let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+                let run_vars = rocky_core::run_vars::RunVars::new();
+                let state = dir.path().join("state.redb");
+                let result = if dag {
+                    let nodes =
+                        crate::commands::run_dag_exec::dag_gate_nodes(&config, &cfg, &run_vars)
+                            .unwrap();
+                    super::gate_dag(
+                        &agent(),
+                        &cfg,
+                        &config,
+                        &state,
+                        "dag-test",
+                        nodes.iter().map(|(kind, label, pipeline)| {
+                            (*kind, label.as_str(), pipeline.as_deref())
+                        }),
+                    )
+                    .await
+                } else {
+                    let selection = super::RunSelection {
+                        pipeline: Some("silver"),
+                        model: None,
+                        selected: None,
+                        models_dir: None,
+                        run_all: false,
+                        run_vars: &run_vars,
+                    };
+                    super::gate_pre_run(
+                        Some(&agent()),
+                        &cfg,
+                        &config,
+                        &state,
+                        "run-test",
+                        &selection,
+                        false,
+                    )
+                    .await
+                };
+                match beside {
+                    Beside::Nothing => result.expect("no reader, so the ceiling holds"),
+                    Beside::Reader | Beside::Broken => {
+                        let msg = format!("{:#}", result.expect_err("must require review"));
+                        assert!(
+                            msg.contains("requires review") && msg.contains("max_downstreams"),
+                            "{beside:?} dag={dag}: {msg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A replication pipeline and a seed, on a DuckDB file that holds the
+    /// source table. With `transform`, a model that depends on the seed too.
+    #[cfg(feature = "duckdb")]
+    async fn replication_project(root: &Path, transform: bool) -> PathBuf {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let db = root.join("warehouse.duckdb");
+        {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db).unwrap();
+            for sql in [
+                "CREATE SCHEMA raw__acme",
+                "CREATE TABLE raw__acme.t00 AS SELECT 1 AS id",
+            ] {
+                warehouse.execute_statement(sql).await.unwrap();
+            }
+        }
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("seeds/countries.csv", "code\nPT\n");
+        write(
+            "seeds/countries.toml",
+            "name = \"countries\"\n\n[target]\ncatalog = \"warehouse\"\n\
+             schema = \"seeds\"\ntable = \"countries\"\n",
+        );
+        let silver = if transform {
+            write("models/orders.sql", "SELECT 1 AS v\n");
+            write(
+                "models/orders.toml",
+                "depends_on = [\"countries\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"orders\"\n",
+            );
+            "[pipeline.silver]\ntype = \"transformation\"\n\n\
+             [pipeline.silver.target]\nadapter = \"default\"\n\n\
+             [pipeline.silver.target.governance]\nauto_create_schemas = true\n\n"
+        } else {
+            ""
+        };
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.rep]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\n\
+                 [pipeline.rep.source.discovery]\nadapter = \"default\"\n\n\
+                 [pipeline.rep.source.schema_pattern]\nprefix = \"raw__\"\n\
+                 separator = \"__\"\ncomponents = [\"source\"]\n\n\
+                 [pipeline.rep.target]\nadapter = \"default\"\n\
+                 catalog_template = \"warehouse\"\nschema_template = \"staging__{{source}}\"\n\n\
+                 [pipeline.rep.target.governance]\nauto_create_schemas = true\n\n\
+                 {silver}[policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n",
+                db.display(),
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    #[cfg(feature = "duckdb")]
+    async fn run_dag_as_agent(config: &Path) -> anyhow::Result<()> {
+        crate::commands::run_dag_exec::run_with_dag_and_contracts(
+            config,
+            std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(config).unwrap(),
+            ),
+            &config.with_file_name("state.redb"),
+            false,
+            &crate::commands::run::PartitionRunOptions::default(),
+            &crate::commands::run::SkipRunOptions::default(),
+            None,
+            None,
+            &PrincipalRef::unnamed(),
+            None,
+            &rocky_core::run_vars::RunVars::new(),
+            Some(&agent()),
+        )
+        .await
+    }
+
+    #[cfg(feature = "duckdb")]
+    async fn tables_written(root: &Path) -> Vec<String> {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let warehouse =
+            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&root.join("warehouse.duckdb"))
+                .unwrap();
+        let rows = warehouse
+            .execute_query(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema <> 'raw__acme' ORDER BY 1",
+            )
+            .await
+            .unwrap();
+        rows.rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The replication gate inside a `--dag` sub-run compiles the models with
+    /// the seed names, so a model that depends on a seed does not fail it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_dag_replication_gate_knows_the_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = replication_project(dir.path(), true).await;
+        run_dag_as_agent(&config).await.expect("run --dag");
+        assert_eq!(
+            tables_written(dir.path()).await,
+            ["countries", "orders", "t00"]
+        );
+    }
+
+    /// The replication gate reads the config's models directory. A broken file
+    /// there refuses the run before the seed is written.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_broken_replication_models_file_refuses_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = replication_project(dir.path(), false).await;
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(dir.path().join("models/wip.sql"), "SELECT 1\n").unwrap();
+        std::fs::write(dir.path().join("models/wip.toml"), "not toml [").unwrap();
+        let err = run_dag_as_agent(&config).await.expect_err("must refuse");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("model attributes"), "{msg}");
+        assert_eq!(tables_written(dir.path()).await, Vec::<String>::new());
     }
 }

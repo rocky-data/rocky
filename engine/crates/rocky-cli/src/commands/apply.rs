@@ -2014,6 +2014,40 @@ fn model_attributes(
     Ok(out)
 }
 
+/// Recount each model's downstreams over the whole of `models_dir`, so a
+/// `max_downstreams` ceiling on a direct run also sees a reader that `glob`
+/// does not select (another pipeline sharing the directory). Only the counts
+/// change, and never downward. When the wider compile fails, or lacks a model,
+/// its count is unknown and a ceiling degrades that model's `allow`.
+fn widen_downstream_counts(
+    attrs: &mut BTreeMap<String, ModelAttributes>,
+    models_dir: &Path,
+    glob: &str,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
+) {
+    let wide = model_attributes(models_dir, None, target_dialects, external_dependencies)
+        .inspect_err(|reason| {
+            tracing::warn!(
+                glob,
+                "downstream counts are unknown, so a max_downstreams ceiling requires review: \
+                 {reason}"
+            );
+        })
+        .unwrap_or_default();
+    for (name, model) in attrs.iter_mut() {
+        let Some(found) = wide.get(name) else {
+            model.reachable_downstreams = None;
+            continue;
+        };
+        model.downstreams = model.downstreams.max(found.downstreams);
+        model.reachable_downstreams = model
+            .reachable_downstreams
+            .zip(found.reachable_downstreams)
+            .map(|(own, all)| own.max(all));
+    }
+}
+
 /// Resolve the `[state]` backend for a governed apply seam, returning the config
 /// ONLY when the pre-gate remote sync is actually warranted — i.e. all of:
 ///
@@ -2487,7 +2521,7 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
     let has_attributes = attributes.is_some();
     let (models_dir, models_glob) = attributes.unwrap_or((Path::new(""), None));
     let subjects = if has_attributes {
-        GateSubjects::DagModels(external_dependencies)
+        GateSubjects::RunModels(external_dependencies)
     } else {
         GateSubjects::Unmodelled
     };
@@ -2564,7 +2598,7 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
                     &marker_freezes,
                     prior.as_ref(),
                     if has_attributes {
-                        GateSubjects::DagModels(&external)
+                        GateSubjects::RunModels(&external)
                     } else {
                         GateSubjects::Unmodelled
                     },
@@ -3273,7 +3307,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
     subjects: GateSubjects<'_>,
 ) -> PolicyGate {
-    let (policy, attrs_map) = match resolve_policy_and_attrs(
+    let (policy, mut attrs_map) = match resolve_policy_and_attrs(
         policy,
         touched,
         empty_touched,
@@ -3285,6 +3319,14 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         Ok(pair) => pair,
         Err(gate) => return gate,
     };
+    if let (GateSubjects::RunModels(external), Some(glob)) = (subjects, models_glob)
+        && policy
+            .rules
+            .iter()
+            .any(|rule| rule.scope.max_downstreams.is_some())
+    {
+        widen_downstream_counts(&mut attrs_map, models_dir, glob, target_dialects, external);
+    }
 
     // The pre-image attribute set: the post-image attributes with each listed
     // model's classifications replaced by the set its prior sidecar carried.
@@ -3798,8 +3840,15 @@ pub(crate) enum GateSubjects<'a> {
     /// Like `CompiledModels`, for a `--dag` graph: the models directory is
     /// compiled with these names, which the graph provides outside it.
     DagModels(&'a BTreeSet<String>),
+    /// Like `DagModels`, for the gate of a direct `rocky run`: a model's
+    /// downstream counts cover its whole models directory, not only the files
+    /// the glob selects (see [`widen_downstream_counts`]).
+    RunModels(&'a BTreeSet<String>),
     /// Keys are replication target table names, gated under bare `apply`.
-    ReplicationTargets,
+    /// The set holds the names a `--dag` graph provides outside the models
+    /// directory, so the attribute compile matches the gate's up-front one
+    /// (empty outside `--dag`).
+    ReplicationTargets(&'a BTreeSet<String>),
     /// Keys are tables a `--dag` apply writes outside any compiled model, and
     /// no model directory describes them: attributes are not loaded, so a
     /// models directory the DAG never reads cannot refuse the apply.
@@ -3819,7 +3868,9 @@ impl<'a> GateSubjects<'a> {
     fn external_dependencies(self) -> &'a BTreeSet<String> {
         static NONE: BTreeSet<String> = BTreeSet::new();
         match self {
-            GateSubjects::DagModels(names) => names,
+            GateSubjects::DagModels(names)
+            | GateSubjects::RunModels(names)
+            | GateSubjects::ReplicationTargets(names) => names,
             _ => &NONE,
         }
     }
@@ -3869,10 +3920,10 @@ pub(crate) fn evaluate_apply_policy_core(
         // in the attribute map is not enough: a target named like a model
         // is in it too, which is why the caller says what its keys are.
         let compiled_model = match subjects {
-            GateSubjects::CompiledModels | GateSubjects::DagModels(_) => {
-                attrs_map.contains_key(model)
-            }
-            GateSubjects::ReplicationTargets | GateSubjects::Unmodelled => false,
+            GateSubjects::CompiledModels
+            | GateSubjects::DagModels(_)
+            | GateSubjects::RunModels(_) => attrs_map.contains_key(model),
+            GateSubjects::ReplicationTargets(_) | GateSubjects::Unmodelled => false,
             GateSubjects::Resolved(resolved) => {
                 resolved.contains(model) && attrs_map.contains_key(model)
             }
@@ -4888,7 +4939,8 @@ impl GovernedRunContext<'_> {
             target_dialects,
             ledger,
             marker_freezes,
-            GateSubjects::ReplicationTargets,
+            // A governed `--dag` apply is refused, so no graph names apply here.
+            GateSubjects::ReplicationTargets(&BTreeSet::new()),
             &mut recorded,
         );
         // Every verdict hands its rows back (#2833): an allowed run that fails

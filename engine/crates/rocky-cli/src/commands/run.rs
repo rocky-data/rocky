@@ -6630,6 +6630,7 @@ pub(crate) async fn run_with_direct_gate(
             &state_store,
             &run_id,
             &replication_targets,
+            &defer_opts.external_dependencies,
             &entry_marker_freezes,
             shadow_config.is_some_and(|c| c.branch.is_some()),
             &mut gate_rows,

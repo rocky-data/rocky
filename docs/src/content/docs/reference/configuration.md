@@ -1054,7 +1054,7 @@ A model matches only when it satisfies **every** key you set. A scope with neith
 | `exclude_classifications` | list of strings | No column carries any listed classification. |
 | `contracted` | bool | The model's contracted status equals this value. |
 | `layer` | string | The model's `layer` tag equals this value. |
-| `max_downstreams` | integer | Blast-radius ceiling. Not a match predicate: an `allow` degrades to `require_review` when the transitive downstream count exceeds it **or cannot be computed**. `deny` and `require_review` rules are unaffected. |
+| `max_downstreams` | integer | Blast-radius ceiling. Not a match predicate: an `allow` degrades to `require_review` when the transitive downstream count exceeds it **or cannot be computed**. `deny` and `require_review` rules are unaffected. `rocky run` counts downstream models in the whole directory that holds the pipeline's `models` files; `rocky apply` counts only the files the `models` glob selects; neither counts models in another directory. |
 
 Pin a policy with `[[policy.tests]]` scenarios and run `rocky policy test` in CI ([Writing and testing policies](/guides/testing-policies/)). Where the gates sit: [Operating Rocky with agents](/concepts/operating-rocky-with-agents/).
 
