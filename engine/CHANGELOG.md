@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **run:** a `merge` on DuckDB, PostgreSQL, Redshift or BigQuery now quotes the column names it writes, so a column named with a reserved word, such as `order`, no longer fails the statement (#3194). PostgreSQL and Redshift quote the lower-cased name, so a name resolves as it did when written bare. A column stored in mixed case there is still not reachable. The rendered SQL of such a model changes, so `--retry-failed` may rebuild it once.
 - **run:** on a shadow or branch run with `[resilience] contain_failures`, a read that may be a table or a `WITH` name no longer cancels the ordering of another model's bare read (#3038). Such a read is now ordered one tier below a bare read, as a normal run orders it. Two of them that contradict each other order neither model and are reported, which `strict_scheduling` refuses. A failed producer still withholds both readers.
 - **compile:** a `FROM` name that one `WITH` name matches under only some of a warehouse's rules, over an older one it matches under all of them, is now read as a `WITH` name instead of "a table or a `WITH` name" (#3038). It adds no run-order edge and no ambiguity warning.
 - **compile:** on DuckDB, a `FROM` name that differs from a `WITH` name only in the case of a letter outside ASCII is now read as a table, as DuckDB reads it (#3038).

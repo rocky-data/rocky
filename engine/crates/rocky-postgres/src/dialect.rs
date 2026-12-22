@@ -23,6 +23,10 @@
 //! collides with a reserved word (`order`, `user`) is rejected by the
 //! server, loudly.
 //!
+//! The column names inside a `MERGE` (or `ON CONFLICT`) are the exception:
+//! they are quoted in their lower-cased form, so a reserved word works and a
+//! name resolves as its bare spelling did.
+//!
 //! **Multi-statement strings.** Where a write needs several statements to be
 //! atomic (full refresh, `time_interval` overwrite, materialized-view
 //! rebuild) the dialect returns them as ONE `;`-joined string. The connector
@@ -285,9 +289,19 @@ fn list_tables(dialect: &dyn SqlDialect, catalog: &str, schema: &str) -> Adapter
     ))
 }
 
+/// A MERGE column name, quoted in the form the server folds a bare name to.
+///
+/// Quoting makes a reserved word (`order`) usable. Lower-casing first keeps
+/// the resolution a bare name had, so `unique_key = ["ID"]` still finds `id`.
+/// A column stored as `"Name"` is not reachable either way.
+fn merge_column(name: &str) -> String {
+    format!("\"{}\"", name.to_ascii_lowercase())
+}
+
 /// The MERGE column plan shared by every rendering: the INSERT list is every
 /// update column plus any key the list omits; the UPDATE list leaves keys
-/// out (re-assigning a key to itself is a no-op at best).
+/// out (re-assigning a key to itself is a no-op at best). Both lists hold
+/// names already quoted by [`merge_column`].
 struct MergeColumns {
     insert: Vec<String>,
     update: Vec<String>,
@@ -330,7 +344,10 @@ fn merge_columns(
             insert.push(key.to_string());
         }
     }
-    Ok(MergeColumns { insert, update })
+    Ok(MergeColumns {
+        insert: insert.iter().map(|c| merge_column(c)).collect(),
+        update: update.iter().map(|c| merge_column(c)).collect(),
+    })
 }
 
 /// Name of the unique index `merge_mode = "on_conflict"` maintains:
@@ -435,7 +452,7 @@ impl SqlDialect for PostgresDialect {
             MergeMode::Merge => {
                 let on = keys
                     .iter()
-                    .map(|k| format!("t.{k} = s.{k}"))
+                    .map(|k| format!("t.{q} = s.{q}", q = merge_column(k)))
                     .collect::<Vec<_>>()
                     .join(" AND ");
                 // PostgreSQL rejects a qualified column on the SET left-hand
@@ -485,7 +502,11 @@ impl SqlDialect for PostgresDialect {
                 // strategy work on a table Rocky created; existing duplicate
                 // keys fail the index build loudly, which is correct — an
                 // upsert by those keys is undefined.
-                let key_list = keys.iter().map(|k| &**k).collect::<Vec<_>>().join(", ");
+                let key_list = keys
+                    .iter()
+                    .map(|k| merge_column(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let table = target.rsplit('.').next().unwrap_or(target);
                 Ok(format!(
                     "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {target} ({key_list});\n\
@@ -761,7 +782,7 @@ impl SqlDialect for RedshiftDialect {
         let s = Self::merge_source_alias(table);
         let on = keys
             .iter()
-            .map(|k| format!("{table}.{k} = {s}.{k}"))
+            .map(|k| format!("{table}.{q} = {s}.{q}", q = merge_column(k)))
             .collect::<Vec<_>>()
             .join(" AND ");
         if cols.update.is_empty() {
@@ -784,7 +805,7 @@ impl SqlDialect for RedshiftDialect {
         let tmp = Self::merge_temp_table(table);
         let on = keys
             .iter()
-            .map(|k| format!("{table}.{k} = {tmp}.{k}"))
+            .map(|k| format!("{table}.{q} = {tmp}.{q}", q = merge_column(k)))
             .collect::<Vec<_>>()
             .join(" AND ");
         let sets = cols
@@ -1092,9 +1113,10 @@ mod tests {
             sql,
             "MERGE INTO m.t AS t\n\
              USING (\nSELECT id, name, amount FROM s\n) AS s\n\
-             ON t.id = s.id\n\
-             WHEN MATCHED THEN UPDATE SET name = s.name, amount = s.amount\n\
-             WHEN NOT MATCHED THEN INSERT (id, name, amount) VALUES (s.id, s.name, s.amount)"
+             ON t.\"id\" = s.\"id\"\n\
+             WHEN MATCHED THEN UPDATE SET \"name\" = s.\"name\", \"amount\" = s.\"amount\"\n\
+             WHEN NOT MATCHED THEN INSERT (\"id\", \"name\", \"amount\") \
+             VALUES (s.\"id\", s.\"name\", s.\"amount\")"
         );
     }
 
@@ -1104,7 +1126,7 @@ mod tests {
             .merge_into("m.t", "SELECT 1", &keys(&["id"]), &explicit(&["name"]))
             .unwrap();
         assert!(
-            sql.contains("INSERT (name, id) VALUES (s.name, s.id)"),
+            sql.contains(r#"INSERT ("name", "id") VALUES (s."name", s."id")"#),
             "{sql}"
         );
         let key_only = PostgresDialect::new()
@@ -1130,13 +1152,38 @@ mod tests {
         assert_eq!(
             sql,
             format!(
-                "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON m.t (id);\n\
-                 INSERT INTO m.t (id, a, b)\n\
-                 SELECT id, a, b FROM (\nSELECT id, a, b FROM s\n) AS s\n\
-                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = EXCLUDED.b"
+                "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON m.t (\"id\");\n\
+                 INSERT INTO m.t (\"id\", \"a\", \"b\")\n\
+                 SELECT \"id\", \"a\", \"b\" FROM (\nSELECT id, a, b FROM s\n) AS s\n\
+                 ON CONFLICT (\"id\") DO UPDATE SET \"a\" = EXCLUDED.\"a\", \"b\" = EXCLUDED.\"b\""
             )
         );
         assert!(index.starts_with("t__rocky_mk_"), "{index}");
+    }
+
+    /// #3194: MERGE columns are quoted, so a reserved word works. They are
+    /// lower-cased first, so `ID` still finds the column a bare `ID` did.
+    #[test]
+    fn merge_quotes_columns_in_their_folded_form() {
+        let dialects: [Box<dyn SqlDialect>; 3] = [
+            Box::new(PostgresDialect::new()),
+            Box::new(PostgresDialect::with_merge_mode(MergeMode::OnConflict)),
+            Box::new(RedshiftDialect::new()),
+        ];
+        for d in dialects {
+            let sql = d
+                .merge_into(
+                    "m.t",
+                    "SELECT 1",
+                    &keys(&["ID"]),
+                    &explicit(&["id", "Order"]),
+                )
+                .unwrap();
+            assert!(sql.contains(r#""id""#), "{sql}");
+            assert!(sql.contains(r#""order""#), "{sql}");
+            assert!(!sql.contains("ID"), "{sql}");
+            assert!(!sql.contains("Order"), "{sql}");
+        }
     }
 
     #[test]
@@ -1211,10 +1258,10 @@ mod tests {
             "CREATE TEMP TABLE rocky_merge_src AS\nSELECT id, amount FROM s;\n\
              MERGE INTO analytics.marts.fct\n\
              USING rocky_merge_src\n\
-             ON fct.id = rocky_merge_src.id\n\
-             WHEN MATCHED THEN UPDATE SET amount = rocky_merge_src.amount\n\
-             WHEN NOT MATCHED THEN INSERT (id, amount) \
-             VALUES (rocky_merge_src.id, rocky_merge_src.amount);\n\
+             ON fct.\"id\" = rocky_merge_src.\"id\"\n\
+             WHEN MATCHED THEN UPDATE SET \"amount\" = rocky_merge_src.\"amount\"\n\
+             WHEN NOT MATCHED THEN INSERT (\"id\", \"amount\") \
+             VALUES (rocky_merge_src.\"id\", rocky_merge_src.\"amount\");\n\
              DROP TABLE rocky_merge_src"
         );
         // The MERGE statement carries no subquery and no WITH, whatever the
@@ -1243,8 +1290,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             key_only,
-            "INSERT INTO m.t (id)\nSELECT rocky_src.id FROM (\nSELECT 1\n) AS rocky_src\n\
-             WHERE NOT EXISTS (SELECT 1 FROM m.t WHERE t.id = rocky_src.id)"
+            "INSERT INTO m.t (\"id\")\nSELECT rocky_src.\"id\" FROM (\nSELECT 1\n) AS rocky_src\n\
+             WHERE NOT EXISTS (SELECT 1 FROM m.t WHERE t.\"id\" = rocky_src.\"id\")"
         );
         // A target named like the alias gets a different alias.
         let clash = RedshiftDialect::new()
@@ -1256,7 +1303,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            clash.contains("ON rocky_src.id = rocky_merge_src.id"),
+            clash.contains(r#"ON rocky_src."id" = rocky_merge_src."id""#),
             "{clash}"
         );
         let clash = RedshiftDialect::new()
@@ -1268,7 +1315,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            clash.contains("ON rocky_merge_src.id = rocky_merge_src_1.id"),
+            clash.contains(r#"ON rocky_merge_src."id" = rocky_merge_src_1."id""#),
             "{clash}"
         );
     }
