@@ -840,10 +840,8 @@ pub fn build_semantic_graph(
         default_schema.as_ref().is_some_and(|d| {
             !d.writers.contains(bound)
                 && (source_schemas.contains_key(read)
-                    || source_schemas.contains_key(&format!(
-                        "{}.{}",
-                        d.schema,
-                        fold_identifier(read)
+                    || source_schemas.contains_key(&rocky_core::schema_cache::bare_read_cache_key(
+                        &d.schema, read,
                     )))
         })
     };
@@ -1017,9 +1015,9 @@ pub fn build_semantic_graph(
                 ) {
                     return None;
                 }
-                source_schemas
-                    .get(&format!("{schema}.{name}"))
-                    .or_else(|| source_schemas.get(&format!("{schema}.{key}")))
+                source_schemas.get(&format!("{schema}.{name}")).or_else(|| {
+                    source_schemas.get(&rocky_core::schema_cache::bare_read_cache_key(schema, name))
+                })
             })
         };
 
@@ -1632,6 +1630,25 @@ mod tests {
         assert_eq!(joined("silver", Some("silver.counter")), own);
         assert_eq!(joined("silver", None), own);
         assert_eq!(joined("main", Some("main.counter")), own);
+    }
+
+    /// #3183: the source table is found under the key the schema cache writes,
+    /// which lower-cases ASCII letters only.
+    #[test]
+    fn an_own_table_read_outside_ascii_finds_the_cached_source() {
+        let mut models = vec![make_model("menu", "SELECT n + 1 AS n FROM \"CAF\u{c9}\"")];
+        models[0].config.target.schema = "silver".to_string();
+        models[0].config.target.table = "CAF\u{c9}".to_string();
+        let mut project = Project::from_models(models).unwrap();
+        project.target_dialects.set_default_schema("main");
+        let key = rocky_core::schema_cache::schema_cache_key("c", "main", "CAF\u{c9}");
+        let sources = HashMap::from([(key["c.".len()..].to_string(), Vec::new())]);
+        let read = |sources: &HashMap<String, Vec<ColumnInfo>>| {
+            let graph = build_semantic_graph(&project, sources).unwrap();
+            graph.models["menu"].reads.clone().unwrap()["caf\u{e9}"].clone()
+        };
+        assert_eq!(read(&sources), ReadTarget::Table);
+        assert_eq!(read(&HashMap::new()), ReadTarget::OwnTable);
     }
 
     /// #3061: two spellings of one name fold to one binding. The one that
