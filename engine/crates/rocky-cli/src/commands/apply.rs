@@ -1119,6 +1119,8 @@ struct GateGroup {
     models_glob: Option<String>,
     /// The keys are tables, not compiled models.
     tables: bool,
+    /// Pipelines whose write set cannot be named. Any entry refuses the apply.
+    unknown_writers: BTreeSet<String>,
 }
 
 /// The gate verdict of a run plan and what it was taken over.
@@ -1161,6 +1163,7 @@ fn run_plan_gate_groups(
             models_dir: Some(models_dir.to_path_buf()),
             models_glob: models_glob.map(str::to_string),
             tables: true,
+            unknown_writers: BTreeSet::new(),
         }]);
     }
     // Gate on the models this apply will ACTUALLY execute (fresh compile +
@@ -1182,6 +1185,7 @@ fn run_plan_gate_groups(
         models_dir: Some(models_dir.to_path_buf()),
         models_glob: models_glob.map(str::to_string),
         tables: false,
+        unknown_writers: BTreeSet::new(),
     }])
 }
 
@@ -1221,20 +1225,13 @@ fn dag_gate_groups(
             models_dir: Some(models_dir),
             models_glob,
             tables: false,
+            unknown_writers: BTreeSet::new(),
         });
     }
-    // With no transformation pipeline the DAG reads no model, so none is read
-    // here either.
-    let tables_dir = if cfg
-        .pipelines
-        .values()
-        .any(|p| p.as_transformation().is_some())
-    {
-        Some(resolve_confined_config_models_dir(config_path, Some(cfg))?)
-    } else {
-        None
-    };
-    // A name a transformation group already holds is evaluated once, there.
+    // A name a transformation group already holds is evaluated once, there,
+    // with that model's attributes. No model the DAG runs describes the names
+    // left, so no models directory is read for them: a file outside every
+    // pipeline's glob cannot refuse the apply.
     let table_keys: BTreeMap<String, PolicyCapability> = tables
         .into_iter()
         .filter(|name| !named.contains(name))
@@ -1244,9 +1241,10 @@ fn dag_gate_groups(
         groups.push(GateGroup {
             touched: table_keys,
             empty_touched: EmptyTouched::NoOp,
-            models_dir: tables_dir,
+            models_dir: None,
             models_glob: None,
             tables: true,
+            unknown_writers: BTreeSet::new(),
         });
     }
     // A write set nobody can name cannot be checked against any rule: refuse,
@@ -1258,6 +1256,7 @@ fn dag_gate_groups(
             models_dir: None,
             models_glob: None,
             tables: true,
+            unknown_writers: writes.unknown,
         });
     }
     // Nothing to write still meets the `[policy]` block as a no-op.
@@ -1268,6 +1267,7 @@ fn dag_gate_groups(
             models_dir: None,
             models_glob: None,
             tables: true,
+            unknown_writers: BTreeSet::new(),
         });
     }
     Ok(groups)
@@ -1303,6 +1303,15 @@ async fn evaluate_run_plan_gate(
     let no_compiled_models = BTreeSet::new();
     let mut worst = None;
     for group in &groups {
+        if let Some(gate) = unknown_writers_gate(&group.unknown_writers) {
+            if worst
+                .as_ref()
+                .is_none_or(|current| gate_rank(&gate) > gate_rank(current))
+            {
+                worst = Some(gate);
+            }
+            continue;
+        }
         // The write keys of a model-less pipeline are tables, not compiled
         // models.
         let subjects = match (&group.models_dir, group.tables) {
@@ -1340,6 +1349,23 @@ async fn evaluate_run_plan_gate(
     })
 }
 
+/// The refusal for pipelines whose write set cannot be named, or `None` when
+/// there are none. It names the pipelines, so a person knows what to change.
+fn unknown_writers_gate(unknown_writers: &BTreeSet<String>) -> Option<PolicyGate> {
+    let first = unknown_writers.first()?;
+    let pipelines: Vec<String> = unknown_writers.iter().map(|p| format!("'{p}'")).collect();
+    Some(PolicyGate::Deny {
+        model: first.clone(),
+        rule_id: None,
+        reason: format!(
+            "fail-closed: the tables written by pipeline {} cannot be named from the config, so \
+             no [policy] rule could be checked against them. List them under the pipeline's \
+             `tables`, or turn its quarantine off",
+            pipelines.join(", ")
+        ),
+    })
+}
+
 /// [`required_verify_after`] over each gate group, with the model directory
 /// the gate matched that group's rules against.
 fn run_plan_verify_after(
@@ -1366,12 +1392,16 @@ fn run_plan_verify_after(
 
 /// A `--dag` apply records no run under the apply's id, so a `verify_after`
 /// check can only fail after the warehouse writes. Refuse before them.
+///
+/// The message does not advise a plan without `--dag`: `rocky plan` stores one
+/// for a replication pipeline only.
 fn refuse_dag_verify_after(plan_id: &str, run_plan: &RunPlan, checks: &[String]) -> Result<()> {
     if run_plan.dag && !checks.is_empty() {
         bail!(
             "refusing to apply plan '{plan_id}': a [policy] rule requires `verify_after` checks \
-             ({}), and a `--dag` apply cannot run them. Re-plan without `--dag`.",
-            checks.join(", ")
+             ({}), and a `--dag` apply cannot run them. Nothing was written to the warehouse. \
+             Remove `verify_after` from the matching rule, then re-plan with `--dag`.",
+            render_placeholders(&checks.join(", "))
         );
     }
     Ok(())
@@ -1384,10 +1414,11 @@ fn refuse_dag_verify_after(plan_id: &str, run_plan: &RunPlan, checks: &[String])
 /// Read from the apply's fresh config, like [`is_replication_only`]. A config
 /// swapped to add a transformation pipeline after the plan makes this `false`,
 /// so the gate compiles and gates that pipeline's models as for any other
-/// `--dag` plan. Seeds and the replication, snapshot, load and quality writes
-/// are not compiled models: [`dag_gate_groups`] names them for a person's
-/// `--dag` apply under a `[policy]` block. An agent's `--dag` apply is refused
-/// before the gate ([`refuse_governed_dag_apply`]), and a person's
+/// `--dag` plan. Seeds and the snapshot, load and quality writes are not
+/// compiled models: [`dag_gate_groups`] names them for a person's `--dag`
+/// apply under a `[policy]` block. Replication targets are known only after
+/// discovery, so that gate does not name them. An agent's `--dag` apply is
+/// refused before the gate ([`refuse_governed_dag_apply`]), and a person's
 /// `rocky run --dag` of the same graph is not gated.
 pub(crate) fn dag_runs_no_models(
     cfg: &rocky_core::config::RockyConfig,
@@ -3174,7 +3205,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         policy,
         touched,
         empty_touched,
-        (!matches!(subjects, GateSubjects::Unmodelled)).then_some(models_dir),
+        subjects.attribute_dir(models_dir),
         models_glob,
         target_dialects,
     ) {
@@ -3572,7 +3603,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
         policy,
         touched,
         empty_touched,
-        Some(models_dir),
+        subjects.attribute_dir(models_dir),
         models_glob,
         target_dialects,
     ) {
@@ -3697,6 +3728,13 @@ pub(crate) enum GateSubjects<'a> {
     /// the attribute map would then hold it, so membership there is not
     /// enough (#1815, review rounds four and five).
     Resolved(&'a BTreeSet<String>),
+}
+
+impl GateSubjects<'_> {
+    /// The directory to load model attributes from, if the subjects have any.
+    fn attribute_dir(self, models_dir: &Path) -> Option<&Path> {
+        (!matches!(self, GateSubjects::Unmodelled)).then_some(models_dir)
+    }
 }
 
 /// The per-model evaluation loop shared by [`evaluate_apply_policy`] and
@@ -12864,8 +12902,91 @@ mode = "tag"
             .await
             .expect_err("an unknown write set must refuse");
         let msg = format!("{err:#}");
-        assert!(msg.contains("empty touched set"), "{msg}");
+        assert!(
+            msg.contains("pipeline 'dq' cannot be named") && msg.contains("`tables`"),
+            "{msg}"
+        );
         assert!(!root.join("proj.duckdb").exists(), "{msg}");
+        Ok(())
+    }
+
+    /// Narrow both pipelines' globs to the model they run, and leave a file
+    /// that does not load beside it.
+    fn narrow_pipeline_globs(root: &Path, config: &Path) -> anyhow::Result<()> {
+        let mut toml = std::fs::read_to_string(config)?;
+        for (pipeline, model) in [("silver", "orders"), ("gold", "totals")] {
+            let wide = format!("models = \"{pipeline}/**\"");
+            assert!(toml.contains(&wide), "the fixture must change");
+            toml = toml.replace(&wide, &format!("models = \"{pipeline}/{model}*\""));
+            std::fs::write(root.join(pipeline).join("wip.sql"), "SELECT 1\n")?;
+            std::fs::write(root.join(pipeline).join("wip.toml"), "not toml [")?;
+        }
+        std::fs::write(config, toml)?;
+        Ok(())
+    }
+
+    /// #3139: a file no pipeline's glob selects is never loaded by the DAG, so
+    /// a broken one cannot refuse the apply. The seed is still gated.
+    #[tokio::test]
+    async fn dag_apply_gate_ignores_a_broken_file_outside_the_glob() -> anyhow::Result<()> {
+        for (target, denied) in [("countries", true), ("something_else", false)] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            narrow_pipeline_globs(root, &config)?;
+            std::fs::create_dir_all(root.join("seeds"))?;
+            std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+            deny_human_apply(&config, target)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let outcome = apply_dag_plan_as_human(root, &config, &plan_id).await;
+            if denied {
+                let msg = format!("{:#}", outcome.expect_err("the seed is denied"));
+                assert!(msg.contains("policy DENIES"), "{msg}");
+                assert!(msg.contains("'countries'"), "{msg}");
+            } else {
+                outcome.expect("a file outside every glob must not refuse the apply");
+            }
+        }
+        Ok(())
+    }
+
+    /// #3139: every group is evaluated before the verdict is enforced, so a
+    /// `require_review` in one group does not hide a `deny` in another,
+    /// whichever group comes first.
+    #[tokio::test]
+    async fn dag_apply_gate_keeps_the_strictest_verdict_of_all_groups() -> anyhow::Result<()> {
+        for (review, deny) in [
+            ("orders", "countries"),
+            ("countries", "orders"),
+            ("totals", "orders"),
+            ("orders", "totals"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            add_modelless_writes(root, &config)?;
+            deny_human_apply(&config, deny)?;
+            let mut toml = std::fs::read_to_string(&config)?;
+            toml.push_str(&format!(
+                "\n[[policy.rules]]\nprincipal = \"human\"\ncapability = \"apply\"\n\
+                 scope = {{ models = [\"{review}\"] }}\neffect = \"require_review\"\n"
+            ));
+            std::fs::write(&config, toml)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let msg = format!(
+                "{:#}",
+                apply_dag_plan_as_human(root, &config, &plan_id)
+                    .await
+                    .expect_err("one group denies")
+            );
+            assert!(
+                msg.contains("policy DENIES") && msg.contains(&format!("'{deny}'")),
+                "review {review}, deny {deny}: {msg}"
+            );
+            assert!(!root.join("proj.duckdb").exists(), "{msg}");
+        }
         Ok(())
     }
 
@@ -12942,7 +13063,7 @@ verify_after = ["row_count"]
             .expect_err("verify_after cannot run on a --dag apply");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("verify_after") && msg.contains("--dag"),
+            msg.contains("row_count") && msg.contains("Remove `verify_after`"),
             "{msg}"
         );
         assert!(!root.join("proj.duckdb").exists(), "{msg}");
