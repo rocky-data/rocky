@@ -228,13 +228,13 @@ finish() {
   [ -n "$id" ] || { echo "$1"; return; }
   for _ in $(seq 1 60); do
     doc="$(as "$PERSON" "https://$HOST/api/v1/jobs/$id")"
-    case "$(jq -r .status <<<"$doc")" in running | queued) sleep 1 ;; *) break ;; esac
+    case "$(jq -r .state <<<"$doc")" in running | queued) sleep 1 ;; *) break ;; esac
   done
   echo "$doc"
 }
 # An agent's plan, because a person's own plan needs no approval.
 PLAN="$(finish "$(as "$AGENT" -X POST "https://$HOST/api/v1/jobs/plan")")"
-check "an agent's token plans" succeeded "$(jq -r '.status // .error' <<<"$PLAN")"
+check "an agent's token plans" succeeded "$(jq -r '.state // .error' <<<"$PLAN")"
 PLAN_ID="$(jq -r '[.. | .plan_id? // empty] | first // empty' <<<"$PLAN")"
 BODY="{\"plan_id\":\"$PLAN_ID\"}"
 check "the agent cannot approve it" agent_token_cannot_approve \
@@ -250,10 +250,10 @@ ui() {
 }
 submit() { finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/$1")"; }
 JOB="$(submit approve)"
-check "a person approves it from the browser session" succeeded "$(jq -r '.status // .error' <<<"$JOB")"
+check "a person approves it from the browser session" succeeded "$(jq -r '.state // .error' <<<"$JOB")"
 check "the approval names the person" alice "$(jq -r .actor.name <<<"$JOB")"
 JOB="$(submit apply)"
-check "and applies it" succeeded "$(jq -r '.status // .error' <<<"$JOB")"
+check "and applies it" succeeded "$(jq -r '.state // .error' <<<"$JOB")"
 
 say "4  Nothing else reaches the port"
 # Each pod asks the health route, which needs no token and accepts any Host. So
