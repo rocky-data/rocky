@@ -712,3 +712,83 @@ fn a_left_out_with_name_keeps_the_lineage_gap() {
         "{gaps:?}"
     );
 }
+
+/// #3059: ClickHouse matches names by exact spelling, and Rocky sends the
+/// default database with every request. A bare read reaches a model only
+/// when it is spelled as the model's table and the model writes that
+/// database. Any other read is unknown, never typed from a model.
+#[test]
+fn an_exact_spelling_warehouse_types_a_bare_read_only_from_the_table_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "w",
+        "orders",
+        "SELECT CAST(1 AS BIGINT) AS id",
+        "",
+    );
+    std::fs::write(
+        dir.path().join("o.toml"),
+        "name = \"o\"\n[target]\ncatalog = \"warehouse\"\nschema = \"analytics\"\n\
+         table = \"stats\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("o.sql"), "SELECT CAST(1 AS BIGINT) AS n").unwrap();
+    write_model(dir.path(), "exact", "exact", "SELECT id FROM orders", "");
+    write_model(dir.path(), "folded", "folded", "SELECT id FROM Orders", "");
+    write_model(dir.path(), "outside", "outside", "SELECT n FROM stats", "");
+    write_model(dir.path(), "star", "star", "SELECT * FROM stats", "");
+    let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+    dialects.set_exact_default_schema("main");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: dialects,
+        ..Default::default()
+    })
+    .expect("compile");
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"][0].data_type, RockyType::Int64);
+    assert_eq!(typed["folded"][0].data_type, RockyType::Unknown);
+    assert_eq!(typed["outside"][0].data_type, RockyType::Unknown);
+    assert!(typed["star"].is_empty(), "{:?}", typed["star"]);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.model == "star" && &*d.code == "W002"),
+        "{:?}",
+        result.diagnostics
+    );
+    // The binding stays for lineage and run order.
+    let graph = &result.semantic_graph;
+    assert_eq!(graph.read_model("outside", "stats"), Some("o"));
+    assert!(graph.may_read_model("outside", "o"));
+}
+
+/// #3059: a `depends_on` entry no read names orders the run and no more. An
+/// ambiguous read may reach any of the models that write its table.
+#[test]
+fn a_model_no_read_names_is_not_listed_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "a", "shared", "SELECT 1 AS id", "");
+    write_model(dir.path(), "b", "shared", "SELECT 2 AS id", "");
+    write_model(dir.path(), "c", "c", "SELECT 3 AS id", "");
+    write_model(
+        dir.path(),
+        "r",
+        "r",
+        "SELECT id FROM shared",
+        "depends_on = [\"c\"]",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .expect("compile");
+    let graph = &result.semantic_graph;
+    assert!(graph.may_read_model("r", "a"));
+    assert!(graph.may_read_model("r", "b"));
+    assert!(!graph.may_read_model("r", "c"));
+    assert!(graph.read_upstream("r").is_empty());
+}

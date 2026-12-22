@@ -9002,6 +9002,7 @@ adapter = "db"
                 downstream: vec!["staging".to_string()],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -9023,6 +9024,7 @@ adapter = "db"
                 downstream: vec!["mart".to_string()],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -9039,6 +9041,7 @@ adapter = "db"
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
 

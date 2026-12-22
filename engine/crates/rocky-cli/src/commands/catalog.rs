@@ -1229,6 +1229,7 @@ mod tests {
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -1243,6 +1244,7 @@ mod tests {
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         let graph = SemanticGraph::new(models, Vec::new());
