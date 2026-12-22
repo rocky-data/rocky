@@ -2486,7 +2486,8 @@ pub async fn evaluate_apply_policy_durable(
         actor,
         touched,
         empty_touched,
-        Some((models_dir, None)),
+        (models_dir, None),
+        RunKeys::Models,
         &BTreeSet::new(),
         target_dialects,
         state_path,
@@ -2499,9 +2500,9 @@ pub async fn evaluate_apply_policy_durable(
 
 /// [`evaluate_apply_policy_durable`] with the attribute source named.
 ///
-/// `attributes` is the models directory and file glob the run reads, or `None`
-/// when no compiled model describes the keys. `external_dependencies` are the
-/// names a `--dag` graph provides outside that directory.
+/// `attributes` is the models directory and file glob to read, and `keys` says
+/// what `touched` names. `external_dependencies` are the names a `--dag` graph
+/// provides outside that directory.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_apply_policy_durable_over(
     cfg: &rocky_core::config::RockyConfig,
@@ -2510,7 +2511,8 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
     actor: &PrincipalRef,
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
-    attributes: Option<(&Path, Option<&str>)>,
+    (models_dir, models_glob): (&Path, Option<&str>),
+    keys: RunKeys,
     external_dependencies: &BTreeSet<String>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
     state_path: &Path,
@@ -2518,13 +2520,6 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
     carry_drafts_for: Option<&[String]>,
 ) -> Result<PolicyGate> {
-    let has_attributes = attributes.is_some();
-    let (models_dir, models_glob) = attributes.unwrap_or((Path::new(""), None));
-    let subjects = if has_attributes {
-        GateSubjects::RunModels(external_dependencies)
-    } else {
-        GateSubjects::Unmodelled
-    };
     if remote_state_backend_for_gate(cfg, touched).is_none() {
         return Ok(evaluate_apply_policy_with_policy_matching_dual(
             cfg.policy.as_ref(),
@@ -2539,7 +2534,7 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
             GateLedger::Path(state_path),
             marker_freezes,
             prior_classifications,
-            subjects,
+            keys.subjects(external_dependencies),
         ));
     }
     // The attempt future must OWN everything it touches (the session's
@@ -2597,11 +2592,7 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
                     GateLedger::Store(fresh_store),
                     &marker_freezes,
                     prior.as_ref(),
-                    if has_attributes {
-                        GateSubjects::RunModels(&external)
-                    } else {
-                        GateSubjects::Unmodelled
-                    },
+                    keys.subjects(&external),
                 );
                 // After the verdict, never before: a worker row is published
                 // but cannot feed the decision it rides on.
@@ -3307,11 +3298,24 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
     subjects: GateSubjects<'_>,
 ) -> PolicyGate {
+    // Tables of a `--dag` run: a directory that does not compile refuses only
+    // when an attribute could decide, which needs the freezes read below.
+    let table_lookup = match subjects {
+        GateSubjects::DagTables {
+            external,
+            must_compile: false,
+        } => Some(external),
+        _ => None,
+    };
     let (policy, mut attrs_map) = match resolve_policy_and_attrs(
         policy,
         touched,
         empty_touched,
-        subjects.attribute_dir(models_dir),
+        if table_lookup.is_some() {
+            None
+        } else {
+            subjects.attribute_dir(models_dir)
+        },
         models_glob,
         target_dialects,
         subjects.external_dependencies(),
@@ -3319,6 +3323,13 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         Ok(pair) => pair,
         Err(gate) => return gate,
     };
+    let mut attributes_unknown = None;
+    if let Some(external) = table_lookup {
+        match model_attributes(models_dir, models_glob, target_dialects, external) {
+            Ok(attrs) => attrs_map = attrs,
+            Err(reason) => attributes_unknown = Some(reason),
+        }
+    }
     if let (GateSubjects::RunModels(external), Some(glob)) = (subjects, models_glob)
         && policy
             .rules
@@ -3393,6 +3404,35 @@ fn evaluate_apply_policy_with_policy_matching_dual(
 
     let snapshot_unreadable = prior_snapshot.is_none();
     let prior_decisions: Vec<PolicyDecisionRecord> = prior_snapshot.unwrap_or_default();
+
+    // Fail closed: one of these tables may be named like a model whose
+    // attributes a deny or a freeze is scoped by, and nothing can say.
+    if let Some(reason) = attributes_unknown {
+        let undecidable = touched.iter().find(|(name, capability)| {
+            policy::needs_model_attributes(
+                &policy,
+                principal,
+                **capability,
+                name,
+                &prior_decisions,
+                marker_freezes,
+            )
+        });
+        if let Some((name, _)) = undecidable {
+            return PolicyGate::Deny {
+                model: name.clone(),
+                rule_id: None,
+                reason: format!(
+                    "fail-closed: a rule or freeze is scoped by model attributes, and {reason}"
+                ),
+            };
+        }
+        warn!(
+            target: "rocky::policy",
+            %reason,
+            "no rule or freeze reads model attributes, so the tables are gated by name only"
+        );
+    }
 
     // Dual evaluation (FF-WP1 fix round 2, item 1): probe BOTH candidate
     // attribute sets purely (no rows written) and let the more restrictive
@@ -3844,6 +3884,16 @@ pub(crate) enum GateSubjects<'a> {
     /// downstream counts cover its whole models directory, not only the files
     /// the glob selects (see [`widen_downstream_counts`]).
     RunModels(&'a BTreeSet<String>),
+    /// Keys are tables a `rocky run --dag` graph writes outside its
+    /// transformation models (seeds, snapshot, load and quality writes). A
+    /// table named like a model in the config's models directory takes that
+    /// model's attributes. The graph does not run those files, so one that
+    /// does not compile refuses only when a rule or freeze reads attributes,
+    /// or always with `must_compile`.
+    DagTables {
+        external: &'a BTreeSet<String>,
+        must_compile: bool,
+    },
     /// Keys are replication target table names, gated under bare `apply`.
     /// The set holds the names a `--dag` graph provides outside the models
     /// directory, so the attribute compile matches the gate's up-front one
@@ -3863,6 +3913,28 @@ pub(crate) enum GateSubjects<'a> {
     Resolved(&'a BTreeSet<String>),
 }
 
+/// What a direct run's gate keys name: [`GateSubjects`] without the borrowed
+/// names, so the remote-ledger seam can own it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunKeys {
+    /// See [`GateSubjects::RunModels`].
+    Models,
+    /// See [`GateSubjects::DagTables`].
+    DagTables { must_compile: bool },
+}
+
+impl RunKeys {
+    fn subjects(self, external: &BTreeSet<String>) -> GateSubjects<'_> {
+        match self {
+            RunKeys::Models => GateSubjects::RunModels(external),
+            RunKeys::DagTables { must_compile } => GateSubjects::DagTables {
+                external,
+                must_compile,
+            },
+        }
+    }
+}
+
 impl<'a> GateSubjects<'a> {
     /// The names the models compile treats as provided from outside.
     fn external_dependencies(self) -> &'a BTreeSet<String> {
@@ -3870,8 +3942,13 @@ impl<'a> GateSubjects<'a> {
         match self {
             GateSubjects::DagModels(names)
             | GateSubjects::RunModels(names)
-            | GateSubjects::ReplicationTargets(names) => names,
-            _ => &NONE,
+            | GateSubjects::ReplicationTargets(names)
+            | GateSubjects::DagTables {
+                external: names, ..
+            } => names,
+            GateSubjects::CompiledModels | GateSubjects::Unmodelled | GateSubjects::Resolved(_) => {
+                &NONE
+            }
         }
     }
 
@@ -3923,7 +4000,9 @@ pub(crate) fn evaluate_apply_policy_core(
             GateSubjects::CompiledModels
             | GateSubjects::DagModels(_)
             | GateSubjects::RunModels(_) => attrs_map.contains_key(model),
-            GateSubjects::ReplicationTargets(_) | GateSubjects::Unmodelled => false,
+            GateSubjects::ReplicationTargets(_)
+            | GateSubjects::DagTables { .. }
+            | GateSubjects::Unmodelled => false,
             GateSubjects::Resolved(resolved) => {
                 resolved.contains(model) && attrs_map.contains_key(model)
             }
