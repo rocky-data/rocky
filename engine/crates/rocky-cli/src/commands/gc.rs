@@ -1879,7 +1879,7 @@ pub(crate) fn resolve_ledger_seam_regate(
             Some(policy),
             touched,
             empty_touched,
-            models_dir,
+            Some(models_dir),
             models_glob,
             target_dialects,
         )

@@ -19,7 +19,10 @@ The silver layer is where you write your own SQL transformations. A model is one
 
 Each model is a `.sql` file with a same-named `.toml` sidecar (recommended). A legacy inline format puts the TOML in `---toml` frontmatter at the top of the SQL file: prefer the sidecar, because embedded TOML breaks SQL editor tooling. The sidecar fields (`name`, `depends_on`, `[strategy]`, `[target]`, `[[sources]]`) and their defaults are in [Model Format](/reference/model-format/). A sidecar declares at most one `[strategy]`. With none, Rocky takes one from the config group, then the directory defaults, then `full_refresh`.
 
-For a `merge` strategy, `update_columns` is optional. Without it a matched row updates every column, keys included. DuckDB, Snowflake and BigQuery have no `UPDATE SET *`: when Rocky cannot resolve the column list for them, the run fails and asks you to declare `update_columns`.
+For a `merge` strategy, `update_columns` is optional. Without it a matched row updates every column, keys included. The warehouse decides how:
+
+- **Databricks and Spark** render `UPDATE SET *`. That form can skip a column the target lacks. When the compiler typed such a column, the run fails and names it: add the column to the table in the warehouse. A new column under a `SELECT *` the compiler could not type gets no such check.
+- **Other warehouses** have no such form, so the run reads the column list with a zero-row query of the model. A column the compiler could not type is updated too. When a column name is not a plain identifier, the run fails and names the column. Alias it in the model's `SELECT`.
 
 ## Examples
 
