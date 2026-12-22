@@ -1148,6 +1148,7 @@ pub fn build_semantic_graph(
                 // lists the physical tables it passes through.
                 if table_ref.binding == lineage::TableBinding::Cte {
                     star_complete = false;
+                    star_unresolved |= table_ref.star_reads_with_name;
                     // A CTE column built from several columns has one entry
                     // per origin: one output column, several edges (#2318).
                     let mut keep = false;

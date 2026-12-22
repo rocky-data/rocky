@@ -465,3 +465,75 @@ fn a_column_list_over_a_star_loses_no_column() {
         );
     }
 }
+
+/// A star in a derived table claims no column of a `WITH` name (#3187). The
+/// known columns can be only a part of the model's, and a `merge` would then
+/// update only those.
+#[test]
+fn a_derived_star_over_a_with_name_claims_no_column() {
+    for sql in [
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
+        "WITH i AS (SELECT id, ts FROM up) \
+         SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
+        "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
+         SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d",
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) AS d(a, ts)",
+    ] {
+        assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+    }
+}
+
+/// The columns that reach the model without the `WITH` name stay, so a valid
+/// `time_interval` model is not refused (#3187).
+#[test]
+fn a_with_name_in_a_derived_table_hides_no_time_column() {
+    for (sql, expected) in [
+        // A `WITH` name over the table of the same name.
+        (
+            "WITH up AS (SELECT *, id * 2 AS total FROM up) SELECT * FROM (SELECT * FROM up) d",
+            &["id", "ts", "s"][..],
+        ),
+        // A join with a table.
+        (
+            "WITH i AS (SELECT 1 AS k) SELECT * FROM (SELECT * FROM i JOIN up ON true) d",
+            &["id", "ts", "s"],
+        ),
+        // A list over items read from a body with no lineage.
+        (
+            "WITH i AS (VALUES (1, DATE '2026-01-01')) \
+             SELECT * FROM (SELECT col0, col1 FROM i) AS d(n, ts)",
+            &["n", "ts"],
+        ),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(column_list_model(sql), (expected, false), "{sql}");
+    }
+}
+
+/// A `WITH` body whose derived star leaves a `WITH` name out keeps the
+/// model's lineage gap (#3187).
+#[test]
+fn a_left_out_with_name_keeps_the_lineage_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", "SELECT id FROM raw.events", "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "WITH i AS (SELECT id FROM up), \
+         x AS (SELECT * FROM (SELECT * FROM i JOIN up ON true) d) SELECT * FROM x",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let schema = result.semantic_graph.model_schema("reader").unwrap();
+    let gaps = schema.lineage_gaps.as_deref().unwrap_or_default();
+    assert!(
+        gaps.contains(&rocky_sql::lineage::LineageGap::UnresolvedStar),
+        "{gaps:?}"
+    );
+}

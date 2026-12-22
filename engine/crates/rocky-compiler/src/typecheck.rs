@@ -7536,9 +7536,10 @@ fn table_factor_alias(factor: &TableFactor) -> Option<&ast::TableAlias> {
 }
 
 /// Whether `sql` renames columns with a column-list alias: a table or
-/// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage does not
-/// apply such a rename, so the model needs inference to check its types
-/// (#2572). A query that does not parse answers `false`.
+/// derived table `AS q(a, b)`, or a CTE `c(a, b) AS (...)`. Lineage applies
+/// such a rename only where it knows the output positions (#3187), so the
+/// model needs inference to check its types (#2572). A query that does not
+/// parse answers `false`.
 fn sql_has_column_list_alias(sql: &str, dialect: ParseDialect) -> bool {
     use sqlparser::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
