@@ -215,7 +215,12 @@ pub(super) struct MergeColumns {
 /// missing from the list is never updated (#3191). So the
 /// list is read from the warehouse with a zero-row query of the model.
 ///
-/// The returned IR carries those names in `typed_columns`. It is for SQL
+/// A dialect that renders `UPDATE SET *` (Databricks, Spark) keeps it and is
+/// not queried. The returned IR then has no `typed_columns`, so a partial list
+/// cannot replace the `*`. `*` also leaves out a source column that the target
+/// lacks, which an explicit list would make the warehouse reject.
+///
+/// Otherwise the returned IR carries those names in `typed_columns`. It is for SQL
 /// generation only: the recipe identity keeps the compiler's IR. When the
 /// adapter reports no names, or one that is not a plain identifier, the list
 /// is left empty and the MERGE updates `*`, which a dialect without
@@ -230,17 +235,25 @@ pub(super) async fn merge_columns_ir(
     dialect: &dyn SqlDialect,
     target_ref: &str,
 ) -> Result<Option<MergeColumns>> {
-    let updates_every_column = match &model_ir.materialization {
-        MaterializationStrategy::Merge { update_columns, .. } => {
-            matches!(update_columns, ColumnSelection::All)
+    let unique_key = match &model_ir.materialization {
+        MaterializationStrategy::Merge {
+            unique_key,
+            update_columns: ColumnSelection::All,
+        } => unique_key,
+        MaterializationStrategy::Incremental { unique_key, .. } if !unique_key.is_empty() => {
+            unique_key
         }
-        MaterializationStrategy::Incremental { unique_key, .. } => !unique_key.is_empty(),
-        _ => false,
+        _ => return Ok(None),
     };
-    if !updates_every_column {
-        return Ok(None);
-    }
-    let mut names = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
+    // Rendering a MERGE is how a dialect says whether it has `UPDATE SET *`.
+    let has_update_star = dialect
+        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
+        .is_ok();
+    let mut names = if has_update_star {
+        Vec::new()
+    } else {
+        probe_output_columns(model_ir, warehouse, dialect, target_ref).await?
+    };
     let unlisted = names
         .iter()
         .find(|name| rocky_sql::validation::validate_identifier(name).is_err())
@@ -471,6 +484,75 @@ mod tests {
             name: name.into(),
             data_type: "INTEGER".into(),
             nullable: true,
+        }
+    }
+
+    /// Databricks and Spark keep `UPDATE SET *` and are not queried: the
+    /// compiler's partial list must not replace the `*`. The adapter here
+    /// would fail any query of the model, whose source does not exist.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_dialect_with_update_star_keeps_it_without_a_query() {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().unwrap();
+        let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
+        let spark = rocky_spark::dialect::SparkDialect::default();
+        let dialects: [&dyn SqlDialect; 2] = [&databricks, &spark];
+        let strategies = [
+            MaterializationStrategy::Merge {
+                unique_key: vec!["id".into()],
+                update_columns: ColumnSelection::All,
+            },
+            MaterializationStrategy::Incremental {
+                timestamp_column: "updated_at".into(),
+                unique_key: vec!["id".into()],
+                lookback: None,
+                filter_column: None,
+            },
+        ];
+        for dialect in dialects {
+            for strategy in &strategies {
+                let mut ir = ModelIr::transformation(
+                    TargetRef {
+                        catalog: "cat".into(),
+                        schema: "silver".into(),
+                        table: "fct".into(),
+                    },
+                    strategy.clone(),
+                    vec![],
+                    "SELECT *, 1 AS flag FROM cat.raw.missing WHERE @incremental_filter".into(),
+                    GovernanceConfig {
+                        permissions_file: None,
+                        auto_create_catalogs: false,
+                        auto_create_schemas: false,
+                    },
+                    None,
+                    None,
+                );
+                ir.typed_columns = vec![rocky_ir::TypedColumn {
+                    name: "flag".into(),
+                    data_type: rocky_ir::RockyType::Unknown,
+                    nullable: true,
+                }];
+                let columns = merge_columns_ir(&ir, &warehouse, dialect, "cat.silver.fct")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let sql = match strategy {
+                    MaterializationStrategy::Incremental { .. } => {
+                        rocky_core::sql_gen::generate_incremental_transformation_sql(
+                            &columns.ir,
+                            dialect,
+                            None,
+                        )
+                    }
+                    _ => rocky_core::sql_gen::generate_transformation_sql(&columns.ir, dialect),
+                }
+                .unwrap()
+                .join("\n");
+                assert!(sql.contains("UPDATE SET *"), "{}: {sql}", dialect.name());
+            }
         }
     }
 
