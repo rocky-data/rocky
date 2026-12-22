@@ -115,6 +115,7 @@ The groups and their order match `rocky --help`. The core commands come first.
 | Command | What it does |
 |---|---|
 | [`serve`](/reference/commands/development/#rocky-serve) | Start the HTTP API (`/api/v1`), with the optional browser UI (`--ui`) and scheduler (`--scheduler`). |
+| [`token new`](/reference/commands/development/#rocky-token-new) | Make a named token for `rocky serve --token-file`. |
 | [`lsp`](/reference/commands/development/#rocky-lsp) | Start the language server for editors. |
 | [`export-schemas`](#rocky-export-schemas) | Write a JSON Schema file for every `--output json` payload. |
 | [`export-openapi`](#rocky-export-openapi) | Write the OpenAPI 3.1 document for `rocky serve`. |
