@@ -1865,9 +1865,11 @@ fn plan_preview_output_for_pipeline(
         // ContentAddressed models route through the iceberg writer rather than
         // SQL gen. Both surface as `SqlGenError::InvalidRequest` — skip them
         // with a note rather than failing the whole preview.
-        let sql_ir = match super::run_incremental::offline_merge_ir(
+        let sql_ir = match super::run_incremental::offline_column_ir(
             model_ir,
-            result.semantic_graph.model_schema(model_name),
+            &result.project,
+            &result.semantic_graph,
+            model_name,
             dialect.as_ref(),
         ) {
             Ok(ir) => ir,

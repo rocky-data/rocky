@@ -24,9 +24,9 @@
 //! carries it, and the model is listed as skipped.
 //!
 //! A `merge` with no `update_columns`, and a keyed `incremental` model, update
-//! every column. Databricks and Spark render `UPDATE SET *`. Other dialects
-//! list the columns, so a model whose columns are not all known offline is
-//! listed as skipped.
+//! every column. Databricks and Spark render `UPDATE SET *`, with a comment.
+//! Other dialects list the columns, so a model whose columns are not all known
+//! offline is listed as skipped. A `snapshot` model is too, on every dialect.
 //!
 //! The dialect is the adapter `rocky run --model` selects from `rocky.toml`
 //! without credentials. With no project file it defaults to DuckDB. A
@@ -120,6 +120,11 @@ struct EmitResult {
     models: Vec<EmittedModel>,
     skipped: Vec<String>,
 }
+
+/// Written above a MERGE that says `UPDATE SET *`. `rocky run` refuses a
+/// target that lacks a model column before it runs that statement.
+const UPDATE_STAR_NOTE: &str = "-- UPDATE SET * skips a model column the target lacks. `rocky run` checks for that,\n\
+     -- this script does not. Add new columns to the target first.";
 
 /// Whether a strategy emits a statement that assumes the target already exists
 /// (so the emitted SQL is the steady-state op, not a complete from-scratch build).
@@ -385,9 +390,11 @@ fn emit_models_selected(
             rocky_core::models::apply_surrogate_keys(&mut model_ir, specs, dialect.as_ref())?;
         }
 
-        let sql_ir = match super::run_incremental::offline_merge_ir(
+        let sql_ir = match super::run_incremental::offline_column_ir(
             &model_ir,
-            result.semantic_graph.model_schema(model_name),
+            &result.project,
+            &result.semantic_graph,
+            model_name,
             dialect.as_ref(),
         ) {
             Ok(ir) => ir,
@@ -419,6 +426,12 @@ fn emit_models_selected(
                     Some(note) => format!("{note}\n{sql}"),
                     None => sql,
                 };
+                let sql =
+                    if super::run_incremental::offline_update_star(&model_ir, dialect.as_ref()) {
+                        format!("{UPDATE_STAR_NOTE}\n{sql}")
+                    } else {
+                        sql
+                    };
                 emitted.push(EmittedModel {
                     name: model_name.to_string(),
                     sql,
@@ -1267,10 +1280,18 @@ mod tests {
         let emitted: HashMap<String, String> =
             result.models.into_iter().map(|m| (m.name, m.sql)).collect();
 
-        assert_eq!(preview.statements.len(), emitted.len());
+        // A snapshot renders several statements, and `emit-sql` adds a note.
+        // The preview stamps each snapshot statement with its own clock, so
+        // only the other models are compared text for text.
         for statement in &preview.statements {
+            if statement.sql.contains("valid_from") {
+                continue;
+            }
             let sql = format!("{};", statement.sql.trim_end_matches(';'));
-            assert!(emitted.values().any(|e| *e == sql), "{sql}");
+            assert!(
+                emitted.values().any(|e| e.contains(&sql)),
+                "{sql} not in {emitted:?}"
+            );
         }
         assert_eq!(preview.skipped.len(), result.skipped.len());
         for skipped in &preview.skipped {
@@ -1391,7 +1412,100 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         for name in ["unknown", "known"] {
             assert!(emitted[name].contains("UPDATE SET *"), "{}", emitted[name]);
+            assert!(
+                emitted[name].contains(UPDATE_STAR_NOTE),
+                "{}",
+                emitted[name]
+            );
         }
+    }
+
+    /// `UNION BY NAME` adds the right branch's columns, which lineage does not
+    /// list. A positional `UNION` takes its names from the left branch.
+    #[test]
+    fn merge_over_a_set_operation_lists_columns_only_when_positional() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "base", "SELECT 1 AS id, 2 AS v", "");
+        write_merge_all(
+            dir.path(),
+            "by_name",
+            "SELECT id FROM base UNION ALL BY NAME SELECT id, v FROM base",
+        );
+        write_merge_all(
+            dir.path(),
+            "positional",
+            "SELECT id, v FROM base UNION ALL SELECT id, v FROM base",
+        );
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].starts_with("by_name ("), "{skipped:?}");
+        assert!(
+            emitted["positional"].contains(r#""v" = s."v""#),
+            "{}",
+            emitted["positional"]
+        );
+    }
+
+    #[test]
+    fn keyed_incremental_with_known_columns_lists_every_one() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "base", "SELECT 1 AS id, 2 AS ts", "");
+        std::fs::write(
+            dir.path().join("i.sql"),
+            "SELECT id, ts FROM base WHERE @incremental_filter",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("i.toml"),
+            "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"ts\"\n\
+             unique_key = [\"id\"]\n\n[target]\ncatalog = \"\"\nschema = \"main\"\n",
+        )
+        .unwrap();
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            emitted["i"].contains(r#""ts" = s."ts""#),
+            "{}",
+            emitted["i"]
+        );
+    }
+
+    /// A snapshot lists the columns it inserts, so a partial list would drop
+    /// every column of `o` (#3192).
+    #[test]
+    fn snapshot_lists_columns_only_when_all_are_known() {
+        const SNAPSHOT: &str = "[strategy]\ntype = \"snapshot\"\nunique_key = \"id\"\n\
+                                strategy = \"timestamp\"\nupdated_at = \"ts\"\n\n\
+                                [target]\ncatalog = \"\"\nschema = \"main\"\n";
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            (
+                "partial",
+                "SELECT c.id, c.ts, o.* FROM raw.c JOIN raw.o USING (id)",
+            ),
+            ("complete", "SELECT 1 AS id, 2 AS ts, 3 AS v"),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(dir.path().join(format!("{name}.toml")), SNAPSHOT).unwrap();
+        }
+
+        let (emitted, skipped) = render_offline(None, dir.path());
+
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].starts_with("partial ("), "{skipped:?}");
+        assert!(
+            skipped[0].contains("name every output column"),
+            "{skipped:?}"
+        );
+        assert!(
+            emitted["complete"].contains(r#""v""#),
+            "{}",
+            emitted["complete"]
+        );
     }
 
     #[test]
