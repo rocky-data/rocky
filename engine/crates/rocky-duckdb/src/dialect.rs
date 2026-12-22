@@ -287,7 +287,10 @@ impl SqlDialect for DuckDbSqlDialect {
 
         let on_clause = keys
             .iter()
-            .map(|k| format!("t.{k} = s.{k}"))
+            .map(|k| {
+                let q = self.quote_identifier(k);
+                format!("t.{q} = s.{q}")
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
 
@@ -308,7 +311,8 @@ impl SqlDialect for DuckDbSqlDialect {
                     .iter()
                     .map(|c| {
                         validation::validate_identifier(c).map_err(AdapterError::new)?;
-                        Ok(format!("{c} = s.{c}"))
+                        let q = self.quote_identifier(c);
+                        Ok(format!("{q} = s.{q}"))
                     })
                     .collect::<AdapterResult<Vec<_>>>()?;
                 format!("UPDATE SET {}", sets.join(", "))
@@ -1008,7 +1012,7 @@ mod tests {
             .unwrap();
         // DuckDB rejects qualified column names on the SET LHS — see
         // `merge_into` for the parser-error rationale.
-        assert!(sql.contains("UPDATE SET name = s.name, status = s.status"));
+        assert!(sql.contains(r#"UPDATE SET "name" = s."name", "status" = s."status""#));
     }
 
     #[test]
@@ -1024,13 +1028,13 @@ mod tests {
             .unwrap();
         // ON clause concatenates predicates with AND, in declaration order.
         assert!(
-            sql.contains("ON t.id = s.id AND t.created_at = s.created_at"),
+            sql.contains(r#"ON t."id" = s."id" AND t."created_at" = s."created_at""#),
             "expected compound ON clause: {sql}"
         );
         // The SET clause uses unqualified target column names (DuckDB parser
         // requirement — see `merge_into` doc).
         assert!(
-            sql.contains("UPDATE SET status = s.status"),
+            sql.contains(r#"UPDATE SET "status" = s."status""#),
             "expected unqualified SET LHS: {sql}"
         );
     }
@@ -1126,6 +1130,47 @@ mod tests {
         assert!(
             merge_sql.ends_with("WHEN NOT MATCHED THEN INSERT BY NAME"),
             "generated SQL must use DuckDB's name-based insert: {merge_sql}"
+        );
+    }
+
+    /// #3194: a reserved word or a mixed-case name in the key or update list
+    /// runs. The update list is spelled in another case than the table.
+    #[test]
+    fn test_merge_reserved_and_mixed_case_columns_execute() {
+        use crate::DuckDbConnector;
+        let conn = DuckDbConnector::in_memory().expect("in-memory DuckDB");
+        conn.execute_sql(
+            "CREATE TABLE tgt (\"select\" INTEGER, \"order\" INTEGER, \"CamelName\" VARCHAR);\n\
+             INSERT INTO tgt VALUES (1, 10, 'old');\n\
+             CREATE TABLE src AS SELECT * FROM (VALUES (1, 11, 'new'), (2, 20, 'added'))\n\
+             AS v(\"select\", \"order\", \"CamelName\");",
+        )
+        .expect("seed target+source");
+
+        let merge_sql = dialect()
+            .merge_into(
+                "tgt",
+                "SELECT * FROM src",
+                &["select".into()],
+                &ColumnSelection::Explicit(vec!["order".into(), "camelname".into()]),
+            )
+            .expect("build MERGE SQL");
+        conn.execute_sql(&merge_sql).expect("MERGE must execute");
+
+        let after = conn
+            .execute_sql("SELECT * FROM tgt ORDER BY 1")
+            .expect("query post-MERGE");
+        let cells: Vec<Vec<Option<&str>>> = after
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|v| v.as_str()).collect())
+            .collect();
+        assert_eq!(
+            cells,
+            vec![
+                vec![Some("1"), Some("11"), Some("new")],
+                vec![Some("2"), Some("20"), Some("added")],
+            ]
         );
     }
 
