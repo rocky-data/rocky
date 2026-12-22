@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # The chart's serve.tlsTerminated, proved on a local cluster: a person with a
-# `full` named token plans, approves and applies through the Ingress, from a
-# browser session too, and nothing but the ingress controller reaches the port.
+# `full` named token approves and applies a plan through the Ingress, from a
+# browser session, and nothing but the ingress controller reaches the port.
 #
 #   IMAGE_REPO=rocky IMAGE_TAG=local ./deploy/helm/acceptance-tls-terminated.sh \
 #     > deploy/helm/ACCEPTANCE-tls-terminated.txt 2>&1
@@ -57,8 +57,8 @@ cleanup() {
   local rc=$? pid
   for pid in $PIDS; do { kill "$pid" && wait "$pid"; } 2>/dev/null; done
   helm uninstall "$RELEASE" -n "$NS" >/dev/null 2>&1
-  kubectl delete ns "$NS" "$OTHER_NS" >/dev/null 2>&1
-  kubectl delete pod -n ingress-nginx probe-none probe-both --ignore-not-found >/dev/null 2>&1
+  kubectl delete ns "$NS" "$OTHER_NS" --wait=false >/dev/null 2>&1
+  kubectl delete pod -n ingress-nginx probe-none probe-both --ignore-not-found --wait=false >/dev/null 2>&1
   rm -rf "$WORK"
   exit $rc
 }
@@ -86,19 +86,36 @@ initContainers:
     command: ["sh", "-c"]
     args:
       - |
-        mkdir -p /data/models
+        mkdir -p /data/models /data/seeds
         cat > /data/rocky.toml <<'TOML'
         [adapter]
         type = "duckdb"
         path = "/data/w.duckdb"
         [pipeline.p]
-        type = "transformation"
-        models = "models/**"
+        strategy = "full_refresh"
+        [pipeline.p.source.discovery]
+        adapter = "default"
+        [pipeline.p.source.schema_pattern]
+        prefix = "raw__"
+        separator = "__"
+        components = ["source"]
+        [pipeline.p.target]
+        catalog_template = "w"
+        schema_template = "staging__{source}"
         [pipeline.p.target.governance]
         auto_create_schemas = true
         TOML
-        echo 'select 1 as id' > /data/models/one.sql
-        printf '[strategy]\ntype = "full_refresh"\n[target]\ncatalog = "w"\nschema = "main"\n' > /data/models/one.toml
+        printf 'id\n1\n2\n' > /data/seeds/t.csv
+        printf '[target]\nschema = "raw__a"\ntable = "t"\n' > /data/seeds/t.toml
+        echo 'select id from raw__a.t' > /data/models/one.sql
+        printf 'name = "one"\n[strategy]\ntype = "full_refresh"\n[target]\ncatalog = "w"\nschema = "main"\ntable = "one"\n' > /data/models/one.toml
+    volumeMounts:
+      - name: data
+        mountPath: /data
+  - name: seed
+    image: "$IMAGE_REPO:$IMAGE_TAG"
+    imagePullPolicy: Never
+    args: ["seed"]
     volumeMounts:
       - name: data
         mountPath: /data
@@ -147,19 +164,22 @@ refuses "refused: acknowledge is empty" "is not the statement" --set "$T.acknowl
 refuses "refused: acknowledge is another text" "is not the statement" --set "$T.acknowledge=true-enough"
 
 say "2  Install"
-# The secret stays in this shell and in $WORK. Neither is printed.
-SECRET="rocky_$(openssl rand -hex 32)"
-DIGEST="$(printf %s "$SECRET" | openssl dgst -sha256 -r | cut -d' ' -f1)"
-cat >"$WORK/tokens.toml" <<TOML
+# The secrets stay in this shell and in $WORK. None is printed.
+PERSON="rocky_$(openssl rand -hex 32)"
+AGENT="rocky_$(openssl rand -hex 32)"
+entry() { # <name> <class> <secret>
+  cat <<TOML
 [[token]]
-token_id = "acceptance"
-name = "acceptance"
-class = "human"
+token_id = "$1-1"
+name = "$1"
+class = "$2"
 scope = "full"
-digest = "sha256:$DIGEST"
+digest = "sha256:$(printf %s "$3" | openssl dgst -sha256 -r | cut -d' ' -f1)"
 expires = "never"
 revoked = false
 TOML
+}
+{ entry alice human "$PERSON"; entry bot agent "$AGENT"; } >"$WORK/tokens.toml"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$HOST" \
   -addext "subjectAltName=DNS:$HOST" -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
 # Its admission webhook refuses the Ingress until the controller is up.
@@ -192,7 +212,7 @@ ing() {
 }
 code() { ing -o /dev/null -w '%{http_code}' "$@"; }
 # The token goes to curl on stdin, never on a command line.
-api() { ing -H @- "$@" <<<"Authorization: Bearer $SECRET"; }
+as() { ing -H @- "${@:2}" <<<"Authorization: Bearer $1"; }
 for _ in $(seq 1 60); do
   [ "$(code "https://$HOST/api/v1/health")" = 200 ] && break
   sleep 1
@@ -207,29 +227,33 @@ finish() {
   id="$(jq -r '.job_id // empty' <<<"$1")"
   [ -n "$id" ] || { echo "$1"; return; }
   for _ in $(seq 1 60); do
-    doc="$(api "https://$HOST/api/v1/jobs/$id")"
+    doc="$(as "$PERSON" "https://$HOST/api/v1/jobs/$id")"
     case "$(jq -r .status <<<"$doc")" in running | queued) sleep 1 ;; *) break ;; esac
   done
   echo "$doc"
 }
-PLAN="$(finish "$(api -X POST "https://$HOST/api/v1/jobs/plan")")"
-check "the full token plans" succeeded "$(jq -r '.status // .error' <<<"$PLAN")"
-check "the job names the person" acceptance "$(jq -r .actor.name <<<"$PLAN")"
+# An agent's plan, because a person's own plan needs no approval.
+PLAN="$(finish "$(as "$AGENT" -X POST "https://$HOST/api/v1/jobs/plan")")"
+check "an agent's token plans" succeeded "$(jq -r '.status // .error' <<<"$PLAN")"
 PLAN_ID="$(jq -r '[.. | .plan_id? // empty] | first // empty' <<<"$PLAN")"
+BODY="{\"plan_id\":\"$PLAN_ID\"}"
+check "the agent cannot approve it" agent_token_cannot_approve \
+  "$(as "$AGENT" -H 'Content-Type: application/json' -d "$BODY" "https://$HOST/api/v1/jobs/approve" | jq -r '.code // .error.code // .error')"
 
 # A browser session: the sign-in form, then writes with the cookie, the page's
 # Origin and X-Rocky-UI.
-printf 't=%s' "$SECRET" >"$WORK/form"
+printf 't=%s' "$PERSON" >"$WORK/form"
 check "sign-in at /login" 303 \
   "$(code -c "$WORK/jar" -H "Origin: https://$HOST" --data-binary @"$WORK/form" "https://$HOST/login")"
 ui() {
   ing -b "$WORK/jar" -H "Origin: https://$HOST" -H 'X-Rocky-UI: 1' -H 'Content-Type: application/json' "$@"
 }
-BODY="{\"plan_id\":\"$PLAN_ID\"}"
-check "an approval from the browser session" succeeded \
-  "$(finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/approve")" | jq -r '.status // .error')"
-check "an apply from the browser session" succeeded \
-  "$(finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/apply")" | jq -r '.status // .error')"
+submit() { finish "$(ui -d "$BODY" "https://$HOST/api/v1/jobs/$1")"; }
+JOB="$(submit approve)"
+check "a person approves it from the browser session" succeeded "$(jq -r '.status // .error' <<<"$JOB")"
+check "the approval names the person" alice "$(jq -r .actor.name <<<"$JOB")"
+JOB="$(submit apply)"
+check "and applies it" succeeded "$(jq -r '.status // .error' <<<"$JOB")"
 
 say "4  Nothing else reaches the port"
 # Each pod asks the health route, which needs no token and accepts any Host. So
@@ -261,7 +285,7 @@ helm upgrade "$RELEASE" "$CHART" -n "$NS" -f "$WORK/values.yaml" --set serve.ui.
 kubectl rollout status "deploy/$RELEASE" -n "$NS" --timeout=180s
 kubectl port-forward -n "$NS" "svc/$RELEASE" "$SVC_PORT:8080" >/dev/null 2>&1 &
 PIDS="$PIDS $!"
-direct() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H @- "$@" <<<"Authorization: Bearer $SECRET"; }
+direct() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H @- "$@" <<<"Authorization: Bearer $PERSON"; }
 for _ in $(seq 1 30); do
   [ "$(direct "http://127.0.0.1:$SVC_PORT/api/v1/health")" = 200 ] && break
   sleep 1
