@@ -1,0 +1,65 @@
+
+== 0  Provenance
+2026-12-22T03:41:47Z
+v4.3.3+gcd79a89
+Client Version: v1.37.4
+Server Version: v1.37.0
+image: rocky:3181-git
+commit: 30fcadc94
+
+== 1  Render
+  PASS  --tls-terminated is passed  (1)
+  PASS  one NetworkPolicy  (1)
+  PASS  UI off: --allowed-host is still passed  (1)
+  PASS  off: no --tls-terminated  (0)
+  PASS  off: no NetworkPolicy  (0)
+  PASS  refused: no token file
+  PASS  refused: no Ingress
+  PASS  refused: no ingress.tls
+  PASS  refused: TLS for another host
+  PASS  refused: a TLS entry with no hosts
+  PASS  refused: NodePort
+  PASS  refused: LoadBalancer
+  PASS  refused: no namespace labels
+  PASS  refused: no pod labels
+  PASS  refused: acknowledge is empty
+  PASS  refused: acknowledge is another text
+
+== 2  Install
+deployment "ingress-nginx-controller" successfully rolled out
+Waiting for deployment "rocky-tls" rollout to finish: 0 of 1 updated replicas are available...
+deployment "rocky-tls" successfully rolled out
+  PASS  the pod is Ready with a full entry: probes pass the policy  (0)
+
+== 3  Through the Ingress, over https
+  PASS  health  (200)
+  PASS  no token  (401)
+  PASS  plain http is redirected  (308)
+  PASS  an agent's token plans  (succeeded)
+  PASS  the agent cannot approve it  (agent_token_cannot_approve)
+  PASS  sign-in at /login  (303)
+  PASS  the agent's apply is refused before the approval  (failed)
+  PASS  for the review it lacks  (yes)
+  PASS  a person approves it from the browser session  (succeeded)
+  PASS  the approval names the person  (alice)
+  PASS  the agent's apply then works  (succeeded)
+  PASS  a person applies from the browser session  (succeeded)
+
+== 4  Nothing else reaches the port
+  PASS  a pod in the same namespace  (blocked)
+  PASS  a pod in another namespace with the controller's labels  (blocked)
+  PASS  a pod in the controller's namespace without its labels  (blocked)
+  PASS  a pod with both  (reached)
+  PASS  control: without the policy the same pod gets through  (reached)
+
+== 5  UI off: the Host check stays on
+Waiting for deployment "rocky-tls" rollout to finish: 0 out of 1 new replicas have been updated...
+Waiting for deployment "rocky-tls" rollout to finish: 0 out of 1 new replicas have been updated...
+Waiting for deployment "rocky-tls" rollout to finish: 0 out of 1 new replicas have been updated...
+Waiting for deployment "rocky-tls" rollout to finish: 0 of 1 updated replicas are available...
+deployment "rocky-tls" successfully rolled out
+  PASS  another Host is refused  (421)
+  PASS  the Ingress host is accepted  (200)
+
+== Result
+36 passed, 0 failed

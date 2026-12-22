@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # The chart's named-token file, proved on a local cluster: the server accepts
-# the owner and mode of the mounted Secret, and a revocation reaches it.
+# the owner and mode of the mounted Secret, a revocation reaches it, and a `full`
+# entry added while it runs closes it to every named token.
 #
 #   IMAGE_REPO=rocky IMAGE_TAG=local ./deploy/helm/acceptance-token-file.sh \
 #     > deploy/helm/ACCEPTANCE-token-file.txt 2>&1
@@ -90,20 +91,20 @@ say "2  Install"
 SECRET="rocky_$(openssl rand -hex 32)"
 WRONG="rocky_$(openssl rand -hex 32)"
 DIGEST="$(printf %s "$SECRET" | openssl dgst -sha256 -r | cut -d' ' -f1)"
-entry() { # <revoked>
+entry() { # <revoked> [scope]
   cat <<TOML
 [[token]]
 token_id = "acceptance"
 name = "acceptance"
 class = "human"
-scope = "read-only"
+scope = "${2:-read-only}"
 digest = "sha256:$DIGEST"
 expires = "never"
 revoked = $1
 TOML
 }
-secret() { # <revoked>
-  entry "$1" >"$WORK/tokens.toml"
+secret() { # <revoked> [scope]
+  entry "$@" >"$WORK/tokens.toml"
   kubectl create secret generic rocky-tokens -n "$NS" \
     --from-file=tokens.toml="$WORK/tokens.toml" --from-literal=other=not-mounted \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -126,7 +127,7 @@ kubectl create namespace "$NS" >/dev/null || exit 1
 secret false
 helm install "$RELEASE" "$CHART" -n "$NS" "${ARGS[@]}" -f "$WORK/values.yaml" \
   --set image.repository="$IMAGE_REPO" --set image.tag="$IMAGE_TAG" \
-  --set image.pullPolicy=Never >/dev/null || exit 1
+  --set image.pullPolicy=Never --set probes.readiness.periodSeconds=2 >/dev/null || exit 1
 kubectl rollout status "deploy/$RELEASE" -n "$NS" --timeout=180s
 check "the pod starts with the token file" 0 $?
 
@@ -174,20 +175,51 @@ check "no token" 401 "$(code /api/v1/meta)"
 check "a read-only entry cannot write" 403 "$(as "$SECRET" /api/v1/jobs/run -X POST)"
 
 say "5  A revocation reaches the running pod"
-BEFORE="$(kubectl get pod -n "$NS" -l app.kubernetes.io/instance="$RELEASE" -o jsonpath='{.items[0].metadata.uid}')"
+# The uid AND the restart count. A container restart keeps the pod's uid, and a
+# replaced pod starts again at zero restarts.
+pod() { # <jsonpath under the first pod>
+  kubectl get pod -n "$NS" -l app.kubernetes.io/instance="$RELEASE" -o jsonpath="{.items[0]$1}"
+}
+restarts() { pod '.status.containerStatuses[?(@.name=="rocky")].restartCount'; }
+# until_status <expected>: poll until the named token gets this status.
+until_status() {
+  local start=$SECONDS
+  STATUS=""
+  while [ $((SECONDS - start)) -lt 180 ]; do
+    STATUS="$(as "$SECRET" /api/v1/meta)"
+    [ "$STATUS" = "$1" ] && break
+    sleep 3
+  done
+  WAITED=$((SECONDS - start))
+}
+# A changed annotation makes the kubelet sync the pod now. Only 5b uses it: the
+# revocation above waits for the kubelet's own sync, as an operator would.
+nudge() {
+  kubectl annotate pod -n "$NS" -l app.kubernetes.io/instance="$RELEASE" --overwrite "nudge=$RANDOM$SECONDS" >/dev/null
+}
+BEFORE="$(pod .metadata.uid)"
 secret true
-START=$SECONDS
-STATUS=""
-while [ $((SECONDS - START)) -lt 180 ]; do
-  STATUS="$(as "$SECRET" /api/v1/meta)"
-  [ "$STATUS" = 401 ] && break
-  sleep 3
-done
+until_status 401
 check "the revoked token is refused" 401 "$STATUS"
-echo "  after $((SECONDS - START))s"
-AFTER="$(kubectl get pod -n "$NS" -l app.kubernetes.io/instance="$RELEASE" -o jsonpath='{.items[0].metadata.uid}')"
+echo "  after ${WAITED}s"
 # An empty uid must not equal an empty uid.
-check "without a restart" "${BEFORE:-no pod before}" "$AFTER"
+check "the same pod" "${BEFORE:-no pod before}" "$(pod .metadata.uid)"
+check "without a restart" 0 "$(restarts)"
+
+say "5b  A full entry added while the pod runs"
+secret false; nudge
+until_status 200
+check "the token works again" 200 "$STATUS"
+secret false full; nudge
+until_status 401
+check "every named token is refused" 401 "$STATUS"
+LOG="$(kubectl logs -n "$NS" "deploy/$RELEASE" -c rocky 2>&1)"
+# shellcheck disable=SC2016  # the backticks are the server's own text
+check "the log names the scope" yes "$(grep -qF 'has scope `full`' <<<"$LOG" && echo yes || echo no)"
+# Longer than readiness needs to fail: 3 failures, 2 s apart in this install.
+sleep 15
+check "the pod stays Ready" True "$(pod '.status.conditions[?(@.type=="Ready")].status')"
+check "without a restart" 0 "$(restarts)"
 
 say "6  Control: a group-writable mount is refused"
 # The same install with one bit changed. If this pod started, the rows above

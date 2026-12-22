@@ -1,0 +1,33 @@
+{{- include "rocky.guards" . }}
+{{- if .Values.serve.tlsTerminated.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rocky.fullname" . }}
+  labels:
+    {{- include "rocky.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rocky.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Only the ingress controller, and only on the server's port.
+    #
+    # The kubelet's probes need no rule: Kubernetes always admits traffic from
+    # the node the pod runs on. That also means a host-network pod or a process
+    # on that node reaches the port.
+    - from:
+        # ONE peer with both selectors: this namespace AND these pods. Two list
+        # items would mean either.
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.serve.tlsTerminated.ingressController.namespaceLabels | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.serve.tlsTerminated.ingressController.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- end }}
