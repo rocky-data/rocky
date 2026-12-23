@@ -601,7 +601,8 @@ impl ServerState {
             run_vars: rocky_core::run_vars::RunVars::new(),
             source_provenance: Default::default(),
             strict_contracts: false,
-            preserve_authored_sql: false,
+            // The gates below judge the authored SQL, then inline (#3223).
+            preserve_authored_sql: true,
             external_dependencies: Default::default(),
             project: None,
             // Set in the compile task below: resolving reads every
@@ -689,13 +690,18 @@ impl ServerState {
                 }
                 None => rocky_compiler::compile::compile(&config).map_err(|e| e.to_string())?,
             };
-            if let Some(project) = &gate_config {
+            let inlined = gate_config.as_ref().is_some_and(|project| {
                 crate::project_gates::apply_project_gates(
                     &mut result,
                     project,
                     &gate_config_path,
                     crate::project_gates::ModelSqlForm::Inlined,
-                );
+                )
+            });
+            if !inlined {
+                // E038 is already in the compile's diagnostics.
+                let _already_reported =
+                    rocky_compiler::ephemeral::apply_ephemerals(&mut result.project, true);
             }
             Ok::<_, String>((result, load_error))
         })
