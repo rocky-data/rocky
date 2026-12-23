@@ -1109,6 +1109,15 @@ fn a_column_list_that_traces_no_star_column_sets_the_gap() {
             KNOWN_UP,
             "WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i",
         ),
+        // No column of the upstream is known.
+        (
+            "SELECT * FROM raw.unknown",
+            "WITH i(a) AS (SELECT * FROM up) SELECT * FROM i",
+        ),
+        (
+            "SELECT * FROM raw.unknown",
+            "WITH d AS (SELECT * EXCLUDE (a) FROM up AS k(a)) SELECT * FROM d",
+        ),
         // The star excludes every listed name.
         (
             KNOWN_UP,
@@ -1117,6 +1126,22 @@ fn a_column_list_that_traces_no_star_column_sets_the_gap() {
     ] {
         let (edges, _, gaps) = reader_lineage(up, reader);
         assert_eq!(edges, [], "{reader}");
+        assert_eq!(gaps, [LineageGap::UnresolvedStar], "{reader}");
+    }
+}
+
+/// A listed name past the last known column of a source has no source column,
+/// so the gap is set and the names before it still trace (#3197).
+#[test]
+fn a_column_list_longer_than_the_source_schema_sets_the_gap() {
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    for reader in [
+        "SELECT * FROM raw.events AS k(a, b, c)",
+        "WITH i(a, b, c) AS (SELECT * FROM raw.events) SELECT * FROM i",
+    ] {
+        let (edges, names, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(names, ["a", "b", "c"], "{reader}");
+        assert_eq!(edges, [pair("a", "id"), pair("b", "ts")], "{reader}");
         assert_eq!(gaps, [LineageGap::UnresolvedStar], "{reader}");
     }
 }

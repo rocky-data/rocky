@@ -1316,7 +1316,8 @@ pub fn build_semantic_graph(
                             continue;
                         }
                         // A list over unknown positions traces no column, as
-                        // for a table read directly (#3197).
+                        // for a table read directly (#3197). The upstream may
+                        // have no known column at all.
                         let positions_known = positions_known(inner_name);
                         star_unresolved |=
                             !table_ref.derived_column_list.is_empty() && !positions_known;
@@ -1330,6 +1331,7 @@ pub fn build_semantic_graph(
                             if effect == StarColumn::Excluded {
                                 continue;
                             }
+                            star_unresolved |= source.is_none();
                             if output_names.insert(name.to_string()) {
                                 let col_arc: Arc<str> = Arc::from(name);
                                 output_columns.push(ColumnDef {
@@ -1432,6 +1434,7 @@ pub fn build_semantic_graph(
                         if effect == StarColumn::Excluded {
                             continue;
                         }
+                        star_unresolved |= source.is_none();
                         if star_complete && !star_names.insert(name.to_lowercase()) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
@@ -1537,6 +1540,7 @@ pub fn build_semantic_graph(
                         if effect == StarColumn::Excluded {
                             continue;
                         }
+                        star_unresolved |= source.is_none();
                         if output_names.insert(name.to_string()) {
                             let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
