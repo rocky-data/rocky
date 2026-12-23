@@ -5,7 +5,7 @@ sidebar:
   order: 11
 ---
 
-Every engine release publishes one container image, `ghcr.io/rocky-data/rocky`. It holds the release's own `rocky` binary and nothing else: the release workflow copies the Linux binaries out of the release archives, and nothing is compiled in the image build. `docker run ... --version` prints the version you pulled.
+Every engine release publishes one container image, `ghcr.io/rocky-data/rocky`. It holds the release's own `rocky` binary and Debian's `git`: the release workflow copies the Linux binaries out of the release archives, and nothing is compiled in the image build. `docker run ... --version` prints the version you pulled.
 
 ## What the image is
 
@@ -14,16 +14,30 @@ Every engine release publishes one container image, `ghcr.io/rocky-data/rocky`. 
 | Name | `ghcr.io/rocky-data/rocky` |
 | Tags | `<version>` (for example `1.74.0`), `<major>.<minor>` (for example `1.74`), `latest` |
 | Platforms | `linux/amd64`, `linux/arm64` |
-| Contents | `/usr/local/bin/rocky` |
+| Contents | `/usr/local/bin/rocky`, `/usr/bin/git` (newer than 1.98.0) |
 | Base | `gcr.io/distroless/cc-debian12:nonroot`, pinned by digest. No shell, no package manager. |
 | User | `65532` (`nonroot`) |
 | Working directory | `/data`, the one path the server writes to |
 | Port | `8080` |
 | Default command | `serve --host 0.0.0.0` |
 | Stop signal | `SIGTERM`, then the server drains |
-| Size | about 40 MB |
+| Size | about 45 MB |
 
 A pre-release (such as `1.74.0-rc.1`) gets only its own tag and never moves `latest` or `<major>.<minor>`. A tag is never rebuilt in place: a base-image bump ships as a new patch release. Pin the `<version>` tag to reproduce a run, or the digest (`ghcr.io/rocky-data/rocky@sha256:...`, printed by `docker buildx imagetools inspect`) for an exact pull.
+
+## The `git` in the image
+
+Images newer than 1.98.0 hold `git`. Commands that read git history use it, and an approval over HTTP records `git config user.email`. The image sets no identity. Set one with environment variables:
+
+```bash
+docker run ... \
+  -e GIT_CONFIG_COUNT=1 \
+  -e GIT_CONFIG_KEY_0=user.email \
+  -e GIT_CONFIG_VALUE_0=rocky-server@example.com \
+  ghcr.io/rocky-data/rocky:<version>
+```
+
+There is no `ssh` and no https helper, so this `git` cannot clone or fetch over the network. It also refuses to read the history of a repository owned by another user, so give a mounted repository to uid `65532` (or run with `--user`).
 
 ## Run the server
 
