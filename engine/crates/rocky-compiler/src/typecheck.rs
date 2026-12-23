@@ -15,7 +15,9 @@ use std::time::Instant;
 
 use indexmap::IndexMap;
 use rayon::prelude::*;
-use sqlparser::ast::{self, Expr, InTarget, SelectItem, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{
+    self, Expr, InTarget, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor,
+};
 
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
@@ -1543,6 +1545,51 @@ pub(crate) fn is_warehouse_pseudo_column(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("metadata$"))
 }
 
+/// Whether a column list the semantic graph gives for `sql` names every column
+/// the query returns (#3192).
+///
+/// [`ModelSchema::schema_is_complete`] is not enough on its own: lineage reads
+/// the left branch of a set operation only, so a `UNION BY NAME` can add
+/// columns the graph does not list. A positional set operation takes its names
+/// from the left branch, which this follows. A by-name one, a pipe operator,
+/// and a call that can return several columns are refused.
+#[must_use]
+pub fn lists_every_output_column(
+    sql: &str,
+    plain_star_is_known: bool,
+    dialect: ParseDialect,
+) -> bool {
+    fn body_is_listed(body: &SetExpr, plain_star_is_known: bool) -> bool {
+        match body {
+            SetExpr::Select(select) => select_names_are_fixed(select, plain_star_is_known),
+            SetExpr::Query(query) => {
+                query.pipe_operators.is_empty() && body_is_listed(&query.body, plain_star_is_known)
+            }
+            SetExpr::SetOperation {
+                set_quantifier,
+                left,
+                ..
+            } => match set_quantifier {
+                SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None => {
+                    body_is_listed(left, plain_star_is_known)
+                }
+                SetQuantifier::ByName
+                | SetQuantifier::AllByName
+                | SetQuantifier::DistinctByName => false,
+            },
+            _ => false,
+        }
+    }
+
+    let Ok(statements) = dialect.parse(sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    query.pipe_operators.is_empty() && body_is_listed(&query.body, plain_star_is_known)
+}
+
 /// Whether a model's output column names are fixed by its own SQL: one
 /// `SELECT` (CTEs allowed) whose every projection item is a column reference
 /// or carries an alias.
@@ -1567,6 +1614,11 @@ pub(crate) fn has_provably_fixed_output_names(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return false;
     };
+    select_names_are_fixed(select, plain_star_is_known)
+}
+
+/// The one-`SELECT` half of [`has_provably_fixed_output_names`].
+fn select_names_are_fixed(select: &ast::Select, plain_star_is_known: bool) -> bool {
     select.exclude.is_none()
         && select.value_table_mode.is_none()
         && select.lateral_views.is_empty()

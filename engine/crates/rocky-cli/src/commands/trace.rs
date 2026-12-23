@@ -259,6 +259,7 @@ mod tests {
 
     fn exec(name: &str, start: chrono::DateTime<chrono::Utc>, dur_ms: i64) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: name.to_string(),

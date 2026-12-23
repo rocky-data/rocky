@@ -415,10 +415,22 @@ pub struct RunOutput {
     pub(crate) retry_of: Option<String>,
     /// Models an enforced `[[tests]]` failure marked failed after their write.
     /// `to_run_record` records them as failed executions, as it does for a
-    /// volume breach. Not part of the JSON.
+    /// volume breach. Each carries the message that names its failing tests.
+    /// Not part of the JSON.
     #[serde(skip)]
     #[schemars(skip)]
-    pub(crate) test_failed_models: std::collections::BTreeSet<String>,
+    pub(crate) test_failed_models: std::collections::BTreeMap<String, String>,
+    /// Recipe hash of each model that compiled and then failed without a
+    /// materialization, for its `FailureRecord`. Not part of the JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) failed_recipe_hashes: std::collections::BTreeMap<String, String>,
+    /// Models that failed next to the one that stopped a fail-fast run, in
+    /// the same parallel layer. The JSON reports only the first failure;
+    /// `to_run_record` stores these too. Not part of the JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) unreported_failures: Vec<UnreportedFailure>,
     /// Content-addressed models this run did not build: model -> the run whose
     /// output it pointed the table at. `to_run_record` records it on the
     /// execution. Not part of the JSON.
@@ -890,6 +902,22 @@ pub enum FailureKind {
     /// type-erased through `anyhow::Error`.
     #[default]
     Unknown,
+}
+
+impl FailureKind {
+    /// The label this kind has in JSON, for the run record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureKind::ConnectionFailed => "connection-failed",
+            FailureKind::AuthFailed => "auth-failed",
+            FailureKind::QueryRejected => "query-rejected",
+            FailureKind::Transient => "transient",
+            FailureKind::QuotaExceeded => "quota-exceeded",
+            FailureKind::NotFound => "not-found",
+            FailureKind::CompileError => "compile-error",
+            FailureKind::Unknown => "unknown",
+        }
+    }
 }
 
 impl From<&rocky_databricks::connector::ConnectorError> for FailureKind {
@@ -1440,6 +1468,15 @@ pub fn frame_warehouse_adapter_error(
         cause = c.source();
     }
     None
+}
+
+/// A model failure that reaches the run record but not the run's JSON. See
+/// [`RunOutput::unreported_failures`].
+#[derive(Debug)]
+pub(crate) struct UnreportedFailure {
+    pub model: String,
+    pub error: String,
+    pub failure_kind: FailureKind,
 }
 
 /// Error from a table that failed during parallel processing.
@@ -7146,6 +7183,8 @@ impl RunOutput {
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            failed_recipe_hashes: Default::default(),
+            unreported_failures: Default::default(),
             reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
@@ -7415,7 +7454,7 @@ impl RunOutput {
         let test_failed = |mat: &MaterializationOutput| {
             mat.output_target
                 .as_ref()
-                .is_some_and(|target| self.test_failed_models.contains(&target.model))
+                .and_then(|target| self.test_failed_models.get(&target.model))
         };
         // Models whose materialization below is recorded `failed`: an
         // `error` volume breach, or a failing test under `tests_on_run =
@@ -7431,7 +7470,7 @@ impl RunOutput {
             .filter_map(|mat| {
                 if let Some(volume) = mat.volume.as_ref().filter(|v| v.fails_the_build()) {
                     Some(volume.model.clone())
-                } else if test_failed(mat) {
+                } else if test_failed(mat).is_some() {
                     mat.output_target
                         .as_ref()
                         .map(|target| target.model.clone())
@@ -7461,6 +7500,23 @@ impl RunOutput {
                 .cloned()
                 .unwrap_or_else(|| "<unknown>".to_string());
             let (input_hash, input_proof_class) = derive_input_identity(mat);
+            let check_failure = |cause: &str, error: String| rocky_core::state::FailureRecord {
+                cause: cause.to_string(),
+                failure_kind: None,
+                failure_class: None,
+                error: crate::commands::resilience::stored_failure_error(&error),
+                recipe_hash: None,
+            };
+            let failure = match mat.volume.as_ref().filter(|v| v.fails_the_build()) {
+                Some(volume) => Some(check_failure(
+                    "volume",
+                    crate::commands::run_volume::failure_summary(
+                        volume,
+                        mat.partition.as_ref().map(|p| p.key.as_str()),
+                    ),
+                )),
+                None => test_failed(mat).map(|error| check_failure("test", error.clone())),
+            };
             models.push(rocky_core::state::ModelExecution {
                 model_name,
                 started_at: model_started,
@@ -7472,12 +7528,7 @@ impl RunOutput {
                 // success, a delivery, or a skip baseline. This is the one
                 // execution for the model; its `errors` entry is not
                 // recorded again below.
-                status: if mat
-                    .volume
-                    .as_ref()
-                    .is_some_and(VolumeCheckOutput::fails_the_build)
-                    || test_failed(mat)
-                {
+                status: if failure.is_some() {
                     "failed".to_string()
                 } else {
                     "success".to_string()
@@ -7541,12 +7592,71 @@ impl RunOutput {
                     .output_target
                     .as_ref()
                     .and_then(|target| self.reused_models.get(&target.model).cloned()),
+                failure,
             });
         }
 
         // Models whose materializations above already record the failure
         // (`failed_materialized`). Their `errors` entry would be a second
         // execution.
+
+        // The execution of a model that failed with no materialization.
+        let failed_execution =
+            |model_name: String,
+             failed: Option<&crate::commands::resilience::FailedModelAttempts>,
+             error: &str,
+             failure_kind: FailureKind,
+             recipe_hash: Option<&String>| {
+                rocky_core::state::ModelExecution {
+                    reused_from_run_id: None,
+                    row_count: None,
+                    model_name,
+                    started_at,
+                    finished_at,
+                    duration_ms: failed.map_or(0, |f| f.duration_ms),
+                    rows_affected: None,
+                    status: "failed".to_string(),
+                    sql_hash: String::new(),
+                    // A failed execution never seeds a skip baseline.
+                    skip_hash: None,
+                    upstream_freshness: None,
+                    bytes_scanned: None,
+                    bytes_written: None,
+                    egress_bytes: None,
+                    // Errors carry only the asset key, not the parsed schema
+                    // components, so the tenant dimension is unavailable here.
+                    tenant: None,
+                    // A failed execution captured no recipe identity — consistent
+                    // with its `None` skip_hash / empty sql_hash above.
+                    recipe_hash: None,
+                    input_hash: None,
+                    input_proof_class: None,
+                    env_hash: None,
+                    hash_scheme: None,
+                    // A failed execution recorded no output columns.
+                    output_column_hashes: None,
+                    // The attempt trail the retry layer measured for this model,
+                    // or a replication table's copy attempts, terminal failed
+                    // attempt last. Empty for a first-try failure and for a
+                    // run-level error.
+                    attempts: failed.map(|f| f.attempts.clone()).unwrap_or_default(),
+                    // A failed execution recorded no output version ("not
+                    // recorded"); it may have written nothing at all.
+                    output_version: None,
+                    stored_bytes: None,
+                    upstream_reads: None,
+                    output_target: None,
+                    due_at: None,
+                    wait_for_upstream_ms: None,
+                    failure: Some(rocky_core::state::FailureRecord {
+                        cause: "error".to_string(),
+                        failure_kind: Some(failure_kind.as_str().to_string()),
+                        failure_class: failed.and_then(|f| f.failure_class).map(str::to_string),
+                        error: crate::commands::resilience::stored_failure_error(error),
+                        recipe_hash: recipe_hash.cloned(),
+                    }),
+                }
+            };
 
         for (idx, err) in self.errors.iter().enumerate() {
             // A run that stopped at its first failure reports one entry under
@@ -7562,7 +7672,12 @@ impl RunOutput {
             });
             // A failed replication copy (it carries its own attempts) is
             // never the model's duplicate, even when it shares the name.
-            if failed_materialized.contains(&model_name) && !self.table_attempts.contains_key(&idx)
+            // Nor is a model that also failed to run: one partition failed in
+            // the warehouse while another breached its volume range. Only that
+            // failure leaves a measurement; a check failure does not.
+            if failed_materialized.contains(&model_name)
+                && !self.table_attempts.contains_key(&idx)
+                && !self.failed_attempts.contains_key(&model_name)
             {
                 continue;
             }
@@ -7574,48 +7689,27 @@ impl RunOutput {
                     .get(&idx)
                     .and_then(|m| self.failed_attempts.get(m))
             });
-            models.push(rocky_core::state::ModelExecution {
-                reused_from_run_id: None,
-                row_count: None,
+            models.push(failed_execution(
                 model_name,
-                started_at,
-                finished_at,
-                duration_ms: failed.map_or(0, |f| f.duration_ms),
-                rows_affected: None,
-                status: "failed".to_string(),
-                sql_hash: String::new(),
-                // A failed execution never seeds a skip baseline.
-                skip_hash: None,
-                upstream_freshness: None,
-                bytes_scanned: None,
-                bytes_written: None,
-                egress_bytes: None,
-                // Errors carry only the asset key, not the parsed schema
-                // components, so the tenant dimension is unavailable here.
-                tenant: None,
-                // A failed execution captured no recipe identity — consistent
-                // with its `None` skip_hash / empty sql_hash above.
-                recipe_hash: None,
-                input_hash: None,
-                input_proof_class: None,
-                env_hash: None,
-                hash_scheme: None,
-                // A failed execution recorded no output columns.
-                output_column_hashes: None,
-                // The attempt trail the retry layer measured for this model,
-                // or a replication table's copy attempts, terminal failed
-                // attempt last. Empty for a first-try failure and for a
-                // run-level error.
-                attempts: failed.map(|f| f.attempts.clone()).unwrap_or_default(),
-                // A failed execution recorded no output version ("not
-                // recorded"); it may have written nothing at all.
-                output_version: None,
-                stored_bytes: None,
-                upstream_reads: None,
-                output_target: None,
-                due_at: None,
-                wait_for_upstream_ms: None,
-            });
+                failed,
+                &err.error,
+                err.failure_kind,
+                // Only an entry that stands for a model: a replication table
+                // can share its name.
+                self.error_models
+                    .get(&idx)
+                    .filter(|_| !self.table_attempts.contains_key(&idx))
+                    .and_then(|m| self.failed_recipe_hashes.get(m)),
+            ));
+        }
+        for unreported in &self.unreported_failures {
+            models.push(failed_execution(
+                unreported.model.clone(),
+                self.failed_attempts.get(&unreported.model),
+                &unreported.error,
+                unreported.failure_kind,
+                self.failed_recipe_hashes.get(&unreported.model),
+            ));
         }
 
         // Flatten every executed check's pass/fail across all tables so a later
@@ -7726,6 +7820,7 @@ impl RunOutput {
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms,
                 attempts: Vec::new(),
+                failure_class: None,
             },
         );
     }
@@ -10170,7 +10265,8 @@ mod run_record_tests {
     #[test]
     fn a_test_failure_with_no_materialization_is_one_failed_execution() {
         let mut out = RunOutput::new(String::new(), 5_000, 1);
-        out.test_failed_models.insert("daily".to_string());
+        out.test_failed_models
+            .insert("daily".to_string(), "failed a test".to_string());
         model_error(&mut out, "daily");
         let record = record_of(&out);
         let daily: Vec<_> = record
@@ -10187,7 +10283,8 @@ mod run_record_tests {
     #[test]
     fn a_failed_same_named_replication_copy_keeps_its_execution() {
         let mut out = RunOutput::new(String::new(), 5_000, 1);
-        out.test_failed_models.insert("daily".to_string());
+        out.test_failed_models
+            .insert("daily".to_string(), "failed a test".to_string());
         out.materializations.push(model_mat("daily", "daily"));
         out.errors.push(TableErrorOutput {
             asset_key: vec!["raw".to_string(), "daily".to_string()],
@@ -10201,6 +10298,7 @@ mod run_record_tests {
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms: 7,
                 attempts: Vec::new(),
+                failure_class: None,
             },
         );
         let record = record_of(&out);
@@ -10219,7 +10317,8 @@ mod run_record_tests {
     #[test]
     fn a_test_failure_fails_every_partition_by_model_name_only() {
         let mut out = RunOutput::new(String::new(), 5_000, 1);
-        out.test_failed_models.insert("daily".to_string());
+        out.test_failed_models
+            .insert("daily".to_string(), "failed a test".to_string());
         for _ in 0..3 {
             out.materializations.push(model_mat("daily", "daily_tbl"));
         }
@@ -10241,6 +10340,49 @@ mod run_record_tests {
                 ("daily", "success"),
             ],
             "{statuses:?}"
+        );
+    }
+
+    /// The stored label is the one the run's JSON shows, for every kind.
+    #[test]
+    fn the_stored_failure_kind_is_the_json_label() {
+        for kind in [
+            FailureKind::ConnectionFailed,
+            FailureKind::AuthFailed,
+            FailureKind::QueryRejected,
+            FailureKind::Transient,
+            FailureKind::QuotaExceeded,
+            FailureKind::NotFound,
+            FailureKind::CompileError,
+            FailureKind::Unknown,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
+
+    /// One partition fails its check and another fails in the warehouse: the
+    /// warehouse error is stored too, not dropped as the check's duplicate.
+    #[test]
+    fn a_run_error_beside_a_failed_check_keeps_its_own_execution() {
+        let mut out = RunOutput::new(String::new(), 5_000, 1);
+        out.test_failed_models
+            .insert("daily".to_string(), "failed a test".to_string());
+        out.materializations.push(model_mat("daily", "daily"));
+        model_error(&mut out, "daily");
+        out.errors[0].error = "bad cast".to_string();
+        out.record_unretried_failure("daily", 12);
+        let causes: Vec<_> = record_of(&out)
+            .models_executed
+            .into_iter()
+            .map(|e| e.failure.expect("a stored reason"))
+            .map(|f| (f.cause, f.error))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                ("test".to_string(), "failed a test".to_string()),
+                ("error".to_string(), "bad cast".to_string()),
+            ]
         );
     }
 
@@ -10462,6 +10604,7 @@ mod run_record_tests {
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms: 99,
                 attempts: Vec::new(),
+                failure_class: None,
             },
         );
         out.failed_attempts.insert(
@@ -10469,6 +10612,7 @@ mod run_record_tests {
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms: 40,
                 attempts: vec![attempt(1, 30), attempt(2, 40)],
+                failure_class: Some("transient"),
             },
         );
 
@@ -10493,9 +10637,14 @@ mod run_record_tests {
         assert_eq!(broken.status, "failed");
         assert_eq!(broken.duration_ms, 40);
         assert_eq!(broken.attempts.len(), 2);
+        let reason = broken.failure.as_ref().expect("a stored reason");
+        assert_eq!(reason.cause, "error");
+        assert_eq!(reason.failure_class.as_deref(), Some("transient"));
         let unmeasured = find("unmeasured");
         assert_eq!(unmeasured.duration_ms, 0);
         assert!(unmeasured.attempts.is_empty());
+        let reason = unmeasured.failure.as_ref().expect("a stored reason");
+        assert_eq!(reason.failure_class, None);
         assert_eq!(find("table").duration_ms, 0, "matched by entry, not name");
     }
 
@@ -15721,11 +15870,13 @@ pub struct JobStatus {
     pub started_at: Option<String>,
     /// When the job reached a terminal state (RFC 3339), or `null` if not yet.
     pub finished_at: Option<String>,
-    /// The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`.
-    /// Never an authorization input under the single-shared-secret auth ceiling.
-    pub principal: Option<String>,
+    /// `true` when the server's own scheduler started the job: a scheduled run
+    /// or a webhook. Absent for a job submitted over HTTP, and for a job an
+    /// older `rocky` recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_scheduler: bool,
     /// The person whose named token submitted the job (`rocky serve
-    /// --token-file`). The server checked the token, unlike `principal`.
+    /// --token-file`). The server checked the token.
     /// Absent when the server has no token file, and for a scheduled run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<JobActor>,

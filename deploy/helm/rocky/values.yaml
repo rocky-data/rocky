@@ -72,8 +72,8 @@ serve:
   # apply through the Ingress. It passes --tls-terminated. Off means every live
   # entry must be read-only.
   #
-  # An approval also needs `git` in the image, and the published image has none.
-  # docs/guides/kubernetes/ shows an image that has it.
+  # An approval also needs a git identity on the server (git config
+  # user.email). docs/guides/kubernetes/ shows how to set it with extraEnv.
   #
   # It needs existingSecret.tokenFileKey, the Ingress with ingress.tls covering
   # ingress.host, and service.type ClusterIP. The chart then also renders a

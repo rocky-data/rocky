@@ -15,7 +15,11 @@
 //! ```
 
 use anyhow::{Context, Result};
+use rocky_compiler::project::Project;
+use rocky_compiler::semantic::SemanticGraph;
+use rocky_compiler::typecheck::lists_every_output_column;
 use rocky_core::models::StrategyConfig;
+use rocky_core::snapshot_model::refuse_unsupported_dialect;
 use rocky_core::traits::{SqlDialect, WarehouseAdapter};
 use rocky_ir::{
     ColumnInfo, ColumnSelection, MaterializationStrategy, ModelIr, OnSchemaChange, TableRef,
@@ -209,6 +213,142 @@ pub(super) struct MergeColumns {
     pub update_star: bool,
 }
 
+/// The `unique_key` of a model whose MERGE updates every column: a `merge`
+/// with no `update_columns`, or a keyed `incremental`.
+fn merge_all_unique_key(model_ir: &ModelIr) -> Option<&[std::sync::Arc<str>]> {
+    match &model_ir.materialization {
+        MaterializationStrategy::Merge {
+            unique_key,
+            update_columns: ColumnSelection::All,
+        } => Some(unique_key),
+        MaterializationStrategy::Incremental { unique_key, .. } if !unique_key.is_empty() => {
+            Some(unique_key)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the dialect renders `UPDATE SET *`. Rendering a MERGE is how a
+/// dialect says so.
+fn renders_update_star(dialect: &dyn SqlDialect, unique_key: &[std::sync::Arc<str>]) -> bool {
+    dialect
+        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
+        .is_ok()
+}
+
+/// A copy of `model_ir` for SQL generation only, with `names` as its columns.
+fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
+    let mut ir = model_ir.clone();
+    ir.typed_columns = names
+        .into_iter()
+        .map(|name| rocky_ir::TypedColumn {
+            name,
+            data_type: rocky_ir::RockyType::Unknown,
+            nullable: true,
+        })
+        .collect();
+    ir
+}
+
+/// Whether the offline SQL for `model_ir` is a MERGE with `UPDATE SET *`,
+/// which `rocky run` renders only after a check the printed statement lacks.
+pub(super) fn offline_update_star(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
+    merge_all_unique_key(model_ir).is_some_and(|key| renders_update_star(dialect, key))
+}
+
+/// Every output column of the model, or `None` when the compiler cannot prove
+/// it knows them all. The semantic schema, not `typed_columns`: it also
+/// carries the `[[surrogate_key]]` columns the run adds.
+fn known_output_columns(
+    project: &Project,
+    graph: &SemanticGraph,
+    model_name: &str,
+) -> Option<Vec<String>> {
+    let schema = graph.model_schema(model_name)?;
+    let sql = &project.model(model_name)?.sql;
+    let listed = schema.schema_is_complete()
+        && !schema.columns.is_empty()
+        && lists_every_output_column(
+            sql,
+            schema.star_columns_complete,
+            project.target_dialects.parse_dialect(model_name),
+        );
+    listed.then(|| schema.columns.iter().map(|c| c.name.clone()).collect())
+}
+
+/// The IR that `rocky emit-sql` and the `rocky plan` preview generate SQL
+/// from, or the reason the model cannot be rendered offline.
+///
+/// The offline half of [`merge_columns_ir`] (#3192). A MERGE that updates
+/// every column, and a snapshot, list columns that `rocky run` reads from the
+/// warehouse. Offline there is no warehouse, so:
+///
+/// - a MERGE on a dialect with `UPDATE SET *` renders that, as `rocky run`
+///   does;
+/// - otherwise the columns are listed only when the compiler knows every one,
+///   so a partial list is never printed.
+///
+/// Every other model is returned unchanged.
+///
+/// # Errors
+///
+/// The reason to report for a model that is skipped.
+pub(super) fn offline_column_ir<'a>(
+    model_ir: &'a ModelIr,
+    project: &Project,
+    graph: &SemanticGraph,
+    model_name: &str,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<std::borrow::Cow<'a, ModelIr>, String> {
+    use std::borrow::Cow;
+
+    // A dialect that cannot render the statement even with a column list keeps
+    // its own error, so each arm checks that first.
+    let (what, remedy) = if let Some(unique_key) = merge_all_unique_key(model_ir) {
+        if renders_update_star(dialect, unique_key) {
+            return Ok(Cow::Owned(with_column_names(model_ir, Vec::new())));
+        }
+        let probe = ColumnSelection::Explicit(vec![std::sync::Arc::from("c")]);
+        if dialect
+            .merge_into("t", "SELECT 1", unique_key, &probe)
+            .is_err()
+        {
+            return Ok(Cow::Borrowed(model_ir));
+        }
+        match model_ir.materialization {
+            MaterializationStrategy::Merge { .. } => (
+                "the MERGE cannot list the columns to update",
+                "set `update_columns` in the model's strategy, or name every output column in \
+                 the model's SELECT",
+            ),
+            _ => (
+                "the MERGE cannot list the columns to update",
+                "name every output column in the model's SELECT",
+            ),
+        }
+    } else if matches!(
+        model_ir.materialization,
+        MaterializationStrategy::Snapshot(_)
+    ) {
+        if refuse_unsupported_dialect(dialect).is_err() {
+            return Ok(Cow::Borrowed(model_ir));
+        }
+        (
+            "the snapshot statements cannot list the columns to insert",
+            "name every output column in the model's SELECT",
+        )
+    } else {
+        return Ok(Cow::Borrowed(model_ir));
+    };
+
+    match known_output_columns(project, graph, model_name) {
+        Some(names) => Ok(Cow::Owned(with_column_names(model_ir, names))),
+        None => Err(format!(
+            "not every output column is known offline, so {what}; {remedy}"
+        )),
+    }
+}
+
 /// The IR to generate SQL from when a MERGE updates every column, or `None`
 /// for every other model.
 ///
@@ -240,20 +380,10 @@ pub(super) async fn merge_columns_ir(
     dialect: &dyn SqlDialect,
     target_ref: &str,
 ) -> Result<Option<MergeColumns>> {
-    let unique_key = match &model_ir.materialization {
-        MaterializationStrategy::Merge {
-            unique_key,
-            update_columns: ColumnSelection::All,
-        } => unique_key,
-        MaterializationStrategy::Incremental { unique_key, .. } if !unique_key.is_empty() => {
-            unique_key
-        }
-        _ => return Ok(None),
+    let Some(unique_key) = merge_all_unique_key(model_ir) else {
+        return Ok(None);
     };
-    // Rendering a MERGE is how a dialect says whether it has `UPDATE SET *`.
-    let update_star = dialect
-        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
-        .is_ok();
+    let update_star = renders_update_star(dialect, unique_key);
     let mut names = if update_star {
         Vec::new()
     } else {
@@ -266,17 +396,8 @@ pub(super) async fn merge_columns_ir(
     if unlisted.is_some() {
         names.clear();
     }
-    let mut with_columns = model_ir.clone();
-    with_columns.typed_columns = names
-        .into_iter()
-        .map(|name| rocky_ir::TypedColumn {
-            name,
-            data_type: rocky_ir::RockyType::Unknown,
-            nullable: true,
-        })
-        .collect();
     Ok(Some(MergeColumns {
-        ir: with_columns,
+        ir: with_column_names(model_ir, names),
         unlisted,
         update_star,
     }))
