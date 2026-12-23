@@ -51,6 +51,7 @@
 
 use crate::operand_check::TargetDialects;
 use rocky_sql::dialect::ParseDialect;
+use rocky_sql::with_names::{NameRules, WithNames, WithRead, same_name};
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -189,9 +190,10 @@ enum RelKind<'s, 'a> {
 
 #[derive(Clone)]
 struct Rel<'s, 'a> {
-    /// Lower-cased name the relation is addressable by (alias, or the last
-    /// part of a table name). `None` when the relation has no usable name.
-    binding: Option<String>,
+    /// Name the relation is addressable by (alias, or the last part of a
+    /// table name), with its quotes. `None` when the relation has no usable
+    /// name.
+    binding: Option<Ident>,
     kind: RelKind<'s, 'a>,
 }
 
@@ -225,6 +227,9 @@ struct Binder<'s, 'a> {
     /// Known relations a bare read (`FROM orders`) binds to, keyed by the
     /// lower-cased name. Only upstream models are here.
     bare: &'s HashMap<String, KnownSource<'a>>,
+    /// How the target compares a qualifier or a `FROM` name with a name in
+    /// scope.
+    rules: NameRules,
     findings: Vec<Finding<'s, 'a>>,
 }
 
@@ -360,9 +365,10 @@ fn check_model(
     let mut binder = Binder {
         sources,
         bare,
+        rules: dialect.with_names,
         findings: Vec::new(),
     };
-    binder.check_query(query, &[], &HashSet::new());
+    binder.check_query(query, &[], &WithNames::new(dialect.with_names));
 
     let model_name = model.config.name.as_str();
     let file = model.file_path.display().to_string();
@@ -682,14 +688,14 @@ fn is_value_operator(op: &ast::BinaryOperator) -> bool {
 }
 
 impl<'s, 'a> Binder<'s, 'a> {
-    fn check_query(&mut self, query: &Query, chain: &[Scope<'s, 'a>], ctes: &HashSet<String>) {
+    fn check_query(&mut self, query: &Query, chain: &[Scope<'s, 'a>], ctes: &WithNames<()>) {
         if !query.pipe_operators.is_empty() {
             return;
         }
         let mut visible_ctes = ctes.clone();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
-                visible_ctes.insert(cte.alias.name.value.to_lowercase());
+                visible_ctes.insert(&cte.alias.name, ());
             }
             for cte in &with.cte_tables {
                 self.check_query(&cte.query, chain, &visible_ctes);
@@ -700,7 +706,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         self.check_set_expr(&query.body, chain, &visible_ctes);
     }
 
-    fn check_set_expr(&mut self, body: &SetExpr, chain: &[Scope<'s, 'a>], ctes: &HashSet<String>) {
+    fn check_set_expr(&mut self, body: &SetExpr, chain: &[Scope<'s, 'a>], ctes: &WithNames<()>) {
         match body {
             SetExpr::Select(select) => self.check_select(select, chain, ctes),
             SetExpr::Query(query) => self.check_query(query, chain, ctes),
@@ -712,7 +718,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         }
     }
 
-    fn check_select(&mut self, select: &Select, chain: &[Scope<'s, 'a>], ctes: &HashSet<String>) {
+    fn check_select(&mut self, select: &Select, chain: &[Scope<'s, 'a>], ctes: &WithNames<()>) {
         if !select.lateral_views.is_empty()
             || !select.connect_by.is_empty()
             || select.value_table_mode.is_some()
@@ -795,25 +801,15 @@ impl<'s, 'a> Binder<'s, 'a> {
                         && let Some(qualifier) = part.as_ident()
                         && qualifier.quote_style.is_none()
                     {
-                        let qualifier = qualifier.value.to_lowercase();
+                        let lower = qualifier.value.to_lowercase();
                         // `payload.*` over a struct column `payload` expands
                         // the struct, on a warehouse that reads it so (#2653).
                         // Only the star's own scope is asked: a relation bound
                         // there shadows an outer column of the same name.
-                        let bound: Vec<&Rel<'s, 'a>> =
-                            if qualifier_may_be_a_column(std::slice::from_ref(scope), &qualifier) {
-                                Vec::new()
-                            } else {
-                                scope
-                                    .rels
-                                    .iter()
-                                    .filter(|rel| {
-                                        rel.binding.as_deref() == Some(qualifier.as_str())
-                                    })
-                                    .collect()
-                            };
-                        if bound.len() == 1 {
-                            self.check_star_options(options, &bound);
+                        if !qualifier_may_be_a_column(std::slice::from_ref(scope), &lower)
+                            && let Named::One(rel) = relation_named(scope, qualifier, self.rules)
+                        {
+                            self.check_star_options(options, &[rel]);
                         }
                     }
                     for (_, expr) in star_replace_exprs(options) {
@@ -844,7 +840,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         table: &'q TableWithJoins,
         scope: &mut Scope<'s, 'a>,
         chain: &[Scope<'s, 'a>],
-        ctes: &HashSet<String>,
+        ctes: &WithNames<()>,
         join_conditions: &mut Vec<&'q Expr>,
     ) {
         self.add_factor(&table.relation, scope, chain, ctes, join_conditions);
@@ -862,7 +858,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         factor: &'q TableFactor,
         scope: &mut Scope<'s, 'a>,
         chain: &[Scope<'s, 'a>],
-        ctes: &HashSet<String>,
+        ctes: &WithNames<()>,
         join_conditions: &mut Vec<&'q Expr>,
     ) {
         match factor {
@@ -879,15 +875,16 @@ impl<'s, 'a> Binder<'s, 'a> {
                 index_directives,
                 inheritance: _,
             } => {
+                let written = name.to_string();
+                let last = name.0.last().and_then(|part| part.as_ident()).cloned();
                 let parts: Option<Vec<&str>> = name
                     .0
                     .iter()
                     .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
                     .collect();
-                let binding = match (alias, &parts) {
-                    (Some(alias), _) => Some(alias.name.value.to_lowercase()),
-                    (None, Some(parts)) => parts.last().map(|last| last.to_lowercase()),
-                    (None, None) => None,
+                let binding = match alias {
+                    Some(alias) => Some(alias.name.clone()),
+                    None => parts.as_ref().and(last.clone()),
                 };
                 let plain = args.is_none()
                     && with_hints.is_empty()
@@ -901,11 +898,19 @@ impl<'s, 'a> Binder<'s, 'a> {
                 let source = parts.filter(|_| plain).and_then(|parts| {
                     let dotted = parts.join(".").to_lowercase();
                     // A CTE shadows a single-part name, and a quoted
-                    // dotted CTE name must still win over a source.
-                    if ctes.contains(&dotted) {
+                    // dotted CTE name must still win over a source. A read
+                    // that may be the CTE is not judged against the table.
+                    let shadowed = |read: &str| ctes.get(read) != WithRead::NotACte;
+                    if shadowed(&written) || (parts.len() > 1 && shadowed(&format!("\"{dotted}\"")))
+                    {
                         None
                     } else if parts.len() == 1 {
-                        self.bare.get(&dotted)
+                        // `"Orders"` is not the model `orders` where the
+                        // target keeps a quoted name's case (#3183).
+                        let other_name = last.as_ref().is_some_and(|read| {
+                            same_name(self.rules, &Ident::new(dotted.as_str()), read) == Some(false)
+                        });
+                        self.bare.get(&dotted).filter(|_| !other_name)
                     } else {
                         self.sources.get(&dotted)
                     }
@@ -927,7 +932,7 @@ impl<'s, 'a> Binder<'s, 'a> {
                 });
                 self.check_query(subquery, &inner_chain, ctes);
                 scope.rels.push(Rel {
-                    binding: alias.as_ref().map(|a| a.name.value.to_lowercase()),
+                    binding: alias.as_ref().map(|a| a.name.clone()),
                     kind: RelKind::Opaque,
                 });
             }
@@ -940,7 +945,7 @@ impl<'s, 'a> Binder<'s, 'a> {
             TableFactor::NestedJoin {
                 alias: Some(alias), ..
             } => scope.rels.push(Rel {
-                binding: Some(alias.name.value.to_lowercase()),
+                binding: Some(alias.name.clone()),
                 kind: RelKind::Opaque,
             }),
             _ => scope.rels.push(Rel {
@@ -950,7 +955,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, chain: &[Scope<'s, 'a>], ctes: &HashSet<String>) {
+    fn check_expr(&mut self, expr: &Expr, chain: &[Scope<'s, 'a>], ctes: &WithNames<()>) {
         match expr {
             Expr::Identifier(ident) => self.check_unqualified(ident, chain),
             Expr::CompoundIdentifier(parts) => {
@@ -1047,7 +1052,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         &mut self,
         function: &ast::Function,
         chain: &[Scope<'s, 'a>],
-        ctes: &HashSet<String>,
+        ctes: &WithNames<()>,
     ) {
         let name = function
             .name
@@ -1101,7 +1106,7 @@ impl<'s, 'a> Binder<'s, 'a> {
             return;
         }
         if let Resolution::Missing(sources) =
-            resolve_qualified(chain, &qualifier.value, &column.value)
+            resolve_qualified(chain, qualifier, &column.value, self.rules)
         {
             self.record(column, &column.value, sources);
         }
@@ -1223,10 +1228,11 @@ fn resolve_unqualified<'s, 'a>(chain: &[Scope<'s, 'a>], name: &str) -> Resolutio
     for scope in chain.iter().rev() {
         // A lateral alias, or a whole-row reference to a relation binding.
         if scope.aliases.contains(&lower)
-            || scope
-                .rels
-                .iter()
-                .any(|rel| rel.binding.as_deref() == Some(lower.as_str()))
+            || scope.rels.iter().any(|rel| {
+                rel.binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.value.to_lowercase() == lower)
+            })
         {
             return Resolution::Resolved;
         }
@@ -1259,12 +1265,38 @@ fn qualifier_may_be_a_column(chain: &[Scope<'_, '_>], qualifier: &str) -> bool {
     })
 }
 
+/// The relation of one scope that a qualifier names.
+enum Named<'r, 's, 'a> {
+    None,
+    One(&'r Rel<'s, 'a>),
+    /// Several, or one only on some warehouses or under some settings.
+    Unsure,
+}
+
+fn relation_named<'r, 's, 'a>(
+    scope: &'r Scope<'s, 'a>,
+    qualifier: &Ident,
+    rules: NameRules,
+) -> Named<'r, 's, 'a> {
+    let mut found = scope.rels.iter().filter_map(|rel| {
+        let named = same_name(rules, rel.binding.as_ref()?, qualifier);
+        (named != Some(false)).then_some((rel, named))
+    });
+    match (found.next(), found.next()) {
+        (None, _) => Named::None,
+        (Some((rel, Some(true))), None) => Named::One(rel),
+        _ => Named::Unsure,
+    }
+}
+
 fn resolve_qualified<'s, 'a>(
     chain: &[Scope<'s, 'a>],
-    qualifier: &str,
+    qualifier: &Ident,
     column: &str,
+    rules: NameRules,
 ) -> Resolution<'s, 'a> {
-    let qualifier = qualifier.to_lowercase();
+    let written = qualifier;
+    let qualifier = qualifier.value.to_lowercase();
     let column = column.to_lowercase();
     if is_relation_free_name(&qualifier) || is_relation_free_name(&column) {
         return Resolution::Resolved;
@@ -1273,16 +1305,11 @@ fn resolve_qualified<'s, 'a>(
         return Resolution::Unprovable;
     }
     for scope in chain.iter().rev() {
-        let mut bound = scope
-            .rels
-            .iter()
-            .filter(|rel| rel.binding.as_deref() == Some(qualifier.as_str()));
-        let Some(rel) = bound.next() else {
-            continue;
+        let rel = match relation_named(scope, written, rules) {
+            Named::None => continue,
+            Named::Unsure => return Resolution::Unprovable,
+            Named::One(rel) => rel,
         };
-        if bound.next().is_some() {
-            return Resolution::Unprovable;
-        }
         return match rel.kind {
             RelKind::Opaque => Resolution::Unprovable,
             RelKind::Source(source) if source.has(&column) => Resolution::Resolved,
@@ -2169,5 +2196,61 @@ pub(crate) mod tests {
             &TargetDialects::default(),
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    /// #3183: `WITH` names and aliases follow the target's case and quote
+    /// rules.
+    #[test]
+    fn with_names_and_aliases_follow_the_target_rules() {
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let postgres = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedLower),
+            ..ParseDialect::UNTARGETED
+        };
+        let snowflake = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let columns = |sql: &str, dialect: ParseDialect| {
+            check_upstream_model_column_refs(
+                &model("m", sql),
+                &[UpstreamModelColumns {
+                    name: "orders",
+                    bare_binding: true,
+                    columns: vec!["order_id"],
+                    merge: false,
+                }],
+                dialect,
+            )
+            .len()
+        };
+        // PostgreSQL reads the table past `"Orders"`; Snowflake may or may not.
+        let with = "WITH \"Orders\" AS (SELECT 1 AS nope) SELECT nope FROM orders";
+        assert_eq!(columns(with, ParseDialect::UNTARGETED), 0);
+        assert_eq!(columns(with, postgres), 1);
+        assert_eq!(columns(with, snowflake), 0);
+
+        // `"Orders"` is neither the `WITH` name `orders` nor the model on
+        // PostgreSQL.
+        let quoted = "WITH orders AS (SELECT 1 AS nope) SELECT nope FROM \"Orders\"";
+        assert_eq!(columns(quoted, ParseDialect::UNTARGETED), 0);
+        assert_eq!(columns(quoted, postgres), 0);
+        assert_eq!(columns(quoted, snowflake), 0);
+        assert_eq!(columns("SELECT nope FROM \"Orders\"", postgres), 0);
+        assert_eq!(columns("SELECT nope FROM \"orders\"", postgres), 1);
+
+        let sources = |sql: &str, dialect: ParseDialect| {
+            let schemas = schemas();
+            let provenance = SourceProvenance::uniform(schemas.keys(), &SourceSchemaOrigin::Live);
+            let known = known_sources(&schemas, &provenance);
+            check_model(&model("m", sql), &known, &HashMap::new(), false, dialect).len()
+        };
+        // `o` is the outer `orders` where `"O"` is another name: `payload` is
+        // a column of `customers` only.
+        let outer = "SELECT 1 FROM raw.orders AS o WHERE EXISTS \
+                     (SELECT o.payload FROM raw.customers AS \"O\")";
+        assert_eq!(sources(outer, ParseDialect::UNTARGETED), 0);
+        assert_eq!(sources(outer, postgres), 1);
+        assert_eq!(sources(outer, snowflake), 0);
     }
 }
