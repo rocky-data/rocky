@@ -237,6 +237,20 @@ fn merge_all_unique_key(model_ir: &ModelIr) -> Option<&[std::sync::Arc<str>]> {
     }
 }
 
+/// Whether the MERGE for `model_ir` updates every column and has to name each
+/// one, because the dialect has no `UPDATE SET *`.
+pub(super) fn merge_lists_columns(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
+    merge_all_unique_key(model_ir).is_some_and(|key| !renders_update_star(dialect, key))
+}
+
+/// The MERGE [`merge_lists_columns`] is about, over placeholder names, so the
+/// shape of the statement can be read before any column is known.
+pub(super) fn listed_merge_probe(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> Option<String> {
+    let key = merge_all_unique_key(model_ir).filter(|key| !renders_update_star(dialect, key))?;
+    let probe = ColumnSelection::Explicit(vec![std::sync::Arc::from("c")]);
+    dialect.merge_into("t", "SELECT 1", key, &probe).ok()
+}
+
 /// A copy of `model_ir` for SQL generation only, with `names` as its columns.
 fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     let mut ir = model_ir.clone();
@@ -566,8 +580,8 @@ pub(super) async fn query_max(
 
 /// The model's output column names, in order, from a zero-row query.
 ///
-/// Empty when the adapter reports no columns for an empty result; the caller
-/// then skips the comparison rather than guessing.
+/// Empty when the adapter reports no columns for an empty result. A caller must
+/// not read that as a model with no columns.
 pub(super) async fn probe_output_columns(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,

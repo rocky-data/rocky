@@ -230,7 +230,8 @@ fn emit_models_selected(
             .unwrap_or_default(),
         run_vars: run_vars.clone(),
         source_provenance: Default::default(),
-        preserve_authored_sql: false,
+        // The checks below judge the authored SQL, then inline (#3223).
+        preserve_authored_sql: true,
         external_dependencies: Default::default(),
         project: None,
     };
@@ -271,6 +272,10 @@ fn emit_models_selected(
             path,
             rocky_server::project_gates::ModelSqlForm::Inlined,
         );
+    } else {
+        // E038 is already in the compile's diagnostics.
+        let _already_reported =
+            rocky_compiler::ephemeral::apply_ephemerals(&mut result.project, true);
     }
 
     // A successful compile can still carry error diagnostics — e.g. E028 for a
@@ -864,6 +869,60 @@ mod tests {
         assert!(body.lines().next().unwrap().starts_with("-- DROP VIEW"));
         assert!(body.contains("only if the existing object is a view"));
         assert!(body.contains("CREATE OR REPLACE TABLE"));
+    }
+
+    /// #3223: a `merge` model reading `SELECT *` from an ephemeral model is
+    /// emitted with the ephemeral inlined, with or without a `rocky.toml`.
+    /// The checks judge the authored SQL, not the inlined statement.
+    #[test]
+    fn emit_sql_checks_a_reader_of_an_ephemeral_model_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        let write = |name: &str, strategy: &str, sql: &str| {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{strategy}[target]\ncatalog = \"\"\n\
+                     schema = \"main\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("base", "", "SELECT 1 AS id, 2 AS v");
+        write(
+            "eph",
+            "[strategy]\ntype = \"ephemeral\"\n",
+            "SELECT id, v FROM base",
+        );
+        write(
+            "m_over_eph",
+            "[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n",
+            "SELECT * FROM eph",
+        );
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            "[adapter]\ntype = \"duckdb\"\n\n[pipeline.p]\ntype = \"transformation\"\n\
+             models = \"models/**\"\n[pipeline.p.target]\nadapter = \"default\"\n",
+        )
+        .unwrap();
+
+        for config in [Some(config.as_path()), None] {
+            let emitted = emit_models(config, &models, None, &rocky_core::run_vars::RunVars::new())
+                .unwrap()
+                .models;
+            let merge = emitted
+                .iter()
+                .find(|m| m.name == "m_over_eph")
+                .expect("m_over_eph is emitted");
+            assert!(
+                file_body(merge).contains("__rocky_ephemeral__eph"),
+                "{config:?}: {}",
+                file_body(merge)
+            );
+        }
     }
 
     /// `emit-sql` runs the per-model-target checks of `rocky compile`: a merge
