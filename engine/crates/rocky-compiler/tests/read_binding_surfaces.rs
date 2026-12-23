@@ -623,8 +623,8 @@ fn a_column_list_keeps_the_time_column_of_a_time_interval_model() {
     }
 }
 
-/// A list over a star or a multi-column function is ignored: the time column
-/// it does not reach stays, as it did before #3187.
+/// A list over a star renames by position (#3197): the time column it does
+/// not reach stays.
 #[test]
 fn a_column_list_over_a_star_loses_no_column() {
     for sql in [
@@ -920,5 +920,109 @@ fn a_column_list_over_unknown_positions_traces_nothing() {
             .all(|edge| &*edge.target.model != "reader"),
         "{:?}",
         result.semantic_graph.edges
+    );
+}
+
+/// A star over a derived table or `WITH` name that stars a table, renamed by
+/// a column list at any level, claims no renamed name (#3197).
+#[test]
+fn a_star_over_a_renamed_star_claims_no_replaced_name() {
+    for (sql, expected, missing) in [
+        (
+            "SELECT * FROM (SELECT * FROM up AS k(a)) AS d",
+            &["a", "ts", "s"][..],
+            false,
+        ),
+        (
+            "WITH i AS (SELECT * FROM up AS k(a, day)) SELECT * FROM i",
+            &["a", "day", "s"],
+            true,
+        ),
+        (
+            "WITH i(a, day) AS (SELECT * FROM raw.events) SELECT * FROM i",
+            &["a", "day", "s"],
+            true,
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM up) AS d(a, day)",
+            &["a", "day", "s"],
+            true,
+        ),
+        (
+            "WITH i AS (SELECT * FROM up) SELECT * FROM i AS k(a, day)",
+            &["a", "day", "s"],
+            true,
+        ),
+        // Lists compose by position.
+        (
+            "WITH i AS (SELECT * FROM up AS k(a, b)), x(c) AS (SELECT * FROM i) SELECT * FROM x",
+            &["c", "b", "s"],
+            true,
+        ),
+        // The outer star's modifiers name the new names, the inner star's
+        // the table's own.
+        (
+            "SELECT * EXCLUDE (a) FROM (SELECT * FROM up) AS d(a)",
+            &["ts", "s"],
+            false,
+        ),
+        (
+            "SELECT * FROM (SELECT * EXCLUDE (id) FROM up) AS d(a)",
+            &["a", "s"],
+            true,
+        ),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(column_list_model(sql), (expected, missing), "{sql}");
+    }
+}
+
+/// Where the positions are unknown, every listed and known name stays, so a
+/// valid model is not refused (#3197).
+#[test]
+fn a_column_list_over_unknown_positions_of_a_star_drops_no_name() {
+    for sql in [
+        "WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i",
+        "SELECT * FROM (SELECT * FROM up AS k(a) JOIN raw.other AS o ON o.id = k.ts) AS d",
+        "SELECT * FROM (SELECT * FROM up, (SELECT 1 AS w)) AS d(a)",
+        "SELECT * FROM (SELECT id, ts FROM up) AS d(a, b, c)",
+    ] {
+        let (names, missing) = column_list_model(sql);
+        for name in ["a", "id", "ts"] {
+            assert!(names.iter().any(|n| n == name), "{sql}: {names:?}");
+        }
+        assert!(!missing, "{sql}");
+    }
+}
+
+/// A renamed column of a star traces to the column at its position, and a
+/// name of unknown position traces to none (#3197).
+#[test]
+fn a_renamed_star_column_traces_by_position_or_not_at_all() {
+    let traced = |reader: &str| -> Vec<(String, String)> {
+        let result = compile_reader("SELECT id, ts FROM raw.events", reader, "");
+        let mut edges: Vec<(String, String)> = result
+            .semantic_graph
+            .edges
+            .iter()
+            .filter(|e| &*e.target.model == "reader")
+            .map(|e| (e.target.column.to_string(), e.source.column.to_string()))
+            .collect();
+        edges.sort();
+        edges
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let renamed = vec![pair("a", "id"), pair("ts", "ts")];
+    assert_eq!(
+        traced("WITH i(a) AS (SELECT * FROM up) SELECT * FROM i"),
+        renamed
+    );
+    assert_eq!(
+        traced("WITH i AS (SELECT * FROM up AS k(a)) SELECT * FROM i"),
+        renamed
+    );
+    assert_eq!(
+        traced("WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i"),
+        Vec::new()
     );
 }
