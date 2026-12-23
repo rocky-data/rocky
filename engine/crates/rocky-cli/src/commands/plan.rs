@@ -36,8 +36,8 @@ pub struct ModelNotFound(pub String);
 /// Why `rocky plan --dag` stores no plan when it builds no run plan.
 const DAG_NEEDS_RUN_PLAN: &str = "rocky plan --dag stores a run plan, and none was built \
      (a transformation pipeline has no compiled models, or the build failed). A replication \
-     plan would run one pipeline, not the DAG, so no plan is stored. Use `rocky run --dag`, or \
-     plan each pipeline without --dag.";
+     plan would run one pipeline, not the DAG, so no plan is stored. Use `rocky run --dag`. \
+     Without --dag, a replication pipeline can still be planned on its own.";
 
 /// Bundle of `rocky plan` execution flags persisted into `RunPlan` so
 /// `rocky apply <plan-id>` can honour them. Mirrors the flag surface of
@@ -1865,8 +1865,23 @@ fn plan_preview_output_for_pipeline(
         // ContentAddressed models route through the iceberg writer rather than
         // SQL gen. Both surface as `SqlGenError::InvalidRequest` — skip them
         // with a note rather than failing the whole preview.
-        match sql_gen::generate_transformation_sql_with_warehouse(model_ir, dialect.as_ref(), None)
-        {
+        let sql_ir = match super::run_incremental::offline_column_ir(
+            model_ir,
+            &result.project,
+            &result.semantic_graph,
+            model_name,
+            dialect.as_ref(),
+        ) {
+            Ok(ir) => ir,
+            Err(reason) => {
+                output.skipped.push(crate::output::SkippedModel {
+                    model: model_name.to_string(),
+                    reason,
+                });
+                continue;
+            }
+        };
+        match sql_gen::generate_transformation_sql_with_warehouse(&sql_ir, dialect.as_ref(), None) {
             Ok(stmts) => {
                 if let Some(model) = result
                     .project
@@ -7451,9 +7466,9 @@ api_key = "k"
 api_secret = "s"
 "#;
 
-    /// The dialect really is config-derived here: Databricks qualifies the
-    /// MERGE `UPDATE SET` target (`t.id = s.id`), DuckDB does not (`id =
-    /// s.id`). This anchors the refusal test below — without it, "the preview
+    /// The dialect really is config-derived here: Databricks renders a merge of
+    /// every column as `UPDATE SET *` (#3192), DuckDB lists the columns. This
+    /// anchors the refusal test below — without it, "the preview
     /// fell back to DuckDB" would be an unfalsifiable claim on this model.
     #[test]
     fn plan_preview_dialect_is_sourced_from_the_config() {
@@ -7461,10 +7476,8 @@ api_secret = "s"
         let (cfg_path, models_dir) = write_project(&tmp, DATABRICKS_TOML, &[("m", MERGE_SIDECAR)]);
         let databricks = plan_preview_output(Some(&cfg_path), &models_dir, None, None).unwrap();
         assert!(
-            databricks.statements[0]
-                .sql
-                .contains("UPDATE SET t.id = s.id"),
-            "Databricks qualifies the SET target, got: {}",
+            databricks.statements[0].sql.contains("UPDATE SET *"),
+            "Databricks updates with `*`, got: {}",
             databricks.statements[0].sql
         );
 
@@ -7478,9 +7491,8 @@ api_secret = "s"
         assert!(
             duckdb.statements[0]
                 .sql
-                .contains(r#"UPDATE SET "id" = s."id""#)
-                && !duckdb.statements[0].sql.contains("UPDATE SET t.id"),
-            "DuckDB leaves the SET target unqualified, got: {}",
+                .contains(r#"UPDATE SET "id" = s."id""#),
+            "DuckDB lists the columns, got: {}",
             duckdb.statements[0].sql
         );
     }
@@ -7561,7 +7573,7 @@ token = "${ROCKY_T_1625_PREVIEW_UNSET_2}"
         let out = plan_preview_output(Some(&cfg_path), &models_dir, None, None)
             .expect("an unset credential var must not refuse an offline preview");
         assert!(
-            out.statements[0].sql.contains("UPDATE SET t.id = s.id"),
+            out.statements[0].sql.contains("UPDATE SET *"),
             "the project's own dialect must still be used: {}",
             out.statements[0].sql
         );

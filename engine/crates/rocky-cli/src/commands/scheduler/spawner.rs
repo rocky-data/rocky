@@ -24,10 +24,6 @@ use rocky_server::state::ServerState;
 use crate::api::{cache_job, job_state_str, persist_job, state_path_for};
 use crate::output::JobState;
 
-/// The `principal` attributed to scheduler-launched jobs. Advisory attribution
-/// only (like every principal under the v1 auth ceiling, F11 §4.4).
-pub(crate) const SCHEDULER_PRINCIPAL: &str = "scheduler";
-
 /// A [`Spawner`] that brackets each run with a durable [`PersistedJob`] and
 /// delegates execution to a drain-aware [`SubprocessSpawner`].
 pub struct JobsModelSpawner {
@@ -60,6 +56,35 @@ impl JobsModelSpawner {
             tracing::warn!(error = %e, job_id = %job.job_id,
                 "could not persist scheduler job record; in-memory only until it settles");
         }
+    }
+}
+
+/// The `running` record of a run the scheduler starts.
+///
+/// Extracted for the same reason [`finish_scheduler_job`] is: the tests
+/// cannot reach the body of `run`.
+///
+/// The job id IS the submission id: `GET /api/v1/jobs/{submission_id}` and
+/// the run's `run_history` entry share one key.
+fn running_job_record(submission_id: String) -> PersistedJob {
+    let started = chrono::Utc::now().to_rfc3339();
+    PersistedJob {
+        job_id: submission_id,
+        kind: "run".to_string(),
+        state: job_state_str(JobState::Running).to_string(),
+        submitted_at: started.clone(),
+        started_at: Some(started),
+        finished_at: None,
+        from_scheduler: true,
+        actor: None,
+        cancelled_by: None,
+        error: None,
+        result: None,
+        // The SECOND writer of a job record. Without this stamp every
+        // scheduler-run job would read as pre-redaction forever, and
+        // `GET /api/v1/jobs/{id}` would withhold its error for a record
+        // this binary wrote (#1897).
+        redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
     }
 }
 
@@ -102,27 +127,7 @@ fn finish_scheduler_job(mut record: PersistedJob, exit_code: i32) -> PersistedJo
 #[async_trait]
 impl Spawner for JobsModelSpawner {
     async fn run(&self, request: &SpawnRequest) -> RunOutcome {
-        let started = chrono::Utc::now().to_rfc3339();
-        // The job id IS the submission id: `GET /api/v1/jobs/{submission_id}`
-        // and the run's `run_history` entry share one key.
-        let mut record = PersistedJob {
-            job_id: request.submission_id.clone(),
-            kind: "run".to_string(),
-            state: job_state_str(JobState::Running).to_string(),
-            submitted_at: started.clone(),
-            started_at: Some(started),
-            finished_at: None,
-            principal: Some(SCHEDULER_PRINCIPAL.to_string()),
-            actor: None,
-            cancelled_by: None,
-            error: None,
-            result: None,
-            // The SECOND writer of a job record. Without this stamp every
-            // scheduler-run job would read as pre-redaction forever, and
-            // `GET /api/v1/jobs/{id}` would withhold its error for a record
-            // this binary wrote (#1897).
-            redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
-        };
+        let mut record = running_job_record(request.submission_id.clone());
         // Record `running` BEFORE spawning so a crash mid-run still reports honest
         // status on restart. The reconciler has already released the state store
         // (it closes around every spawn), so this open never self-contends.
@@ -149,13 +154,23 @@ mod tests {
             submitted_at: "2026-09-12T00:00:00Z".to_string(),
             started_at: Some("2026-09-12T00:00:00Z".to_string()),
             finished_at: None,
-            principal: Some(SCHEDULER_PRINCIPAL.to_string()),
+            from_scheduler: true,
             actor: None,
             cancelled_by: None,
             error: None,
             result: None,
             redaction_version: Some(rocky_core::state::CURRENT_REDACTION_VERSION),
         }
+    }
+
+    /// The record the scheduler writes says who started the run, and the API
+    /// answer keeps that (#3119).
+    #[test]
+    fn a_scheduler_job_reports_from_scheduler() {
+        let running = running_job_record("sched-1".to_string());
+        assert!(running.from_scheduler);
+        let status = crate::api::job_status_from(finish_scheduler_job(running, 0));
+        assert!(status.from_scheduler);
     }
 
     /// #1897. The writer nobody was looking for stamps its records.
@@ -199,7 +214,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_record_scrubs_both_cache_writes() {
         let supplied = "SCHEDULER-CACHE-8c29f1a4";
-        rocky_core::secret_registry::register_substitution("ROCKY_SCHEDULER_PRINCIPAL", supplied);
+        rocky_core::secret_registry::register_substitution("ROCKY_SCHEDULER_ACTOR", supplied);
         let dir = tempfile::tempdir().unwrap();
         let state = ServerState::with_auth(
             dir.path().join("models"),
@@ -211,20 +226,25 @@ mod tests {
         );
         let spawner = JobsModelSpawner::new(state.clone(), Drain::new(), Duration::from_secs(1));
         let mut running = running_record();
-        running.principal = Some(supplied.to_string());
+        running.actor = Some(rocky_core::state::PersistedJobActor {
+            name: supplied.to_string(),
+            token_id: "t-1".to_string(),
+        });
         spawner.record(running.clone()).await;
         let cached = state.jobs.get(&running.job_id).await.unwrap();
         assert!(
-            cached.principal.is_none(),
+            cached.actor.is_none(),
             "scheduler value reached running cache"
         );
+        assert!(cached.from_scheduler, "the scrub keeps who started it");
 
         spawner.record(finish_scheduler_job(running, 1)).await;
         let cached = state.jobs.get("sched-1").await.unwrap();
         assert!(
-            cached.principal.is_none(),
+            cached.actor.is_none(),
             "scheduler value reached terminal cache"
         );
         assert_eq!(cached.state, "failed");
+        assert!(cached.from_scheduler, "the scrub keeps who started it");
     }
 }

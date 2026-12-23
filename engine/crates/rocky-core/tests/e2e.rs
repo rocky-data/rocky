@@ -476,6 +476,7 @@ fn test_run_history_flow() {
         status: RunStatus::Success,
         models_executed: vec![
             ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
@@ -506,6 +507,7 @@ fn test_run_history_flow() {
                 wait_for_upstream_ms: None,
             },
             ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "customers".to_string(),
@@ -2182,6 +2184,7 @@ mod delivery_timing_e2e {
             finished_at: model_finished,
             status: RunStatus::Success,
             models_executed: vec![ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "revenue_daily".to_string(),

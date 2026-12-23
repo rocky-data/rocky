@@ -360,8 +360,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Both platforms from one build: the Dockerfile has no RUN step, so the
-      # foreign-architecture layer needs no emulation. BuildKit attaches an
+      # Both platforms from one build: the Dockerfile's only RUN step runs on
+      # the build platform, so the foreign-architecture image needs no
+      # emulation. BuildKit attaches an
       # SBOM and max-detail provenance to the pushed index.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -398,6 +399,8 @@ jobs:
         run: |
           docker run --rm "${IMAGE}:${{ steps.tags.outputs.version }}" --version | tee version.txt
           grep -Fx "rocky ${{ steps.tags.outputs.version }}" version.txt
+          # git is copied in file by file; a missing library fails here.
+          docker run --rm --entrypoint git "${IMAGE}:${{ steps.tags.outputs.version }}" --version
 
       - name: Check the manifest list names both platforms
         run: |

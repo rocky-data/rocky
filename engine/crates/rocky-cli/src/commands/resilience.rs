@@ -76,6 +76,9 @@ pub(crate) struct FailedModelAttempts {
     /// success. Total compute is `sum(attempts[].duration_ms)` when
     /// non-empty, else `duration_ms`.
     pub attempts: Vec<AttemptRecord>,
+    /// The class the retry layer gave the last attempt's error. `None` when
+    /// the failure did not go through that layer.
+    pub failure_class: Option<&'static str>,
 }
 
 impl ResiliencePlan<'_> {
@@ -91,6 +94,7 @@ impl ResiliencePlan<'_> {
             .or_insert(FailedModelAttempts {
                 duration_ms,
                 attempts: Vec::new(),
+                failure_class: None,
             });
     }
 
@@ -295,6 +299,7 @@ where
                         FailedModelAttempts {
                             duration_ms,
                             attempts: trail,
+                            failure_class: Some(class.label()),
                         },
                     );
                 return Err(err);
@@ -346,6 +351,76 @@ pub(crate) fn truncate_error(err: &anyhow::Error) -> String {
         msg.push('…');
     }
     msg
+}
+
+/// How much of each end of an error [`stored_failure_error`] keeps, in bytes.
+const STORED_ERROR_END_LEN: usize = 1_000;
+
+/// The error text kept on a run record's `ModelExecution::failure`.
+///
+/// Redacts before cutting, for the reason [`truncate_error`] gives. Unlike
+/// that one-line form it keeps both ends of a long text: `{err:#}` puts the
+/// context first and the root cause last.
+pub(crate) fn stored_failure_error(text: &str) -> String {
+    let msg = crate::secret_filter::redact(text);
+    if msg.len() <= 2 * STORED_ERROR_END_LEN {
+        return msg;
+    }
+    let mut head = STORED_ERROR_END_LEN;
+    while !msg.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = msg.len() - STORED_ERROR_END_LEN;
+    while !msg.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}…{}", &msg[..head], &msg[tail..])
+}
+
+#[cfg(test)]
+mod stored_error_tests {
+    use super::{STORED_ERROR_END_LEN, stored_failure_error};
+
+    #[test]
+    fn a_text_at_the_limit_is_kept_whole() {
+        let text = "x".repeat(2 * STORED_ERROR_END_LEN);
+        assert_eq!(stored_failure_error(&text), text);
+    }
+
+    /// Both cuts land inside a three-byte character, so each end gives up the
+    /// partial character instead of panicking.
+    #[test]
+    fn a_long_text_keeps_both_ends_on_char_boundaries() {
+        let text = format!("start{}end", "€".repeat(2_000));
+        let stored = stored_failure_error(&text);
+        let (head, tail) = stored.split_once('…').expect("a cut marker");
+        assert!(head.starts_with("start€"), "{head}");
+        assert!(tail.ends_with("€end"), "{tail}");
+        for end in [head, tail] {
+            assert!(
+                (STORED_ERROR_END_LEN - 2..=STORED_ERROR_END_LEN).contains(&end.len()),
+                "{}",
+                end.len()
+            );
+            assert!(text.contains(end));
+        }
+    }
+
+    /// A value across either cut is replaced whole, so no part of it is kept.
+    #[test]
+    fn a_secret_across_a_cut_leaves_no_fragment() {
+        let secret = "s3cr3t-failure-memory-3214-value";
+        rocky_core::secret_registry::register_substitution("FAILURE_MEMORY_SECRET", secret);
+        let near_cut = "x".repeat(STORED_ERROR_END_LEN - 10);
+        let text = format!("{near_cut}{secret}{}{secret}{near_cut}", "y".repeat(3_000));
+        let stored = stored_failure_error(&text);
+        // No message: a failed assert must not print the value.
+        assert!(!stored.contains("s3cr3t"));
+        assert!(!stored.contains("3214-value"));
+
+        let short = stored_failure_error(&format!("login failed for {secret}"));
+        assert_eq!(short, "login failed for ${FAILURE_MEMORY_SECRET}");
+    }
 }
 
 // The fault-injection tests reuse the real DuckDB dialect + classifier, which
@@ -598,6 +673,11 @@ mod tests {
         // `duration_ms` is the last attempt's own time, as on a success.
         assert_eq!(failed.duration_ms, failed.attempts[2].duration_ms);
         assert_eq!(failed.attempts[2].backoff_ms, None, "terminal: no backoff");
+        assert_eq!(failed.failure_class, Some("transient"));
+        assert_eq!(
+            failed.attempts[2].failure_class.as_deref(),
+            failed.failure_class
+        );
         assert!(plan.take_failed("orders").is_none(), "taken once");
     }
 
@@ -617,6 +697,7 @@ mod tests {
         assert!(result.is_err());
         let failed = plan.take_failed("bad").expect("failure recorded");
         assert!(failed.attempts.is_empty());
+        assert_eq!(failed.failure_class, Some("unknown"));
         assert!(failed.duration_ms >= 10);
 
         run_model_with_retry(&plan, &adapter, "good", true, || async { Ok(sample_mat()) })

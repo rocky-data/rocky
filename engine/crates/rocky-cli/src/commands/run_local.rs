@@ -1793,6 +1793,23 @@ pub async fn run_snapshot(
                 if let Err(e) = warehouse_adapter.execute_query(stmt).await {
                     warn!(error = %e, "snapshot statement failed");
                     tables_failed += 1;
+                    // One entry for the one table, with the first cause: a
+                    // later statement often fails because of it.
+                    if output.errors.is_empty() {
+                        let e = anyhow::Error::from(e).context("snapshot statement failed");
+                        let (failure_kind, cooldown_seconds) =
+                            crate::output::classify_anyhow_error_with_cooldown(&e);
+                        output.errors.push(TableErrorOutput {
+                            asset_key: vec![
+                                pipeline.target.catalog.clone(),
+                                pipeline.target.schema.clone(),
+                                pipeline.target.table.clone(),
+                            ],
+                            error: format!("{e:#}"),
+                            failure_kind,
+                            cooldown_seconds,
+                        });
+                    }
                 }
             }
         }
