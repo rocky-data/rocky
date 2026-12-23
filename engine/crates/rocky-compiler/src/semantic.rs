@@ -284,15 +284,33 @@ pub(crate) struct ExactReads {
     spelling: HashMap<String, String>,
     /// Per reader, the models one of its reads reaches.
     reached: HashMap<String, HashSet<String>>,
+    /// Per reader, the models one of its bare reads is bound to but spelled
+    /// so that it cannot reach them.
+    missed: HashMap<String, HashSet<String>>,
 }
 
 impl DefaultSchema {
     /// Whether the bare read spelled `read` can reach the table `model`
     /// writes. Always true where names fold.
     pub(crate) fn spells(&self, model: &str, read: &str) -> bool {
-        self.exact
-            .as_ref()
-            .is_none_or(|exact| exact.spelling.get(model).is_some_and(|s| s == read))
+        self.exact.as_ref().is_none_or(|exact| {
+            // Quotes are not part of the name.
+            let read = rocky_core::physical_edges::unquote_identifier(read);
+            exact.spelling.get(model).is_some_and(|s| *s == read)
+        })
+    }
+
+    /// Whether some bare read of `reader` is bound to `model` and cannot reach
+    /// it by its spelling. A check keyed by the model's name cannot tell that
+    /// read from another one of `reader` that does reach it. Always false
+    /// where names fold.
+    pub(crate) fn misses(&self, reader: &str, model: &str) -> bool {
+        self.exact.as_ref().is_some_and(|exact| {
+            exact
+                .missed
+                .get(reader)
+                .is_some_and(|models| models.contains(model))
+        })
     }
 
     /// Whether any read of `reader` reaches the table `model` writes. Always
@@ -511,9 +529,10 @@ impl SemanticGraph {
 
     /// Whether `reader` may read the output of project model `model` (#2695).
     ///
-    /// `true` when a read of the reader binds to `model`, or may reach it
-    /// ([`ModelSchema::possible_reads`]), or the read bindings were not
-    /// computed. A model no read names, such as a `depends_on` entry that
+    /// `true` when a read of the reader binds to `model` and can reach it, or
+    /// may reach it ([`ModelSchema::possible_reads`]), or the read bindings
+    /// were not computed. On a warehouse that matches names by exact spelling,
+    /// a binding no read can reach is `false`. A model no read names, such as a `depends_on` entry that
     /// only orders the run, is `true` only when Rocky does not know all the
     /// reader reads ([`ModelSchema::lineage_is_incomplete`]). A read spelled
     /// with `model`'s name that reaches another table stays `false`.
@@ -528,9 +547,16 @@ impl SemanticGraph {
         let Some(reads) = schema.reads.as_ref() else {
             return true;
         };
-        reads
-            .values()
-            .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
+        // A binding orders the run and carries lineage even where no read of
+        // the reader is spelled so as to reach the model's table.
+        let reaches = self
+            .default_schema
+            .as_ref()
+            .is_none_or(|d| d.reaches(reader, model));
+        (reaches
+            && reads
+                .values()
+                .any(|target| matches!(target, ReadTarget::Model(m) if m == model)))
             || schema.possible_reads.contains(model)
             || (schema.lineage_is_incomplete()
                 && !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model)))
@@ -752,6 +778,39 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
     }
 }
 
+/// The columns a star returns over a table read with a column list on its
+/// alias, `FROM u AS k(z)` (#3197), as `(output name, table column)`. The
+/// list renames the first of `names`, the table's columns, by position. With
+/// `positions_known` unset, `names` may miss columns or be out of order, so
+/// which were renamed is unknown: every listed and every known name is
+/// returned, none traced. With no known column the list claims none either, as
+/// a partial list would narrow a `MERGE` (#3192). An empty `list` returns
+/// `names` unchanged.
+fn through_column_list<'a>(
+    names: impl Iterator<Item = &'a str>,
+    list: &'a [String],
+    positions_known: bool,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let names: Vec<&str> = names.collect();
+    if list.is_empty() {
+        return names.into_iter().map(|n| (n, Some(n))).collect();
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let listed = list.iter().map(String::as_str);
+    if positions_known {
+        let rest = names.iter().skip(list.len()).map(|&n| (n, Some(n)));
+        listed
+            .enumerate()
+            .map(|(i, out)| (out, names.get(i).copied()))
+            .chain(rest)
+            .collect()
+    } else {
+        listed.chain(names).map(|n| (n, None)).collect()
+    }
+}
+
 /// Whether `sql` has the one shape whose star Rocky can expand exactly
 /// (#2701): one `SELECT` with exactly one plain `*` and no qualified star,
 /// no lateral view and no pipe operator, reading only named tables (no
@@ -908,11 +967,13 @@ pub fn build_semantic_graph(
                     })
                     .collect(),
                 reached: HashMap::new(),
+                missed: HashMap::new(),
             }),
             writers: writers.iter().map(|m| m.config.name.clone()).collect(),
         }
     });
     let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut missed: HashMap<String, HashSet<String>> = HashMap::new();
     // Whether a bare `read` bound to model `bound`, or spelled like the table
     // the reader `bound` writes, reaches a source table instead: `bound`
     // writes another schema, and Rocky knows a table of that name in the
@@ -963,12 +1024,19 @@ pub fn build_semantic_graph(
             .filter(|t| t.binding == lineage::TableBinding::Unsure)
             .map(|t| &t.name)
             .chain(lineage_result.unsure_sources.iter());
+        // Whether a bare read spelled `read` can reach `m`'s table at all.
+        let can_reach =
+            |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
         for name in unsure {
             match bare_reads.bind(name, model) {
                 crate::resolve::BareBinding::Model(m) => {
-                    possible_reads.insert(m);
+                    if can_reach(&m, name) {
+                        possible_reads.insert(m);
+                    }
                 }
-                crate::resolve::BareBinding::Ambiguous(several) => possible_reads.extend(several),
+                crate::resolve::BareBinding::Ambiguous(several) => {
+                    possible_reads.extend(several.into_iter().filter(|m| can_reach(m, name)));
+                }
                 crate::resolve::BareBinding::External => {}
             }
         }
@@ -982,21 +1050,27 @@ pub fn build_semantic_graph(
             .map(|name| {
                 let binding = bare_reads.bind(name, model);
                 match &binding {
-                    crate::resolve::BareBinding::Model(m) if !reader_upstream.contains(m) => {
+                    crate::resolve::BareBinding::Model(m)
+                        if !reader_upstream.contains(m) && can_reach(m, name) =>
+                    {
                         possible_reads.insert(m.clone());
                     }
                     crate::resolve::BareBinding::Ambiguous(several) => {
-                        possible_reads.extend(several.iter().cloned());
+                        possible_reads
+                            .extend(several.iter().filter(|m| can_reach(m, name)).cloned());
                     }
                     crate::resolve::BareBinding::Model(_)
                     | crate::resolve::BareBinding::External => {}
                 }
-                if let (Some(default), crate::resolve::BareBinding::Model(m)) =
-                    (default_schema.as_ref(), &binding)
-                    && default.spells(m, name)
+                if default_schema.is_some()
+                    && let crate::resolve::BareBinding::Model(m) = &binding
                 {
-                    reached
-                        .entry(model_name.clone())
+                    let seen = if can_reach(m, name) {
+                        &mut reached
+                    } else {
+                        &mut missed
+                    };
+                    seen.entry(model_name.clone())
                         .or_default()
                         .insert(m.clone());
                 }
@@ -1126,14 +1200,14 @@ pub fn build_semantic_graph(
         // schema. Same answer as the type checker (`named_read`, then
         // `bound_in_default_schema`) (#3059).
         let star_model = |name: &str| -> Option<String> {
+            // Where names match by exact spelling, a star over a qualified
+            // read stays unexpanded: the binding behind it ignores case.
+            if name.contains('.') && default_schema.as_ref().is_some_and(|d| d.exact.is_some()) {
+                return None;
+            }
             // Where names match by exact spelling, a bare read reaches a
             // model only when it is spelled as that model's table.
-            let spelled = |model: &str| {
-                name.contains('.')
-                    || default_schema
-                        .as_ref()
-                        .is_none_or(|d| d.spells(model, name))
-            };
+            let spelled = |model: &str| can_reach(model, name);
             if star_reads_model(name) && models.contains_key(name) {
                 return spelled(name).then(|| name.to_string());
             }
@@ -1452,28 +1526,42 @@ pub fn build_semantic_graph(
                     {
                         star_complete = false;
                     }
-                    for col in &upstream_schema.columns {
-                        let effect = rel.column(&col.name);
+                    // An alias column list renames by position (#3197),
+                    // so it needs the table's exact columns in order.
+                    let positions_known =
+                        upstream_schema.schema_is_complete() && names_fixed && bare_read_reaches_it;
+                    if !table_ref.column_list.is_empty() {
+                        star_complete = false;
+                        star_unresolved |= !positions_known;
+                    }
+                    let names = upstream_schema.columns.iter().map(|c| c.name.as_str());
+                    for (name, source) in
+                        through_column_list(names, &table_ref.column_list, positions_known)
+                    {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if star_complete && !star_names.insert(col.name.to_lowercase()) {
+                        if star_complete && !star_names.insert(name.to_lowercase()) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        if output_names.insert(name.to_string()) {
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc
@@ -1551,23 +1639,27 @@ pub fn build_semantic_graph(
                     // fewer columns than the table has.
                     star_complete = false;
                     // External source with known schema
-                    for col in source_cols {
-                        let effect = rel.column(&col.name);
+                    let names = source_cols.iter().map(|c| c.name.as_str());
+                    for (name, source) in through_column_list(names, &table_ref.column_list, true) {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        if output_names.insert(name.to_string()) {
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc
@@ -1657,6 +1749,7 @@ pub fn build_semantic_graph(
     graph.default_schema = default_schema.map(|mut default| {
         if let Some(exact) = default.exact.as_mut() {
             exact.reached = reached;
+            exact.missed = missed;
         }
         default
     });

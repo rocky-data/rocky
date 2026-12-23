@@ -760,10 +760,152 @@ fn an_exact_spelling_warehouse_types_a_bare_read_only_from_the_table_it_names() 
         "{:?}",
         result.diagnostics
     );
-    // The binding stays for lineage and run order.
+    // The binding stays for lineage and run order. The model is not listed as
+    // read: no read can reach its table.
     let graph = &result.semantic_graph;
     assert_eq!(graph.read_model("outside", "stats"), Some("o"));
-    assert!(graph.may_read_model("outside", "o"));
+    assert!(!graph.may_read_model("outside", "o"));
+    assert!(!graph.may_read_model("folded", "w"));
+    assert!(graph.may_read_model("exact", "w"));
+}
+
+/// Compile the models under `dir` for an exact-spelling warehouse whose
+/// default database is `main`.
+fn compile_exact(dir: &std::path::Path) -> CompileResult {
+    let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+    dialects.set_exact_default_schema("main");
+    compile(&CompilerConfig {
+        models_dir: dir.to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.ext".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: dialects,
+        ..Default::default()
+    })
+    .expect("compile")
+}
+
+fn codes<'a>(result: &'a CompileResult, model: &str) -> Vec<&'a str> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == model)
+        .map(|d| &*d.code)
+        .collect()
+}
+
+/// #3059: `E039` needs a read spelled as the model's table. A reader of both
+/// spellings is not judged: the check cannot tell its two reads apart.
+#[test]
+fn an_exact_spelling_warehouse_reports_a_missing_column_only_over_an_exact_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = "SELECT CAST(1 AS BIGINT) AS id";
+    write_model(dir.path(), "orders", "orders", w, "");
+    let dep = "depends_on = [\"orders\"]";
+    write_model(dir.path(), "exact", "exact", "SELECT nope FROM orders", "");
+    write_model(
+        dir.path(),
+        "folded",
+        "folded",
+        "SELECT nope FROM Orders",
+        dep,
+    );
+    write_model(
+        dir.path(),
+        "both",
+        "both",
+        "SELECT a.id, b.nope FROM orders AS a CROSS JOIN Orders AS b",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "both_star",
+        "both_star",
+        "SELECT * FROM Orders WHERE 1 IN (SELECT id FROM orders)",
+        "",
+    );
+    let result = compile_exact(dir.path());
+
+    assert!(codes(&result, "exact").contains(&"E039"));
+    assert!(!codes(&result, "folded").contains(&"E039"));
+    assert!(!codes(&result, "both").contains(&"E039"));
+    assert!(codes(&result, "both_star").contains(&"W002"));
+}
+
+/// #3059: a star takes a model's columns only from a bare read spelled as its
+/// table. A qualified read, and a schema cache entry, add none.
+#[test]
+fn an_exact_spelling_warehouse_expands_a_star_only_over_an_exact_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "w", "orders", "SELECT 1 AS id", "");
+    let dep = "depends_on = [\"w\"]";
+    write_model(dir.path(), "exact", "exact", "SELECT * FROM orders", "");
+    write_model(dir.path(), "folded", "folded", "SELECT * FROM Orders", dep);
+    write_model(
+        dir.path(),
+        "qualified",
+        "qualified",
+        "SELECT * FROM main.Orders",
+        dep,
+    );
+    write_model(dir.path(), "cached", "cached", "SELECT * FROM ext", "");
+    let result = compile_exact(dir.path());
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"].len(), 1);
+    for model in ["folded", "qualified", "cached"] {
+        assert!(typed[model].is_empty(), "{model}: {:?}", typed[model]);
+    }
+}
+
+/// #3059: the database of a model matches the default one by exact spelling.
+#[test]
+fn an_exact_spelling_warehouse_matches_the_database_by_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("w.toml"),
+        "name = \"w\"\n[target]\ncatalog = \"warehouse\"\nschema = \"Main\"\n\
+         table = \"orders\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("w.sql"), "SELECT CAST(1 AS BIGINT) AS id").unwrap();
+    write_model(dir.path(), "r", "r", "SELECT id FROM orders", "");
+    let result = compile_exact(dir.path());
+
+    assert_eq!(
+        result.type_check.typed_models["r"][0].data_type,
+        RockyType::Unknown
+    );
+    assert!(!result.semantic_graph.may_read_model("r", "w"));
+}
+
+/// #3059: quotes are not part of a name, so a quoted read reaches the table it
+/// spells.
+#[test]
+fn an_exact_spelling_warehouse_reads_through_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = "SELECT CAST(1 AS BIGINT) AS id";
+    write_model(dir.path(), "w", "orders", w, "");
+    write_model(
+        dir.path(),
+        "exact",
+        "exact",
+        "SELECT id FROM \"orders\"",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "folded",
+        "folded",
+        "SELECT id FROM `Orders`",
+        "",
+    );
+    let result = compile_exact(dir.path());
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"][0].data_type, RockyType::Int64);
+    assert_eq!(typed["folded"][0].data_type, RockyType::Unknown);
 }
 
 /// #3059: a `depends_on` entry no read names orders the run and no more. An
@@ -791,4 +933,214 @@ fn a_model_no_read_names_is_not_listed_as_read() {
     assert!(graph.may_read_model("r", "b"));
     assert!(!graph.may_read_model("r", "c"));
     assert!(graph.read_upstream("r").is_empty());
+}
+
+/// A column list on a plain table's alias renames its first columns by
+/// position, and the star claims no renamed name (#3197).
+#[test]
+fn a_column_list_on_a_table_alias_renames_by_position() {
+    for (sql, expected, missing) in [
+        // A model upstream and a source table, both with known columns.
+        ("SELECT * FROM up AS k(a)", &["a", "ts", "s"][..], false),
+        ("SELECT * FROM raw.events AS k(a)", &["a", "ts", "s"], false),
+        ("SELECT * FROM up AS k(a, day)", &["a", "day", "s"], true),
+        (
+            "SELECT * FROM raw.events AS k(a, day)",
+            &["a", "day", "s"],
+            true,
+        ),
+        // Columns not known: none is claimed.
+        ("SELECT * FROM raw.unknown AS k(a)", &[], true),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(column_list_model(sql), (expected, missing), "{sql}");
+    }
+}
+
+/// `x AS (SELECT * FROM i)` has `i`'s positions, so a second column list
+/// renames them too (#3197).
+#[test]
+fn a_column_list_applies_over_a_bare_star_of_a_renamed_with_name() {
+    for (sql, expected) in [
+        (
+            "WITH i(a) AS (SELECT ts, id FROM up UNION ALL SELECT ts, id + 5 FROM up), \
+             x AS (SELECT * FROM i) SELECT * FROM x AS k(ts)",
+            ["ts", "id"],
+        ),
+        (
+            "WITH i(z) AS (SELECT id, ts FROM up), x(y) AS (SELECT * FROM i) SELECT * FROM x",
+            ["y", "ts"],
+        ),
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (expected.map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// A star over a renamed column of a model traces it to the column at that
+/// position, and keeps its type (#3197).
+#[test]
+fn a_renamed_column_traces_to_the_column_at_its_position() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", "SELECT id, ts FROM raw.events", "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "SELECT * FROM up AS k(a)",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![
+                column("id", RockyType::Int64),
+                column("ts", RockyType::Date),
+            ],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let traced: Vec<(&str, &str)> = result
+        .semantic_graph
+        .edges
+        .iter()
+        .filter(|edge| &*edge.target.model == "reader")
+        .map(|edge| (&*edge.source.column, &*edge.target.column))
+        .collect();
+    assert_eq!(traced, vec![("id", "a"), ("ts", "ts")]);
+    let types: Vec<(&str, &RockyType)> = result.type_check.typed_models["reader"]
+        .iter()
+        .map(|column| (column.name.as_str(), &column.data_type))
+        .collect();
+    assert_eq!(
+        types,
+        vec![("a", &RockyType::Int64), ("ts", &RockyType::Date)]
+    );
+}
+
+/// Compile `up` and `reader`, with `raw.events` and `raw.other` known.
+fn compile_reader(up: &str, reader: &str, extra: &str) -> CompileResult {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", up, "");
+    write_model(dir.path(), "reader", "reader", reader, extra);
+    let columns = || {
+        vec![
+            column("id", RockyType::Int64),
+            column("ts", RockyType::Date),
+        ]
+    };
+    compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.events".to_string(), columns()),
+            ("raw.other".to_string(), columns()),
+        ]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile")
+}
+
+/// A `*` over two relations is not the `WITH` name's positions, also when
+/// only one of them is a table (#3197).
+#[test]
+fn a_star_over_a_join_with_a_derived_table_has_no_known_positions() {
+    for from in [
+        "(SELECT 1 AS v) CROSS JOIN i",
+        "(SELECT 1 AS v), i",
+        "i CROSS JOIN (SELECT 1 AS v)",
+    ] {
+        let sql = format!(
+            "WITH i(ts) AS (SELECT ts FROM up), x AS (SELECT * FROM {from}) \
+             SELECT * FROM x AS k(d)"
+        );
+        assert!(!column_list_model(&sql).1, "{sql}");
+    }
+}
+
+/// A watermark renamed by an alias column list is still a column passed
+/// straight through from one table (#3197).
+#[test]
+fn a_watermark_named_by_a_column_list_passes_through_a_join() {
+    let result = compile_reader(
+        "SELECT id, ts FROM raw.events",
+        "SELECT k.wm, o.id FROM raw.events AS k(key, wm) JOIN raw.other AS o ON o.id = k.key",
+        "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"wm\"\n",
+    );
+    let errors: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == "reader" && &*d.code == "E046")
+        .map(|d| &*d.message)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A listed name is never claimed non-null when the upstream's positions are
+/// not known: the column there may be another one (#3197).
+#[test]
+fn a_listed_name_over_unknown_positions_stays_nullable() {
+    let up = "SELECT x.*, e.id AS one FROM raw.unknown AS x CROSS JOIN raw.events AS e";
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "WITH x AS (SELECT * FROM up) SELECT k.a FROM x AS k(a)",
+        "SELECT k.a FROM (SELECT * FROM up) AS k(a)",
+    ] {
+        let result = compile_reader(up, reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert!(columns.iter().all(|c| c.nullable), "{reader}: {columns:?}");
+    }
+}
+
+/// Over a table of known positions a listed name keeps its non-null answer
+/// (#3197).
+#[test]
+fn a_listed_name_over_known_positions_keeps_its_nullability() {
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "SELECT k.a FROM raw.events AS k(a)",
+    ] {
+        let result = compile_reader("SELECT id, ts FROM raw.events", reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert_eq!(
+            (&columns[0].data_type, columns[0].nullable),
+            (&RockyType::Int64, false),
+            "{reader}"
+        );
+    }
+}
+
+/// A star over a model whose positions are not known keeps every listed and
+/// known name, and traces none (#3197).
+#[test]
+fn a_column_list_over_unknown_positions_traces_nothing() {
+    let result = compile_reader(
+        "SELECT *, 1 AS one FROM raw.unknown",
+        "SELECT * FROM up AS k(a)",
+        "",
+    );
+    let names: Vec<&str> = result
+        .semantic_graph
+        .model_schema("reader")
+        .expect("schema")
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "one"]);
+    assert!(
+        result
+            .semantic_graph
+            .edges
+            .iter()
+            .all(|edge| &*edge.target.model != "reader"),
+        "{:?}",
+        result.semantic_graph.edges
+    );
 }

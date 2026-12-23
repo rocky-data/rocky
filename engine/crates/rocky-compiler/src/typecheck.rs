@@ -933,6 +933,17 @@ fn compute_model_typecheck(
         }
     }
     let inferred_cols = inference.flatten();
+    let positions_known = renames_columns
+        && model_by_name.get(model_name).is_some_and(|m| {
+            table_positions_are_known(
+                &m.sql,
+                model_name,
+                graph,
+                relations,
+                model_by_name,
+                dialects,
+            )
+        });
     if let Some(inferred) = &inferred_cols {
         let mut inferred_by_name = HashMap::new();
         // A name Rocky made up for an unaliased expression (`count` for
@@ -1010,6 +1021,17 @@ fn compute_model_typecheck(
                 }
                 if coalesce_non_null || exact_non_null {
                     col.nullable = false;
+                }
+                // A name a column list gave traces to no source (#3197).
+                // Inference renames by position, so its exact answer stands
+                // where every position is known.
+                if renames_columns
+                    && exact_type
+                    && inferred_col.data_type != RockyType::Unknown
+                    && positions_known
+                {
+                    col.data_type = inferred_col.data_type.clone();
+                    col.nullable = inferred_col.nullable;
                 }
                 continue;
             };
@@ -1225,6 +1247,13 @@ fn compute_model_typecheck(
     // Step 3: SELECT * warning
     let schema_incomplete = model_schema.has_star
         && model_schema.upstream.iter().any(|up| {
+            if graph
+                .default_schema
+                .as_ref()
+                .is_some_and(|d| d.misses(model_name, up))
+            {
+                return true;
+            }
             let columns = if model_schema.reads_model(up) {
                 relations.upstream(model_name, up)
             } else if model_schema.named_read(up) == NamedRead::Source {
@@ -1383,7 +1412,7 @@ fn check_known_missing_upstream_refs(
             || graph
                 .default_schema
                 .as_ref()
-                .is_some_and(|d| !d.reaches(model_name, upstream))
+                .is_some_and(|d| !d.reaches(model_name, upstream) || d.misses(model_name, upstream))
         {
             continue;
         }
@@ -2130,6 +2159,104 @@ fn check_incremental_strategy(
     diagnostics
 }
 
+/// Whether the watermark is `q.c`, where `c` is a name the column list of the
+/// table alias `q` gave, `FROM u AS q(c)` (#3197). Lineage cannot say which
+/// column of `u` that is, so it traces to no table, but it is still one column
+/// of that one table.
+fn is_listed_column_of_a_table(
+    body: &SetExpr,
+    watermark: &str,
+    tables: &[rocky_sql::lineage::TableReference],
+) -> bool {
+    let SetExpr::Select(select) = body else {
+        return false;
+    };
+    select.projection.iter().any(|item| {
+        let (expr, alias) = match item {
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            _ => return false,
+        };
+        let Expr::CompoundIdentifier(parts) = expr else {
+            return false;
+        };
+        let [.., qualifier, column] = parts.as_slice() else {
+            return false;
+        };
+        alias
+            .unwrap_or(column)
+            .value
+            .eq_ignore_ascii_case(watermark)
+            && tables.iter().any(|t| {
+                t.binding == rocky_sql::lineage::TableBinding::Physical
+                    && t.alias
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&qualifier.value))
+                    && t.column_list
+                        .iter()
+                        .any(|listed| listed.eq_ignore_ascii_case(&column.value))
+            })
+    })
+}
+
+/// Whether inference knows the position of every column of every table `sql`
+/// reads, so that a column list renames the right one (#3197). Answered only
+/// for one `SELECT` with no `WITH` over named tables: each must be a source
+/// table with a schema, or a model whose columns are complete and fixed by
+/// its own SQL.
+fn table_positions_are_known(
+    sql: &str,
+    reader: &str,
+    graph: &SemanticGraph,
+    relations: Relations<'_>,
+    model_by_name: &HashMap<&str, &rocky_core::models::Model>,
+    dialects: &TargetDialects,
+) -> bool {
+    let Ok(statements) = dialects.parse_dialect(reader).parse(sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let known = |factor: &TableFactor| {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return false;
+        };
+        let name = name.to_string();
+        let model = match relations.reach(reader, &name) {
+            Reach::Typed(key) => key,
+            Reach::Source => return relations.source(&name).is_some(),
+            Reach::Unknown => return false,
+        };
+        if !graph.models.contains_key(&model) {
+            return relations.get(reader, &name).is_some();
+        }
+        let (Some(schema), Some(upstream)) = (
+            graph.model_schema(&model),
+            model_by_name.get(model.as_str()),
+        ) else {
+            return false;
+        };
+        schema.schema_is_complete()
+            && has_provably_fixed_output_names(
+                &upstream.sql,
+                schema.star_columns_complete,
+                dialects.parse_dialect(&model),
+            )
+    };
+    query.with.is_none()
+        && select.lateral_views.is_empty()
+        && select.from.iter().all(|from| {
+            known(&from.relation) && from.joins.iter().all(|join| known(&join.relation))
+        })
+}
+
 /// Whether `watermark` is an output column copied unchanged from one column
 /// of a physical input table — the only shape for which filtering the model's
 /// output equals filtering its input. Any doubt answers `false`:
@@ -2179,7 +2306,10 @@ fn watermark_is_direct_passthrough(sql: &str, watermark: &str, dialect: ParseDia
             named && physical(&t)
         }),
         // An unqualified column is unambiguous only with one relation.
-        None => matches!(lineage.source_tables.as_slice(), [only] if physical(&only)),
+        None => {
+            matches!(lineage.source_tables.as_slice(), [only] if physical(&only))
+                || is_listed_column_of_a_table(&query.body, watermark, &lineage.source_tables)
+        }
     }
 }
 
