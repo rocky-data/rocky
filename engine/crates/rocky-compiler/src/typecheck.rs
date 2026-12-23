@@ -7251,7 +7251,7 @@ impl<'q> StarOptions<'q> {
             excluded,
             replaced,
             replaced_names: HashSet::new(),
-            duckdb: every_target_is_duckdb(&dialects),
+            duckdb: every_target_is_duckdb(dialects),
         })
     }
 
@@ -7724,7 +7724,7 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
             .values()
             .chain(right_counts.values())
             .any(|&n| n > 1)
-            && !every_target_is_duckdb(&env.target.known_dialects())
+            && !every_target_is_duckdb(env.target.known_dialects())
         {
             left.unknown_columns = true;
         }
