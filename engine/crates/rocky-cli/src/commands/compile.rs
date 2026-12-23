@@ -860,8 +860,8 @@ fn cycle_output(diagnostics: &[Diagnostic]) -> (CompileOutput, CompileTextData) 
 }
 
 /// The project-level, per-model-target checks of `rocky compile`, for the
-/// surfaces that compile through `rocky_compiler::compile` directly and
-/// check one SQL form: `rocky serve` and `rocky lsp`. `rocky ci` and
+/// surfaces that compile through `rocky_compiler::compile` directly:
+/// `rocky serve`, `rocky lsp` and `rocky emit-sql`. `rocky ci` and
 /// `rocky test` run the same checks in two halves, around ephemeral
 /// inlining: [`apply_authored_model_target_gates`] and
 /// [`apply_inlined_model_target_gates`]. Unlike this funnel, they do not
@@ -871,9 +871,16 @@ fn cycle_output(diagnostics: &[Diagnostic]) -> (CompileOutput, CompileTextData) 
 /// three steps ([`apply_adapter_gates`], [`apply_operand_gates`],
 /// [`apply_inlined_sql_gates`]) itself, at its own points in a longer
 /// pipeline, so a model is judged against the same warehouses everywhere.
-/// E054 runs on both SQL forms. On [`ModelSqlForm::Authored`] SQL it can miss
-/// a CTE that only inlining adds, but it never reports one the inlined
-/// statement would not: inlining keeps every authored CTE.
+/// `result` must hold the authored SQL (compile with
+/// `preserve_authored_sql: true`). The operand and adapter checks judge each
+/// model as written, so an ephemeral model's body is not judged once more
+/// inside each consumer. On inlined SQL the type checker reads tables the
+/// read bindings do not list (#3223). With [`ModelSqlForm::Inlined`] the
+/// ephemeral upstreams are then inlined into `result`, and E054 judges the
+/// statement `rocky run` sends. With [`ModelSqlForm::Authored`] the SQL stays
+/// authored, and E054 can miss a CTE that only inlining adds, but it never
+/// reports one the inlined statement would not: inlining keeps every authored
+/// CTE.
 ///
 /// `has_errors` is recomputed at the end. The callers read the flag, not the
 /// diagnostics, to decide whether the project compiled.
@@ -881,7 +888,7 @@ pub fn apply_model_target_gates(
     result: &mut compile::CompileResult,
     config: &rocky_config::RockyConfig,
     config_path: &Path,
-    _sql: ModelSqlForm,
+    sql: ModelSqlForm,
 ) {
     let targets = ModelTargets::resolve(config, config_path);
     apply_adapter_gates(result, &targets);
@@ -895,6 +902,12 @@ pub fn apply_model_target_gates(
             config_dir: config_path.parent(),
         },
     );
+    if sql == ModelSqlForm::Inlined {
+        // The E038 diagnostics this returns were already reported by the
+        // compile, which ran the same checks.
+        let _already_reported =
+            rocky_compiler::ephemeral::apply_ephemerals(&mut result.project, true);
+    }
     apply_inlined_sql_gates(result, &targets);
     result.has_errors |= result.diagnostics.iter().any(Diagnostic::is_error);
 }
