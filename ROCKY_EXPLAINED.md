@@ -96,11 +96,13 @@ Full pages: [shadow mode](https://rocky-data.dev/concepts/shadow-mode/), [previe
 
 | How the server starts | What the UI may do |
 |---|---|
-| Loopback bind, no `--token`, `--allowed-host` or `--allowed-origin` | Operator mode: run, plan, approve and apply as the user who started the server. |
-| `--read-only`, `--allowed-host` or `--allowed-origin` | View only. |
-| Any other bind | Needs `--token --read-only`. |
+| Loopback bind, no `--token`, `--allowed-host` or `--allowed-origin` | Operator mode: run, plan and apply as the user who started the server. It cannot approve. |
+| Loopback bind with `--token-file` | Each person signs in with their own token. A `full` token of class `human` can also approve. |
+| `--token-file`, `--allowed-host <proxy>` and `--tls-terminated`, on any bind | Each person signs in through the TLS proxy with their own token. A `full` token can write, and approve if its class is `human`. |
+| `--read-only`, or `--allowed-host` / `--allowed-origin` without `--tls-terminated` | View only. |
+| Any other bind | Needs `--token --read-only`, or `--token-file` with read-only entries. |
 
-**Operator mode on loopback can approve and apply.** An SSH tunnel or `kubectl port-forward` looks local. Use `--read-only` whenever someone else can reach your port.
+**Operator mode on loopback can apply.** An approval needs a person's named token, or a terminal. An SSH tunnel or `kubectl port-forward` looks local. Use `--read-only` whenever someone else can reach your port.
 
 The VS Code extension runs a language server over stdio (`rocky-lsp`, or `rocky lsp`). It gives diagnostics, hover types, go to definition, rename and completion.
 

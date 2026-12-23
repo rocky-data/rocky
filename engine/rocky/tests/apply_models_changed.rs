@@ -31,7 +31,8 @@ fn rocky(dir: &Path) -> Command {
         .env_remove("ROCKY_PRINCIPAL")
         .env_remove("ROCKY_SESSION_SOURCE")
         .env_remove("ROCKY_SERVE_TOKEN")
-        .env_remove("ROCKY_SERVE_TOKEN_SCOPE");
+        .env_remove("ROCKY_SERVE_TOKEN_SCOPE")
+        .env_remove("ROCKY_SERVE_TOKEN_FILE");
     command
 }
 

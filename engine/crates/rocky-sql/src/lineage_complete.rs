@@ -147,6 +147,17 @@ impl Visitor for CompletenessVisitor {
     }
 }
 
+/// The reads [`containment_read_set`] lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainmentReads {
+    /// Reads that are a table on every warehouse the model runs on.
+    pub tables: Vec<String>,
+    /// One-part reads that are a table on some warehouses or settings and a
+    /// `WITH` name on others (#2696). Whoever orders by them should treat
+    /// them as a weaker guess than a bare read.
+    pub unsure: Vec<String>,
+}
+
 /// Every table `sql` reads, for failure containment only, or `None` when the
 /// read set cannot be listed (#2737).
 ///
@@ -160,12 +171,13 @@ impl Visitor for CompletenessVisitor {
 ///
 /// A one-part name that reads a `WITH` name in scope, on every warehouse
 /// `dialect` stands for ([`ParseDialect::with_names`], #2696), is a reference
-/// to that CTE, not a read. The scope follows SQL: a CTE body sees the CTEs
+/// to that CTE, not a read, even when which `WITH` name is not known. The
+/// scope follows SQL: a CTE body sees the CTEs
 /// declared before it; the query body, its sub-queries and its derived tables
 /// see every CTE of the clause. A name that is the CTE on some warehouses and
-/// a table on others stays a read. Any doubt keeps the read: an extra read
-/// can only withhold a model, a missing one could let it build on stale
-/// output.
+/// a table on others stays a read, listed in [`ContainmentReads::unsure`].
+/// Any doubt keeps the read: an extra read can only withhold a model, a
+/// missing one could let it build on stale output.
 ///
 /// `None` (fail closed) when:
 ///
@@ -182,7 +194,7 @@ impl Visitor for CompletenessVisitor {
 ///   listed;
 /// - any query body is `TABLE t` or a DML form.
 #[must_use]
-pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<String>> {
+pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<ContainmentReads> {
     let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return None;
     };
@@ -192,7 +204,7 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<Stri
     let mut visitor = ReadSetVisitor {
         rules: dialect.with_names,
         frames: Vec::new(),
-        reads: Vec::new(),
+        reads: ContainmentReads::default(),
         unlistable: false,
     };
     let _: ControlFlow<()> = statement.visit(&mut visitor);
@@ -200,8 +212,10 @@ pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<Vec<Stri
         return None;
     }
     let mut reads = visitor.reads;
-    reads.sort();
-    reads.dedup();
+    for list in [&mut reads.tables, &mut reads.unsure] {
+        list.sort();
+        list.dedup();
+    }
     Some(reads)
 }
 
@@ -218,7 +232,7 @@ struct ReadSetVisitor {
     /// How the warehouses compare a read with a `WITH` name.
     rules: NameRules,
     frames: Vec<ReadSetFrame>,
-    reads: Vec<String>,
+    reads: ContainmentReads,
     unlistable: bool,
 }
 
@@ -303,14 +317,17 @@ impl Visitor for ReadSetVisitor {
                     }
                     parts.push(ident);
                 }
-                let cte_reference = match parts.as_slice() {
-                    [_] => self.frames.last().is_some_and(|frame| {
-                        matches!(frame.scope.get(&name.to_string()), WithRead::Cte(_))
-                    }),
-                    _ => false,
+                let written = name.to_string();
+                let read = match (parts.as_slice(), self.frames.last()) {
+                    ([_], Some(frame)) => match frame.scope.get(&written) {
+                        WithRead::Cte(_) | WithRead::SomeCte => None,
+                        WithRead::NotACte => Some(&mut self.reads.tables),
+                        WithRead::Unsure => Some(&mut self.reads.unsure),
+                    },
+                    _ => Some(&mut self.reads.tables),
                 };
-                if !cte_reference {
-                    self.reads.push(name.to_string().to_lowercase());
+                if let Some(list) = read {
+                    list.push(written.to_lowercase());
                 }
                 ControlFlow::Continue(())
             }
@@ -493,7 +510,14 @@ mod tests {
     }
 
     fn reads(sql: &str) -> Option<Vec<String>> {
-        containment_read_set(sql, ParseDialect::UNTARGETED)
+        containment_read_set(sql, ParseDialect::UNTARGETED).map(all)
+    }
+
+    /// Sure and unsure reads together.
+    fn all(reads: ContainmentReads) -> Vec<String> {
+        let mut all = [reads.tables, reads.unsure].concat();
+        all.sort();
+        all
     }
 
     fn list(names: &[&str]) -> Option<Vec<String>> {
@@ -649,6 +673,7 @@ mod tests {
                     ..ParseDialect::UNTARGETED
                 },
             )
+            .map(all)
         };
         let snowflake = NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper);
         let clickhouse = NameRules::only(NameRule::AsSpelled);
@@ -697,6 +722,34 @@ mod tests {
                 "WITH orders AS (SELECT 1 AS id) SELECT id FROM ORDERS"
             ),
             list(&["orders"])
+        );
+    }
+
+    /// #3038: a read that may be a `WITH` name is listed apart from the sure
+    /// reads, and one that is a `WITH` name under every rule is not listed.
+    #[test]
+    fn a_read_that_may_be_a_with_name_is_listed_as_unsure() {
+        use crate::with_names::{NameRule, NameRules};
+        let snowflake = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let split = |sql: &str| containment_read_set(sql, snowflake).unwrap();
+        assert_eq!(
+            split("WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders JOIN raw.y ON true"),
+            ContainmentReads {
+                tables: vec!["raw.y".to_string()],
+                unsure: vec!["orders".to_string()],
+            }
+        );
+        // The outer `orders` matches under every rule, so the inner read is
+        // one `WITH` name or the other.
+        assert_eq!(
+            split(
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \
+                 (WITH \"Orders\" AS (SELECT 2 AS id) SELECT id FROM orders) AS d"
+            ),
+            ContainmentReads::default()
         );
     }
 }

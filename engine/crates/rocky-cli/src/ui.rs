@@ -23,6 +23,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
+use rocky_server::auth::ServeAuth;
 use rocky_server::state::ServerState;
 use rocky_server::ui::{UI_SECURITY_HEADERS, UiAssetSource, UiFile};
 use rocky_server::ui_session;
@@ -103,13 +104,27 @@ fn login_param(encoded: &[u8]) -> Option<String> {
 }
 
 /// `GET /login?t=<token>` — the link `rocky serve --ui` prints.
+///
+/// With a token file this only shows the sign-in form: a personal secret in a
+/// URL would land in proxy logs and browser history, so `t` is never read.
 async fn login_link(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    if state.ui.is_none() {
+        return ui_disabled();
+    }
     let presented = query.and_then(|q| login_param(q.as_bytes()));
-    login_response(&state, &headers, presented.as_deref())
+    match &state.auth {
+        ServeAuth::Named(_) if presented.is_some() => {
+            login_page(StatusCode::UNAUTHORIZED, LOGIN_LINK_REFUSED_PAGE)
+        }
+        ServeAuth::Named(_) => login_page(StatusCode::OK, LOGIN_PAGE),
+        ServeAuth::Open | ServeAuth::Shared(_) => {
+            login_response(&state, &headers, presented.as_deref()).await
+        }
+    }
 }
 
 /// `POST /login` — the token field on the failure page, form field `t`.
@@ -130,7 +145,10 @@ async fn login_form(
     let origin_ok = headers
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
-        .is_some_and(|o| ui_session::write_origin_allowed(o, host, &state.allowed_origins));
+        .is_some_and(|o| match &state.host_guard {
+            Some(guard) => guard.write_origin_allowed(o, host, &state.allowed_origins),
+            None => ui_session::write_origin_allowed(o, host, &state.allowed_origins),
+        });
     if !origin_ok {
         let body = serde_json::json!({
             "code": "origin_not_allowed",
@@ -140,47 +158,69 @@ async fn login_form(
         return no_store((StatusCode::FORBIDDEN, Json(body)).into_response());
     }
     let presented = login_param(&body);
-    login_response(&state, &headers, presented.as_deref())
+    login_response(&state, &headers, presented.as_deref()).await
 }
 
-/// Check `presented` against the configured token: `303 /ui/` with the
-/// session cookie, or the `401` page. Both carry `Cache-Control: no-store`
-/// and `Referrer-Policy: no-referrer`, so the token in the URL is neither
-/// cached nor sent on as a referrer.
-fn login_response(state: &ServerState, headers: &HeaderMap, presented: Option<&str>) -> Response {
+/// Check `presented` against the configured token or the token file: `303
+/// /ui/` with the session cookie, or the `401` page. Both carry
+/// `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, so the token
+/// in the URL is neither cached nor sent on as a referrer.
+async fn login_response(
+    state: &ServerState,
+    headers: &HeaderMap,
+    presented: Option<&str>,
+) -> Response {
     if state.ui.is_none() {
         return ui_disabled();
     }
-    let token = state.auth.as_ref();
-    let matched = match (token, presented) {
-        (Some(token), Some(presented)) => ui_session::login_token_matches(token, presented),
-        (Some(_), None) | (None, _) => false,
-    };
-    let (Some(token), true) = (token, matched) else {
-        let mut response = (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            )],
-            LOGIN_FAILED_PAGE,
-        )
-            .into_response();
-        apply_security_headers(response.headers_mut());
-        return no_store(response);
-    };
     // `Secure` when a TLS proxy in front says the browser used https. A
     // spoofed header can only make the browser withhold the cookie over
     // plain http (a failed login), never send it anywhere new.
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
-    let cookie = ui_session::set_cookie_header(&state.ui_session_key, token, secure);
+    // With `--tls-terminated` it is always set: a proxy may omit the header.
+    let secure = state
+        .host_guard
+        .as_ref()
+        .is_some_and(|guard| guard.tls_terminated)
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    let key = &state.ui_session_key;
+    let (cookie, refused_page) = match (&state.auth, presented) {
+        (ServeAuth::Shared(token), Some(presented)) => (
+            ui_session::login_token_matches(token, presented)
+                .then(|| ui_session::set_cookie_header(key, token, secure)),
+            LOGIN_FAILED_PAGE,
+        ),
+        // A pasted secret often carries a space or a newline.
+        (ServeAuth::Named(file), Some(presented)) => (
+            file.sign_in(key, presented.trim(), secure).await,
+            NAMED_LOGIN_FAILED_PAGE,
+        ),
+        (ServeAuth::Named(_), None) => (None, NAMED_LOGIN_FAILED_PAGE),
+        (ServeAuth::Shared(_), None) | (ServeAuth::Open, _) => (None, LOGIN_FAILED_PAGE),
+    };
+    let Some(cookie) = cookie else {
+        return login_page(StatusCode::UNAUTHORIZED, refused_page);
+    };
     let mut response = Redirect::to("/ui/").into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    apply_security_headers(response.headers_mut());
+    no_store(response)
+}
+
+fn login_page(status: StatusCode, page: &'static str) -> Response {
+    let mut response = (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        page,
+    )
+        .into_response();
     apply_security_headers(response.headers_mut());
     no_store(response)
 }
@@ -195,17 +235,23 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-/// The page a wrong or stale login link gets. It echoes nothing from the
-/// request. No inline script, so the UI's content security policy holds.
-const LOGIN_FAILED_PAGE: &str = "<!doctype html>
+/// A sign-in page with its own heading and text. The pages echo nothing from
+/// the request. No inline script, so the UI's content security policy holds.
+macro_rules! sign_in_page {
+    ($heading:literal, $text:literal) => {
+        concat!(
+            "<!doctype html>
 <html lang=\"en\">
 <head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
 <title>Rocky UI sign-in</title></head>
 <body>
 <main>
-<h1>This link is stale or wrong</h1>
-<p>Each start of <code>rocky serve --ui</code> makes a new token. Open the newest
-<code>Rocky UI:</code> link from the console, or paste its token here.</p>
+<h1>",
+            $heading,
+            "</h1>
+<p>",
+            $text,
+            "</p>
 <form method=\"post\" action=\"/login\">
 <label for=\"t\">Token</label>
 <input id=\"t\" name=\"t\" type=\"password\" autocomplete=\"off\" required>
@@ -214,7 +260,37 @@ const LOGIN_FAILED_PAGE: &str = "<!doctype html>
 </main>
 </body>
 </html>
-";
+"
+        )
+    };
+}
+
+/// A wrong or stale login link.
+const LOGIN_FAILED_PAGE: &str = sign_in_page!(
+    "This link is stale or wrong",
+    "Each start of <code>rocky serve --ui</code> makes a new token. Open the newest
+<code>Rocky UI:</code> link from the console, or paste its token here."
+);
+
+/// The address a server with a token file prints.
+const LOGIN_PAGE: &str = sign_in_page!(
+    "Sign in",
+    "Paste your own Rocky token. It starts with <code>rocky_</code>."
+);
+
+/// A login link that carries a token, on a server with a token file.
+const LOGIN_LINK_REFUSED_PAGE: &str = sign_in_page!(
+    "This server takes no token in a link",
+    "Paste your own Rocky token here. If the link held your token, ask the server's operator to
+replace it: a link is kept in logs and browser history."
+);
+
+/// A refused sign-in on a server with a token file.
+const NAMED_LOGIN_FAILED_PAGE: &str = sign_in_page!(
+    "That token was not accepted",
+    "It is wrong, expired or revoked. If you are sure of it, ask the server's operator to check the
+server log."
+);
 
 async fn redirect_to_ui() -> Redirect {
     Redirect::permanent("/ui/")

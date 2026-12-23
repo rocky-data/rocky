@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Release and install this version before the engine that writes named callers.** That engine's audit output can hold `principal_id_source: "serve_token"`. Rocky SDK 0.36.0 rejects the value.
+
+### Added
+
+- The generated audit models gain `principal_token_id`, and `principal_id_source` accepts `serve_token`. A run in the generated history model gains `actor`.
+- `ReviewStatusOutput` and a product's approval gain `approved_by` (`id`, `source`, `verified`): the person the approval record names. `ProductApproveOutput` gains it too, and the generated `/meta` model gains `can_approve`.
+
+### Changed
+
+- The generated `JobStatus` and `JobListOutput` models lose `principal` and gain `from_scheduler`, `True` for a job the server's scheduler started (#3119). Use `actor` for the person who submitted a job.
+
 ## [0.36.0] — 2026-12-11
 
 For engine 1.98.0.

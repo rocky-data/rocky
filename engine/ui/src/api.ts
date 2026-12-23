@@ -54,12 +54,10 @@ export interface ApiClientOptions {
 }
 
 /**
- * Headers the page never sends, whatever a caller passes. `X-Rocky-Principal`
- * is an advisory audit label anyone can set; the browser must not claim a
- * principal it cannot prove. `Authorization` would mix a bearer secret into
- * a cookie session.
+ * Headers the page never sends, whatever a caller passes. `Authorization`
+ * would mix a bearer secret into a cookie session.
  */
-const NEVER_SENT = ["x-rocky-principal", "authorization"];
+const NEVER_SENT = ["authorization"];
 
 function requestHeaders(extra: Record<string, string> | undefined): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/json", "X-Rocky-UI": "1" };

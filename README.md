@@ -87,7 +87,7 @@ Next: the [playground guide](https://rocky-data.dev/guides/playground/), then [c
 rocky serve --ui --read-only
 ```
 
-Open the address it prints. You see your models and their lineage, recent runs, and changes that wait for approval. Without `--read-only`, the page on your own machine can also run, approve and apply. See the [browser UI guide](https://rocky-data.dev/guides/browser-ui/).
+Open the address it prints. You see your models and their lineage, recent runs, and changes that wait for approval. Without `--read-only`, the page on your own machine can also run and apply changes. To approve there, sign in with your own [named token](https://rocky-data.dev/guides/embedding/#named-tokens). See the [browser UI guide](https://rocky-data.dev/guides/browser-ui/).
 
 <p align="center">
   <img src="docs/public/demo-ui-tour.gif" alt="A tour of the Rocky browser UI: the project and its lineage, changes that wait for approval, a model's trace, and a data product" width="900" />

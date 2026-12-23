@@ -1879,9 +1879,10 @@ pub(crate) fn resolve_ledger_seam_regate(
             Some(policy),
             touched,
             empty_touched,
-            models_dir,
+            Some(models_dir),
             models_glob,
             target_dialects,
+            &Default::default(),
         )
     });
     ResolvedRegate { resolved }
@@ -2793,6 +2794,7 @@ auto_create_schemas = true
     fn record_run_models(store: &StateStore, run_id: &str, models: &[&str]) {
         let now = Utc::now();
         let exec = |model: &str| ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: model.to_string(),
@@ -2824,6 +2826,7 @@ auto_create_schemas = true
         };
         store
             .record_run(&RunRecord {
+                actor: None,
                 model_decisions: Vec::new(),
                 run_id: run_id.to_string(),
                 started_at: now,

@@ -1,0 +1,67 @@
+
+== 0  Provenance
+2026-12-22T03:36:46Z
+v4.3.3+gcd79a89
+Client Version: v1.37.4
+image: rocky:token-file
+commit: 38dff8268
+
+== 1  Render
+  PASS  --token-file is passed  (1)
+  PASS  no subPath  (0)
+  PASS  no ROCKY_SERVE_TOKEN  (0)
+  PASS  no --token-scope  (0)
+  PASS  extraEnv ROCKY_SERVE_TOKEN is refused
+  PASS  extraEnv ROCKY_SERVE_TOKEN_SCOPE is refused
+  PASS  resident without a webhook secret, UI off
+
+== 2  Install
+Waiting for deployment "rocky-tok" rollout to finish: 0 out of 1 new replicas have been updated...
+Waiting for deployment "rocky-tok" rollout to finish: 0 of 1 updated replicas are available...
+deployment "rocky-tok" successfully rolled out
+  PASS  the pod starts with the token file  (0)
+
+== 3  Owner and mode of the mount
+drwxr-xr-x    1 0        0             4096 Dec 22 03:36 /
+drwxr-xr-x    1 0        0             4096 Dec 22 03:36 /etc
+drwxr-xr-x    3 0        0             4096 Dec 22 03:36 /etc/rocky
+drwxrwsrwt    3 0        65532          100 Dec 22 03:36 /etc/rocky/tokens
+/etc/rocky/tokens:
+total 4
+drwxrwsrwt    3 0        65532          100 Dec 22 03:36 .
+drwxr-xr-x    3 0        0             4096 Dec 22 03:36 ..
+drwxr-sr-x    2 0        65532           60 Dec 22 03:36 ..2026_12_22_03_36_58.2850558653
+lrwxrwxrwx    1 0        65532           32 Dec 22 03:36 ..data -> ..2026_12_22_03_36_58.2850558653
+lrwxrwxrwx    1 0        65532           18 Dec 22 03:36 tokens.toml -> ..data/tokens.toml
+
+/etc/rocky/tokens/..2026_12_22_03_36_58.2850558653:
+total 4
+drwxr-sr-x    2 0        65532           60 Dec 22 03:36 .
+drwxrwsrwt    3 0        65532          100 Dec 22 03:36 ..
+-r--r-----    1 0        65532          207 Dec 22 03:36 tokens.toml
+
+== 4  The server reads it
+  PASS  the named token reads the API  (200)
+  PASS  a token that is not in the file  (401)
+  PASS  no token  (401)
+  PASS  a read-only entry cannot write  (403)
+
+== 5  A revocation reaches the running pod
+  PASS  the revoked token is refused  (401)
+  after 76s
+  PASS  the same pod  (aa4a4ec9-d724-4504-871d-9ed4ccdc6d60)
+  PASS  without a restart  (0)
+
+== 5b  A full entry added while the pod runs
+  PASS  the token works again  (200)
+  PASS  every named token is refused  (401)
+  PASS  the log names the scope  (yes)
+  PASS  the pod stays Ready  (True)
+  PASS  without a restart  (0)
+
+== 6  Control: a group-writable mount is refused
+    /etc/rocky/tokens/..2026_12_22_03_38_40.829625671/tokens.toml can be changed by other local users. It must belong to the user running the server (or root) and must not be writable by group or others (`chmod go-w`)
+  PASS  the server refuses mode 0660  (yes)
+
+== Result
+21 passed, 0 failed

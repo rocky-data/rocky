@@ -1228,6 +1228,32 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   and starts a fresh local store). A v35 binary keeps the `v35/` remote key
 ///   and never sees a breach a v36 pod recorded.
 ///
+/// - **v37** — [`PrincipalIdSource::ServeToken`](crate::config::PrincipalIdSource)
+///   (#2718): a job that a named `rocky serve` token started records its
+///   holder, as `principal_ref` on a decision row and as `actor` on
+///   [`RunRecord`] and [`crate::fulfill::ProductApprovalRecord`]. Not a table
+///   change; no blob walk. A v36 row reads back with each new field `None`,
+///   guarded by `test_v36_rows_read_back_with_no_actor`.
+///
+///   **Why it is a bump and not a rider.** A v36 binary does not know the
+///   source, so it reads the whole `principal_ref` as "unrecorded": an approval
+///   that names a person would show as an approval by nobody. No gate reads the
+///   name.
+///
+///   **On upgrade.** A v36 store opened read-write is stamped v37 in place and
+///   every record is kept. Remote state carries forward from the `v36/` key
+///   ([`crate::state_sync`]); the first upload creates the `v37/` key and the
+///   `v36/` key is never written.
+///
+///   **During a rolling upgrade.** A v36 pod keeps reading and writing the
+///   `v36/` key. After the first v37 upload, a row a v36 pod records there (a
+///   freeze, for example) is invisible to the v37 pods until that pod
+///   upgrades.
+///
+///   **On rollback.** The version check runs at OPEN, so a v36 binary refuses
+///   a v37 store (or, under `on_schema_mismatch = "recreate"`, moves it aside
+///   and starts a fresh local store).
+///
 /// # Fields added without a bump
 ///
 /// A serde-additive field needs no bump when an older binary that ignores it
@@ -1320,7 +1346,16 @@ const SNAPSHOT_MEMORY_WARN_BYTES: u64 = 128 * 1024 * 1024;
 ///   if the adapter now has a marker, because there is no baseline to
 ///   compare. Guarded by
 ///   `test_pre_change_marker_upstream_sig_forward_deserializes_to_none`.
-const CURRENT_SCHEMA_VERSION: u32 = 36;
+///
+/// - **[`ModelExecution::failure`]** (#3214, at v37). Why a failed execution
+///   failed. No gate or write decision reads it, so a binary that ignores it
+///   acts the same. It is omitted when `None`, so a row without it is
+///   byte-identical to an older row. A row from an older binary reads back
+///   `None`, which means "not recorded". It is read leniently.
+///   **A change that makes a gate read it MUST bump.** Guarded by
+///   `test_pre_failure_model_execution_forward_deserializes_to_none` and
+///   `test_an_unreadable_failure_reads_as_none`.
+const CURRENT_SCHEMA_VERSION: u32 = 37;
 
 /// Errors from the embedded redb state store.
 #[derive(Error)]
@@ -1753,6 +1788,22 @@ pub fn force_schema_version(path: &Path, version: &str) {
     }
     txn.commit().expect("commit schema-version stamp");
     // `store` drops here, releasing the advisory lock.
+}
+
+/// Make every later watermark read and write on `store` fail, for tests of
+/// the failure arms: the table is recreated with other key and value types.
+///
+/// # Panics
+///
+/// Panics if the table cannot be replaced.
+#[cfg(any(test, feature = "test-support"))]
+pub fn force_watermark_write_failure(store: &StateStore) {
+    let txn = store.db.begin_write().expect("begin sabotage txn");
+    txn.delete_table(WATERMARKS)
+        .expect("delete watermarks table");
+    txn.open_table(TableDefinition::<u64, u64>::new("watermarks"))
+        .expect("recreate watermarks table");
+    txn.commit().expect("commit sabotage txn");
 }
 
 /// Seed a legacy or invalid progress header for recovery tests.
@@ -2746,7 +2797,20 @@ impl StateStore {
         entries: &[(&str, &WatermarkState)],
         run_ids: &[&str],
     ) -> Result<usize, StateError> {
-        if entries.is_empty() && run_ids.is_empty() {
+        self.batch_set_watermarks_and_settle_runs(entries, run_ids, &[])
+    }
+
+    /// [`StateStore::batch_set_watermarks_and_confirm_runs`], and also drops
+    /// settled tables from the recovery plan of runs that stay unconfirmed
+    /// (#3185). Each `settled` pair is a run id and the state keys of targets
+    /// that need no recovery any more.
+    pub fn batch_set_watermarks_and_settle_runs(
+        &self,
+        entries: &[(&str, &WatermarkState)],
+        run_ids: &[&str],
+        settled: &[(&str, &[&str])],
+    ) -> Result<usize, StateError> {
+        if entries.is_empty() && run_ids.is_empty() && settled.is_empty() {
             return Ok(0);
         }
         let txn = self.db.begin_write()?;
@@ -2769,6 +2833,21 @@ impl StateStore {
                     }
                 };
                 progress.watermarks_confirmed = true;
+                let bytes = serde_json::to_vec(&progress)?;
+                table.insert(*run_id, bytes.as_slice())?;
+            }
+            for (run_id, targets) in settled {
+                let mut progress: RunProgress = match table.get(*run_id)? {
+                    Some(value) => serde_json::from_slice(value.value())?,
+                    None => {
+                        return Err(StateError::MissingRunProgress {
+                            run_id: (*run_id).to_string(),
+                        });
+                    }
+                };
+                if let Some(tables) = progress.watermark_recovery_tables.as_mut() {
+                    tables.retain(|t| !targets.contains(&t.target.state_key().as_str()));
+                }
                 let bytes = serde_json::to_vec(&progress)?;
                 table.insert(*run_id, bytes.as_slice())?;
             }
@@ -3613,6 +3692,66 @@ pub struct ModelExecution {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from_run_id: Option<String>,
+
+    // --- Failure reason (no schema bump) -----------------------------------
+    /// Why this execution failed. See [`FailureRecord`].
+    ///
+    /// `None` for a successful execution, and for a failed one written before
+    /// this field ("not recorded", never "no reason"). Added without a schema
+    /// bump, like [`Self::due_at`]. Omitted when `None`, so the
+    /// `ledger_record_serialization_pinned` golden stays byte-identical. Read
+    /// leniently: a value this binary cannot parse reads as `None` instead of
+    /// failing the whole run-history read. State-internal: not part of any
+    /// `*Output` JSON schema.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_failure_lenient"
+    )]
+    pub failure: Option<FailureRecord>,
+}
+
+/// Why one model execution failed.
+///
+/// The label fields are plain strings, so a label a later binary adds still
+/// reads here.
+///
+/// `error` is untrusted text: a warehouse or a user's SQL chose most of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailureRecord {
+    /// What failed the model: `"error"` (it did not compile, did not run, or
+    /// was withheld), `"volume"` (its table was written, and a product volume
+    /// range failed it) or `"test"` (its table was written, and an enforced
+    /// test failed it).
+    pub cause: String,
+    /// The `failure_kind` label of the run's JSON `errors[]` entry, such as
+    /// `"query-rejected"`. `"unknown"` when the error could not be classified.
+    /// `None` for a `"volume"` or `"test"` cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    /// The [`FailureClass`](crate::failure_class::FailureClass) label of the
+    /// last attempt. `None` when the retry layer did not classify the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    /// The error text. Resolved `${VAR}` values are replaced by `${NAME}`
+    /// before the text is stored, and a long text keeps its start and its end.
+    pub error: String,
+    /// The recipe hash of the model that failed, when it compiled and its
+    /// build was attempted or refused. It is kept here, not on
+    /// [`ModelExecution::recipe_hash`], because nothing was built from it.
+    /// `None` for a `"volume"` or `"test"` cause: the execution has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_hash: Option<String>,
+}
+
+/// Lenient reader for [`ModelExecution::failure`]: any value that does not
+/// parse as a [`FailureRecord`] reads as `None` ("not recorded").
+fn deserialize_failure_lenient<'de, D>(deserializer: D) -> Result<Option<FailureRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl ModelExecution {
@@ -4114,6 +4253,16 @@ pub struct RunRecord {
     /// deferred follow-up.
     #[serde(default)]
     pub triggering_identity: Option<String>,
+
+    /// The person whose named token started this run through `rocky serve
+    /// --token-file` (schema v37). `None` for any other run. Display only: no
+    /// gate reads it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_principal_ref_lenient"
+    )]
+    pub actor: Option<crate::config::PrincipalRef>,
 
     /// Where the `rocky` invocation originated (CLI / Dagster / LSP /
     /// HTTP). See [`SessionSource`] for the derivation rules. Defaults
@@ -4720,8 +4869,9 @@ pub struct TableProgress {
     /// The source `MAX(timestamp_column)` an incremental copy held back
     /// (#2376): the copy took only rows below it, plus NULL-timestamp rows.
     /// A resume that skips this table runs its `row_count` check against
-    /// the same cutoff. `None` means the copy had no cutoff, which is also
-    /// how a row written before this field existed reads.
+    /// the same cutoff. `None` means the copy had no cutoff, or the target
+    /// already held the newest batch (#3205). A row written before this field
+    /// existed reads the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_max: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -5003,6 +5153,38 @@ fn recovery_endpoint_matches(
     old == new
 }
 
+/// Whether `key`, a state key recorded under `recorded`, is listed for
+/// `current`. A key with no catalog (a leading `.`) also survives adding or
+/// removing the adapter `database`.
+fn recorded_key_matches_endpoint(
+    recorded: &crate::config::EndpointIdentity,
+    current: &crate::config::EndpointIdentity,
+    key: &str,
+) -> bool {
+    recovery_endpoint_matches(recorded, current, !key.starts_with('.'))
+        || differs_only_by_database_pin(recorded, current)
+}
+
+/// Two Snowflake endpoints that differ only in the adapter `database`, with at
+/// least one side naming none. A blank value names none.
+///
+/// Adding or removing the adapter `database` must not hide an unconfirmed
+/// append plan (#3159). The caller cannot know whether the session default
+/// named the same database, so for a target with no catalog it must check the
+/// target, and not take its `MAX` as a watermark.
+fn differs_only_by_database_pin(
+    recorded: &crate::config::EndpointIdentity,
+    current: &crate::config::EndpointIdentity,
+) -> bool {
+    let pinned = |endpoint: &crate::config::EndpointIdentity| {
+        endpoint
+            .locators
+            .get("database")
+            .is_some_and(|database| !database.trim().is_empty())
+    };
+    !(pinned(recorded) && pinned(current)) && recovery_endpoint_matches(recorded, current, true)
+}
+
 fn watermarks_unconfirmed(confirmed: &bool) -> bool {
     !confirmed
 }
@@ -5098,10 +5280,20 @@ pub struct PersistedJob {
     /// When the job reached a terminal state (RFC 3339), if it has.
     #[serde(default)]
     pub finished_at: Option<String>,
-    /// Advisory, spoofable `X-Rocky-Principal` recorded for audit (never an
-    /// authorization input under the single-shared-secret auth ceiling).
-    #[serde(default)]
-    pub principal: Option<String>,
+    /// The resident scheduler started the job (a scheduled run or a webhook).
+    /// Set by the server only, never from a request. Older records carried a
+    /// caller-chosen `principal` instead. It is ignored, because a caller could
+    /// write `scheduler` there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_scheduler: bool,
+    /// The person whose named token submitted the job (`--token-file`). The
+    /// server checked it. Absent for a shared
+    /// token, an open server and the scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<PersistedJobActor>,
+    /// The first person whose named token stopped the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_by: Option<PersistedJobActor>,
     /// Failure detail when `state == "failed"`.
     #[serde(default)]
     pub error: Option<String>,
@@ -5151,6 +5343,15 @@ pub struct PersistedJob {
     /// nothing enforces.
     #[serde(default)]
     pub redaction_version: Option<u32>,
+}
+
+/// Who a checked named token said the caller was.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PersistedJobActor {
+    /// The person, from the token file's `name`.
+    pub name: String,
+    /// Which of the person's tokens was used.
+    pub token_id: String,
 }
 
 /// The redaction rule applied to a job record written by this binary.
@@ -6444,6 +6645,9 @@ impl StateStore {
 
     /// Physical targets recorded for a named pipeline. A resumed run records
     /// only the tables it still has to copy, so collect all its checkpoints.
+    ///
+    /// Setting or removing the Snowflake adapter `database` keeps a target
+    /// with no catalog listed, so the caller can refuse it by name (#3170).
     pub fn recorded_pipeline_targets(
         &self,
         pipeline: &str,
@@ -6472,11 +6676,7 @@ impl StateStore {
             }
             if let Some(plan) = progress.planned_tables {
                 targets.extend(plan.into_iter().filter(|key| {
-                    recovery_endpoint_matches(
-                        &recorded_target.endpoint,
-                        endpoint,
-                        !key.starts_with('.'),
-                    )
+                    recorded_key_matches_endpoint(&recorded_target.endpoint, endpoint, key)
                 }));
             } else {
                 let recorded_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
@@ -6490,11 +6690,7 @@ impl StateStore {
                         .into_iter()
                         .map(|entry| entry.table_key)
                         .filter(|key| {
-                            recovery_endpoint_matches(
-                                &recorded_target.endpoint,
-                                endpoint,
-                                !key.starts_with('.'),
-                            )
+                            recorded_key_matches_endpoint(&recorded_target.endpoint, endpoint, key)
                         }),
                 );
             }
@@ -6639,6 +6835,9 @@ impl StateStore {
     /// The caller uses the saved descriptors to reconcile those targets before
     /// another copy.
     ///
+    /// A Snowflake run recorded with the adapter `database` set, or unset, is
+    /// returned after that setting is added or removed (#3159).
+    ///
     /// Headers without recovery descriptors (written before descriptors
     /// existed) are never returned: they carry no source or timestamp
     /// contract to reconcile against, so recovery ignores them.
@@ -6647,13 +6846,50 @@ impl StateStore {
         scope: &ResumeScope,
         targets: &std::collections::HashSet<String>,
     ) -> Result<Vec<RunProgress>, StateError> {
+        let mut result = self.list_unconfirmed_recovery_headers_on_endpoint(scope)?;
+        result.retain(|progress| {
+            progress
+                .scope
+                .as_ref()
+                .is_some_and(|recorded| recorded.pipeline == scope.pipeline)
+                || progress
+                    .watermark_recovery_tables
+                    .as_ref()
+                    .is_some_and(|tables| {
+                        !tables.is_empty()
+                            && tables
+                                .iter()
+                                .all(|table| targets.contains(&table.target.full_name()))
+                    })
+        });
+        let txn = self.db.begin_read()?;
+        let entries = txn.open_table(RUN_PROGRESS_ENTRIES)?;
+        for progress in &mut result {
+            let table_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
+            if !table_entries.is_empty() {
+                progress.tables = table_entries;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Headers of every unconfirmed run that some run on this scope's target
+    /// endpoint could list, under any pipeline name and whatever it plans.
+    ///
+    /// [`StateStore::list_unconfirmed_run_progress_for_recovery_scope`] is a
+    /// subset of this: it leaves out a run of another pipeline name that names
+    /// a target outside the plan. Such a run is still open, and a later run can
+    /// settle it (#3186). Table entries are not read.
+    pub fn list_unconfirmed_recovery_headers_on_endpoint(
+        &self,
+        scope: &ResumeScope,
+    ) -> Result<Vec<RunProgress>, StateError> {
         let txn = self.db.begin_read()?;
         let headers = txn.open_table(RUN_PROGRESS)?;
-        let entries = txn.open_table(RUN_PROGRESS_ENTRIES)?;
         let mut result = Vec::new();
         for entry in headers.iter()? {
             let (_, value) = entry?;
-            let mut progress: RunProgress = serde_json::from_slice(value.value())?;
+            let progress: RunProgress = serde_json::from_slice(value.value())?;
             let (Some(recorded), Some(tables)) = (
                 progress.scope.as_ref(),
                 progress.watermark_recovery_tables.as_ref(),
@@ -6661,12 +6897,14 @@ impl StateStore {
                 continue;
             };
             let same_endpoint = match (&recorded.target, &scope.target) {
-                (Some(recorded), Some(current)) => Some(recovery_endpoint_matches(
-                    &recorded.endpoint,
-                    &current.endpoint,
-                    !tables.is_empty()
-                        && tables.iter().all(|table| !table.target.catalog.is_empty()),
-                )),
+                (Some(recorded), Some(current)) => Some(
+                    recovery_endpoint_matches(
+                        &recorded.endpoint,
+                        &current.endpoint,
+                        !tables.is_empty()
+                            && tables.iter().all(|table| !table.target.catalog.is_empty()),
+                    ) || differs_only_by_database_pin(&recorded.endpoint, &current.endpoint),
+                ),
                 _ => None,
             };
             let relevant = if recorded.pipeline == scope.pipeline {
@@ -6674,17 +6912,9 @@ impl StateStore {
                 same_endpoint != Some(false)
             } else {
                 same_endpoint == Some(true)
-                    && !tables.is_empty()
-                    && tables
-                        .iter()
-                        .all(|table| targets.contains(&table.target.full_name()))
             };
             if progress.watermarks_confirmed || !relevant {
                 continue;
-            }
-            let table_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
-            if !table_entries.is_empty() {
-                progress.tables = table_entries;
             }
             result.push(progress);
         }
@@ -6876,11 +7106,14 @@ impl StateStore {
                     .iter()
                     .all(|table| !table.target.catalog.is_empty())
             });
+        // Setting or removing the adapter `database` must not hide owed checks
+        // either (#3170). Owed checks never refuse a run.
         if !recovery_endpoint_matches(
             &recorded_target.endpoint,
             &current_target.endpoint,
             explicit,
-        ) {
+        ) && !differs_only_by_database_pin(&recorded_target.endpoint, &current_target.endpoint)
+        {
             return Ok(None);
         }
         if let Some(listed) = &progress.owed_check_targets {
@@ -9173,6 +9406,17 @@ impl StateStore {
         Ok(results)
     }
 
+    /// Read the one policy decision stored under `key`
+    /// ([`policy_decision_key`]). `None` when this store has no such row.
+    pub fn policy_decision(&self, key: &str) -> Result<Option<PolicyDecisionRecord>, StateError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(POLICY_DECISIONS)?;
+        table
+            .get(key)?
+            .map(|value| serde_json::from_slice(value.value()).map_err(StateError::from))
+            .transpose()
+    }
+
     // -----------------------------------------------------------------------
     // Input-match index + provenance (auditable-reuse spine — dormant)
     // -----------------------------------------------------------------------
@@ -10181,11 +10425,12 @@ struct PolicyDecisionSeqProbe {
     seq: u64,
 }
 
-/// Lenient reader for [`PolicyDecisionRecord::principal_ref`]: any value that
+/// Lenient reader for a stored [`crate::config::PrincipalRef`], such as
+/// [`PolicyDecisionRecord::principal_ref`]: any value that
 /// does not parse as a [`crate::config::PrincipalRef`] reads as `None`. The id
 /// is a label no gate reads, so losing an unparseable one is safe; failing the
 /// row (and with it every ledger read) is not.
-fn deserialize_principal_ref_lenient<'de, D>(
+pub fn deserialize_principal_ref_lenient<'de, D>(
     deserializer: D,
 ) -> Result<Option<crate::config::PrincipalRef>, D::Error>
 where
@@ -12135,6 +12380,7 @@ pub fn run_with_output_versions(
 ) -> RunRecord {
     let now = chrono::Utc::now();
     RunRecord {
+        actor: None,
         model_decisions: Vec::new(),
         run_id: run_id.to_string(),
         started_at: now,
@@ -12143,6 +12389,7 @@ pub fn run_with_output_versions(
         models_executed: models
             .iter()
             .map(|(model, version)| ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: (*model).to_string(),
@@ -12879,7 +13126,9 @@ mod tests {
             submitted_at: at.to_string(),
             started_at: None,
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: Some(serde_json::json!({ "big": "x".repeat(64) })),
             redaction_version: Some(CURRENT_REDACTION_VERSION),
@@ -13603,6 +13852,7 @@ mod tests {
     /// field doesn't churn every existing test in this file.
     fn minimal_run_record(run_id: &str, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
@@ -14222,6 +14472,7 @@ mod tests {
     fn model_history_matching_filters_runs_before_the_cap() {
         let (store, _dir) = temp_store();
         let exec = |run: &str| ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             sql_hash: run.to_string(),
             ..model_execution("m")
@@ -14301,6 +14552,7 @@ mod tests {
         };
         let (store, _dir) = temp_store();
         let approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:revenue_daily".to_string(),
             spec_digest: "sha256:aa".to_string(),
             approver: "hugo".to_string(),
@@ -14380,6 +14632,7 @@ mod tests {
         };
         let (store, _dir) = temp_store();
         let approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:revenue_daily".to_string(),
             spec_digest: "sha256:aa".to_string(),
             approver: "hugo".to_string(),
@@ -14446,6 +14699,7 @@ mod tests {
         let (store, _dir) = temp_store();
         for name in ["revenue", "revenue2"] {
             let approval = ProductApprovalRecord {
+                actor: None,
                 product_id: format!("product:{name}"),
                 spec_digest: "sha256:aa".to_string(),
                 approver: "hugo".to_string(),
@@ -14518,6 +14772,7 @@ mod tests {
             None,
         );
         let beta_approval = ProductApprovalRecord {
+            actor: None,
             product_id: "product:beta".to_string(),
             spec_digest: "sha256:bb".to_string(),
             approver: "tester".to_string(),
@@ -14674,6 +14929,7 @@ mod tests {
         let run = minimal_run_record(
             "run-001",
             vec![ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
@@ -14917,6 +15173,7 @@ mod tests {
         let base = Utc::now();
         let models: Vec<ModelExecution> = (0..40)
             .map(|i| ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: format!("model_{i:03}"),
@@ -15223,6 +15480,7 @@ mod tests {
     /// A minimal `ModelExecution` for the named model.
     fn model_execution(model_name: &str) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: model_name.to_string(),
@@ -15455,6 +15713,7 @@ mod tests {
             "run-001",
             vec![
                 ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
@@ -15485,6 +15744,7 @@ mod tests {
                     wait_for_upstream_ms: None,
                 },
                 ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "customers".to_string(),
@@ -15530,6 +15790,7 @@ mod tests {
             let run = minimal_run_record(
                 &format!("run-{i}"),
                 vec![ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
@@ -15746,6 +16007,66 @@ mod tests {
         assert_eq!(back.due_at, exec.due_at);
         assert_eq!(back.wait_for_upstream_ms, Some(750));
         assert_eq!(back.late_by_seconds(), Some(2));
+    }
+
+    /// A failed row from before #3214 reads back with no reason, a row without
+    /// one adds no key, and a stored reason survives the round trip.
+    #[test]
+    fn test_pre_failure_model_execution_forward_deserializes_to_none() {
+        let blob = br#"{
+            "model_name": "orders",
+            "started_at": "2024-01-01T12:00:00Z",
+            "finished_at": "2024-01-01T12:00:02Z",
+            "duration_ms": 2000,
+            "rows_affected": null,
+            "status": "failed",
+            "sql_hash": "",
+            "bytes_scanned": null,
+            "bytes_written": null
+        }"#;
+        let mut exec: ModelExecution =
+            serde_json::from_slice(blob).expect("pre-field record must read");
+        assert_eq!(exec.failure, None);
+        let written = serde_json::to_string(&exec).unwrap();
+        assert!(!written.contains("\"failure\""), "{written}");
+
+        exec.failure = Some(FailureRecord {
+            cause: "error".to_string(),
+            failure_kind: Some("query-rejected".to_string()),
+            failure_class: Some("permanent".to_string()),
+            error: "no such table".to_string(),
+            recipe_hash: Some("abc".to_string()),
+        });
+        let back: ModelExecution =
+            serde_json::from_str(&serde_json::to_string(&exec).unwrap()).unwrap();
+        assert_eq!(back.failure, exec.failure);
+    }
+
+    /// A label from a later binary is kept, and a `failure` of another shape
+    /// reads as `None` without failing the row.
+    #[test]
+    fn test_an_unreadable_failure_reads_as_none() {
+        let row = |failure: serde_json::Value| -> ModelExecution {
+            serde_json::from_value(serde_json::json!({
+                "model_name": "orders",
+                "started_at": "2024-01-01T12:00:00Z",
+                "finished_at": "2024-01-01T12:00:02Z",
+                "duration_ms": 2000,
+                "rows_affected": null,
+                "status": "failed",
+                "sql_hash": "",
+                "bytes_scanned": null,
+                "bytes_written": null,
+                "failure": failure,
+            }))
+            .expect("the row must read")
+        };
+        let newer = row(serde_json::json!({
+            "cause": "later-cause", "failure_kind": "later-kind", "error": "e", "extra": 1
+        }));
+        assert_eq!(newer.failure.expect("kept").cause, "later-cause");
+        assert_eq!(row(serde_json::json!("not an object")).failure, None);
+        assert_eq!(row(serde_json::json!({"cause": 7})).failure, None);
     }
 
     /// A record from before #2759 reads back with no decisions, and a record
@@ -16139,6 +16460,7 @@ mod tests {
     #[test]
     fn test_v11_model_execution_round_trips_recipe_identity() {
         let exec = ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),
@@ -16203,6 +16525,7 @@ mod tests {
         let ts: chrono::DateTime<chrono::Utc> = "2024-01-01T12:00:00Z".parse().unwrap();
 
         let exec = ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct_orders".to_string(),
@@ -16964,6 +17287,73 @@ mod tests {
         );
     }
 
+    fn pin_scope(database: Option<&str>) -> ResumeScope {
+        let mut scope = progress_scope("p");
+        let endpoint = &mut scope.target.as_mut().unwrap().endpoint;
+        endpoint.adapter_type = "snowflake".into();
+        endpoint.locators = [("account".to_string(), "acct".to_string())]
+            .into_iter()
+            .collect();
+        if let Some(database) = database {
+            endpoint.locators.insert("database".into(), database.into());
+        }
+        scope
+    }
+
+    /// #3170: adding or removing the adapter `database` hides neither a
+    /// recorded target with no catalog nor its owed checks. A blank value
+    /// names none, and two named databases stay separate.
+    #[test]
+    fn a_database_pin_change_keeps_targets_and_owed_checks() {
+        for (recorded, current, visible) in [
+            (None, Some("db"), true),
+            (Some(" "), Some("db"), true),
+            (Some("db"), None, true),
+            (Some("db"), Some(" "), true),
+            (None, Some(" "), true),
+            (Some("other"), Some("db"), false),
+        ] {
+            // A plan with descriptors, and a `full_refresh` plan with none.
+            for with_descriptor in [true, false] {
+                let case = format!("{recorded:?} -> {current:?}, {with_descriptor}");
+                let (store, _dir) = temp_store();
+                let mut descriptor = recovery_table(None);
+                descriptor.target.catalog.clear();
+                let key = descriptor.target.full_name();
+                let descriptors: Vec<_> =
+                    with_descriptor.then_some(descriptor).into_iter().collect();
+                store
+                    .init_run_progress_with_recovery(
+                        "old",
+                        std::slice::from_ref(&key),
+                        Some(&pin_scope(recorded)),
+                        &descriptors,
+                    )
+                    .unwrap();
+                store
+                    .mark_owed_check_targets("old", std::slice::from_ref(&key))
+                    .unwrap();
+                let now = pin_scope(current);
+                let endpoint = &now.target.as_ref().unwrap().endpoint;
+                let listed = store.recorded_pipeline_targets("p", endpoint).unwrap();
+                assert_eq!(listed.contains(&key), visible, "{case}");
+                let planned = [key.clone()].into_iter().collect();
+                let owed = store.owed_check_targets(&now, &planned).unwrap();
+                assert_eq!(owed.contains(&key), visible, "{case}");
+
+                // A checked run under the new setting retires the debt.
+                store.record_run(&run_at("later", Utc::now())).unwrap();
+                store
+                    .retire_owed_check_targets("later", &now, &planned)
+                    .unwrap();
+                assert!(
+                    store.owed_check_targets(&now, &planned).unwrap().is_empty(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn recovery_ignores_headers_without_descriptors() {
         let (store, _dir) = temp_store();
@@ -17681,6 +18071,7 @@ mod tests {
             verify_after: Vec::new(),
             auto_apply: None,
             principal_ref: Some(PrincipalRef {
+                token_id: None,
                 id: PrincipalId::parse_asserted("alice").unwrap(),
                 source: PrincipalIdSource::Flag,
             }),
@@ -20696,6 +21087,56 @@ mod tests {
         assert_eq!(rows[0].plan_id, "plan_ap");
     }
 
+    /// A v36 store is stamped v37 in place. Its rows read back with nobody
+    /// named, and a row that names nobody is written as a v36 binary wrote it.
+    /// A named row keeps the person and the token.
+    #[test]
+    fn test_v36_rows_read_back_with_no_actor() {
+        use crate::config::{PrincipalId, PrincipalIdSource, PrincipalRef};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let store = StateStore::open(&path).unwrap();
+            store.record_policy_decision(&approval_row()).unwrap();
+        }
+        force_schema_version(&path, "36");
+        let store = StateStore::open(&path).unwrap();
+        let rows = store.list_policy_decisions().unwrap();
+        assert_eq!(rows.len(), 1, "records kept");
+
+        let alice = PrincipalRef {
+            id: PrincipalId::parse_asserted("alice").unwrap(),
+            source: PrincipalIdSource::ServeToken,
+            token_id: Some("alice-1".to_string()),
+        };
+        store
+            .record_policy_decision(&PolicyDecisionRecord {
+                plan_id: "named".to_string(),
+                principal_ref: Some(alice.clone()),
+                ..approval_row()
+            })
+            .unwrap();
+        let named = store.list_policy_decisions().unwrap();
+        let named = named.iter().find(|row| row.plan_id == "named").unwrap();
+        assert_eq!(named.principal_ref.as_ref(), Some(&alice));
+
+        let flagged = serde_json::to_value(PrincipalRef::unnamed()).unwrap();
+        assert!(flagged.get("token_id").is_none(), "{flagged}");
+
+        let approval = crate::fulfill::ProductApprovalRecord {
+            product_id: "product:p".to_string(),
+            spec_digest: "sha256:0".to_string(),
+            approver: "dev@example.com".to_string(),
+            actor: None,
+            approved_at: None,
+            snapshot_path: String::new(),
+        };
+        let old = serde_json::to_value(&approval).unwrap();
+        assert!(old.get("actor").is_none(), "{old}");
+        let back: crate::fulfill::ProductApprovalRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(back, approval);
+    }
+
     /// #2293: the store stamps an insertion sequence, so a row written after
     /// the clock stepped back is still the later one by `seq` although it sorts
     /// first by timestamp. A row from before the field reads `0`, and `0` is
@@ -22184,7 +22625,10 @@ mod tests {
         // v36 adds the `product_volume_breaches` table (open volume breaches,
         // #2581) — a new table, so it IS in EXPECTED_TABLES below; guarded by
         // `test_v35_opens_and_creates_volume_breach_table`. It replicates.
-        const EXPECTED_VERSION: u32 = 36;
+        // v37 adds the `serve_token` source and the named person on a run, a
+        // decision and a product approval (#2718). Serde-additive fields: NO
+        // table change; guarded by `test_v36_rows_read_back_with_no_actor`.
+        const EXPECTED_VERSION: u32 = 37;
         // v28 adds `PolicyDecisionRecord::models` (#1766), the graph keys
         // behind a plan-level review escalation's human label. The same
         // serde-additive shape as v25-v27: NO table change — `EXPECTED_TABLES`
@@ -22751,7 +23195,9 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: Some("2026-07-07T00:00:01Z".to_string()),
             finished_at: None,
-            principal: Some("ci@example.com".to_string()),
+            from_scheduler: false,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             redaction_version: Some(CURRENT_REDACTION_VERSION),
@@ -22803,7 +23249,18 @@ mod tests {
         assert_eq!(job.state, "");
         assert_eq!(job.kind, "");
         assert!(job.result.is_none());
-        assert!(job.principal.is_none());
+        assert!(!job.from_scheduler);
+    }
+
+    /// A record from before #3119 holds a caller-chosen `principal`. It still
+    /// reads, it never marks a scheduler job, and a rewrite drops it.
+    #[test]
+    fn persisted_job_ignores_the_old_principal_label() {
+        let job: PersistedJob =
+            serde_json::from_str(r#"{"job_id":"j","principal":"scheduler"}"#).unwrap();
+        assert!(!job.from_scheduler);
+        let rewritten = serde_json::to_string(&job).unwrap();
+        assert!(!rewritten.contains("scheduler"), "{rewritten}");
     }
 
     // -----------------------------------------------------------------------
@@ -23568,8 +24025,8 @@ mod volume_breach_state_tests {
     /// the `EXPECTED_VERSION` stanza.
     #[test]
     fn current_schema_version_is_pinned() {
-        assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-        assert_eq!(current_schema_version(), 36);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+        assert_eq!(current_schema_version(), 37);
     }
 
     /// Mutation: drop the table creation in `init_db` and the upgraded store
@@ -23590,7 +24047,6 @@ mod volume_breach_state_tests {
             StateStore::peek_schema_version(&path).unwrap(),
             Some(CURRENT_SCHEMA_VERSION)
         );
-        assert_eq!(CURRENT_SCHEMA_VERSION, 36);
         let store = StateStore::open(&path).unwrap();
         assert!(store.volume_breach_list().unwrap().is_empty());
         store.volume_breach_put(&marker("p", "m")).unwrap();

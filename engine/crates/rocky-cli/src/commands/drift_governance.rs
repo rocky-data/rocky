@@ -897,6 +897,7 @@ mod tests {
     #[tokio::test]
     async fn drift_custody_rows_carry_the_run_actor() {
         let actor = PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted("drift-actor").unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         };
@@ -1045,6 +1046,7 @@ mod tests {
 
     fn run_with_checks(run_id: &str, checks: &[(&str, bool)]) -> rocky_core::state::RunRecord {
         rocky_core::state::RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: chrono::Utc::now(),

@@ -17,6 +17,7 @@ loudly as `helm install`.
 {{- include "rocky.guard.secret" . -}}
 {{- include "rocky.guard.storage" . -}}
 {{- include "rocky.guard.ingress" . -}}
+{{- include "rocky.guard.tlsTerminated" . -}}
 {{- end -}}
 
 {{- define "rocky.guard.replicas" -}}
@@ -62,6 +63,16 @@ loudly as `helm install`.
 {{- if and .Values.serve.ui.enabled (eq .Values.scheduling.mode "resident") (not .Values.existingSecret.webhookSecretKey) -}}
 {{- fail "\nrocky: serve.ui.enabled with scheduling.mode=resident needs\nexistingSecret.webhookSecretKey.\n\nThe UI is handed a read-only token. Without a separate webhook secret the\nscheduler's webhook route would be reachable with it." -}}
 {{- end -}}
+{{- if .Values.existingSecret.tokenFileKey -}}
+{{- if and (eq .Values.scheduling.mode "resident") (not .Values.existingSecret.webhookSecretKey) -}}
+{{- fail "\nrocky: existingSecret.tokenFileKey with scheduling.mode=resident needs\nexistingSecret.webhookSecretKey.\n\nWith a token file the server refuses to start the scheduler without a webhook\nsecret, with the UI on or off." -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if has .name (list "ROCKY_SERVE_TOKEN" "ROCKY_SERVE_TOKEN_SCOPE") -}}
+{{- fail (printf "\nrocky: extraEnv sets %s, and existingSecret.tokenFileKey is set.\n\nThe server refuses a shared token or a token scope beside a token file. Remove\nthe variable: each entry in the file has its own scope." .name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "rocky.guard.storage" -}}
@@ -77,7 +88,50 @@ loudly as `helm install`.
 {{- if and .Values.ingress.enabled (not .Values.ingress.host) -}}
 {{- fail "\nrocky: ingress.enabled is true and ingress.host is empty.\n\nThe host is not decoration. It is passed to the server as --allowed-host, and\na request carrying any other Host is refused 421. Without it the page is\nreachable by a name the server rejects." -}}
 {{- end -}}
-{{- if and .Values.ingress.enabled (not .Values.serve.ui.enabled) (not .Values.ingress.acknowledgeNoHostCheck) -}}
-{{- fail "\nrocky: ingress.enabled is true and serve.ui.enabled is false.\n\n--allowed-host is passed only with --ui, so with the UI off the server accepts\nany Host that reaches it. The bearer token still gates every route, so this is\nnot an open door; it is one guard short of the intended shape.\n\nTurn the UI on, reach the API through a port-forward, or say so on purpose:\n\n  --set ingress.acknowledgeNoHostCheck=true" -}}
+{{- if and .Values.ingress.enabled (not .Values.serve.ui.enabled) (not .Values.serve.tlsTerminated.enabled) (not .Values.ingress.acknowledgeNoHostCheck) -}}
+{{- fail "\nrocky: ingress.enabled is true and serve.ui.enabled is false.\n\n--allowed-host is passed only with --ui or --tls-terminated, so here the server\naccepts any Host that reaches it. The bearer token still gates every route, so this is\nnot an open door; it is one guard short of the intended shape.\n\nTurn the UI on, reach the API through a port-forward, or say so on purpose:\n\n  --set ingress.acknowledgeNoHostCheck=true" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+What the operator states with serve.tlsTerminated. The server cannot check it,
+so the value must be this sentence. No comma in it: `--set` splits on commas.
+*/}}
+{{- define "rocky.tlsStatement" -}}
+the proxy terminates TLS and nothing else on the network reaches the port
+{{- end -}}
+
+{{- define "rocky.guard.tlsTerminated" -}}
+{{- $tls := .Values.serve.tlsTerminated -}}
+{{- if $tls.enabled -}}
+{{- if not .Values.existingSecret.tokenFileKey -}}
+{{- fail "\nrocky: serve.tlsTerminated.enabled needs existingSecret.tokenFileKey.\n\nIt lets people write through the Ingress with their own named tokens. It does\nnot change what the shared token may do, and the server refuses to start with\n--tls-terminated and no token file." -}}
+{{- end -}}
+{{- if not (and .Values.ingress.enabled .Values.ingress.tls) -}}
+{{- fail "\nrocky: serve.tlsTerminated.enabled needs ingress.enabled and a non-empty\ningress.tls.\n\nThe server speaks plain http. The Ingress is the proxy that terminates TLS in\nfront of it. Without TLS there, a personal write token crosses the network in\nclear text." -}}
+{{- end -}}
+{{- $host := .Values.ingress.host -}}
+{{- $wildcard := regexReplaceAll "^[^.]+" $host "*" -}}
+{{- $covered := false -}}
+{{- range .Values.ingress.tls -}}
+{{- range .hosts -}}
+{{- if or (eq . $host) (eq . $wildcard) -}}
+{{- $covered = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $covered -}}
+{{- fail (printf "\nrocky: serve.tlsTerminated.enabled is true and no ingress.tls entry lists %q in\nits hosts.\n\nThat host is where people send their write tokens. An entry for another name\ndoes not say that TLS covers this one." $host) -}}
+{{- end -}}
+{{- if ne .Values.service.type "ClusterIP" -}}
+{{- fail (printf "\nrocky: serve.tlsTerminated.enabled is true and service.type is %q. It must be\nClusterIP.\n\nA NodePort or LoadBalancer Service opens a second, plain http way to the port.\nThe NetworkPolicy does not reliably close it: such traffic can arrive with a\nnode's address, and a policy always admits the pod's own node." .Values.service.type) -}}
+{{- end -}}
+{{- if not (and $tls.ingressController.namespaceLabels $tls.ingressController.podLabels) -}}
+{{- fail "\nrocky: serve.tlsTerminated.enabled needs the labels of the ingress controller:\nserve.tlsTerminated.ingressController.namespaceLabels and .podLabels.\n\nThe chart renders a NetworkPolicy that admits only that controller to the pod.\nAn empty label set would admit every namespace, or every pod in one.\n\nFor ingress-nginx:\n\n  serve:\n    tlsTerminated:\n      ingressController:\n        namespaceLabels: {kubernetes.io/metadata.name: ingress-nginx}\n        podLabels: {app.kubernetes.io/name: ingress-nginx}" -}}
+{{- end -}}
+{{- $statement := include "rocky.tlsStatement" . -}}
+{{- if ne $tls.acknowledge $statement -}}
+{{- fail (printf "\nrocky: serve.tlsTerminated.enabled is true and serve.tlsTerminated.acknowledge\nis not the statement it needs.\n\nThe server cannot check who reaches its port. A request that goes straight there\ncarries its token in clear text, and the server accepts it. So you state:\n\n  %s\n\nThe chart renders a NetworkPolicy for it, and cannot see whether it holds:\n\n  - the cluster's network plugin must enforce NetworkPolicy. Some do not, and\n    then the policy does nothing;\n  - no other NetworkPolicy may admit more to this pod. Policies add up;\n  - the controller must redirect or refuse plain http for this host.\n\nIf that is true of your cluster, set serve.tlsTerminated.acknowledge to exactly\nthat sentence." $statement) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

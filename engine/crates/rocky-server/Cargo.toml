@@ -43,6 +43,15 @@ indexmap = { workspace = true }
 # Schema-cache read-path needs `chrono::Utc::now()` + `Duration` for TTL
 # filtering. Reused via `rocky_compiler::schema_cache`.
 chrono = { workspace = true }
+# The named-token file (`token_file`): TOML entries holding SHA-256 digests.
+toml = { workspace = true }
+sha2 = { workspace = true }
+# The random bits of a new named token.
+getrandom = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# `geteuid` and the open flags of the token-file checks.
+libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

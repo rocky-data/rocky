@@ -86,6 +86,7 @@ rocky history --model fct_revenue --since 2026-03-01
 | Field | Description |
 |-------|-------------|
 | `triggering_identity` | Principal that initiated the run (OS user, CI service account, etc.). |
+| `actor` | The holder of the [named token](/guides/embedding/#named-tokens) that started the run through `rocky serve`: `name` and `token_id`. Absent for any other run. |
 | `session_source` | One of `cli`, `dagster`, `lsp`, `http_api`, auto-detected at run start. |
 | `git_commit` | Commit SHA at the project root (`None` when not a git repo). |
 | `git_branch` | Branch name at the project root (`None` when not a git repo). |
@@ -822,6 +823,9 @@ A new cursor also clears an unconfirmed mark, which a copy that failed after its
 The remote state upload uses the same authority and CAS rules as a run.
 A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL, Redshift and SQL Server.
 A target that was dropped cannot be read: copy it once with the `full_refresh` strategy.
+If `prune_unchanged` is on, add `--no-prune` to that run.
+That copy can store the run time as the watermark. After the last one, run this command with `--table` for that table
+before the next incremental run. If the run time stays stored, that run can skip a late source row with an older timestamp.
 
 ```bash
 rocky state reconcile-watermark --pipeline bronze --dry-run

@@ -192,7 +192,7 @@ A fresh read-only Fable agent ruled on the open questions of the draft. Recorded
   - ClickHouse: `CREATE OR REPLACE` is atomic on the `Atomic` database engine, ClickHouse's default.
 - `rocky plan` on Trino shows the four swap statements instead of `DROP` + `CREATE`.
 
-- A run that stops after step 3 (or whose step-4 drop fails) leaves the backup beside the live target. Every later replace of that table then refuses with `LeftoverBackup` until someone drops the backup by hand. That availability cost is the price of never dropping a table Rocky cannot prove it made (Q4).
+- A run that stops after step 3 (or whose step-4 drop fails) leaves the backup beside the live target. Every later replace of that table then refuses with `LeftoverBackup` until someone drops the backup by hand. That availability cost is the price of never dropping a table Rocky cannot prove it made (Q4). Check the target first: if it is empty or incomplete, the backup may hold the only copy of the older rows.
 
 ### What this does not close
 

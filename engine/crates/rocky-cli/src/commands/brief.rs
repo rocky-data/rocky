@@ -1848,6 +1848,7 @@ mod tests {
 
     fn exec(name: &str, status: &str) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: name.to_string(),
@@ -1881,6 +1882,7 @@ mod tests {
 
     fn run(id: &str, status: RunStatus, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: id.to_string(),
             started_at: ts(2),

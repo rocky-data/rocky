@@ -374,6 +374,15 @@ pub struct ProductApprovalRecord {
     /// not an authentication claim).
     #[serde(default)]
     pub approver: String,
+    /// The person whose `rocky serve` named token approved, when one did.
+    /// `approver` is then the server's git identity, not theirs. No gate
+    /// reads this.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::state::deserialize_principal_ref_lenient"
+    )]
+    pub actor: Option<crate::config::PrincipalRef>,
     /// RFC3339 instant of the approval.
     #[serde(default)]
     pub approved_at: Option<String>,

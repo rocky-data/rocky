@@ -66,6 +66,8 @@ The server logs no request URIs and never echoes the token. The `/login` answers
 
 A cookie session can also write, but only from the page. A write must carry an `Origin` that names this server exactly (or an `--allowed-origin` entry) and the header `X-Rocky-UI: 1`, or the answer is `403 ui_write_not_from_ui`. A read-only token stays read-only in a cookie session. Scripts and embedders keep using `Authorization: Bearer <token>`.
 
+**With a [token file](/guides/embedding/#named-tokens)**, the server prints `http://<host>:<port>/login` with no token in it. Each person opens that page and pastes their own token. The server does not accept a personal token in a link, because links stay in logs and browser history. The page can make changes when that person's token has scope `full`. Revoking the token ends its sessions at the next request.
+
 If the link is stale or wrong, `/login` answers `401` with a page that has a field for the token. Without a session, `/ui/` shows **Session expired**. Open the newest `Rocky UI:` link from the console.
 
 To run the UI somewhere other than your own machine, use the [container image](/guides/run-the-image/) or the [Helm chart](/guides/kubernetes/). The chart serves the UI by default.
@@ -146,13 +148,13 @@ The change screen shows:
 
 Sample rows are masked before they leave the engine. The workspace `[mask]` block decides first: a strategy masks the column, and `none` returns it raw. `[classifications.allow_unmasked]` is only the fallback for a tag that block does not answer. The engine refuses the whole sample when a classified column has no `[mask]` entry and is not in the list, or is answered only under `[mask.<env>]`. The refusal names every column and tag, and both ways out.
 
-In operator mode, the change screen can approve and apply the change. With a read-only token, the buttons are disabled and say why. You can always approve in a terminal:
+In operator mode, the change screen can apply the change. It can approve the change only if you signed in with your own [named token](/guides/embedding/#named-tokens), of class `human`, because the approval records who approved. Otherwise the buttons are disabled and say why. You can always approve in a terminal:
 
 ```bash
 rocky review <plan-id> --approve
 ```
 
-An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api` and an `unnamed` actor (the CLI's principal). Every job drops the server's `ROCKY_PRINCIPAL_ID`, and the approve job also drops `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
+An approval records a row in the audit log before it writes the review marker. An approval from this page records the channel `http_api`, and the row names you. The page then shows your name, and that the server checked your token. For an approval made elsewhere, it shows the name on that approval's own row. If nobody was named, or the row cannot be read here, the page says so. It shows the git identity beside that, and says whose it is. Every job drops the server's `ROCKY_PRINCIPAL_ID`, and the approve job also drops `ROCKY_PRINCIPAL`, because they name the operator who started the server, not you. See [`rocky review`](/reference/commands/governance-reclamation/#rocky-review).
 
 A change bound to a data product shows a **Spec digest you approved** box instead. It is always empty when the page opens. Type the digest of the spec you approved: it is `approval.spec_digest` in `rocky product status <name>`, never the change's own digest, or the change would be compared with itself. Apply stays off until the change is approved and the box holds a digest. The page asks you to confirm and sends exactly that digest. The engine refuses the apply if the digests differ, and the page shows the engine's last `Error:` lines (paths and secrets removed) naming both. The terminal form:
 
@@ -200,7 +202,7 @@ The Agents tab lists the requests that Rocky's policy gated as an agent. It read
 
 A request is one change, found by its plan id. A change that touches several models usually writes one gate decision per model, so the Requests column shows both counts. A draft plan id such as `draft:<model>` names a model, not a change, so each draft decision counts as its own request. The outcome bar counts decisions. Decisions about the same change, retries included, count as one request, which shows its worst outcome. A change whose decisions carry two names counts under each name. Under the table, the Audit log link opens the whole log. The detail panel shows the `rocky audit --actor <id> --since <N>d` command that lists one agent's rows.
 
-Names are self-asserted. An agent names itself with `ROCKY_PRINCIPAL_ID`, a flag or its MCP profile. Rocky records the name but does not verify it. Treat a name as a label, not a proof: many agents can share one name, and default MCP agents all use `mcp-default`. Rows with no name show as `unnamed` or `unrecorded`.
+Most names are self-asserted. An agent names itself with `ROCKY_PRINCIPAL_ID`, a flag or its MCP profile. Rocky records the name but does not verify it. A name marked **named token** comes from a token that `rocky serve` checked. Treat a name as a label, not a proof: many agents can share one name, and default MCP agents all use `mcp-default`. Rows with no name show as `unnamed` or `unrecorded`.
 
 An outcome is the policy decision when the request was made. A later approval is not shown here: see the Trace tab. The Needed approval count covers requests whose worst outcome was needing approval.
 
@@ -250,11 +252,11 @@ Two of the thirteen areas open nothing today. The sidebar folds them under **No 
 
 ## Operator mode
 
-Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. The page then shows **Operator mode — changes run as this server's user** at all times.
+Operator mode lets the page make changes: run, plan a change, test, run CI, approve and apply, start and lift a change freeze, create a branch, promote a branch (only when the project requires a branch approval), approve a product's spec, plan and apply a table optimization, and cancel a running job. They run as the OS user who started the server, like the VS Code extension. It is on when the token has full scope. The page then shows **Operator mode — changes run as this server's user** at all times. To approve a change or a product's spec, you also need your own [named token](/guides/embedding/#named-tokens).
 
 With a read-only token, the write controls are disabled and say why. While a job runs, its button says `running…`. A failed job shows its errors, or the final `Error:` lines, never the server's log lines.
 
-`rocky serve --ui` turns operator mode on by itself when the bind is loopback, you gave no token, and you gave neither `--allowed-host` nor `--allowed-origin`. The server then prints one note on stderr. A server with `--allowed-host` or `--allowed-origin` is shared: it generates a read-only token and refuses `--token-scope full`.
+`rocky serve --ui` turns operator mode on by itself when the bind is loopback, you gave no token, and you gave neither `--allowed-host` nor `--allowed-origin`. The server then prints one note on stderr. A server with `--allowed-host` or `--allowed-origin` is shared: it generates a read-only token and refuses `--token-scope full`. To let several people make changes there, see [Shared writes](/guides/embedding/#shared-writes).
 
 Know these limits:
 
@@ -262,10 +264,10 @@ Know these limits:
 - **A tunnel or local proxy looks local.** An SSH `-L` tunnel, `kubectl port-forward`, or a same-machine proxy (nginx, Caddy) that sends `Host: 127.0.0.1` keeps the server in operator mode. Use `--read-only`, or name the proxy host with `--allowed-host`.
 - **`--open` shows the token** in the opener's command line, which other local users can read with `ps`. On a shared machine, pass `--token` and `--read-only`.
 - **Other local pages get the cookie.** Browsers do not separate cookies by port. A page from another server on this machine receives it but cannot write with it, because a write needs this server's exact origin and `X-Rocky-UI: 1`. Each server uses its own cookie name, so two servers do not end each other's sessions.
-- **One token does everything.** It can plan, approve and apply, as the CLI user can. Approving in the UI is not a second person's sign-off.
+- **One shared token does everything but approve.** It can plan and apply, as the CLI user can. It names nobody, so the server refuses an approval with it (`403 approval_needs_named_token`). Approve in a terminal, or start the server with `--token-file`. One entry is enough if you work alone. On Windows, approve in a terminal. On a server that is bound to a network or uses `--allowed-host` or `--allowed-origin`, a named token with full scope needs a [TLS proxy and `--tls-terminated`](/guides/embedding/#shared-writes).
 - **The webhook route has its own secret.** `/api/v1/hooks/trigger/{pipeline}` checks an HMAC signature. It is the one write route outside the Bearer token.
 
-An approval from the UI records the approver source `http_api` and the server's git identity. That names the channel. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
+An approval from the UI records your name from the token, the channel `http_api`, and the server's git identity. It does not prove a browser made the call. Every write job takes the project's single write slot. While another holds it, a new write answers `409 mutation_in_progress`: retry when the job ends. The routes, bodies and error codes are in the [Embedding guide](/guides/embedding/#mutations-are-jobs-you-poll).
 
 ### Change freeze
 
@@ -273,7 +275,7 @@ A change freeze blocks the matching actions until you lift it. The CLI calls it 
 
 A durable freeze marker whose body cannot be read is in force for both actors on every model. It is listed once, as **unreadable marker**. Its lift sends no actor and scope `any`, and lifts every unreadable marker and every change freeze on scope `any`, for both actors. The confirm text says so.
 
-The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. The audit log row reads `unnamed`: the job drops the server's `ROCKY_PRINCIPAL_ID`, and the server cannot yet name the person at the page.
+The buttons run `rocky policy freeze` and `rocky policy unfreeze` on the server. The page shows the result's notes under the button. A change freeze with no `[policy]` block is recorded but enforced nowhere, and shows as a warning. Both commands open the local state store, even on a remote `[state]` backend, and a run holds that store for its whole run. So a change freeze answers `409 mutation_in_progress` while a run, apply or approve is in progress. A run this server did not start holds the store but not the slot, so a change freeze then fails on the store lock. On a remote backend with durable markers, the marker is already written and the run stops at its next fence, but a retry writes a second marker. Retry after that run ends. With a [token file](/guides/embedding/#named-tokens), the audit log row names the person at the page. Without one, it reads `unnamed`: the job drops the server's `ROCKY_PRINCIPAL_ID`.
 
 ### Create a branch
 
@@ -311,7 +313,7 @@ The server enforces the same rules for calls that skip the page (`409 branch_app
 
 A product's page shows **Approve spec** when the current spec has no approval, or differs from the approved one. The confirm question names the product, the spec digest the page read, the output model, and the approval it replaces. The server then runs `rocky product approve <name> --expect-digest <digest>`. If the spec on disk changed after the page read it, the command refuses with `approval-digest-mismatch`, names both digests and writes nothing: read the spec again. The result also says when the spec was already approved. The engine refuses a new spec revision while fulfillment work is in flight, and the page shows that refusal.
 
-The approver is stored as `<server git email> (http_api)`. A terminal approval stores the bare email. The label does not prove who was at the page. If the server cannot read `git config user.email`, or it is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing.
+The approval records your name from your [named token](/guides/embedding/#named-tokens), and the product page shows it. Without a named token, the button is disabled and the page shows the terminal command. The record also stores the server's git identity, as `<server git email> (http_api)`. A terminal approval stores the bare email and no name. If the server cannot read `git config user.email`, or it is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing.
 
 ### Optimize tables
 
@@ -370,7 +372,7 @@ A plan file cut part-way is refused at apply. Cancel reaches only jobs this serv
 
 ## How the server protects the page
 
-With `--ui`, the server adds the checks in [Security defaults](/guides/embedding/#security-defaults): `--ui` refuses to start on a non-loopback host without a token and refuses a full-scope token there, the host and origin checks run (also on a loopback server without `--ui`), and `--ui --scheduler` refuses to start without `ROCKY_WEBHOOK_SECRET`. Every UI file response carries a Content Security Policy: scripts and fonts from this server only, styles from this server or inline, and no framing.
+With `--ui`, the server adds the checks in [Security defaults](/guides/embedding/#security-defaults): `--ui` refuses to start on a non-loopback host without a token and refuses a full-scope shared token there, the host and origin checks run (also on a loopback server without `--ui`), and `--ui --scheduler` refuses to start without `ROCKY_WEBHOOK_SECRET`. Every UI file response carries a Content Security Policy: scripts and fonts from this server only, styles from this server or inline, and no framing.
 
 Behind a reverse proxy, name the proxy host with `--allowed-host`:
 
@@ -378,5 +380,7 @@ Behind a reverse proxy, name the proxy host with `--allowed-host`:
 rocky serve --ui --host 0.0.0.0 --token "$TOKEN" --read-only \
   --allowed-host rocky.internal
 ```
+
+That UI is view-only. If the proxy terminates TLS, people can also make changes through it, each with a named token. See [Shared writes](/guides/embedding/#shared-writes).
 
 The [`rocky serve` reference](/reference/commands/development/#rocky-serve) lists every flag. The [Embedding guide](/guides/embedding/) covers the HTTP API.

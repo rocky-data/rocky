@@ -5638,12 +5638,14 @@ fn seed_run_history(models_dir: &Path) {
     let now = chrono::Utc::now();
 
     let run = RunRecord {
+        actor: None,
         model_decisions: Vec::new(),
         run_id: "run-seed-001".to_string(),
         started_at: now,
         finished_at: now + chrono::Duration::seconds(2),
         status: RunStatus::Success,
         models_executed: vec![ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),

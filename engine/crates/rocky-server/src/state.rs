@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
 use rocky_core::dag_status::DagStatusStore;
 
-use crate::auth::ServeToken;
+use crate::auth::ServeAuth;
 use crate::schema_cache_throttle::SchemaCacheThrottle;
 use rocky_core::config_error_text::with_config_errors_redacted;
 
@@ -126,14 +126,11 @@ pub struct ServerState {
     /// Cancel channels of the jobs this process launched and has not settled,
     /// read by `POST /api/v1/jobs/{id}/cancel` and by the shutdown path.
     pub job_cancels: crate::jobs::JobCancels,
-    /// Bearer token required by the HTTP API auth middleware, together with
-    /// the [`crate::auth::TokenScope`] it grants. `None` means "no auth"; in
-    /// that mode `rocky_cli::api::serve` refuses to bind a non-loopback host.
-    /// See [`crate::auth::require_bearer_token`].
-    ///
-    /// Secret and scope travel as one value so a scope can never be set
-    /// without a token to attach it to.
-    pub auth: Option<ServeToken>,
+    /// Who may call the HTTP API: anyone ([`ServeAuth::Open`]), the holder of
+    /// one shared token, or the holders of the tokens in a file. With `Open`,
+    /// `rocky_cli::api::serve` refuses to bind a non-loopback host. See
+    /// [`crate::auth::require_bearer_token`].
+    pub auth: ServeAuth,
     /// The per-process key the `--ui` session cookie is derived with
     /// ([`crate::ui_session`]). Random at every start, never written
     /// anywhere, so a restart ends every browser session.
@@ -158,9 +155,10 @@ pub struct ServerState {
     /// routes.
     pub ui: Option<crate::ui::UiConfig>,
     /// The `Host`/`Origin` guard ([`crate::auth::require_known_host`]).
-    /// `rocky serve` sets it on every loopback bind and on every `--ui` bind
-    /// (#2322). `None` means no guard, which `rocky serve` leaves only on a
-    /// non-loopback bind without `--ui`, where a token is required.
+    /// `rocky serve` sets it on every loopback bind (#2322), on every `--ui`
+    /// bind and with `--tls-terminated`. `None` means no guard, which `rocky
+    /// serve` leaves only on a non-loopback bind with neither flag, where a
+    /// token is required.
     pub host_guard: Option<crate::ui::HostGuard>,
     /// Server posture frozen at startup, served by `GET /api/v1/settings`.
     ///
@@ -392,7 +390,7 @@ impl ServerState {
         models_dir: PathBuf,
         contracts_dir: Option<PathBuf>,
         config_path: Option<PathBuf>,
-        auth: Option<ServeToken>,
+        auth: impl Into<ServeAuth>,
         allowed_origins: Vec<String>,
         state_path: Option<PathBuf>,
     ) -> Arc<Self> {
@@ -429,7 +427,7 @@ impl ServerState {
         models_dir_is_explicit: bool,
         contracts_dir: Option<PathBuf>,
         config_path: Option<PathBuf>,
-        auth: Option<ServeToken>,
+        auth: impl Into<ServeAuth>,
         allowed_origins: Vec<String>,
         state_path: Option<PathBuf>,
         webhook: Option<crate::webhook_ingress::WebhookIngress>,
@@ -459,7 +457,7 @@ impl ServerState {
             diff_permit: crate::jobs::MutationPermit::new(),
             jobs: crate::jobs::JobRegistry::new(),
             job_cancels: crate::jobs::JobCancels::new(),
-            auth,
+            auth: auth.into(),
             ui_session_key: crate::ui_session::UiSessionKey::generate(),
             allowed_origins,
             schema_cache_throttle: SchemaCacheThrottle::new(),
@@ -603,7 +601,8 @@ impl ServerState {
             run_vars: rocky_core::run_vars::RunVars::new(),
             source_provenance: Default::default(),
             strict_contracts: false,
-            preserve_authored_sql: false,
+            // The gates below judge the authored SQL, then inline (#3223).
+            preserve_authored_sql: true,
             external_dependencies: Default::default(),
             project: None,
             // Set in the compile task below: resolving reads every
@@ -691,13 +690,18 @@ impl ServerState {
                 }
                 None => rocky_compiler::compile::compile(&config).map_err(|e| e.to_string())?,
             };
-            if let Some(project) = &gate_config {
+            let inlined = gate_config.as_ref().is_some_and(|project| {
                 crate::project_gates::apply_project_gates(
                     &mut result,
                     project,
                     &gate_config_path,
                     crate::project_gates::ModelSqlForm::Inlined,
-                );
+                )
+            });
+            if !inlined {
+                // E038 is already in the compile's diagnostics.
+                let _already_reported =
+                    rocky_compiler::ephemeral::apply_ephemerals(&mut result.project, true);
             }
             Ok::<_, String>((result, load_error))
         })

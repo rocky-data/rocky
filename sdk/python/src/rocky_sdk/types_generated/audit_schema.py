@@ -256,6 +256,14 @@ class PrincipalIdSource4(StrEnum):
     default = "default"
 
 
+class PrincipalIdSource5(StrEnum):
+    """
+    `rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.
+    """
+
+    serve_token = "serve_token"
+
+
 class SessionSource1(StrEnum):
     """
     Direct invocation — shell, script, or CI runner.
@@ -352,14 +360,19 @@ class AuditDecisionEntry(BaseModel):
         | PrincipalIdSource2
         | PrincipalIdSource3
         | PrincipalIdSource4
+        | PrincipalIdSource5
         | None
     ) = None
     """
-    Where the id came from (`flag`, `env`, `mcp_profile`, `default`). `null` when the id is unrecorded.
+    Where the id came from (`flag`, `env`, `mcp_profile`, `default`, `serve_token`). `null` when the id is unrecorded.
     """
     principal_id_verified: bool | None = False
     """
-    Whether anything verified the id. Always `false` today: ids are self-asserted until signed approvals exist. Defaulted, so a consumer reading an older binary's output sees `false`.
+    Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same row. Defaulted, so a consumer reading an older binary's output sees `false`.
+    """
+    principal_token_id: str | None = None
+    """
+    Which of the person's named tokens was used. Present only when the source is `serve_token`.
     """
     reason: str
     """

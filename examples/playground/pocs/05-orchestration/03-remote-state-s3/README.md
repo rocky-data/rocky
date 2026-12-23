@@ -51,8 +51,8 @@ vary).
 === Run 1 (initial — full load of 100 rows) ===
     target rows: 99
 ...
-    [DATE]  4.2M playground/v36/state.redb
-    [DATE]   361 playground/v36/state.redb.cas-required
+    [DATE]  4.2M playground/v37/state.redb
+    [DATE]   361 playground/v37/state.redb.cas-required
 ...
 === Run 2 (incremental — only 25 new rows) ===
     target rows: 124
@@ -63,8 +63,8 @@ vary).
     Watermark survived the round-trip — no duplicate rows.
 ```
 
-The object key includes the state schema version (`v36` since the state schema
-bump after engine 1.92.0). `state.redb.cas-required` keeps every later upload a
+The object key includes the state schema version (`v37` since the state schema
+bump after engine 1.98.0). `state.redb.cas-required` keeps every later upload a
 conditional write.
 
 Each run copies one row fewer than the source holds, by design: an incremental

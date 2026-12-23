@@ -851,6 +851,54 @@ pub fn marker_freeze_binds(
         && scope_selector_matches(&marker.scope, attrs)
 }
 
+/// Whether the compiled attributes of `name` could change its verdict toward
+/// something stricter: a rule or an active freeze that covers it is scoped by
+/// tag, classification, contract or layer.
+///
+/// For a gate that could not load attributes. `false` means an evaluation by
+/// bare name is safe; `true` means it could miss a deny, so the gate must
+/// refuse. A `max_downstreams` ceiling is not counted: without attributes the
+/// count is unknown, which already degrades the `allow`.
+#[must_use]
+pub fn needs_model_attributes(
+    policy: &PolicyConfig,
+    principal: PolicyPrincipal,
+    capability: PolicyCapability,
+    name: &str,
+    decisions: &[PolicyDecisionRecord],
+    marker_freezes: &[crate::freeze_marker::ActiveMarkerFreeze],
+) -> bool {
+    let by_rule = policy.rules.iter().any(|rule| {
+        let scope = &rule.scope;
+        rule.principal == principal
+            && rule.capability.matches_input(capability)
+            && !scope.any
+            && (scope.models.is_empty()
+                || scope
+                    .models
+                    .iter()
+                    .any(|pat| glob_match(pat.expose(), name)))
+            && (!scope.tags.is_empty()
+                || !scope.classifications.is_empty()
+                || !scope.exclude_classifications.is_empty()
+                || scope.contracted.is_some()
+                || scope.layer.is_some())
+    });
+    // Every selector but `any` and `model=` reads an attribute
+    // (see [`scope_selector_matches`]).
+    let by_attribute = |selector: &str| {
+        let s = selector.trim();
+        !(s.is_empty() || s == "any" || s.starts_with("model="))
+    };
+    by_rule
+        || active_freezes(decisions)
+            .iter()
+            .any(|freeze| freeze.principal == principal && by_attribute(&freeze.scope))
+        || marker_freezes.iter().any(|marker| {
+            marker.principal.is_none_or(|p| p == principal) && by_attribute(&marker.scope)
+        })
+}
+
 /// Apply the dynamic breakers to a base effect: an active freeze forces `deny`;
 /// an exhausted autonomy budget on the winning rule degrades `allow` to
 /// `require_review`. Returns the (possibly tightened) effect and a description
@@ -2147,6 +2195,103 @@ mod tests {
             PolicyEffect::Allow,
             "an agent freeze must not bite a human"
         );
+    }
+
+    /// A bare-name evaluation is safe only when nothing that covers the name
+    /// reads an attribute.
+    #[test]
+    fn needs_model_attributes_names_every_attribute_reader() {
+        use crate::freeze_marker::ActiveMarkerFreeze;
+        let agent = PolicyPrincipal::Agent;
+        let run = PolicyCapability::Run;
+        let needs = |scope: PolicyScope| {
+            let p = policy(vec![rule(agent, run, scope, PolicyEffect::Deny)]);
+            assert!(!needs_model_attributes(
+                &p,
+                PolicyPrincipal::Human,
+                run,
+                "t",
+                &[],
+                &[]
+            ));
+            assert!(!needs_model_attributes(
+                &p,
+                agent,
+                PolicyCapability::Apply,
+                "t",
+                &[],
+                &[]
+            ));
+            needs_model_attributes(&p, agent, run, "t", &[], &[])
+        };
+        let named = |name: &str| PolicyScope {
+            models: vec![name.into()],
+            ..Default::default()
+        };
+        assert!(!needs(any_scope()));
+        assert!(!needs(named("t")));
+        assert!(!needs(PolicyScope {
+            max_downstreams: Some(0),
+            ..Default::default()
+        }));
+        assert!(!needs(PolicyScope {
+            layer: Some("gold".into()),
+            ..named("other")
+        }));
+        assert!(needs(PolicyScope {
+            layer: Some("gold".into()),
+            ..named("t")
+        }));
+        assert!(needs(PolicyScope {
+            tags: BTreeMap::from([("k".into(), "v".into())]),
+            ..Default::default()
+        }));
+        assert!(needs(PolicyScope {
+            classifications: vec!["pii".into()],
+            ..Default::default()
+        }));
+        assert!(needs(PolicyScope {
+            exclude_classifications: vec!["pii".into()],
+            ..Default::default()
+        }));
+        assert!(needs(contracted_scope()));
+
+        let none = policy(vec![]);
+        for (scope, expected) in [
+            ("any", false),
+            ("model=t", false),
+            ("layer=gold", true),
+            ("classification=pii", true),
+            ("tag=owner", true),
+        ] {
+            for (principal, binds) in [(agent, true), (PolicyPrincipal::Human, false)] {
+                let ledger = [freeze_row(FREEZE_PLAN_PREFIX, principal, scope, now())];
+                assert_eq!(
+                    needs_model_attributes(&none, agent, run, "t", &ledger, &[]),
+                    expected && binds,
+                    "{scope} {principal:?}"
+                );
+            }
+            // An unreadable marker body (`None`) binds both principals.
+            for (principal, binds) in [
+                (Some(agent), true),
+                (None, true),
+                (Some(PolicyPrincipal::Human), false),
+            ] {
+                let marker = ActiveMarkerFreeze {
+                    freeze_id: "f".to_string(),
+                    principal,
+                    scope: scope.to_string(),
+                    reason: String::new(),
+                    created_at: None,
+                };
+                assert_eq!(
+                    needs_model_attributes(&none, agent, run, "t", &[], &[marker]),
+                    expected && binds,
+                    "marker {scope} {principal:?}"
+                );
+            }
+        }
     }
 
     /// A later unfreeze supersedes an earlier freeze on the same key.

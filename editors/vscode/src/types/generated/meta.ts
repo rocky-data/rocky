@@ -17,6 +17,10 @@ export type MetaTokenScope = "full" | "read_only";
  */
 export interface MetaOutput {
   /**
+   * Whether this request could approve a plan or a product: its token is a person's named token (class `human`) with scope `full`. The UI reads it to enable or disable its approve controls.
+   */
+  can_approve?: boolean;
+  /**
    * Feature/capability tokens the build advertises.
    */
   capabilities: string[];
@@ -41,7 +45,7 @@ export interface MetaOutput {
    */
   state_schema_version: number;
   /**
-   * What the server's bearer token may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret.
+   * What the bearer token on this request may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret.
    */
   token_scope?: MetaTokenScope | null;
   [k: string]: unknown;

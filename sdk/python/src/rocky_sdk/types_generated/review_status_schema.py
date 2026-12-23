@@ -21,6 +21,73 @@ class ApproverSource(StrEnum):
     http_api = "http_api"
 
 
+class PrincipalIdSource31(StrEnum):
+    """
+    The global `--principal-id` flag.
+    """
+
+    flag = "flag"
+
+
+class PrincipalIdSource32(StrEnum):
+    """
+    The `ROCKY_PRINCIPAL_ID` environment variable.
+    """
+
+    env = "env"
+
+
+class PrincipalIdSource33(StrEnum):
+    """
+    Derived from the `rocky mcp --profile` the server runs under (`mcp-default`, `mcp-approver`, `mcp-worker`).
+    """
+
+    mcp_profile = "mcp_profile"
+
+
+class PrincipalIdSource34(StrEnum):
+    """
+    Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].
+    """
+
+    default = "default"
+
+
+class PrincipalIdSource35(StrEnum):
+    """
+    `rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.
+    """
+
+    serve_token = "serve_token"
+
+
+class ApprovedBy(BaseModel):
+    """
+    The person an approval record names, in `rocky review --status` and the product commands.
+
+    It is shown, never enforced: no policy rule and no approval gate reads it (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).
+    """
+
+    id: str
+    """
+    The approver's id. `unnamed` when the approval was recorded and nobody named the approver.
+    """
+    source: (
+        PrincipalIdSource31
+        | PrincipalIdSource32
+        | PrincipalIdSource33
+        | PrincipalIdSource34
+        | PrincipalIdSource35
+    )
+    """
+    Where the id came from. `serve_token` means `rocky serve` checked a named token. `flag` and `env` are what the caller said. `default` means that nobody named the approver.
+    """
+    verified: bool | None = False
+    """
+    Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same record.
+    """
+
+
 class ApproverIdentity(BaseModel):
     """
     Identity of an approver, captured at sign time.
@@ -41,6 +108,10 @@ class ReviewStatusOutput(BaseModel):
     A read-only projection of the plan's review state: whether a well-formed sign-off marker naming the plan exists, who approved it and when, and the plan's product binding when it carries one. The fulfillment runner polls this instead of probing the marker path (the marker file itself stays an engine-internal artifact).
     """
 
+    approved_by: ApprovedBy | None = None
+    """
+    The person the approval row names. Read only from the row that the marker points to, in the local state store. Absent when the plan is not approved, and when the approver is unknown: the marker points to no row (an approval from an older release), or that row cannot be read here.
+    """
     approver: ApproverIdentity | None = None
     """
     Best-effort git identity of the approver, from the marker.

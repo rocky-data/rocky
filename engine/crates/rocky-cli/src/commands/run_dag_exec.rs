@@ -709,11 +709,23 @@ pub async fn run_with_dag_and_contracts(
 fn dag_external_dependencies(
     dag: &rocky_core::unified_dag::UnifiedDag,
 ) -> std::collections::BTreeSet<String> {
-    dag.nodes
-        .iter()
-        .filter_map(|node| match node.kind {
-            NodeKind::Seed => Some(node.label.clone()),
-            NodeKind::Load => node.pipeline.clone(),
+    dag_external_names(
+        dag.nodes
+            .iter()
+            .map(|n| (n.kind, n.label.as_str(), n.pipeline.as_deref())),
+    )
+}
+
+/// [`dag_external_dependencies`] over `(kind, label, pipeline)` node tuples,
+/// for the policy gates, so they compile with the names the sub-runs use.
+pub(super) fn dag_external_names<'a>(
+    nodes: impl IntoIterator<Item = (NodeKind, &'a str, Option<&'a str>)>,
+) -> std::collections::BTreeSet<String> {
+    nodes
+        .into_iter()
+        .filter_map(|(kind, label, pipeline)| match kind {
+            NodeKind::Seed => Some(label.to_string()),
+            NodeKind::Load => pipeline.map(str::to_string),
             NodeKind::Source
             | NodeKind::Replication
             | NodeKind::Transformation
@@ -761,6 +773,22 @@ fn refuse_missing_models_dirs(
         }
     }
     Ok(())
+}
+
+/// Kind, label and owning pipeline of every node the graph holds, for the
+/// apply's policy gate.
+pub(super) fn dag_gate_nodes(
+    config_path: &Path,
+    cfg: &rocky_core::config::RockyConfig,
+    run_vars: &rocky_core::run_vars::RunVars,
+) -> Result<Vec<(unified_dag::NodeKind, String, Option<String>)>> {
+    Ok(plan_runtime_dag(config_path, cfg, run_vars)?
+        .runtime
+        .dag
+        .nodes
+        .into_iter()
+        .map(|n| (n.kind, n.label, n.pipeline))
+        .collect())
 }
 
 /// Load the project's models and seeds and build the graph `--dag` executes.

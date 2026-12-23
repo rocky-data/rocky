@@ -1829,12 +1829,14 @@ mod tests {
             let now = Utc::now();
             store
                 .record_run(&RunRecord {
+                    actor: None,
                     model_decisions: Vec::new(),
                     run_id: run_id.to_string(),
                     started_at: now,
                     finished_at: now,
                     status: RunStatus::Success,
                     models_executed: vec![ModelExecution {
+                        failure: None,
                         reused_from_run_id: None,
                         row_count: None,
                         model_name: model.to_string(),
@@ -3201,12 +3203,14 @@ mod tests {
                 let now = Utc::now();
                 store
                     .record_run(&RunRecord {
+                        actor: None,
                         model_decisions: Vec::new(),
                         run_id: run_id.to_string(),
                         started_at: now,
                         finished_at: now,
                         status: RunStatus::Success,
                         models_executed: vec![ModelExecution {
+                            failure: None,
                             reused_from_run_id: None,
                             row_count: None,
                             model_name: model_name.clone(),

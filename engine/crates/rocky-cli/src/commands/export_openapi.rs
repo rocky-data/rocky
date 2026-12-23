@@ -308,7 +308,7 @@ struct Route {
     path_params: &'static [&'static str],
     /// Optional query parameters, each with its documented values.
     query_params: &'static [QueryParam],
-    /// Advisory request headers (optional), e.g. `X-Rocky-Principal`.
+    /// Optional request headers the route reads, e.g. `X-Rocky-Delivery`.
     header_params: &'static [&'static str],
     /// Request-body component name, if the route accepts a body.
     request_body: Option<&'static str>,
@@ -389,6 +389,12 @@ fn route_table() -> Vec<Route> {
     const BAD_REQUEST: Resp = Resp {
         status: "400",
         description: "The request body or a header could not be parsed.",
+        body: Body::Component("ErrorEnvelope"),
+    };
+    const APPROVAL_REFUSED: Resp = Resp {
+        status: "403",
+        description: "The request does not carry a person's named token \
+                  (`approval_needs_named_token`, `agent_token_cannot_approve`).",
         body: Body::Component("ErrorEnvelope"),
     };
     const MUTATION_IN_PROGRESS: Resp = Resp {
@@ -780,7 +786,7 @@ fn route_table() -> Vec<Route> {
                  permit; a second run/apply while one is held returns 409.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -795,7 +801,7 @@ fn route_table() -> Vec<Route> {
                  permit, so it is never blocked by a running run/apply.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -817,7 +823,7 @@ fn route_table() -> Vec<Route> {
                  (409 `promote_plan_not_approved`).",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, APPLY_REFUSED],
             auth_exempt: false,
@@ -831,14 +837,21 @@ fn route_table() -> Vec<Route> {
             description: "Approve a plan: runs `rocky review <plan_id> --approve` as a job. \
                  Takes the single-mutating-job permit (409 while a run, apply, approve, freeze, unfreeze, preview or product approval \
                  holds it). `plan_id` must be 64 lowercase hex characters (400 \
-                 `invalid_plan_id`). The marker records approver source `http_api` and the \
+                 `invalid_plan_id`). Only a person's named token may approve: 403 \
+                 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` \
+                 for an `agent` token. The marker records approver source `http_api` and the \
                  server's git identity; with no git identity the job fails with \
                  `approver_identity_unresolved`.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
-            responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
+            responses: &[
+                JOB_ACCEPTED,
+                BAD_REQUEST,
+                APPROVAL_REFUSED,
+                MUTATION_IN_PROGRESS,
+            ],
             auth_exempt: false,
         },
         Route {
@@ -852,7 +865,7 @@ fn route_table() -> Vec<Route> {
                  run to one model.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -868,7 +881,7 @@ fn route_table() -> Vec<Route> {
                  ignored.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -889,7 +902,7 @@ fn route_table() -> Vec<Route> {
                  validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -906,7 +919,7 @@ fn route_table() -> Vec<Route> {
                  and `scope` `any`. Takes the mutating permit.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -930,7 +943,7 @@ fn route_table() -> Vec<Route> {
                  job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
             auth_exempt: false,
@@ -952,7 +965,7 @@ fn route_table() -> Vec<Route> {
                  optional. All are validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, BRANCH_APPROVAL_NOT_REQUIRED],
             auth_exempt: false,
@@ -967,7 +980,9 @@ fn route_table() -> Vec<Route> {
                  <name> --expect-digest <digest>`. Approves the product's working spec, but \
                  only if its digest is exactly `expect_spec_digest` (required; 400 without \
                  it). If the spec on disk has changed, the job fails with \
-                 `approval-digest-mismatch` and writes nothing. When it matches, it writes an immutable snapshot file and records the approval, the \
+                 `approval-digest-mismatch` and writes nothing. Only a person's named token may \
+                 approve: 403 `approval_needs_named_token` without one, 403 \
+                 `agent_token_cannot_approve` for an `agent` token. When it matches, it writes an immutable snapshot file and records the approval, the \
                  loop state and a journal row in one state-store transaction. The record \
                  names the server's git identity with the channel, `<email> (http_api)`; \
                  with no usable git identity the job fails with \
@@ -979,9 +994,14 @@ fn route_table() -> Vec<Route> {
                  validated before the job starts.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
-            responses: &[JOB_ACCEPTED, BAD_REQUEST, MUTATION_IN_PROGRESS],
+            responses: &[
+                JOB_ACCEPTED,
+                BAD_REQUEST,
+                APPROVAL_REFUSED,
+                MUTATION_IN_PROGRESS,
+            ],
             auth_exempt: false,
         },
         Route {
@@ -1002,7 +1022,7 @@ fn route_table() -> Vec<Route> {
                  `--dry-run` is not offered: it still writes an applicable plan.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST],
             auth_exempt: false,
@@ -1032,7 +1052,7 @@ fn route_table() -> Vec<Route> {
                  `HEAD` commit: uncommitted edits are not compared.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, DIFF_IN_PROGRESS],
             auth_exempt: false,
@@ -1058,7 +1078,7 @@ fn route_table() -> Vec<Route> {
                  compared.",
             path_params: &[],
             query_params: &[],
-            header_params: &["X-Rocky-Principal"],
+            header_params: &[],
             request_body: Some("JobRequest"),
             responses: &[JOB_ACCEPTED, BAD_REQUEST, DIFF_IN_PROGRESS],
             auth_exempt: false,
@@ -2374,12 +2394,23 @@ fn operation_object(route: &Route) -> Value {
         }));
     }
     for name in route.header_params {
-        let description = if name.eq_ignore_ascii_case("X-Rocky-Allow-Warehouse") {
-            "Per-request consent to query a remote warehouse: the literal `true`. \
-             Without it a remote adapter is refused with `403 warehouse_gated`."
-        } else {
-            "Advisory principal recorded for audit only. Spoofable under \
-             shared-secret auth; never an authorization input."
+        let description = match *name {
+            "X-Rocky-Allow-Warehouse" => {
+                "Per-request consent to query a remote warehouse: the literal `true`. \
+                 Without it a remote adapter is refused with `403 warehouse_gated`."
+            }
+            "X-Rocky-Signature" => {
+                "HMAC-SHA256 (hex) of the raw body, keyed on `ROCKY_WEBHOOK_SECRET`. \
+                 Required when the server has that secret."
+            }
+            "X-Rocky-Delivery" => {
+                "The sender's delivery id. A repeat of the same id within 24 hours \
+                 queues nothing. Without it, the body hash is the id while the \
+                 demand is pending."
+            }
+            // Deliberate: a header added to the route table without a
+            // description stops the export.
+            other => unreachable!("no description for request header `{other}`"),
         };
         params.push(json!({
             "name": name,

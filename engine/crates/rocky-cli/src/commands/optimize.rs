@@ -441,6 +441,7 @@ mod tests {
 
     fn make_exec(model_name: &str, duration_ms: u64, bytes_written: Option<u64>) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: model_name.to_string(),
@@ -474,6 +475,7 @@ mod tests {
 
     fn run_with(run_id: &str, execs: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),

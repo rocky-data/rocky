@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rocky_core::state::{RunRecord, SessionSource, StateStore};
 
 use crate::output::{
-    HistoryOutput, ModelExecutionRecord, ModelHistoryOutput, RecipeExecutionRecord,
+    HistoryOutput, JobActor, ModelExecutionRecord, ModelHistoryOutput, RecipeExecutionRecord,
     RecipeHistoryOutput, RecipeIdentityView, RollingDimension, RollingStats, RunHistoryRecord,
     RunModelRecord, UnrecordedRunEvidence, UnrecordedRunRecord, print_json,
 };
@@ -98,6 +98,10 @@ fn record_to_history(run: &RunRecord, audit: bool) -> RunHistoryRecord {
             })
             .collect(),
         triggering_identity,
+        actor: run.actor.as_ref().filter(|_| audit).map(|actor| JobActor {
+            name: actor.id.to_string(),
+            token_id: actor.token_id.clone().filter(|t| !t.is_empty()),
+        }),
         session_source,
         git_commit,
         git_branch,
@@ -659,6 +663,16 @@ fn print_runs_table(output: &HistoryOutput) {
     }
 }
 
+/// The ACTOR cell of the audit table: the person's name cut to 17 bytes, or `-`.
+/// A `PrincipalId` is checked ASCII, so the cut cannot split a character.
+fn actor_cell(run: &RunRecord) -> String {
+    let full = run
+        .actor
+        .as_ref()
+        .map_or_else(|| "-".to_string(), |a| a.id.to_string());
+    full.chars().take(17).collect()
+}
+
 fn print_audit_table(runs: &[RunRecord]) {
     if runs.is_empty() {
         return;
@@ -666,10 +680,10 @@ fn print_audit_table(runs: &[RunRecord]) {
     println!();
     println!("Governance audit trail (--audit):");
     println!(
-        "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
-        "RUN ID", "IDENTITY", "SOURCE", "COMMIT", "BRANCH", "CATALOG", "HOST"
+        "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
+        "RUN ID", "IDENTITY", "ACTOR", "SOURCE", "COMMIT", "BRANCH", "CATALOG", "HOST"
     );
-    println!("{}", "-".repeat(112));
+    println!("{}", "-".repeat(131));
     for run in runs {
         let run_id = &run.run_id;
         let identity = run.triggering_identity.as_deref().unwrap_or("-");
@@ -678,6 +692,8 @@ fn print_audit_table(runs: &[RunRecord]) {
         } else {
             identity
         };
+        let actor = actor_cell(run);
+        let actor = actor.as_str();
         let source = session_source_str(run.session_source);
         let commit = run
             .git_commit
@@ -703,8 +719,8 @@ fn print_audit_table(runs: &[RunRecord]) {
             host_full
         };
         println!(
-            "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
-            run_id, identity, source, commit, branch, catalog, host
+            "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} {:<12}",
+            run_id, identity, actor, source, commit, branch, catalog, host
         );
     }
     println!();
@@ -832,12 +848,14 @@ mod tests {
 
     fn sample_record() -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: "run-abc-001".to_string(),
             started_at: Utc::now(),
             finished_at: Utc::now() + chrono::Duration::seconds(30),
             status: RunStatus::Success,
             models_executed: vec![ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "orders".to_string(),
@@ -937,6 +955,37 @@ mod tests {
             store.cache_evictions()
         };
         assert_eq!(unbudgeted, 0, "the fixture no longer discriminates");
+    }
+
+    fn named_actor(name: &str, token_id: Option<&str>) -> rocky_core::config::PrincipalRef {
+        rocky_core::config::PrincipalRef {
+            id: rocky_core::config::PrincipalId::try_from(name.to_string()).unwrap(),
+            source: rocky_core::config::PrincipalIdSource::ServeToken,
+            token_id: token_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_actor_shows_in_audit_output_and_the_table_cell() {
+        let mut run = sample_record();
+        assert_eq!(actor_cell(&run), "-");
+        run.actor = Some(named_actor("alice", Some("laptop")));
+        let actor = record_to_history(&run, true).actor.expect("actor");
+        assert_eq!(actor.name, "alice");
+        assert_eq!(actor.token_id.as_deref(), Some("laptop"));
+        assert_eq!(actor_cell(&run), "alice");
+        assert!(record_to_history(&run, false).actor.is_none());
+
+        // No token id, or an empty one, leaves the key out of the JSON.
+        for token in [None, Some("")] {
+            run.actor = Some(named_actor("alice", token));
+            let json = serde_json::to_value(record_to_history(&run, true)).unwrap();
+            assert!(json["actor"].get("token_id").is_none(), "{token:?}");
+            assert_eq!(json["actor"]["name"], "alice");
+        }
+
+        run.actor = Some(named_actor("a-person-with-a-long-name", None));
+        assert_eq!(actor_cell(&run), "a-person-with-a-l");
     }
 
     #[test]
@@ -1075,6 +1124,7 @@ mod tests {
 
     fn run_with(run_id: &str, execs: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: Utc::now(),
@@ -1162,6 +1212,7 @@ mod tests {
 
     fn make_exec(duration_ms: u64, rows_affected: Option<u64>, status: &str) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),

@@ -2272,6 +2272,7 @@ pub(crate) mod tests {
     ) -> ModelExecution {
         let now = Utc.with_ymd_and_hms(2026, 4, 21, 12, 0, 0).unwrap();
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             upstream_reads: None,
@@ -2318,6 +2319,7 @@ pub(crate) mod tests {
     ) -> RunRecord {
         let finished = started + chrono::Duration::milliseconds(10_000);
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at: started,

@@ -9,6 +9,23 @@ from typing import Any
 from pydantic import BaseModel, conint
 
 
+class JobActor(BaseModel):
+    """
+    The person a checked named token stands for (`rocky serve --token-file`).
+
+    It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+    """
+
+    name: str
+    """
+    The person: the entry's `name` in the token file.
+    """
+    token_id: str | None = None
+    """
+    Which of that person's tokens was used. Absent when the record does not say.
+    """
+
+
 class JobKind15(StrEnum):
     """
     `rocky run` — materializes tables. Takes the mutation permit.
@@ -168,6 +185,14 @@ class JobStatus(BaseModel):
     The presentation type over `rocky-core`'s `PersistedJob`: it carries the same lifecycle facts with typed [`JobKind`]/[`JobState`] enums for embedder ergonomics, and — once the job is terminal — the canonical `RunOutput` / `PlanOutput` / `ApplyOutput` the underlying subprocess emitted, embedded **verbatim** in [`result`](Self::result). An embedder switches on [`kind`](Self::kind) to know which schema `result` conforms to (the same `run` / `plan` / `apply` schemas the CLI exports).
     """
 
+    actor: JobActor | None = None
+    """
+    The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run.
+    """
+    cancelled_by: JobActor | None = None
+    """
+    The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`.
+    """
     error: str | None = None
     """
     Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.
@@ -175,6 +200,10 @@ class JobStatus(BaseModel):
     finished_at: str | None = None
     """
     When the job reached a terminal state (RFC 3339), or `null` if not yet.
+    """
+    from_scheduler: bool | None = None
+    """
+    `true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.
     """
     job_id: str
     """
@@ -198,10 +227,6 @@ class JobStatus(BaseModel):
     )
     """
     Which operation the job wraps.
-    """
-    principal: str | None = None
-    """
-    The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.
     """
     result: Any | None = None
     """

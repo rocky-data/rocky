@@ -27,6 +27,7 @@ pub mod lsp;
 pub mod project_gates;
 pub(crate) mod schema_cache_throttle;
 pub mod state;
+pub mod token_file;
 pub mod ui;
 pub mod ui_session;
 pub mod watch;

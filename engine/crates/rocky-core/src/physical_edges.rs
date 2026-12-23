@@ -263,12 +263,30 @@ pub enum UnboundReason {
 /// Public because the compile-time resolver asks the same question about the
 /// same two strings (#1354) and a second spelling of this fold is a second
 /// matcher that can disagree with this one.
+///
+/// Every letter is lower-cased, not only ASCII ones, as the read side does
+/// (#3183).
 #[must_use]
 pub fn fold_identifier(s: &str) -> String {
-    s.trim()
-        .trim_matches('"')
-        .trim_matches('`')
-        .to_ascii_lowercase()
+    unquote_identifier(s).to_lowercase()
+}
+
+/// One part of a name without its quotes, in the case it is written in.
+#[must_use]
+pub fn unquote_identifier(s: &str) -> String {
+    let s = s.trim();
+    // One quoted name: `[orders]`, or `"a""b"` with its own quote doubled.
+    let quoted = ['"', '`', '['].into_iter().find_map(|open| {
+        let close = if open == '[' { ']' } else { open };
+        let inner = s.strip_prefix(open)?.strip_suffix(close)?;
+        Some(inner.replace(&format!("{close}{close}"), &close.to_string()))
+    });
+    match quoted {
+        Some(name) => name,
+        // A part split out of a longer quoted name (BigQuery's
+        // `` `proj.ds.table` ``) keeps only one of its quotes.
+        None => s.trim_matches('"').trim_matches('`').to_string(),
+    }
 }
 
 /// Whether a bare reference spelled with `model_name` names the table this
@@ -830,6 +848,25 @@ mod tests {
         sql: &'a str,
     ) -> PhysicalEdgeModel<'a> {
         m(name, "", schema, table, sql).with_effective_catalog(effective)
+    }
+
+    /// #3038: a quoted name is unwrapped whole, its doubled quote included.
+    #[test]
+    fn fold_identifier_unwraps_every_quote_style() {
+        for (written, folded) in [
+            ("Orders", "orders"),
+            ("\"Orders\"", "orders"),
+            ("`Orders`", "orders"),
+            ("[Orders]", "orders"),
+            ("\"a\"\"b\"", "a\"b"),
+            ("`a``b`", "a`b"),
+            ("[a]]b]", "a]b"),
+            // The parts of one quoted name that was split at its dots.
+            ("`proj", "proj"),
+            ("table`", "table"),
+        ] {
+            assert_eq!(super::fold_identifier(written), folded, "{written}");
+        }
     }
 
     /// The bare-name rule shared by the compile-time resolver (which reports
@@ -1718,5 +1755,12 @@ mod tests {
             let d = derive_physical_edges(&models, &[]);
             assert_eq!(d.edges, vec![pair("mart", "dotted")], "{d:?}");
         }
+    }
+
+    /// #3183: a target outside ASCII folds as the read side folds it.
+    #[test]
+    fn fold_identifier_lower_cases_every_letter() {
+        assert_eq!(fold_identifier("ÉTÉ"), "été");
+        assert_eq!(fold_identifier("\"ÉTÉ\""), "été");
     }
 }

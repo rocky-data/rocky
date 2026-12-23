@@ -4,14 +4,16 @@
 //!
 //! ```text
 //! WITH "Orders" AS (...) SELECT ... FROM orders
-//!   DuckDB      ignores case            -> the CTE
+//!   DuckDB      ignores ASCII case      -> the CTE
 //!   PostgreSQL  keeps the quoted case   -> the table `orders`
 //!   Snowflake   depends on a setting    -> not known
 //! ```
 //!
-//! So a lookup has three answers, not two. When the target's rules disagree,
-//! the read is [`WithRead::Unsure`] and its columns are not known: naming
-//! either relation could give a column the wrong type.
+//! So a lookup has four answers, not two. When the target's rules disagree
+//! about a table, the read is [`WithRead::Unsure`] and its columns are not
+//! known: naming either relation could give a column the wrong type. When they
+//! agree it is a `WITH` name but not which one, it is [`WithRead::SomeCte`]:
+//! never a table, and its columns are not known either.
 //!
 //! The rules of each warehouse live with the warehouse list, in
 //! `rocky_compiler::with_names`. They travel with
@@ -23,8 +25,12 @@ use sqlparser::ast;
 /// One rule a warehouse can compare two names by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameRule {
-    /// Case never matters, quoted or not.
+    /// Case never matters, quoted or not. Whether a letter outside ASCII
+    /// folds is not claimed.
     IgnoreCase,
+    /// ASCII case never matters, quoted or not; a letter outside ASCII keeps
+    /// its case. DuckDB's rule.
+    IgnoreAsciiCase,
     /// An unquoted name folds to upper case; a quoted one stays as spelled.
     UnquotedUpper,
     /// An unquoted name folds to lower case; a quoted one stays as spelled.
@@ -34,8 +40,9 @@ pub enum NameRule {
 }
 
 impl NameRule {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::IgnoreCase,
+        Self::IgnoreAsciiCase,
         Self::UnquotedUpper,
         Self::UnquotedLower,
         Self::AsSpelled,
@@ -45,10 +52,13 @@ impl NameRule {
     /// depends on how the warehouse folds a letter outside ASCII: DuckDB
     /// leaves `É` and `é` apart, others may not.
     fn same(self, a: &Name, b: &Name) -> Option<bool> {
+        if self == Self::IgnoreAsciiCase {
+            return Some(a.value.eq_ignore_ascii_case(&b.value));
+        }
         let folded = |unicode: bool| {
             let fold = |name: &Name| {
                 let keep = match self {
-                    Self::IgnoreCase => false,
+                    Self::IgnoreCase | Self::IgnoreAsciiCase => false,
                     Self::UnquotedUpper | Self::UnquotedLower => name.quoted,
                     Self::AsSpelled => true,
                 };
@@ -74,11 +84,11 @@ impl NameRule {
 pub struct NameRules(u8);
 
 impl NameRules {
-    /// Case never matters: DuckDB's rule, and the one used when no warehouse
-    /// is known (#2696).
+    /// Case never matters: the rule used when no warehouse is known (#2696).
     pub const IGNORE_CASE: Self = Self::NONE.with(NameRule::IgnoreCase);
     /// Any rule at all, for a warehouse Rocky does not know.
     pub const ANY: Self = Self::IGNORE_CASE
+        .with(NameRule::IgnoreAsciiCase)
         .with(NameRule::UnquotedUpper)
         .with(NameRule::UnquotedLower)
         .with(NameRule::AsSpelled);
@@ -129,7 +139,8 @@ impl Name {
     fn parse(read: &str) -> Option<Self> {
         let close = match read.chars().next()? {
             '[' => ']',
-            quote @ ('"' | '`') => quote,
+            // DuckDB reads `FROM 'updates'` as the name `updates`.
+            quote @ ('"' | '`' | '\'') => quote,
             _ => {
                 return (!read.contains('.')).then(|| Self {
                     value: read.to_string(),
@@ -160,8 +171,49 @@ pub enum WithRead<T> {
     Cte(T),
     /// None of them, on any of those warehouses.
     NotACte,
-    /// It depends on the warehouse, or on a setting Rocky does not read.
+    /// A `WITH` name on every one of those warehouses, but which one depends
+    /// on the warehouse or a setting.
+    SomeCte,
+    /// A `WITH` name or a table: it depends on the warehouse, or on a setting
+    /// Rocky does not read.
     Unsure,
+}
+
+/// What one [`NameRule`] makes of a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnderRule {
+    /// The entry at this index.
+    At(usize),
+    /// Some entry, not known which.
+    SomeName,
+    /// No entry.
+    Nothing,
+    /// An entry or none.
+    Unknown,
+}
+
+impl UnderRule {
+    /// What two rules make of a read together.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            _ if self == other => self,
+            (Self::At(_) | Self::SomeName, Self::At(_) | Self::SomeName) => Self::SomeName,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Whether the single identifier `reference` names the relation bound as
+/// `binding`, under every rule in `rules`. `None` when it depends on the
+/// warehouse, or on a setting Rocky does not read (#3183).
+pub fn same_name(rules: NameRules, binding: &ast::Ident, reference: &ast::Ident) -> Option<bool> {
+    let mut names = WithNames::new(rules);
+    names.insert(binding, ());
+    match names.get(&reference.to_string()) {
+        WithRead::Cte(&()) => Some(true),
+        WithRead::NotACte => Some(false),
+        WithRead::SomeCte | WithRead::Unsure => None,
+    }
 }
 
 /// The `WITH` names in scope of one query, and what each holds (#2674).
@@ -190,11 +242,26 @@ impl<V> WithNames<V> {
         self.entries.push((name, value));
     }
 
+    /// How many names are in scope.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no name is in scope.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop the names brought into scope after the first `len`, as when a
+    /// query ends.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
     /// What the read spelled `read` (as SQL text) reaches: `cte` of the
     /// `WITH` name it reads, or `outer` when it reads none of these names.
     ///
-    /// `None`, without asking `outer`, when Rocky cannot tell which of the two
-    /// it is.
+    /// `None`, without asking `outer`, when Rocky cannot tell what it reads.
     pub fn resolve<'v, R>(
         &'v self,
         read: &str,
@@ -204,7 +271,7 @@ impl<V> WithNames<V> {
         match self.get(read) {
             WithRead::Cte(value) => Some(cte(value)),
             WithRead::NotACte => outer(),
-            WithRead::Unsure => None,
+            WithRead::SomeCte | WithRead::Unsure => None,
         }
     }
 
@@ -216,22 +283,35 @@ impl<V> WithNames<V> {
         let Some(read) = Name::parse(read) else {
             return WithRead::NotACte;
         };
-        // Newest first. The first name that is not a clear miss decides: past
-        // an unsure one, an older name or a table is only a guess.
-        for (name, value) in self.entries.iter().rev() {
-            let mut answers = self.rules.iter().map(|rule| rule.same(name, &read));
-            let Some(first) = answers.next() else {
-                return WithRead::Unsure;
-            };
-            match first {
-                Some(same) if answers.all(|answer| answer == first) => {
-                    if same {
-                        return WithRead::Cte(value);
-                    }
-                }
-                _ => return WithRead::Unsure,
+        let merged = self
+            .rules
+            .iter()
+            .map(|rule| self.under(rule, &read))
+            .reduce(UnderRule::merge);
+        match merged {
+            Some(UnderRule::At(at)) => WithRead::Cte(&self.entries[at].1),
+            Some(UnderRule::SomeName) => WithRead::SomeCte,
+            Some(UnderRule::Nothing) => WithRead::NotACte,
+            Some(UnderRule::Unknown) | None => WithRead::Unsure,
+        }
+    }
+
+    /// What `rule` alone makes of `read`, newest name first.
+    fn under(&self, rule: NameRule, read: &Name) -> UnderRule {
+        // Whether a newer name may or may not be the one read.
+        let mut maybe = false;
+        for (at, (name, _)) in self.entries.iter().enumerate().rev() {
+            match rule.same(name, read) {
+                Some(true) if maybe => return UnderRule::SomeName,
+                Some(true) => return UnderRule::At(at),
+                Some(false) => {}
+                None => maybe = true,
             }
         }
-        WithRead::NotACte
+        if maybe {
+            UnderRule::Unknown
+        } else {
+            UnderRule::Nothing
+        }
     }
 }

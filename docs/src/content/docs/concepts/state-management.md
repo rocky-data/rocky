@@ -41,7 +41,7 @@ A newer engine migrates an older store forward on first open. An older engine re
 
 The version moves when an older engine would misread a newer record. A read-only command (`rocky state`, `rocky history`, `rocky serve`) reads a table that a store stamped below the version lacks as empty. During a rolling upgrade, an older process keeps its own `v<N>/` remote key and does not see rows that newer processes record under the newer key.
 
-The current version is v36. Recent additions: v31 lets a checkpoint list the targets whose post-copy checks still owe a run (an engine at v30 or older ignores the list and would skip those checks); v32 adds `environments` and `publish_history`; v33 marks a `rocky review --approve` row in the policy-decision ledger as an approval (a v32 engine would read it as a policy `allow`); v34 adds `connector_state` (the saved state and committed batch count of each [child connector](/guides/child-connectors/), replicated); v35 adds `ai_usage` (one row per AI call that returned a response, read by `rocky cost --month <YYYY-MM> --by product`); v36 adds `product_volume_breaches` (one marker per product output model whose `error` volume range was breached and not yet rebuilt, replicated).
+The current version is v37. Recent additions: v31 lets a checkpoint list the targets whose post-copy checks still owe a run (an engine at v30 or older ignores the list and would skip those checks); v32 adds `environments` and `publish_history`; v33 marks a `rocky review --approve` row in the policy-decision ledger as an approval (a v32 engine would read it as a policy `allow`); v34 adds `connector_state` (the saved state and committed batch count of each [child connector](/guides/child-connectors/), replicated); v35 adds `ai_usage` (one row per AI call that returned a response, read by `rocky cost --month <YYYY-MM> --by product`); v36 adds `product_volume_breaches` (one marker per product output model whose `error` volume range was breached and not yet rebuilt, replicated); v37 adds the name of a `rocky serve` [named token](/guides/embedding/#named-tokens)'s holder to policy decisions, runs and product approvals (a v36 engine would read such a decision as made by nobody).
 
 `ai_usage` is local-only: a call counts in the store of the machine that made it, and a month that began before its `ai_usage_since` stamp reports its AI part as `partial`. The LSP and MCP servers never write the store: they append to `<state file>.ai-usage.jsonl`, and the next process that holds the writer moves the lines in. While a `product_volume_breaches` marker is open, `rocky run` fails that model. `rocky product clear-breach` deletes a marker and `rocky product status` lists them ([product volume ranges](/reference/commands/products/)).
 
@@ -211,14 +211,14 @@ Some S3-compatible stores accept conditional-write headers and ignore them, so e
 
 ### Schema upgrade and remote state
 
-Remote state lives under a key that names the schema version: `<s3_prefix>v36/state.redb` on S3 or GCS, `<valkey_prefix>v36:state.redb` on Valkey. When the current key is absent, Rocky probes older versions newest first, down to `v22`, and restores the first it finds. The run migrates it in place and uploads it under the current key. The policy ledger, run history and watermarks carry over.
+Remote state lives under a key that names the schema version: `<s3_prefix>v37/state.redb` on S3 or GCS, `<valkey_prefix>v37:state.redb` on Valkey. When the current key is absent, Rocky probes older versions newest first, down to `v22`, and restores the first it finds. The run migrates it in place and uploads it under the current key. The policy ledger, run history and watermarks carry over.
 
 ```
-   download: v36 key? ── present ──▶ restore v36
+   download: v37 key? ── present ──▶ restore v37
                  │
                absent
                  ▼
-             v35 key? ── present ──▶ restore v35, upload writes v36
+             v36 key? ── present ──▶ restore v36, upload writes v37
                  │
                absent
                  ▼

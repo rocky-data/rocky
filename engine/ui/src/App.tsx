@@ -37,7 +37,7 @@ import { laneFromPath, navigateTo, usePathname, type Lane } from "./router";
 import {
   OperatorBanner,
   WriteAccessProvider,
-  accessFromScope,
+  accessFromMeta,
   type WriteAccess,
 } from "./operator";
 
@@ -316,6 +316,7 @@ function SessionExpired() {
         <>
           Open the newest <code>Rocky UI:</code> link from the console. Each start of{" "}
           <code>rocky serve --ui</code> makes a new one, and a restart ends the old session.
+          If you have your own token, <a href="/login">sign in again</a>.
         </>
       }
     />
@@ -668,7 +669,7 @@ export function App({
   const engineLine = expired ? null : (engine ?? <EngineLine state={engineState} />);
   // What the page may change. Until the engine has said, nothing.
   const access: WriteAccess | null =
-    engineState.kind === "ready" ? accessFromScope(engineState.meta.token_scope) : null;
+    engineState.kind === "ready" ? accessFromMeta(engineState.meta) : null;
   const areaLabel = AREAS.find((entry) => entry.id === area)?.label ?? "Rocky";
   // Read once the engine has answered, never before: until then the page
   // does not know it has a session, and after expiry there is none.

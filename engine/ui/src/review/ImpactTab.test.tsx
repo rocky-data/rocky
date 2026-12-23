@@ -74,7 +74,7 @@ function client(result: unknown = DIFF): JobClient & { submit: ReturnType<typeof
 }
 
 function operator(ui: React.ReactNode) {
-  return <WriteAccessProvider value={{ kind: "operator", scope: "full" }}>{ui}</WriteAccessProvider>;
+  return <WriteAccessProvider value={{ kind: "operator", scope: "full", canApprove: true }}>{ui}</WriteAccessProvider>;
 }
 
 async function runDiff(jobs: JobClient) {

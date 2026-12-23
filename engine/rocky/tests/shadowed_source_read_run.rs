@@ -65,6 +65,9 @@ fn project(root: &Path) {
         "reader",
         "depends_on = [\"orders\"]\n",
     );
+    // A reader of the model's target table, under another name (#3059).
+    write_model(&models, "rv", "SELECT id FROM orders_v2", "rv", "");
+    write_model(&models, "rv_star", "SELECT * FROM orders_v2", "rv_star", "");
     write_model(
         &models,
         "star",
@@ -153,6 +156,31 @@ fn a_read_of_a_shadowed_source_is_typed_as_the_run_builds_it() {
     let conn = duckdb::Connection::open(tmp.path().join("warehouse.duckdb")).unwrap();
     // The source table's own nullability: what a direct read carries.
     let source: Vec<(String, String, bool)> = describe(&conn, "orders");
+    let rv = ir
+        .models
+        .iter()
+        .find(|m| &*m.name == "rv")
+        .expect("rv is in the IR");
+    assert_eq!(
+        rv.typed_columns[0].data_type,
+        rocky_ir::RockyType::String,
+        "a read of the model's target table is typed from the model"
+    );
+    assert_eq!(describe(&conn, "rv")[0].1, "VARCHAR");
+    let rv_star = ir
+        .models
+        .iter()
+        .find(|m| &*m.name == "rv_star")
+        .expect("rv_star is in the IR");
+    assert_eq!(
+        rv_star
+            .typed_columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.clone()))
+            .collect::<Vec<_>>(),
+        [("id", rocky_ir::RockyType::String)],
+        "a star over the model's target table expands the model"
+    );
     for reader in ["later_layer", "reader", "star"] {
         let built = describe(&conn, reader);
         let model = ir
@@ -212,13 +240,11 @@ enum Writer {
 ///
 /// - No writer, source: the run reads the source, and Rocky types the reads
 ///   from it (the #2674 bug: before, it took model `orders`' VARCHAR).
-/// - A writer: `resolve.rs` binds the read to `w` by table name, ignoring the
-///   schema. The run reads `w`'s table when `w` writes `main`, and the source
-///   when `w` writes `staging`. Rocky cannot tell which, so the read itself is
-///   Unknown. The upstream-model check still compares model `orders`'s
-///   VARCHAR with `w`'s DOUBLE and refuses the compile (`E001`), as before
-///   #2674: that walk is keyed by model, not by read (#2695). This test pins
-///   that refusal, so the fix for #2695 must update it.
+/// - A writer in `main`: `resolve.rs` binds the read to `w`, the run reads
+///   `w`'s table, and Rocky types the read from `w` (#3059).
+/// - A writer in `staging`: the run reads the source, not `w`'s table, and
+///   Rocky types the read from the source. Before #3059 both writer cases
+///   were refused with a false `E001` against model `orders`.
 /// - No source and no writer: the run fails, and Rocky claims no type.
 ///
 /// In every cell, a type Rocky claims is the type DuckDB built.
@@ -288,37 +314,20 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
                 }
             }
 
-            if schema.is_some() {
-                let compile = rocky(root, &["compile", "--with-seed", "--output", "json"]);
-                let doc: serde_json::Value = serde_json::from_slice(&compile.stdout)
-                    .unwrap_or_else(|e| panic!("{cell}: {e}: {}", text(&compile)));
-                let mut errors: Vec<(String, String)> = doc["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|d| {
-                        d["severity"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
-                    })
-                    .map(|d| {
-                        (
-                            d["code"].as_str().unwrap().to_string(),
-                            d["model"].as_str().unwrap().to_string(),
-                        )
-                    })
-                    .collect();
-                errors.sort();
-                assert_eq!(
-                    errors,
-                    [
-                        ("E001".to_string(), "rc".to_string()),
-                        ("E001".to_string(), "rs".to_string()),
-                    ],
-                    "{cell}"
-                );
-                continue;
-            }
+            let compile = rocky(root, &["compile", "--with-seed", "--output", "json"]);
+            let doc: serde_json::Value = serde_json::from_slice(&compile.stdout)
+                .unwrap_or_else(|e| panic!("{cell}: {e}: {}", text(&compile)));
+            let errors: Vec<&serde_json::Value> = doc["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| {
+                    d["severity"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                })
+                .collect();
+            assert!(errors.is_empty(), "{cell}: {errors:?}");
             let run = rocky(root, &["--output", "json", "run", "--pipeline", "main"]);
             let publish = rocky(
                 root,
@@ -350,7 +359,7 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
 
             // The table the run reads exists unless there is no source and
             // no table `orders` in `main`.
-            let reachable = source;
+            let reachable = source || matches!(writer, Writer::DefaultSchema);
             assert_eq!(run.status.success(), reachable, "{cell}: {}", text(&run));
             if reachable {
                 let conn = duckdb::Connection::open(root.join("warehouse.duckdb")).unwrap();
@@ -373,21 +382,35 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
                 }
             }
 
-            let unknown_id = vec![("id".to_string(), RockyType::Unknown)];
+            let column = |name: &str, ty: RockyType| (name.to_string(), ty);
+            let source_id = vec![column("id", RockyType::Int64)];
+            let writer_id = vec![column("id", RockyType::Float64)];
             match (writer, source) {
-                (Writer::None, true) => {
-                    assert_eq!(rc, vec![("id".to_string(), RockyType::Int64)], "{cell}");
+                (Writer::DefaultSchema, _) => {
+                    assert_eq!(rc, writer_id, "{cell}");
+                    // The star expands `w`, the model the read is bound to.
                     assert_eq!(
                         rs,
                         vec![
-                            ("id".to_string(), RockyType::Int64),
-                            ("extra".to_string(), RockyType::String),
+                            column("id", RockyType::Float64),
+                            column("wcol", RockyType::String),
                         ],
                         "{cell}"
                     );
                 }
-                _ => {
-                    assert_eq!(rc, unknown_id, "{cell}");
+                (_, true) => {
+                    assert_eq!(rc, source_id, "{cell}");
+                    assert_eq!(
+                        rs,
+                        vec![
+                            column("id", RockyType::Int64),
+                            column("extra", RockyType::String),
+                        ],
+                        "{cell}"
+                    );
+                }
+                (_, false) => {
+                    assert_eq!(rc, vec![column("id", RockyType::Unknown)], "{cell}");
                     assert!(rs.is_empty(), "{cell}: {rs:?}");
                 }
             }
@@ -395,16 +418,13 @@ fn every_writer_and_source_cell_is_typed_as_the_run_builds_it_or_not_at_all() {
     }
 }
 
-/// #2674: a mixed-case model name keeps the typing it had before #2674.
-///
-/// Lineage lowercases a nested read, so the read binding cannot tell a
-/// nested `Eph` from a table `eph`. The ephemeral model `Eph` (DOUBLE) and a
-/// source table `"Eph"` (VARCHAR) share the name; the run inlines the
-/// ephemeral model wherever the SQL spells `Eph`, so every reader here reads
-/// DOUBLE. Rocky must not take the source's VARCHAR: no `SUM(VARCHAR)`
-/// error (`E042`), and every type it claims is the one DuckDB built.
+/// #2674, #3059: the ephemeral model `Eph` (DOUBLE) and a source table `"Eph"`
+/// (VARCHAR) share the name; the run inlines the ephemeral model wherever the
+/// SQL spells `Eph`, so every reader here reads DOUBLE. Rocky must not take the
+/// source's VARCHAR: no `SUM(VARCHAR)` error (`E042`), and every type it
+/// claims is the one DuckDB built.
 #[test]
-fn a_mixed_case_model_name_is_typed_as_before() {
+fn a_mixed_case_ephemeral_model_is_never_typed_from_the_source() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::write(
@@ -512,4 +532,147 @@ fn a_mixed_case_model_name_is_typed_as_before() {
             .collect::<Vec<_>>(),
         [("status", rocky_ir::RockyType::Float64)]
     );
+}
+
+/// Run the project at `root`; return the typed IR and the warehouse it built.
+fn run_and_type(root: &Path) -> (rocky_ir::ProjectIr, duckdb::Connection) {
+    let run = rocky(root, &["--output", "json", "run", "--pipeline", "main"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let publish = rocky(
+        root,
+        &[
+            "publish-ir",
+            "--models",
+            "models",
+            "--with-seed",
+            "--out",
+            "snapshot.json",
+        ],
+    );
+    assert!(publish.status.success(), "{}", text(&publish));
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("snapshot.json")).unwrap()).unwrap();
+    let ir = serde_json::from_value(snapshot["ir"].clone()).unwrap();
+    let conn = duckdb::Connection::open(root.join("warehouse.duckdb")).unwrap();
+    (ir, conn)
+}
+
+fn assert_typed_as_built(
+    ir: &rocky_ir::ProjectIr,
+    conn: &duckdb::Connection,
+    reader: &str,
+    column: &str,
+    expected: &str,
+) {
+    let built = describe(conn, reader);
+    let built_type = built.iter().find(|(c, ..)| c == column).map(|c| &c.1);
+    assert_eq!(
+        built_type.map(String::as_str),
+        Some(expected),
+        "{reader} run"
+    );
+    let model = ir.models.iter().find(|m| &*m.name == reader).unwrap();
+    let typed = model
+        .typed_columns
+        .iter()
+        .find(|c| c.name == column)
+        .unwrap_or_else(|| panic!("{reader}.{column}: {:?}", model.typed_columns));
+    assert_eq!(typed.data_type, rocky_type(expected), "{reader}.{column}");
+}
+
+fn duckdb_project(root: &Path, seed: &str) {
+    fs::write(
+        root.join("rocky.toml"),
+        "[adapter.wh]\ntype = \"duckdb\"\npath = \"warehouse.duckdb\"\n\
+         [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+         [pipeline.main.target]\nadapter = \"wh\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("data/seed.sql"), seed).unwrap();
+    fs::create_dir_all(root.join("models")).unwrap();
+}
+
+/// A read nested in a `WITH` body keeps its spelling, so an
+/// ephemeral model named with a capital is bound and typed, not the source
+/// table of the same name (#3059).
+#[test]
+fn a_nested_read_of_a_mixed_case_ephemeral_model_is_typed_from_the_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = "CREATE TABLE \"Eph\" (status VARCHAR NOT NULL);";
+    duckdb_project(root, source);
+    let models = root.join("models");
+    fs::write(
+        models.join("e_upper.sql"),
+        "SELECT CAST(1.5 AS DOUBLE) AS status",
+    )
+    .unwrap();
+    fs::write(
+        models.join("e_upper.toml"),
+        "name = \"Eph\"\n[strategy]\ntype = \"ephemeral\"\n\
+         [target]\ncatalog = \"warehouse\"\nschema = \"main\"\ntable = \"Eph\"\n",
+    )
+    .unwrap();
+    let readers = [
+        (
+            "rd_cte",
+            "WITH c AS (SELECT status FROM Eph) SELECT status FROM c",
+        ),
+        ("rd_star", "WITH c AS (SELECT * FROM Eph) SELECT * FROM c"),
+    ];
+    for (name, sql) in readers {
+        write_model(&models, name, sql, name, "");
+    }
+    duckdb::Connection::open(root.join("warehouse.duckdb"))
+        .unwrap()
+        .execute_batch(source)
+        .unwrap();
+
+    let (ir, conn) = run_and_type(root);
+    for (reader, _) in readers {
+        assert_typed_as_built(&ir, &conn, reader, "status", "DOUBLE");
+    }
+}
+
+/// A read spelled like a model with a capital reaches the table that is
+/// WRITTEN under that name, as any other bare read does (#1354, #3059).
+/// `Customers` writes `customers_v2`; `dim_customers` writes `customers`.
+#[test]
+fn a_read_spelled_like_a_mixed_case_model_follows_the_written_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    duckdb_project(root, "");
+    let models = root.join("models");
+    write_model(
+        &models,
+        "Customers",
+        "SELECT CAST('x' AS VARCHAR) AS id",
+        "customers_v2",
+        "",
+    );
+    write_model(
+        &models,
+        "dim_customers",
+        "SELECT CAST(1 AS BIGINT) AS id",
+        "customers",
+        "",
+    );
+    let readers = [
+        ("rd_top", "SELECT id FROM Customers"),
+        ("rd_star", "SELECT * FROM Customers"),
+        (
+            "rd_cte",
+            "WITH c AS (SELECT id FROM Customers) SELECT id FROM c",
+        ),
+    ];
+    for (name, sql) in readers {
+        write_model(&models, name, sql, name, "");
+    }
+    duckdb::Connection::open(root.join("warehouse.duckdb")).unwrap();
+
+    let (ir, conn) = run_and_type(root);
+    for (reader, _) in readers {
+        assert_typed_as_built(&ir, &conn, reader, "id", "BIGINT");
+    }
 }

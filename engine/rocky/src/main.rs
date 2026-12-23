@@ -178,6 +178,15 @@ struct Cli {
     #[arg(long = "principal-id", global = true, value_name = "ID")]
     principal_id: Option<String>,
 
+    /// Read who is acting from stdin. `rocky serve` starts a job with it; see
+    /// `rocky_core::serve_caller`.
+    #[arg(
+        long = "caller-from-stdin",
+        hide = true,
+        conflicts_with = "principal_id"
+    )]
+    caller_from_stdin: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -185,7 +194,11 @@ struct Cli {
 /// Resolve who is acting, for the `principal_ref` every decision row carries
 /// (RV4-P1).
 ///
-/// Precedence: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
+/// The person `rocky serve` handed to this process wins ([`adopt_serve_caller`]
+/// refuses to have another name beside it). That is the only way to the source
+/// `serve_token`.
+///
+/// Otherwise the precedence is: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
 /// `mcp-<profile>` when `mcp_profile` is set (only `rocky mcp` passes it),
 /// then `unnamed`. An invalid flag or env value is a hard error, the same
 /// fail-closed rule as `ROCKY_PRINCIPAL`. A `ROCKY_PRINCIPAL_ID` that is not
@@ -198,6 +211,9 @@ fn resolve_cli_principal_id(
     flag: Option<&str>,
     mcp_profile: Option<&str>,
 ) -> Result<rocky_core::config::PrincipalRef> {
+    if let Some(caller) = rocky_core::serve_caller::current() {
+        return Ok(caller.clone());
+    }
     let env = match std::env::var("ROCKY_PRINCIPAL_ID") {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -2028,6 +2044,12 @@ enum Command {
         pipeline: Option<String>,
     },
 
+    /// Make named tokens for `rocky serve --token-file`
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+
     /// Start HTTP API server exposing the compiler's semantic graph
     Serve {
         /// Models directory (defaults to `models`)
@@ -2065,7 +2087,30 @@ enum Command {
         /// `--allowed-host` or `--allowed-origin` is given.
         #[arg(long)]
         token: Option<String>,
-        /// What `--token` may do. `full` (the default) reaches every route.
+        /// A TOML file with one named token per entry, so each job record says
+        /// who submitted it. Falls back to `ROCKY_SERVE_TOKEN_FILE`. Replaces
+        /// `--token`, `--token-scope` and `--read-only`, which are refused
+        /// with it. Every API request then needs a token, on loopback too,
+        /// except `GET /api/v1/health` and the signed webhook. `--scheduler`
+        /// needs `ROCKY_WEBHOOK_SECRET`. The file is read on every request
+        /// with a token, so a revoked token stops at once. It must be outside
+        /// the project, and not writable by other local users. A `full` entry
+        /// is accepted only on a loopback bind with no `--allowed-host` and no
+        /// `--allowed-origin`, or with `--tls-terminated`. Unix only.
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// States that a proxy in front of this server terminates TLS, and
+        /// that nothing else on the network reaches its port. The server
+        /// speaks plain http and cannot check either. It then accepts `full`
+        /// named tokens on a shared server, so people can run, apply and
+        /// approve through the proxy. Needs `--token-file`, and
+        /// `--allowed-host` with the proxy's name. Checks `Host` on every
+        /// bind, marks the session cookie `Secure`, and refuses a sign-in or
+        /// a write from a page loaded over `http` (loopback excepted).
+        #[arg(long = "tls-terminated")]
+        tls_terminated: bool,
+        /// What `--token` may do. `full` (the default) reaches every route,
+        /// but cannot approve: that needs a named token (see `--token-file`).
         /// `read-only` authenticates the same way but is refused `403` on any
         /// request whose method is not `GET`, `HEAD`, or `OPTIONS`. Falls
         /// back to `ROCKY_SERVE_TOKEN_SCOPE`. Setting a scope without a token
@@ -2090,11 +2135,12 @@ enum Command {
         /// source, build with `--features ui`. On loopback with no token
         /// configured, a per-process token is generated: a new one each time
         /// the server starts. It is full scope (operator mode: the UI can
-        /// run, plan, approve and apply as the user running the server)
-        /// unless `--read-only` is given, or `--allowed-host` /
-        /// `--allowed-origin` mark the server as shared. Operator mode is
-        /// for a single-user machine. On a shared host, or any non-loopback
-        /// host, pass `--token` with `--read-only`. With `--scheduler`,
+        /// run, plan and apply as the user running the server, and cannot
+        /// approve: that needs a named token, see `--token-file`) unless
+        /// `--read-only` is given, or `--allowed-host` / `--allowed-origin`
+        /// mark the server as shared. Operator mode is for a single-user
+        /// machine. On a shared host, or any non-loopback host, pass
+        /// `--token` with `--read-only`. With `--scheduler`,
         /// `ROCKY_WEBHOOK_SECRET` is required. Prints the address to open,
         /// token included.
         #[arg(long)]
@@ -2103,7 +2149,8 @@ enum Command {
         /// front of the server. Repeat for each. The `Host` check runs on
         /// every loopback bind and on every `--ui` bind: loopback names and
         /// the bind host are always accepted; any other `Host` is refused
-        /// `421`. A non-loopback bind without `--ui` runs no `Host` check.
+        /// `421`. A non-loopback bind runs the check only with `--ui` or
+        /// `--tls-terminated`.
         /// With `--ui`, marks the server as shared, so the UI keeps a
         /// read-only token.
         #[arg(long = "allowed-host", value_name = "HOST")]
@@ -3580,6 +3627,38 @@ enum StateAction {
     },
 }
 
+/// Subcommands under `rocky token`.
+#[derive(Subcommand)]
+enum TokenAction {
+    /// Make a 256-bit secret and the `[[token]]` entry for it.
+    ///
+    /// The secret goes to stderr, once, and Rocky stores it nowhere. The
+    /// entry goes to stdout and holds a digest, so `>>` to a file saves the
+    /// entry without the secret. A bad value is refused before anything
+    /// prints. Do not run this in CI: a CI log keeps the secret.
+    New {
+        /// This token's own id, such as `alice-laptop`. Never reuse one: this
+        /// command cannot see your file, so it cannot check.
+        #[arg(long)]
+        token_id: String,
+        /// The person who will hold the token, such as `alice`.
+        #[arg(long)]
+        name: String,
+        /// `human`, or `agent` for a token whose jobs follow the agent policy
+        /// rules and which cannot approve.
+        #[arg(long, value_enum)]
+        class: PolicyPrincipalArg,
+        /// What the token may do. `full` runs, applies and approves;
+        /// `read-only` only reads.
+        #[arg(long, value_parser = ["full", "read-only"])]
+        scope: String,
+        /// When the token stops working: an RFC 3339 time in the future, such
+        /// as `2027-06-30T00:00:00Z`, or `never`.
+        #[arg(long)]
+        expires: String,
+    },
+}
+
 /// Subcommands under `rocky state schedule`.
 #[derive(Subcommand)]
 enum ScheduleAction {
@@ -3750,6 +3829,37 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {
     // Windows has no SIGPIPE; `WriteFile` on a closed pipe returns an error
     // that Rust surfaces as `ErrorKind::BrokenPipe` without aborting.
+}
+
+/// Take the caller that `rocky serve` wrote to this job's stdin, then point
+/// stdin at `/dev/null`, so nothing this process starts gets the channel.
+fn adopt_serve_caller(principal_id: Option<&str>) -> Result<()> {
+    // clap checks `conflicts_with` only for a flag given before the
+    // subcommand; one placed after it reaches `cli.principal_id` unchecked.
+    if principal_id.is_some() {
+        anyhow::bail!(
+            "{} cannot be used with --principal-id: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
+    if std::env::var_os("ROCKY_PRINCIPAL_ID").is_some() {
+        anyhow::bail!(
+            "{} cannot be used with ROCKY_PRINCIPAL_ID: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
+    rocky_core::serve_caller::adopt(std::io::stdin().lock())?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let null = std::fs::File::open("/dev/null").context("failed to open /dev/null")?;
+        // SAFETY: both descriptors are open, and no other thread exists yet, so
+        // nothing else is using stdin. `dup2` clears close-on-exec on the copy.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("failed to close the job's stdin");
+        }
+    }
+    Ok(())
 }
 
 /// Synchronous entry point. Parses the CLI first so clap can handle
@@ -3974,6 +4084,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "Integrations and tooling",
         &[
             "serve",
+            "token",
             "lsp",
             "export-schemas",
             "export-openapi",
@@ -4069,6 +4180,10 @@ fn main() -> Result<()> {
     reset_sigpipe();
 
     let cli = parse_cli();
+    // Before anything here can start a process or a thread.
+    if cli.caller_from_stdin {
+        adopt_serve_caller(cli.principal_id.as_deref())?;
+    }
     // A Pipes writer must receive EPIPE as a Rust error. With SIG_DFL,
     // Dagster closing its stream would kill this process before the run
     // releases its idempotency claim. Keep the ordinary CLI pipe behavior
@@ -4361,7 +4476,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!("`rocky review --status` needs a <plan-id>");
                 };
-                rocky_cli::commands::run_review_status(&cli.config, &plan_id, json)
+                rocky_cli::commands::run_review_status(&state_path, &plan_id, json)
             } else {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!(
@@ -5721,6 +5836,8 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             port,
             watch,
             token,
+            token_file,
+            tls_terminated,
             token_scope,
             read_only,
             allowed_origins,
@@ -5786,8 +5903,38 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 poll_interval_seconds,
                 drain_timeout_seconds,
                 serve_state_path.as_deref(),
+                token_file,
+                tls_terminated,
             )
             .await
+        }
+        Command::Token {
+            action:
+                TokenAction::New {
+                    token_id,
+                    name,
+                    class,
+                    scope,
+                    expires,
+                },
+        } => {
+            if matches!(cli.output, Some(OutputFormat::Json | OutputFormat::Md)) {
+                anyhow::bail!(
+                    "rocky token new prints text only, so that its secret does not end up in a \
+                     document that gets logged. Drop --output"
+                );
+            }
+            rocky_cli::commands::run_token_new(
+                &rocky_cli::commands::NewToken {
+                    token_id,
+                    name,
+                    class: class.into(),
+                    scope: scope.parse()?,
+                    expires,
+                },
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }
         Command::Lsp { stdio: _ } => {
             rocky_cli::commands::run_lsp(cli.state_path.clone(), cli.state_namespace.clone()).await
@@ -7582,6 +7729,9 @@ mod tests {
         // `ClientConfig::builder()` consults the process-level default first
         // and only falls back to the (ambiguous, panicking) crate-feature
         // detection when none is installed. After the install it builds.
+        // rustls 0.23.49 deprecates `builder()`. It stays here because
+        // `builder_with_provider()` would skip the lookup under test.
+        #[allow(deprecated)]
         let _config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();

@@ -704,6 +704,79 @@ table = "other"
         );
     }
 
+    /// #3170: after the Snowflake `database` is set, a target recorded without
+    /// one is refused by name, not reported as never recorded.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn reconcile_watermark_names_a_catalogless_target_after_a_database_pin() {
+        use rocky_core::state::{ResumeScope, ResumeTarget};
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("rocky.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[adapter.default]
+type = "snowflake"
+account = "acct"
+username = "user"
+password = "unused"
+warehouse = "wh"
+database = "db"
+[adapter.source]
+type = "duckdb"
+[state]
+backend = "local"
+[pipeline.p]
+type = "replication"
+strategy = "incremental"
+timestamp_column = "ts"
+[pipeline.p.source.discovery]
+adapter = "source"
+[pipeline.p.source.schema_pattern]
+prefix = "src__"
+separator = "__"
+components = ["source"]
+[pipeline.p.target]
+adapter = "default"
+catalog_template = ""
+schema_template = "tgt"
+"#,
+        )
+        .unwrap();
+        let config = load_rocky_config(&config_path).unwrap();
+        let mut endpoint = config.adapters["default"].endpoint_identity();
+        endpoint.locators.remove("database");
+        let state_path = tmp.path().join("state.redb");
+        let store = StateStore::open(&state_path).unwrap();
+        store
+            .init_run_progress(
+                "old",
+                &[".tgt.events".into()],
+                Some(&ResumeScope {
+                    pipeline: "p".into(),
+                    filter: None,
+                    target: Some(ResumeTarget {
+                        adapter: "default".into(),
+                        catalog_template: String::new(),
+                        schema_template: Some("tgt".into()),
+                        separator_role: None,
+                        endpoint,
+                        shadow: None,
+                    }),
+                    source: None,
+                }),
+            )
+            .unwrap();
+        drop(store);
+        let error = state_reconcile_watermark(&config_path, &state_path, "p", &[], true, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no pinned catalog"),
+            "{error:#}"
+        );
+    }
+
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn reconcile_watermark_clears_empty_target_and_resolves_selected_overrides() {
@@ -1002,6 +1075,7 @@ mod retention_sweep_config_tests {
     fn aged_run(id: &str, days_old: i64) -> RunRecord {
         let at = chrono::Utc::now() - chrono::Duration::days(days_old);
         RunRecord {
+            actor: None,
             model_decisions: Vec::new(),
             check_gate_failed: false,
             verify_after_failed: false,

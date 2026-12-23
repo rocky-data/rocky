@@ -29,9 +29,10 @@ function decodeSegment(segment: string): string {
  * The review lane: the queue at `/ui/review`, one plan at
  * `/ui/review/{plan_id}`, and its Impact tab at `/ui/review/{plan_id}/impact`.
  *
- * The queue only reads. The plan page can approve and apply in operator mode
- * (a full-scope session); on a read-only page those buttons are disabled
- * with the reason, and the terminal command stays on the page either way.
+ * The queue only reads. The plan page can apply in operator mode (a
+ * full-scope session), and approve when the session's token names a person.
+ * Otherwise those buttons are disabled with the reason, and the terminal
+ * command stays on the page either way.
  */
 export function ReviewScreen({
   queueLoad,

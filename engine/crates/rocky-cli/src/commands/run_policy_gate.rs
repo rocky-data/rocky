@@ -38,7 +38,7 @@ use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
-    EmptyTouched, GateSubjects, PolicyGate, evaluate_apply_policy_durable,
+    EmptyTouched, GateSubjects, PolicyGate, RunKeys, evaluate_apply_policy_durable_over,
     evaluate_apply_policy_with_store, is_replication_only, marker_freezes_before_gate,
     modelless_pipeline_writes, pipeline_is_replication, resolve_config_models_glob,
     resolve_confined_config_models_dir, run_model_selection,
@@ -124,6 +124,15 @@ impl RunSelection<'_> {
     }
 }
 
+/// The subjects of a direct run, and the models directory and file glob the
+/// gate reads their attributes from.
+type PreRunSubjects = (
+    BTreeMap<String, PolicyCapability>,
+    EmptyTouched,
+    PathBuf,
+    Option<String>,
+);
+
 /// The subjects a run will write before discovery: the compiled models it
 /// executes, or a model-less pipeline's write set. Replication targets are
 /// known only after discovery and are gated in-run by
@@ -138,13 +147,13 @@ fn pre_run_subjects(
     config_path: &Path,
     selection: &RunSelection<'_>,
     branch: bool,
-) -> Result<(BTreeMap<String, PolicyCapability>, EmptyTouched, PathBuf)> {
+) -> Result<PreRunSubjects> {
     let plan = selection_plan(selection);
     let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
     if !selection.model_only() {
         if let Some((writes, empty_touched)) = modelless_pipeline_writes(cfg, selection.pipeline) {
-            return Ok((run_subjects(writes), empty_touched, models_dir));
+            return Ok((run_subjects(writes), empty_touched, models_dir, models_glob));
         }
         if pipeline_is_replication(cfg, selection.pipeline) {
             // The tables are known only after discovery, and the run starts
@@ -160,7 +169,7 @@ fn pre_run_subjects(
                 touched.insert(label, PolicyCapability::Run);
             }
             if is_replication_only(cfg, &plan) {
-                return Ok((touched, EmptyTouched::NoOp, models_dir));
+                return Ok((touched, EmptyTouched::NoOp, models_dir, models_glob));
             }
             // `--all` / `--models`: the model leg runs too.
             let (models, empty_touched) = selected_models(
@@ -170,7 +179,7 @@ fn pre_run_subjects(
                 target_dialects,
             );
             touched.extend(run_subjects(models));
-            return Ok((touched, empty_touched, models_dir));
+            return Ok((touched, empty_touched, models_dir, models_glob));
         }
     }
     let (models, empty_touched) = selected_models(
@@ -179,7 +188,7 @@ fn pre_run_subjects(
         selection,
         target_dialects,
     );
-    Ok((run_subjects(models), empty_touched, models_dir))
+    Ok((run_subjects(models), empty_touched, models_dir, models_glob))
 }
 
 /// The compiled models the run executes, or `Refuse` when the compile fails
@@ -340,7 +349,7 @@ pub(crate) async fn gate_pre_run(
     let Some(gate) = gate.filter(|g| !g.pregated && g.applies(cfg)) else {
         return Ok(());
     };
-    let (touched, empty_touched, models_dir) =
+    let (touched, empty_touched, models_dir, models_glob) =
         pre_run_subjects(cfg, config_path, selection, branch)?;
     gate_subjects(
         gate,
@@ -349,14 +358,18 @@ pub(crate) async fn gate_pre_run(
         run_id,
         &touched,
         empty_touched,
-        &models_dir,
+        (&models_dir, models_glob.as_deref()),
+        RunKeys::Models,
+        &BTreeSet::new(),
         branch,
         &super::compile::target_dialects(Some(cfg), config_path),
     )
     .await
 }
 
-/// Gate an explicit subject set (the `--dag` runner's whole graph).
+/// Gate an explicit subject set (a direct run, or one group of a `--dag`
+/// graph). See [`evaluate_apply_policy_durable_over`] for `attributes`,
+/// `keys` and `external_dependencies`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn gate_subjects(
     gate: &DirectRunGate,
@@ -365,7 +378,9 @@ pub(crate) async fn gate_subjects(
     run_id: &str,
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
-    models_dir: &Path,
+    attributes: (&Path, Option<&str>),
+    keys: RunKeys,
+    external_dependencies: &BTreeSet<String>,
     branch: bool,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<()> {
@@ -375,14 +390,16 @@ pub(crate) async fn gate_subjects(
     let plan_id = ledger_id(run_id);
     let eval_cfg = evaluation_config(cfg, branch);
     let marker_freezes = marker_freezes_before_gate(&eval_cfg, touched).await?;
-    let verdict = evaluate_apply_policy_durable(
+    let verdict = evaluate_apply_policy_durable_over(
         &eval_cfg,
         &plan_id,
         gate.principal,
         &gate.actor,
         touched,
         empty_touched,
-        models_dir,
+        attributes,
+        keys,
+        external_dependencies,
         target_dialects,
         state_path,
         &marker_freezes,
@@ -405,6 +422,8 @@ pub(crate) fn enforce_replication_targets(
     ledger: &StateStore,
     run_id: &str,
     targets: &BTreeSet<String>,
+    // The names a `--dag` sub-run compiles with; empty for a plain run.
+    external_dependencies: &BTreeSet<String>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     branch: bool,
     gate_rows: &mut Vec<PolicyDecisionRecord>,
@@ -435,7 +454,7 @@ pub(crate) fn enforce_replication_targets(
         target_dialects,
         ledger,
         marker_freezes,
-        GateSubjects::ReplicationTargets,
+        GateSubjects::ReplicationTargets(external_dependencies),
         &mut recorded,
     );
     let outcome = enforce(verdict, &plan_id, branch);
@@ -540,32 +559,70 @@ pub(crate) async fn gate_dag<'a>(
     if !gate.applies(cfg) {
         return Ok(());
     }
-    for (pipeline, touched) in dag_subjects(cfg, nodes) {
-        let models_dir = match pipeline.as_deref() {
-            Some(name) => {
-                let plan = selection_plan(&RunSelection {
-                    pipeline: Some(name),
-                    model: None,
-                    selected: None,
-                    models_dir: None,
-                    run_all: false,
-                    run_vars: &rocky_core::run_vars::RunVars::new(),
-                });
-                run_model_selection(cfg, config_path, &plan)?.0
-            }
-            None => resolve_confined_config_models_dir(config_path, Some(cfg))?,
-        };
+    let nodes: Vec<_> = nodes.into_iter().collect();
+    let external = super::run_dag_exec::dag_external_names(nodes.iter().copied());
+    let mut groups = dag_subjects(cfg, nodes.iter().copied());
+    // As in the apply gate, a name a transformation group holds is evaluated
+    // there, with that model's attributes.
+    let mut tables = groups.remove(&None).unwrap_or_default();
+    tables.retain(|name, _| !groups.values().any(|models| models.contains_key(name)));
+    let dialects = super::compile::target_dialects(Some(cfg), config_path);
+    for (pipeline, touched) in &groups {
+        // The directory and file glob the pipeline's nodes are loaded from.
+        let plan = selection_plan(&RunSelection {
+            pipeline: pipeline.as_deref(),
+            model: None,
+            selected: None,
+            models_dir: None,
+            run_all: false,
+            run_vars: &rocky_core::run_vars::RunVars::new(),
+        });
+        let (models_dir, models_glob) = run_model_selection(cfg, config_path, &plan)?;
         gate_subjects(
             gate,
             cfg,
             state_path,
             dag_id,
-            &touched,
+            touched,
             EmptyTouched::NoOp,
-            &models_dir,
+            (&models_dir, models_glob.as_deref()),
+            RunKeys::Models,
+            &external,
             // `--dag` refuses `--branch`.
             false,
-            &super::compile::target_dialects(Some(cfg), config_path),
+            &dialects,
+        )
+        .await?;
+    }
+    // The names left are tables. One named like a model of the config's models
+    // directory takes that model's attributes, also when no pipeline here runs
+    // that model, so the whole directory is read, not only the glob's files.
+    if !tables.is_empty() {
+        // A replication sub-run gates its tables after discovery, against the
+        // same directory, and earlier nodes have written by then. A broken
+        // file must therefore refuse here. A transformation pipeline's glob
+        // narrows what that gate reads, and its group above compiled it.
+        let replicates = nodes.iter().any(|(kind, _, pipeline)| {
+            *kind == rocky_core::unified_dag::NodeKind::Load
+                && pipeline_is_replication(cfg, *pipeline)
+        });
+        let must_compile =
+            replicates && resolve_config_models_glob(config_path, Some(cfg)).is_none();
+        gate_subjects(
+            gate,
+            cfg,
+            state_path,
+            dag_id,
+            &tables,
+            EmptyTouched::NoOp,
+            (
+                &resolve_confined_config_models_dir(config_path, Some(cfg))?,
+                None,
+            ),
+            RunKeys::DagTables { must_compile },
+            &external,
+            false,
+            &dialects,
         )
         .await?;
     }
@@ -575,16 +632,19 @@ pub(crate) async fn gate_dag<'a>(
 /// The DAG graph's pre-discovery writes, grouped by the transformation
 /// pipeline whose models directory holds their attributes (`None` for seeds
 /// and model-less writes).
-///
-/// A model-less node whose write set cannot be derived is gated under its
-/// own label, so an unknown write is evaluated (and denied under a deny)
-/// instead of skipped.
-fn dag_subjects<'a>(
+pub(super) struct DagWrites {
+    pub(super) groups: BTreeMap<Option<String>, BTreeSet<String>>,
+    /// Labels of model-less nodes whose write set cannot be derived.
+    pub(super) unknown: BTreeSet<String>,
+}
+
+pub(super) fn dag_writes<'a>(
     cfg: &RockyConfig,
     nodes: impl IntoIterator<Item = (rocky_core::unified_dag::NodeKind, &'a str, Option<&'a str>)>,
-) -> BTreeMap<Option<String>, BTreeMap<String, PolicyCapability>> {
+) -> DagWrites {
     use rocky_core::unified_dag::NodeKind;
     let mut groups: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+    let mut unknown = BTreeSet::new();
     for (kind, label, pipeline) in nodes {
         match kind {
             NodeKind::Transformation => {
@@ -600,20 +660,38 @@ fn dag_subjects<'a>(
             // sub-run gates the discovered tables.
             NodeKind::Load if pipeline_is_replication(cfg, pipeline) => {}
             NodeKind::Quality | NodeKind::Snapshot | NodeKind::Load => {
-                let entry = groups.entry(None).or_default();
                 match pipeline.and_then(|p| modelless_pipeline_writes(cfg, Some(p))) {
                     Some((writes, EmptyTouched::Refuse)) if writes.is_empty() => {
-                        entry.insert(label.to_string());
+                        unknown.insert(label.to_string());
                     }
-                    Some((writes, _)) => entry.extend(writes),
+                    Some((writes, _)) => groups.entry(None).or_default().extend(writes),
                     None => {
-                        entry.insert(label.to_string());
+                        unknown.insert(label.to_string());
                     }
                 }
             }
             // Read-only, or gated in-run after discovery.
             NodeKind::Source | NodeKind::Replication | NodeKind::Test => {}
         }
+    }
+    DagWrites { groups, unknown }
+}
+
+/// [`dag_writes`] as the subjects of `rocky run --dag`.
+///
+/// A model-less node whose write set cannot be derived is gated under its
+/// own label, so an unknown write is evaluated (and denied under a deny)
+/// instead of skipped.
+fn dag_subjects<'a>(
+    cfg: &RockyConfig,
+    nodes: impl IntoIterator<Item = (rocky_core::unified_dag::NodeKind, &'a str, Option<&'a str>)>,
+) -> BTreeMap<Option<String>, BTreeMap<String, PolicyCapability>> {
+    let DagWrites {
+        mut groups,
+        unknown,
+    } = dag_writes(cfg, nodes);
+    if !unknown.is_empty() {
+        groups.entry(None).or_default().extend(unknown);
     }
     groups
         .into_iter()
@@ -779,8 +857,554 @@ mod warehouse_reading_tests {
             run_all: false,
             run_vars: &run_vars,
         };
-        let (touched, _, _) =
+        let (touched, _, _, _) =
             super::pre_run_subjects(&fx.config(), &fx.config, &selection, false).expect("subjects");
         assert!(touched.contains_key("down"), "{touched:?}");
+    }
+}
+
+/// #3207: the direct-run gates read the files the run loads.
+#[cfg(test)]
+mod loaded_files_tests {
+    use std::path::{Path, PathBuf};
+
+    use rocky_core::config::{PolicyPrincipal, PrincipalRef};
+
+    use super::DirectRunGate;
+
+    /// One transformation pipeline whose glob selects `orders`, a broken file
+    /// beside it, and a seed `orders` depends on.
+    fn project(root: &Path, denied: &str) -> PathBuf {
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("silver/orders.sql", "SELECT 1 AS v\n");
+        write(
+            "silver/orders.toml",
+            "depends_on = [\"countries\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+             [target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"orders\"\n",
+        );
+        write("silver/wip.sql", "SELECT 1\n");
+        write("silver/wip.toml", "not toml [");
+        write("seeds/countries.csv", "code\nPT\n");
+        write(
+            "seeds/countries.toml",
+            "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+             schema = \"seeds\"\ntable = \"countries\"\n",
+        );
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter.local]\ntype = \"duckdb\"\npath = \"{}\"\n\n\
+                 [pipeline.silver]\ntype = \"transformation\"\nmodels = \"silver/orders*\"\n\n\
+                 [pipeline.silver.target]\nadapter = \"local\"\n\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n\n\
+                 [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = {{ models = [\"{denied}\"] }}\neffect = \"deny\"\n",
+                root.join("proj.duckdb").display(),
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    fn agent() -> DirectRunGate {
+        DirectRunGate::new(PolicyPrincipal::Agent, PrincipalRef::unnamed())
+    }
+
+    fn assert_outcome(result: anyhow::Result<()>, denied: &str) {
+        match result {
+            Ok(()) => assert_eq!(denied, "nothing", "must have refused '{denied}'"),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                assert!(
+                    denied != "nothing" && msg.contains(&format!("'{denied}'")),
+                    "{denied}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dag_run_gate_ignores_unloaded_files_and_knows_the_seeds() {
+        for denied in ["nothing", "orders", "countries"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = project(dir.path(), denied);
+            let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+            let nodes = crate::commands::run_dag_exec::dag_gate_nodes(
+                &config,
+                &cfg,
+                &rocky_core::run_vars::RunVars::new(),
+            )
+            .unwrap();
+            let result = super::gate_dag(
+                &agent(),
+                &cfg,
+                &config,
+                &dir.path().join("state.redb"),
+                "dag-test",
+                nodes
+                    .iter()
+                    .map(|(kind, label, pipeline)| (*kind, label.as_str(), pipeline.as_deref())),
+            )
+            .await;
+            assert_outcome(result, denied);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plain_run_gate_reads_only_the_pipelines_files() {
+        for denied in ["nothing", "orders"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = project(dir.path(), denied);
+            // A plain run has no graph to name the seed.
+            std::fs::write(
+                dir.path().join("silver/orders.toml"),
+                "depends_on = []\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"orders\"\n",
+            )
+            .unwrap();
+            let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+            let run_vars = rocky_core::run_vars::RunVars::new();
+            let selection = super::RunSelection {
+                pipeline: Some("silver"),
+                model: None,
+                selected: None,
+                models_dir: None,
+                run_all: false,
+                run_vars: &run_vars,
+            };
+            let result = super::gate_pre_run(
+                Some(&agent()),
+                &cfg,
+                &config,
+                &dir.path().join("state.redb"),
+                "run-test",
+                &selection,
+                false,
+            )
+            .await;
+            assert_outcome(result, denied);
+        }
+    }
+
+    /// A `max_downstreams` ceiling counts a reader the pipeline's glob does
+    /// not select, and an unreadable file there makes the count unknown.
+    #[tokio::test]
+    async fn a_run_gate_ceiling_counts_the_whole_models_directory() {
+        #[derive(Debug, Clone, Copy)]
+        enum Beside {
+            Nothing,
+            Reader,
+            Broken,
+        }
+        for beside in [Beside::Nothing, Beside::Reader, Beside::Broken] {
+            for dag in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = project(dir.path(), "nobody");
+                std::fs::remove_file(dir.path().join("silver/wip.sql")).unwrap();
+                std::fs::remove_file(dir.path().join("silver/wip.toml")).unwrap();
+                if !dag {
+                    // A plain run has no graph to name the seed.
+                    let sidecar = dir.path().join("silver/orders.toml");
+                    let body = std::fs::read_to_string(&sidecar).unwrap();
+                    std::fs::write(
+                        &sidecar,
+                        body.replace("depends_on = [\"countries\"]", "depends_on = []"),
+                    )
+                    .unwrap();
+                }
+                let (sql, toml) = match beside {
+                    Beside::Nothing => ("", None),
+                    Beside::Reader => (
+                        "SELECT v FROM orders\n",
+                        Some(
+                            "depends_on = [\"orders\"]\n\n[target]\ncatalog = \"proj\"\n\
+                             schema = \"gold\"\ntable = \"report\"\n",
+                        ),
+                    ),
+                    Beside::Broken => ("SELECT 1\n", Some("not toml [")),
+                };
+                if let Some(toml) = toml {
+                    std::fs::write(dir.path().join("silver/report.sql"), sql).unwrap();
+                    std::fs::write(dir.path().join("silver/report.toml"), toml).unwrap();
+                }
+                let raw = std::fs::read_to_string(&config).unwrap().replace(
+                    "scope = { models = [\"nobody\"] }\neffect = \"deny\"",
+                    "scope = { models = [\"orders\"], max_downstreams = 0 }\neffect = \"allow\"",
+                );
+                std::fs::write(&config, raw).unwrap();
+                let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+                let run_vars = rocky_core::run_vars::RunVars::new();
+                let state = dir.path().join("state.redb");
+                let result = if dag {
+                    let nodes =
+                        crate::commands::run_dag_exec::dag_gate_nodes(&config, &cfg, &run_vars)
+                            .unwrap();
+                    super::gate_dag(
+                        &agent(),
+                        &cfg,
+                        &config,
+                        &state,
+                        "dag-test",
+                        nodes.iter().map(|(kind, label, pipeline)| {
+                            (*kind, label.as_str(), pipeline.as_deref())
+                        }),
+                    )
+                    .await
+                } else {
+                    let selection = super::RunSelection {
+                        pipeline: Some("silver"),
+                        model: None,
+                        selected: None,
+                        models_dir: None,
+                        run_all: false,
+                        run_vars: &run_vars,
+                    };
+                    super::gate_pre_run(
+                        Some(&agent()),
+                        &cfg,
+                        &config,
+                        &state,
+                        "run-test",
+                        &selection,
+                        false,
+                    )
+                    .await
+                };
+                match beside {
+                    Beside::Nothing => result.expect("no reader, so the ceiling holds"),
+                    Beside::Reader | Beside::Broken => {
+                        let msg = format!("{:#}", result.expect_err("must require review"));
+                        assert!(
+                            msg.contains("requires review") && msg.contains("max_downstreams"),
+                            "{beside:?} dag={dag}: {msg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A snapshot pipeline that writes the table `customers`. No pipeline runs
+    /// the model `customers` (layer `gold`, a `pii` column). With `silver`, a
+    /// transformation pipeline runs `orders` from the same directory; with
+    /// `replicate`, the graph has a replication pipeline too.
+    fn collision_project(root: &Path, silver: bool, replicate: bool, rule: &str) -> PathBuf {
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let target = |table: &str| {
+            format!("[target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"{table}\"\n")
+        };
+        write("models/customers.sql", "SELECT 1 AS email\n");
+        write(
+            "models/customers.toml",
+            &format!(
+                "{}\n[tags]\nlayer = \"gold\"\n\n[classification]\nemail = \"pii\"\n",
+                target("customers")
+            ),
+        );
+        write("models/orders.sql", "SELECT 1 AS v\n");
+        write("models/orders.toml", &target("orders"));
+        let mut pipelines = String::from(
+            "[pipeline.snap]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+             updated_at = \"updated_at\"\n\n\
+             [pipeline.snap.source]\ncatalog = \"proj\"\nschema = \"raw\"\n\
+             table = \"customers\"\n\n\
+             [pipeline.snap.target]\ncatalog = \"proj\"\nschema = \"history\"\n\
+             table = \"customers\"\n\n",
+        );
+        if silver {
+            pipelines.push_str(
+                "[pipeline.silver]\ntype = \"transformation\"\nmodels = \"models/orders*\"\n\n\
+                 [pipeline.silver.target]\nadapter = \"default\"\n\n",
+            );
+        }
+        if replicate {
+            pipelines.push_str(
+                "[pipeline.rep]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\n\
+                 [pipeline.rep.source.discovery]\nadapter = \"default\"\n\n\
+                 [pipeline.rep.source.schema_pattern]\nprefix = \"raw__\"\n\
+                 separator = \"__\"\ncomponents = [\"source\"]\n\n\
+                 [pipeline.rep.target]\nadapter = \"default\"\n\
+                 catalog_template = \"proj\"\nschema_template = \"staging__{source}\"\n\n",
+            );
+        }
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{pipelines}\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{rule}",
+                root.join("proj.duckdb").display(),
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    fn deny(scope: &str) -> String {
+        format!(
+            "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+             scope = {{ {scope} }}\neffect = \"deny\"\n"
+        )
+    }
+
+    /// `rocky policy freeze --principal agent --scope <scope>`.
+    fn freeze(state: &Path, scope: &str) {
+        let now = chrono::Utc::now();
+        super::StateStore::open(state)
+            .unwrap()
+            .record_policy_decision(&super::PolicyDecisionRecord {
+                approval: None,
+                seq: 0,
+                keys_recorded: false,
+                fail_closed: false,
+                models: Vec::new(),
+                timestamp: now,
+                plan_id: format!("{}agent:test", rocky_core::policy::FREEZE_PLAN_PREFIX),
+                principal: PolicyPrincipal::Agent,
+                capability: super::PolicyCapability::Apply,
+                model: scope.to_string(),
+                effect: super::PolicyEffect::Deny,
+                rule_id: None,
+                reason: "freeze".to_string(),
+                verify_after: Vec::new(),
+                auto_apply: None,
+                principal_ref: None,
+            })
+            .unwrap();
+    }
+
+    async fn gate_the_dag(config: &Path) -> anyhow::Result<()> {
+        let cfg = rocky_core::config::load_rocky_config(config).unwrap();
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let nodes = crate::commands::run_dag_exec::dag_gate_nodes(config, &cfg, &run_vars).unwrap();
+        super::gate_dag(
+            &agent(),
+            &cfg,
+            config,
+            &config.with_file_name("state.redb"),
+            "dag-test",
+            nodes
+                .iter()
+                .map(|(kind, label, pipeline)| (*kind, label.as_str(), pipeline.as_deref())),
+        )
+        .await
+    }
+
+    /// A table named like a model takes that model's attributes under `--dag`,
+    /// also when no pipeline in the graph runs the model.
+    #[tokio::test]
+    async fn a_dag_table_named_like_a_model_takes_its_attributes() {
+        // (rule scope, freeze scope, refused)
+        let cases = [
+            (Some("layer = \"gold\""), None, true),
+            (Some("classifications = [\"pii\"]"), None, true),
+            (Some("tags = { layer = \"gold\" }"), None, true),
+            (None, Some("layer=gold"), true),
+            // Controls: the model does not carry these.
+            (Some("layer = \"silver\""), None, false),
+            (Some("exclude_classifications = [\"pii\"]"), None, false),
+            (None, Some("layer=silver"), false),
+        ];
+        for (silver, replicate) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (rule, frozen, refused) in &cases {
+                let dir = tempfile::tempdir().unwrap();
+                // `orders` is no subject of these rules.
+                let rule = rule.map_or(String::new(), |scope| {
+                    deny(&format!("models = [\"customers\"], {scope}"))
+                });
+                let config = collision_project(dir.path(), silver, replicate, &rule);
+                if let Some(scope) = frozen {
+                    freeze(&dir.path().join("state.redb"), scope);
+                }
+                let result = gate_the_dag(&config).await;
+                let case = format!("silver={silver} replicate={replicate} {rule} {frozen:?}");
+                match result {
+                    Ok(()) => assert!(!refused, "must refuse: {case}"),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        assert!(*refused && msg.contains("'customers'"), "{case}: {msg}");
+                        assert!(!msg.contains("could not be established"), "{case}: {msg}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// When that directory does not compile, the gate refuses if a rule or a
+    /// freeze reads attributes, and only then.
+    #[tokio::test]
+    async fn a_broken_models_directory_refuses_a_dag_table_only_when_attributes_decide() {
+        let cases = [
+            (Some("layer = \"gold\""), None, true),
+            (Some("classifications = [\"pii\"]"), None, true),
+            (Some("contracted = true"), None, true),
+            (None, Some("layer=gold"), true),
+            (None, Some("tag=owner"), true),
+            (None, None, false),
+            (
+                Some("models = [\"orders_*\"], layer = \"gold\""),
+                None,
+                false,
+            ),
+            (None, Some("model=orders_*"), false),
+        ];
+        for silver in [false, true] {
+            for (rule, frozen, refused) in &cases {
+                let dir = tempfile::tempdir().unwrap();
+                let rule = rule.map_or(String::new(), deny);
+                let config = collision_project(dir.path(), silver, false, &rule);
+                std::fs::write(dir.path().join("models/wip.sql"), "SELECT 1\n").unwrap();
+                std::fs::write(dir.path().join("models/wip.toml"), "not toml [").unwrap();
+                if let Some(scope) = frozen {
+                    freeze(&dir.path().join("state.redb"), scope);
+                }
+                let result = gate_the_dag(&config).await;
+                let case = format!("silver={silver} {rule} {frozen:?}");
+                match result {
+                    Ok(()) => assert!(!refused, "must refuse: {case}"),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        assert!(
+                            *refused && msg.contains("could not be established"),
+                            "{case}: {msg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A replication pipeline and a seed, on a DuckDB file that holds the
+    /// source table. With `transform`, a model that depends on the seed too.
+    #[cfg(feature = "duckdb")]
+    async fn replication_project(root: &Path, transform: bool) -> PathBuf {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let db = root.join("warehouse.duckdb");
+        {
+            let warehouse = rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&db).unwrap();
+            for sql in [
+                "CREATE SCHEMA raw__acme",
+                "CREATE TABLE raw__acme.t00 AS SELECT 1 AS id",
+            ] {
+                warehouse.execute_statement(sql).await.unwrap();
+            }
+        }
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("seeds/countries.csv", "code\nPT\n");
+        write(
+            "seeds/countries.toml",
+            "name = \"countries\"\n\n[target]\ncatalog = \"warehouse\"\n\
+             schema = \"seeds\"\ntable = \"countries\"\n",
+        );
+        let silver = if transform {
+            write("models/orders.sql", "SELECT 1 AS v\n");
+            write(
+                "models/orders.toml",
+                "depends_on = [\"countries\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"orders\"\n",
+            );
+            "[pipeline.silver]\ntype = \"transformation\"\n\n\
+             [pipeline.silver.target]\nadapter = \"default\"\n\n\
+             [pipeline.silver.target.governance]\nauto_create_schemas = true\n\n"
+        } else {
+            ""
+        };
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.rep]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\n\
+                 [pipeline.rep.source.discovery]\nadapter = \"default\"\n\n\
+                 [pipeline.rep.source.schema_pattern]\nprefix = \"raw__\"\n\
+                 separator = \"__\"\ncomponents = [\"source\"]\n\n\
+                 [pipeline.rep.target]\nadapter = \"default\"\n\
+                 catalog_template = \"warehouse\"\nschema_template = \"staging__{{source}}\"\n\n\
+                 [pipeline.rep.target.governance]\nauto_create_schemas = true\n\n\
+                 {silver}[policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n",
+                db.display(),
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    #[cfg(feature = "duckdb")]
+    async fn run_dag_as_agent(config: &Path) -> anyhow::Result<()> {
+        crate::commands::run_dag_exec::run_with_dag_and_contracts(
+            config,
+            std::sync::Arc::new(
+                rocky_core::config::load_rocky_config_fingerprinted(config).unwrap(),
+            ),
+            &config.with_file_name("state.redb"),
+            false,
+            &crate::commands::run::PartitionRunOptions::default(),
+            &crate::commands::run::SkipRunOptions::default(),
+            None,
+            None,
+            &PrincipalRef::unnamed(),
+            None,
+            &rocky_core::run_vars::RunVars::new(),
+            Some(&agent()),
+        )
+        .await
+    }
+
+    #[cfg(feature = "duckdb")]
+    async fn tables_written(root: &Path) -> Vec<String> {
+        use rocky_core::traits::WarehouseAdapter;
+
+        let warehouse =
+            rocky_duckdb::adapter::DuckDbWarehouseAdapter::open(&root.join("warehouse.duckdb"))
+                .unwrap();
+        let rows = warehouse
+            .execute_query(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema <> 'raw__acme' ORDER BY 1",
+            )
+            .await
+            .unwrap();
+        rows.rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The replication gate inside a `--dag` sub-run compiles the models with
+    /// the seed names, so a model that depends on a seed does not fail it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_dag_replication_gate_knows_the_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = replication_project(dir.path(), true).await;
+        run_dag_as_agent(&config).await.expect("run --dag");
+        assert_eq!(
+            tables_written(dir.path()).await,
+            ["countries", "orders", "t00"]
+        );
+    }
+
+    /// The replication gate reads the config's models directory. A broken file
+    /// there refuses the run before the seed is written.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_broken_replication_models_file_refuses_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = replication_project(dir.path(), false).await;
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(dir.path().join("models/wip.sql"), "SELECT 1\n").unwrap();
+        std::fs::write(dir.path().join("models/wip.toml"), "not toml [").unwrap();
+        let err = run_dag_as_agent(&config).await.expect_err("must refuse");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("model attributes"), "{msg}");
+        assert_eq!(tables_written(dir.path()).await, Vec::<String>::new());
     }
 }
