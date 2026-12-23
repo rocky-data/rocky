@@ -716,6 +716,11 @@ pub struct TableReference {
     /// A `WITH` name is never listed. The tables its body passes through are,
     /// so a `WITH` name over a table of the same name (`WITH orders AS
     /// (SELECT … FROM orders)`) lists that table only through a star (#3208).
+    ///
+    /// Where that star, or one in a `WITH` body it reads, returns only some
+    /// of the relations read (a `SEMI` join, `i.*` over a join), only tables
+    /// the inner query reads itself are listed, and
+    /// [`Self::derived_columns`] is `None`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_sources: Vec<String>,
     /// For a [`TableBinding::Cte`] reference: the CTE body's output columns,
@@ -745,6 +750,10 @@ pub struct TableReference {
     /// alias list (`FROM i AS k(z)`, #3187). Read during extraction only.
     #[serde(skip)]
     body: Option<Arc<CteBody>>,
+    /// [`CteBody::over_lists`] of the `WITH` body this relation reads. Read
+    /// during extraction only.
+    #[serde(skip)]
+    over_lists: bool,
     /// A derived table whose columns are those of one table, by position
     /// ([`CteBody::in_order`]). Read during extraction only.
     #[serde(skip)]
@@ -1130,6 +1139,11 @@ struct CteBody {
     list_unplaced: bool,
     /// See [`LineageResult::reads_listed_name`].
     reads_listed_name: bool,
+    /// The body's `*`, or one it reads through, returns only some of the
+    /// relations it reads (see [`star_returns_every_relation`]), so
+    /// [`Self::columns`] and [`Self::star_sources`] can hold more than the
+    /// query returns (#3208, #3242).
+    over_lists: bool,
 }
 
 impl CteBody {
@@ -1219,6 +1233,9 @@ impl CteBody {
     /// plain `*`, and a new one is placed only over a body that is in order.
     fn settle_star(&mut self, query: &Query, result: &LineageResult) {
         let plain = is_plain_star_of_one(query);
+        self.over_lists = result.has_star
+            && (!star_returns_every_relation(&query.body, result)
+                || result.source_tables.iter().any(|t| t.over_lists));
         self.list_unplaced |= !self.star_list.is_empty() && !plain;
         self.in_order = plain
             && match result.source_tables.as_slice() {
@@ -1813,8 +1830,12 @@ fn star_returns_every_relation(query: &SetExpr, result: &LineageResult) -> bool 
                 | JoinOperator::RightAnti(_)
         )
     });
+    // A table function is not listed in `source_tables`, so `FROM` itself
+    // must hold one relation for a qualified star to be all of it.
+    let one_relation = result.source_tables.len() == 1
+        && matches!(select.from.as_slice(), [from] if from.joins.is_empty());
     !filtering_join
-        && (result.source_tables.len() == 1
+        && (one_relation
             || select
                 .projection
                 .iter()
@@ -2320,6 +2341,7 @@ fn extract_table_factor(
                 star_modifiers,
                 some_cte,
                 star_reads_with_name: body.as_ref().is_some_and(|b| b.star_reads_with_name),
+                over_lists: body.as_ref().is_some_and(|b| b.over_lists),
                 body,
                 derived_in_order: false,
                 derived_column_list,
@@ -2357,14 +2379,14 @@ fn extract_table_factor(
                 body.renamed(&a.columns).unwrap_or(body)
             });
             let derived_in_order = body.as_ref().is_some_and(|body| body.in_order);
-            // One name per output, not one per source column of it. Where the
-            // inner star does not return every relation it reads, the body's
-            // columns are more than the query's, so none is listed.
-            let derived_columns = inner.as_ref().zip(body.as_ref()).and_then(|(inner, body)| {
-                (!body.columns.is_empty()
-                    && (!inner.has_star || star_returns_every_relation(&subquery.body, inner)))
-                .then(|| body.columns.iter().map(|(name, _)| name.clone()).collect())
-            });
+            // Where a star does not return every relation it reads, the body
+            // can hold more than the query returns (#3208).
+            let over_lists = body.as_ref().is_some_and(|body| body.over_lists);
+            // One name per output, not one per source column of it.
+            let derived_columns = body
+                .as_ref()
+                .filter(|body| !over_lists && !body.columns.is_empty())
+                .map(|body| body.columns.iter().map(|(name, _)| name.clone()).collect());
             // The tables an unresolved inner `SELECT *` reads, so a
             // model/source-graph-aware consumer can resolve the star
             // transitively. e.g. the importer's microbatch wrapper
@@ -2376,10 +2398,21 @@ fn extract_table_factor(
                 .as_ref()
                 .map(|body| body.star_modifiers.clone())
                 .unwrap_or_default();
-            let derived_sources = body
+            let mut derived_sources = body
                 .as_ref()
                 .map(|body| body.star_sources.clone())
                 .unwrap_or_default();
+            // Then only a table the inner query reads itself is kept, never
+            // one a `WITH` body or a derived table passes through (#3242).
+            if over_lists {
+                derived_sources.retain(|source| {
+                    inner.iter().flat_map(|q| &q.source_tables).any(|t| {
+                        t.name == *source
+                            && (t.binding == TableBinding::Physical
+                                || t.body.as_ref().is_some_and(|body| body.hides_table))
+                    })
+                });
+            }
             // A column of a `WITH` name is listed, but a read of one that is
             // not listed must not be traced to a table (#3187).
             let star_reads_with_name = inner.as_ref().is_some_and(|inner| {
@@ -2409,6 +2442,7 @@ fn extract_table_factor(
                     .unwrap_or_default(),
                 derived_list_unplaced: body.is_some_and(|body| body.list_unplaced),
                 body: None,
+                over_lists: false,
                 derived_in_order,
             });
         }
@@ -3515,6 +3549,42 @@ mod tests {
             assert_eq!(listed.as_deref(), columns, "{sql}");
             assert_eq!(read.derived_sources, sources, "{sql}");
             assert!(read.star_reads_with_name, "{sql}");
+        }
+    }
+
+    /// Where a `*` returns only some of the relations it reads, the derived
+    /// table passes no table of a `WITH` body through, also when that `*` is
+    /// inside a `WITH` body it reads (#3208).
+    #[test]
+    fn test_derived_star_that_returns_one_side_passes_no_with_body_table() {
+        const WITH: &str = "WITH i AS (SELECT a FROM u), j AS (SELECT * FROM u)";
+        for inner in [
+            "SELECT i.* FROM i JOIN j ON true",
+            "SELECT * FROM i SEMI JOIN j USING (a)",
+            "SELECT * FROM i ANTI JOIN j USING (a)",
+            // A parenthesised join adds no entry to `source_tables`.
+            "SELECT j.* FROM j, (v CROSS JOIN w)",
+        ] {
+            for sql in [
+                format!("{WITH} SELECT * FROM ({inner}) d"),
+                format!("{WITH}, x AS ({inner}) SELECT * FROM (SELECT * FROM x) d"),
+            ] {
+                let result = extract_lineage(&sql).expect(&sql);
+                let read = &result.source_tables[0];
+                assert_eq!(read.derived_columns, None, "{sql}");
+                assert_eq!(read.derived_sources, Vec::<String>::new(), "{sql}");
+            }
+        }
+        // A table read next to such a body stays, and so does a `WITH` name
+        // over the table of the same name.
+        for sql in [
+            "WITH x AS (SELECT * FROM t SEMI JOIN u USING (a)) \
+             SELECT * FROM (SELECT * FROM x JOIN r ON true) d",
+            "WITH r AS (SELECT * FROM r), u AS (SELECT a FROM v) \
+             SELECT * FROM (SELECT * FROM r SEMI JOIN u USING (a)) d",
+        ] {
+            let result = extract_lineage(sql).expect(sql);
+            assert_eq!(result.source_tables[0].derived_sources, ["r"], "{sql}");
         }
     }
 

@@ -691,6 +691,82 @@ fn a_derived_qualified_star_over_two_with_names_claims_no_column() {
     assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
 }
 
+/// Behind a `WITH` body that passes a table through its `*`, a join that
+/// returns one side only must not list the other side's columns: a contract
+/// would then pass for a column the query does not return (#3208).
+#[test]
+fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
+    const WITH: &str = "WITH i AS (SELECT id FROM up), j AS (SELECT * FROM up)";
+    let mut readers = Vec::new();
+    for inner in [
+        "SELECT i.* FROM i JOIN j ON i.id = j.id",
+        "SELECT * FROM i SEMI JOIN j ON i.id = j.id",
+        "SELECT * FROM i ANTI JOIN j ON i.id = j.id",
+        "SELECT i.*, 1 AS b FROM i JOIN j ON i.id = j.id",
+        "SELECT m.* FROM (SELECT id FROM up) m JOIN j ON m.id = j.id",
+    ] {
+        readers.push(format!("{WITH} SELECT * FROM ({inner}) d"));
+        readers.push(format!(
+            "{WITH}, x AS (SELECT * FROM ({inner}) d) SELECT * FROM x"
+        ));
+        // The same join in a `WITH` body, read through a derived table.
+        readers.push(format!(
+            "{WITH}, x AS ({inner}) SELECT * FROM (SELECT * FROM x) d"
+        ));
+        readers.push(format!(
+            "{WITH}, x AS ({inner}), y AS (SELECT * FROM x) SELECT * FROM (SELECT * FROM y) d"
+        ));
+    }
+    for reader in readers {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(
+            dir.path(),
+            "up",
+            "up",
+            "SELECT id, ts, s FROM raw.events",
+            "",
+        );
+        write_model(dir.path(), "reader", "reader", &reader, "");
+        std::fs::write(
+            dir.path().join("reader.contract.toml"),
+            "[rules]\nrequired = [\"ts\"]\nprotected = [\"s\"]\n",
+        )
+        .unwrap();
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            source_schemas: HashMap::from([(
+                "raw.events".to_string(),
+                vec![
+                    column("id", RockyType::Int64),
+                    column("ts", RockyType::Date),
+                    column("s", RockyType::String),
+                ],
+            )]),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .expect("compile");
+        for code in ["E010", "E013"] {
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| &*d.model == "reader" && &*d.code == code),
+                "{code}: {reader}"
+            );
+        }
+        let edges: Vec<&str> = result
+            .semantic_graph
+            .edges
+            .iter()
+            .filter(|e| &*e.target.model == "reader")
+            .map(|e| &*e.target.column)
+            .filter(|c| *c == "ts" || *c == "s")
+            .collect();
+        assert!(edges.is_empty(), "{edges:?}: {reader}");
+    }
+}
+
 /// A schema built from a derived star over a `WITH` name is never complete,
 /// so a `MERGE` reads the warehouse instead of listing a part (#3192).
 #[test]
