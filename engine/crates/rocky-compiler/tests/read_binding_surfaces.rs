@@ -1257,3 +1257,116 @@ fn a_name_excluded_for_one_relation_is_not_listed() {
     assert_eq!(edges, []);
     assert_eq!(gaps, [LineageGap::UnresolvedStar]);
 }
+
+/// `up`, read as `up AS k(n)`, has two columns named `n`: `id` and `id AS n`.
+const UP_WITH_TWO_N: &str = "SELECT id, id AS n, CAST(id AS VARCHAR) AS x FROM raw.events";
+
+/// The types of the columns of `reader`, over [`UP_WITH_TWO_N`].
+fn types_over_two_n(reader: &str) -> Vec<(String, RockyType)> {
+    let result = compile_reader(UP_WITH_TWO_N, reader, "");
+    result.type_check.typed_models["reader"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone()))
+        .collect()
+}
+
+fn types(columns: &[(&str, RockyType)]) -> Vec<(String, RockyType)> {
+    columns
+        .iter()
+        .map(|(name, data_type)| (name.to_string(), data_type.clone()))
+        .collect()
+}
+
+/// A `USING` or `NATURAL` join drops only the first right column of a key's
+/// name, so a later one keeps its place and type, as in DuckDB (#3244).
+#[test]
+fn a_merged_join_keeps_the_later_right_column_of_the_key_name() {
+    for join in [
+        "o JOIN up AS k(n) USING (n)",
+        "o NATURAL JOIN up AS k(n)",
+        "o FULL JOIN up AS k(n) USING (n)",
+    ] {
+        let reader = format!(
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.b, d.c FROM (SELECT * FROM {join}) AS d(a, b, c)"
+        );
+        assert_eq!(
+            types_over_two_n(&reader),
+            types(&[("b", RockyType::Date), ("c", RockyType::Int64)]),
+            "{join}"
+        );
+    }
+}
+
+/// A later left column of a key's name is not the key either (#3244).
+#[test]
+fn a_merged_join_keeps_the_later_left_column_of_the_key_name() {
+    let reader = "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+                  SELECT d.b, d.c FROM (SELECT * FROM up AS k(n) JOIN o USING (n)) AS d(a, b, c)";
+    assert_eq!(
+        types_over_two_n(reader),
+        types(&[("b", RockyType::Int64), ("c", RockyType::String)])
+    );
+}
+
+/// `EXCLUDE` and `REPLACE` act on the first column of a name in each
+/// relation, as in DuckDB (#3244).
+#[test]
+fn a_star_option_acts_on_the_first_column_of_a_repeated_name() {
+    for (reader, expected) in [
+        (
+            "SELECT d.a FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d(a)",
+            &[("a", RockyType::Int64)][..],
+        ),
+        (
+            "SELECT d.a FROM (SELECT k.* EXCLUDE (N) FROM up AS k(n)) AS d(a)",
+            &[("a", RockyType::Int64)],
+        ),
+        (
+            "SELECT d.a, d.b FROM (SELECT * REPLACE (ts AS n) \
+             FROM up AS k(n) CROSS JOIN raw.other) AS d(a, b)",
+            &[("a", RockyType::Date), ("b", RockyType::Int64)],
+        ),
+        // Each relation's first `n` is excluded.
+        (
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.a, d.b FROM (SELECT * EXCLUDE (n) FROM o, up AS k(n)) AS d(a, b)",
+            &[("a", RockyType::Date), ("b", RockyType::Int64)],
+        ),
+        // `REPLACE` keeps one new column and drops the other relation's.
+        (
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.b, d.c FROM (SELECT * REPLACE (ts AS n) FROM o, up AS k(n)) AS d(a, b, c)",
+            &[("b", RockyType::Date), ("c", RockyType::Int64)],
+        ),
+    ] {
+        assert_eq!(types_over_two_n(reader), types(expected), "{reader}");
+    }
+}
+
+/// Another warehouse may act on a repeated name in another way, so nothing is
+/// claimed about the columns there (#3244).
+#[test]
+fn a_star_option_on_a_repeated_name_is_unknown_off_duckdb() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", UP_WITH_TWO_N, "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "SELECT d.a FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d(a)",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::Snowflake).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = &result.type_check.typed_models["reader"];
+    assert_eq!(columns[0].data_type, RockyType::Unknown, "{columns:?}");
+}

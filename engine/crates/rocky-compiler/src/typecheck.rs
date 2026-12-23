@@ -7190,13 +7190,20 @@ fn set_operation_column_type(
 struct StarOptions<'q> {
     excluded: Vec<&'q str>,
     replaced: Vec<(&'q str, &'q Expr)>,
+    /// Names `REPLACE` has already recomputed in this star.
+    replaced_names: HashSet<CiKey<'static>>,
+    /// Every target is DuckDB, whose reading of a repeated name is known.
+    duckdb: bool,
 }
 
 impl<'q> StarOptions<'q> {
     /// The star's options, or an error for one inference does not read
     /// (`ILIKE`, `RENAME`, a star alias, a qualified `EXCLUDE` name). The
     /// error fails inference for the query, which then claims nothing.
-    fn read(options: &'q ast::WildcardAdditionalOptions) -> Result<Self, String> {
+    fn read(
+        options: &'q ast::WildcardAdditionalOptions,
+        target: &OperandTarget,
+    ) -> Result<Self, String> {
         // Destructured so a new sqlparser option fails to compile here.
         let ast::WildcardAdditionalOptions {
             wildcard_token: _,
@@ -7235,36 +7242,66 @@ impl<'q> StarOptions<'q> {
             .flat_map(|replace| replace.items.iter())
             .map(|element| (element.column_name.value.as_str(), &element.expr))
             .collect();
-        Ok(Self { excluded, replaced })
+        let dialects = target.known_dialects();
+        Ok(Self {
+            excluded,
+            replaced,
+            replaced_names: HashSet::new(),
+            duckdb: !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb),
+        })
     }
 
-    /// Push `col` as this star outputs it.
+    /// Push `col` as this star outputs it. `repeated` says an earlier column
+    /// of the same relation has this name.
+    ///
+    /// DuckDB applies `EXCLUDE` and `REPLACE` to the first column of the name
+    /// in each relation, and keeps the later ones as they are. `REPLACE` puts
+    /// one new column where the first relation had it, and drops the first
+    /// column of that name in every other relation (#3244). Another warehouse
+    /// may not read these shapes the same way, so they are an error there.
     fn push(
-        &self,
+        &mut self,
         inferred: &mut SelectInference,
         col: &TypedColumn,
+        repeated: bool,
         inexact: bool,
         scope: &TypeScope,
-    ) {
-        if self
+    ) -> Result<(), String> {
+        let excluded = self
             .excluded
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&col.name))
-        {
-            return;
-        }
-        if let Some((_, expr)) = self
+            .any(|name| name.eq_ignore_ascii_case(&col.name));
+        let replacement = self
             .replaced
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
-        {
-            inferred.push_expression(col.name.clone(), expr, scope);
-            return;
+            .map(|(_, expr)| *expr);
+        if excluded || replacement.is_some() {
+            if repeated {
+                self.require_duckdb()?;
+            } else if excluded {
+                return Ok(());
+            } else if let Some(expr) = replacement {
+                if self.replaced_names.insert(CiKey::owned(col.name.clone())) {
+                    inferred.push_expression(col.name.clone(), expr, scope);
+                    return Ok(());
+                }
+                return self.require_duckdb();
+            }
         }
         if inexact {
             inferred.relation_inexact.insert(inferred.columns.len());
         }
         inferred.columns.push(col.clone());
+        Ok(())
+    }
+
+    fn require_duckdb(&self) -> Result<(), String> {
+        if self.duckdb {
+            Ok(())
+        } else {
+            Err("star option on a repeated column name not modelled".to_string())
+        }
     }
 }
 
@@ -7303,25 +7340,26 @@ fn infer_select_types_in_scope(
                 }
             }
             SelectItem::Wildcard(options) => {
-                let star = StarOptions::read(options)?;
-                for col in &from_scope.columns {
+                let mut star = StarOptions::read(options, env.target)?;
+                for (col, &repeated) in from_scope.columns.iter().zip(&from_scope.repeated) {
                     let inexact = from_scope.inexact.contains(CiStr::new(&col.name));
-                    star.push(&mut inferred, col, inexact, &type_scope);
+                    star.push(&mut inferred, col, repeated, inexact, &type_scope)?;
                 }
             }
             SelectItem::QualifiedWildcard(
                 ast::SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
             ) => {
-                let star = StarOptions::read(options)?;
+                let mut star = StarOptions::read(options, env.target)?;
                 let Some(name) = name.0.last().and_then(ast::ObjectNamePart::as_ident) else {
                     continue;
                 };
                 for relation in &from_scope.relations {
                     if relation.qualifier.eq_ignore_ascii_case(&name.value) {
-                        for col in &relation.columns {
+                        let repeated = repeated_names(&relation.columns);
+                        for (col, repeated) in relation.columns.iter().zip(repeated) {
                             let inexact = relation.inexact.contains(CiStr::new(&col.name));
-                            star.push(&mut inferred, col, inexact, &type_scope);
+                            star.push(&mut inferred, col, repeated, inexact, &type_scope)?;
                         }
                     }
                 }
@@ -7572,6 +7610,7 @@ pub(crate) fn select_type_scope(
         let joined = infer_join_relations(from, env);
         from_scope.relations.extend(joined.relations);
         from_scope.columns.extend(joined.columns);
+        from_scope.repeated.extend(joined.repeated);
         from_scope.inexact.extend(joined.inexact);
     }
     let mut type_scope = TypeScope::with_target(env.target.clone());
@@ -7627,6 +7666,9 @@ pub(crate) struct JoinScope {
     // merge only in the unqualified output used by SELECT * and bare names.
     relations: Vec<RelationColumns>,
     columns: Vec<TypedColumn>,
+    /// For each of `columns`, whether an earlier column of the same relation
+    /// has its name.
+    repeated: Vec<bool>,
     /// Names in `columns` whose type is a guess. A name that is a guess in
     /// any relation counts, which also covers a merged USING key.
     inexact: HashSet<CiKey<'static>>,
@@ -7666,17 +7708,21 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
         ) {
             null_extend_scope(&mut right);
         }
-        for col in &mut left.columns {
-            if let Some(key) = merged.get(CiStr::new(&col.name)) {
+        // A merged key is the first column of its name on each side. A later
+        // one stays as it is (#3244).
+        for (col, &repeated) in left.columns.iter_mut().zip(&left.repeated) {
+            if !repeated && let Some(key) = merged.get(CiStr::new(&col.name)) {
                 *col = key.clone();
             }
         }
-        left.columns.extend(
-            right
-                .columns
-                .into_iter()
-                .filter(|col| !merged.contains_key(CiStr::new(&col.name))),
-        );
+        let (columns, repeated): (Vec<_>, Vec<_>) = right
+            .columns
+            .into_iter()
+            .zip(right.repeated)
+            .filter(|(col, repeated)| *repeated || !merged.contains_key(CiStr::new(&col.name)))
+            .unzip();
+        left.columns.extend(columns);
+        left.repeated.extend(repeated);
         left.relations.extend(right.relations);
     }
     left
@@ -7914,9 +7960,19 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
             columns: columns.clone(),
             inexact: inexact.clone(),
         }],
+        repeated: repeated_names(&columns),
         columns,
         inexact,
     }
+}
+
+/// For each of `columns`, whether an earlier one has the same name.
+fn repeated_names(columns: &[TypedColumn]) -> Vec<bool> {
+    let mut seen = HashSet::new();
+    columns
+        .iter()
+        .map(|col| !seen.insert(CiStr::new(&col.name)))
+        .collect()
 }
 
 pub(crate) fn rename_relation_columns(columns: &mut [TypedColumn], alias: &ast::TableAlias) {
