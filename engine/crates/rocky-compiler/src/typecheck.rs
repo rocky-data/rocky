@@ -15,7 +15,9 @@ use std::time::Instant;
 
 use indexmap::IndexMap;
 use rayon::prelude::*;
-use sqlparser::ast::{self, Expr, InTarget, SelectItem, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{
+    self, Expr, InTarget, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor,
+};
 
 use crate::compile::default_type_mapper;
 use crate::diagnostic::{
@@ -1510,6 +1512,51 @@ pub(crate) fn is_warehouse_pseudo_column(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("metadata$"))
 }
 
+/// Whether a column list the semantic graph gives for `sql` names every column
+/// the query returns (#3192).
+///
+/// [`ModelSchema::schema_is_complete`] is not enough on its own: lineage reads
+/// the left branch of a set operation only, so a `UNION BY NAME` can add
+/// columns the graph does not list. A positional set operation takes its names
+/// from the left branch, which this follows. A by-name one, a pipe operator,
+/// and a call that can return several columns are refused.
+#[must_use]
+pub fn lists_every_output_column(
+    sql: &str,
+    plain_star_is_known: bool,
+    dialect: ParseDialect,
+) -> bool {
+    fn body_is_listed(body: &SetExpr, plain_star_is_known: bool) -> bool {
+        match body {
+            SetExpr::Select(select) => select_names_are_fixed(select, plain_star_is_known),
+            SetExpr::Query(query) => {
+                query.pipe_operators.is_empty() && body_is_listed(&query.body, plain_star_is_known)
+            }
+            SetExpr::SetOperation {
+                set_quantifier,
+                left,
+                ..
+            } => match set_quantifier {
+                SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None => {
+                    body_is_listed(left, plain_star_is_known)
+                }
+                SetQuantifier::ByName
+                | SetQuantifier::AllByName
+                | SetQuantifier::DistinctByName => false,
+            },
+            _ => false,
+        }
+    }
+
+    let Ok(statements) = dialect.parse(sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    query.pipe_operators.is_empty() && body_is_listed(&query.body, plain_star_is_known)
+}
+
 /// Whether a model's output column names are fixed by its own SQL: one
 /// `SELECT` (CTEs allowed) whose every projection item is a column reference
 /// or carries an alias.
@@ -1534,6 +1581,11 @@ pub(crate) fn has_provably_fixed_output_names(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return false;
     };
+    select_names_are_fixed(select, plain_star_is_known)
+}
+
+/// The one-`SELECT` half of [`has_provably_fixed_output_names`].
+fn select_names_are_fixed(select: &ast::Select, plain_star_is_known: bool) -> bool {
     select.exclude.is_none()
         && select.value_table_mode.is_none()
         && select.lateral_views.is_empty()
@@ -7510,7 +7562,7 @@ fn flatten_grouping_keys<'a>(expr: &'a Expr, keys: &mut Vec<&'a Expr>) {
 /// Build the relation scope of one `SELECT`: its `FROM` / `JOIN` relations
 /// and the [`TypeScope`] that resolves bare and qualified column names
 /// against them. A bare name exposed by more than one relation is ambiguous
-/// and resolves to `Unknown`.
+/// or twice by one relation, and resolves to `Unknown`.
 pub(crate) fn select_type_scope(
     select: &ast::Select,
     env: InferEnv<'_, '_>,
@@ -7542,15 +7594,21 @@ pub(crate) fn select_type_scope(
             .or_insert_with(|| (col.data_type.clone(), col.nullable));
     }
     for relation in &from_scope.relations {
+        // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
+        // ambiguous too: the warehouse does not read the later column by it
+        // (#3229).
+        let mut seen = HashSet::new();
         for col in &relation.columns {
+            let ty = if seen.insert(CiStr::new(&col.name)) {
+                (col.data_type.clone(), col.nullable)
+            } else {
+                (RockyType::Unknown, true)
+            };
             type_scope
                 .qualified
                 .entry(CiKey::owned(relation.qualifier.clone()))
                 .or_default()
-                .insert(
-                    CiKey::owned(col.name.clone()),
-                    (col.data_type.clone(), col.nullable),
-                );
+                .insert(CiKey::owned(col.name.clone()), ty);
         }
     }
     (from_scope, type_scope)
@@ -7719,6 +7777,17 @@ fn merged_join_columns(
     ) {
         return HashMap::new();
     }
+    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) has no one
+    // type: the warehouse does not join on the later column (#3229).
+    let repeated: HashSet<CiKey<'static>> = [left, right]
+        .into_iter()
+        .flat_map(|side| {
+            let mut seen = HashSet::new();
+            side.iter()
+                .filter(move |col| !seen.insert(CiStr::new(&col.name)))
+                .map(|col| CiKey::owned(col.name.clone()))
+        })
+        .collect();
     let right: HashMap<_, _> = right
         .iter()
         .map(|col| (CiKey::owned(col.name.clone()), col))
@@ -7752,15 +7821,18 @@ fn merged_join_columns(
                 // conservative answer.
                 _ => true,
             };
+            let (data_type, nullable) = if repeated.contains(CiStr::new(&left.name)) {
+                (RockyType::Unknown, true)
+            } else if left.data_type == right.data_type {
+                (left.data_type.clone(), nullable)
+            } else {
+                (RockyType::Unknown, nullable)
+            };
             Some((
                 CiKey::owned(left.name.clone()),
                 TypedColumn {
                     name: left.name.clone(),
-                    data_type: if left.data_type == right.data_type {
-                        left.data_type.clone()
-                    } else {
-                        RockyType::Unknown
-                    },
+                    data_type,
                     nullable,
                 },
             ))
