@@ -5211,12 +5211,14 @@ pub struct PersistedJob {
     /// When the job reached a terminal state (RFC 3339), if it has.
     #[serde(default)]
     pub finished_at: Option<String>,
-    /// Advisory, spoofable `X-Rocky-Principal` recorded for audit (never an
-    /// authorization input under the single-shared-secret auth ceiling).
-    #[serde(default)]
-    pub principal: Option<String>,
+    /// The resident scheduler started the job (a scheduled run or a webhook).
+    /// Set by the server only, never from a request. Older records carried a
+    /// caller-chosen `principal` instead. It is ignored, because a caller could
+    /// write `scheduler` there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_scheduler: bool,
     /// The person whose named token submitted the job (`--token-file`). The
-    /// server checked it, unlike [`Self::principal`]. Absent for a shared
+    /// server checked it. Absent for a shared
     /// token, an open server and the scheduler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<PersistedJobActor>,
@@ -6775,13 +6777,50 @@ impl StateStore {
         scope: &ResumeScope,
         targets: &std::collections::HashSet<String>,
     ) -> Result<Vec<RunProgress>, StateError> {
+        let mut result = self.list_unconfirmed_recovery_headers_on_endpoint(scope)?;
+        result.retain(|progress| {
+            progress
+                .scope
+                .as_ref()
+                .is_some_and(|recorded| recorded.pipeline == scope.pipeline)
+                || progress
+                    .watermark_recovery_tables
+                    .as_ref()
+                    .is_some_and(|tables| {
+                        !tables.is_empty()
+                            && tables
+                                .iter()
+                                .all(|table| targets.contains(&table.target.full_name()))
+                    })
+        });
+        let txn = self.db.begin_read()?;
+        let entries = txn.open_table(RUN_PROGRESS_ENTRIES)?;
+        for progress in &mut result {
+            let table_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
+            if !table_entries.is_empty() {
+                progress.tables = table_entries;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Headers of every unconfirmed run that some run on this scope's target
+    /// endpoint could list, under any pipeline name and whatever it plans.
+    ///
+    /// [`StateStore::list_unconfirmed_run_progress_for_recovery_scope`] is a
+    /// subset of this: it leaves out a run of another pipeline name that names
+    /// a target outside the plan. Such a run is still open, and a later run can
+    /// settle it (#3186). Table entries are not read.
+    pub fn list_unconfirmed_recovery_headers_on_endpoint(
+        &self,
+        scope: &ResumeScope,
+    ) -> Result<Vec<RunProgress>, StateError> {
         let txn = self.db.begin_read()?;
         let headers = txn.open_table(RUN_PROGRESS)?;
-        let entries = txn.open_table(RUN_PROGRESS_ENTRIES)?;
         let mut result = Vec::new();
         for entry in headers.iter()? {
             let (_, value) = entry?;
-            let mut progress: RunProgress = serde_json::from_slice(value.value())?;
+            let progress: RunProgress = serde_json::from_slice(value.value())?;
             let (Some(recorded), Some(tables)) = (
                 progress.scope.as_ref(),
                 progress.watermark_recovery_tables.as_ref(),
@@ -6804,17 +6843,9 @@ impl StateStore {
                 same_endpoint != Some(false)
             } else {
                 same_endpoint == Some(true)
-                    && !tables.is_empty()
-                    && tables
-                        .iter()
-                        .all(|table| targets.contains(&table.target.full_name()))
             };
             if progress.watermarks_confirmed || !relevant {
                 continue;
-            }
-            let table_entries = Self::read_progress_entries(&entries, &progress.run_id)?;
-            if !table_entries.is_empty() {
-                progress.tables = table_entries;
             }
             result.push(progress);
         }
@@ -13025,7 +13056,7 @@ mod tests {
             submitted_at: at.to_string(),
             started_at: None,
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -23025,7 +23056,7 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: Some("2026-07-07T00:00:01Z".to_string()),
             finished_at: None,
-            principal: Some("ci@example.com".to_string()),
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,
@@ -23079,7 +23110,18 @@ mod tests {
         assert_eq!(job.state, "");
         assert_eq!(job.kind, "");
         assert!(job.result.is_none());
-        assert!(job.principal.is_none());
+        assert!(!job.from_scheduler);
+    }
+
+    /// A record from before #3119 holds a caller-chosen `principal`. It still
+    /// reads, it never marks a scheduler job, and a rewrite drops it.
+    #[test]
+    fn persisted_job_ignores_the_old_principal_label() {
+        let job: PersistedJob =
+            serde_json::from_str(r#"{"job_id":"j","principal":"scheduler"}"#).unwrap();
+        assert!(!job.from_scheduler);
+        let rewritten = serde_json::to_string(&job).unwrap();
+        assert!(!rewritten.contains("scheduler"), "{rewritten}");
     }
 
     // -----------------------------------------------------------------------

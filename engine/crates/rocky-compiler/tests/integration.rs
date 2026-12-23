@@ -2827,12 +2827,11 @@ fn a_join_through_the_target_table_keeps_the_models_columns() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// #2674 red team: lineage lowercases a nested read, so a nested read of the
-/// mixed-case ephemeral model `Eph` does not bind to it. A mixed-case model
-/// name keeps the typing it had before #2674: the run inlines the ephemeral
-/// model (BIGINT), not the source table `Eph` (VARCHAR), so `SUM` is fine.
+/// #2674, #3059: a nested read of the mixed-case ephemeral model `Eph` binds to
+/// it. The run inlines the ephemeral model (DOUBLE), not the source table `Eph`
+/// (VARCHAR), so `SUM` is fine.
 #[test]
-fn a_nested_read_of_a_mixed_case_model_is_typed_as_before() {
+fn a_nested_read_of_a_mixed_case_ephemeral_model_binds_to_it() {
     use rocky_ir::RockyType;
     let result = compile_2674(
         &[

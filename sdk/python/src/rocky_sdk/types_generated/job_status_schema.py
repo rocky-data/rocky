@@ -187,7 +187,7 @@ class JobStatus(BaseModel):
 
     actor: JobActor | None = None
     """
-    The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run.
+    The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run.
     """
     cancelled_by: JobActor | None = None
     """
@@ -200,6 +200,10 @@ class JobStatus(BaseModel):
     finished_at: str | None = None
     """
     When the job reached a terminal state (RFC 3339), or `null` if not yet.
+    """
+    from_scheduler: bool | None = None
+    """
+    `true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.
     """
     job_id: str
     """
@@ -223,10 +227,6 @@ class JobStatus(BaseModel):
     )
     """
     Which operation the job wraps.
-    """
-    principal: str | None = None
-    """
-    The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.
     """
     result: Any | None = None
     """
