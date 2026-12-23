@@ -802,15 +802,13 @@ pub async fn run_ai_contract(
 
     // Refuse a save that has nowhere to go before the table is profiled and
     // before any LLM token is spent.
-    if save {
-        if !has_own_file(model) {
-            anyhow::bail!(
-                "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
+    if save && !has_own_file(model) {
+        anyhow::bail!(
+            "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
                  of its own ({} declares it). {}",
-                model.file_path.display(),
-                version_alias_note(model).unwrap_or_default()
-            );
-        }
+            model.file_path.display(),
+            version_alias_note(model).unwrap_or_default()
+        );
     }
 
     // Resolve the target table before any LLM tokens are spent. `Strict`
