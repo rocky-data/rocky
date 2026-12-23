@@ -709,11 +709,23 @@ pub async fn run_with_dag_and_contracts(
 fn dag_external_dependencies(
     dag: &rocky_core::unified_dag::UnifiedDag,
 ) -> std::collections::BTreeSet<String> {
-    dag.nodes
-        .iter()
-        .filter_map(|node| match node.kind {
-            NodeKind::Seed => Some(node.label.clone()),
-            NodeKind::Load => node.pipeline.clone(),
+    dag_external_names(
+        dag.nodes
+            .iter()
+            .map(|n| (n.kind, n.label.as_str(), n.pipeline.as_deref())),
+    )
+}
+
+/// [`dag_external_dependencies`] over `(kind, label, pipeline)` node tuples,
+/// for the policy gates, so they compile with the names the sub-runs use.
+pub(super) fn dag_external_names<'a>(
+    nodes: impl IntoIterator<Item = (NodeKind, &'a str, Option<&'a str>)>,
+) -> std::collections::BTreeSet<String> {
+    nodes
+        .into_iter()
+        .filter_map(|(kind, label, pipeline)| match kind {
+            NodeKind::Seed => Some(label.to_string()),
+            NodeKind::Load => pipeline.map(str::to_string),
             NodeKind::Source
             | NodeKind::Replication
             | NodeKind::Transformation

@@ -1882,6 +1882,7 @@ pub(crate) fn resolve_ledger_seam_regate(
             Some(models_dir),
             models_glob,
             target_dialects,
+            &Default::default(),
         )
     });
     ResolvedRegate { resolved }
