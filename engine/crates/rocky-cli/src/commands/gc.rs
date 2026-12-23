@@ -2794,6 +2794,7 @@ auto_create_schemas = true
     fn record_run_models(store: &StateStore, run_id: &str, models: &[&str]) {
         let now = Utc::now();
         let exec = |model: &str| ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: model.to_string(),
