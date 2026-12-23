@@ -1464,36 +1464,22 @@ pub fn build_semantic_graph(
                             });
                         }
                     }
-                } else if let Some(derived_cols) = &table_ref.derived_columns {
+                } else if table_ref.derived_columns.is_some()
+                    || !table_ref.derived_sources.is_empty()
+                {
                     star_complete = false;
-                    // Derived table (subquery in FROM): expand to the inner
-                    // query's statically-resolved output columns. These carry
-                    // no cross-model edge (the subquery isn't a named model or
-                    // source), so their types stay Unknown — that's enough for
-                    // the column to exist in the output schema (e.g. the E020
-                    // time_column check) without weakening any type-shape check.
-                    star_unresolved = true;
-                    for col_name in derived_cols {
-                        if rel.column(col_name) == StarColumn::Excluded {
-                            continue;
-                        }
-                        if output_names.insert(col_name.clone()) {
-                            output_columns.push(ColumnDef {
-                                name: col_name.clone(),
-                            });
-                        }
-                    }
-                } else if !table_ref.derived_sources.is_empty() {
-                    star_complete = false;
-                    // Derived table whose inner projection is itself an
-                    // unresolved `SELECT *` (e.g. the importer's microbatch
-                    // wrapper `SELECT * FROM (SELECT * FROM up) AS x`). The
-                    // inner star can't be enumerated at the SQL layer, but the
-                    // model/source graph here can: resolve each inner source
-                    // transitively so the outer star isn't an empty schema.
-                    // Columns carry no cross-model edge (their types stay
-                    // Unknown), which is enough for presence checks like E020
-                    // without weakening any type-shape diagnostic.
+                    // Derived table (subquery in FROM). Its columns are the
+                    // inner query's statically-resolved output columns, and,
+                    // for an inner `SELECT *` over tables (e.g. the importer's
+                    // microbatch wrapper `SELECT * FROM (SELECT * FROM up) AS
+                    // x`), the columns of each table the model/source graph
+                    // knows. Both can be present: `SELECT *, 1 AS b FROM up`,
+                    // or a `WITH` name joined to a table (#3208).
+                    // None carries a cross-model edge (the subquery isn't a
+                    // named model or source), so their types stay Unknown.
+                    // That is enough for presence checks like E020 without
+                    // weakening any type-shape diagnostic. The list may be
+                    // only a part of the output, so it is never complete.
                     star_unresolved = true;
                     for inner_name in &table_ref.derived_sources {
                         if through.unmodelled {
@@ -1527,6 +1513,16 @@ pub fn build_semantic_graph(
                                     name: name.to_string(),
                                 });
                             }
+                        }
+                    }
+                    for col_name in table_ref.derived_columns.iter().flatten() {
+                        if rel.column(col_name) == StarColumn::Excluded {
+                            continue;
+                        }
+                        if output_names.insert(col_name.clone()) {
+                            output_columns.push(ColumnDef {
+                                name: col_name.clone(),
+                            });
                         }
                     }
                 } else if let Some(source_cols) = star_source(table_name) {

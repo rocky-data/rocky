@@ -525,42 +525,6 @@ fn reads_unsure_relation(result: &LineageResult) -> bool {
         .any(|t| t.binding == TableBinding::Unsure || t.some_cte)
 }
 
-/// The modifiers that apply to the star sources of a derived table's inner
-/// query: its own stars over whatever the relations it reads already did.
-/// A star over several relations of which one carries modifiers cannot be
-/// represented as one set, so that is [`StarModifiers::unmodelled`].
-fn inner_star_modifiers(inner: &LineageResult) -> StarModifiers {
-    if reads_unsure_relation(inner) {
-        return StarModifiers {
-            unmodelled: true,
-            ..StarModifiers::default()
-        };
-    }
-    let carried: Vec<&StarModifiers> = inner
-        .source_tables
-        .iter()
-        .map(|t| &t.star_modifiers)
-        .filter(|m| !m.is_empty())
-        .collect();
-    let combined = match carried.as_slice() {
-        [] => StarModifiers::default(),
-        [only] if inner.source_tables.len() == 1 => (*only).clone(),
-        _ => StarModifiers {
-            unmodelled: true,
-            ..StarModifiers::default()
-        },
-    };
-    // The inner query's per-relation modifiers name its own aliases, which
-    // mean nothing outside it: re-key them onto the tables it reads.
-    match inner.star_modifiers.keyed_by_source(&inner.source_tables) {
-        Some(own) => own.over(&combined),
-        None => StarModifiers {
-            unmodelled: true,
-            ..StarModifiers::default()
-        },
-    }
-}
-
 /// Full lineage result for a SQL statement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineageResult {
@@ -1180,10 +1144,11 @@ impl CteBody {
     /// known (see [`positions`]), or the list is longer than the output, the
     /// listed names are added and no name is dropped.
     ///
-    /// `None` when the body has no known column, so the list is ignored. The
-    /// names would then be new columns, not renamed ones. Next to an
-    /// undescribed table, a `MERGE` written without a warehouse, as
-    /// `rocky emit-sql` does, would then update only those (#3192).
+    /// A body with no known column gets the listed names, which the query
+    /// returns whatever it reads (#3208). The names may be only a part of the
+    /// output, so a schema built from them is never complete.
+    ///
+    /// `None` when there is no list.
     fn renamed(&self, list: &[TableAliasColumnDef]) -> Option<CteBody> {
         if list.is_empty() {
             return None;
@@ -1194,12 +1159,8 @@ impl CteBody {
             .collect();
         if let Some(slots) = self.slots.as_ref()
             && listed.len() <= slots.len()
-            && !self.columns.is_empty()
         {
             return Some(self.renamed_by_position(slots, &listed));
-        }
-        if self.columns.is_empty() && self.star_sources.is_empty() {
-            return None;
         }
         let mut body = CteBody {
             slots: None,
@@ -1217,8 +1178,9 @@ impl CteBody {
             return Some(body);
         }
         body.list_unplaced = true;
+        let add = !self.columns.is_empty() || self.star_sources.is_empty();
         for name in &listed {
-            if !body.columns.is_empty() && !body.has_column(name) {
+            if add && !body.has_column(name) {
                 body.columns.push((name.clone(), Vec::new()));
             }
             if !body.star_list.contains(name) {
@@ -1828,6 +1790,37 @@ fn is_plain_star_of_one(query: &Query) -> bool {
         && select.exclude.is_none()
 }
 
+/// Whether the columns of every relation `result` lists are columns of the
+/// star in `query`: not behind a `SEMI` or `ANTI` join, and not when only
+/// qualified stars (`i.*`) pick among several relations.
+fn star_returns_every_relation(query: &SetExpr, result: &LineageResult) -> bool {
+    let select = match query {
+        SetExpr::Select(select) => select,
+        SetExpr::Query(inner) => return star_returns_every_relation(&inner.body, result),
+        SetExpr::SetOperation { left, .. } => {
+            return star_returns_every_relation(left, result);
+        }
+        _ => return false,
+    };
+    let filtering_join = select.from.iter().flat_map(|t| &t.joins).any(|join| {
+        matches!(
+            join.join_operator,
+            JoinOperator::Semi(_)
+                | JoinOperator::LeftSemi(_)
+                | JoinOperator::RightSemi(_)
+                | JoinOperator::Anti(_)
+                | JoinOperator::LeftAnti(_)
+                | JoinOperator::RightAnti(_)
+        )
+    });
+    !filtering_join
+        && (result.source_tables.len() == 1
+            || select
+                .projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::Wildcard(_))))
+}
+
 /// The positions of a bare `SELECT *` over one `WITH` name, which are that
 /// name's own (#3197): `x AS (SELECT * FROM i)`. `None` for any other body,
 /// and when `body` does not hold one column per position, as after a repeated
@@ -2352,54 +2345,52 @@ fn extract_table_factor(
                 collect_nested(inner, nested);
             }
             // The inner query as a `WITH` body would hold it, with the column
-            // list on the alias applied (#3187, #3197).
+            // list on the alias applied (#3187, #3197). Its columns, sources
+            // and modifiers are the derived table's own: a `WITH` name under
+            // the inner star gives the columns of its body, and only the
+            // tables that body passes through (#3208).
             let body = inner.as_ref().map(|inner| {
                 let mut body = CteBody::from_result(inner);
                 body.settle_star(subquery, inner);
-                body.slots = positions(&subquery.body, inner);
+                body.slots = positions(&subquery.body, inner)
+                    .or_else(|| star_positions(&subquery.body, inner, &body));
                 body.renamed(&a.columns).unwrap_or(body)
             });
             let derived_in_order = body.as_ref().is_some_and(|body| body.in_order);
-            // One name per output, not one per source column of it.
+            // One name per output, not one per source column of it. Where the
+            // inner star does not return every relation it reads, the body's
+            // columns are more than the query's, so none is listed.
             let derived_columns = inner.as_ref().zip(body.as_ref()).and_then(|(inner, body)| {
-                (!inner.has_star && !inner.columns.is_empty())
-                    .then(|| body.columns.iter().map(|(name, _)| name.clone()).collect())
+                (!body.columns.is_empty()
+                    && (!inner.has_star || star_returns_every_relation(&subquery.body, inner)))
+                .then(|| body.columns.iter().map(|(name, _)| name.clone()).collect())
             });
-            // When the inner query is an unresolved `SELECT *` (so its columns
-            // can't be enumerated here), keep the inner source-table names so a
+            // The tables an unresolved inner `SELECT *` reads, so a
             // model/source-graph-aware consumer can resolve the star
             // transitively. e.g. the importer's microbatch wrapper
             // `SELECT * FROM (SELECT * FROM up) AS _rocky_microbatch`.
-            // The inner star's `EXCEPT` / `REPLACE` travel with its sources,
-            // so the consumer that expands them drops and retypes the same
-            // columns (#2618). One it cannot represent leaves no sources: the
-            // derived table's columns are then unknown, not over-claimed.
-            let star_modifiers = match (&derived_columns, inner.as_ref()) {
-                (None, Some(inner)) => inner_star_modifiers(inner),
-                _ => StarModifiers::default(),
-            };
-            // A `WITH` name is no table, so it is left out and its columns
-            // stay unknown (#3187). Listing them would not be safe: next to an
-            // undescribed table they are only a part of the model's columns,
-            // and a `MERGE` from `rocky emit-sql` would update only that part
-            // (#3192). When a table of that name is read too, the name stays:
-            // it names that table.
-            let (with_names, sources): (Vec<_>, Vec<_>) = inner
-                .iter()
-                .filter(|_| derived_columns.is_none())
-                .flat_map(|inner| &inner.source_tables)
-                .partition(|t| {
-                    t.binding == TableBinding::Cte
-                        && !t.body.as_ref().is_some_and(|body| body.hides_table)
-                });
-            let star_reads_with_name =
-                !with_names.is_empty() || sources.iter().any(|t| t.star_reads_with_name);
-            let derived_sources = if star_modifiers.unmodelled {
-                Vec::new()
-            } else {
-                sources.into_iter().map(|t| t.name.clone()).collect()
-            };
-            let derived_columns_are_unknown = derived_columns.is_none();
+            // The inner star's `EXCEPT` / `REPLACE` travel with them, so the
+            // consumer that expands them drops and retypes the same columns
+            // (#2618).
+            let star_modifiers = body
+                .as_ref()
+                .map(|body| body.star_modifiers.clone())
+                .unwrap_or_default();
+            let derived_sources = body
+                .as_ref()
+                .map(|body| body.star_sources.clone())
+                .unwrap_or_default();
+            // A column of a `WITH` name is listed, but a read of one that is
+            // not listed must not be traced to a table (#3187).
+            let star_reads_with_name = inner.as_ref().is_some_and(|inner| {
+                inner.has_star
+                    && inner.source_tables.iter().any(|t| {
+                        t.star_reads_with_name
+                            || (t.binding == TableBinding::Cte
+                                && !t.body.as_ref().is_some_and(|body| body.hides_table))
+                    })
+            });
+            let keeps_list = derived_columns.is_none() || !derived_sources.is_empty();
             tables.push(TableReference {
                 name: "(subquery)".to_string(),
                 alias: Some(a.name.value.clone()),
@@ -2413,7 +2404,7 @@ fn extract_table_factor(
                 column_list: Vec::new(),
                 derived_column_list: body
                     .as_ref()
-                    .filter(|_| derived_columns_are_unknown)
+                    .filter(|_| keeps_list)
                     .map(|body| body.star_list.clone())
                     .unwrap_or_default(),
                 derived_list_unplaced: body.is_some_and(|body| body.list_unplaced),
@@ -3327,12 +3318,11 @@ mod tests {
                 .collect();
             assert_eq!(names, expected, "{sql}");
         }
-        // With no known column the list names nothing (#3192).
-        let lineage = |sql: &str| format!("{:?}", extract_lineage(sql).expect(sql));
-        assert_eq!(
-            lineage("SELECT * FROM (SELECT COLUMNS(['p']) FROM u) AS d(z)"),
-            lineage("SELECT * FROM (SELECT COLUMNS(['p']) FROM u) AS d"),
-        );
+        // With no known column the listed names are still returned (#3208).
+        let result = extract_lineage("SELECT * FROM (SELECT COLUMNS(['p']) FROM u) AS d(z)");
+        let read = &result.unwrap().source_tables[0];
+        assert_eq!(read.derived_columns, Some(vec!["z".to_string()]));
+        assert!(read.derived_list_unplaced);
     }
 
     /// A list over a plain `*` travels with the star's sources, for the
@@ -3427,10 +3417,18 @@ mod tests {
     /// A list over a body with no known column names nothing: the names would
     /// be new columns, not renamed ones.
     #[test]
-    fn test_column_list_adds_no_column_to_an_unknown_body() {
-        assert!(read_columns("WITH i(n) AS (SELECT a + b FROM u) SELECT * FROM i").is_empty());
+    fn test_column_list_names_the_columns_of_a_body_with_no_known_column() {
+        for sql in [
+            "WITH i(n) AS (SELECT a + b FROM u) SELECT * FROM i",
+            "WITH i AS (SELECT a + b FROM u) SELECT * FROM i AS k(n)",
+        ] {
+            assert_eq!(read_columns(sql), [("n".into(), None, "n".into())], "{sql}");
+        }
         let result = extract_lineage("SELECT * FROM (SELECT a + b FROM u) AS d(n)").unwrap();
-        assert_eq!(result.source_tables[0].derived_columns, None);
+        assert_eq!(
+            result.source_tables[0].derived_columns,
+            Some(vec!["n".to_string()])
+        );
     }
 
     /// The other branches of a `UNION BY NAME` can add columns, so the list
@@ -3462,48 +3460,71 @@ mod tests {
         );
     }
 
-    /// #3187: a derived table's star lists the tables it reads, never a `WITH`
-    /// name. It claims none of that name's columns, and says it left it out.
+    /// #3208: a derived table's star over a `WITH` name lists the columns of
+    /// that name's body and the tables the body passes through, never the
+    /// name. The read is still marked, so no other column is traced.
     #[test]
-    fn test_derived_star_over_with_name_lists_no_with_name() {
-        for (sql, sources) in [
+    fn test_derived_star_over_with_name_lists_its_columns() {
+        for (sql, columns, sources) in [
             (
                 "WITH i AS (SELECT a FROM u) SELECT * FROM (SELECT * FROM i) d",
+                Some(&["a"][..]),
                 &[][..],
             ),
             (
                 "WITH i AS (SELECT * FROM u) SELECT * FROM (SELECT *, a * 2 AS b FROM i) d",
-                &[],
+                Some(&["b"]),
+                &["u"],
             ),
             (
                 "WITH i AS (VALUES (1)) SELECT * FROM (SELECT *, 1 AS b FROM i) d",
+                Some(&["b"]),
                 &[],
             ),
+            // Qualified stars over two relations: which columns the query
+            // returns is not told apart, so none is listed.
             (
                 "WITH i AS (SELECT a FROM u), j AS (SELECT b FROM u) \
                  SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d",
+                None,
                 &[],
+            ),
+            // A filtering join returns none of the right side's columns.
+            (
+                "WITH i AS (SELECT a FROM u) SELECT * FROM (SELECT * FROM t SEMI JOIN i USING (a)) d",
+                None,
+                &["t"],
             ),
             (
                 "WITH i AS (SELECT a FROM u) SELECT * FROM (SELECT * FROM i JOIN t ON true) d",
+                Some(&["a"]),
                 &["t"],
+            ),
+            (
+                "WITH i AS (SELECT a, b FROM u) SELECT * FROM (SELECT * FROM i) AS d(z)",
+                Some(&["z", "b"]),
+                &[],
             ),
         ] {
             let result = extract_lineage(sql).expect(sql);
             let read = &result.source_tables[0];
-            assert_eq!(read.derived_columns, None, "{sql}");
+            let listed: Option<Vec<&str>> = read
+                .derived_columns
+                .as_ref()
+                .map(|c| c.iter().map(String::as_str).collect());
+            assert_eq!(listed.as_deref(), columns, "{sql}");
             assert_eq!(read.derived_sources, sources, "{sql}");
             assert!(read.star_reads_with_name, "{sql}");
         }
     }
 
-    /// A `WITH` name over a table of the same name stays listed: the query
-    /// reads that table.
+    /// A `WITH` name over a table of the same name gives the columns of its
+    /// body: the table's own are listed only where the body passes them
+    /// through a star (#3208).
     #[test]
-    fn test_derived_star_keeps_a_table_a_with_name_hides() {
+    fn test_derived_star_over_a_hiding_with_name_reads_its_body() {
         for sql in [
             "WITH t AS (SELECT * FROM t) SELECT * FROM (SELECT * FROM t) d",
-            "WITH t AS (SELECT a, b + 1 AS c FROM \"T\") SELECT * FROM (SELECT * FROM t) d",
             "WITH a AS (SELECT * FROM t), t AS (SELECT * FROM a) SELECT * FROM (SELECT * FROM t) d",
             "WITH b AS (SELECT * FROM t), \
              x AS (WITH t AS (SELECT * FROM b) SELECT * FROM (SELECT * FROM t) d) SELECT * FROM x",
@@ -3513,6 +3534,13 @@ mod tests {
             assert_eq!(read.derived_sources, ["t"], "{sql}");
             assert!(!read.star_reads_with_name, "{sql}");
         }
+        let sql = "WITH t AS (SELECT a, b + 1 AS c FROM \"T\") SELECT * FROM (SELECT * FROM t) d";
+        let read = &extract_lineage(sql).unwrap().source_tables[0];
+        assert_eq!(
+            read.derived_columns,
+            Some(vec!["a".to_string(), "c".to_string()])
+        );
+        assert!(read.derived_sources.is_empty());
     }
 
     /// A column read through a star that left a `WITH` name out may come from

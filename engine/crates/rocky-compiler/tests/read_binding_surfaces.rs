@@ -642,20 +642,92 @@ fn a_column_list_over_a_star_loses_no_column() {
     }
 }
 
-/// A star in a derived table claims no column of a `WITH` name (#3187). The
-/// known columns can be only a part of the model's, and a `MERGE` from
-/// `rocky emit-sql` would then update only those (#3192).
+/// A star in a derived table gives the columns of a `WITH` name it reads
+/// (#3208). No `time_interval` model is refused for a column the query returns.
 #[test]
-fn a_derived_star_over_a_with_name_claims_no_column() {
-    for sql in [
-        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
-        "WITH i AS (SELECT id, ts FROM up) \
-         SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
-        "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
-         SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d",
-        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) AS d(a, ts)",
+fn a_derived_star_over_a_with_name_lists_its_columns() {
+    for (sql, expected) in [
+        (
+            "WITH i AS (SELECT id, ts FROM up) SELECT * FROM (SELECT * FROM i) d",
+            &["id", "ts"][..],
+        ),
+        (
+            "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
+            &["id", "ts", "s", "total"],
+        ),
+        // A `WITH` name over the table of the same name: its body's columns,
+        // not the table's.
+        (
+            "WITH up AS (SELECT id, ts FROM up) SELECT * FROM (SELECT * FROM up) d",
+            &["id", "ts"],
+        ),
+        // Next to a table Rocky has not described, only a part is known.
+        (
+            "WITH i AS (SELECT id, ts FROM up) \
+             SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
+            &["id", "ts"],
+        ),
+        // The outer star's `EXCEPT` and a qualified one inside.
+        (
+            "WITH i AS (SELECT id, ts, s FROM up) \
+             SELECT * FROM (SELECT i.* EXCLUDE (s) FROM i) d",
+            &["id", "ts"],
+        ),
     ] {
-        assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+        assert_eq!(
+            column_list_model(sql),
+            (expected.iter().map(ToString::to_string).collect(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// Qualified stars over two relations: which columns they return is not told
+/// apart, so none is claimed (#3208).
+#[test]
+fn a_derived_qualified_star_over_two_with_names_claims_no_column() {
+    let sql = "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
+               SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d";
+    assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+}
+
+/// A schema built from a derived star over a `WITH` name is never complete,
+/// so a `MERGE` reads the warehouse instead of listing a part (#3192).
+#[test]
+fn a_derived_star_over_a_with_name_is_never_a_complete_schema() {
+    for sql in [
+        "WITH i AS (SELECT id FROM up) SELECT * FROM (SELECT * FROM i) d",
+        "WITH i AS (SELECT id FROM up) SELECT * FROM (SELECT * FROM i JOIN raw.unknown ON true) d",
+        "WITH i(n) AS (SELECT id + 1 FROM up) SELECT * FROM i",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "up", "up", "SELECT id FROM raw.events", "");
+        write_model(dir.path(), "reader", "reader", sql, "");
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .expect("compile");
+        let schema = result.semantic_graph.model_schema("reader").unwrap();
+        assert!(!schema.columns.is_empty(), "{sql}");
+        assert!(!schema.schema_is_complete(), "{sql}");
+    }
+}
+
+/// A column list names the columns of a body with no known column (#3208).
+#[test]
+fn a_column_list_over_a_body_with_no_known_column_names_it() {
+    for sql in [
+        "WITH i(ts) AS (SELECT ts + 0 FROM up) SELECT * FROM i",
+        "WITH i AS (SELECT ts + 0 FROM up) SELECT * FROM i AS k(ts)",
+        "SELECT * FROM (SELECT ts + 0 FROM up) AS d(ts)",
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (vec!["ts".to_string()], false),
+            "{sql}"
+        );
     }
 }
 
@@ -667,12 +739,12 @@ fn a_with_name_in_a_derived_table_hides_no_time_column() {
         // A `WITH` name over the table of the same name.
         (
             "WITH up AS (SELECT *, id * 2 AS total FROM up) SELECT * FROM (SELECT * FROM up) d",
-            &["id", "ts", "s"][..],
+            &["id", "ts", "s", "total"][..],
         ),
         // A join with a table.
         (
             "WITH i AS (SELECT 1 AS k) SELECT * FROM (SELECT * FROM i JOIN up ON true) d",
-            &["id", "ts", "s"],
+            &["id", "ts", "s", "k"],
         ),
         // A list over items read from a body with no lineage.
         (
