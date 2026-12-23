@@ -172,6 +172,26 @@ pub(crate) async fn compute_estimate_as(
         // the list from the warehouse; an estimate runs no model SQL, so it
         // takes the compiler's list, as `rocky emit-sql` does.
         if super::run_incremental::merge_lists_columns(&model_ir, dialect) {
+            // A MERGE of several statements stays unexplained with any column
+            // list, so say that rather than ask for the columns.
+            if let Some(Err(reason)) =
+                super::run_incremental::listed_merge_probe(&model_ir, dialect).map(|probe| {
+                    single_explainable_statement(
+                        &[probe],
+                        "SELECT 1",
+                        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(
+                            dialect.name(),
+                        ),
+                    )
+                })
+            {
+                debug!(model = %model.config.name, "skipping estimate: {reason}");
+                skipped.push(EstimateGap {
+                    model_name: model.config.name.clone(),
+                    reason,
+                });
+                continue;
+            }
             let compiled = compiled
                 .get_or_insert_with(|| compile_for_columns(&rocky_cfg, config_path, models_dir));
             match with_listed_columns(compiled, models_dir, model_ir, &model.config.name, dialect) {
@@ -519,7 +539,7 @@ fn route_explain_failure(
         .filter_map(|cause| cause.downcast_ref::<rocky_core::traits::AdapterError>())
         .any(|cause| adapter.is_missing_object_error(cause));
     if missing {
-        "a referenced table does not exist; run the upstream models first".to_string()
+        "a referenced table does not exist; run the model and its upstream models first".to_string()
     } else {
         "EXPLAIN failed; run `rocky estimate` on the server for the error".to_string()
     }
@@ -1399,6 +1419,18 @@ type = "some-future-warehouse"
                 rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
             )
         };
+        // The same answer is known before the columns are.
+        let probe_gate = |dialect: &dyn SqlDialect| {
+            let probe = super::super::run_incremental::listed_merge_probe(&all, dialect).unwrap();
+            single_explainable_statement(
+                &[probe],
+                "SELECT 1",
+                rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
+            )
+        };
+        probe_gate(&postgres).unwrap();
+        probe_gate(&PostgresDialect::with_merge_mode(MergeMode::OnConflict)).unwrap_err();
+        probe_gate(&RedshiftDialect::new()).unwrap_err();
         let merge = gate(&postgres).unwrap();
         assert!(merge.starts_with("MERGE INTO"), "{merge}");
         gate(&PostgresDialect::with_merge_mode(MergeMode::OnConflict)).unwrap_err();

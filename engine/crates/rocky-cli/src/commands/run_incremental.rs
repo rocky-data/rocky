@@ -242,6 +242,14 @@ pub(super) fn merge_lists_columns(model_ir: &ModelIr, dialect: &dyn SqlDialect) 
     merge_all_unique_key(model_ir).is_some_and(|key| !renders_update_star(dialect, key))
 }
 
+/// The MERGE [`merge_lists_columns`] is about, over placeholder names, so the
+/// shape of the statement can be read before any column is known.
+pub(super) fn listed_merge_probe(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> Option<String> {
+    let key = merge_all_unique_key(model_ir).filter(|key| !renders_update_star(dialect, key))?;
+    let probe = ColumnSelection::Explicit(vec![std::sync::Arc::from("c")]);
+    dialect.merge_into("t", "SELECT 1", key, &probe).ok()
+}
+
 /// A copy of `model_ir` for SQL generation only, with `names` as its columns.
 fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     let mut ir = model_ir.clone();

@@ -351,14 +351,7 @@ impl WarehouseAdapter for PostgresWarehouseAdapter {
             .iter()
             .filter_map(|row| cell(row, 0).map(str::to_string))
             .collect();
-        // Top plan node: `... (cost=0.00..35.50 rows=2550 width=4)`.
-        let estimated_rows = lines.first().and_then(|line| {
-            let rest = &line[line.find("rows=")? + 5..];
-            rest.split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()
-        });
+        let estimated_rows = lines.first().and_then(|line| top_node_rows(line));
         Ok(ExplainResult {
             estimated_bytes_scanned: None,
             estimated_rows,
@@ -412,6 +405,49 @@ impl WarehouseAdapter for PostgresWarehouseAdapter {
             "checksum-bisection diff is not supported on {} yet; use the sampled comparison",
             self.flavor().adapter_type()
         )))
+    }
+}
+
+/// The row estimate of the top plan node,
+/// `... (cost=0.00..35.50 rows=2550 width=4)`.
+///
+/// A write node without `RETURNING` prints `rows=0` however many rows it
+/// reads, so it gives no estimate.
+fn top_node_rows(line: &str) -> Option<u64> {
+    if ["Insert on ", "Update on ", "Delete on ", "Merge on "]
+        .iter()
+        .any(|node| line.starts_with(node))
+    {
+        return None;
+    }
+    let rest = &line[line.find("rows=")? + 5..];
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::top_node_rows;
+
+    #[test]
+    fn a_write_node_gives_no_row_estimate() {
+        for line in [
+            "Merge on t  (cost=1396.00..3847.00 rows=0 width=0)",
+            "Insert on t  (cost=0.00..35.50 rows=0 width=0)",
+            "Update on t  (cost=0.00..35.50 rows=0 width=0)",
+            "Delete on t  (cost=0.00..35.50 rows=0 width=0)",
+        ] {
+            assert_eq!(top_node_rows(line), None, "{line}");
+        }
+        // `Merge Join` reads, so its figure stands.
+        for line in [
+            "Seq Scan on t  (cost=0.00..35.50 rows=2550 width=4)",
+            "Merge Join  (cost=0.00..35.50 rows=2550 width=4)",
+        ] {
+            assert_eq!(top_node_rows(line), Some(2550), "{line}");
+        }
     }
 }
 
