@@ -986,6 +986,15 @@ fn a_column_list_over_unknown_positions_of_a_star_drops_no_name() {
         "SELECT * FROM (SELECT * FROM up AS k(a) JOIN raw.other AS o ON o.id = k.ts) AS d",
         "SELECT * FROM (SELECT * FROM up, (SELECT 1 AS w)) AS d(a)",
         "SELECT * FROM (SELECT id, ts FROM up) AS d(a, b, c)",
+        // The `*` under the plain `*` is not plain itself.
+        "WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY s), * FROM up), \
+         y(rn, a) AS (SELECT * FROM x) SELECT * FROM y",
+        "WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY s), * FROM up), \
+         y AS (SELECT * FROM x) SELECT * FROM y AS k(rn, a)",
+        "WITH y(rn, a) AS (SELECT * FROM \
+         (SELECT ROW_NUMBER() OVER (ORDER BY s), * FROM up) AS q) SELECT * FROM y",
+        "WITH x AS (SELECT * FROM (SELECT 1 AS w), up), \
+         y(w, a) AS (SELECT * FROM x) SELECT * FROM y",
     ] {
         let (names, missing) = column_list_model(sql);
         for name in ["a", "id", "ts"] {
@@ -1025,4 +1034,26 @@ fn a_renamed_star_column_traces_by_position_or_not_at_all() {
         traced("WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i"),
         Vec::new()
     );
+    // Two plain `*` keep the positions. An item before the inner `*` loses
+    // them.
+    assert_eq!(
+        traced("WITH x AS (SELECT * FROM up), y(a) AS (SELECT * FROM x) SELECT * FROM y"),
+        renamed
+    );
+    assert_eq!(
+        traced(
+            "WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY ts), * FROM up), \
+             y(rn, a) AS (SELECT * FROM x) SELECT * FROM y"
+        ),
+        Vec::new()
+    );
+}
+
+/// A star's `EXCLUDE` also drops a name that a list under it gave (#3197).
+#[test]
+fn an_excluded_name_of_a_column_list_is_not_listed() {
+    let (names, missing) =
+        column_list_model("SELECT * FROM (SELECT * EXCLUDE (a) FROM up AS k(a)) AS d");
+    assert!(!names.iter().any(|n| n == "a"), "{names:?}");
+    assert!(!missing);
 }

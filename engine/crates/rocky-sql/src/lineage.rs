@@ -774,6 +774,10 @@ pub struct TableReference {
     /// alias list (`FROM i AS k(z)`, #3187). Read during extraction only.
     #[serde(skip)]
     body: Option<Arc<CteBody>>,
+    /// A derived table whose columns are those of one table, by position
+    /// ([`CteBody::in_order`]). Read during extraction only.
+    #[serde(skip)]
+    derived_in_order: bool,
     /// The column list of a table alias, `FROM u AS k(z)`, on a table read
     /// (#3197). It renames the first columns of the table by position. The
     /// lineage pass does not know that order, so a listed name traces to no
@@ -1144,9 +1148,10 @@ struct CteBody {
     hides_table: bool,
     /// See [`TableReference::star_reads_with_name`].
     star_reads_with_name: bool,
-    /// The body is a plain `*` over one relation (see [`is_bare_star`]), so
-    /// its output positions are those of that relation.
-    bare_star: bool,
+    /// The body is a plain `*` (see [`is_plain_star_of_one`]) over one
+    /// relation whose columns are a table's own, by position, so its output
+    /// positions are that table's. It holds at every level under the `*`.
+    in_order: bool,
     /// See [`TableReference::derived_column_list`].
     star_list: Vec<String>,
     /// See [`TableReference::derived_list_unplaced`].
@@ -1190,7 +1195,7 @@ impl CteBody {
             slots: None,
             ..self.clone()
         };
-        if self.bare_star
+        if self.in_order
             && self.columns.is_empty()
             && self.star_sources.len() == 1
             && !self.star_modifiers.unmodelled
@@ -1239,10 +1244,21 @@ impl CteBody {
 
     /// Marks the body of [`Self::from_result`] with its query's shape: a
     /// column list a relation carries keeps its positions only through a
-    /// plain `*`.
-    fn settle_star(&mut self, query: &SetExpr) {
-        self.bare_star = is_bare_star(query);
-        self.list_unplaced |= !self.star_list.is_empty() && !self.bare_star;
+    /// plain `*`, and a new one is placed only over a body that is in order.
+    fn settle_star(&mut self, query: &Query, result: &LineageResult) {
+        let plain = is_plain_star_of_one(query);
+        self.list_unplaced |= !self.star_list.is_empty() && !plain;
+        self.in_order = plain
+            && match result.source_tables.as_slice() {
+                [only] => match only.binding {
+                    // A derived table has this name and is never a table.
+                    TableBinding::Physical if only.name == "(subquery)" => only.derived_in_order,
+                    TableBinding::Physical => true,
+                    TableBinding::Cte => only.body.as_ref().is_some_and(|body| body.in_order),
+                    TableBinding::Unsure => false,
+                },
+                _ => false,
+            };
     }
 
     /// Reads each relation as `result` resolved it, never by name again: the
@@ -1335,7 +1351,10 @@ impl CteBody {
                 _ => {
                     body.list_unplaced = true;
                     for name in lists.iter().flat_map(|(list, _)| list.iter()) {
-                        if !body.star_list.contains(name) {
+                        // This star drops an excluded name.
+                        if own.column(name) != StarColumn::Excluded
+                            && !body.star_list.contains(name)
+                        {
                             body.star_list.push(name.clone());
                         }
                     }
@@ -1690,7 +1709,7 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
             Ok(inner) => {
                 collect_nested(&inner, &mut found);
                 let mut body = CteBody::from_result(&inner);
-                body.settle_star(&cte.query.body);
+                body.settle_star(&cte.query, &inner);
                 body.slots = positions(&cte.query.body, &inner)
                     .or_else(|| star_positions(&cte.query.body, &inner, &body));
                 body.hides_table = found.reads_table(&own_name.value)
@@ -1750,11 +1769,15 @@ fn positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<bool>> {
 }
 
 /// Whether `query` is a `SELECT` of one `*` from one relation, with nothing
-/// else in `FROM`: the star's output positions are then that relation's. A
-/// derived table that reads no table adds no entry to `source_tables`, but its
-/// columns are in the star, so `FROM` itself is checked.
-fn is_bare_star(query: &SetExpr) -> bool {
-    let SetExpr::Select(select) = query else {
+/// else in `FROM` and no pipe operator: the star's output positions are then
+/// that relation's. A derived table that reads no table adds no entry to
+/// `source_tables`, but its columns are in the star, so `FROM` itself is
+/// checked.
+fn is_plain_star_of_one(query: &Query) -> bool {
+    if !query.pipe_operators.is_empty() {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
         return false;
     };
     let [SelectItem::Wildcard(_)] = select.projection.as_slice() else {
@@ -2272,6 +2295,7 @@ fn extract_table_factor(
                 some_cte,
                 star_reads_with_name: body.as_ref().is_some_and(|b| b.star_reads_with_name),
                 body,
+                derived_in_order: false,
                 derived_column_list,
                 derived_list_unplaced,
             });
@@ -2298,10 +2322,11 @@ fn extract_table_factor(
             // list on the alias applied (#3187, #3197).
             let body = inner.as_ref().map(|inner| {
                 let mut body = CteBody::from_result(inner);
-                body.settle_star(&subquery.body);
+                body.settle_star(subquery, inner);
                 body.slots = positions(&subquery.body, inner);
                 body.renamed(&a.columns).unwrap_or(body)
             });
+            let derived_in_order = body.as_ref().is_some_and(|body| body.in_order);
             // One name per output, not one per source column of it.
             let derived_columns = inner.as_ref().zip(body.as_ref()).and_then(|(inner, body)| {
                 (!inner.has_star && !inner.columns.is_empty())
@@ -2360,6 +2385,7 @@ fn extract_table_factor(
                     .unwrap_or_default(),
                 derived_list_unplaced: body.is_some_and(|body| body.list_unplaced),
                 body: None,
+                derived_in_order,
             });
         }
         // A derived table with no alias, `FROM (SELECT … FROM t)`, which
@@ -3315,6 +3341,26 @@ mod tests {
             ),
             (
                 "SELECT * FROM (SELECT * FROM u, (SELECT 1 AS w)) AS d(z)",
+                &["z"],
+                true,
+            ),
+            (
+                "WITH x AS (SELECT * FROM u), y(z) AS (SELECT * FROM x) SELECT * FROM y",
+                &["z"],
+                false,
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM (SELECT * FROM u) AS q) AS d(z)",
+                &["z"],
+                false,
+            ),
+            (
+                "WITH x AS (SELECT *, 1 AS v FROM u), y(z) AS (SELECT * FROM x) SELECT * FROM y",
+                &["z"],
+                true,
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM (SELECT a + 1, * FROM u) AS q) AS d(z)",
                 &["z"],
                 true,
             ),
