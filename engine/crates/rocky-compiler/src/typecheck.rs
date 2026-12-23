@@ -7562,7 +7562,7 @@ fn flatten_grouping_keys<'a>(expr: &'a Expr, keys: &mut Vec<&'a Expr>) {
 /// Build the relation scope of one `SELECT`: its `FROM` / `JOIN` relations
 /// and the [`TypeScope`] that resolves bare and qualified column names
 /// against them. A bare name exposed by more than one relation is ambiguous
-/// and resolves to `Unknown`.
+/// or twice by one relation, and resolves to `Unknown`.
 pub(crate) fn select_type_scope(
     select: &ast::Select,
     env: InferEnv<'_, '_>,
@@ -7777,6 +7777,17 @@ fn merged_join_columns(
     ) {
         return HashMap::new();
     }
+    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) has no one
+    // type: the warehouse does not join on the later column (#3229).
+    let repeated: HashSet<CiKey<'static>> = [left, right]
+        .into_iter()
+        .flat_map(|side| {
+            let mut seen = HashSet::new();
+            side.iter()
+                .filter(move |col| !seen.insert(CiStr::new(&col.name)))
+                .map(|col| CiKey::owned(col.name.clone()))
+        })
+        .collect();
     let right: HashMap<_, _> = right
         .iter()
         .map(|col| (CiKey::owned(col.name.clone()), col))
@@ -7810,15 +7821,18 @@ fn merged_join_columns(
                 // conservative answer.
                 _ => true,
             };
+            let (data_type, nullable) = if repeated.contains(CiStr::new(&left.name)) {
+                (RockyType::Unknown, true)
+            } else if left.data_type == right.data_type {
+                (left.data_type.clone(), nullable)
+            } else {
+                (RockyType::Unknown, nullable)
+            };
             Some((
                 CiKey::owned(left.name.clone()),
                 TypedColumn {
                     name: left.name.clone(),
-                    data_type: if left.data_type == right.data_type {
-                        left.data_type.clone()
-                    } else {
-                        RockyType::Unknown
-                    },
+                    data_type,
                     nullable,
                 },
             ))
