@@ -778,6 +778,49 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
     }
 }
 
+/// The columns a star returns over one source of a derived table or `WITH`
+/// body, as `(output name, source column, effect)`. The inner star's
+/// modifiers act on the source's names, then a column list renames them
+/// ([`lineage::TableReference::derived_column_list`], #3197), then the outer
+/// star's modifiers act on the new names. With
+/// [`lineage::TableReference::derived_list_unplaced`] set, no name has a
+/// source column, also when a star excluded every listed name.
+fn star_columns<'a>(
+    names: impl Iterator<Item = &'a str>,
+    table_ref: &'a lineage::TableReference,
+    outer: &lineage::StarModifiers,
+    source_names: &[&str],
+    positions_known: bool,
+) -> Vec<(&'a str, Option<&'a str>, StarColumn)> {
+    let inner = table_ref.star_modifiers.for_relation(source_names);
+    let list = &table_ref.derived_column_list;
+    if list.is_empty() {
+        let through = outer
+            .over(&table_ref.star_modifiers)
+            .for_relation(source_names);
+        let placed = !table_ref.derived_list_unplaced;
+        return names
+            .map(|name| (name, placed.then_some(name), through.column(name)))
+            .collect();
+    }
+    let kept = names.filter(|name| inner.column(name) != StarColumn::Excluded);
+    let positions_known = positions_known && !table_ref.derived_list_unplaced;
+    through_column_list(kept, list, positions_known)
+        .into_iter()
+        .map(|(name, source)| {
+            let effect = match outer.column(name) {
+                StarColumn::Kept
+                    if source.is_some_and(|s| inner.column(s) == StarColumn::Replaced) =>
+                {
+                    StarColumn::Replaced
+                }
+                effect => effect,
+            };
+            (name, source, effect)
+        })
+        .collect()
+}
+
 /// The columns a star returns over a table read with a column list on its
 /// alias, `FROM u AS k(z)` (#3197), as `(output name, table column)`. The
 /// list renames the first of `names`, the table's columns, by position. With
@@ -1241,6 +1284,31 @@ pub fn build_semantic_graph(
             })
         };
 
+        // Whether the columns known for a table read are all of its columns,
+        // in order, so a column list can rename them by position (#3197). A
+        // model needs a complete schema with fixed output names, and the bare
+        // read must reach it. A source schema's columns are taken as ordered.
+        let positions_known = |table: &str| -> bool {
+            let bound = star_model(table);
+            let Some((bound, upstream)) = bound.as_deref().and_then(|m| Some((m, models.get(m)?)))
+            else {
+                return true;
+            };
+            model_by_name.get(bound).is_some_and(|m| {
+                upstream.schema_is_complete()
+                    && crate::typecheck::has_provably_fixed_output_names(
+                        &m.sql,
+                        upstream.star_columns_complete,
+                        project.target_dialects.parse_dialect(bound),
+                    )
+                    && (matches!(
+                        m.config.strategy,
+                        rocky_core::models::StrategyConfig::Ephemeral
+                    ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
+                        == rocky_core::physical_edges::fold_identifier(table))
+            })
+        };
+
         // Build table alias → resolved name map for this model's SQL
         let alias_to_table: HashMap<String, String> = lineage_result
             .source_tables
@@ -1376,7 +1444,8 @@ pub fn build_semantic_graph(
                 // lists the physical tables it passes through.
                 if table_ref.binding == lineage::TableBinding::Cte {
                     star_complete = false;
-                    star_unresolved |= table_ref.star_reads_with_name;
+                    star_unresolved |=
+                        table_ref.star_reads_with_name || table_ref.derived_list_unplaced;
                     // A CTE column built from several columns has one entry
                     // per origin: one output column, several edges (#2318).
                     let mut keep = false;
@@ -1430,26 +1499,41 @@ pub fn build_semantic_graph(
                         };
                         let inner_arc: Arc<str> = Arc::from(inner_name.as_str());
                         let inner_names = source_names(inner_name);
-                        for name in inner_columns {
-                            if through.unmodelled {
-                                break;
-                            }
-                            let effect = through.for_relation(&inner_names).column(name);
+                        if through.unmodelled {
+                            continue;
+                        }
+                        // A list over unknown positions traces no column, as
+                        // for a table read directly (#3197). The upstream may
+                        // have no known column at all.
+                        let positions_known = positions_known(inner_name);
+                        star_unresolved |=
+                            !table_ref.derived_column_list.is_empty() && !positions_known;
+                        for (name, source, effect) in star_columns(
+                            inner_columns.into_iter(),
+                            table_ref,
+                            &rel,
+                            &inner_names,
+                            positions_known,
+                        ) {
                             if effect == StarColumn::Excluded {
                                 continue;
                             }
+                            star_unresolved |= source.is_none();
                             if output_names.insert(name.to_string()) {
                                 let col_arc: Arc<str> = Arc::from(name);
                                 output_columns.push(ColumnDef {
                                     name: name.to_string(),
                                 });
+                                let Some(source) = source else {
+                                    continue;
+                                };
                                 if effect == StarColumn::Replaced {
                                     continue;
                                 }
                                 edges.push(LineageEdge {
                                     source: QualifiedColumn {
                                         model: inner_arc.clone(),
-                                        column: col_arc.clone(),
+                                        column: Arc::from(source),
                                     },
                                     target: QualifiedColumn {
                                         model: model_name_arc.clone(),
@@ -1523,10 +1607,8 @@ pub fn build_semantic_graph(
                     {
                         star_complete = false;
                     }
-                    // An alias column list renames by position (#3197),
-                    // so it needs the table's exact columns in order.
-                    let positions_known =
-                        upstream_schema.schema_is_complete() && names_fixed && bare_read_reaches_it;
+                    // An alias column list renames by position (#3197).
+                    let positions_known = positions_known(table_name);
                     if !table_ref.column_list.is_empty() {
                         star_complete = false;
                         star_unresolved |= !positions_known;
@@ -1539,6 +1621,7 @@ pub fn build_semantic_graph(
                         if effect == StarColumn::Excluded {
                             continue;
                         }
+                        star_unresolved |= source.is_none();
                         if star_complete && !star_names.insert(name.to_lowercase()) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
@@ -1603,31 +1686,33 @@ pub fn build_semantic_graph(
                         if through.unmodelled {
                             break;
                         }
-                        let via = through.for_relation(&source_names(inner_name));
                         let inner_model = star_model(inner_name);
-                        if let Some(upstream_schema) =
+                        let inner_columns: Vec<&str> = if let Some(upstream_schema) =
                             inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
-                            for col in &upstream_schema.columns {
-                                if via.column(&col.name) == StarColumn::Excluded {
-                                    continue;
-                                }
-                                if output_names.insert(col.name.clone()) {
-                                    output_columns.push(ColumnDef {
-                                        name: col.name.clone(),
-                                    });
-                                }
-                            }
+                            upstream_schema
+                                .columns
+                                .iter()
+                                .map(|c| c.name.as_str())
+                                .collect()
                         } else if let Some(source_cols) = star_source(inner_name) {
-                            for col in source_cols {
-                                if via.column(&col.name) == StarColumn::Excluded {
-                                    continue;
-                                }
-                                if output_names.insert(col.name.clone()) {
-                                    output_columns.push(ColumnDef {
-                                        name: col.name.clone(),
-                                    });
-                                }
+                            source_cols.iter().map(|c| c.name.as_str()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        for (name, _, effect) in star_columns(
+                            inner_columns.into_iter(),
+                            table_ref,
+                            &rel,
+                            &source_names(inner_name),
+                            positions_known(inner_name),
+                        ) {
+                            if effect != StarColumn::Excluded
+                                && output_names.insert(name.to_string())
+                            {
+                                output_columns.push(ColumnDef {
+                                    name: name.to_string(),
+                                });
                             }
                         }
                     }
@@ -1642,6 +1727,7 @@ pub fn build_semantic_graph(
                         if effect == StarColumn::Excluded {
                             continue;
                         }
+                        star_unresolved |= source.is_none();
                         if output_names.insert(name.to_string()) {
                             let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
