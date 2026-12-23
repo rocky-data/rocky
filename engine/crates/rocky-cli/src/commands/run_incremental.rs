@@ -236,6 +236,12 @@ fn renders_update_star(dialect: &dyn SqlDialect, unique_key: &[std::sync::Arc<st
         .is_ok()
 }
 
+/// Whether the MERGE for `model_ir` updates every column and has to name each
+/// one, because the dialect has no `UPDATE SET *`.
+pub(super) fn merge_lists_columns(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
+    merge_all_unique_key(model_ir).is_some_and(|key| !renders_update_star(dialect, key))
+}
+
 /// A copy of `model_ir` for SQL generation only, with `names` as its columns.
 fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     let mut ir = model_ir.clone();
