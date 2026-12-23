@@ -7594,15 +7594,21 @@ pub(crate) fn select_type_scope(
             .or_insert_with(|| (col.data_type.clone(), col.nullable));
     }
     for relation in &from_scope.relations {
+        // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
+        // ambiguous too: the warehouse does not read the later column by it
+        // (#3229).
+        let mut seen = HashSet::new();
         for col in &relation.columns {
+            let ty = if seen.insert(CiStr::new(&col.name)) {
+                (col.data_type.clone(), col.nullable)
+            } else {
+                (RockyType::Unknown, true)
+            };
             type_scope
                 .qualified
                 .entry(CiKey::owned(relation.qualifier.clone()))
                 .or_default()
-                .insert(
-                    CiKey::owned(col.name.clone()),
-                    (col.data_type.clone(), col.nullable),
-                );
+                .insert(CiKey::owned(col.name.clone()), ty);
         }
     }
     (from_scope, type_scope)
