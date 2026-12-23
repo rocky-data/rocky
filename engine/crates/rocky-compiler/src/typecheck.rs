@@ -1479,6 +1479,12 @@ fn check_known_missing_upstream_refs(
             crate::source_refs::UpstreamModelColumns {
                 name,
                 bare_binding,
+                // Inlining matches an ephemeral model by its exact name.
+                read_as: if ephemeral {
+                    name
+                } else {
+                    upstream_model.config.target.table.as_str()
+                },
                 columns: upstream_schema
                     .columns
                     .iter()
