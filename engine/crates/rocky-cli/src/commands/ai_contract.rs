@@ -19,6 +19,7 @@ use rocky_ai::contract::{ColumnProfile, TableProfile, contract_type_name, draft_
 use rocky_ai::residency::AiResidency;
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::types::TypedColumn;
+use rocky_core::models::Model;
 use rocky_core::redacted::RedactedString;
 use rocky_core::traits::WarehouseAdapter;
 
@@ -794,6 +795,20 @@ pub async fn run_ai_contract(
         );
     }
 
+    // Refuse a save that has nowhere to go before the table is profiled and
+    // before any LLM token is spent.
+    if save {
+        let model = find_model(&compile_result, model_name)?;
+        if !has_own_file(model) {
+            anyhow::bail!(
+                "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
+                 of its own ({} declares it). {}",
+                model.file_path.display(),
+                version_alias_note(model).unwrap_or_default()
+            );
+        }
+    }
+
     // Resolve the target table before any LLM tokens are spent. `Strict`
     // policy: refuse if the model isn't materialized rather than drafting a
     // contract from source data (which would be semantically wrong for
@@ -910,12 +925,7 @@ pub async fn run_ai_contract(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // The checks come from the same profile and the accepted contract.
-    let model = compile_result
-        .project
-        .models
-        .iter()
-        .find(|m| m.config.name == model_name)
-        .ok_or_else(|| anyhow::anyhow!("model '{model_name}' not found in project"))?;
+    let model = find_model(&compile_result, model_name)?;
     let mut checks = draft_checks(
         &table_profile,
         &drafted,
@@ -925,14 +935,21 @@ pub async fn run_ai_contract(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let saved = if save {
-        save_drafts(&model.file_path, &drafted.toml, &checks)?
+    // A failed save is reported after the drafts are printed: the profile and
+    // the AI request are spent, so the drafts must not be lost with it.
+    let (saved, save_error) = if save {
+        match save_drafts(&model.file_path, &drafted.toml, &checks) {
+            Ok(saved) => (saved, None),
+            Err(e) => (SavedDrafts::default(), Some(e)),
+        }
     } else {
-        SavedDrafts::default()
+        (SavedDrafts::default(), None)
     };
+    checks.notes.extend(version_alias_note(model));
     checks.notes.extend(saved.note);
+    let mut contract_notes = Vec::new();
     if let Some(winner) = project_contract_file(Path::new(models_dir), model_name) {
-        checks.notes.push(format!(
+        contract_notes.push(format!(
             "{} also holds a contract for this model, and `rocky compile` uses that file, not the \
              one beside the model",
             winner.display()
@@ -973,6 +990,7 @@ pub async fn run_ai_contract(
             checks_toml: (!checks.tests.is_empty()).then(|| checks.toml.clone()),
             saved_checks_path,
             check_notes: checks.notes,
+            contract_notes,
         };
         print_json(&output)?;
     } else {
@@ -1027,6 +1045,12 @@ pub async fn run_ai_contract(
                 println!("  - {message}");
             }
         }
+        if !contract_notes.is_empty() {
+            println!();
+            for note in &contract_notes {
+                println!("Note: {note}");
+            }
+        }
         println!();
         println!("{}", drafted.toml);
         println!(
@@ -1042,7 +1066,49 @@ pub async fn run_ai_contract(
         }
     }
 
-    Ok(())
+    match save_error {
+        Some(e) => Err(e.context("the drafts are printed above, but `--save` failed")),
+        None => Ok(()),
+    }
+}
+
+/// The compiled model named `model_name`.
+fn find_model<'a>(compiled: &'a CompileResult, model_name: &str) -> Result<&'a Model> {
+    compiled
+        .project
+        .models
+        .iter()
+        .find(|m| m.config.name == model_name)
+        .ok_or_else(|| anyhow::anyhow!("model '{model_name}' not found in project"))
+}
+
+/// Whether `model` comes from a `.sql` or `.rocky` file, so that the files
+/// beside it are its own contract and sidecar.
+///
+/// The view Rocky adds for a versioned model's bare name does not: its
+/// `file_path` is the version declaration. That file has the name a sidecar
+/// would have, and it refuses `[[tests]]`.
+fn has_own_file(model: &Model) -> bool {
+    model
+        .file_path
+        .extension()
+        .is_some_and(|e| e == "sql" || e == "rocky")
+}
+
+/// Where the drafts for a versioned model's bare name belong, or `None` when
+/// `model` is not one.
+#[must_use]
+pub fn version_alias_note(model: &Model) -> Option<String> {
+    let version = model.config.governance.version.as_ref()?;
+    version.is_latest_alias().then(|| {
+        let latest =
+            rocky_core::model_governance::versioned_name(&version.model, version.latest_version);
+        format!(
+            "'{}' is the view over the latest version of a versioned model. It has no contract \
+             file or sidecar beside it. Draft the contract and the checks for '{latest}'",
+            model.config.name
+        )
+    })
 }
 
 /// Where `--save` put the drafts.
@@ -1058,7 +1124,7 @@ struct SavedDrafts {
 /// sidecar.
 ///
 /// Both paths come from the model file, because that is where the loaders
-/// look: a contract named for a model whose file has another name, or left at
+/// look ([`has_own_file`] must hold): a contract named for a model whose file has another name, or left at
 /// the top of the models directory for a model in a subdirectory, is never
 /// read.
 ///

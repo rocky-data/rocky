@@ -3693,7 +3693,7 @@ impl RockyMcpServer {
             .warehouse_adapter()
             .map_err(|e| ToolError::config_invalid(format!("{e:#}")))?
             .ok_or_else(|| ToolError::config_invalid("no warehouse adapter is configured"))?;
-        let checks = rocky_ai::checks::draft_checks(
+        let mut checks = rocky_ai::checks::draft_checks(
             &profile,
             &drafted,
             &model.config.strategy,
@@ -3701,6 +3701,9 @@ impl RockyMcpServer {
             adapter.dialect(),
         )
         .map_err(|e| ToolError::ai_error(format!("check draft failed: {e}")))?;
+        checks
+            .notes
+            .extend(rocky_cli::commands::version_alias_note(model));
 
         Ok(Json(AiContractResult {
             model: model_name,

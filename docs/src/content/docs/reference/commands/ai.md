@@ -266,7 +266,7 @@ rocky ai-contract <model> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--save` | `bool` | `false` | Write the contract to `<model file>.contract.toml` beside the model file, and add the checks to the model's sidecar. A model with no sidecar gets only the contract. If the sidecar cannot take the checks, nothing is saved. |
+| `--save` | `bool` | `false` | Write the contract to `<model file>.contract.toml` beside the model file, and add the checks to the model's sidecar. A model with no sidecar gets only the contract. If the sidecar cannot take the checks, nothing is saved: Rocky prints both drafts and exits non-zero. Refused for the bare name of a versioned model. |
 | `--with-data` | `bool` | `false` | Also send observed cell **values** (min/max and samples of low-cardinality columns). Without it, only the schema and the row, null and distinct counts leave the machine. |
 | `--models <PATH>` | `string` | `models` | Models directory. |
 

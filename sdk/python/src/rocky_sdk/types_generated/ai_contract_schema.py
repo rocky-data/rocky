@@ -50,6 +50,10 @@ class AiContractOutput(BaseModel):
     They come from the same profile as the contract, so the two cannot disagree. Left out when the profile supports no check; `check_notes` then says why.
     """
     command: str
+    contract_notes: list[str] | None = None
+    """
+    What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model.
+    """
     contract_toml: str
     """
     The drafted contract serialized as `.contract.toml`.

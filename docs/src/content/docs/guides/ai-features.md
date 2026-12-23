@@ -222,15 +222,17 @@ The checks follow fixed rules, with no second AI request. Rocky drafts a check o
 
 | Check | Drafted when | Severity |
 |---|---|---|
-| `not_null` | The column has no NULLs, and the draft claims it is never NULL or it is the model's `unique_key`. | `error` |
-| `not_null` | The column has no NULLs, and the contract lists it as `required` or `protected`. | `warning` |
+| `not_null` | The column has no NULLs, and the contract says `nullable = false` or it is the model's `unique_key`. | `error` |
+| `not_null` | The column has no NULLs, and the contract lists it as `required` or `protected`, or Rocky removed `nullable = false` from the draft because it cannot prove it. | `warning` |
 | `unique` | Every row is distinct, and the column is the model's `unique_key`. | `error` |
 | `unique` | Every row is distinct, and the contract lists the column as `required` or `protected`. | `warning` |
 | `accepted_values` | With `--with-data` only: a text column with at most 25 values, each standing for 10 rows or more on average. | `warning` |
 
 A contract may say `nullable = true` for a column that has a `not_null` check. That is not a conflict. `nullable = true` says the SQL does not prove the column is never NULL. The check looks at the rows.
 
-Review both drafts before you save them. `rocky run` runs the saved checks by default, and a failed `error` check stops the models downstream. Rocky tells you when it finds no unique key. It never drafts a check the model already has. A model with no sidecar gets no checks saved: copy the printed blocks by hand.
+Review both drafts before you save them. `rocky run` runs the saved checks by default, and a failed `error` check stops the models downstream. Rocky tells you when it finds no unique key. It never drafts a check the model already has. A model with no sidecar gets no checks saved: copy the printed blocks by hand. If the save fails, Rocky still prints both drafts.
+
+For a [versioned model](/concepts/model-governance/), save the drafts for one version, such as `orders_v2`. `--save` refuses the bare name `orders`, which is a view with no files of its own.
 
 By default only the schema and aggregate counts (rows, nulls, distinct values) leave the machine. `--with-data` also sends min and max values, and samples of columns with few distinct values.
 

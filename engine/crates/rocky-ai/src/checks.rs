@@ -55,8 +55,8 @@ struct TestsOnly {
 ///
 /// | Check | Drafted when | Severity |
 /// |---|---|---|
-/// | `not_null` | no NULLs, and the contract says or tried to say `nullable = false`, or the column is the model's key | error |
-/// | `not_null` | no NULLs, and the contract only lists the column as `required` / `protected` | warning |
+/// | `not_null` | no NULLs, and the contract says `nullable = false`, or the column is the model's key | error |
+/// | `not_null` | no NULLs, and the contract only lists the column as `required` / `protected`, or its `nullable = false` was withheld as unproven | warning |
 /// | `unique` | every row distinct, and the column is the model's key | error |
 /// | `unique` | every row distinct, and the contract lists the column as `required` / `protected` | warning |
 /// | `accepted_values` | the profile holds the full value list of a text column that repeats its values | warning |
@@ -188,9 +188,11 @@ struct Claim {
     is_declared_key: bool,
     /// The contract lists the column as `required` or `protected`.
     is_listed: bool,
-    /// The contract says `nullable = false`, or the draft said so and the
-    /// claim was withheld because Rocky cannot prove it.
+    /// The contract says `nullable = false`.
     says_non_null: bool,
+    /// The draft said `nullable = false`, and the claim was withheld because
+    /// Rocky cannot prove it. Only the profiled rows support it.
+    was_withheld: bool,
     /// The contract has a `[[columns]]` entry for the column.
     is_described: bool,
 }
@@ -203,8 +205,8 @@ impl Claim {
             is_declared_key: declared_key.is_some_and(|k| k.eq_ignore_ascii_case(&column.name)),
             is_listed: contract.rules.required.contains(&column.name)
                 || contract.rules.protected.contains(&column.name),
-            says_non_null: entry.is_some_and(|c| c.nullable == Some(false))
-                || drafted.withheld_non_null.contains(&column.name),
+            says_non_null: entry.is_some_and(|c| c.nullable == Some(false)),
+            was_withheld: drafted.withheld_non_null.contains(&column.name),
             is_described: entry.is_some(),
         }
     }
@@ -220,7 +222,7 @@ fn column_checks(
     let is_key = claim.is_declared_key || claim.is_listed;
     let no_nulls = column.rows > 0 && column.nulls == 0;
 
-    if no_nulls && (is_key || claim.says_non_null) {
+    if no_nulls && (is_key || claim.says_non_null || claim.was_withheld) {
         let severity = if claim.is_declared_key || claim.says_non_null {
             TestSeverity::Error
         } else {
@@ -450,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_or_withheld_non_null_claim_gets_an_error_not_null() {
+    fn a_stated_non_null_claim_gets_an_error_and_a_withheld_one_a_warning() {
         let contract = "[[columns]]\nname = \"a\"\nnullable = false\n\n[[columns]]\nname = \"b\"\n\n\
                         [[columns]]\nname = \"c\"\nnullable = true\n";
         let columns = || vec![col("a", 9, 0, 3), col("b", 9, 0, 3), col("c", 9, 0, 3)];
@@ -461,7 +463,7 @@ mod tests {
             &[],
         );
         // `c` had no NULLs either, but nothing claims it should stay so.
-        assert_eq!(summary(&checks), ["not_null:a:error", "not_null:b:error"]);
+        assert_eq!(summary(&checks), ["not_null:a:error", "not_null:b:warning"]);
     }
 
     /// A check the profiled rows already fail is never drafted.

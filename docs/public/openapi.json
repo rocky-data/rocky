@@ -501,6 +501,13 @@
           "command": {
             "type": "string"
           },
+          "contract_notes": {
+            "description": "What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "contract_toml": {
             "description": "The drafted contract serialized as `.contract.toml`.",
             "type": "string"

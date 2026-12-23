@@ -184,7 +184,8 @@ async fn save_creates_no_sidecar_for_a_frontmatter_model() {
     assert!(notes.contains("the model has no sidecar"), "{notes}");
 }
 
-/// A sidecar that cannot take the blocks stops the save before any write.
+/// A sidecar that cannot take the blocks stops the save before any write. The
+/// profile and the AI request are spent by then, so both drafts are printed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sidecar_that_cannot_take_the_checks_saves_nothing() {
     let server = llm().await;
@@ -206,5 +207,95 @@ async fn a_sidecar_that_cannot_take_the_checks_saves_nothing() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("nothing was saved"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[rules]"), "{stdout}");
+    assert!(stdout.contains("[[tests]]"), "{stdout}");
+    assert!(!stdout.contains("Wrote:"), "{stdout}");
+
+    let json = ["--output", "json", "ai-contract", "orders_out", "--save"];
+    let out = rocky(root, &server, &json);
+    assert!(!out.status.success());
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(printed["contract_toml"].is_string(), "{printed:#}");
+    assert!(printed["checks_toml"].is_string(), "{printed:#}");
+    assert!(printed.get("saved_path").is_none(), "{printed:#}");
+    assert!(printed.get("saved_checks_path").is_none(), "{printed:#}");
+
     assert_eq!(model_files(root), before);
+    assert!(!root.join("models/orders_out.contract.toml").exists());
+}
+
+/// The bare name of a versioned model is a view whose `file_path` is the
+/// version declaration. That file refuses `[[tests]]`, so writing the checks
+/// there would stop every later compile.
+#[tokio::test(flavor = "multi_thread")]
+async fn save_refuses_the_alias_of_a_versioned_model() {
+    let server = llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    std::fs::write(
+        root.join("models/orders_out_v1.sql"),
+        "SELECT order_id, status FROM main.raw_orders",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/orders_out_v1.toml"),
+        "name = \"orders_out_v1\"\n\n[target]\ncatalog = \"wh\"\nschema = \"main\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/orders_out.toml"),
+        "# kept\n[[versions]]\nv = 1\n",
+    )
+    .unwrap();
+    duckdb::Connection::open(root.join("wh.duckdb"))
+        .unwrap()
+        .execute_batch("CREATE VIEW orders_out AS SELECT * FROM raw_orders")
+        .unwrap();
+    let before = model_files(root);
+
+    // The drafts are readable for the alias, and say where they belong.
+    let printed = draft(root, &server, &[]);
+    let notes = printed["check_notes"].to_string();
+    assert!(notes.contains("'orders_out_v1'"), "{notes}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    let out = rocky(root, &server, &["ai-contract", "orders_out", "--save"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("'orders_out_v1'"), "{stderr}");
+    // Refused before the AI request.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(model_files(root), before);
+    assert!(!root.join("models/orders_out.contract.toml").exists());
+    assert!(rocky(root, &server, &["compile"]).status.success());
+}
+
+/// A contract in the project's `contracts/` directory wins. That is a note
+/// about the contract, not about the checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_contract_that_wins_is_a_contract_note() {
+    let server = llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    std::fs::write(
+        root.join("models/orders_out.sql"),
+        "SELECT order_id, status FROM main.raw_orders",
+    )
+    .unwrap();
+    std::fs::write(root.join("models/orders_out.toml"), SIDECAR).unwrap();
+    std::fs::create_dir(root.join("contracts")).unwrap();
+    std::fs::write(
+        root.join("contracts/orders_out.contract.toml"),
+        "[rules]\nrequired = [\"order_id\"]\n",
+    )
+    .unwrap();
+
+    let printed = draft(root, &server, &[]);
+    let notes = printed["contract_notes"].to_string();
+    assert!(notes.contains("orders_out.contract.toml"), "{notes}");
+    let check_notes = printed["check_notes"].to_string();
+    assert!(!check_notes.contains("contract.toml"), "{check_notes}");
 }

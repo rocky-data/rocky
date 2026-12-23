@@ -4442,6 +4442,10 @@ pub struct AiContractOutput {
     /// or saved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_notes: Vec<String>,
+    /// What to know about the contract, one message each: a file in the
+    /// project's `contracts/` directory wins over the one beside the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_notes: Vec<String>,
 }
 
 /// Observed profile of one column, as reported by `rocky ai-contract`.

@@ -122,8 +122,9 @@ async function draftContract(model: string): Promise<void> {
     ["ai-contract", model, "--output", "json"],
     { cwd: resolveProjectRoot() },
   );
+  const contractNotes = (result.contract_notes ?? []).map((note) => `# ${note}\n`).join("");
   const doc = await vscode.workspace.openTextDocument({
-    content: result.contract_toml,
+    content: contractNotes + result.contract_toml,
     language: "toml",
   });
   await vscode.window.showTextDocument(doc, { preview: false });
