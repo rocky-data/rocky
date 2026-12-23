@@ -22,18 +22,20 @@ use std::sync::OnceLock;
 use rocky_compiler::compile::CompileResult;
 use rocky_core::config::RockyConfig;
 
-/// Whether a model's SQL on the compile result still has its ephemeral
-/// upstreams inlined as CTEs (the statement `rocky run` sends).
+/// The form the caller wants the models' SQL left in. The compile result
+/// handed to the checks always holds the authored text (compile with
+/// `preserve_authored_sql: true`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelSqlForm {
-    /// The authored text.
+    /// Keep the authored text.
     Authored,
-    /// Ephemeral upstreams inlined.
+    /// Inline ephemeral upstreams as CTEs after the checks that read authored
+    /// SQL (the statement `rocky run` sends).
     Inlined,
 }
 
 /// The installed checks: the compile result to extend, the loaded
-/// `rocky.toml`, its path, and the form of the SQL.
+/// `rocky.toml`, its path, and the form to leave the SQL in.
 pub type ProjectGates = fn(&mut CompileResult, &RockyConfig, &Path, ModelSqlForm);
 
 static INSTALLED: OnceLock<ProjectGates> = OnceLock::new();
@@ -43,14 +45,17 @@ pub fn install_project_gates(gates: ProjectGates) {
     let _ = INSTALLED.set(gates);
 }
 
-/// Run the installed checks over `result`. A no-op when none are installed.
+/// Run the installed checks over `result`. A no-op when none are installed,
+/// and returns `false`: the SQL was not touched.
 pub(crate) fn apply_project_gates(
     result: &mut CompileResult,
     config: &RockyConfig,
     config_path: &Path,
     sql: ModelSqlForm,
-) {
-    if let Some(gates) = INSTALLED.get() {
-        gates(result, config, config_path, sql);
-    }
+) -> bool {
+    let Some(gates) = INSTALLED.get() else {
+        return false;
+    };
+    gates(result, config, config_path, sql);
+    true
 }
