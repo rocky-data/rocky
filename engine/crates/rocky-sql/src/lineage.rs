@@ -690,11 +690,11 @@ pub struct TableReference {
     /// meaning rather than failing to load.
     #[serde(default)]
     pub binding: TableBinding,
-    /// Output column names of a derived table (subquery in the `FROM` clause),
-    /// when they can be determined statically — i.e. the subquery does not
-    /// itself project a `SELECT *`. `None` for plain table references and for
-    /// subqueries whose column set can't be enumerated (e.g. the inner query
-    /// is itself a `SELECT *`, or a nested derived table that doesn't expand).
+    /// Output column names of a derived table (subquery in the `FROM` clause)
+    /// that the SQL itself names. Behind an inner `SELECT *` they can be only
+    /// a part: the items next to the star, the columns of a `WITH` name it
+    /// reads (#3208), and the names a column list gives. `None` for plain
+    /// table references and when no name is known.
     ///
     /// This lets `SELECT * FROM (<subquery>) AS alias` resolve to the inner
     /// query's projected columns instead of an empty schema.
@@ -703,19 +703,19 @@ pub struct TableReference {
     /// Source table names referenced inside a derived table (subquery in the
     /// `FROM` clause) whose own projection is an unresolved `SELECT *`.
     ///
-    /// When [`Self::derived_columns`] can't be enumerated because the inner
-    /// query is itself `SELECT * FROM <up>`, this carries `<up>` so a consumer
+    /// This carries `<up>` of an inner `SELECT * FROM <up>` so a consumer
     /// that owns the model/source graph (e.g. the semantic-graph builder) can
-    /// resolve the inner star transitively. Empty for plain table references
-    /// and for derived tables that already resolved their columns.
+    /// resolve the inner star transitively. It can be set together with
+    /// [`Self::derived_columns`], which then holds the columns known without
+    /// that graph. Empty for plain table references.
     ///
     /// For a [`TableBinding::Cte`] reference whose body is an unresolved
     /// `SELECT *`, this lists the physical tables the star passes through,
     /// resolved through any chain of CTEs (#2307).
     ///
-    /// A `WITH` name is listed only when the query also reads a table of that
-    /// name (`WITH orders AS (SELECT … FROM orders)`); see
-    /// [`Self::star_reads_with_name`] (#3187).
+    /// A `WITH` name is never listed. The tables its body passes through are,
+    /// so a `WITH` name over a table of the same name (`WITH orders AS
+    /// (SELECT … FROM orders)`) lists that table only through a star (#3208).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_sources: Vec<String>,
     /// For a [`TableBinding::Cte`] reference: the CTE body's output columns,
@@ -736,9 +736,9 @@ pub struct TableReference {
     /// serialized. [`Self::star_modifiers`] is then unmodelled.
     #[serde(skip)]
     some_cte: bool,
-    /// The star inside a derived table reads a `WITH` name, which
-    /// [`Self::derived_sources`] leaves out because it is no table (#3187).
-    /// More columns than those of the listed tables can pass through.
+    /// The star inside a derived table reads a `WITH` name. Its known columns
+    /// are listed, but it can have more (#3187, #3208), so a read of a column
+    /// that is not listed is not traced to a listed table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub star_reads_with_name: bool,
     /// The `WITH` body this relation reads, its columns renamed by a table
