@@ -6971,7 +6971,7 @@ mod tests {
                 submitted_at: now.to_rfc3339(),
                 started_at: None,
                 finished_at: None,
-                principal: None,
+                from_scheduler: false,
                 actor: None,
                 cancelled_by: None,
                 error: None,

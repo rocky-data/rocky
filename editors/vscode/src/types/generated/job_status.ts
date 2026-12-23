@@ -35,7 +35,7 @@ export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelle
  */
 export interface JobStatus {
   /**
-   * The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run.
+   * The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run.
    */
   actor?: JobActor | null;
   /**
@@ -51,6 +51,10 @@ export interface JobStatus {
    */
   finished_at?: string | null;
   /**
+   * `true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.
+   */
+  from_scheduler?: boolean;
+  /**
    * Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).
    */
   job_id: string;
@@ -58,10 +62,6 @@ export interface JobStatus {
    * Which operation the job wraps.
    */
   kind: JobKind;
-  /**
-   * The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.
-   */
-  principal?: string | null;
   /**
    * The canonical output of the underlying `rocky <kind>` command, embedded verbatim once the job is terminal (`null` while queued/running). Its shape is the `run` / `plan` / `apply` schema selected by [`kind`](Self::kind).
    */

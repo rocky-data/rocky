@@ -612,7 +612,7 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: None,
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
             actor: None,
             cancelled_by: None,
             error: None,

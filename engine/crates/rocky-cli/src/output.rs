@@ -15721,11 +15721,13 @@ pub struct JobStatus {
     pub started_at: Option<String>,
     /// When the job reached a terminal state (RFC 3339), or `null` if not yet.
     pub finished_at: Option<String>,
-    /// The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`.
-    /// Never an authorization input under the single-shared-secret auth ceiling.
-    pub principal: Option<String>,
+    /// `true` when the server's own scheduler started the job: a scheduled run
+    /// or a webhook. Absent for a job submitted over HTTP, and for a job an
+    /// older `rocky` recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_scheduler: bool,
     /// The person whose named token submitted the job (`rocky serve
-    /// --token-file`). The server checked the token, unlike `principal`.
+    /// --token-file`). The server checked the token.
     /// Absent when the server has no token file, and for a scheduled run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<JobActor>,
