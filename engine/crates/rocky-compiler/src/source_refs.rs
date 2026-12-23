@@ -167,6 +167,9 @@ impl Provenance<'_> {
 /// source schema, or a complete upstream model.
 struct KnownSource<'a> {
     key: &'a str,
+    /// The name a bare read spells to reach this relation, as written. Read
+    /// only for a relation in [`Binder::bare`].
+    read_as: &'a str,
     columns: HashSet<String>,
     display_columns: Vec<&'a str>,
     origin: Provenance<'a>,
@@ -268,6 +271,9 @@ pub(crate) struct UpstreamModelColumns<'a> {
     pub(crate) name: &'a str,
     /// Whether a bare read of [`Self::name`] reaches this model.
     pub(crate) bare_binding: bool,
+    /// The name a bare read spells to reach this model, as written: its target
+    /// table, or its own name when it is ephemeral.
+    pub(crate) read_as: &'a str,
     /// Every output column name, including columns the model's strategy adds
     /// (snapshot metadata).
     pub(crate) columns: Vec<&'a str>,
@@ -293,6 +299,7 @@ pub(crate) fn check_upstream_model_column_refs(
     fn known<'a>(up: &UpstreamModelColumns<'a>) -> KnownSource<'a> {
         KnownSource {
             key: up.name,
+            read_as: up.read_as,
             columns: up.columns.iter().map(|c| c.to_lowercase()).collect(),
             display_columns: up.columns.clone(),
             origin: Provenance::Model,
@@ -336,6 +343,7 @@ fn known_sources<'a>(
             lower,
             KnownSource {
                 key,
+                read_as: key,
                 columns: columns.iter().map(|c| c.name.to_lowercase()).collect(),
                 display_columns: columns.iter().map(|c| c.name.as_str()).collect(),
                 origin: Provenance::Source(origin),
@@ -907,10 +915,14 @@ impl<'s, 'a> Binder<'s, 'a> {
                     } else if parts.len() == 1 {
                         // `"Orders"` is not the model `orders` where the
                         // target keeps a quoted name's case (#3183).
-                        let other_name = last.as_ref().is_some_and(|read| {
-                            same_name(self.rules, &Ident::new(dotted.as_str()), read) == Some(false)
-                        });
-                        self.bare.get(&dotted).filter(|_| !other_name)
+                        // The comparison is with the name as written, not the
+                        // lower-cased key: ClickHouse keeps case (#3221).
+                        self.bare.get(&dotted).filter(|known| {
+                            last.as_ref().is_none_or(|read| {
+                                same_name(self.rules, &Ident::new(known.read_as), read)
+                                    != Some(false)
+                            })
+                        })
                     } else {
                         self.sources.get(&dotted)
                     }
@@ -2217,6 +2229,7 @@ pub(crate) mod tests {
                 &[UpstreamModelColumns {
                     name: "orders",
                     bare_binding: true,
+                    read_as: "orders",
                     columns: vec!["order_id"],
                     merge: false,
                 }],
@@ -2252,5 +2265,41 @@ pub(crate) mod tests {
         assert_eq!(sources(outer, ParseDialect::UNTARGETED), 0);
         assert_eq!(sources(outer, postgres), 1);
         assert_eq!(sources(outer, snowflake), 0);
+    }
+
+    /// #3221: a target that keeps case (ClickHouse) reports a read of a
+    /// mixed-case name that is spelled as written, and only that read.
+    #[test]
+    fn a_mixed_case_name_is_compared_as_written() {
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let clickhouse = ParseDialect {
+            with_names: NameRules::only(NameRule::AsSpelled),
+            ..ParseDialect::UNTARGETED
+        };
+        let count = |sql: &str, dialect: ParseDialect| {
+            check_upstream_model_column_refs(
+                &model("m", sql),
+                &[UpstreamModelColumns {
+                    name: "Orders",
+                    bare_binding: true,
+                    read_as: "Orders",
+                    columns: vec!["order_id"],
+                    merge: false,
+                }],
+                dialect,
+            )
+            .len()
+        };
+        for sql in ["SELECT nope FROM Orders", "SELECT o.nope FROM Orders AS o"] {
+            assert_eq!(count(sql, clickhouse), 1, "{sql}");
+            assert_eq!(count(sql, ParseDialect::UNTARGETED), 1, "{sql}");
+        }
+        // Another relation on ClickHouse, the same one where case is ignored.
+        assert_eq!(count("SELECT nope FROM orders", clickhouse), 0);
+        assert_eq!(
+            count("SELECT nope FROM orders", ParseDialect::UNTARGETED),
+            1
+        );
+        assert_eq!(count("SELECT order_id FROM Orders", clickhouse), 0);
     }
 }
