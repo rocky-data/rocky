@@ -1848,6 +1848,7 @@ mod tests {
 
     fn exec(name: &str, status: &str) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: name.to_string(),

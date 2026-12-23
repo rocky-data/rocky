@@ -1027,6 +1027,21 @@ fn describe_breach(check: &VolumeCheckOutput, partition: Option<&str>) -> Option
     ))
 }
 
+/// Why a check that failed its build did so, for the run record: its own
+/// breach, or the open breach of an earlier run that holds the model.
+pub(crate) fn failure_summary(check: &VolumeCheckOutput, partition: Option<&str>) -> String {
+    Some(check)
+        .filter(|c| c.fails_the_model())
+        .and_then(|c| describe_breach(c, partition))
+        .or_else(|| check.reason.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "{}: an open volume breach holds the model failed",
+                subject(&check.model, partition)
+            )
+        })
+}
+
 /// `SELECT COUNT(*)` on a written table, over the rows `filter` selects
 /// when given. The error is the reason the verdict is `not_evaluated`.
 pub(crate) async fn count_rows(
@@ -3181,6 +3196,15 @@ mod tests {
                 .map(|(e, _)| e.status.as_str())
                 .collect();
             assert_eq!(statuses, ["success", "failed"], "{by_partition:?}");
+            assert_eq!(by_partition[0].0.failure, None);
+            let failure = by_partition[1].0.failure.as_ref().expect("a reason");
+            assert_eq!(failure.cause, "volume");
+            assert_eq!(failure.failure_kind, None);
+            assert!(
+                failure.error.contains("partition '2024-01-02'")
+                    && failure.error.contains("above max_rows = 2"),
+                "{failure:?}"
+            );
             assert_eq!(by_partition[0].1["verdict"], "in_range");
             assert_eq!(by_partition[1].1["verdict"], "above_max");
             assert!(by_partition[1].0.due_at.is_none());
@@ -3292,6 +3316,52 @@ mod tests {
                 "{:?}",
                 record.output_volumes
             );
+        }
+
+        /// #3214: the run record keeps both failures of that run. 2024-01-02
+        /// breaches its range and 2024-01-03 fails in the warehouse; each has
+        /// its own failed execution and its own reason.
+        #[tokio::test]
+        async fn a_failed_partition_beside_a_breaching_one_keeps_both_reasons() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            write_project(
+                tmp.path(),
+                &spec("max_rows = 2\nseverity = \"error\""),
+                &borrowed(&failing_partition_models()),
+                "",
+            );
+            let (result, record, _) =
+                run_in(tmp.path(), None, &days("2024-01-01", "2024-01-03")).await;
+            assert!(result.is_err());
+            let executions = executions_of(&record, "vol");
+            let causes: Vec<_> = executions
+                .iter()
+                .map(|e| {
+                    let cause = e.failure.as_ref().map(|f| f.cause.as_str());
+                    (e.status.as_str(), cause)
+                })
+                .collect();
+            assert_eq!(
+                causes,
+                [
+                    ("success", None),
+                    ("failed", Some("volume")),
+                    ("failed", Some("error")),
+                ],
+                "{executions:?}"
+            );
+            let breach = executions[1].failure.as_ref().unwrap();
+            assert!(
+                breach.error.contains("partition '2024-01-02'")
+                    && breach.error.contains("above max_rows = 2"),
+                "{breach:?}"
+            );
+            let failed = executions[2].failure.as_ref().unwrap();
+            // `6z` is the value the 2024-01-03 cast cannot read.
+            assert!(failed.error.contains("6z"), "{failed:?}");
+            assert!(!failed.error.contains("max_rows"), "{failed:?}");
+            assert!(failed.failure_kind.is_some(), "{failed:?}");
+            assert!(failed.recipe_hash.is_some(), "{failed:?}");
         }
 
         /// Every partition over max at `error` fails: all are marked failed
@@ -3433,6 +3503,10 @@ mod tests {
             assert_eq!(executions.len(), 1, "{executions:?}");
             assert_eq!(executions[0].status, "failed");
             assert_eq!(executions[0].due_at, None, "no delivery over a breach");
+            // This load is in range: the reason is the open breach's, not its own.
+            let failure = executions[0].failure.as_ref().expect("a reason");
+            assert_eq!(failure.cause, "volume");
+            assert_eq!(Some(failure.error.as_str()), volume["reason"].as_str());
             assert!(
                 executions_of(&record, "down")
                     .iter()
