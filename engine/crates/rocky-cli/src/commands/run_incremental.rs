@@ -204,9 +204,6 @@ pub(super) struct MergeColumns {
     /// empty. A dialect without `UPDATE SET *` then refuses, and the run names
     /// this column.
     pub unlisted: Option<String>,
-    /// The MERGE renders `UPDATE SET *`, which can skip a model column the target
-    /// lacks. [`refuse_unstored_merge_columns`] then checks for one.
-    pub update_star: bool,
 }
 
 /// Whether `dialect` has `UPDATE SET *` (Databricks, Spark). Rendering a MERGE
@@ -286,7 +283,6 @@ pub(super) async fn merge_columns_ir(
     Ok(Some(MergeColumns {
         ir: with_columns,
         unlisted,
-        update_star,
     }))
 }
 
