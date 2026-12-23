@@ -375,7 +375,7 @@ rocky serve --scheduler --poll-interval-seconds 30 --drain-timeout-seconds 120
 
 The resident form adds four things:
 
-- **Runs show up as jobs.** Each scheduled run uses the same jobs model as `POST /api/v1/jobs/run`, so `GET /api/v1/jobs/{submission_id}` reports it.
+- **Runs show up as jobs.** Each scheduled run uses the same jobs model as `POST /api/v1/jobs/run`, so `GET /api/v1/jobs/{submission_id}` reports it, with `from_scheduler: true`. A webhook run has it too.
 - **It coordinates with API mutations.** A tick and an API `run` or `apply` never collide on the state store. The API caller gets `409 mutation_in_progress`. The scheduler skips the tick and re-evaluates next time.
 - **Config is re-read every tick.** A parse error is logged and skipped. The loop never dies on a bad edit.
 - **Shutdown drains.** On `SIGTERM` or `Ctrl-C` the server starts no new work. A run in flight gets up to `--drain-timeout-seconds`, never beyond its own `timeout_minutes`, then is terminated. In-flight HTTP requests drain in the same window. A run cut short is recorded as failed and not retried until its next occurrence. The first tick waits until the server has finished starting.
