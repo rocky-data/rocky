@@ -22,6 +22,9 @@ export function isLoopback(host: string): boolean {
   return host === "127.0.0.1" || host === "::1" || host === "localhost";
 }
 
+/** True for every token: a shared one, a person's and an agent's. */
+const APPROVAL_NEEDS_PERSON = "An approval needs a person's named token (rocky serve --token-file), or a terminal.";
+
 /** The access banner: which mode the server is in, and why. */
 function accessBanner(settings: SettingsOutput): { tone: DataTone; title: string; why: string } {
   if (settings.token === null || settings.token === undefined) {
@@ -29,8 +32,8 @@ function accessBanner(settings: SettingsOutput): { tone: DataTone; title: string
       tone: "warn",
       title: "Operator mode: no token is set.",
       why: isLoopback(settings.bind_host)
-        ? "Every request can run, approve and apply. The server listens on loopback only."
-        : "Every request can run, approve and apply.",
+        ? `Every request can run and apply. ${APPROVAL_NEEDS_PERSON} The server listens on loopback only.`
+        : `Every request can run and apply. ${APPROVAL_NEEDS_PERSON}`,
     };
   }
   if (settings.token.scope === "read-only") {
@@ -43,7 +46,7 @@ function accessBanner(settings: SettingsOutput): { tone: DataTone; title: string
   return {
     tone: "warn",
     title: "Operator mode: the token has full access.",
-    why: "Anyone holding it can run, approve and apply. With rocky serve --ui on loopback, and no token given by --token or ROCKY_SERVE_TOKEN, the server makes one itself.",
+    why: `Anyone holding it can run and apply. ${APPROVAL_NEEDS_PERSON} With rocky serve --ui on loopback, and no token given by --token or ROCKY_SERVE_TOKEN, the server makes one itself.`,
   };
 }
 

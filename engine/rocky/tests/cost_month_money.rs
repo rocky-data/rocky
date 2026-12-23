@@ -22,6 +22,7 @@ const BASE_CONFIG: &str = "[adapter]\ntype = \"duckdb\"\npath = \"test.duckdb\"\
 
 fn exec(name: &str, start: chrono::DateTime<Utc>, dur_ms: i64) -> ModelExecution {
     ModelExecution {
+        failure: None,
         reused_from_run_id: None,
         row_count: None,
         model_name: name.to_string(),
@@ -82,6 +83,8 @@ fn seed_last_month(state_path: &Path) -> String {
     let store = StateStore::open(state_path).unwrap();
     store
         .record_run(&RunRecord {
+            actor: None,
+            model_decisions: Vec::new(),
             run_id: "run-1".to_string(),
             started_at: start,
             finished_at: start + chrono::Duration::minutes(2),

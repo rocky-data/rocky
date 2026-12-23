@@ -44,6 +44,8 @@ use rocky_core::{
 #[derive(Debug, Clone)]
 pub(crate) struct AuditContext {
     pub triggering_identity: Option<String>,
+    /// The person whose `rocky serve` named token started this run.
+    pub actor: Option<rocky_core::config::PrincipalRef>,
     pub session_source: SessionSource,
     pub git_commit: Option<String>,
     pub git_branch: Option<String>,
@@ -92,6 +94,7 @@ impl AuditContext {
         };
         Self {
             triggering_identity: detect_triggering_identity(),
+            actor: rocky_core::serve_caller::current().cloned(),
             session_source: detect_session_source(),
             git_commit: detect_git_commit(),
             git_branch: detect_git_branch(),

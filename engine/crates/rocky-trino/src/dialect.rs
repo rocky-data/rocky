@@ -227,6 +227,17 @@ impl SqlDialect for TrinoDialect {
         Some(format!("TABLESAMPLE BERNOULLI ({percent})"))
     }
 
+    /// `TIMESTAMP 'YYYY-MM-DD HH:MM:SS'` for a `time_interval` (and
+    /// `microbatch`) window bound. Trino does not coerce a `varchar` to a
+    /// timestamp: the default bare `'…'` literal compared with a timestamp
+    /// column fails with `Cannot apply operator: timestamp(6) <= varchar(19)`
+    /// (#2928). A `DATE` column and a `TIMESTAMP WITH TIME ZONE` column both
+    /// compare with this literal; the session time zone is pinned to UTC, so
+    /// the window reads in UTC either way.
+    fn timestamp_literal(&self, ts: &chrono::DateTime<chrono::Utc>) -> String {
+        format!("TIMESTAMP '{}'", ts.format("%Y-%m-%d %H:%M:%S"))
+    }
+
     fn insert_overwrite_partition(
         &self,
         target: &str,
@@ -314,6 +325,28 @@ impl SqlDialect for TrinoDialect {
 
     // `quote_identifier` defaults to `"name"` on the trait, which is
     // exactly Trino's quoting style — leaving the default intact.
+
+    /// The dbt-utils surrogate key in Trino's spelling. Trino's `md5` takes
+    /// `varbinary` and returns `varbinary`, so the trait default
+    /// (`md5(<varchar>)`) is refused (#2929). The text is encoded with
+    /// `to_utf8` and the hash printed as lower-case hex, which gives the same
+    /// value as `md5` on DuckDB, Databricks and Snowflake (dbt-trino's
+    /// `hash` macro uses the same form).
+    ///
+    /// Executed: Trino 484 returns `8ca2ed590cf2ea2404f2e67641bcdf50` for
+    /// `'a' || '-' || 'b'`, the MD5 of `a-b`.
+    fn surrogate_key_expr(&self, columns: &[&str]) -> String {
+        let fields: Vec<String> = columns
+            .iter()
+            .map(|c| format!("coalesce(cast({c} as VARCHAR), '_dbt_utils_surrogate_key_null_')"))
+            .collect();
+        let concatenated = if fields.is_empty() {
+            "''".to_string()
+        } else {
+            fields.join(" || '-' || ")
+        };
+        format!("lower(to_hex(md5(to_utf8(cast({concatenated} as VARCHAR)))))")
+    }
 
     // `row_hash_expr` defaults to an error on the trait. Trino has
     // `xxhash64(varbinary)` and `to_hex(sha256(...))` but neither is
@@ -485,6 +518,54 @@ mod tests {
         assert!(!sql.contains("OR REPLACE"));
         assert!(!sql.contains("DROP TABLE"));
         assert!(!sql.contains(';'));
+    }
+
+    /// Trino's `md5` takes `varbinary`: the surrogate key (the snapshot
+    /// `scd_id`) encodes the text and prints lower-case hex (#2929).
+    #[test]
+    fn surrogate_key_hashes_utf8_bytes_as_lower_hex() {
+        let d = TrinoDialect::new();
+        assert_eq!(
+            d.surrogate_key_expr(&["a", "b"]),
+            "lower(to_hex(md5(to_utf8(cast(coalesce(cast(a as VARCHAR), \
+             '_dbt_utils_surrogate_key_null_') || '-' || coalesce(cast(b as VARCHAR), \
+             '_dbt_utils_surrogate_key_null_') as VARCHAR)))))"
+        );
+        assert_eq!(
+            d.surrogate_key_expr(&[]),
+            "lower(to_hex(md5(to_utf8(cast('' as VARCHAR)))))"
+        );
+    }
+
+    /// `rocky snapshot` bootstraps its history with Trino's `VARCHAR`, not
+    /// `STRING` (Trino: "Unknown type: STRING", #2929).
+    #[test]
+    fn snapshot_initial_load_uses_varchar_snapshot_id() {
+        use rocky_core::snapshots::{SnapshotConfig, SnapshotStrategy, generate_initial_load_sql};
+        use rocky_ir::{SourceRef, TargetRef};
+        let cfg = SnapshotConfig {
+            source: SourceRef {
+                catalog: "iceberg".into(),
+                schema: "raw".into(),
+                table: "src".into(),
+            },
+            target: TargetRef {
+                catalog: "iceberg".into(),
+                schema: "snap".into(),
+                table: "hist".into(),
+            },
+            unique_key: vec!["id".into()],
+            strategy: SnapshotStrategy::Timestamp {
+                updated_at: "updated_at".into(),
+            },
+            invalidate_hard_deletes: false,
+        };
+        let sql = generate_initial_load_sql(&cfg, &TrinoDialect::new()).unwrap();
+        assert!(
+            sql.contains("CAST(NULL AS VARCHAR) AS snapshot_id"),
+            "{sql}"
+        );
+        assert!(!sql.contains("STRING"), "{sql}");
     }
 
     #[test]
@@ -720,6 +801,32 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].starts_with("DELETE FROM"));
         assert!(stmts[1].starts_with("INSERT INTO"));
+    }
+
+    /// #2928: a `time_interval` / `microbatch` window bound must be a typed
+    /// `TIMESTAMP` literal. Trino refuses `timestamp >= varchar`, so the
+    /// trait default `'…'` broke every partition run on Trino.
+    #[test]
+    fn time_interval_window_bounds_are_typed_timestamp_literals() {
+        use chrono::TimeZone;
+        use rocky_core::sql_gen::time_interval_partition_filter;
+        use rocky_ir::ir::PartitionWindow;
+
+        let d = TrinoDialect::new();
+        let window = PartitionWindow {
+            key: "2026-04-07".to_string(),
+            start: chrono::Utc.with_ymd_and_hms(2026, 4, 7, 0, 0, 0).unwrap(),
+            end: chrono::Utc.with_ymd_and_hms(2026, 4, 8, 0, 0, 0).unwrap(),
+        };
+        assert_eq!(
+            d.timestamp_literal(&window.start),
+            "TIMESTAMP '2026-04-07 00:00:00'"
+        );
+        assert_eq!(
+            time_interval_partition_filter("event_at", &window, &d).unwrap(),
+            "event_at >= TIMESTAMP '2026-04-07 00:00:00' \
+             AND event_at < TIMESTAMP '2026-04-08 00:00:00'"
+        );
     }
 
     #[test]

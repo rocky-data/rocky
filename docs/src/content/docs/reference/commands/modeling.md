@@ -271,6 +271,8 @@ When a model uses one of the constructs above, its lineage is missing edges, and
 
 `gaps` names each construct: `natural_join`, `group_by_all`, `set_operation`, `cte_body_row_selection`, `derived_table_row_selection`, `subquery_expression`, `nested_named_window`, `unmodelled_relation` (`PIVOT`, `UNNEST`, a table function, `VALUES`), `unattributed_column` (an unqualified column in a multi-table query), `unresolved_projection`, and `unresolved_star` (a `SELECT *` over a relation with unknown columns). An empty list (`[]`) means no model in scope has a known gap. A missing field, or `gaps: null`, means Rocky did not compute it: treat that as possibly incomplete, never as complete.
 
+The list does not cover an edge that is left out on purpose. When a read is spelled like a model but does not bind to it, Rocky takes it to reach a table of that name, so JSON and DOT output draw no edge for it. That adds nothing to `incomplete_lineage`, and a column that only such a read feeds has an empty trace. A model that reads the table it writes, under its own name, keeps its edge. The exception needs a project whose models all run on one DuckDB adapter with no `attach`. When the model writes a schema other than `main` and the schema cache holds a `main` table of that name, the read reaches that table, so its edge is left out.
+
 ### Related Commands
 
 - [`rocky compile`](#rocky-compile) -- build the semantic graph that lineage reads
@@ -519,6 +521,17 @@ Full-refresh models emit a complete `CREATE OR REPLACE TABLE … AS …` that ru
 `emit-sql` refuses a project with any compile error, before it filters by model. `type = "incremental"` on a transformation model fails with `E037`, and an invalid `ephemeral` use fails with `E038`. Either stops the whole export, even when `--model` names a different model.
 
 An `ephemeral` model gets no file of its own and is reported as skipped. Each consumer's statement carries it as a `__rocky_ephemeral__<model>` CTE.
+
+A `merge` model with no `update_columns`, and an `incremental` model with a `unique_key`, update every column. `rocky run` reads that column list from the warehouse, and `emit-sql` has no warehouse:
+
+- On Databricks and Spark, the statement says `UPDATE SET *`, as `rocky run` does. It is not equally safe to run by hand. `UPDATE SET *` skips a model column that the target lacks. `rocky run` checks for that first, and the printed script does not, so add new columns to the target first. `emit-sql` writes this as a comment above the statement.
+- On the other dialects, the statement lists the columns. When the compiler does not know them all, the model is reported as skipped. A `SELECT *` over anything but a model of the project is one cause, whether or not Rocky has the source's schema. `UNION BY NAME` is another. Set `update_columns` on the `merge` model, or name every column in the `SELECT`.
+
+A `snapshot` model lists the columns it inserts, on every dialect. It is skipped the same way, and the remedy is to name every column in the `SELECT`.
+
+One case can still give a short list. The compiler reads the columns of a `SELECT *` over a model from that model's SQL, not from its table. A `merge` model's table keeps a column after you remove it from the SQL. `rocky run` still copies that column into a model that reads it with `SELECT *`, and the offline list leaves it out. Name every column in the reading model's `SELECT` to fix which columns it returns.
+
+The offline SQL preview in `rocky plan` does the same, without the comment.
 
 A model whose SQL cannot be rendered offline is reported on stderr rather than silently dropped. So you never mistake the emitted set for the complete project. A Snowflake dynamic table is one: it needs a live compute-warehouse name.
 

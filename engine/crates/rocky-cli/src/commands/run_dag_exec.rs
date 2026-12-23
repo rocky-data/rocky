@@ -709,11 +709,23 @@ pub async fn run_with_dag_and_contracts(
 fn dag_external_dependencies(
     dag: &rocky_core::unified_dag::UnifiedDag,
 ) -> std::collections::BTreeSet<String> {
-    dag.nodes
-        .iter()
-        .filter_map(|node| match node.kind {
-            NodeKind::Seed => Some(node.label.clone()),
-            NodeKind::Load => node.pipeline.clone(),
+    dag_external_names(
+        dag.nodes
+            .iter()
+            .map(|n| (n.kind, n.label.as_str(), n.pipeline.as_deref())),
+    )
+}
+
+/// [`dag_external_dependencies`] over `(kind, label, pipeline)` node tuples,
+/// for the policy gates, so they compile with the names the sub-runs use.
+pub(super) fn dag_external_names<'a>(
+    nodes: impl IntoIterator<Item = (NodeKind, &'a str, Option<&'a str>)>,
+) -> std::collections::BTreeSet<String> {
+    nodes
+        .into_iter()
+        .filter_map(|(kind, label, pipeline)| match kind {
+            NodeKind::Seed => Some(label.to_string()),
+            NodeKind::Load => pipeline.map(str::to_string),
             NodeKind::Source
             | NodeKind::Replication
             | NodeKind::Transformation
@@ -761,6 +773,22 @@ fn refuse_missing_models_dirs(
         }
     }
     Ok(())
+}
+
+/// Kind, label and owning pipeline of every node the graph holds, for the
+/// apply's policy gate.
+pub(super) fn dag_gate_nodes(
+    config_path: &Path,
+    cfg: &rocky_core::config::RockyConfig,
+    run_vars: &rocky_core::run_vars::RunVars,
+) -> Result<Vec<(unified_dag::NodeKind, String, Option<String>)>> {
+    Ok(plan_runtime_dag(config_path, cfg, run_vars)?
+        .runtime
+        .dag
+        .nodes
+        .into_iter()
+        .map(|n| (n.kind, n.label, n.pipeline))
+        .collect())
 }
 
 /// Load the project's models and seeds and build the graph `--dag` executes.
@@ -840,7 +868,8 @@ fn plan_runtime_dag(
     // matcher over node labels (#1629).
     let all_models: Vec<rocky_core::models::Model> =
         models_by_pipeline.values().flatten().cloned().collect();
-    let model_edges = rocky_compiler::resolve::derived_model_edges(&all_models);
+    let target_dialects = super::compile::target_dialects(Some(cfg), config_path);
+    let model_edges = rocky_compiler::resolve::derived_model_edges(&all_models, &target_dialects);
     let runtime = unified_dag::build_runtime_dag_with_model_edges(
         cfg,
         &models_by_pipeline,
@@ -848,6 +877,7 @@ fn plan_runtime_dag(
         seed_default_catalog.as_deref(),
         &default_catalog_of,
         &model_edges,
+        &|model| target_dialects.parse_dialect(model),
     )
     .context("failed to build unified DAG")?;
     Ok(PlannedDag {
@@ -4067,6 +4097,71 @@ mod tests {
                 "{table}: --var tag overrides the inline default"
             );
         }
+    }
+
+    /// #2618 under `--dag`: `bad`'s SQL does not parse. Its node fails, the
+    /// node of `reads_bad` (which reads `db.main.bad`) is skipped, and
+    /// `unrelated` still builds, because each node's sub-run refuses only the
+    /// unparseable model. Before #2618 every node's compile failed.
+    #[tokio::test]
+    async fn run_dag_fails_only_the_unparseable_model_and_its_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_fixture_project(
+            root,
+            &transformation_block("t"),
+            &[
+                (
+                    "bad",
+                    "db",
+                    "main",
+                    "bad",
+                    "SELECT * EXCLUDE (id FROM nowhere",
+                ),
+                (
+                    "reads_bad",
+                    "db",
+                    "main",
+                    "reads_bad",
+                    "SELECT id FROM db.main.bad",
+                ),
+                ("unrelated", "db", "main", "unrelated", "SELECT 1 AS id"),
+            ],
+        );
+        let config_path = root.join("rocky.toml");
+        let err = run_with_dag(
+            &config_path,
+            dag_snapshot(&config_path),
+            &root.join(".rocky-state.redb"),
+            false,
+            &PartitionRunOptions::default(),
+            &crate::commands::run::SkipRunOptions::default(),
+            None,
+            None,
+            &rocky_core::config::PrincipalRef::unnamed(),
+        )
+        .await
+        .expect_err("the unparseable model's node fails the DAG run");
+        assert!(format!("{err:#}").contains("failed node"), "{err:#}");
+
+        let adapter = DuckDbWarehouseAdapter::open(&root.join("db.duckdb")).unwrap();
+        let conn = adapter.shared_connector();
+        let guard = conn.lock().unwrap();
+        let rows = guard
+            .execute_sql("SELECT COUNT(*) FROM db.main.unrelated")
+            .expect("`unrelated` built");
+        assert_eq!(cell_i64(&rows.rows[0][0]), 1, "`unrelated` built");
+        let rows = guard
+            .execute_sql(
+                "SELECT COUNT(*) FROM information_schema.tables \
+                 WHERE table_name IN ('bad', 'reads_bad')",
+            )
+            .unwrap();
+        assert_eq!(
+            cell_i64(&rows.rows[0][0]),
+            0,
+            "neither `bad` nor its reader built"
+        );
     }
 
     /// #1629's repro through the production planner. `customers` writes

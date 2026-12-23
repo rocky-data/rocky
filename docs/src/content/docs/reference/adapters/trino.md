@@ -76,8 +76,8 @@ The results below come from the Rocky code and one manual run, not from a mainta
 | `incremental` (append) | `INSERT INTO … SELECT` with the watermark filter. |
 | `delete_insert` | A `DELETE` of the incoming keys, then an `INSERT`. Not atomic. The connector must support `DELETE`. |
 | `merge`, `incremental` with `unique_key` | **Not supported.** The run fails with `MERGE not supported by the Trino adapter v0`. |
-| `time_interval`, `microbatch` | **Does not work.** See [Time intervals](#time-intervals-do-not-work). |
-| Snapshot models | **Does not work.** The first run of a `timestamp`-strategy model with default columns fails. The generated SQL calls `md5` on a string, and Trino accepts only binary input there. |
+| `time_interval`, `microbatch` | Works. The partition overwrite is not atomic. See [Time intervals](#time-interval-overwrites-are-not-atomic). |
+| Snapshot models | Works on a connector that supports `MERGE` and `UPDATE`, such as Iceberg. On the `memory` connector the first run works, and the second run fails with `This connector does not support modifying table rows`. |
 | `materialized_view` | **Not supported.** The run fails. |
 | `dynamic_table` | **Not supported.** It is a Snowflake strategy. The run fails. |
 | `content_addressed` | Not tested on Trino. Rocky does not refuse it. It writes files to object storage itself. |
@@ -85,7 +85,7 @@ The results below come from the Rocky code and one manual run, not from a mainta
 
 `rocky compile` does not report the `merge` or `materialized_view` failures. `rocky emit-sql` does: it lists those models as not emitted.
 
-A snapshot pipeline (`[pipeline.NAME] type = "snapshot"`) is a different path from a snapshot model. The [Snapshot reference](/reference/model-format/#snapshot) compares the two. The pipeline uses `MERGE`, so the connector must support `MERGE`. A changed row was checked on the Iceberg connector. Hard deletes were not checked.
+A snapshot pipeline (`[pipeline.NAME] type = "snapshot"`) is a different path from a snapshot model. The [Snapshot reference](/reference/model-format/#snapshot) compares the two. The pipeline also uses `MERGE` and `UPDATE`, so the connector must support both. Both `rocky snapshot` and `rocky run` on a snapshot pipeline were run on Trino 484 with Iceberg: a new key, a changed row, a deleted key (`invalidate_hard_deletes = true`) and a repeat run that changes nothing.
 
 ### How a full refresh replaces a table
 
@@ -103,7 +103,11 @@ Trino has no atomic table replace that works on every connector. So Rocky builds
 
 If a run stops in that window, the old data stays in `t__rocky_old`. The next run renames it back first. If the rename in step 3 and the restore both fail, Rocky cannot tell which rename the warehouse applied: an answer can be lost after the rename ran. The error says what each mix of `t` and `t__rocky_old` means, and prints the `ALTER TABLE` statement that restores the table. Rocky does not run that table again in the same run.
 
-Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the run. Check the table, then drop it.
+A later run of an incremental table checks for this state too. If `t__rocky_old` sits beside `t` and `t` holds rows newer than the stored watermark, most likely the final rename was applied but its watermark was not recorded. `t__rocky_old` can also be older: a swap could not drop it, then a copy failed part way. Rocky refuses that table rather than append rows `t` already holds. The two fixes below assume `t__rocky_old` is the table the rebuild moved aside. If it is older, check both tables before you drop either one. Otherwise, drop `t`, not `t__rocky_old`: the next run restores `t__rocky_old` and rebuilds it. Or keep the rebuilt table. First check that `t` holds every source row up to its maximum: rows missing below it, for example after a copy that wrote only some rows, are never copied again. Then run `rocky state reconcile-watermark --pipeline <name> --table <catalog.schema.table>`, which stores the maximum of `t` as the watermark, and drop `t__rocky_old`. If `t` holds no row newer than the watermark, the copy goes on with a warning. That is most likely the leftover of a failed step 4, but check that `t` holds the rows you need before you drop `t__rocky_old`. If `t` has no timestamp value at all (it is empty, or the column is all NULL), `t__rocky_old` may hold the only copy of the older rows: check both tables before you drop either.
+
+An incremental or microbatch table rebuilt by a schema drift holds rows past its stored watermark until the run ends. So, once the new table is in and before step 4, Rocky marks the watermark `append_unconfirmed`. The end of the run writes the new watermark and clears the mark. If the process is killed first, the next run refuses the table. Check `t`, then run `rocky state reconcile-watermark --pipeline <name> --table <catalog.schema.table>` or copy it once with `full_refresh`. A `full_refresh` copy can store the run time as the watermark instead of the newest timestamp in `t`. After the last one, run `rocky state reconcile-watermark --pipeline <name> --table <catalog.schema.table>` before the next incremental run. If the run time stays stored, that run can skip a late source row with an older timestamp. With a remote `[state]` backend, a killed run does not upload the mark. The run uploads its append plan before the first copy instead, and the next run refuses a table with rows past the stored watermark. See [Recovering an interrupted replication](/concepts/incremental/#recovering-an-interrupted-replication).
+
+Rocky never drops a working table that the current run did not create. A leftover `t__rocky_stage`, or a `t__rocky_old` beside a live `t`, stops the next rebuild of `t`. Check the table, then drop it. Before you drop `t__rocky_old`, check that `t` holds the rows you need: if `t` is empty or incomplete, `t__rocky_old` may hold the only copy of the older rows.
 
 - The first run has nothing to swap. It runs one `CREATE TABLE … AS`.
 - Later runs need a connector that can rename tables.
@@ -114,18 +118,18 @@ Rocky never drops a working table that the current run did not create. A leftove
 
 Rocky sends the `DELETE` and the `INSERT` as two separate statements. If the `INSERT` fails, the deleted rows stay deleted. Fix the cause and run the model again.
 
-### Time intervals do not work
+### Time-interval overwrites are not atomic
 
-Rocky writes the window bounds as plain strings:
+Rocky writes each window bound as a typed `TIMESTAMP` literal:
 
 ```sql
 DELETE FROM "lake"."marts"."daily"
-WHERE order_ts >= '2026-01-01 00:00:00' AND order_ts < '2026-01-02 00:00:00'
+WHERE order_ts >= TIMESTAMP '2026-01-01 00:00:00' AND order_ts < TIMESTAMP '2026-01-02 00:00:00'
 ```
 
-Trino does not compare a `DATE` or `TIMESTAMP` column with a string, so the statement fails. A `CAST` in your model SQL does not help, because Rocky writes this `DELETE` itself. `microbatch` is the same strategy under another name.
+`@start_date` and `@end_date` in your model SQL get the same literal. It compares with a `DATE`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE` column. The session time zone is UTC, so the window is in UTC. `microbatch` is the same strategy under another name.
 
-The design is a `DELETE` followed by an `INSERT`, which would not be atomic.
+Rocky runs the `DELETE`, then the `INSERT`, as two statements. If the `INSERT` fails, the partition stays empty. Rocky marks every partition of the failed batch as failed, so `rocky run --missing` runs them again. The target connector must support `DELETE` (Iceberg does; `memory` does not).
 
 ## Timeouts and retries
 
@@ -151,7 +155,7 @@ For which column type changes Rocky applies in place, see [Schema drift](/concep
 
 ## Testing
 
-The live tests are narrow. They cover a `SELECT`, a create, insert, read and drop cycle, a failed staged replace, string literals, the UTC session and one Iceberg type widening. They do not run the strategies above through `rocky run`. CI does not run them.
+The live tests are narrow. They cover a `SELECT`, a create, insert, read and drop cycle, a failed staged replace, string literals, the UTC session, one Iceberg type widening, the snapshot surrogate key and a snapshot pipeline's SQL on Iceberg. They do not run the strategies above through `rocky run`. CI does not run them.
 
 ```bash
 cargo test -p rocky-trino --features trino-conformance -- --ignored

@@ -43,6 +43,7 @@ macro_rules! reference_bytes {
 
 fn exec(name: &str, start: chrono::DateTime<Utc>, dur_ms: i64) -> ModelExecution {
     ModelExecution {
+        failure: None,
         reused_from_run_id: None,
         row_count: None,
         model_name: name.to_string(),
@@ -86,6 +87,8 @@ fn seed_state(state_path: &Path) {
     let store = StateStore::open(state_path).unwrap();
     store
         .record_run(&RunRecord {
+            actor: None,
+            model_decisions: Vec::new(),
             run_id: RUN_ID.to_string(),
             started_at: start,
             finished_at: run_end,
@@ -884,10 +887,10 @@ fn history_run_text_prints_the_run_table_then_the_audit_table() {
     );
     assert!(
         rest.contains(&format!(
-            "{:<24} {:<18} {:<8} {:<10} {:<16} {:<20} ",
-            RUN_ID, "seams-test", "cli", "-", "-", "-"
+            "{:<24} {:<18} {:<18} {:<8} {:<10} {:<16} {:<20} ",
+            RUN_ID, "seams-test", "-", "cli", "-", "-", "-"
         )),
-        "the audit row carries the identity, source and host:\n{rest}"
+        "the audit row carries the identity, actor, source and host:\n{rest}"
     );
     assert!(
         rest.contains(&format!(

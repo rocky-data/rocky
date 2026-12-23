@@ -33,6 +33,7 @@ pub mod environments;
 pub mod failure_class;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_store;
+pub mod fixture_types;
 pub mod freeze_marker;
 pub mod fulfill;
 pub mod functions;
@@ -79,6 +80,7 @@ pub mod schema_gen;
 pub mod secret_registry;
 pub mod seeds;
 pub mod selector;
+pub mod serve_caller;
 pub mod shadow;
 pub mod snapshot_model;
 pub mod snapshots;

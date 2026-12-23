@@ -1,10 +1,12 @@
 //! Intent → model generation with schema-grounded prompting and project-aware
 //! compile-verify loop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::Model;
+use rocky_sql::dialect::ParseDialect;
 
 use crate::client::{AiError, LlmClient, LlmResponse};
 use crate::prompt;
@@ -55,6 +57,9 @@ pub struct Verification<'a> {
     /// The target the model will be written with. `None` takes the default
     /// (`generated.ai.<name>`), the same one the sidecar writer derives.
     pub target: Option<&'a crate::sidecar::SidecarTarget>,
+    /// How the project's warehouses read the model SQL (#3009). `None` reads
+    /// it with no warehouse's rules.
+    pub target_dialects: Option<&'a TargetDialects>,
     /// The materialization the model will be written with. `None` is
     /// `full_refresh`, the sidecar writer's own default.
     ///
@@ -95,11 +100,12 @@ pub async fn generate_model(
     max_attempts: usize,
     verify: Verification<'_>,
 ) -> Result<GeneratedModel, AiError> {
+    let target_dialects = verify.target_dialects.cloned().unwrap_or_default();
     // Once, not per attempt: the baseline depends only on the existing project,
     // which does not change across retries.
     let baseline = verify
         .context
-        .map(baseline_error_keys)
+        .map(|ctx| baseline_error_keys(ctx, &target_dialects))
         .transpose()
         .map_err(|e| {
             // The existing project itself will not load or compile. That is
@@ -133,6 +139,7 @@ pub async fn generate_model(
             verify.target,
             verify.materialization,
             baseline.as_ref(),
+            &target_dialects,
         );
 
         match validation {
@@ -211,11 +218,19 @@ pub fn extract_code(content: &str) -> String {
 /// Comparing against this baseline gets both right, and needs the same
 /// `CompilerConfig` so a diagnostic cannot appear "new" merely because the two
 /// compiles saw different inputs.
-fn baseline_error_keys(ctx: &ValidationContext<'_>) -> Result<HashSet<String>, String> {
-    let project = rocky_compiler::project::Project::from_models(ctx.project_models.to_vec())
-        .map_err(|e| format!("project loading failed: {e}"))?;
+fn baseline_error_keys(
+    ctx: &ValidationContext<'_>,
+    target_dialects: &TargetDialects,
+) -> Result<HashSet<String>, String> {
+    let project = rocky_compiler::project::Project::from_models_for_targets(
+        ctx.project_models.to_vec(),
+        &BTreeSet::new(),
+        target_dialects,
+    )
+    .map_err(|e| format!("project loading failed: {e}"))?;
     let config = rocky_compiler::compile::CompilerConfig {
         source_schemas: ctx.source_schemas.clone(),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let compiled = rocky_compiler::compile::compile_project(project, &config, Vec::new())
@@ -244,10 +259,13 @@ pub fn validate_proposed_source(
     context: Option<&ValidationContext<'_>>,
     target: Option<&crate::sidecar::SidecarTarget>,
     materialization: Option<&crate::sidecar::SidecarMaterialization>,
+    target_dialects: &TargetDialects,
 ) -> Result<(), String> {
     // No baseline: with no project context there are no other models, so every
     // error is necessarily the proposal's own.
-    let baseline = context.map(baseline_error_keys).transpose()?;
+    let baseline = context
+        .map(|ctx| baseline_error_keys(ctx, target_dialects))
+        .transpose()?;
     validate_generated_code(
         source,
         format,
@@ -255,6 +273,7 @@ pub fn validate_proposed_source(
         target,
         materialization,
         baseline.as_ref(),
+        target_dialects,
     )
     .map(|_| ())
 }
@@ -269,12 +288,17 @@ fn validate_generated_code(
     target: Option<&crate::sidecar::SidecarTarget>,
     materialization: Option<&crate::sidecar::SidecarMaterialization>,
     baseline: Option<&HashSet<String>>,
+    target_dialects: &TargetDialects,
 ) -> Result<(String, crate::sidecar::SidecarTarget), String> {
     if source.trim().is_empty() {
         return Err("generated code is empty".to_string());
     }
 
-    let (sql, name) = parse_to_sql(source, format)?;
+    // `generated_model` is in no pipeline, so this is the unlisted model's
+    // warehouse.
+    let dialect = target_dialects.parse_dialect("generated_model");
+    let (sql, name) = parse_to_sql(source, format, dialect)?;
+    refuse_ambiguous_reading(&sql, target_dialects.for_model(&name))?;
     // `None` means the caller passed no `--target`, so the model keeps the
     // default the sidecar writer would also derive — one definition, not two
     // that have to agree.
@@ -296,8 +320,12 @@ fn validate_generated_code(
         None => (vec![generated], HashMap::new()),
     };
 
-    let project = rocky_compiler::project::Project::from_models(models)
-        .map_err(|e| format!("project loading failed: {e}"))?;
+    let project = rocky_compiler::project::Project::from_models_for_targets(
+        models,
+        &BTreeSet::new(),
+        target_dialects,
+    )
+    .map_err(|e| format!("project loading failed: {e}"))?;
 
     // Go through the public compile entry point rather than hand-rolling
     // semantic graph + typecheck.
@@ -311,6 +339,7 @@ fn validate_generated_code(
     // gone missing here too, silently (#1302).
     let config = rocky_compiler::compile::CompilerConfig {
         source_schemas,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let compiled = rocky_compiler::compile::compile_project(project, &config, Vec::new())
@@ -348,8 +377,38 @@ fn validate_generated_code(
     }
 }
 
+/// Refuse a draft that the warehouses it can run on read differently (#3021).
+///
+/// Such a model is read with no warehouse's rules
+/// ([`ParseDialect::UNTARGETED`]), so a check could pass on SQL that one of
+/// them runs as something else. `\u` alone does not count, as in
+/// [`OperandTarget::parse_dialect`].
+fn refuse_ambiguous_reading(sql: &str, target: &OperandTarget) -> Result<(), String> {
+    if !target.reads_sql_ambiguously(sql) {
+        return Ok(());
+    }
+    let unruled = target.only_unruled();
+    if !unruled.is_empty() {
+        return Err(format!(
+            "Rocky has no rules for the target warehouse ({}), so it cannot tell how it reads \
+             this SQL. Rewrite it without a `/*` inside a comment, a `\\` inside a string, or \
+             an `E'...'` string.",
+            unruled.join(", ")
+        ));
+    }
+    Err(
+        "the warehouses this model can run on read this SQL differently. Rewrite it without a \
+         `/*` inside a comment, a `\\` inside a string, or an `E'...'` string."
+            .to_string(),
+    )
+}
+
 /// Parse Rocky DSL or raw SQL to a SQL string + suggested name.
-fn parse_to_sql(source: &str, format: &str) -> Result<(String, String), String> {
+fn parse_to_sql(
+    source: &str,
+    format: &str,
+    dialect: ParseDialect,
+) -> Result<(String, String), String> {
     match format {
         "rocky" => {
             let rocky_file =
@@ -369,7 +428,7 @@ fn parse_to_sql(source: &str, format: &str) -> Result<(String, String), String> 
             Ok((sql, name))
         }
         "sql" => {
-            rocky_sql::parser::parse_single_statement(source)
+            rocky_sql::parser::parse_single_statement_with(source, dialect)
                 .map_err(|e| format!("SQL parse error: {e}"))?;
             Ok((source.to_string(), "generated_model".to_string()))
         }
@@ -431,6 +490,7 @@ fn build_generated_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocky_compiler::operand_check::OperandDialect;
 
     #[test]
     fn test_extract_code_plain() {
@@ -461,6 +521,7 @@ mod tests {
             None,
             None,
             None,
+            &Default::default(),
         );
         assert!(result.is_ok());
         assert_eq!(result.unwrap().0, "gen_orders");
@@ -468,21 +529,36 @@ mod tests {
 
     #[test]
     fn test_validate_sql_isolated() {
-        let result =
-            validate_generated_code("SELECT id FROM orders", "sql", None, None, None, None);
+        let result = validate_generated_code(
+            "SELECT id FROM orders",
+            "sql",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_validate_empty() {
-        let result = validate_generated_code("", "rocky", None, None, None, None);
+        let result =
+            validate_generated_code("", "rocky", None, None, None, None, &Default::default());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_validate_invalid_rocky() {
-        let result =
-            validate_generated_code("this is not valid rocky", "rocky", None, None, None, None);
+        let result = validate_generated_code(
+            "this is not valid rocky",
+            "rocky",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_err());
     }
 
@@ -492,19 +568,128 @@ mod tests {
     fn validate_proposed_source_rejects_unparseable_sql() {
         // Garbage that is not a valid SQL statement must be rejected so it is
         // never written to a model file.
-        let result =
-            validate_proposed_source("this is not sql at all ;;;", "sql", None, None, None);
+        let result = validate_proposed_source(
+            "this is not sql at all ;;;",
+            "sql",
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(result.is_err(), "unparseable SQL must be rejected");
     }
 
     #[test]
     fn validate_proposed_source_rejects_empty() {
-        assert!(validate_proposed_source("", "sql", None, None, None).is_err());
+        assert!(
+            validate_proposed_source("", "sql", None, None, None, &Default::default()).is_err()
+        );
+    }
+
+    fn validate_on(dialects: &[OperandDialect], sql: &str) -> Result<(), String> {
+        let targets = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: Vec::new(),
+        });
+        validate_proposed_source(sql, "sql", None, None, None, &targets).map(|_| ())
+    }
+
+    /// #3021: DuckDB nests comments and Snowflake does not, so DuckDB reads a
+    /// `FROM` here that Snowflake reads as a comment.
+    ///
+    /// Mutation that must turn this red: drop `refuse_ambiguous_reading`.
+    #[test]
+    fn a_draft_two_warehouses_read_differently_is_refused() {
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        let err = validate_on(&[OperandDialect::DuckDb, OperandDialect::Snowflake], sql)
+            .expect_err("the two readings differ");
+        assert!(err.contains("read this SQL differently"), "{err}");
+    }
+
+    /// #3030: a target with no rules (ClickHouse) must not switch the check
+    /// off, whatever the ruled targets read. Its rules are not known, so a draft
+    /// is accepted only when every rule set reads it alike.
+    ///
+    /// Mutation that must turn this red: make `reads_sql_ambiguously` return
+    /// `false` when `unruled` is not empty, or compare the unruled target with
+    /// one fixed reading.
+    #[test]
+    fn an_unruled_target_does_not_skip_the_check() {
+        use OperandDialect::{DuckDb, Snowflake, Trino};
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for ruled in [vec![DuckDb], vec![Trino], vec![Snowflake], vec![]] {
+            let targets = TargetDialects::uniform(OperandTarget::Targets {
+                dialects: ruled.clone(),
+                unruled: vec!["clickhouse".to_string()],
+            });
+            let err = validate_proposed_source(sql, "sql", None, None, None, &targets)
+                .expect_err("the unknown target may read it another way");
+            let want = if ruled.is_empty() {
+                "has no rules for the target warehouse (clickhouse)"
+            } else {
+                "read this SQL differently"
+            };
+            assert!(err.contains(want), "{ruled:?}: {err}");
+            validate_proposed_source("SELECT 1 AS id", "sql", None, None, None, &targets)
+                .expect("reads alike");
+        }
+    }
+
+    /// #3030: two warehouses that agree with each other but not with the
+    /// reading Rocky checks with are still refused. DuckDB and Databricks both
+    /// nest the comment, but differ on `\'`, so Rocky checks with the flat
+    /// reading.
+    ///
+    /// Mutation that must turn this red: compare the targets only with each
+    /// other, not with `parse_dialect()`.
+    #[test]
+    fn two_targets_that_agree_but_not_with_the_checked_reading_are_refused() {
+        use OperandDialect::{Databricks, DuckDb, Postgres, SqlServer};
+        let sql = "SELECT 1 AS id /* /* */ -- */ FROM nope";
+        for pair in [
+            [DuckDb, Databricks],
+            [DuckDb, SqlServer],
+            [Postgres, Databricks],
+        ] {
+            let err = validate_on(&pair, sql).expect_err("Rocky reads it differently");
+            assert!(err.contains("read this SQL differently"), "{pair:?}: {err}");
+        }
+    }
+
+    /// #3030: Snowflake and Trino both read comments flat, as Rocky checks
+    /// them, so a draft they read alike is not refused because DuckDB would
+    /// read it otherwise.
+    #[test]
+    fn a_draft_is_judged_on_its_own_warehouses_only() {
+        use OperandDialect::{Snowflake, Trino};
+        validate_on(&[Snowflake, Trino], "SELECT 1 AS id /* /* */ -- */")
+            .expect("both read it alike");
+    }
+
+    #[test]
+    fn a_draft_with_one_reading_is_not_refused_for_it() {
+        use OperandDialect::{DuckDb, Postgres, Snowflake, Trino};
+        let nested = "SELECT 1 AS id /* /* */ -- */";
+        validate_on(&[DuckDb, Snowflake], "SELECT 1 AS id").expect("reads alike");
+        validate_on(&[DuckDb], nested).expect("one warehouse");
+        validate_on(&[DuckDb, Postgres], nested).expect("the two agree");
+        // Trino's rules are the same as no target's, and it is still one target.
+        validate_on(&[Trino], "SELECT 'a\\b' AS id").expect("one warehouse");
     }
 
     #[test]
     fn validate_proposed_source_accepts_valid_sql() {
-        assert!(validate_proposed_source("SELECT id FROM orders", "sql", None, None, None).is_ok());
+        assert!(
+            validate_proposed_source(
+                "SELECT id FROM orders",
+                "sql",
+                None,
+                None,
+                None,
+                &Default::default()
+            )
+            .is_ok()
+        );
     }
 
     /// Build an upstream `Model` by hand. Used in project-aware validation tests.
@@ -569,6 +754,7 @@ mod tests {
             Some(&collides),
             None,
             None,
+            &Default::default(),
         )
         .expect_err("a duplicate physical target must fail verification");
         assert!(
@@ -599,6 +785,7 @@ mod tests {
             Some(&distinct),
             None,
             None,
+            &Default::default(),
         );
         assert!(
             result.is_ok(),
@@ -630,7 +817,7 @@ mod tests {
 
         let free = crate::sidecar::SidecarTarget::parse("test.test.gen_thing").unwrap();
         // The baseline is what `generate_model` computes once per generation.
-        let baseline = baseline_error_keys(&ctx).unwrap();
+        let baseline = baseline_error_keys(&ctx, &Default::default()).unwrap();
         assert!(
             !baseline.is_empty(),
             "the fixture must actually produce a pre-existing error, or this \
@@ -643,6 +830,7 @@ mod tests {
             Some(&free),
             None,
             Some(&baseline),
+            &Default::default(),
         );
         assert!(
             result.is_ok(),
@@ -666,14 +854,29 @@ mod tests {
         );
         // And the resolved target is *returned*, so the caller writes the one
         // that was verified rather than deriving its own.
-        let (_, returned) =
-            validate_generated_code("SELECT 1 AS id", "sql", None, Some(&target), None, None)
-                .unwrap();
+        let (_, returned) = validate_generated_code(
+            "SELECT 1 AS id",
+            "sql",
+            None,
+            Some(&target),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(returned.catalog, "wh");
         assert_eq!(returned.schema, "mart");
         assert_eq!(returned.table, "fct_orders");
-        let (name, defaulted) =
-            validate_generated_code("SELECT 1 AS id", "sql", None, None, None, None).unwrap();
+        let (name, defaulted) = validate_generated_code(
+            "SELECT 1 AS id",
+            "sql",
+            None,
+            None,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(defaulted.catalog, "generated");
         assert_eq!(defaulted.schema, "ai");
         assert_eq!(defaulted.table, name);
@@ -716,10 +919,37 @@ mod tests {
         };
 
         let valid = "from orders\nselect { id, name }";
-        let result = validate_generated_code(valid, "rocky", Some(&ctx), None, None, None);
+        let result = validate_generated_code(
+            valid,
+            "rocky",
+            Some(&ctx),
+            None,
+            None,
+            None,
+            &Default::default(),
+        );
         assert!(
             result.is_ok(),
             "expected Ok for real-upstream reference, got {result:?}"
+        );
+    }
+}
+
+/// #3009: DuckDB nests comments, so this reads `FROM up`.
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::*;
+    use rocky_compiler::operand_check::{OperandDialect, OperandTarget};
+
+    /// Mutation that must turn this red: parse with `ParseDialect::UNTARGETED`
+    /// in `parse_to_sql`, or compile with default dialects.
+    #[test]
+    fn a_proposal_is_read_as_the_warehouse_reads_it() {
+        let sql = "SELECT 1 AS id /* /* */ , , */";
+        let duckdb = TargetDialects::uniform(OperandTarget::from(Some(OperandDialect::DuckDb)));
+        validate_proposed_source(sql, "sql", None, None, None, &duckdb).expect("DuckDB reads it");
+        assert!(
+            validate_proposed_source(sql, "sql", None, None, None, &Default::default()).is_err()
         );
     }
 }

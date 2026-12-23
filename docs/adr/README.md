@@ -31,12 +31,19 @@ These three ADRs were authored under adversarial review (Codex, 10 findings disp
 | ADR | Status | Closes |
 |---|---|---|
 | [`ADR-TRUST.md`](ADR-TRUST.md) | Accepted (ratified 2026-10-08) | The design half of RD-026, RD-035, RD-043 and RD-045. Defines verified principals, signed approvals, the worker / loop / operator boundary, and break-glass (ADR-CONTRACTS Open question E). |
+| [`ADR-IDENTITY-WRITES.md`](ADR-IDENTITY-WRITES.md) | Accepted (2026-11-29) | Design for [#2718](https://github.com/rocky-data/rocky/issues/2718): named tokens per person and a named approval row. Builds on ADR-TRUST. Rulings R1 to R11 are accepted. Phase 0 has shipped (#2837) and phases 1 to 3 are built, except three parts listed in its status line. |
 
 ## WP-03 — Type inference semantics (design gate)
 
 | ADR | Status | Closes |
 |---|---|---|
 | [`ADR-TYPES.md`](ADR-TYPES.md) | Accepted (ratified 2026-10-08; amended 2026-10-16) | RD-010 (decimal arithmetic, literal typing, digit validation), the inference half of RD-028. Defines the sound-bound rule, `Unknown` in inference, nullability rules, cross-dialect mapping classes, and inference versioning. Decides the unmerged WP-03 decimal branch (Open question F). |
+
+## #2758 — Local unit tests for non-DuckDB targets (design gate)
+
+| ADR | Status | Closes |
+|---|---|---|
+| [`ADR-LOCAL-EQUIVALENCE.md`](ADR-LOCAL-EQUIVALENCE.md) | Accepted (advisor-ruled 2026-12-10, maintainer confirmed; Phase 0 ordered) | The design half of #2758. Defines when a DuckDB unit-test verdict may stand for another warehouse: a fail-closed gate, typed fixtures and a differential suite. |
 
 ## A-09 / open storage — Table replace (design gate)
 

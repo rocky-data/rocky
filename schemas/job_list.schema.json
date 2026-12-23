@@ -1,6 +1,26 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "JobActor": {
+      "description": "The person a checked named token stands for (`rocky serve --token-file`).\n\nIt says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.",
+      "properties": {
+        "name": {
+          "description": "The person: the entry's `name` in the token file.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Which of that person's tokens was used. Absent when the record does not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "JobKind": {
       "description": "The kind of long-running operation a job wraps.",
       "oneOf": [
@@ -94,6 +114,13 @@
             "diff"
           ],
           "type": "string"
+        },
+        {
+          "description": "`rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.",
+          "enum": [
+            "lineage_diff"
+          ],
+          "type": "string"
         }
       ]
     },
@@ -140,6 +167,28 @@
     "JobStatus": {
       "description": "Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).\n\nThe presentation type over `rocky-core`'s `PersistedJob`: it carries the same lifecycle facts with typed [`JobKind`]/[`JobState`] enums for embedder ergonomics, and — once the job is terminal — the canonical `RunOutput` / `PlanOutput` / `ApplyOutput` the underlying subprocess emitted, embedded **verbatim** in [`result`](Self::result). An embedder switches on [`kind`](Self::kind) to know which schema `result` conforms to (the same `run` / `plan` / `apply` schemas the CLI exports).",
       "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobActor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run."
+        },
+        "cancelled_by": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobActor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`."
+        },
         "error": {
           "description": "Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.",
           "type": [
@@ -154,6 +203,10 @@
             "null"
           ]
         },
+        "from_scheduler": {
+          "description": "`true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.",
+          "type": "boolean"
+        },
         "job_id": {
           "description": "Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).",
           "type": "string"
@@ -165,13 +218,6 @@
             }
           ],
           "description": "Which operation the job wraps."
-        },
-        "principal": {
-          "description": "The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.",
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "result": {
           "description": "The canonical output of the underlying `rocky <kind>` command, embedded verbatim once the job is terminal (`null` while queued/running). Its shape is the `run` / `plan` / `apply` schema selected by [`kind`](Self::kind)."

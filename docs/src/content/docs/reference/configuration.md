@@ -611,7 +611,7 @@ Skipping rests on two heuristics: a cosmetic-invariant IR hash for the logic, an
 |-------|------|---------|-------------|
 | `skip_unchanged` | bool | `false` | Master switch. `--skip-unchanged` turns the gate on for one invocation; `--force-rebuild` overrides both. |
 | `skip_rowcount_fallback` | bool | `false` | Allow a `COUNT(*)` stability signal when an upstream has no timestamp to probe. Only an `incremental` model with a timestamp column has one. For an `incremental` model that reads a raw source: with a `lookback` above `0` it needs `COUNT(*)` as well as `MAX(ts)`, so without this it never skips; with no `lookback` (or `0`) it [always builds](/guides/skip-and-defer/), whatever this is set to. Weaker than a watermark: it can miss a same-size in-place `UPDATE`. |
-| `lag_tolerance_seconds` | integer | `0` | The largest forward move of an upstream `MAX(ts)`, against the prior build, still treated as unchanged. Only an `incremental` model with a `lookback` reads it, and only with `skip_rowcount_fallback` on. `0`: any movement rebuilds. A `MAX(ts)` that went backwards always rebuilds. Not a wait-before-rebuild window like `lag_tolerance` in other tools. |
+| `lag_tolerance_seconds` | integer | `0` | The largest forward move of an upstream `MAX(ts)`, against the prior build, still treated as unchanged. Only an `incremental` model with a `lookback` reads it, and only with `skip_rowcount_fallback` on. `0`: any movement rebuilds. A `MAX(ts)` that went backwards always rebuilds. On Databricks, Snowflake, BigQuery or DuckDB, for a source that has a change marker, it has almost no effect: the change marker is checked first, and a write moves it. One exception: on BigQuery, rows still in the streaming buffer may not move the marker yet. Not a wait-before-rebuild window like `lag_tolerance` in other tools. |
 | `strict_scheduling` | bool | `false` | Refuse a run instead of warning when Rocky cannot safely resolve the ordering edges it derives from the physical `schema.table` names a model reads: contradicting bare-read pairs, failed reference extraction, colliding targets, a `catalog.schema.table` read of a model with no catalog in its `[target]`, a by-name edge that `rocky run --dag` dropped because an exact read contradicted it, and, with `[resilience] contain_failures = true`, a bare-name read (or, on DuckDB, a `catalog.table` read) dropped because it would close a cycle (checked on every run, `--shadow` and `--branch` included, before any write). `false` reports warnings and exits `0`, so a consumer that ignores them can read a stale target. It lives on `[run]` because `rocky run --dag` derives ordering across pipelines. |
 | `tests_on_run` | `"off"`, `"report"`, `"enforce"` | `"enforce"` | Run each built model's sidecar `[[tests]]` during `rocky run`. `off` runs none. `report` records results under `test_results` and never fails a model. `enforce` fails a model whose error-severity test fails or cannot run, so its downstream models do not build (its table stays). A warning-severity test never fails a model. `rocky run --tests <mode>` overrides it. `rocky plan promote` refuses a branch whose newest test evidence has a failing error-severity test, or none. |
 
@@ -831,7 +831,7 @@ pii = "none"            # unmask pii in prod (e.g. service principal reads)
 confidential = "partial"
 ```
 
-Precedence: the `[mask.<env>]` entry (when `rocky plan --env <env>` supplies the env), then `[mask]`. An unmatched tag raises `W004` unless it is listed in [`[classifications] allow_unmasked`](#classifications).
+Precedence: the `[mask.<env>]` entry (when `rocky run --env <env>` or `rocky plan --all --env <env>` supplies the env), then `[mask]`. An unmatched tag raises `W004` unless it is listed in [`[classifications] allow_unmasked`](#classifications).
 
 ---
 
@@ -1037,7 +1037,7 @@ With no `[policy]` block, the gate returns `NotConfigured` and allows the action
 | `capability` | string | Yes | One of the capabilities above. |
 | `effect` | string | Yes | `"allow"`, `"require_review"`, or `"deny"`. |
 | `scope` | table | No | Which models the rule covers. See below. |
-| `verify_after` | list of strings | No | Named checks that must pass after a mutation this rule governed lands. A failing **or absent** check halts the apply and raises an alert. Empty means no post-apply gate. A `run` rule cannot set it (`V046`). |
+| `verify_after` | list of strings | No | Named checks that must pass after a mutation this rule governed lands. A failing **or absent** check halts the apply and raises an alert. Empty means no post-apply gate. A `run` rule cannot set it (`V046`). A `--dag` apply cannot run these checks. When a rule that governs one of its writes sets them, the apply is refused before it writes. Tables a replication pipeline copies are not checked against `[policy]` in a person's `--dag` apply. |
 | `autonomy_budget` | table | No | `{ failures = <n>, window = "<N>d" \| "<N>h" }`. When verify-after failures inside the rolling window reach `failures`, the rule degrades to `require_review`. It only tightens, and recovers as old failures age out. |
 | `conditions` | table | No | Parsed and ignored. Reserved so a config written against a later version still loads. |
 
@@ -1054,7 +1054,7 @@ A model matches only when it satisfies **every** key you set. A scope with neith
 | `exclude_classifications` | list of strings | No column carries any listed classification. |
 | `contracted` | bool | The model's contracted status equals this value. |
 | `layer` | string | The model's `layer` tag equals this value. |
-| `max_downstreams` | integer | Blast-radius ceiling. Not a match predicate: an `allow` degrades to `require_review` when the transitive downstream count exceeds it **or cannot be computed**. `deny` and `require_review` rules are unaffected. |
+| `max_downstreams` | integer | Blast-radius ceiling. Not a match predicate: an `allow` degrades to `require_review` when the transitive downstream count exceeds it **or cannot be computed**. `deny` and `require_review` rules are unaffected. `rocky run` counts downstream models in the whole directory that holds the pipeline's `models` files; `rocky apply` counts only the files the `models` glob selects; neither counts models in another directory. |
 
 Pin a policy with `[[policy.tests]]` scenarios and run `rocky policy test` in CI ([Writing and testing policies](/guides/testing-policies/)). Where the gates sit: [Operating Rocky with agents](/concepts/operating-rocky-with-agents/).
 

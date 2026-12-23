@@ -197,13 +197,15 @@ pub(crate) async fn run_apply_core_in(
     // `Allow` / `NotConfigured` included), so no gate outcome can bypass it.
     enforce_spec_digest_expectation(&plan, plan_id, expect_spec_digest)?;
 
+    // Every arm is boxed. A debug build gives this future's poll a stack slot
+    // for each inline child, which overflows a 2 MiB thread (#2996).
     match plan.kind {
         PlanKind::Compact => {
             // Delegate to the compact apply path. It emits its own output
             // directly; we don't need to re-wrap it for compat. The apply-time
             // principal + state path are threaded so the sink gates under
             // `PolicyCapability::Apply` exactly like the sibling kinds.
-            run_compact_apply_in(
+            Box::pin(run_compact_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -211,7 +213,7 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
@@ -232,7 +234,7 @@ pub(crate) async fn run_apply_core_in(
             }
             // Delegate to the archive apply path (destructive: DELETE + VACUUM),
             // gated at the sink under `PolicyCapability::Apply`.
-            run_archive_apply_in(
+            Box::pin(run_archive_apply_in(
                 root,
                 config_path,
                 plan_id,
@@ -240,12 +242,12 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
             .map(|()| ApplyOutcome::Applied { run_id: None })
         }
         PlanKind::Run => {
-            run_apply_run_plan(
+            Box::pin(run_apply_run_plan(
                 root,
                 config_path,
                 plan_id,
@@ -254,11 +256,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Replication => {
-            run_apply_replication_plan(
+            Box::pin(run_apply_replication_plan(
                 root,
                 config_path,
                 plan_id,
@@ -266,10 +268,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Promote => run_apply_promote_plan(
+        PlanKind::Promote => Box::pin(run_apply_promote_plan(
             root,
             config_path,
             plan_id,
@@ -277,11 +279,11 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
         PlanKind::AiAuthored => {
-            run_apply_ai_authored_plan(
+            Box::pin(run_apply_ai_authored_plan(
                 root,
                 config_path,
                 plan_id,
@@ -290,11 +292,11 @@ pub(crate) async fn run_apply_core_in(
                 actor,
                 output_json,
                 tests,
-            )
+            ))
             .await
         }
         PlanKind::Backfill => {
-            run_apply_backfill_plan(
+            Box::pin(run_apply_backfill_plan(
                 root,
                 config_path,
                 plan_id,
@@ -302,10 +304,10 @@ pub(crate) async fn run_apply_core_in(
                 runtime_principal,
                 actor,
                 output_json,
-            )
+            ))
             .await
         }
-        PlanKind::Gc => super::gc::run_gc_apply_in(
+        PlanKind::Gc => Box::pin(super::gc::run_gc_apply_in(
             root,
             config_path,
             plan_id,
@@ -313,10 +315,10 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
-        PlanKind::Restore => super::restore::run_restore_apply_in(
+        PlanKind::Restore => Box::pin(super::restore::run_restore_apply_in(
             root,
             config_path,
             plan_id,
@@ -324,7 +326,7 @@ pub(crate) async fn run_apply_core_in(
             runtime_principal,
             actor,
             output_json,
-        )
+        ))
         .await
         .map(|()| ApplyOutcome::Applied { run_id: None }),
     }
@@ -571,63 +573,35 @@ async fn run_apply_run_plan(
     // #2239: before the ledger sync, the policy gate, or any decision row.
     refuse_governed_dag_apply(&plan, plan_id, &run_plan, runtime_principal)?;
     verify_reviewed_dag_scope(&plan, plan_id, &loaded.config, config_path, &run_plan)?;
+    let target_dialects = &super::compile::target_dialects(Some(&loaded.config), config_path);
     let (models_dir, models_glob) =
         run_model_selection_at(&loaded.config, root, config_path, &run_plan)?;
-    // Gate on the models this apply will ACTUALLY execute (fresh compile +
-    // `--model` selection), not the plan's informational `models` list.
-    // Finding #1: a replication-only plan runs NO models, so it gates none.
-    //
-    // #2290: a snapshot, load or quality pipeline runs no models but may still
-    // write; its writes are named in `touched` and the compile is skipped.
-    let no_compiled_models = BTreeSet::new();
-    let (touched, empty_touched, modelless) = if let Some((touched, empty_touched)) =
-        modelless_gate_inputs(&loaded.config, &run_plan, &plan)
-    {
-        (touched, empty_touched, true)
-    } else {
-        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
-            (Vec::new(), EmptyTouched::NoOp)
-        } else {
-            match run_executable_models(&models_dir, models_glob.as_deref(), &run_plan) {
-                Some(models) => (models, EmptyTouched::NoOp),
-                // The compile failed, so the executed set is unknown: refuse.
-                None => (Vec::new(), EmptyTouched::Refuse),
-            }
-        };
-        (
-            touched_models_for_run(&plan, &executable),
-            empty_touched,
-            false,
-        )
-    };
-    // The write keys of a model-less pipeline are tables, not compiled models.
-    let subjects = if modelless {
-        GateSubjects::Resolved(&no_compiled_models)
-    } else {
-        GateSubjects::CompiledModels
-    };
     let principal = plan.enforcement_principal(runtime_principal);
-    // Finding 4-apply: pull the authoritative remote freeze/budget ledger before
-    // the gate reads it, so a cross-pod freeze is enforced (fail-closed). Skipped
-    // when the gate won't read the ledger (no policy / empty touched — finding 8).
-    sync_remote_ledger_before_gate(&loaded.config, state_path, &touched).await?;
-    // The durable freeze-marker LIST, hoisted beside the ledger sync — a
-    // marker-only freeze (its ledger row erased by a concurrent state upload)
-    // must still deny at this gate. Same guard, fail-closed on transport error.
-    let marker_freezes = marker_freezes_before_gate(&loaded.config, &touched).await?;
-    let gate = evaluate_apply_policy_with_policy_matching(
-        loaded.config.policy.as_ref(),
+    let groups = run_plan_gate_groups(
+        &loaded.config,
+        &plan,
+        &run_plan,
+        root,
+        config_path,
+        &models_dir,
+        models_glob.as_deref(),
+        target_dialects,
+    )?;
+    let RunPlanGate {
+        gate,
+        touched,
+        modelless,
+        groups,
+    } = evaluate_run_plan_gate(
+        &loaded.config,
+        groups,
         plan_id,
         principal,
         actor,
-        &touched,
-        empty_touched,
-        &models_dir,
-        models_glob.as_deref(),
         state_path,
-        &marker_freezes,
-        subjects,
-    );
+        target_dialects,
+    )
+    .await?;
     apply_policy_gate(root, plan_id, gate)?;
     verify_plan_models_before_execution(
         &plan,
@@ -642,13 +616,13 @@ async fn run_apply_run_plan(
 
     // Resolve the post-apply verification checks *before* the run plan is moved
     // into execution (the run plan owns the models_dir the resolver reads).
-    let verify_checks = required_verify_after(
+    let verify_checks = run_plan_verify_after(
         loaded.config.policy.as_ref(),
         principal,
-        &touched,
-        &models_dir,
-        models_glob.as_deref(),
+        &groups,
+        target_dialects,
     );
+    refuse_dag_verify_after(plan_id, &run_plan, &verify_checks)?;
 
     // Finding 3 (pre-run half): the plain rule decision the gate just recorded
     // must survive `run`'s start-download, which REPLACES the local ledger from
@@ -667,6 +641,7 @@ async fn run_apply_run_plan(
             &touched,
             &models_dir,
             models_glob.as_deref(),
+            target_dialects,
             state_path,
         )
         .await?;
@@ -689,7 +664,7 @@ async fn run_apply_run_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -701,7 +676,7 @@ async fn run_apply_run_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
@@ -800,6 +775,54 @@ fn validate_run_plan_execution_shape(plan_id: &str, run_plan: &RunPlan) -> Resul
             "plan '{plan_id}' sets both a resume flag and --dag; the DAG runner ignores \
              the resume flag and would rebuild every pipeline from scratch. Re-plan without \
              --dag to resume a replication run."
+        );
+    }
+    // Same shape for the flags the DAG runner does not apply (#3040). A plan
+    // written by an older binary can still carry them; refusing here is what
+    // stops apply from widening that plan to every pipeline.
+    let dropped = [
+        (
+            run_plan.filter.is_some(),
+            "--filter",
+            "the DAG runner ignores the filter and would materialize every source",
+        ),
+        (
+            run_plan.pipeline.is_some(),
+            "--pipeline",
+            "the DAG runner ignores the pipeline selector and would run every pipeline",
+        ),
+        (
+            run_plan.idempotency_key.is_some(),
+            "--idempotency-key",
+            "the DAG runner ignores the key, so a retry would not dedup",
+        ),
+        (
+            run_plan.governance_override.is_some(),
+            "--governance-override",
+            "the DAG runner ignores the override",
+        ),
+        (
+            run_plan.models_dir.is_some(),
+            "--models",
+            "the DAG runner reads each pipeline's own models directory, not the one the plan names",
+        ),
+        (
+            run_plan.env.is_some(),
+            "--env",
+            "a DAG sub-run reconciles no masks, so [mask.<env>] would not be applied",
+        ),
+        (
+            run_plan.run_all,
+            "--all",
+            "every DAG sub-run sets run_all to false, so the model leg would not run",
+        ),
+    ];
+    if run_plan.dag
+        && let Some((_, flag, why)) = dropped.iter().find(|(set, _, _)| *set)
+    {
+        bail!(
+            "plan '{plan_id}' sets both {flag} and --dag; {why}. To run the whole DAG, re-plan \
+             with --dag and without {flag}. To keep {flag}, re-plan without --dag."
         );
     }
     Ok(())
@@ -1086,6 +1109,343 @@ pub(crate) fn is_replication_only(
         && run_plan.model.is_none()
 }
 
+/// One evaluation of a run plan's policy gate: the subjects that share one
+/// model directory.
+struct GateGroup {
+    touched: BTreeMap<String, PolicyCapability>,
+    empty_touched: EmptyTouched,
+    /// `None`: the keys name tables that no compiled model describes.
+    models_dir: Option<PathBuf>,
+    models_glob: Option<String>,
+    /// The keys are tables, not compiled models.
+    tables: bool,
+    /// Pipelines whose write set cannot be named. Any entry refuses the apply.
+    unknown_writers: BTreeSet<String>,
+    /// Names a `--dag` graph provides outside `models_dir`; empty otherwise.
+    external_dependencies: BTreeSet<String>,
+}
+
+/// The gate verdict of a run plan and what it was taken over.
+struct RunPlanGate {
+    gate: PolicyGate,
+    /// Every subject of every group, for the ledger sync and `verify_after`.
+    touched: BTreeMap<String, PolicyCapability>,
+    /// Every key is a table no compiled model describes.
+    modelless: bool,
+    groups: Vec<GateGroup>,
+}
+
+/// The subjects a `rocky apply` of a run plan is gated on.
+///
+/// A `--dag` plan under a `[policy]` block gets one group per transformation
+/// pipeline, each evaluated against that pipeline's own models, and one group
+/// for the seeds and the snapshot, load and quality writes, named as
+/// [`super::run_policy_gate::dag_writes`] names them for `rocky run --dag`.
+/// Every other plan gets one group.
+#[allow(clippy::too_many_arguments)]
+fn run_plan_gate_groups(
+    cfg: &rocky_core::config::RockyConfig,
+    plan: &PersistedPlan,
+    run_plan: &RunPlan,
+    root: &Path,
+    config_path: &Path,
+    models_dir: &Path,
+    models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Result<Vec<GateGroup>> {
+    if run_plan.dag && cfg.policy.is_some() {
+        return dag_gate_groups(cfg, plan, run_plan, root, config_path);
+    }
+    // #2290: a snapshot, load or quality pipeline runs no models but may still
+    // write; its writes are named in `touched` and the compile is skipped.
+    if let Some((touched, empty_touched)) = modelless_gate_inputs(cfg, run_plan, plan) {
+        return Ok(vec![GateGroup {
+            touched,
+            empty_touched,
+            models_dir: Some(models_dir.to_path_buf()),
+            models_glob: models_glob.map(str::to_string),
+            tables: true,
+            unknown_writers: BTreeSet::new(),
+            external_dependencies: BTreeSet::new(),
+        }]);
+    }
+    // Gate on the models this apply will ACTUALLY execute (fresh compile +
+    // `--model` selection), not the plan's informational `models` list.
+    // Finding #1: a replication-only plan runs NO models, so it gates none.
+    let (executable, empty_touched) =
+        if is_replication_only(cfg, run_plan) || dag_runs_no_models(cfg, run_plan) {
+            (Vec::new(), EmptyTouched::NoOp)
+        } else {
+            match run_executable_models(models_dir, models_glob, run_plan, target_dialects) {
+                Some(models) => (models, EmptyTouched::NoOp),
+                // The compile failed, so the executed set is unknown: refuse.
+                None => (Vec::new(), EmptyTouched::Refuse),
+            }
+        };
+    Ok(vec![GateGroup {
+        touched: touched_models_for_run(plan, &executable),
+        empty_touched,
+        models_dir: Some(models_dir.to_path_buf()),
+        models_glob: models_glob.map(str::to_string),
+        tables: false,
+        unknown_writers: BTreeSet::new(),
+        external_dependencies: BTreeSet::new(),
+    }])
+}
+
+/// The groups of a `--dag` plan, read from the graph the apply executes.
+fn dag_gate_groups(
+    cfg: &rocky_core::config::RockyConfig,
+    plan: &PersistedPlan,
+    run_plan: &RunPlan,
+    root: &Path,
+    config_path: &Path,
+) -> Result<Vec<GateGroup>> {
+    // The apply runs the DAG with no `--var` values, so the graph is read the
+    // same way.
+    let nodes = super::run_dag_exec::dag_gate_nodes(
+        config_path,
+        cfg,
+        &rocky_core::run_vars::RunVars::new(),
+    )?;
+    let external_dependencies = super::run_dag_exec::dag_external_names(
+        nodes
+            .iter()
+            .map(|(kind, label, pipeline)| (*kind, label.as_str(), pipeline.as_deref())),
+    );
+    let mut writes = super::run_policy_gate::dag_writes(
+        cfg,
+        nodes
+            .iter()
+            .map(|(kind, label, pipeline)| (*kind, label.as_str(), pipeline.as_deref())),
+    );
+    let tables = writes.groups.remove(&None).unwrap_or_default();
+    let mut groups = Vec::new();
+    let mut named = BTreeSet::new();
+    for (pipeline, models) in writes.groups {
+        let mut selection = run_plan.clone();
+        selection.pipeline = pipeline;
+        let (models_dir, models_glob) = run_model_selection_at(cfg, root, config_path, &selection)?;
+        let models: Vec<String> = models.into_iter().collect();
+        named.extend(models.iter().cloned());
+        groups.push(GateGroup {
+            touched: touched_models_for_run(plan, &models),
+            empty_touched: EmptyTouched::NoOp,
+            models_dir: Some(models_dir),
+            models_glob,
+            tables: false,
+            unknown_writers: BTreeSet::new(),
+            external_dependencies: external_dependencies.clone(),
+        });
+    }
+    // A name a transformation group already holds is evaluated once, there,
+    // with that model's attributes. No model the DAG runs describes the names
+    // left, so no models directory is read for them: a file outside every
+    // pipeline's glob cannot refuse the apply.
+    let table_keys: BTreeMap<String, PolicyCapability> = tables
+        .into_iter()
+        .filter(|name| !named.contains(name))
+        .map(|name| (name, PolicyCapability::Apply))
+        .collect();
+    if !table_keys.is_empty() {
+        groups.push(GateGroup {
+            touched: table_keys,
+            empty_touched: EmptyTouched::NoOp,
+            models_dir: None,
+            models_glob: None,
+            tables: true,
+            unknown_writers: BTreeSet::new(),
+            external_dependencies: BTreeSet::new(),
+        });
+    }
+    // A write set nobody can name cannot be checked against any rule: refuse,
+    // even where other pipelines name theirs.
+    if !writes.unknown.is_empty() {
+        groups.push(GateGroup {
+            touched: BTreeMap::new(),
+            empty_touched: EmptyTouched::Refuse,
+            models_dir: None,
+            models_glob: None,
+            tables: true,
+            unknown_writers: writes.unknown,
+            external_dependencies: BTreeSet::new(),
+        });
+    }
+    // Nothing to write still meets the `[policy]` block as a no-op.
+    if groups.is_empty() {
+        groups.push(GateGroup {
+            touched: BTreeMap::new(),
+            empty_touched: EmptyTouched::NoOp,
+            models_dir: None,
+            models_glob: None,
+            tables: true,
+            unknown_writers: BTreeSet::new(),
+            external_dependencies: BTreeSet::new(),
+        });
+    }
+    Ok(groups)
+}
+
+/// Evaluate every group and keep the most restrictive verdict. All groups are
+/// evaluated before the caller enforces, so a `require_review` in one group
+/// does not hide a `deny` in another.
+async fn evaluate_run_plan_gate(
+    cfg: &rocky_core::config::RockyConfig,
+    groups: Vec<GateGroup>,
+    plan_id: &str,
+    principal: PolicyPrincipal,
+    actor: &PrincipalRef,
+    state_path: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Result<RunPlanGate> {
+    let mut touched = BTreeMap::new();
+    for group in &groups {
+        for (name, capability) in &group.touched {
+            touched.entry(name.clone()).or_insert(*capability);
+        }
+    }
+    let modelless = groups.iter().all(|group| group.tables);
+    // Finding 4-apply: pull the authoritative remote freeze/budget ledger before
+    // the gate reads it, so a cross-pod freeze is enforced (fail-closed). Skipped
+    // when the gate won't read the ledger (no policy / empty touched — finding 8).
+    sync_remote_ledger_before_gate(cfg, state_path, &touched).await?;
+    // The durable freeze-marker LIST, hoisted beside the ledger sync — a
+    // marker-only freeze (its ledger row erased by a concurrent state upload)
+    // must still deny at this gate. Same guard, fail-closed on transport error.
+    let marker_freezes = marker_freezes_before_gate(cfg, &touched).await?;
+    let no_compiled_models = BTreeSet::new();
+    let mut worst = None;
+    for group in &groups {
+        if let Some(gate) = unknown_writers_gate(&group.unknown_writers) {
+            if worst
+                .as_ref()
+                .is_none_or(|current| gate_rank(&gate) > gate_rank(current))
+            {
+                worst = Some(gate);
+            }
+            continue;
+        }
+        // The write keys of a model-less pipeline are tables, not compiled
+        // models.
+        let subjects = match (&group.models_dir, group.tables) {
+            (None, _) => GateSubjects::Unmodelled,
+            (Some(_), true) => GateSubjects::Resolved(&no_compiled_models),
+            (Some(_), false) => GateSubjects::DagModels(&group.external_dependencies),
+        };
+        let gate = evaluate_apply_policy_with_policy_matching(
+            cfg.policy.as_ref(),
+            plan_id,
+            principal,
+            actor,
+            &group.touched,
+            group.empty_touched,
+            // Unread for `Unmodelled` subjects.
+            group.models_dir.as_deref().unwrap_or(Path::new("")),
+            group.models_glob.as_deref(),
+            target_dialects,
+            state_path,
+            &marker_freezes,
+            subjects,
+        );
+        if worst
+            .as_ref()
+            .is_none_or(|current| gate_rank(&gate) > gate_rank(current))
+        {
+            worst = Some(gate);
+        }
+    }
+    Ok(RunPlanGate {
+        gate: worst.unwrap_or(PolicyGate::NotConfigured),
+        touched,
+        modelless,
+        groups,
+    })
+}
+
+/// The refusal for pipelines whose write set cannot be named, or `None` when
+/// there are none. It names the pipelines, so a person knows what to change.
+fn unknown_writers_gate(unknown_writers: &BTreeSet<String>) -> Option<PolicyGate> {
+    let first = unknown_writers.first()?;
+    let pipelines: Vec<String> = unknown_writers.iter().map(|p| format!("'{p}'")).collect();
+    Some(PolicyGate::Deny {
+        model: first.clone(),
+        rule_id: None,
+        reason: format!(
+            "fail-closed: the tables written by pipeline {} cannot be named from the config, so \
+             no [policy] rule could be checked against them. List them under the pipeline's \
+             `tables`, or turn its quarantine off",
+            pipelines.join(", ")
+        ),
+    })
+}
+
+/// [`required_verify_after`] over each gate group, with the model directory
+/// the gate matched that group's rules against.
+fn run_plan_verify_after(
+    policy: Option<&rocky_core::config::PolicyConfig>,
+    principal: PolicyPrincipal,
+    groups: &[GateGroup],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Vec<String> {
+    let checks: BTreeSet<String> = groups
+        .iter()
+        .flat_map(|group| {
+            required_verify_after(
+                policy,
+                principal,
+                &group.touched,
+                group.models_dir.as_deref(),
+                group.models_glob.as_deref(),
+                target_dialects,
+                &group.external_dependencies,
+            )
+        })
+        .collect();
+    checks.into_iter().collect()
+}
+
+/// A `--dag` apply records no run under the apply's id, so a `verify_after`
+/// check can only fail after the warehouse writes. Refuse before them.
+///
+/// The message does not advise a plan without `--dag`: `rocky plan` stores one
+/// for a replication pipeline only.
+fn refuse_dag_verify_after(plan_id: &str, run_plan: &RunPlan, checks: &[String]) -> Result<()> {
+    if run_plan.dag && !checks.is_empty() {
+        bail!(
+            "refusing to apply plan '{plan_id}': a [policy] rule requires `verify_after` checks \
+             ({}), and a `--dag` apply cannot run them. Nothing was written to the warehouse. \
+             Remove `verify_after` from the matching rule, then re-plan with `--dag`.",
+            render_placeholders(&checks.join(", "))
+        );
+    }
+    Ok(())
+}
+
+/// A `--dag` run plan in a config with no transformation pipeline executes
+/// no compiled model (#3058): the DAG loads models only from transformation
+/// pipelines, so a `models/` directory beside such a config is never run.
+///
+/// Read from the apply's fresh config, like [`is_replication_only`]. A config
+/// swapped to add a transformation pipeline after the plan makes this `false`,
+/// so the gate compiles and gates that pipeline's models as for any other
+/// `--dag` plan. Seeds and the snapshot, load and quality writes are not
+/// compiled models: [`dag_gate_groups`] names them for a person's `--dag`
+/// apply under a `[policy]` block. Replication targets are known only after
+/// discovery, so that gate does not name them. An agent's `--dag` apply is
+/// refused before the gate ([`refuse_governed_dag_apply`]), and a person's
+/// `rocky run --dag` of the same graph is not gated.
+pub(crate) fn dag_runs_no_models(
+    cfg: &rocky_core::config::RockyConfig,
+    run_plan: &RunPlan,
+) -> bool {
+    run_plan.dag
+        && run_plan.model.is_none()
+        && !cfg
+            .pipelines
+            .values()
+            .any(|p| p.as_transformation().is_some())
+}
+
 /// Fail-closed preflight (finding #2) for a MODEL-EXECUTING governed apply: it
 /// must carry the v2 reviewed source-schema snapshot (`Some`, even empty), run
 /// **before any warehouse mutation** (before replication discovery/DDL). A v1
@@ -1224,12 +1584,14 @@ async fn execute_run_plan(
 
     // `--dag` runs every pipeline as a unified DAG. The DAG runner is still
     // flag-light — it reads config + tooling defaults rather than walking the
-    // same flag matrix as `commands::run::run` — so a persisted `filter`, `env`,
-    // `idempotency_key`, `resume` / `resume_latest`, `pipeline`, `models_dir` or
-    // `governance_override`, plus the cache TTL, are all NOT replayed into its
-    // sub-runs: `run_with_dag` takes no such arguments, resolves each model set
-    // from the pipeline config, and `default_sub_runner` passes `None` for the
-    // rest. The future unification lands separately. Partition *selection* is
+    // same flag matrix as `commands::run::run`. A persisted `filter`,
+    // `idempotency_key`, `resume` / `resume_latest`, `pipeline`, `model`,
+    // `models_dir`, `governance_override` or `env`, plus the cache TTL, are
+    // not applied: `validate_run_plan_execution_shape` refuses the
+    // combinations that would silently widen the run (#3040), and
+    // `run_with_dag` resolves each model set from the pipeline config. A DAG
+    // sub-run reconciles no masks, so `env` has nothing to scope. Partition
+    // *selection* is
     // the carve-out, because dropping it
     // is not a missing convenience but a wrong answer: the time-interval runner
     // reads an empty selection as `--latest`, so a reviewed historical
@@ -1324,6 +1686,7 @@ async fn execute_run_plan(
             .unwrap_or_else(|| std::path::PathBuf::from("models"));
         let compiles_to_models =
             rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+                target_dialects: super::compile::target_dialects(Some(&loaded.config), config_path),
                 models_dir: mdir.clone(),
                 ..Default::default()
             })
@@ -1349,7 +1712,7 @@ async fn execute_run_plan(
     // For Phase 2, `run` emits its output directly and we emit the
     // ApplyOutput envelope *after* on a best-effort basis. A future phase
     // can capture run's output to embed it in `ApplyOutput.result`.
-    crate::commands::run::run(
+    Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: `run` executes the SAME snapshot the apply gate
         // verified — no internal re-load a timed swap could redirect (#1120).
@@ -1388,7 +1751,7 @@ async fn execute_run_plan(
         false,
         None, // #1460: not a replication plan
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply run plan '{plan_id}' failed"))
 
@@ -1571,6 +1934,10 @@ thread_local! {
 fn model_attributes(
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    // Names a `--dag` graph provides outside the models directory (seeds,
+    // load pipelines). Empty for every other caller.
+    external_dependencies: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, ModelAttributes>, String> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
@@ -1579,6 +1946,8 @@ fn model_attributes(
 
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
+        target_dialects: target_dialects.clone(),
+        external_dependencies: external_dependencies.clone(),
         ..Default::default()
     };
     let result = match models_glob {
@@ -1643,6 +2012,40 @@ fn model_attributes(
         );
     }
     Ok(out)
+}
+
+/// Recount each model's downstreams over the whole of `models_dir`, so a
+/// `max_downstreams` ceiling on a direct run also sees a reader that `glob`
+/// does not select (another pipeline sharing the directory). Only the counts
+/// change, and never downward. When the wider compile fails, or lacks a model,
+/// its count is unknown and a ceiling degrades that model's `allow`.
+fn widen_downstream_counts(
+    attrs: &mut BTreeMap<String, ModelAttributes>,
+    models_dir: &Path,
+    glob: &str,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
+) {
+    let wide = model_attributes(models_dir, None, target_dialects, external_dependencies)
+        .inspect_err(|reason| {
+            tracing::warn!(
+                glob,
+                "downstream counts are unknown, so a max_downstreams ceiling requires review: \
+                 {reason}"
+            );
+        })
+        .unwrap_or_default();
+    for (name, model) in attrs.iter_mut() {
+        let Some(found) = wide.get(name) else {
+            model.reachable_downstreams = None;
+            continue;
+        };
+        model.downstreams = model.downstreams.max(found.downstreams);
+        model.reachable_downstreams = model
+            .reachable_downstreams
+            .zip(found.reachable_downstreams)
+            .map(|(own, all)| own.max(all));
+    }
 }
 
 /// Resolve the `[state]` backend for a governed apply seam, returning the config
@@ -1904,19 +2307,42 @@ where
         ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
         + Send,
 {
-    rocky_core::state_sync::LedgerSeamSession::new(
+    commit_ledger_seam(
         &cfg.state,
-        state_path,
         cfg.cache.schemas.replicate,
+        state_path,
+        context_label,
+        attempt,
     )
-    .execute(attempt)
     .await
-    .with_context(|| {
-        format!(
-            "failed to commit {context_label} to the shared remote `[state]` ledger \
+}
+
+/// [`commit_remote_ledger_seam`] for a caller that holds only the `[state]`
+/// settings, not the whole config.
+async fn commit_ledger_seam<T, F>(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    context_label: &str,
+    attempt: F,
+) -> Result<T>
+where
+    T: Send,
+    F: for<'a> FnMut(
+            &'a StateStore,
+            Option<&'a rocky_core::object_store::Generation>,
+        ) -> rocky_core::state_sync::LedgerSeamAttempt<'a, T>
+        + Send,
+{
+    rocky_core::state_sync::LedgerSeamSession::new(state, state_path, replicate_schema_cache)
+        .execute(attempt)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to commit {context_label} to the shared remote `[state]` ledger \
              (fail-closed)"
-        )
-    })
+            )
+        })
 }
 
 /// Finding 3 (pre-run half), migrated to the ledger seam (#1242): make this
@@ -1946,6 +2372,7 @@ async fn commit_governed_rule_decision(
     touched: &BTreeMap<String, PolicyCapability>,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     state_path: &Path,
 ) -> Result<()> {
     let Some(cfg) = remote_ledger_config(Some(cfg)) else {
@@ -1960,6 +2387,7 @@ async fn commit_governed_rule_decision(
     let seam_touched = touched.clone();
     let seam_models_dir = models_dir.to_path_buf();
     let seam_models_glob = models_glob.map(str::to_string);
+    let seam_target_dialects = target_dialects.clone();
     let seam_actor = actor.clone();
     commit_remote_ledger_seam(
         cfg,
@@ -1972,6 +2400,7 @@ async fn commit_governed_rule_decision(
             let touched = seam_touched.clone();
             let models_dir = seam_models_dir.clone();
             let models_glob = seam_models_glob.clone();
+            let target_dialects = seam_target_dialects.clone();
             let actor = seam_actor.clone();
             Box::pin(async move {
                 let marker_freezes = marker_freezes_before_gate(&cfg, &touched)
@@ -1986,6 +2415,7 @@ async fn commit_governed_rule_decision(
                     EmptyTouched::NoOp,
                     &models_dir,
                     models_glob.as_deref(),
+                    &target_dialects,
                     GateLedger::Store(fresh_store),
                     &marker_freezes,
                     None,
@@ -2043,6 +2473,48 @@ pub async fn evaluate_apply_policy_durable(
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    state_path: &Path,
+    marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
+    prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
+    carry_drafts_for: Option<&[String]>,
+) -> Result<PolicyGate> {
+    evaluate_apply_policy_durable_over(
+        cfg,
+        plan_id,
+        principal,
+        actor,
+        touched,
+        empty_touched,
+        (models_dir, None),
+        RunKeys::Models,
+        &BTreeSet::new(),
+        target_dialects,
+        state_path,
+        marker_freezes,
+        prior_classifications,
+        carry_drafts_for,
+    )
+    .await
+}
+
+/// [`evaluate_apply_policy_durable`] with the attribute source named.
+///
+/// `attributes` is the models directory and file glob to read, and `keys` says
+/// what `touched` names. `external_dependencies` are the names a `--dag` graph
+/// provides outside that directory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_apply_policy_durable_over(
+    cfg: &rocky_core::config::RockyConfig,
+    plan_id: &str,
+    principal: PolicyPrincipal,
+    actor: &PrincipalRef,
+    touched: &BTreeMap<String, PolicyCapability>,
+    empty_touched: EmptyTouched,
+    (models_dir, models_glob): (&Path, Option<&str>),
+    keys: RunKeys,
+    external_dependencies: &BTreeSet<String>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     state_path: &Path,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
@@ -2057,11 +2529,12 @@ pub async fn evaluate_apply_policy_durable(
             touched,
             empty_touched,
             models_dir,
-            None,
+            models_glob,
+            target_dialects,
             GateLedger::Path(state_path),
             marker_freezes,
             prior_classifications,
-            GateSubjects::CompiledModels,
+            keys.subjects(external_dependencies),
         ));
     }
     // The attempt future must OWN everything it touches (the session's
@@ -2070,6 +2543,9 @@ pub async fn evaluate_apply_policy_durable(
     let seam_plan_id = plan_id.to_string();
     let seam_touched = touched.clone();
     let seam_models_dir = models_dir.to_path_buf();
+    let seam_models_glob = models_glob.map(str::to_string);
+    let seam_external = external_dependencies.clone();
+    let seam_target_dialects = target_dialects.clone();
     let seam_actor = actor.clone();
     let seam_prior = prior_classifications.cloned();
     // Read BEFORE the seam: its first download replaces the local file.
@@ -2093,6 +2569,9 @@ pub async fn evaluate_apply_policy_durable(
             let plan_id = seam_plan_id.clone();
             let touched = seam_touched.clone();
             let models_dir = seam_models_dir.clone();
+            let models_glob = seam_models_glob.clone();
+            let external = seam_external.clone();
+            let target_dialects = seam_target_dialects.clone();
             let actor = seam_actor.clone();
             let prior = seam_prior.clone();
             let carried = seam_carried.clone();
@@ -2108,11 +2587,12 @@ pub async fn evaluate_apply_policy_durable(
                     &touched,
                     empty_touched,
                     &models_dir,
-                    None,
+                    models_glob.as_deref(),
+                    &target_dialects,
                     GateLedger::Store(fresh_store),
                     &marker_freezes,
                     prior.as_ref(),
-                    GateSubjects::CompiledModels,
+                    keys.subjects(&external),
                 );
                 // After the verdict, never before: a worker row is published
                 // but cannot feed the decision it rides on.
@@ -2169,6 +2649,24 @@ pub(crate) async fn publish_gate_rows(
     let Some(cfg) = remote_ledger_config(Some(cfg)) else {
         return;
     };
+    publish_rows(
+        &cfg.state,
+        cfg.cache.schemas.replicate,
+        state_path,
+        rows,
+        suppressed,
+    )
+    .await;
+}
+
+/// The body of [`publish_gate_rows`], for a remote `[state]` backend.
+async fn publish_rows(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+    suppressed: Option<&str>,
+) {
     let Some(plan_id) = rows.first().map(|r| r.plan_id.clone()) else {
         return;
     };
@@ -2179,14 +2677,15 @@ pub(crate) async fn publish_gate_rows(
             plan_id,
             rows = count,
             reason,
-            "policy decision rows of a run that exited early were not published to the remote state: this \
+            "policy decision rows of a run that exited without uploading them were not published to the remote state: this \
              run's state upload is suppressed. The next state download drops them"
         );
         return;
     }
     let seam_rows = rows.clone();
-    let result = commit_remote_ledger_seam(
-        cfg,
+    let result = commit_ledger_seam(
+        state,
+        replicate_schema_cache,
         state_path,
         "the run's policy decision",
         move |fresh_store, _fresh_base| {
@@ -2205,7 +2704,7 @@ pub(crate) async fn publish_gate_rows(
         plan_id,
         rows = count,
         error = %format!("{e:#}"),
-        "policy decision rows of a run that exited early were not published to the remote state. The next \
+        "policy decision rows of a run that exited without uploading them were not published to the remote state. The next \
          state download drops them"
     );
     // A failed seam leaves the remote copy in the local file, without these
@@ -2221,6 +2720,58 @@ pub(crate) async fn publish_gate_rows(
             error = %format!("{restore:#}"),
             "could not write the run's policy decision rows back to the local state file"
         );
+    }
+}
+
+/// [`publish_gate_rows`] for a run that carries on: one whose terminal upload
+/// failed and was swallowed by `on_upload_failure = "skip"` (#2942).
+///
+/// The seam replaces the file it works on with the remote copy. Here it works
+/// on a scratch file, so the run's local state stays as the run left it.
+pub(crate) async fn publish_gate_rows_from_scratch(
+    cfg: &rocky_core::config::RockyConfig,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if remote_ledger_config(Some(cfg)).is_none() {
+        return;
+    }
+    publish_rows_from_scratch(&cfg.state, cfg.cache.schemas.replicate, state_path, rows).await;
+}
+
+/// The body of [`publish_gate_rows_from_scratch`], for a remote `[state]`
+/// backend. A `--watch` dropped-session settle calls it too (#2976).
+pub(crate) async fn publish_rows_from_scratch(
+    state: &rocky_core::config::StateConfig,
+    replicate_schema_cache: bool,
+    state_path: &Path,
+    rows: Vec<PolicyDecisionRecord>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    // The remote key comes from the file name and from whether the parent is
+    // the namespace directory, so the scratch path keeps both.
+    let scratch = tempfile::tempdir().and_then(|dir| {
+        let namespace_dir = rocky_core::state::STATE_NAMESPACE_DIR;
+        let mut parent = dir.path().to_path_buf();
+        if state_path.parent().and_then(Path::file_name) == Some(namespace_dir.as_ref()) {
+            parent.push(namespace_dir);
+            std::fs::create_dir(&parent)?;
+        }
+        let name = state_path.file_name().unwrap_or("state.redb".as_ref());
+        let path = parent.join(name);
+        Ok((dir, path))
+    });
+    match scratch {
+        Ok((_dir, path)) => publish_rows(state, replicate_schema_cache, &path, rows, None).await,
+        Err(e) => tracing::error!(
+            target: "rocky::policy",
+            rows = rows.len(),
+            error = %e,
+            "policy decision rows were not published to the remote state: no scratch \
+             directory. The next state download drops them"
+        ),
     }
 }
 
@@ -2535,6 +3086,7 @@ pub fn evaluate_apply_policy(
         Ok(policy) => policy,
         Err(reason) => return PolicyGate::Unloadable { reason },
     };
+    let target_dialects = &super::compile::target_dialects_at(config_path);
     evaluate_apply_policy_with_policy(
         policy.as_ref(),
         plan_id,
@@ -2543,6 +3095,7 @@ pub fn evaluate_apply_policy(
         touched,
         empty_touched,
         models_dir,
+        target_dialects,
         state_path,
         marker_freezes,
     )
@@ -2570,6 +3123,7 @@ pub fn evaluate_apply_policy_with_policy(
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     state_path: &Path,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
 ) -> PolicyGate {
@@ -2582,6 +3136,7 @@ pub fn evaluate_apply_policy_with_policy(
         empty_touched,
         models_dir,
         None,
+        target_dialects,
         state_path,
         marker_freezes,
         GateSubjects::CompiledModels,
@@ -2598,6 +3153,7 @@ pub(crate) fn evaluate_apply_policy_with_policy_matching(
     empty_touched: EmptyTouched,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     state_path: &Path,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     subjects: GateSubjects<'_>,
@@ -2611,6 +3167,7 @@ pub(crate) fn evaluate_apply_policy_with_policy_matching(
         empty_touched,
         models_dir,
         models_glob,
+        target_dialects,
         GateLedger::Path(state_path),
         marker_freezes,
         None,
@@ -2679,6 +3236,7 @@ pub fn evaluate_apply_policy_with_extra_classifications(
         Ok(policy) => policy,
         Err(reason) => return PolicyGate::Unloadable { reason },
     };
+    let target_dialects = &super::compile::target_dialects_at(config_path);
     evaluate_apply_policy_with_policy_matching_dual(
         policy.as_ref(),
         plan_id,
@@ -2688,6 +3246,7 @@ pub fn evaluate_apply_policy_with_extra_classifications(
         empty_touched,
         models_dir,
         None,
+        target_dialects,
         GateLedger::Path(state_path),
         marker_freezes,
         Some(prior_classifications),
@@ -2733,16 +3292,52 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     empty_touched: EmptyTouched,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     ledger: GateLedger<'_>,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     prior_classifications: Option<&BTreeMap<String, Vec<String>>>,
     subjects: GateSubjects<'_>,
 ) -> PolicyGate {
-    let (policy, attrs_map) =
-        match resolve_policy_and_attrs(policy, touched, empty_touched, models_dir, models_glob) {
-            Ok(pair) => pair,
-            Err(gate) => return gate,
-        };
+    // Tables of a `--dag` run: a directory that does not compile refuses only
+    // when an attribute could decide, which needs the freezes read below.
+    let table_lookup = match subjects {
+        GateSubjects::DagTables {
+            external,
+            must_compile: false,
+        } => Some(external),
+        _ => None,
+    };
+    let (policy, mut attrs_map) = match resolve_policy_and_attrs(
+        policy,
+        touched,
+        empty_touched,
+        if table_lookup.is_some() {
+            None
+        } else {
+            subjects.attribute_dir(models_dir)
+        },
+        models_glob,
+        target_dialects,
+        subjects.external_dependencies(),
+    ) {
+        Ok(pair) => pair,
+        Err(gate) => return gate,
+    };
+    let mut attributes_unknown = None;
+    if let Some(external) = table_lookup {
+        match model_attributes(models_dir, models_glob, target_dialects, external) {
+            Ok(attrs) => attrs_map = attrs,
+            Err(reason) => attributes_unknown = Some(reason),
+        }
+    }
+    if let (GateSubjects::RunModels(external), Some(glob)) = (subjects, models_glob)
+        && policy
+            .rules
+            .iter()
+            .any(|rule| rule.scope.max_downstreams.is_some())
+    {
+        widen_downstream_counts(&mut attrs_map, models_dir, glob, target_dialects, external);
+    }
 
     // The pre-image attribute set: the post-image attributes with each listed
     // model's classifications replaced by the set its prior sidecar carried.
@@ -2809,6 +3404,35 @@ fn evaluate_apply_policy_with_policy_matching_dual(
 
     let snapshot_unreadable = prior_snapshot.is_none();
     let prior_decisions: Vec<PolicyDecisionRecord> = prior_snapshot.unwrap_or_default();
+
+    // Fail closed: one of these tables may be named like a model whose
+    // attributes a deny or a freeze is scoped by, and nothing can say.
+    if let Some(reason) = attributes_unknown {
+        let undecidable = touched.iter().find(|(name, capability)| {
+            policy::needs_model_attributes(
+                &policy,
+                principal,
+                **capability,
+                name,
+                &prior_decisions,
+                marker_freezes,
+            )
+        });
+        if let Some((name, _)) = undecidable {
+            return PolicyGate::Deny {
+                model: name.clone(),
+                rule_id: None,
+                reason: format!(
+                    "fail-closed: a rule or freeze is scoped by model attributes, and {reason}"
+                ),
+            };
+        }
+        warn!(
+            target: "rocky::policy",
+            %reason,
+            "no rule or freeze reads model attributes, so the tables are gated by name only"
+        );
+    }
 
     // Dual evaluation (FF-WP1 fix round 2, item 1): probe BOTH candidate
     // attribute sets purely (no rows written) and let the more restrictive
@@ -3121,6 +3745,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
     empty_touched: EmptyTouched,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
     ledger: &StateStore,
     marker_freezes: &[rocky_core::freeze_marker::ActiveMarkerFreeze],
     subjects: GateSubjects<'_>,
@@ -3129,11 +3754,18 @@ pub(crate) fn evaluate_apply_policy_with_store(
     // Finding 1: takes the SAME `[policy]` snapshot `run` already holds (its L1212
     // `rocky_cfg`), not a reload — the in-run replication gate must evaluate the
     // config `run` executed against, not one a mid-run `rocky.toml` swap points at.
-    let (policy, attrs_map) =
-        match resolve_policy_and_attrs(policy, touched, empty_touched, models_dir, models_glob) {
-            Ok(pair) => pair,
-            Err(gate) => return gate,
-        };
+    let (policy, attrs_map) = match resolve_policy_and_attrs(
+        policy,
+        touched,
+        empty_touched,
+        subjects.attribute_dir(models_dir),
+        models_glob,
+        target_dialects,
+        subjects.external_dependencies(),
+    ) {
+        Ok(pair) => pair,
+        Err(gate) => return gate,
+    };
 
     // Snapshot + record through the held handle. A genuine list error (real
     // corruption, not an in-process collision) still fails closed for agents.
@@ -3176,8 +3808,12 @@ pub(crate) fn resolve_policy_and_attrs(
     policy: Option<&rocky_core::config::PolicyConfig>,
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
-    models_dir: &Path,
+    // `None`: the keys name no compiled model, so no attributes are loaded.
+    models_dir: Option<&Path>,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    // See [`model_attributes`].
+    external_dependencies: &BTreeSet<String>,
 ) -> std::result::Result<
     (
         rocky_core::config::PolicyConfig,
@@ -3206,7 +3842,15 @@ pub(crate) fn resolve_policy_and_attrs(
             },
         });
     }
-    let attrs = match model_attributes(models_dir, models_glob) {
+    let Some(models_dir) = models_dir else {
+        return Ok((policy.clone(), BTreeMap::new()));
+    };
+    let attrs = match model_attributes(
+        models_dir,
+        models_glob,
+        target_dialects,
+        external_dependencies,
+    ) {
         Ok(attrs) => attrs,
         // Fail CLOSED: a gate that cannot establish model attributes refuses,
         // it does not evaluate attribute-scoped rules against defaults.
@@ -3233,8 +3877,32 @@ pub(crate) enum GateSubjects<'a> {
     /// Every key is a model of the compiled project (run/apply, backfill, gc,
     /// restore, the MCP propose gate).
     CompiledModels,
+    /// Like `CompiledModels`, for a `--dag` graph: the models directory is
+    /// compiled with these names, which the graph provides outside it.
+    DagModels(&'a BTreeSet<String>),
+    /// Like `DagModels`, for the gate of a direct `rocky run`: a model's
+    /// downstream counts cover its whole models directory, not only the files
+    /// the glob selects (see [`widen_downstream_counts`]).
+    RunModels(&'a BTreeSet<String>),
+    /// Keys are tables a `rocky run --dag` graph writes outside its
+    /// transformation models (seeds, snapshot, load and quality writes). A
+    /// table named like a model in the config's models directory takes that
+    /// model's attributes. The graph does not run those files, so one that
+    /// does not compile refuses only when a rule or freeze reads attributes,
+    /// or always with `must_compile`.
+    DagTables {
+        external: &'a BTreeSet<String>,
+        must_compile: bool,
+    },
     /// Keys are replication target table names, gated under bare `apply`.
-    ReplicationTargets,
+    /// The set holds the names a `--dag` graph provides outside the models
+    /// directory, so the attribute compile matches the gate's up-front one
+    /// (empty outside `--dag`).
+    ReplicationTargets(&'a BTreeSet<String>),
+    /// Keys are tables a `--dag` apply writes outside any compiled model, and
+    /// no model directory describes them: attributes are not loaded, so a
+    /// models directory the DAG never reads cannot refuse the apply.
+    Unmodelled,
     /// Only the keys in this set were resolved to compiled models; any other
     /// key is a target string the caller kept verbatim because it could not
     /// be mapped (promote: an FQN the current project no longer targets;
@@ -3243,6 +3911,51 @@ pub(crate) enum GateSubjects<'a> {
     /// the attribute map would then hold it, so membership there is not
     /// enough (#1815, review rounds four and five).
     Resolved(&'a BTreeSet<String>),
+}
+
+/// What a direct run's gate keys name: [`GateSubjects`] without the borrowed
+/// names, so the remote-ledger seam can own it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunKeys {
+    /// See [`GateSubjects::RunModels`].
+    Models,
+    /// See [`GateSubjects::DagTables`].
+    DagTables { must_compile: bool },
+}
+
+impl RunKeys {
+    fn subjects(self, external: &BTreeSet<String>) -> GateSubjects<'_> {
+        match self {
+            RunKeys::Models => GateSubjects::RunModels(external),
+            RunKeys::DagTables { must_compile } => GateSubjects::DagTables {
+                external,
+                must_compile,
+            },
+        }
+    }
+}
+
+impl<'a> GateSubjects<'a> {
+    /// The names the models compile treats as provided from outside.
+    fn external_dependencies(self) -> &'a BTreeSet<String> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        match self {
+            GateSubjects::DagModels(names)
+            | GateSubjects::RunModels(names)
+            | GateSubjects::ReplicationTargets(names)
+            | GateSubjects::DagTables {
+                external: names, ..
+            } => names,
+            GateSubjects::CompiledModels | GateSubjects::Unmodelled | GateSubjects::Resolved(_) => {
+                &NONE
+            }
+        }
+    }
+
+    /// The directory to load model attributes from, if the subjects have any.
+    fn attribute_dir(self, models_dir: &Path) -> Option<&Path> {
+        (!matches!(self, GateSubjects::Unmodelled)).then_some(models_dir)
+    }
 }
 
 /// The per-model evaluation loop shared by [`evaluate_apply_policy`] and
@@ -3284,8 +3997,12 @@ pub(crate) fn evaluate_apply_policy_core(
         // in the attribute map is not enough: a target named like a model
         // is in it too, which is why the caller says what its keys are.
         let compiled_model = match subjects {
-            GateSubjects::CompiledModels => attrs_map.contains_key(model),
-            GateSubjects::ReplicationTargets => false,
+            GateSubjects::CompiledModels
+            | GateSubjects::DagModels(_)
+            | GateSubjects::RunModels(_) => attrs_map.contains_key(model),
+            GateSubjects::ReplicationTargets(_)
+            | GateSubjects::DagTables { .. }
+            | GateSubjects::Unmodelled => false,
             GateSubjects::Resolved(resolved) => {
                 resolved.contains(model) && attrs_map.contains_key(model)
             }
@@ -3554,10 +4271,12 @@ pub(crate) fn run_executable_models(
     models_dir: &Path,
     models_glob: Option<&str>,
     run_plan: &RunPlan,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Option<Vec<String>> {
     use rocky_compiler::compile::{self, CompilerConfig};
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let result = match models_glob {
@@ -3608,6 +4327,7 @@ fn touched_models_for_promote(
     promote: &PromotePlan,
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> (BTreeMap<String, PolicyCapability>, BTreeSet<String>) {
     // The full executable target set: every SQL target plus every target a
     // finding named (a finding target may, in principle, not appear in
@@ -3622,7 +4342,7 @@ fn touched_models_for_promote(
     if target_fqns.is_empty() {
         return (BTreeMap::new(), BTreeSet::new());
     }
-    let target_to_name = compile_target_to_name(models_dir, models_glob);
+    let target_to_name = compile_target_to_name(models_dir, models_glob, target_dialects);
     // The keys this function RESOLVED to a model, as distinct from the FQNs
     // it kept verbatim. A verbatim FQN can spell a dotted model's name, and
     // the gate must not record it as that model's key (#1815, round four).
@@ -4281,6 +5001,7 @@ impl GovernedRunContext<'_> {
         // No compiled model dir for replication targets — evaluate against
         // bare-named attributes (a nonexistent dir yields an empty attr map, so
         // every target matches by name / the default posture).
+        let target_dialects = &super::compile::target_dialects(Some(cfg), self.config_path);
         let models_dir = resolve_confined_config_models_dir(self.config_path, Some(cfg))?;
         let models_glob = resolve_config_models_glob(self.config_path, Some(cfg));
         let mut recorded = Vec::new();
@@ -4294,9 +5015,11 @@ impl GovernedRunContext<'_> {
             EmptyTouched::Refuse,
             &models_dir,
             models_glob.as_deref(),
+            target_dialects,
             ledger,
             marker_freezes,
-            GateSubjects::ReplicationTargets,
+            // A governed `--dag` apply is refused, so no graph names apply here.
+            GateSubjects::ReplicationTargets(&BTreeSet::new()),
             &mut recorded,
         );
         // Every verdict hands its rows back (#2833): an allowed run that fails
@@ -4316,8 +5039,10 @@ impl GovernedRunContext<'_> {
             cfg.policy.as_ref(),
             self.principal,
             &touched,
-            &models_dir,
+            Some(&models_dir),
             models_glob.as_deref(),
+            target_dialects,
+            &Default::default(),
         );
         self.replication_verify_after
             .lock()
@@ -4381,10 +5106,12 @@ pub(crate) fn gate_promote_plan(
     );
     let promote_models_dir = resolve_confined_config_models_dir(config_path, Some(&loaded.config))?;
     let promote_models_glob = resolve_config_models_glob(config_path, Some(&loaded.config));
+    let target_dialects = &super::compile::target_dialects(Some(&loaded.config), config_path);
     let (touched, resolved) = touched_models_for_promote(
         promote_plan,
         &promote_models_dir,
         promote_models_glob.as_deref(),
+        target_dialects,
     );
     // Finding 4-apply: pull the authoritative remote freeze/budget ledger before
     // the gate reads it, so a cross-pod freeze is enforced. Placed inside the
@@ -4404,6 +5131,7 @@ pub(crate) fn gate_promote_plan(
         EmptyTouched::NoOp,
         &promote_models_dir,
         promote_models_glob.as_deref(),
+        target_dialects,
         state_path,
         &marker_freezes,
         GateSubjects::Resolved(&resolved),
@@ -4478,10 +5206,12 @@ pub(crate) fn resolve_confined_config_models_dir(
 fn compile_target_to_name(
     models_dir: &Path,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> BTreeMap<String, String> {
     use rocky_compiler::compile::{self, CompilerConfig};
     let config = CompilerConfig {
         models_dir: models_dir.to_path_buf(),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
     let result = match models_glob {
@@ -4791,6 +5521,7 @@ pub(crate) async fn gate_maintenance_apply(
     targets: &TouchedTargets,
 ) -> Result<()> {
     let touched = &targets.touched;
+    let target_dialects = &super::compile::target_dialects(Some(config), config_path);
     let models_dir = resolve_confined_config_models_dir(config_path, Some(config))?;
     let models_glob = resolve_config_models_glob(config_path, Some(config));
     // Pull the authoritative remote freeze/budget ledger before the gate reads
@@ -4809,6 +5540,7 @@ pub(crate) async fn gate_maintenance_apply(
         EmptyTouched::NoOp,
         &models_dir,
         models_glob.as_deref(),
+        target_dialects,
         state_path,
         &marker_freezes,
         // The resolver says which subjects are models; a verbatim table is
@@ -4875,8 +5607,12 @@ fn required_verify_after(
     policy: Option<&rocky_core::config::PolicyConfig>,
     principal: PolicyPrincipal,
     touched: &BTreeMap<String, PolicyCapability>,
-    models_dir: &Path,
+    // `None` when the keys are tables that no compiled model describes: the
+    // attribute map is empty and the models directory is not read.
+    models_dir: Option<&Path>,
     models_glob: Option<&str>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
 ) -> Vec<String> {
     // Finding 1: takes the SAME `[policy]` snapshot the gate used, rather than
     // reloading `rocky.toml` — a swap between the gate and this resolution could
@@ -4884,7 +5620,11 @@ fn required_verify_after(
     let Some(policy) = policy else {
         return Vec::new();
     };
-    let attrs_map = match model_attributes(models_dir, models_glob) {
+    let attrs = match models_dir {
+        Some(dir) => model_attributes(dir, models_glob, target_dialects, external_dependencies),
+        None => Ok(BTreeMap::new()),
+    };
+    let attrs_map = match attrs {
         Ok(attrs) => attrs,
         // Fail SAFE for verification selection: if attributes cannot be
         // established, verify every touched model rather than silently
@@ -5173,62 +5913,35 @@ async fn run_apply_ai_authored_plan(
     // #2239: before the ledger sync, the policy gate, or any decision row.
     refuse_governed_dag_apply(&plan, plan_id, &run_plan, runtime_principal)?;
     verify_reviewed_dag_scope(&plan, plan_id, &loaded.config, config_path, &run_plan)?;
+    let target_dialects = &super::compile::target_dialects(Some(&loaded.config), config_path);
     let (models_dir, models_glob) =
         run_model_selection_at(&loaded.config, root, config_path, &run_plan)?;
-    // Gate on the models this apply will ACTUALLY execute (fresh compile +
-    // `--model` selection), not the plan's informational `models` list.
-    // Finding #1: a replication-only plan runs NO models, so it gates none.
-    //
-    // #2290: a snapshot, load or quality pipeline runs no models but may still
-    // write; its writes are named in `touched` and the compile is skipped.
-    let no_compiled_models = BTreeSet::new();
-    let (touched, empty_touched, modelless) = if let Some((touched, empty_touched)) =
-        modelless_gate_inputs(&loaded.config, &run_plan, &plan)
-    {
-        (touched, empty_touched, true)
-    } else {
-        let (executable, empty_touched) = if is_replication_only(&loaded.config, &run_plan) {
-            (Vec::new(), EmptyTouched::NoOp)
-        } else {
-            match run_executable_models(&models_dir, models_glob.as_deref(), &run_plan) {
-                Some(models) => (models, EmptyTouched::NoOp),
-                // The compile failed, so the executed set is unknown: refuse.
-                None => (Vec::new(), EmptyTouched::Refuse),
-            }
-        };
-        (
-            touched_models_for_run(&plan, &executable),
-            empty_touched,
-            false,
-        )
-    };
-    // The write keys of a model-less pipeline are tables, not compiled models.
-    let subjects = if modelless {
-        GateSubjects::Resolved(&no_compiled_models)
-    } else {
-        GateSubjects::CompiledModels
-    };
     let principal = plan.enforcement_principal(runtime_principal);
-    // Finding 4-apply: pull the authoritative remote freeze/budget ledger before
-    // the gate reads it, so a cross-pod freeze is enforced (fail-closed). Skipped
-    // when the gate won't read the ledger (no policy / empty touched — finding 8).
-    sync_remote_ledger_before_gate(&loaded.config, state_path, &touched).await?;
-    // Durable freeze-marker LIST, hoisted beside the ledger sync (same guard,
-    // fail-closed) — see the twin note in `run_apply_run_plan`.
-    let marker_freezes = marker_freezes_before_gate(&loaded.config, &touched).await?;
-    let gate = evaluate_apply_policy_with_policy_matching(
-        loaded.config.policy.as_ref(),
+    let groups = run_plan_gate_groups(
+        &loaded.config,
+        &plan,
+        &run_plan,
+        root,
+        config_path,
+        &models_dir,
+        models_glob.as_deref(),
+        target_dialects,
+    )?;
+    let RunPlanGate {
+        gate,
+        touched,
+        modelless,
+        groups,
+    } = evaluate_run_plan_gate(
+        &loaded.config,
+        groups,
         plan_id,
         principal,
         actor,
-        &touched,
-        empty_touched,
-        &models_dir,
-        models_glob.as_deref(),
         state_path,
-        &marker_freezes,
-        subjects,
-    );
+        target_dialects,
+    )
+    .await?;
     // #1459: human review is a FLOOR for an AI-authored plan, not a
     // policy-dependent extra. This used to run only under
     // `PolicyGate::NotConfigured`; every other gate went straight to
@@ -5283,13 +5996,13 @@ async fn run_apply_ai_authored_plan(
     )?;
 
     // Resolve the post-apply verification checks before the run plan is moved.
-    let verify_checks = required_verify_after(
+    let verify_checks = run_plan_verify_after(
         loaded.config.policy.as_ref(),
         principal,
-        &touched,
-        &models_dir,
-        models_glob.as_deref(),
+        &groups,
+        target_dialects,
     );
+    refuse_dag_verify_after(plan_id, &run_plan, &verify_checks)?;
 
     // Finding 3 (pre-run half): make the plain rule decision durable on remote
     // before `run`'s start-download replaces the local ledger — see the twin in
@@ -5304,6 +6017,7 @@ async fn run_apply_ai_authored_plan(
             &touched,
             &models_dir,
             models_glob.as_deref(),
+            target_dialects,
             state_path,
         )
         .await?;
@@ -5322,7 +6036,7 @@ async fn run_apply_ai_authored_plan(
         !run_plan.models.is_empty(),
     );
     let run_models_dir = run_models_dir(root, &run_plan, &models_dir, models_glob.as_deref());
-    let termination = execute_run_plan(
+    let termination = Box::pin(execute_run_plan(
         config_path,
         std::sync::Arc::clone(&loaded),
         plan_id,
@@ -5334,7 +6048,7 @@ async fn run_apply_ai_authored_plan(
         governed.as_ref(),
         actor,
         tests,
-    )
+    ))
     .await;
     let termination = match termination {
         Err(e) if is_lost_run_record(&e) => {
@@ -5427,8 +6141,8 @@ fn reviewed_dag_plan(plan: &PersistedPlan, run_plan: &RunPlan) -> bool {
 /// Called after the policy and review gates, so their refusals keep their
 /// precedence, and before any warehouse statement. Skipped where nothing
 /// would be re-checked twice or nothing compiled runs: a reviewed `--dag`
-/// plan ([`verify_reviewed_dag_scope`] already ran), a model-less pipeline
-/// (snapshot, load, quality) and a replication-only plan.
+/// plan ([`verify_reviewed_dag_scope`] already ran), and, without `--dag`, a
+/// model-less pipeline (snapshot, load, quality) and a replication-only plan.
 #[allow(clippy::too_many_arguments)]
 fn verify_plan_models_before_execution(
     plan: &PersistedPlan,
@@ -5440,7 +6154,11 @@ fn verify_plan_models_before_execution(
     modelless: bool,
     principal: PolicyPrincipal,
 ) -> Result<()> {
-    if reviewed_dag_plan(plan, run_plan) || modelless || is_replication_only(config, run_plan) {
+    // A `--dag` plan also binds the project's seeds, which its apply loads
+    // even where no compiled model runs, so neither carve-out covers it.
+    if reviewed_dag_plan(plan, run_plan)
+        || (!run_plan.dag && (modelless || is_replication_only(config, run_plan)))
+    {
         return Ok(());
     }
     super::approval_scope::verify_plan_models_for_apply(
@@ -5651,6 +6369,8 @@ async fn run_apply_backfill_plan(
     // (no upload), matching the old shape where the upload-after only ran
     // once execution had been reached.
     #[allow(clippy::type_complexity)]
+    let target_dialects =
+        &super::compile::target_dialects(cfg.as_ref().map(|l| &l.config), config_path);
     let prep: Result<(
         BTreeSet<String>,
         crate::commands::run::PartitionRunOptions,
@@ -5665,6 +6385,7 @@ async fn run_apply_backfill_plan(
             &touched,
             EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
         );
@@ -6175,7 +6896,7 @@ async fn run_apply_replication_plan(
 
     let replication_shadow_config = replication_shadow_config(&replication_plan, state_path)?;
 
-    let termination = crate::commands::run::run(
+    let termination = Box::pin(crate::commands::run::run(
         config_path,
         // Execute-from-owned: the SAME snapshot the drift check read (#1120).
         std::sync::Arc::clone(&loaded),
@@ -6218,7 +6939,7 @@ async fn run_apply_replication_plan(
         false,
         Some((plan_id, replication_plan.source_state_snapshot.as_slice())), // #1460
         actor,
-    )
+    ))
     .await
     .with_context(|| format!("rocky apply replication plan '{plan_id}' failed"));
     let termination = match termination {
@@ -7017,6 +7738,7 @@ mod tests {
         )?;
         let config = rocky_core::config::load_rocky_config(&config_path)?;
         let plan = PersistedPlan {
+            author: None,
             plan_id: "maintenance-plan".to_string(),
             kind: PlanKind::Compact,
             created_at: chrono::Utc::now(),
@@ -7288,6 +8010,7 @@ mod tests {
              [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"xyz\"\n",
         )?;
         let plan = PersistedPlan {
+            author: None,
             plan_id: "plan_gate".to_string(),
             kind: PlanKind::Compact,
             created_at: chrono::Utc::now(),
@@ -7362,6 +8085,7 @@ mod tests {
             crate::commands::apply::EmptyTouched::NoOp,
             &models,
             None,
+            &Default::default(),
             &state,
             &[],
             super::GateSubjects::Resolved(&targets.resolved),
@@ -7834,6 +8558,74 @@ mod tests {
             .execute_sql("SELECT v FROM proj.marts.orders")
             .expect("the gate's snapshot routed the build into warehouse A");
         assert_eq!(rows.rows.len(), 1, "the model materialized in warehouse A");
+    }
+
+    #[test]
+    fn dag_plan_refuses_scope_flags_the_runner_drops() {
+        let mut plan = minimal_run_plan();
+        plan.dag = true;
+        plan.models = vec![];
+        plan.execution_layers = vec![];
+
+        plan.filter = Some("client=acme".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+filter must be refused");
+        assert!(
+            err.to_string().contains("--filter"),
+            "filter refusal should name the flag: {err}"
+        );
+
+        plan.filter = None;
+        plan.pipeline = Some("alpha".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+pipeline must be refused");
+        // The fix that keeps the DAG comes first: re-planning without --dag
+        // runs one pipeline, which changes what the plan does.
+        assert!(
+            err.to_string()
+                .contains("To run the whole DAG, re-plan with --dag and without --pipeline."),
+            "{err}"
+        );
+
+        plan.pipeline = None;
+        plan.idempotency_key = Some("k1".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+idempotency-key must be refused");
+        assert!(err.to_string().contains("--idempotency-key"), "{err}");
+
+        plan.idempotency_key = None;
+        plan.governance_override = Some(rocky_core::config::GovernanceOverride {
+            workspace_ids: None,
+            allow_empty_workspace_ids: false,
+            grants: vec![],
+            schema_grants: vec![],
+        });
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+governance-override must be refused");
+        assert!(err.to_string().contains("--governance-override"), "{err}");
+
+        plan.governance_override = None;
+        plan.models_dir = Some("other_models".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+models must be refused");
+        assert!(err.to_string().contains("--models"), "{err}");
+
+        plan.models_dir = None;
+        plan.env = Some("prod".to_string());
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+env must be refused");
+        assert!(err.to_string().contains("--env"), "{err}");
+
+        // A plain `rocky plan --dag` plan still passes.
+        plan.env = None;
+        plan.run_all = true;
+        let err = super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect_err("dag+all must be refused");
+        assert!(err.to_string().contains("--all"), "{err}");
+
+        plan.run_all = false;
+        super::validate_run_plan_execution_shape("plan-1", &plan)
+            .expect("a plain --dag plan must pass the shape check");
     }
 
     fn minimal_run_plan() -> RunPlan {
@@ -8788,6 +9580,7 @@ effect = "deny"
             &touched,
             crate::commands::apply::EmptyTouched::NoOp,
             &models_dir,
+            &Default::default(),
             &state,
             &[],
         );
@@ -8805,6 +9598,7 @@ effect = "deny"
             &touched,
             crate::commands::apply::EmptyTouched::NoOp,
             &models_dir,
+            &Default::default(),
             &state,
             &[],
         );
@@ -9661,7 +10455,10 @@ effect = "deny"
         let mut rp = minimal_run_plan();
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.model = None;
-        assert_eq!(super::run_executable_models(&models_dir, None, &rp), None);
+        assert_eq!(
+            super::run_executable_models(&models_dir, None, &rp, &Default::default()),
+            None
+        );
     }
 
     #[test]
@@ -9674,7 +10471,8 @@ effect = "deny"
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.models = Vec::new(); // the informational list is EMPTY
         rp.model = None;
-        let exec = super::run_executable_models(&models_dir, None, &rp).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         assert!(
             exec.contains(&"orders".to_string()) && exec.contains(&"customers".to_string()),
             "the executable set must come from the compile, not the empty list: {exec:?}"
@@ -9695,7 +10493,8 @@ effect = "deny"
         rp.models_dir = Some(models_dir.to_string_lossy().into_owned());
         rp.models = vec!["orders".to_string(), "customers".to_string()]; // over-lists
         rp.model = Some("orders".to_string());
-        let exec = super::run_executable_models(&models_dir, None, &rp).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         assert_eq!(
             exec,
             vec!["orders".to_string()],
@@ -9714,7 +10513,8 @@ effect = "deny"
         rp.model = None;
         let glob = models_dir.join("ord*.sql").to_string_lossy().into_owned();
 
-        let exec = super::run_executable_models(&models_dir, Some(&glob), &rp).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, Some(&glob), &rp, &Default::default())
+            .expect("compiles");
         assert_eq!(
             exec,
             vec!["orders".to_string()],
@@ -9748,7 +10548,8 @@ effect = "deny"
         let plan_id = write_plan(dir.path(), PlanKind::Run, &rp)?;
         let plan = read_plan(dir.path(), &plan_id)?;
 
-        let exec = super::run_executable_models(&models_dir, None, &rp).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         let touched = super::touched_models_for_run(&plan, &exec);
         assert!(!touched.is_empty(), "D1: real models must be gated");
         let gate = super::evaluate_apply_policy(
@@ -9796,7 +10597,8 @@ effect = "deny"
         let plan_id = write_plan(dir.path(), PlanKind::Run, &rp)?;
         let plan = read_plan(dir.path(), &plan_id)?;
 
-        let exec = super::run_executable_models(&models_dir, None, &rp).expect("compiles");
+        let exec = super::run_executable_models(&models_dir, None, &rp, &Default::default())
+            .expect("compiles");
         let touched = super::touched_models_for_run(&plan, &exec);
         assert!(
             !touched.contains_key("customers"),
@@ -10212,8 +11014,12 @@ effect = "allow"
         };
         // Empty models_dir → nothing compiles; the fail-closed path must still
         // gate the plan's SQL target.
-        let (touched, _) =
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None);
+        let (touched, _) = super::touched_models_for_promote(
+            &promote,
+            Path::new("/nonexistent"),
+            None,
+            &Default::default(),
+        );
         assert_eq!(
             touched.get("cat.prod.orders"),
             Some(&PolicyCapability::Promote),
@@ -10251,8 +11057,12 @@ effect = "allow"
         };
         // No compilable project → target_to_name is empty → the fail-closed
         // path keeps the changed target under its own name.
-        let (touched, _) =
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None);
+        let (touched, _) = super::touched_models_for_promote(
+            &promote,
+            Path::new("/nonexistent"),
+            None,
+            &Default::default(),
+        );
         assert_eq!(
             touched.get("cat.prod.orders"),
             Some(&PolicyCapability::Promote),
@@ -10280,9 +11090,14 @@ effect = "allow"
             created_at: chrono::Utc::now(),
         };
         assert!(
-            super::touched_models_for_promote(&promote, Path::new("/nonexistent"), None)
-                .0
-                .is_empty()
+            super::touched_models_for_promote(
+                &promote,
+                Path::new("/nonexistent"),
+                None,
+                &Default::default()
+            )
+            .0
+            .is_empty()
         );
     }
 
@@ -10350,7 +11165,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, _) = super::touched_models_for_promote(&promote, &models_dir, None);
+        let (touched, _) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         // Both targets — mapped to their logical names — are gated, even though
         // only `orders` produced a finding.
         assert_eq!(touched.get("orders"), Some(&PolicyCapability::Promote));
@@ -10399,7 +11215,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, resolved) = super::touched_models_for_promote(&promote, &models_dir, None);
+        let (touched, resolved) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         assert!(
             touched.contains_key("orders"),
             "the FQN must map to the logical name 'orders': {touched:?}"
@@ -10480,7 +11297,8 @@ effect = "allow"
             plan_audit: vec![],
             created_at: chrono::Utc::now(),
         };
-        let (touched, resolved) = super::touched_models_for_promote(&promote, &models_dir, None);
+        let (touched, resolved) =
+            super::touched_models_for_promote(&promote, &models_dir, None, &Default::default());
         assert!(touched.contains_key("orders") && touched.contains_key("corp.prod.orders"));
         assert!(resolved.contains("orders") && !resolved.contains("corp.prod.orders"));
 
@@ -10495,6 +11313,7 @@ effect = "allow"
             crate::commands::apply::EmptyTouched::NoOp,
             &models_dir,
             None,
+            &Default::default(),
             &state,
             &[],
             super::GateSubjects::Resolved(&resolved),
@@ -10526,6 +11345,7 @@ effect = "allow"
     /// A named actor for the RV4-P1 writer tests.
     fn test_actor(id: &str) -> rocky_core::config::PrincipalRef {
         rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         }
@@ -11279,6 +12099,41 @@ schema = "s"
         ));
     }
 
+    /// #3058: a `--dag` plan runs no compiled model only while the apply's
+    /// config holds no transformation pipeline. One added after the plan was
+    /// made turns the carve-out off, so its models are compiled and gated.
+    #[test]
+    fn dag_runs_no_models_only_without_a_transformation_pipeline() {
+        fn cfg(with_transformation: bool) -> rocky_core::config::RockyConfig {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("rocky.toml");
+            let replication = "[pipeline.r]\ntype = \"replication\"\nstrategy = \"full_refresh\"\n\n[pipeline.r.source.schema_pattern]\nprefix = \"raw__\"\nseparator = \"__\"\ncomponents = [\"source\"]\n\n[pipeline.r.target]\nadapter = \"default\"\ncatalog_template = \"c\"\nschema_template = \"s__{source}\"\n";
+            let transformation = if with_transformation {
+                "\n[pipeline.t]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n[pipeline.t.target]\nadapter = \"default\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &p,
+                format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = \"a.duckdb\"\n\n{replication}{transformation}"
+                ),
+            )
+            .unwrap();
+            rocky_core::config::load_rocky_config(&p).unwrap()
+        }
+        let plan = |dag: bool| {
+            let mut rp = minimal_run_plan();
+            rp.dag = dag;
+            rp
+        };
+        assert!(super::dag_runs_no_models(&cfg(false), &plan(true)));
+        // A transformation pipeline: its models run, so they are gated.
+        assert!(!super::dag_runs_no_models(&cfg(true), &plan(true)));
+        // Not a `--dag` plan: the other carve-outs decide.
+        assert!(!super::dag_runs_no_models(&cfg(false), &plan(false)));
+    }
+
     #[test]
     fn preflight_snapshot_semantics() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -11662,6 +12517,7 @@ autonomy_budget = { failures = 3, window = "7d" }
             &touched,
             crate::commands::apply::EmptyTouched::NoOp,
             &dir.path().join("models"),
+            &Default::default(),
             &state,
             &[],
         );
@@ -11772,6 +12628,7 @@ effect = "{effect}"
                 &touched,
                 crate::commands::apply::EmptyTouched::NoOp,
                 &models,
+                &Default::default(),
                 &state,
                 &[],
             ))
@@ -11840,6 +12697,7 @@ effect = "allow"
             &touched,
             crate::commands::apply::EmptyTouched::NoOp,
             &models,
+            &Default::default(),
             &state,
             &[],
         );
@@ -11876,6 +12734,7 @@ autonomy_budget = { failures = 3, window = "7d" }
             &touched,
             crate::commands::apply::EmptyTouched::NoOp,
             &models,
+            &Default::default(),
             &state,
             &[],
         );
@@ -12152,6 +13011,365 @@ autonomy_budget = { failures = 3, window = "7d" }
             !root.join("proj.duckdb").exists(),
             "refused before the warehouse is opened"
         );
+        Ok(())
+    }
+
+    /// Append a `[policy]` block that denies a human `apply` on `target`.
+    fn deny_human_apply(config: &Path, target: &str) -> anyhow::Result<()> {
+        let mut toml = std::fs::read_to_string(config)?;
+        toml.push_str(&format!(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"human\"\n\
+             capability = \"apply\"\nscope = {{ models = [\"{target}\"] }}\n\
+             effect = \"deny\"\n"
+        ));
+        std::fs::write(config, toml)?;
+        Ok(())
+    }
+
+    /// A pipeline of each model-less kind that writes, plus one seed.
+    fn add_modelless_writes(root: &Path, config: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(root.join("seeds"))?;
+        std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+        std::fs::create_dir_all(root.join("data"))?;
+        let mut toml = std::fs::read_to_string(config)?;
+        toml.push_str(
+            r#"
+[pipeline.snap]
+type = "snapshot"
+unique_key = ["id"]
+updated_at = "updated_at"
+
+[pipeline.snap.source]
+adapter = "local"
+catalog = "proj"
+schema = "s"
+table = "t"
+
+[pipeline.snap.target]
+adapter = "local"
+catalog = "proj"
+schema = "h"
+table = "t_hist"
+
+[pipeline.ld]
+type = "load"
+source_dir = "data"
+
+[pipeline.ld.target]
+adapter = "local"
+catalog = "proj"
+schema = "s"
+table = "loaded"
+
+[pipeline.dq]
+type = "quality"
+tables = [{ catalog = "proj", schema = "s", table = "checked" }]
+
+[pipeline.dq.target]
+adapter = "local"
+
+[pipeline.dq.checks.quarantine]
+enabled = true
+mode = "tag"
+"#,
+        );
+        std::fs::write(config, toml)?;
+        Ok(())
+    }
+
+    /// #3139: a person's `--dag` apply names the snapshot, load, quarantine
+    /// and seed tables, and the models of every transformation pipeline, so a
+    /// `deny` on any of them refuses before the warehouse is opened.
+    #[tokio::test]
+    async fn dag_apply_gate_names_every_table_the_graph_writes() -> anyhow::Result<()> {
+        for target in [
+            "t_hist",
+            "loaded",
+            "checked",
+            "countries",
+            "orders",
+            "totals",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            add_modelless_writes(root, &config)?;
+            deny_human_apply(&config, target)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let err = apply_dag_plan_as_human(root, &config, &plan_id)
+                .await
+                .expect_err(target);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("policy DENIES") && msg.contains(&format!("'{target}'")),
+                "{target}: {msg}"
+            );
+            assert!(!root.join("proj.duckdb").exists(), "{target}: {msg}");
+        }
+        Ok(())
+    }
+
+    /// #3139: a write set nobody can name (quarantine with no listed table)
+    /// refuses the apply, although other pipelines name theirs.
+    #[tokio::test]
+    async fn dag_apply_gate_refuses_an_unknown_write_set() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let config = two_pipeline_dag_project(root)?;
+        add_modelless_writes(root, &config)?;
+        let toml = std::fs::read_to_string(&config)?.replace(
+            r#"tables = [{ catalog = "proj", schema = "s", table = "checked" }]"#,
+            "tables = []",
+        );
+        std::fs::write(&config, toml)?;
+        deny_human_apply(&config, "nothing_is_named_this")?;
+        let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+        let err = apply_dag_plan_as_human(root, &config, &plan_id)
+            .await
+            .expect_err("an unknown write set must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("pipeline 'dq' cannot be named") && msg.contains("`tables`"),
+            "{msg}"
+        );
+        assert!(!root.join("proj.duckdb").exists(), "{msg}");
+        Ok(())
+    }
+
+    /// Narrow both pipelines' globs to the model they run, and leave a file
+    /// that does not load beside it.
+    fn narrow_pipeline_globs(root: &Path, config: &Path) -> anyhow::Result<()> {
+        let mut toml = std::fs::read_to_string(config)?;
+        for (pipeline, model) in [("silver", "orders"), ("gold", "totals")] {
+            let wide = format!("models = \"{pipeline}/**\"");
+            assert!(toml.contains(&wide), "the fixture must change");
+            toml = toml.replace(&wide, &format!("models = \"{pipeline}/{model}*\""));
+            std::fs::write(root.join(pipeline).join("wip.sql"), "SELECT 1\n")?;
+            std::fs::write(root.join(pipeline).join("wip.toml"), "not toml [")?;
+        }
+        std::fs::write(config, toml)?;
+        Ok(())
+    }
+
+    /// #3139: a file no pipeline's glob selects is never loaded by the DAG, so
+    /// a broken one cannot refuse the apply. The seed is still gated.
+    #[tokio::test]
+    async fn dag_apply_gate_ignores_a_broken_file_outside_the_glob() -> anyhow::Result<()> {
+        for (target, denied) in [("countries", true), ("something_else", false)] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            narrow_pipeline_globs(root, &config)?;
+            std::fs::create_dir_all(root.join("seeds"))?;
+            std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+            std::fs::write(
+                root.join("seeds/countries.toml"),
+                "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+                 schema = \"seeds\"\ntable = \"countries\"\n",
+            )?;
+            deny_human_apply(&config, target)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let outcome = apply_dag_plan_as_human(root, &config, &plan_id).await;
+            if denied {
+                let msg = format!("{:#}", outcome.expect_err("the seed is denied"));
+                assert!(msg.contains("policy DENIES"), "{msg}");
+                assert!(msg.contains("'countries'"), "{msg}");
+            } else {
+                outcome.expect("a file outside every glob must not refuse the apply");
+            }
+        }
+        Ok(())
+    }
+
+    /// #3139: every group is evaluated before the verdict is enforced, so a
+    /// `require_review` in one group does not hide a `deny` in another,
+    /// whichever group comes first.
+    #[tokio::test]
+    async fn dag_apply_gate_keeps_the_strictest_verdict_of_all_groups() -> anyhow::Result<()> {
+        for (review, deny) in [
+            ("orders", "countries"),
+            ("countries", "orders"),
+            ("totals", "orders"),
+            ("orders", "totals"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            add_modelless_writes(root, &config)?;
+            deny_human_apply(&config, deny)?;
+            let mut toml = std::fs::read_to_string(&config)?;
+            toml.push_str(&format!(
+                "\n[[policy.rules]]\nprincipal = \"human\"\ncapability = \"apply\"\n\
+                 scope = {{ models = [\"{review}\"] }}\neffect = \"require_review\"\n"
+            ));
+            std::fs::write(&config, toml)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let msg = format!(
+                "{:#}",
+                apply_dag_plan_as_human(root, &config, &plan_id)
+                    .await
+                    .expect_err("one group denies")
+            );
+            assert!(
+                msg.contains("policy DENIES") && msg.contains(&format!("'{deny}'")),
+                "review {review}, deny {deny}: {msg}"
+            );
+            assert!(!root.join("proj.duckdb").exists(), "{msg}");
+        }
+        Ok(())
+    }
+
+    /// A project with no transformation pipeline: one seed, and a broken
+    /// `models/` directory the DAG never reads.
+    fn seed_only_project(root: &Path) -> anyhow::Result<PathBuf> {
+        std::fs::create_dir_all(root.join("models"))?;
+        std::fs::write(root.join("models/bad.sql"), "SELECT 1\n")?;
+        std::fs::write(root.join("models/bad.toml"), "not toml [")?;
+        std::fs::create_dir_all(root.join("seeds"))?;
+        std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter.local]\ntype = \"duckdb\"\npath = \"{}\"\n\n\
+                 [pipeline.dq]\ntype = \"quality\"\ntables = []\n\n\
+                 [pipeline.dq.target]\nadapter = \"local\"\n\n[pipeline.dq.checks]\n",
+                root.join("proj.duckdb").display(),
+            ),
+        )?;
+        Ok(config)
+    }
+
+    /// #3139: a `models/` directory the DAG never reads cannot refuse the
+    /// apply, and the seeds are still gated.
+    #[tokio::test]
+    async fn dag_apply_gate_reads_no_models_without_a_transformation_pipeline() -> anyhow::Result<()>
+    {
+        for (target, denied) in [("countries", true), ("something_else", false)] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = seed_only_project(root)?;
+            deny_human_apply(&config, target)?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let outcome = apply_dag_plan_as_human(root, &config, &plan_id).await;
+            let msg = match &outcome {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            };
+            assert_eq!(msg.contains("policy DENIES"), denied, "{target}: {msg}");
+            assert!(!msg.contains("model attributes"), "{target}: {msg}");
+        }
+        Ok(())
+    }
+
+    /// #3207: a model that depends on a seed compiles in the apply gate, with
+    /// the names the DAG sub-runs use. Without them the gate refused with
+    /// "unknown dependency". The `verify_after` lookup compiles the same way.
+    #[tokio::test]
+    async fn dag_apply_gate_knows_the_seeds_a_model_depends_on() -> anyhow::Result<()> {
+        for denied in ["orders", "something_else"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            std::fs::create_dir_all(root.join("seeds"))?;
+            std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+            std::fs::write(
+                root.join("seeds/countries.toml"),
+                "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+                 schema = \"seeds\"\ntable = \"countries\"\n",
+            )?;
+            let sidecar = root.join("silver/orders.toml");
+            let body = std::fs::read_to_string(&sidecar)?
+                .replace("depends_on = []", "depends_on = [\"countries\"]");
+            std::fs::write(&sidecar, body)?;
+            deny_human_apply(&config, denied)?;
+            // A lookup that fails to compile would return every touched name.
+            let mut toml = std::fs::read_to_string(&config)?;
+            toml.push_str(
+                "\n[[policy.rules]]\nprincipal = \"human\"\ncapability = \"apply\"\n\
+                 scope = { models = [\"no_such_model\"] }\neffect = \"allow\"\n\
+                 verify_after = [\"row_count\"]\n",
+            );
+            std::fs::write(&config, toml)?;
+
+            // `rocky plan --dag` refuses this project before the gate, so the
+            // gate is driven on its own.
+            let run_plan = RunPlan {
+                dag: true,
+                ..minimal_run_plan()
+            };
+            let plan_id = write_plan(root, PlanKind::Run, &run_plan)?;
+            let plan = read_plan(root, &plan_id)?;
+            let cfg = rocky_core::config::load_rocky_config(&config)?;
+            let dialects = super::super::compile::target_dialects(Some(&cfg), &config);
+            let groups = super::dag_gate_groups(&cfg, &plan, &run_plan, root, &config)?;
+            let checks = super::run_plan_verify_after(
+                cfg.policy.as_ref(),
+                PolicyPrincipal::Human,
+                &groups,
+                &dialects,
+            );
+            assert!(checks.is_empty(), "{checks:?}");
+            let gate = super::evaluate_run_plan_gate(
+                &cfg,
+                groups,
+                &plan_id,
+                PolicyPrincipal::Human,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                &root.join("state.redb"),
+                &dialects,
+            )
+            .await?
+            .gate;
+            match gate {
+                super::PolicyGate::Deny { model, reason, .. } => {
+                    assert_eq!(denied, "orders", "{model}: {reason}");
+                    assert_eq!(model, "orders", "{reason}");
+                }
+                other => assert_eq!(denied, "something_else", "{other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// #3139: a `--dag` apply cannot run `verify_after`, so it refuses before
+    /// any write instead of failing after it.
+    #[tokio::test]
+    async fn dag_apply_with_verify_after_refuses_before_any_write() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let config = seed_only_project(root)?;
+        let mut toml = std::fs::read_to_string(&config)?;
+        toml.push_str(
+            r#"
+[policy]
+version = 1
+
+[[policy.rules]]
+principal = "human"
+capability = "apply"
+scope = { models = ["countries"] }
+effect = "allow"
+verify_after = ["row_count"]
+"#,
+        );
+        std::fs::write(&config, toml)?;
+        let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+        let err = apply_dag_plan_as_human(root, &config, &plan_id)
+            .await
+            .expect_err("verify_after cannot run on a --dag apply");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("row_count") && msg.contains("Remove `verify_after`"),
+            "{msg}"
+        );
+        assert!(!root.join("proj.duckdb").exists(), "{msg}");
         Ok(())
     }
 
@@ -12709,6 +13927,7 @@ autonomy_budget = { failures = 3, window = "7d" }
                 models_glob: None,
             }],
             seeds_dir: None,
+            target_dialects: Default::default(),
         };
         let capabilities = super::super::plan::compute_embedded_capabilities_for_scope(
             &config,
@@ -14853,6 +16072,8 @@ schema_template = "s__{source}"
         };
         let store = StateStore::open(state_path).unwrap();
         let record = RunRecord {
+            actor: None,
+            model_decisions: Vec::new(),
             run_id: run_id.to_string(),
             started_at,
             finished_at: started_at,
@@ -14950,6 +16171,7 @@ schema_template = "s__{source}"
     #[test]
     fn verify_after_custody_row_carries_the_actor() {
         let actor = rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted("verify-actor").unwrap(),
             source: rocky_core::config::PrincipalIdSource::Env,
         };
@@ -15608,6 +16830,7 @@ autonomy_budget = { failures = 1, window = "7d" }
             &touched(),
             &root.join("models"),
             None,
+            &Default::default(),
             state_path,
         )
         .await
@@ -16026,6 +17249,7 @@ effect = "allow"
             &propose_touched(),
             super::EmptyTouched::Refuse,
             &root.join("models"),
+            &Default::default(),
             state_path,
             &[],
             None,
@@ -16164,6 +17388,7 @@ effect = "allow"
             &propose_touched(),
             super::EmptyTouched::Refuse,
             &root.path().join("models"),
+            &Default::default(),
             &harness.pod_b.state_path,
             &[],
             None,
@@ -16191,6 +17416,7 @@ effect = "allow"
             &propose_touched(),
             super::EmptyTouched::Refuse,
             &root.join("models"),
+            &Default::default(),
             state_path,
             &[],
         )
@@ -16211,6 +17437,7 @@ effect = "allow"
             &propose_touched(),
             super::EmptyTouched::NoOp,
             &root.join("models"),
+            &Default::default(),
             state_path,
             &[],
             None,
@@ -16564,5 +17791,59 @@ effect = "allow"
             !rows.iter().any(|d| d.plan_id == "draft:other"),
             "a plan_id that does not name its model is not carried"
         );
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with no `target_dialects` in
+    /// `model_attributes`, `run_executable_models` or `compile_target_to_name`.
+    #[test]
+    fn the_policy_gate_compiles_read_as_the_warehouse_does() {
+        let fx = fixture();
+        let dialects = fx.dialects();
+        let attrs = super::model_attributes(&fx.models, None, &dialects, &Default::default())
+            .expect("attributes");
+        assert_eq!(attrs["up"].reachable_downstreams, Some(1));
+        let plan: crate::output::RunPlan = serde_json::from_value(serde_json::json!({
+            "filter": null,
+        }))
+        .expect("run plan");
+        let executable = super::run_executable_models(&fx.models, None, &plan, &dialects);
+        assert_eq!(executable.expect("compiles").len(), 2);
+        assert_eq!(
+            super::compile_target_to_name(&fx.models, None, &dialects).len(),
+            2
+        );
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `evaluate_apply_policy`.
+    #[test]
+    fn the_config_path_policy_gate_reads_as_the_warehouse_does() {
+        use std::collections::BTreeMap;
+        let fx = fixture_with(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"apply\"\neffect = \"allow\"\nscope = { any = true }\n",
+        );
+        let touched = BTreeMap::from([(
+            "down".to_string(),
+            rocky_core::config::PolicyCapability::Apply,
+        )]);
+        let gate = super::evaluate_apply_policy(
+            &fx.config,
+            "plan",
+            rocky_core::config::PolicyPrincipal::Agent,
+            &rocky_core::config::PrincipalRef::unnamed(),
+            &touched,
+            super::EmptyTouched::Refuse,
+            &fx.models,
+            &fx.state,
+            &[],
+        );
+        assert!(matches!(gate, super::PolicyGate::Allow), "{gate:?}");
     }
 }

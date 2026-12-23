@@ -46,6 +46,7 @@ use axum::response::{IntoResponse, Response};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::state::ServerState;
+use crate::token_file::TokenFile;
 
 /// What a configured `rocky serve` Bearer token is allowed to do.
 ///
@@ -134,6 +135,45 @@ impl std::fmt::Debug for ServeToken {
             .field("secret", &"<redacted>")
             .field("scope", &self.scope)
             .finish()
+    }
+}
+
+/// How `rocky serve` authenticates a request.
+///
+/// One enum, matched with no `_ =>` arm, so a server cannot hold a token file
+/// and be read as "no token" by code that only knows the shared token.
+#[derive(Debug, Clone)]
+pub enum ServeAuth {
+    /// No credential is asked for: a loopback server with no token.
+    Open,
+    /// One secret with one scope. It says what a caller may do, not who it is.
+    Shared(ServeToken),
+    /// Named tokens, one entry per token (`--token-file`).
+    Named(TokenFile),
+}
+
+impl ServeAuth {
+    /// Whether no credential is asked for.
+    pub fn is_open(&self) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Shared(_) | Self::Named(_) => false,
+        }
+    }
+
+    /// The shared token. `None` for [`Self::Open`] **and** [`Self::Named`], so
+    /// it never answers "is a token required?"; [`Self::is_open`] does.
+    pub fn shared(&self) -> Option<&ServeToken> {
+        match self {
+            Self::Shared(token) => Some(token),
+            Self::Open | Self::Named(_) => None,
+        }
+    }
+}
+
+impl From<Option<ServeToken>> for ServeAuth {
+    fn from(token: Option<ServeToken>) -> Self {
+        token.map_or(Self::Open, Self::Shared)
     }
 }
 
@@ -265,6 +305,10 @@ fn is_webhook_trigger_path(path: &str) -> bool {
 /// without one, and on a loopback bind [`require_known_host`] refuses a
 /// request that does not name this server, so the no-op path is safe.
 ///
+/// With a token file ([`ServeAuth::Named`]) the same steps run against the
+/// file's entries, and the request carries the [`crate::token_file::Caller`]
+/// on to the handlers.
+///
 /// An authenticated request is then checked against the token's
 /// [`TokenScope`]. A [`TokenScope::ReadOnly`] token is refused `403` unless
 /// its method is safe ([`is_safe_method`]). The order matters: authenticate
@@ -291,7 +335,7 @@ fn is_webhook_trigger_path(path: &str) -> bool {
 /// error envelope shape the `/api/v1` handlers use — never an empty body.
 pub async fn require_bearer_token(
     State(state): State<Arc<ServerState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path();
@@ -302,91 +346,63 @@ pub async fn require_bearer_token(
         return next.run(request).await;
     }
 
-    let Some(token) = state.auth.as_ref() else {
+    // `Some` scope: authenticated. The arms own what they read from the
+    // request, because it cannot be borrowed across the token-file read.
+    let (scope, caller) = match &state.auth {
         // No token configured → loopback-only mode.
-        return next.run(request).await;
-    };
-
-    let authorization = request.headers().get(header::AUTHORIZATION);
-    match authorization {
-        // A Bearer header decides on its own: a wrong one is a 401 even when
-        // a valid cookie rides along, so one request never mixes credentials.
-        Some(value) => {
-            let Some(provided) = value.to_str().ok().and_then(|h| h.strip_prefix("Bearer ")) else {
+        ServeAuth::Open => return next.run(request).await,
+        ServeAuth::Shared(token) => {
+            let matched = match Credential::of(&state, &request) {
+                Credential::Bearer(secret) => {
+                    constant_time_eq(secret.as_bytes(), token.secret.as_bytes())
+                }
+                Credential::Cookies(cookies) => {
+                    let cookies: Vec<&str> = cookies.iter().map(String::as_str).collect();
+                    crate::ui_session::cookie_authenticates(&state.ui_session_key, token, &cookies)
+                }
+                Credential::Absent => false,
+            };
+            if !matched {
+                return unauthorized_response();
+            }
+            (token.scope, None)
+        }
+        ServeAuth::Named(file) => {
+            let caller = match Credential::of(&state, &request) {
+                Credential::Bearer(secret) => file.authenticate_secret(&secret).await,
+                Credential::Cookies(cookies) => {
+                    file.authenticate_cookie(&state.ui_session_key, &cookies)
+                        .await
+                }
+                Credential::Absent => None,
+            };
+            let Some(caller) = caller else {
                 return unauthorized_response();
             };
-            if !constant_time_eq(provided.as_bytes(), token.secret.as_bytes()) {
-                return unauthorized_response();
-            }
+            (caller.scope, Some(caller))
         }
-        // No Bearer header: the `--ui` session cookie, if this server has a
-        // UI. A browser adds a cookie by itself, so a cookie-authenticated
-        // write must also prove it came from this server's own page.
-        None => {
-            if state.ui.is_none() {
-                return unauthorized_response();
-            }
-            let cookies: Vec<&str> = request
-                .headers()
-                .get_all(header::COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .collect();
-            if !crate::ui_session::cookie_authenticates(&state.ui_session_key, token, &cookies) {
-                return unauthorized_response();
-            }
-            if !is_safe_method(request.method()) {
-                // Present AND this server's own origin: a missing Origin is
-                // refused too. Stricter than the `--ui` Origin guard, which
-                // accepts any port on a loopback host: a page served by
-                // another local app shares this cookie (cookies do not
-                // separate ports), so only the exact `scheme://Host` the
-                // request names, or an `--allowed-origin` entry, may write.
-                let host = request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|h| h.to_str().ok())
-                    .map(str::to_owned)
-                    .or_else(|| request.uri().authority().map(|a| a.as_str().to_owned()));
-                // A `--ui` server always carries a host guard; a state built
-                // with a UI but none names no host, so the write is refused.
-                let origin_ok = state
-                    .host_guard
-                    .as_ref()
-                    .is_some_and(|guard| guard.host_allowed(host.as_deref().unwrap_or("")))
-                    && request
-                        .headers()
-                        .get(header::ORIGIN)
-                        .and_then(|o| o.to_str().ok())
-                        .is_some_and(|o| {
-                            crate::ui_session::write_origin_allowed(
-                                o,
-                                host.as_deref(),
-                                &state.allowed_origins,
-                            )
-                        });
-                let marker_ok = request
-                    .headers()
-                    .get(crate::ui_session::UI_WRITE_HEADER)
-                    .is_some_and(|v| v.as_bytes() == b"1");
-                if !(origin_ok && marker_ok) {
-                    return envelope_response(
-                        StatusCode::FORBIDDEN,
-                        "ui_write_not_from_ui",
-                        "a write with the UI session cookie must carry this server's Origin \
-                         and `X-Rocky-UI: 1`",
-                        "make changes from the page this server serves, or send \
-                         `Authorization: Bearer <token>` instead of the cookie",
-                    );
-                }
-            }
-        }
+    };
+
+    // A browser adds a cookie by itself, so a cookie-authenticated write must
+    // also prove it came from this server's own page.
+    if request.headers().get(header::AUTHORIZATION).is_none()
+        && !is_safe_method(request.method())
+        && !cookie_write_is_from_this_ui(&state, &request)
+    {
+        return envelope_response(
+            StatusCode::FORBIDDEN,
+            "ui_write_not_from_ui",
+            "a write with the UI session cookie must carry this server's Origin \
+             and `X-Rocky-UI: 1`",
+            "make changes from the page this server serves, or send \
+             `Authorization: Bearer <token>` instead of the cookie",
+        );
     }
 
     // Authenticated. Now: is this token allowed to do what it is asking?
     // Exhaustive on purpose — no `_ =>` arm, so a future scope variant fails
     // to compile here until someone decides what it may mutate.
-    match token.scope {
+    match scope {
         TokenScope::Full => {}
         TokenScope::ReadOnly => {
             if !is_safe_method(request.method()) {
@@ -395,7 +411,83 @@ pub async fn require_bearer_token(
         }
     }
 
+    // The one place a request gets its caller. Handlers read it back; with a
+    // token file, a request without one is refused there too.
+    if let Some(caller) = caller {
+        request.extensions_mut().insert(caller);
+    }
     next.run(request).await
+}
+
+/// The credential a request presents.
+enum Credential {
+    /// `Authorization: Bearer <secret>`.
+    Bearer(String),
+    /// No `Authorization` header, on a server with a UI: its `Cookie` headers.
+    Cookies(Vec<String>),
+    /// Nothing this server reads, or an `Authorization` header that is not a
+    /// Bearer one.
+    Absent,
+}
+
+impl Credential {
+    /// An `Authorization` header decides on its own: a wrong one is a 401 even
+    /// when a valid cookie rides along, so one request never mixes credentials.
+    fn of(state: &ServerState, request: &Request) -> Self {
+        if let Some(value) = request.headers().get(header::AUTHORIZATION) {
+            return match value.to_str().ok().and_then(|h| h.strip_prefix("Bearer ")) {
+                Some(secret) => Self::Bearer(secret.to_string()),
+                None => Self::Absent,
+            };
+        }
+        if state.ui.is_none() {
+            return Self::Absent;
+        }
+        Self::Cookies(
+            request
+                .headers()
+                .get_all(header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                .collect(),
+        )
+    }
+}
+
+/// Whether a cookie-authenticated write names this server's own origin and
+/// carries `X-Rocky-UI: 1`.
+///
+/// The origin must be present AND this server's own: a missing one is refused
+/// too. Stricter than the `--ui` Origin guard, which accepts any port on a
+/// loopback host: a page served by another local app shares this cookie
+/// (cookies do not separate ports), so only the exact `scheme://Host` the
+/// request names, or an `--allowed-origin` entry, may write. With
+/// `--tls-terminated` the page must also have come over `https`
+/// ([`crate::ui::HostGuard::write_origin_allowed`]).
+fn cookie_write_is_from_this_ui(state: &ServerState, request: &Request) -> bool {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| request.uri().authority().map(|a| a.as_str().to_owned()));
+    // A `--ui` server always carries a host guard; a state built with a UI but
+    // none names no host, so the write is refused.
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok());
+    let origin_ok = state.host_guard.as_ref().is_some_and(|guard| {
+        guard.host_allowed(host.as_deref().unwrap_or(""))
+            && origin.is_some_and(|o| {
+                guard.write_origin_allowed(o, host.as_deref(), &state.allowed_origins)
+            })
+    });
+    let marker_ok = request
+        .headers()
+        .get(crate::ui_session::UI_WRITE_HEADER)
+        .is_some_and(|v| v.as_bytes() == b"1");
+    origin_ok && marker_ok
 }
 
 /// Build a `401` response carrying the structured `unauthorized` error
@@ -430,7 +522,7 @@ fn forbidden_read_only_response() -> Response {
     let body = serde_json::json!({
         "code": "forbidden_read_only_token",
         "message": "this bearer token is read-only; only GET, HEAD, and OPTIONS are permitted",
-        "remediation_hint": "use a full-scope token (`rocky serve --token-scope full`, the default) for mutating routes",
+        "remediation_hint": "use a full-scope token for mutating routes (`rocky serve --token-scope full`, the default; or `scope = \"full\"` in the token file)",
     });
     (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
@@ -448,10 +540,11 @@ fn forbidden_read_only_response() -> Response {
 /// the envelope.
 ///
 /// It runs wherever [`ServerState::host_guard`] is set: `rocky serve` sets it
-/// on every loopback bind and on every `--ui` bind. A non-loopback bind
-/// without `--ui` has no guard: it is reached by names the server cannot know
-/// (a container's service name, a pod IP), and it must carry a token. A state
-/// with a UI but no guard is refused outright, so the UI never runs unguarded.
+/// on every loopback bind, on every `--ui` bind and with `--tls-terminated`. A
+/// non-loopback bind with neither flag has no guard: it is reached by names the
+/// server cannot know (a container's service name, a pod IP), and it must carry
+/// a token. A state with a UI but no guard is refused outright, so the UI never
+/// runs unguarded.
 ///
 /// Two edges the first version got wrong. The liveness route
 /// (`AUTH_EXEMPT_PATHS`) is exempt: a kubelet probes it with the pod IP as

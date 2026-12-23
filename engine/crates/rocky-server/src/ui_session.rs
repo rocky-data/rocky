@@ -13,8 +13,10 @@
 //! The cookie value is NOT the token. It is a keyed blake3 hash of the token
 //! and its scope, under a key made at every start and never written down. So
 //! a cookie read out of a browser profile cannot be replayed as a bearer
-//! token, and a restart ends every session. One server has one token, so a
-//! valid cookie means exactly that token, and the token's scope applies.
+//! token, and a restart ends every session. With `--token`, one server has one
+//! token, so a valid cookie means exactly that token, and its scope applies.
+//! With `--token-file`, the value is derived from the entry instead
+//! ([`crate::token_file`]), so a valid cookie names one entry.
 //!
 //! The cookie is `HttpOnly` (no script reads it), `SameSite=Strict` (no other
 //! site's request carries it) and a session cookie (no `Max-Age`). Because a
@@ -92,21 +94,39 @@ pub fn cookie_authenticates(
     cookie_headers: &[&str],
 ) -> bool {
     let expected = session_cookie_value(key, token);
-    let cookie_name = key.cookie_name();
     let mut matched = false;
-    for header in cookie_headers {
-        for pair in header.split(';') {
-            let Some((name, value)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if name.trim() == cookie_name
-                && crate::auth::constant_time_eq(value.trim().as_bytes(), expected.as_bytes())
-            {
-                matched = true;
-            }
-        }
+    for value in session_cookie_values(key, cookie_headers) {
+        matched |= crate::auth::constant_time_eq(value.as_bytes(), expected.as_bytes());
     }
     matched
+}
+
+/// Every value sent under this server's cookie name.
+pub(crate) fn session_cookie_values(
+    key: &UiSessionKey,
+    cookie_headers: &[impl AsRef<str>],
+) -> Vec<String> {
+    let cookie_name = key.cookie_name();
+    cookie_headers
+        .iter()
+        .flat_map(|header| header.as_ref().split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(name, _)| name.trim() == cookie_name)
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+/// The cookie value for a named token ([`crate::token_file`]). It binds the
+/// `token_id` and the digest, so removing the entry or rotating its secret
+/// ends the session. The scope is not bound: the entry's current scope is read
+/// from the file on every request.
+pub(crate) fn named_session_value(key: &UiSessionKey, token_id: &str, digest: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new_keyed(&key.0);
+    hasher.update(b"rocky-ui-named-session-v1\0");
+    hasher.update(token_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(digest);
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Whether `origin` may make a cookie-authenticated write: an exact
@@ -142,7 +162,11 @@ pub fn login_token_matches(token: &ServeToken, presented: &str) -> bool {
 /// The `Set-Cookie` value for a fresh session. `secure` adds `Secure`, for a
 /// request that arrived over https (a TLS proxy in front).
 pub fn set_cookie_header(key: &UiSessionKey, token: &ServeToken, secure: bool) -> String {
-    let value = session_cookie_value(key, token);
+    cookie_header(key, &session_cookie_value(key, token), secure)
+}
+
+/// The `Set-Cookie` value that carries `value` under this server's name.
+pub(crate) fn cookie_header(key: &UiSessionKey, value: &str, secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
     let name = key.cookie_name();
     format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/{secure}")

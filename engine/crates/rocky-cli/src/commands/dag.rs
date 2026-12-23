@@ -234,6 +234,7 @@ pub fn dag_output(
         unified_dag::execution_phases(&dag).context("failed to compute execution phases")?;
 
     // Build the enriched output.
+    let target_dialects = super::compile::target_dialects(Some(&cfg), config_path);
     build_dag_output(
         &dag,
         &phases,
@@ -246,6 +247,7 @@ pub fn dag_output(
         state_path,
         &schema_cache_cfg,
         &missing_roots,
+        &target_dialects,
     )
 }
 
@@ -263,6 +265,7 @@ fn build_dag_output(
     state_path: &Path,
     schema_cache_cfg: &rocky_core::config::SchemaCacheConfig,
     missing_roots: &[(String, std::path::PathBuf)],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<DagOutput> {
     // Build lookup maps.
     let model_map: HashMap<&str, &Model> =
@@ -396,6 +399,7 @@ fn build_dag_output(
                 cfg,
                 state_path,
                 schema_cache_cfg,
+                target_dialects,
             )?,
             // Nothing to compile — empty IS the complete answer here.
             (true, LineageSource::NoModels) => (vec![], None),
@@ -474,6 +478,7 @@ fn build_column_lineage_from_models(
     _cfg: &rocky_core::config::RockyConfig,
     state_path: &Path,
     schema_cache_cfg: &rocky_core::config::SchemaCacheConfig,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<(Vec<LineageEdgeRecord>, Option<String>)> {
     let compile_config = rocky_compiler::compile::CompilerConfig {
         models_dir: std::path::PathBuf::new(),
@@ -488,6 +493,7 @@ fn build_column_lineage_from_models(
             schema_cache_cfg,
             state_path,
         ),
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     };
 
@@ -513,16 +519,21 @@ fn build_column_lineage_from_models(
     let edges: Vec<LineageEdgeRecord> = graph
         .edges
         .iter()
-        .map(|e| LineageEdgeRecord {
-            source: LineageQualifiedColumn {
-                model: e.source.model.to_string(),
-                column: e.source.column.to_string(),
-            },
-            target: LineageQualifiedColumn {
-                model: e.target.model.to_string(),
-                column: e.target.column.to_string(),
-            },
-            transform: format!("{}", e.transform),
+        .filter_map(|e| {
+            // What the read reaches, not its spelling (#2695). A table
+            // spelled like a model has no edge (#3061).
+            let source = graph.joinable_source_name(&e.target.model, &e.source.model)?;
+            Some(LineageEdgeRecord {
+                source: LineageQualifiedColumn {
+                    model: source.to_string(),
+                    column: e.source.column.to_string(),
+                },
+                target: LineageQualifiedColumn {
+                    model: e.target.model.to_string(),
+                    column: e.target.column.to_string(),
+                },
+                transform: format!("{}", e.transform),
+            })
         })
         .collect();
 
@@ -634,6 +645,45 @@ mod secret_render_tests {
         assert!(
             json.contains(&format!("\"catalog\":\"{CATALOG}\"")),
             "{json}"
+        );
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile the lineage with default
+    /// dialects in `build_column_lineage_from_models`.
+    #[test]
+    fn dag_column_lineage_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let output =
+            super::dag_output(&fx.config, &fx.state, None, None, None, true, None).expect("dag");
+        assert_eq!(output.column_lineage_unavailable, None);
+        assert!(!output.column_lineage.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shadowed_table_tests {
+    use super::super::shadowed_table_fixture::*;
+
+    /// #3061.
+    #[test]
+    fn dag_leaves_out_the_edge_of_a_table_spelled_like_a_model() {
+        let fx = fixture();
+        let output =
+            super::dag_output(&fx.config, &fx.state, None, None, None, true, None).expect("dag");
+        assert_eq!(
+            pairs(
+                output
+                    .column_lineage
+                    .iter()
+                    .map(|e| (e.source.model.as_str(), e.target.model.as_str()))
+            ),
+            expected()
         );
     }
 }

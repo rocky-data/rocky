@@ -37,6 +37,10 @@ export interface HistoryOutput {
  */
 export interface RunHistoryRecord {
   /**
+   * The person whose named token started this run through `rocky serve --token-file`. Absent for any other run.
+   */
+  actor?: JobActor | null;
+  /**
    * Duration in milliseconds (`finished_at - started_at`).
    */
   duration_ms: number;
@@ -56,6 +60,10 @@ export interface RunHistoryRecord {
    * The `--idempotency-key` value supplied to `rocky run`, if any.
    */
   idempotency_key?: string | null;
+  /**
+   * The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.
+   */
+  model_decisions?: RunModelDecisionRecord[];
   /**
    * Per-model execution details for this run.
    */
@@ -101,6 +109,46 @@ export interface RunHistoryRecord {
    * Resolved caller identity (Unix `$USER` / Windows `$USERNAME`). `None` in CI / container contexts where no human caller is discernible.
    */
   triggering_identity?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * The person a checked named token stands for (`rocky serve --token-file`).
+ *
+ * It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+ */
+export interface JobActor {
+  /**
+   * The person: the entry's `name` in the token file.
+   */
+  name: string;
+  /**
+   * Which of that person's tokens was used. Absent when the record does not say.
+   */
+  token_id?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * One persisted skip, build or reuse decision in `rocky history`.
+ *
+ * The values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.
+ */
+export interface RunModelDecisionRecord {
+  /**
+   * `build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.
+   */
+  decision: string;
+  /**
+   * The model's name.
+   */
+  model_name: string;
+  /**
+   * Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.
+   */
+  reason_code: string;
+  /**
+   * The prior run a `reused` model points to.
+   */
+  reused_from_run_id?: string | null;
   [k: string]: unknown;
 }
 /**

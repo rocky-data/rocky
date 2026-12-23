@@ -5638,11 +5638,14 @@ fn seed_run_history(models_dir: &Path) {
     let now = chrono::Utc::now();
 
     let run = RunRecord {
+        actor: None,
+        model_decisions: Vec::new(),
         run_id: "run-seed-001".to_string(),
         started_at: now,
         finished_at: now + chrono::Duration::seconds(2),
         status: RunStatus::Success,
         models_executed: vec![ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),
@@ -9205,6 +9208,57 @@ async fn schedule_status_reports_waiting_spool_demands() {
     );
     // The claims snapshot is still there, unchanged in shape.
     assert!(sc.get("counts").is_some() && sc.get("tick_lock").is_some());
+
+    client.cancel().await.unwrap();
+}
+
+/// #2901: an every-minute cron plans about 1440 fires in 24 hours. The
+/// tool answer keeps the first 48 and says the list was cut, with the
+/// uncut count from the engine's own snapshot.
+#[tokio::test]
+async fn schedule_status_caps_planned_fires_and_says_so() {
+    let dir = TempDir::new().unwrap();
+    write_project_with_policy(
+        dir.path(),
+        &dir.path().join("test.duckdb"),
+        "[pipeline.p.schedule]\ncron = \"* * * * *\"\ntimezone = \"UTC\"\n",
+    );
+    // A fire anchor one minute ago, so the cron has planned fires.
+    let state_path = rocky_core::state::resolve_state_path(None, &dir.path().join("models")).path;
+    let store = rocky_core::state::StateStore::open(&state_path).unwrap();
+    let anchor = chrono::Utc::now() - chrono::Duration::minutes(1);
+    store
+        .put_schedule_state(
+            "p",
+            &rocky_core::schedule::record::ScheduleStateRecord {
+                last_fire_logical_ts: Some(anchor.to_rfc3339()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+    let server = RockyMcpServer::new(dir.path().join("rocky.toml"));
+
+    let client = connect(server).await;
+    let result = client
+        .call_tool(CallToolRequestParams::new("schedule_status"))
+        .await
+        .expect("schedule_status call");
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let sc = result
+        .structured_content
+        .expect("schedule_status returns structured content");
+    let p = &sc["pipelines"][0];
+    assert_eq!(p["pipeline"], "p", "{p}");
+    let fires = p["planned_fires"].as_array().expect("planned_fires");
+    assert_eq!(fires.len(), 48, "{p}");
+    assert_eq!(p["planned_fires_truncated"], serde_json::json!(true), "{p}");
+    let total = p["planned_fires_total"]
+        .as_u64()
+        .expect("planned_fires_total");
+    // 24 hours of minutes, give or take the slot already due.
+    assert!((1430..=1440).contains(&total), "{p}");
 
     client.cancel().await.unwrap();
 }

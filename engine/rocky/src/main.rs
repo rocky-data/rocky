@@ -178,6 +178,15 @@ struct Cli {
     #[arg(long = "principal-id", global = true, value_name = "ID")]
     principal_id: Option<String>,
 
+    /// Read who is acting from stdin. `rocky serve` starts a job with it; see
+    /// `rocky_core::serve_caller`.
+    #[arg(
+        long = "caller-from-stdin",
+        hide = true,
+        conflicts_with = "principal_id"
+    )]
+    caller_from_stdin: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -185,7 +194,11 @@ struct Cli {
 /// Resolve who is acting, for the `principal_ref` every decision row carries
 /// (RV4-P1).
 ///
-/// Precedence: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
+/// The person `rocky serve` handed to this process wins ([`adopt_serve_caller`]
+/// refuses to have another name beside it). That is the only way to the source
+/// `serve_token`.
+///
+/// Otherwise the precedence is: `--principal-id`, then `ROCKY_PRINCIPAL_ID`, then
 /// `mcp-<profile>` when `mcp_profile` is set (only `rocky mcp` passes it),
 /// then `unnamed`. An invalid flag or env value is a hard error, the same
 /// fail-closed rule as `ROCKY_PRINCIPAL`. A `ROCKY_PRINCIPAL_ID` that is not
@@ -198,6 +211,9 @@ fn resolve_cli_principal_id(
     flag: Option<&str>,
     mcp_profile: Option<&str>,
 ) -> Result<rocky_core::config::PrincipalRef> {
+    if let Some(caller) = rocky_core::serve_caller::current() {
+        return Ok(caller.clone());
+    }
     let env = match std::env::var("ROCKY_PRINCIPAL_ID") {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -952,12 +968,32 @@ enum Command {
         /// Each pipeline is a node; cross-pipeline `depends_on` edges define
         /// execution order. Layers run in parallel.
         ///
-        /// Incompatible with `--resume` / `--resume-latest`, rejected at parse
-        /// time: a persisted `RunPlan` carrying both never replays the resume
-        /// into its DAG sub-runs (see the `run_plan.dag` arm in `apply.rs`), so
-        /// the plan would apply as a fresh run of every pipeline.
+        /// Incompatible with `--resume` / `--resume-latest`, and with the
+        /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
+        /// `--model`, `--models`, `--idempotency-key`,
+        /// `--governance-override`, `--env`, `--all`). Rejected at parse time: a
+        /// persisted `RunPlan` carrying one of those never replays it into
+        /// its DAG sub-runs (see the `run_plan.dag` arm in `apply.rs`), so
+        /// the plan would apply as an unscoped run of every pipeline (#3040).
+        /// `ROCKY_IDEMPOTENCY_KEY` in the environment conflicts too: clap
+        /// counts an env-var value as given.
         /// Applies to the default plan subcommand only.
-        #[arg(long, conflicts_with_all = ["resume", "resume_latest"], global = false)]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "resume",
+                "resume_latest",
+                "filter",
+                "pipeline",
+                "model",
+                "models",
+                "idempotency_key",
+                "governance_override",
+                "env",
+                "all",
+            ],
+            global = false
+        )]
         dag: bool,
 
         /// Caller-supplied opaque key used to dedup this run against prior
@@ -1187,13 +1223,31 @@ enum Command {
         /// Each pipeline is a node; cross-pipeline `depends_on` edges define
         /// execution order. Layers run in parallel.
         ///
-        /// Incompatible with `--resume` / `--resume-latest`, rejected at parse
-        /// time. `run_with_dag` takes no resume arguments and its sub-runner
-        /// passes `None` for both, so the combination used to run every
-        /// pipeline FRESH while reporting success — the #1543 fail-open shape,
-        /// on the widest-blast-radius path. Same reasoning as the `--models`
-        /// bail below; `--watch` already names both flags.
-        #[arg(long, conflicts_with_all = ["resume", "resume_latest"])]
+        /// Incompatible with `--resume` / `--resume-latest`, and with the
+        /// flags the DAG runner does not apply (`--filter`, `--pipeline`,
+        /// `--model`, `--idempotency-key`, `--governance-override`, `--env`,
+        /// `--all`). Rejected at parse time. The runner takes none of those arguments
+        /// and its sub-runner passes `None` for each (a DAG sub-run
+        /// reconciles no masks, so `--env` has nothing to scope), so the
+        /// combination used to run every pipeline unscoped while reporting
+        /// success — the #1543 fail-open shape, on the widest-blast-radius
+        /// path (#3040). `ROCKY_IDEMPOTENCY_KEY` in the environment conflicts
+        /// too: clap counts an env-var value as given. Same reasoning as the
+        /// `--models` bail below.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "resume",
+                "resume_latest",
+                "filter",
+                "pipeline",
+                "model",
+                "idempotency_key",
+                "governance_override",
+                "env",
+                "all",
+            ]
+        )]
         dag: bool,
 
         /// Caller-supplied opaque key used to dedup this run against prior
@@ -1990,6 +2044,12 @@ enum Command {
         pipeline: Option<String>,
     },
 
+    /// Make named tokens for `rocky serve --token-file`
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+
     /// Start HTTP API server exposing the compiler's semantic graph
     Serve {
         /// Models directory (defaults to `models`)
@@ -2027,7 +2087,30 @@ enum Command {
         /// `--allowed-host` or `--allowed-origin` is given.
         #[arg(long)]
         token: Option<String>,
-        /// What `--token` may do. `full` (the default) reaches every route.
+        /// A TOML file with one named token per entry, so each job record says
+        /// who submitted it. Falls back to `ROCKY_SERVE_TOKEN_FILE`. Replaces
+        /// `--token`, `--token-scope` and `--read-only`, which are refused
+        /// with it. Every API request then needs a token, on loopback too,
+        /// except `GET /api/v1/health` and the signed webhook. `--scheduler`
+        /// needs `ROCKY_WEBHOOK_SECRET`. The file is read on every request
+        /// with a token, so a revoked token stops at once. It must be outside
+        /// the project, and not writable by other local users. A `full` entry
+        /// is accepted only on a loopback bind with no `--allowed-host` and no
+        /// `--allowed-origin`, or with `--tls-terminated`. Unix only.
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// States that a proxy in front of this server terminates TLS, and
+        /// that nothing else on the network reaches its port. The server
+        /// speaks plain http and cannot check either. It then accepts `full`
+        /// named tokens on a shared server, so people can run, apply and
+        /// approve through the proxy. Needs `--token-file`, and
+        /// `--allowed-host` with the proxy's name. Checks `Host` on every
+        /// bind, marks the session cookie `Secure`, and refuses a sign-in or
+        /// a write from a page loaded over `http` (loopback excepted).
+        #[arg(long = "tls-terminated")]
+        tls_terminated: bool,
+        /// What `--token` may do. `full` (the default) reaches every route,
+        /// but cannot approve: that needs a named token (see `--token-file`).
         /// `read-only` authenticates the same way but is refused `403` on any
         /// request whose method is not `GET`, `HEAD`, or `OPTIONS`. Falls
         /// back to `ROCKY_SERVE_TOKEN_SCOPE`. Setting a scope without a token
@@ -2052,11 +2135,12 @@ enum Command {
         /// source, build with `--features ui`. On loopback with no token
         /// configured, a per-process token is generated: a new one each time
         /// the server starts. It is full scope (operator mode: the UI can
-        /// run, plan, approve and apply as the user running the server)
-        /// unless `--read-only` is given, or `--allowed-host` /
-        /// `--allowed-origin` mark the server as shared. Operator mode is
-        /// for a single-user machine. On a shared host, or any non-loopback
-        /// host, pass `--token` with `--read-only`. With `--scheduler`,
+        /// run, plan and apply as the user running the server, and cannot
+        /// approve: that needs a named token, see `--token-file`) unless
+        /// `--read-only` is given, or `--allowed-host` / `--allowed-origin`
+        /// mark the server as shared. Operator mode is for a single-user
+        /// machine. On a shared host, or any non-loopback host, pass
+        /// `--token` with `--read-only`. With `--scheduler`,
         /// `ROCKY_WEBHOOK_SECRET` is required. Prints the address to open,
         /// token included.
         #[arg(long)]
@@ -2065,7 +2149,8 @@ enum Command {
         /// front of the server. Repeat for each. The `Host` check runs on
         /// every loopback bind and on every `--ui` bind: loopback names and
         /// the bind host are always accepted; any other `Host` is refused
-        /// `421`. A non-loopback bind without `--ui` runs no `Host` check.
+        /// `421`. A non-loopback bind runs the check only with `--ui` or
+        /// `--tls-terminated`.
         /// With `--ui`, marks the server as shared, so the UI keeps a
         /// read-only token.
         #[arg(long = "allowed-host", value_name = "HOST")]
@@ -2233,6 +2318,11 @@ enum Command {
         /// `rocky ci-diff --working-tree`).
         #[arg(long)]
         working_tree: bool,
+        /// Read `data/seed.sql` from the `HEAD` commit instead of the working
+        /// tree, so an uncommitted seed never runs. `rocky serve`'s
+        /// lineage-diff job passes it. The default reads the file on disk.
+        #[arg(long)]
+        seed_from_head: bool,
     },
 
     /// Scaffold a new warehouse adapter crate
@@ -3537,6 +3627,38 @@ enum StateAction {
     },
 }
 
+/// Subcommands under `rocky token`.
+#[derive(Subcommand)]
+enum TokenAction {
+    /// Make a 256-bit secret and the `[[token]]` entry for it.
+    ///
+    /// The secret goes to stderr, once, and Rocky stores it nowhere. The
+    /// entry goes to stdout and holds a digest, so `>>` to a file saves the
+    /// entry without the secret. A bad value is refused before anything
+    /// prints. Do not run this in CI: a CI log keeps the secret.
+    New {
+        /// This token's own id, such as `alice-laptop`. Never reuse one: this
+        /// command cannot see your file, so it cannot check.
+        #[arg(long)]
+        token_id: String,
+        /// The person who will hold the token, such as `alice`.
+        #[arg(long)]
+        name: String,
+        /// `human`, or `agent` for a token whose jobs follow the agent policy
+        /// rules and which cannot approve.
+        #[arg(long, value_enum)]
+        class: PolicyPrincipalArg,
+        /// What the token may do. `full` runs, applies and approves;
+        /// `read-only` only reads.
+        #[arg(long, value_parser = ["full", "read-only"])]
+        scope: String,
+        /// When the token stops working: an RFC 3339 time in the future, such
+        /// as `2027-06-30T00:00:00Z`, or `never`.
+        #[arg(long)]
+        expires: String,
+    },
+}
+
 /// Subcommands under `rocky state schedule`.
 #[derive(Subcommand)]
 enum ScheduleAction {
@@ -3707,6 +3829,37 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {
     // Windows has no SIGPIPE; `WriteFile` on a closed pipe returns an error
     // that Rust surfaces as `ErrorKind::BrokenPipe` without aborting.
+}
+
+/// Take the caller that `rocky serve` wrote to this job's stdin, then point
+/// stdin at `/dev/null`, so nothing this process starts gets the channel.
+fn adopt_serve_caller(principal_id: Option<&str>) -> Result<()> {
+    // clap checks `conflicts_with` only for a flag given before the
+    // subcommand; one placed after it reaches `cli.principal_id` unchecked.
+    if principal_id.is_some() {
+        anyhow::bail!(
+            "{} cannot be used with --principal-id: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
+    if std::env::var_os("ROCKY_PRINCIPAL_ID").is_some() {
+        anyhow::bail!(
+            "{} cannot be used with ROCKY_PRINCIPAL_ID: they could name two people",
+            rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG
+        );
+    }
+    rocky_core::serve_caller::adopt(std::io::stdin().lock())?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let null = std::fs::File::open("/dev/null").context("failed to open /dev/null")?;
+        // SAFETY: both descriptors are open, and no other thread exists yet, so
+        // nothing else is using stdin. `dup2` clears close-on-exec on the copy.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("failed to close the job's stdin");
+        }
+    }
+    Ok(())
 }
 
 /// Synchronous entry point. Parses the CLI first so clap can handle
@@ -3931,6 +4084,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "Integrations and tooling",
         &[
             "serve",
+            "token",
             "lsp",
             "export-schemas",
             "export-openapi",
@@ -4026,6 +4180,10 @@ fn main() -> Result<()> {
     reset_sigpipe();
 
     let cli = parse_cli();
+    // Before anything here can start a process or a thread.
+    if cli.caller_from_stdin {
+        adopt_serve_caller(cli.principal_id.as_deref())?;
+    }
     // A Pipes writer must receive EPIPE as a Rust error. With SIG_DFL,
     // Dagster closing its stream would kill this process before the run
     // releases its idempotency claim. Keep the ordinary CLI pipe behavior
@@ -4318,7 +4476,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!("`rocky review --status` needs a <plan-id>");
                 };
-                rocky_cli::commands::run_review_status(&cli.config, &plan_id, json)
+                rocky_cli::commands::run_review_status(&state_path, &plan_id, json)
             } else {
                 let Some(plan_id) = plan_id else {
                     anyhow::bail!(
@@ -4655,6 +4813,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                             pipeline.as_deref(),
                             models_dir.as_deref(),
                             &selection,
+                            rocky_cli::selection::UnparseableModels::Refuse,
                         )?;
                         match set.len() {
                             0 => anyhow::bail!(
@@ -4856,6 +5015,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                     pipeline.as_deref(),
                     models_dir.as_deref(),
                     &selection,
+                    rocky_cli::selection::UnparseableModels::Keep,
                 )?;
                 if set.is_empty() {
                     // dbt semantics: an empty selection is "nothing to do",
@@ -5676,6 +5836,8 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             port,
             watch,
             token,
+            token_file,
+            tls_terminated,
             token_scope,
             read_only,
             allowed_origins,
@@ -5741,8 +5903,38 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
                 poll_interval_seconds,
                 drain_timeout_seconds,
                 serve_state_path.as_deref(),
+                token_file,
+                tls_terminated,
             )
             .await
+        }
+        Command::Token {
+            action:
+                TokenAction::New {
+                    token_id,
+                    name,
+                    class,
+                    scope,
+                    expires,
+                },
+        } => {
+            if matches!(cli.output, Some(OutputFormat::Json | OutputFormat::Md)) {
+                anyhow::bail!(
+                    "rocky token new prints text only, so that its secret does not end up in a \
+                     document that gets logged. Drop --output"
+                );
+            }
+            rocky_cli::commands::run_token_new(
+                &rocky_cli::commands::NewToken {
+                    token_id,
+                    name,
+                    class: class.into(),
+                    scope: scope.parse()?,
+                    expires,
+                },
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }
         Command::Lsp { stdio: _ } => {
             rocky_cli::commands::run_lsp(cli.state_path.clone(), cli.state_namespace.clone()).await
@@ -5837,6 +6029,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             base_ref,
             models,
             working_tree,
+            seed_from_head,
         } => rocky_cli::commands::run_lineage_diff(
             &cli.config,
             &state_path,
@@ -5845,6 +6038,7 @@ async fn run_async(cli: Cli, json: bool) -> Result<()> {
             json,
             cli.cache_ttl,
             rocky_cli::commands::ci_diff_mode(working_tree),
+            rocky_cli::commands::seed_read(seed_from_head),
         ),
         Command::InitAdapter { name } => rocky_cli::commands::run_init_adapter(&name),
         Command::Connector { subcommand } => match subcommand {
@@ -7191,6 +7385,10 @@ mod tests {
                   call already runs on an 8 MB spawned thread"
     )]
     fn dag_conflicts_with_the_resume_flags() {
+        // `ROCKY_IDEMPOTENCY_KEY` set by another test thread would make the
+        // bare `--dag` positive control below a clap conflict (#3040).
+        let _guard = ENV_LOCK.lock().unwrap();
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
         for conflicting in [
             vec!["rocky", "run", "--dag", "--resume-latest"],
             vec!["rocky", "run", "--dag", "--resume", "run-1"],
@@ -7236,6 +7434,86 @@ mod tests {
             panic!("expected the run command");
         };
         assert!(resume_latest && !dag);
+    }
+
+    /// `--dag` drops `--filter`, `--pipeline`, `--model`, `--idempotency-key`,
+    /// `--governance-override` and `--env` (and `plan --dag` drops `--models`)
+    /// (#3040): the runner has no slot for them, so the combination used to
+    /// run every pipeline unscoped and exit 0. Both `run` and `plan` must fail
+    /// at parse time, also when the key comes from `ROCKY_IDEMPOTENCY_KEY`.
+    /// Bare `--dag`, and each flag without `--dag`, must still parse.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "expects a PARSE FAILURE, which the Cli-returning helper cannot express; the \
+                  call already runs on an 8 MB spawned thread"
+    )]
+    fn dag_conflicts_with_scope_flags_the_runner_drops() {
+        fn parses(args: &[&str]) -> bool {
+            std::thread::scope(|s| {
+                let owned: Vec<String> = args.iter().map(ToString::to_string).collect();
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(s, move || Cli::try_parse_from(&owned).is_ok())
+                    .expect("spawn parser thread")
+                    .join()
+                    .expect("parser thread panicked")
+            })
+        }
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
+        for conflicting in [
+            vec!["rocky", "run", "--dag", "--filter", "client=acme"],
+            vec!["rocky", "run", "--dag", "--pipeline", "p1"],
+            vec!["rocky", "run", "--dag", "--model", "m"],
+            vec!["rocky", "run", "--dag", "--idempotency-key", "k1"],
+            vec!["rocky", "run", "--dag", "--governance-override", "{}"],
+            vec!["rocky", "run", "--dag", "--env", "prod"],
+            vec!["rocky", "run", "--dag", "--all"],
+            vec!["rocky", "plan", "--dag", "--all"],
+            vec!["rocky", "plan", "--dag", "--filter", "client=acme"],
+            vec!["rocky", "plan", "--dag", "--pipeline", "p1"],
+            vec!["rocky", "plan", "--dag", "--model", "m"],
+            vec!["rocky", "plan", "--dag", "--models", "other_models"],
+            vec!["rocky", "plan", "--dag", "--idempotency-key", "k1"],
+            vec!["rocky", "plan", "--dag", "--governance-override", "{}"],
+            vec!["rocky", "plan", "--dag", "--env", "prod"],
+        ] {
+            assert!(
+                !parses(&conflicting),
+                "{conflicting:?} must be a clap conflict"
+            );
+        }
+
+        // Positive controls: `--dag` alone, and each flag without `--dag`.
+        for ok in [
+            vec!["rocky", "run", "--dag"],
+            vec!["rocky", "plan", "--dag"],
+            vec!["rocky", "run", "--env", "prod"],
+            vec!["rocky", "plan", "--env", "prod"],
+            vec!["rocky", "run", "--all"],
+            vec!["rocky", "plan", "--all"],
+            vec!["rocky", "plan", "--models", "other_models"],
+            vec!["rocky", "plan", "--governance-override", "{}"],
+        ] {
+            assert!(parses(&ok), "{ok:?} must parse");
+        }
+
+        // The key from the environment counts as given: clap treats an
+        // env-var value as explicit when it checks conflicts.
+        set_env("ROCKY_IDEMPOTENCY_KEY", "from-env");
+        let run_dag = parses(&["rocky", "run", "--dag"]);
+        let plan_dag = parses(&["rocky", "plan", "--dag"]);
+        remove_env("ROCKY_IDEMPOTENCY_KEY");
+        assert!(
+            !run_dag,
+            "ROCKY_IDEMPOTENCY_KEY must conflict with run --dag"
+        );
+        assert!(
+            !plan_dag,
+            "ROCKY_IDEMPOTENCY_KEY must conflict with plan --dag"
+        );
     }
 
     fn parse_run_idempotency_key(args: &[&str]) -> Option<String> {
@@ -7451,6 +7729,9 @@ mod tests {
         // `ClientConfig::builder()` consults the process-level default first
         // and only falls back to the (ambiguous, panicking) crate-feature
         // detection when none is installed. After the install it builds.
+        // rustls 0.23.49 deprecates `builder()`. It stays here because
+        // `builder_with_provider()` would skip the lookup under test.
+        #[allow(deprecated)]
         let _config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
@@ -7769,16 +8050,25 @@ mod tests {
     }
 
     #[test]
-    fn plan_accepts_all_dag_and_parallel() {
+    fn plan_accepts_dag_and_parallel_but_not_all_with_dag() {
         let _guard = ENV_LOCK.lock().unwrap();
         remove_env("ROCKY_IDEMPOTENCY_KEY");
         let (all, dag, parallel) = parse_plan_flags(
-            &["rocky", "plan", "--all", "--dag", "--parallel", "4"],
+            &["rocky", "plan", "--all", "--parallel", "4"],
             |_, _, _, _, _, all, _, _, _, _, _, _, _, _, _, _, _, _, parallel, dag, _, _| {
                 (all, dag, parallel)
             },
         );
         assert!(all);
+        assert!(!dag);
+        assert_eq!(parallel, 4);
+        // `--all` with `--dag` is a clap conflict (#3056).
+        let (_, dag, parallel) = parse_plan_flags(
+            &["rocky", "plan", "--dag", "--parallel", "4"],
+            |_, _, _, _, _, all, _, _, _, _, _, _, _, _, _, _, _, _, parallel, dag, _, _| {
+                (all, dag, parallel)
+            },
+        );
         assert!(dag);
         assert_eq!(parallel, 4);
     }

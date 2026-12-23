@@ -98,9 +98,11 @@ Read routes return the same payloads as the matching CLI command, byte for byte.
 | `GET /api/v1/freshness` (`?pipeline=`) | `rocky freshness --output json` | `checked_at`. Error messages are fixed text with no warehouse error, paths are cut, and it creates no DuckDB file. A busy state store is `503 engine_busy`. See below. |
 | `GET /api/v1/estimate` (`?model=`, `?pipeline=`) | `rocky estimate --output json` | `raw_explain` is empty, `explain_failed` reasons are fixed text, and it creates no DuckDB file. See below. |
 
-To approve a plan, use `POST /api/v1/jobs/approve` or `rocky review <plan-id> --approve`.
+To approve a plan, use `POST /api/v1/jobs/approve` with a person's [named token](#named-tokens), or `rocky review <plan-id> --approve` in a terminal.
 
-`GET /api/v1/policy` returns the rules in file order with the fields that decide an outcome (scope, effect, `verify_after`, not `conditions`, which the engine parses and never evaluates), and the freezes in force that the read could see. It never writes. On a remote `[state]` backend it does not download the authoritative ledger, because that would replace the local file. It then reports `freeze_sources.ledger` as `local_mirror`, so a caller can tell a complete answer from a possibly stale one.
+`can_approve` in `GET /api/v1/meta` says whether the token on the request may approve.
+
+`GET /api/v1/policy` returns the rules in file order with the fields that decide an outcome (scope, effect, `verify_after`, not `conditions`, which the engine parses and never evaluates), and the freezes in force that the read could see. It never writes. On a remote `[state]` backend it does not download the authoritative ledger, because that would replace the local file. It then reports `freeze_sources.ledger` as `local_mirror`, so a caller can tell a complete answer from a possibly stale one. Each rule's `autonomy_budget.used` counts the verify-after failures the rule burned inside its `window`. It is left out when the ledger is `local_mirror`, because a stale or missing local copy would show a count that is too low.
 
 Six routes have no CLI command to match: `GET /api/v1/health`, `/project`, `/models`, `/models/{name}`, `/dag/layers` and `/dag/status`. They return typed payloads with published schemas. `GET /api/v1/meta` lists the `estate` capability for the five estate routes and `project` for the project route.
 
@@ -172,7 +174,7 @@ The polled result is the same payload the CLI would have produced. A submitted j
 
 `GET /api/v1/jobs` lists the jobs the server knows, newest `submitted_at` first: every job in flight, and the 50 newest finished ones. A job in flight is never cut. The body is `{"jobs": [...], "complete": true}`, and each entry is what `GET /api/v1/jobs/{id}` serves for that id, scrubbed the same way. A read-only token can read it. A `rocky run` holds the state store for its whole run. While another process holds it, the list answers from the server's memory with `"complete": false`: every job this server process can cancel is listed, and any other job is unknown. Never read `"complete": false` as "no other jobs". A record that cannot be decoded is left out of the list, with a warning in the server log, and the list then says `"complete": false` too. While this server process runs a job, its entry, and its `GET /api/v1/jobs/{id}`, carry `terminates_delivered`: how many SIGTERMs have been delivered to it. A job without that field cannot be cancelled here.
 
-The routes `/jobs/promote`, `/jobs/compact` and `/jobs/diff` are not in the diagram. They plan or read, and mutate nothing. Every route validates its body first and answers `400 bad_request` before the job starts, or before it takes the lock. A field no job takes answers `400` on every route; it is never ignored. All sit behind the same write gate as `run`: a read-only token gets `403`.
+The routes `/jobs/promote`, `/jobs/compact`, `/jobs/diff` and `/jobs/lineage_diff` are not in the diagram. They plan or read, and mutate nothing. Every route validates its body first and answers `400 bad_request` before the job starts, or before it takes the lock. A field no job takes answers `400` on every route; it is never ignored. All sit behind the same write gate as `run`: a read-only token gets `403`.
 
 | Route | Runs | Body | Lock |
 |---|---|---|---|
@@ -183,11 +185,14 @@ The routes `/jobs/promote`, `/jobs/compact` and `/jobs/diff` are not in the diag
 | `/jobs/promote` | `rocky plan promote <name>` | `{"name": "<branch>", "base": "<ref>", "pipeline": "<name>"}`, `name` required | none |
 | `/jobs/compact` | `rocky compact <table>` or `rocky compact --catalog <name>` | exactly one of `{"table": "<catalog.schema.table>"}` or `{"catalog": "<name>"}` | none |
 | `/jobs/diff` | `rocky ci-diff [<base>]` | optional `{"base": "<ref>", "semantic": true}` | one diff at a time |
+| `/jobs/lineage_diff` | `rocky lineage-diff [<base>]` | optional `{"base": "<ref>"}` | one diff at a time |
 | `/jobs/product_approve` | `rocky product approve <name>` | `{"name": "<product>", "expect_spec_digest": "<digest>"}`, both required | mutation |
 | `/jobs/approve` | `rocky review <plan_id> --approve` | `{"plan_id": "<64 lowercase hex>"}` | mutation |
 | `/jobs/apply` | `rocky apply <plan_id>` | `plan_id`, optional `expect_spec_digest` | mutation |
 
 A `diff` job is read-only. The job writes nothing itself, except its job record. The server stores that record in its state store, which by default is `models/.rocky-state.redb`, inside the project. A seed committed at `HEAD` runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. It reads `data/seed.sql` from the `HEAD` commit, never from the working tree, so an uncommitted seed does not run. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`: in a partial clone a missing object fails the job with a message that names the partial clone, and nothing is fetched. Git older than 2.45 ignores `GIT_NO_LAZY_FETCH`, so the job refuses a partial clone on such a git. It does not take the mutation lock, so it never blocks a run. A second `diff` submitted while one runs answers `409 mutation_in_progress` with the running job's `running_job_id`. It diffs the `HEAD` commit, so uncommitted edits are not compared. Any other body field is `400 bad_request`, naming the field. The result is the `rocky ci-diff` output, including its lineage fields.
+
+A `lineage_diff` job follows the same rules as `diff`. It compares the same two commits. Its result is the `rocky lineage-diff` output. For each changed column it lists the downstream columns that read it on `HEAD`. For a removed column it adds `consumer_impact`: each model that read the column, marked `repaired`, `deleted`, `newly_broken` or `unknown`. The result names both refs (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It takes only `base`: `semantic` answers `400`. It shares one slot with `diff`, so while either runs, a second of either kind answers `409 mutation_in_progress`.
 
 Jobs that take the mutation lock answer `409 mutation_in_progress` while another one holds it. A run holds the local state store for its whole run, even on a remote `[state]` backend, so retry a refused freeze when that run ends. To stop a running job, cancel it.
 
@@ -211,7 +216,14 @@ A plan it cannot read goes on to the child, which fails on it. `/jobs/apply` and
 
 **Spec digests.** A plan bound to a data product needs `expect_spec_digest`, passed as `rocky apply --expect-spec-digest <digest>`. The engine's refusals are plain errors, not coded ones. The digest must come from the caller's own record of the approved spec (`approval.spec_digest` in `rocky product status`), never from the plan. The server answers `400 bad_request` before it takes the lock if the value is empty, holds a space or control character, starts with `-`, or is over 200 characters. `/jobs/product_approve` passes the digest as `--expect-digest`. Its `name` is an ASCII letter or `_`, then letters, digits or `_`. The job approves the working spec only if its digest is exactly that value. Otherwise it fails with `approval-digest-mismatch` and writes nothing.
 
-**Approver identity.** An approval records the approver as `<server git email> (http_api)`: the channel, not the person. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. The ledger row records an `unnamed` human: the approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
+**Approver identity.** Only a person's [named token](#named-tokens) may approve. This holds for `/jobs/approve` and `/jobs/product_approve`, on loopback too:
+
+| Status | When |
+|---|---|
+| `403 approval_needs_named_token` | The server has no token file, so it cannot say who approved. |
+| `403 agent_token_cannot_approve` | The token has class `agent`. |
+
+The approval names the token's holder. It also records the server's git identity, as `approver`. If `git config user.email` cannot be resolved, or is `unknown`, the job fails with `approver_identity_unresolved` and writes nothing. Job subprocesses carry `ROCKY_SESSION_SOURCE=http_api`. That does not prove a browser made the call. The approve job drops the server's `ROCKY_PRINCIPAL_ID` and `ROCKY_PRINCIPAL`, and a `--principal-id` flag on `rocky serve` does not reach any job.
 
 `POST /api/v1/jobs/{id}/cancel` stops a job this server process started. It takes no body. The first request sends the job's process group `SIGTERM` and answers `202 {"job_id": ..., "signal": "terminate", "terminates_delivered": 1}`. `terminates_delivered` is the server's own count of SIGTERMs delivered to the job, this one included. A run of a replication pipeline handles it like Ctrl-C: it finishes the copies in flight, saves their state and exits. Other jobs stop at once. The second request sends `SIGTERM` again and also answers `"signal": "terminate"`. A run takes it as a forced exit: it cancels the warehouse statements it still waits on, then exits. If the job is still running 15 seconds later, the server sends `SIGKILL`. A third request sends `SIGKILL` at once and answers `"signal": "kill"`. On Windows every request kills the job. The route answers `202` only after the signal reached the job. The job then ends `cancelled`, or `succeeded` if it still exits 0. It keeps the mutation lane until its subprocess has exited. Errors:
 
@@ -252,17 +264,18 @@ Run `rocky serve` next to your application, one process per project.
 
 ### Security defaults
 
-`rocky serve` is a single-tenant sidecar, not a shared server. It binds `127.0.0.1` by default. One optional shared-secret bearer token (`--token` or `ROCKY_SERVE_TOKEN`) is the only auth. It is not a user system.
+`rocky serve` is a single-tenant sidecar, not a shared server. It binds `127.0.0.1` by default. It authenticates with one shared-secret bearer token (`--token` or `ROCKY_SERVE_TOKEN`), or with a file of [named tokens](#named-tokens), one or more per person. It is not a user system.
 
 | Setup | What happens |
 |---|---|
 | Loopback, no token | No request is asked for a token. Any process on the machine can read model SQL, run history and the governor ledger, and call the mutating routes. A handler's own checks still apply (`400` for an unparseable body, `409` for a second `run`, the webhook HMAC when `ROCKY_WEBHOOK_SECRET` is set). The host check blocks web pages. |
 | Token set | The Bearer check runs on every request whose path is not exempt. |
-| Non-loopback `--host` | Requires a token, or `rocky serve` refuses to start. `--ui` also requires a read-only token. |
+| Token file set | As above, and each request is the person whose token it carries. Loopback is no exception. |
+| Non-loopback `--host` | Requires a token or a token file, or `rocky serve` refuses to start. With `--ui`, a shared token must be read-only. |
 
 Exempt from the token, whatever the method: `GET /api/v1/health`, and `POST /api/v1/hooks/trigger/{pipeline}` (one path segment), which checks an `X-Rocky-Signature` HMAC instead. A CORS preflight (`OPTIONS`) is answered before the check. The UI's own files under `/ui/` are public: they carry no data.
 
-**Host and origin checks.** On every loopback bind and every `--ui` bind, a request whose `Host` is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, any port), the bind host or an `--allowed-host` entry gets `421 host_not_allowed` before routing. A present `Origin` that is neither the server's own nor an `--allowed-origin` entry gets `403 origin_not_allowed`. The check reads the origin's host, so any port on an allowed host passes. Both stop DNS rebinding, where a web page points its own domain at `127.0.0.1` and calls `POST /api/v1/jobs/run`. `GET /api/v1/health` skips both. A non-loopback bind without `--ui` runs no host check, because names such as a service name or pod IP are unknowable: it must carry a token. Behind a reverse proxy that sends its own name as `Host`, pass it with `--allowed-host`.
+**Host and origin checks.** On every loopback bind, every `--ui` bind and with `--tls-terminated`, a request whose `Host` is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, any port), the bind host or an `--allowed-host` entry gets `421 host_not_allowed` before routing. A present `Origin` that is neither the server's own nor an `--allowed-origin` entry gets `403 origin_not_allowed`. The check reads the origin's host, so any port on an allowed host passes. Both stop DNS rebinding, where a web page points its own domain at `127.0.0.1` and calls `POST /api/v1/jobs/run`. `GET /api/v1/health` skips both. A non-loopback bind runs the host check only with `--ui` or `--tls-terminated`. Otherwise names such as a service name or pod IP are unknowable, so it must carry a token. Behind a reverse proxy that sends its own name as `Host`, pass it with `--allowed-host`.
 
 **CORS** is empty by default. Declare each browser origin with `--allowed-origin <ORIGIN>`. Methods: `GET`, `POST`, `OPTIONS`. Headers: `Authorization`, `Content-Type`. CORS authenticates nothing: it decides what a browser may read.
 
@@ -276,6 +289,109 @@ read-only token
 
 The rule reads the HTTP method, not a path list, so future routes are covered. It classifies the method, not the handler, so a `GET` that mutates would pass. It covers only routes inside the authenticated router.
 
+### Named tokens
+
+With one shared token, the server cannot tell two people apart. A token file gives each person a token of their own. The server then records who submitted a job and who stopped it.
+
+```bash
+rocky serve --token-file /etc/rocky/tokens.toml   # or ROCKY_SERVE_TOKEN_FILE
+```
+
+The file holds one entry per token. It stores a digest, never the secret:
+
+```toml
+[[token]]
+token_id = "alice-laptop"          # this token; unique, never reused
+name = "alice"                     # the person
+class = "human"                    # or "agent"
+scope = "full"                     # or "read-only"
+digest = "sha256:<64 hex digits>"
+expires = "2027-06-30T00:00:00Z"   # or "never"
+revoked = false
+```
+
+To make a token, run [`rocky token new`](/reference/commands/development/#rocky-token-new). It works on a copy of the file here, because the server reads the live one on each request:
+
+```bash
+cd /etc/rocky
+cp -p tokens.toml tokens.new
+rocky token new --token-id alice-laptop --name alice \
+  --class human --scope full --expires 2027-06-30T00:00:00Z >> tokens.new
+mv tokens.new tokens.toml
+```
+
+The entry goes to the file. The secret appears on your terminal once. Give it to its owner: Rocky does not store it. Do not run this in CI, where the log keeps the secret.
+
+The server accepts only a secret of this shape: `rocky_` and 64 lowercase hex digits. Every field is required. `name` and `token_id` take lowercase letters, digits, `.`, `_` and `-`, at most 63 characters.
+
+**Where the file may be.** The server refuses to start if a rule below is broken:
+
+- The file is outside the project: the directory of `rocky.toml`, the models directory and the contracts directory. Anything that can edit the project could otherwise add a token.
+- The file, and every directory and symlink on the way to it, belongs to the server's user or to root. Group and others cannot write to them. The server reads the owner and the mode bits, not ACLs.
+- The server runs on Linux or macOS. On Windows it cannot check who may write the file, so it refuses `--token-file`.
+
+**A token file closes the other ways in.** `--token`, `--token-scope`, `--read-only` and their variables are errors with it. Every API request needs a token, on loopback too, except the [exempt routes](#security-defaults): `GET /api/v1/health` and the signed webhook. With `--scheduler`, `ROCKY_WEBHOOK_SECRET` is required.
+
+**Who may write.** A `full` entry is accepted in two cases:
+
+- The server is on loopback, with no `--allowed-host` and no `--allowed-origin`.
+- A proxy in front terminates TLS, and you say so with `--tls-terminated`. See [Shared writes](#shared-writes).
+
+The server has no TLS, so it cannot protect a personal write secret on a network by itself. On any other server, every entry that is neither revoked nor expired must be `read-only`.
+
+**To revoke a token**, set `revoked = true`. The server reads the file on each request, so the token and its browser sessions stop at once. Keep the entry: a deleted `token_id` could be given to someone else later. To rotate a token, add an entry with a new `token_id` and the same `name`, then revoke the old one. Replace the file in one step (write a new file, then `mv` it). If the file breaks any rule, the server refuses every token with `401` and logs the reason. It logs a new reason at once and repeats the same one at most once a minute. A file that breaks, reads well, then breaks the same way again is logged again at once. A timeout or a temporary read error, such as too many open files, stays at once a minute.
+
+**Class.** `agent` makes every job from that token run with `ROCKY_PRINCIPAL=agent`, so your agent `[policy]` rules apply. It cannot approve: `/jobs/approve` and `/jobs/product_approve` answer `403 agent_token_cannot_approve`. A `human` token does not change a server started with `ROCKY_PRINCIPAL=agent`.
+
+**What is recorded.** The job at `GET /api/v1/jobs/{id}` has `actor` (`name` and `token_id`), and `cancelled_by` once someone stops it. A job the server's own scheduler started (a scheduled run or a webhook) has `from_scheduler: true` and no `actor`. The rows the job writes name the person too:
+
+| Record | Where the name is |
+|---|---|
+| Policy decision, approval, freeze | `rocky audit`: `principal_id`, with `principal_id_source: "serve_token"` and `principal_token_id` |
+| Run | `rocky history --audit`: `actor` |
+| Approval of a plan | `rocky review <plan-id> --status`: `approved_by`, read from the row the review marker points to |
+| Approval of a product | `rocky product status <name>`: `approval.approved_by` |
+| Plan | Stored with the record. No command shows it yet |
+
+`approved_by` holds `id`, `source` and `verified`. It is absent when the approver is unknown. It does not say whether the approver was a person or an agent: a terminal approval made with `ROCKY_PRINCIPAL=agent` reads the same as a person's. For a plan, `rocky audit` shows the class on the approval row, in `principal`. The `approver` beside it still holds the server's git user. Scheduled and webhook runs never carry a token holder's name.
+
+**What it proves.** A job with `actor.name = "alice"` means that a holder of Alice's token sent the request. It is the server's statement. A process on the server's host that can run `rocky` or write the state store can write the same name. So no policy rule or approval gate reads the name, and `principal_id_verified` and `approved_by.verified` stay `false`.
+
+### Shared writes
+
+Several people can run, apply and approve on one server, each with a [named token](#named-tokens). Put a proxy that terminates TLS in front, then start the server with its name:
+
+```bash
+rocky serve --ui --token-file /etc/rocky/tokens.toml \
+  --allowed-host rocky.example.com --tls-terminated
+```
+
+```text
+browser or script ──https──▶ proxy (TLS ends here) ──http──▶ rocky serve
+```
+
+**What the flag states.** `--tls-terminated` is your statement, and the server cannot check it. It says that the proxy terminates TLS, and that nothing else on the network reaches the server's port. A request that goes straight to the port carries its token in clear text, and the server accepts it. Keep the server on loopback beside the proxy. If you bind another address, let a firewall or a network policy admit only the proxy. The [Helm chart](/guides/kubernetes/#shared-writes) can render that policy.
+
+**What the proxy must do:**
+
+- Send the public name as `Host`. nginx needs `proxy_set_header Host $http_host;`, because it sends the upstream name by default.
+- Leave the `Origin`, `Authorization`, `Cookie` and `X-Rocky-UI` headers as they are.
+- Not log the body of `POST /login` or the `Authorization` header.
+
+**What the server then does:**
+
+| Check | Effect |
+|---|---|
+| `--token-file` is missing | The server refuses to start. A shared `--token` gains nothing from this flag. |
+| `--allowed-host` is missing, blank or a loopback name | The server refuses to start. `--allowed-origin` does not replace it. |
+| `Host` is another name | `421 host_not_allowed`, on every bind and without `--ui` too. |
+| The session cookie | Always `Secure`, whatever the proxy sends. |
+| A sign-in or a UI write from an `http://` page | `403`. A loopback page, such as a port-forward, may still use `http`. |
+
+A `full` token can run any job with the server's warehouse credentials. Its name says who asked. It does not limit what they may do.
+
+### The webhook route and TLS
+
 **The webhook route** authenticates itself and ignores the token, so a read-only token does not stop it:
 
 ```text
@@ -287,7 +403,7 @@ The rule reads the HTTP method, not a path list, so future routes are covered. I
 
 Script in a page can reach the unsigned path with no token. Set `ROCKY_WEBHOOK_SECRET` whenever a browser or an untrusted process can reach the server. `--ui --scheduler` refuses to start without it.
 
-The server does not terminate TLS. For per-user identity, TLS, rate limiting or a public perimeter, put the sidecar behind your own gateway. `X-Rocky-Principal` is recorded for audit only and never authorizes anything.
+The server does not terminate TLS. For TLS, rate limiting, single sign-on or a public perimeter, put the sidecar behind your own gateway. To record who submits a job, use [named tokens](#named-tokens). The server reads no name from a request header.
 
 ### Ask the server what it enforces
 
@@ -297,11 +413,11 @@ The server does not terminate TLS. For per-user identity, TLS, rate limiting or 
 
 ### Principals, tenancy and load
 
-**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request. The `X-Rocky-Principal` header does not set the principal the policy plane evaluates.
+**Job principals and policy gating.** A job submitted over HTTP runs `rocky <verb>` as a subprocess. That subprocess inherits the *sidecar's* environment, except `ROCKY_PRINCIPAL_ID`, and takes no principal from the request, with one exception: a [named token](#named-tokens) of class `agent` sets `ROCKY_PRINCIPAL=agent`.
 
-**Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. Decision rows that a job writes read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
+**Job principal ids.** No job submitted over HTTP inherits the sidecar's `ROCKY_PRINCIPAL_ID`, because it names whoever started the server, not the caller. With a [named token](#named-tokens), the decision rows that a job writes name its holder. Without one, they read `unnamed`. A hook the job starts does not get the holder's name: rows it writes with its own `rocky` command read `unnamed`. A `${ROCKY_PRINCIPAL_ID}` in `rocky.toml`, and any hook the job starts, also see it unset. [Scheduled and webhook runs](/guides/running-without-an-orchestrator/#policy-and-freezes-apply-as-they-do-to-rocky-run) still inherit it.
 
-So if agent-scoped `[policy]` rules gate `run` and `apply` in your setup, set `ROCKY_PRINCIPAL=agent` in the sidecar's environment when you launch it. The approve job is the exception: it drops the variable. Without that variable, jobs run as the default `human` principal and the agent-scoped rules never fire, whatever the header says. Run one sidecar per principal class if you need both: one with `ROCKY_PRINCIPAL=agent` for agent traffic, and a separate one for human-driven automation.
+So if agent-scoped `[policy]` rules gate `run` and `apply` in your setup, set `ROCKY_PRINCIPAL=agent` in the sidecar's environment when you launch it. The approve job is the exception: it drops the variable. Without that variable, jobs run as the default `human` principal and the agent-scoped rules never fire. Run one sidecar per principal class if you need both: one with `ROCKY_PRINCIPAL=agent` for agent traffic, and a separate one for human-driven automation.
 
 **Multi-tenancy.** One `rocky serve` process serves one project configuration. For several tenants, run one sidecar per tenant with that tenant's config. This keeps each tenant's state store, compiled graph and credentials apart.
 

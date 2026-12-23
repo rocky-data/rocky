@@ -268,7 +268,7 @@ class PolicyPrincipal4(StrEnum):
     agent = "agent"
 
 
-class PrincipalIdSource5(StrEnum):
+class PrincipalIdSource6(StrEnum):
     """
     The global `--principal-id` flag.
     """
@@ -276,7 +276,7 @@ class PrincipalIdSource5(StrEnum):
     flag = "flag"
 
 
-class PrincipalIdSource6(StrEnum):
+class PrincipalIdSource7(StrEnum):
     """
     The `ROCKY_PRINCIPAL_ID` environment variable.
     """
@@ -284,7 +284,7 @@ class PrincipalIdSource6(StrEnum):
     env = "env"
 
 
-class PrincipalIdSource7(StrEnum):
+class PrincipalIdSource8(StrEnum):
     """
     Derived from the `rocky mcp --profile` the server runs under (`mcp-default`, `mcp-approver`, `mcp-worker`).
     """
@@ -292,12 +292,20 @@ class PrincipalIdSource7(StrEnum):
     mcp_profile = "mcp_profile"
 
 
-class PrincipalIdSource8(StrEnum):
+class PrincipalIdSource9(StrEnum):
     """
     Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].
     """
 
     default = "default"
+
+
+class PrincipalIdSource10(StrEnum):
+    """
+    `rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.
+    """
+
+    serve_token = "serve_token"
 
 
 class SectionAvailability1(StrEnum):
@@ -489,18 +497,23 @@ class AuditDecisionEntry(BaseModel):
     The id of the actor behind the decision (RV4-P1). `null` means unrecorded: the row was written before ids existed. `unnamed` means nobody named the actor.
     """
     principal_id_source: (
-        PrincipalIdSource5
-        | PrincipalIdSource6
+        PrincipalIdSource6
         | PrincipalIdSource7
         | PrincipalIdSource8
+        | PrincipalIdSource9
+        | PrincipalIdSource10
         | None
     ) = None
     """
-    Where the id came from (`flag`, `env`, `mcp_profile`, `default`). `null` when the id is unrecorded.
+    Where the id came from (`flag`, `env`, `mcp_profile`, `default`, `serve_token`). `null` when the id is unrecorded.
     """
     principal_id_verified: bool | None = False
     """
-    Whether anything verified the id. Always `false` today: ids are self-asserted until signed approvals exist. Defaulted, so a consumer reading an older binary's output sees `false`.
+    Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same row. Defaulted, so a consumer reading an older binary's output sees `false`.
+    """
+    principal_token_id: str | None = None
+    """
+    Which of the person's named tokens was used. Present only when the source is `serve_token`.
     """
     reason: str
     """

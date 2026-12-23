@@ -2143,6 +2143,49 @@ pub struct ScopedModelArgs {
 const SAMPLE_MAX_ROWS: usize = 50;
 const SAMPLE_MAX_BYTES: usize = 16 * 1024;
 const CELL_MAX_CHARS: usize = 256;
+
+/// The most `planned_fires` timestamps `schedule_status` returns per pipeline.
+///
+/// The engine lists up to 1440 slots for the next 24 hours, about 33 KB for
+/// an every-minute cron. Many such pipelines can fill an agent's context, so
+/// the MCP answer keeps only the first 48. GET /api/v1/schedule keeps all.
+const MCP_PLANNED_FIRES_CAP: usize = 48;
+
+/// Cut each pipeline's `planned_fires` in a serialized schedule snapshot to
+/// `cap` entries. A cut list gets `planned_fires_truncated: true` and
+/// `planned_fires_total` (the count before this cut), so the cut is never silent. A
+/// list at or under `cap` is left as it is, with neither field.
+///
+/// Errors when the snapshot has no `pipelines` array or a pipeline entry is
+/// not an object: the cap must not be skipped without notice.
+fn cap_planned_fires(value: &mut serde_json::Value, cap: usize) -> Result<(), String> {
+    let pipelines = value
+        .get_mut("pipelines")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("the snapshot has no `pipelines` array")?;
+    for pipeline in pipelines {
+        let pipeline = pipeline
+            .as_object_mut()
+            .ok_or("a `pipelines` entry is not an object")?;
+        let Some(fires) = pipeline.get_mut("planned_fires") else {
+            continue;
+        };
+        let fires = fires
+            .as_array_mut()
+            .ok_or("a `planned_fires` value is not an array")?;
+        let total = fires.len();
+        if total <= cap {
+            continue;
+        }
+        fires.truncate(cap);
+        pipeline.insert(
+            "planned_fires_truncated".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        pipeline.insert("planned_fires_total".to_string(), serde_json::json!(total));
+    }
+    Ok(())
+}
 /// Max distinct values `profile_column` lists in `top_values`; above this the
 /// column is treated as high-cardinality and the value list is omitted.
 const PROFILE_TOP_VALUES_MAX: usize = 25;
@@ -2632,11 +2675,20 @@ impl RockyMcpServer {
     /// agent as "no breaking changes" on a gate — fail-open.
     fn compute_breaking_change(&self, base_ref: &str) -> anyhow::Result<BreakingChangeResult> {
         let source_schemas = self.load_source_schemas()?;
+        // Head and base are read alike, as `rocky compile` reads them (#3009).
+        let target_dialects = rocky_compiler::model_targets::target_dialects(
+            rocky_core::config::load_optional_project_config(Some(&self.config_path))
+                .ok()
+                .flatten()
+                .as_ref(),
+            &self.config_path,
+        );
 
         let config = CompilerConfig {
             models_dir: self.models_dir.clone(),
             contracts_dir: None,
             source_schemas: source_schemas.clone(),
+            target_dialects: target_dialects.clone(),
             ..Default::default()
         };
         let head_compile = match compile::compile(&config) {
@@ -2649,16 +2701,20 @@ impl RockyMcpServer {
             }
         };
 
-        let base_compile =
-            match commands::extract_base_compile(base_ref, &self.models_dir, source_schemas) {
-                Ok(r) => r,
-                Err(reason) => {
-                    return Ok(BreakingChangeResult {
-                        skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
-                        ..Default::default()
-                    });
-                }
-            };
+        let base_compile = match commands::extract_base_compile(
+            base_ref,
+            &self.models_dir,
+            source_schemas,
+            &target_dialects,
+        ) {
+            Ok(r) => r,
+            Err(reason) => {
+                return Ok(BreakingChangeResult {
+                    skipped_reason: Some(format!("base ref '{base_ref}': {reason}")),
+                    ..Default::default()
+                });
+            }
+        };
 
         let base_ir = commands::project_ir_from_compile(&base_compile);
         let head_ir = commands::project_ir_from_compile(&head_compile);
@@ -3247,7 +3303,9 @@ impl RockyMcpServer {
                     .semantic_graph
                     .edges
                     .iter()
-                    .filter(|e| *e.source.model == *model && *e.target.model == **dep)
+                    .filter(|e| {
+                        *e.target.model == **dep && result.semantic_graph.edge_source_is(e, &model)
+                    })
                     .map(|e| e.source.column.to_string())
                     .collect();
                 via_columns.sort();
@@ -3970,6 +4028,7 @@ impl RockyMcpServer {
             env.as_deref(),
             &adapter_type,
             &mut output,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
         )
         .map_err(|e| ToolError::compile_failed(format!("governance preview failed: {e:#}")))?;
 
@@ -4599,6 +4658,7 @@ impl RockyMcpServer {
             &touched,
             rocky_cli::commands::EmptyTouched::Refuse,
             &self.models_dir,
+            &rocky_compiler::model_targets::target_dialects(Some(&cfg), &self.config_path),
             &state_path,
             marker_freezes,
             prior_classifications,
@@ -5855,7 +5915,13 @@ impl RockyMcpServer {
          last submission and outcome, consecutive failures, active claims, and tick-lock state. \
          Reports stored state only — it does NOT evaluate demand (side-effect free; \
          `rocky tick --dry-run` is the evaluation). `next_fire_at` in the past means an overdue \
-         pipeline, not a future promise. Also reports the webhook demands that are waiting in \
+         pipeline, not a future promise. `paused: true` is a runtime hold: the pipeline does \
+         not fire until resumed, and `counts.overdue` leaves it out. `planned_fires` lists a cron pipeline's first cron \
+         slots in the next 24 hours (left out when paused). This tool keeps at most 48 per \
+         pipeline: a longer list is cut, and `planned_fires_truncated: true` and \
+         `planned_fires_total` (the count before this cut; the engine lists at most 1440 slots) \
+         say so; GET /api/v1/schedule has the engine's list. Slots missed between ticks follow \
+         the pipeline's `catchup` setting. Also reports the webhook demands that are waiting in \
          the spool and not yet claimed by a tick, under `spool` (the same reader as GET \
          /api/v1/schedule/spool): `spool.counts.pending` above zero while ticks have stopped \
          means demand is piling up. An unreadable spool is an error, never an empty list. \
@@ -5944,6 +6010,12 @@ impl RockyMcpServer {
                 )
             })?
             .insert("spool".to_string(), spool);
+        cap_planned_fires(&mut value, MCP_PLANNED_FIRES_CAP).map_err(|e| {
+            ToolError::internal(
+                format!("could not cap the planned fires: {e}"),
+                "This is an internal serialization bug.",
+            )
+        })?;
         Ok(Json(value))
     }
 
@@ -8392,6 +8464,48 @@ fn rel_display(root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2901: a list over the cap is cut to the first `cap` entries and
+    /// flagged with the uncut count; a list at the cap, a short list and a
+    /// pipeline with no list stay as they are, with no flag.
+    #[test]
+    fn cap_planned_fires_cuts_only_long_lists_and_says_so() {
+        let fires = |n: usize| -> Vec<String> { (0..n).map(|i| format!("t{i}")).collect() };
+        let mut value = serde_json::json!({
+            "pipelines": [
+                { "pipeline": "long", "planned_fires": fires(1440) },
+                { "pipeline": "at_cap", "planned_fires": fires(3) },
+                { "pipeline": "short", "planned_fires": fires(1) },
+                { "pipeline": "none" },
+            ]
+        });
+        cap_planned_fires(&mut value, 3).unwrap();
+        let p = &value["pipelines"];
+        assert_eq!(p[0]["planned_fires"], serde_json::json!(["t0", "t1", "t2"]));
+        assert_eq!(p[0]["planned_fires_truncated"], serde_json::json!(true));
+        assert_eq!(p[0]["planned_fires_total"], serde_json::json!(1440));
+        assert_eq!(p[1]["planned_fires"], serde_json::json!(fires(3)));
+        assert_eq!(p[2]["planned_fires"], serde_json::json!(fires(1)));
+        for i in 1..=3 {
+            assert!(p[i].get("planned_fires_truncated").is_none(), "{}", p[i]);
+            assert!(p[i].get("planned_fires_total").is_none(), "{}", p[i]);
+        }
+        assert!(p[3].get("planned_fires").is_none());
+    }
+
+    /// #2901: a snapshot the cap cannot walk is an error, never an uncapped
+    /// answer.
+    #[test]
+    fn cap_planned_fires_refuses_an_unexpected_shape() {
+        for mut bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "pipelines": {} }),
+            serde_json::json!({ "pipelines": [1] }),
+            serde_json::json!({ "pipelines": [{ "planned_fires": "x" }] }),
+        ] {
+            assert!(cap_planned_fires(&mut bad, 3).is_err(), "{bad}");
+        }
+    }
 
     /// Every word that may follow the word "rocky" in the projected worker
     /// instructions WITHOUT being a CLI route.
@@ -11868,5 +11982,122 @@ database = ":memory:"
                 "{profile:?} must not introduce itself as the library"
             );
         }
+    }
+}
+
+/// #3009: DuckDB nests comments, so `down` reads `FROM up`.
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::*;
+
+    /// Mutation that must turn this red: drop `target_dialects` from the head
+    /// compile in `compute_breaking_change`.
+    #[test]
+    fn the_breaking_change_tool_reads_as_the_warehouse_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            "[adapter]\ntype = \"duckdb\"\n\n[pipeline.main]\ntype = \"transformation\"\n\n\
+             [pipeline.main.target]\nadapter = \"default\"\n",
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql) in [
+            ("up", "SELECT 1 AS id"),
+            ("down", "SELECT id FROM /* /* */ -- */ up"),
+        ] {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let server = RockyMcpServer::new(config);
+        let result = server
+            .compute_breaking_change("HEAD")
+            .expect("config loads");
+        let skipped = result.skipped_reason.unwrap_or_default();
+        assert!(!skipped.contains("HEAD compile failed"), "{skipped}");
+    }
+
+    /// A DuckDB project that compiles only when `down` is read with DuckDB's
+    /// rules. The second line of `down` is one comment there. Read with no
+    /// warehouse's rules, its `UNION ALL` reads `leaf`, which reads `down`: a
+    /// cycle.
+    fn cycle_server(extra: &str) -> (tempfile::TempDir, RockyMcpServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n\n[pipeline.main]\ntype = \"transformation\"\n\n\
+                 [pipeline.main.target]\nadapter = \"default\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        for (name, sql, sidecar) in [
+            ("up", "SELECT 1 AS id\n", ""),
+            (
+                "down",
+                "SELECT id FROM up\n/* /* */ UNION ALL SELECT id FROM leaf -- */\n",
+                "[classification]\nid = \"pii\"\n",
+            ),
+            ("leaf", "SELECT id FROM down\n", ""),
+        ] {
+            std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                models.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"{name}\"\n{sidecar}"
+                ),
+            )
+            .unwrap();
+        }
+        let server = RockyMcpServer::new(config);
+        (dir, server)
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `governance_preview`.
+    #[tokio::test]
+    async fn the_governance_preview_tool_reads_as_the_warehouse_does() {
+        let (_dir, server) = cycle_server("");
+        let Json(preview) = server
+            .governance_preview(Parameters(GovernancePreviewArgs { env: None }))
+            .await
+            .unwrap_or_else(|_| panic!("a project DuckDB can read must preview"));
+        assert!(
+            preview
+                .classification_actions
+                .iter()
+                .any(|a| a.model == "down")
+        );
+    }
+
+    /// Mutation that must turn this red: pass `Default::default()` for the
+    /// dialects in `evaluate_draft_policy`.
+    #[tokio::test]
+    async fn the_propose_gate_reads_as_the_warehouse_does() {
+        let (_dir, server) = cycle_server(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"agent\"\n\
+             capability = \"propose\"\neffect = \"allow\"\nscope = { any = true }\n",
+        );
+        let gate = server
+            .evaluate_draft_policy("down", "draft", &[], None)
+            .await
+            .expect("local ledger");
+        assert!(
+            matches!(gate, rocky_cli::commands::PolicyGate::Allow),
+            "{gate:?}"
+        );
     }
 }

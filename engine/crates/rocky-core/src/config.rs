@@ -4007,8 +4007,11 @@ impl std::fmt::Display for PrincipalId {
 
 /// Where a [`PrincipalId`] came from.
 ///
-/// P1 knows four sources, and every one is self-asserted. RV4-P2 adds signed
-/// sources (a local key, CI OIDC). C2 adds `serve_token` for the HTTP API.
+/// `flag`, `env`, `mcp_profile` and `default` are self-asserted. `serve_token`
+/// is what `rocky serve` read from a checked named token; a process on the
+/// server's host can write the same row, so no gate may read it
+/// (`docs/adr/ADR-IDENTITY-WRITES.md`). RV4-P2 adds signed sources (a local
+/// key, CI OIDC).
 /// A new variant is a change in meaning for an older binary, so the phase that
 /// adds one bumps the state schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4023,6 +4026,9 @@ pub enum PrincipalIdSource {
     McpProfile,
     /// Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].
     Default,
+    /// `rocky serve --token-file` checked a named token and handed its holder's
+    /// name to the job. No flag and no environment variable gives this source.
+    ServeToken,
 }
 
 /// The actor behind a decision: its id and where the id came from.
@@ -4032,6 +4038,10 @@ pub struct PrincipalRef {
     pub id: PrincipalId,
     /// Where the id came from.
     pub source: PrincipalIdSource,
+    /// Which of the person's tokens was used. Set only with source
+    /// [`PrincipalIdSource::ServeToken`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
 }
 
 impl PrincipalRef {
@@ -4041,6 +4051,7 @@ impl PrincipalRef {
         Self {
             id: PrincipalId::unnamed(),
             source: PrincipalIdSource::Default,
+            token_id: None,
         }
     }
 
@@ -4055,6 +4066,7 @@ impl PrincipalRef {
         Ok(Self {
             id: PrincipalId::parse_grammar(&format!("mcp-{profile}"))?,
             source: PrincipalIdSource::McpProfile,
+            token_id: None,
         })
     }
 
@@ -4086,6 +4098,7 @@ impl PrincipalRef {
             return Ok(Self {
                 id,
                 source: PrincipalIdSource::Flag,
+                token_id: None,
             });
         }
         if let Some(env) = env.filter(|v| !v.trim().is_empty()) {
@@ -4093,6 +4106,7 @@ impl PrincipalRef {
             return Ok(Self {
                 id,
                 source: PrincipalIdSource::Env,
+                token_id: None,
             });
         }
         if let Some(profile) = mcp_profile {
@@ -4293,6 +4307,7 @@ mod principal_id_tests {
             (PrincipalIdSource::Env, "\"env\""),
             (PrincipalIdSource::McpProfile, "\"mcp_profile\""),
             (PrincipalIdSource::Default, "\"default\""),
+            (PrincipalIdSource::ServeToken, "\"serve_token\""),
         ];
         for (src, wire) in all {
             assert_eq!(serde_json::to_string(&src).unwrap(), wire);

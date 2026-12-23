@@ -198,6 +198,59 @@ fn a_seed_macro_is_not_judged_by_any_command() {
     }
 }
 
+/// A seed macro in another schema is a project name too (#2980). `rocky test`
+/// and `rocky ci` set the search path before each model to the schemas of the
+/// models it reads, so `clean(v)` in `mart` reaches `staging.clean` through
+/// `stg`, which lands in `staging`. No command refuses the call.
+#[test]
+fn a_seed_macro_in_a_model_schema_is_not_judged() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("rocky.toml"), CONFIG).expect("write config");
+    fs::create_dir_all(root.join("data")).expect("create data");
+    fs::write(
+        root.join("data/seed.sql"),
+        "CREATE SCHEMA raw;\nCREATE TABLE raw.src AS SELECT 'a' AS v;\n\
+         CREATE SCHEMA staging;\nCREATE MACRO staging.clean(x) AS x || '!';\n",
+    )
+    .expect("write seed");
+    let models = root.join("models");
+    fs::create_dir_all(&models).expect("create models");
+    let model = |name: &str, sql: &str, schema: &str, deps: &str| {
+        fs::write(models.join(format!("{name}.sql")), sql).expect("write model sql");
+        fs::write(
+            models.join(format!("{name}.toml")),
+            format!(
+                "name = \"{name}\"\n{deps}\n[strategy]\ntype = \"full_refresh\"\n\n\
+                 [target]\ncatalog = \"memory\"\nschema = \"{schema}\"\ntable = \"{name}\"\n"
+            ),
+        )
+        .expect("write model sidecar");
+    };
+    model("stg", "SELECT v FROM raw.src", "staging", "");
+    model(
+        "mart",
+        "SELECT clean(v) AS c FROM stg",
+        "main",
+        "depends_on = [\"stg\"]",
+    );
+    let config = root.join("rocky.toml");
+    for args in COMMANDS {
+        let output = rocky(root, &config, args);
+        assert!(
+            call_codes(&output).is_empty(),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+}
+
 /// `--models` naming a directory beside another project's `rocky.toml`: the
 /// seed beside the models is the one every command reads.
 #[test]

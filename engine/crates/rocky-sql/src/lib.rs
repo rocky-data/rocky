@@ -16,3 +16,4 @@ pub mod style_lint;
 pub mod transpile;
 pub mod udf_body;
 pub mod validation;
+pub mod with_names;

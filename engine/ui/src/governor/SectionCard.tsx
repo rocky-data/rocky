@@ -5,7 +5,8 @@ import { NOT_RECORDED } from "../format";
 
 /**
  * One section of a governor digest, rendered by its `availability`, the
- * fail-closed rule made visible: `available` shows the rows, `no_data` says
+ * fail-closed rule made visible: `available` shows the rows (and the engine's
+ * note above them, when it sent one), `no_data` says
  * the window held nothing, `unavailable` shows the engine's note and no
  * rows at all. A section never invents a value.
  */
@@ -35,7 +36,16 @@ export function SectionCard({
   let body: ReactNode;
   switch (availability) {
     case "available":
-      body = children;
+      // An available section can still carry a caveat (a count the engine
+      // skipped, a source it could not read); never hide it behind the rows.
+      body = note ? (
+        <>
+          <p className="mb-2 text-sm text-amber-700 dark:text-amber-400">{note}</p>
+          {children}
+        </>
+      ) : (
+        children
+      );
       break;
     case "no_data":
       body = (

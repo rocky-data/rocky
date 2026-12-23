@@ -267,9 +267,9 @@ fn audit_output_from(
 fn to_decision_entry(d: PolicyDecisionRecord) -> AuditDecisionEntry {
     let kind = d.kind().into();
     let approval_channel = d.approval.as_ref().and_then(|a| a.channel);
-    let (principal_id, principal_id_source) = match d.principal_ref {
-        Some(r) => (Some(r.id.to_string()), Some(r.source)),
-        None => (None, None),
+    let (principal_id, principal_id_source, principal_token_id) = match d.principal_ref {
+        Some(r) => (Some(r.id.to_string()), Some(r.source), r.token_id),
+        None => (None, None, None),
     };
     AuditDecisionEntry {
         timestamp: d.timestamp.to_rfc3339(),
@@ -282,8 +282,9 @@ fn to_decision_entry(d: PolicyDecisionRecord) -> AuditDecisionEntry {
         reason: d.reason.into(),
         principal_id,
         principal_id_source,
-        // Self-asserted in P1: nothing verifies an id until signed approvals
-        // exist (RV4-P2).
+        principal_token_id,
+        // No source is proof until signed approvals exist (RV4-P2), and that
+        // includes `serve_token` (ADR-IDENTITY-WRITES, R10).
         principal_id_verified: false,
         kind,
         approval_channel,
@@ -943,7 +944,11 @@ pub(crate) fn compile_project(
     // a cold map.
     let source_schemas =
         crate::source_schemas::load_project_source_schemas(config_path, state_path, None)?;
-    compile_project_with_schemas(source_schemas, models_dir)
+    compile_project_with_schemas(
+        source_schemas,
+        models_dir,
+        &super::compile::target_dialects_at(config_path),
+    )
 }
 
 /// The compiler config [`compile_project`] compiles with, for a caller that
@@ -955,17 +960,23 @@ pub(crate) fn project_compiler_config(
 ) -> Result<CompilerConfig> {
     let source_schemas =
         crate::source_schemas::load_project_source_schemas(config_path, state_path, None)?;
-    Ok(compiler_config_with_schemas(source_schemas, models_dir))
+    Ok(compiler_config_with_schemas(
+        source_schemas,
+        models_dir,
+        &super::compile::target_dialects_at(config_path),
+    ))
 }
 
 fn compiler_config_with_schemas(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> CompilerConfig {
     CompilerConfig {
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas,
+        target_dialects: target_dialects.clone(),
         ..Default::default()
     }
 }
@@ -981,8 +992,9 @@ fn compiler_config_with_schemas(
 pub(crate) fn compile_project_with_schemas(
     source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
     models_dir: &Path,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<compile::CompileResult> {
-    let config = compiler_config_with_schemas(source_schemas, models_dir);
+    let config = compiler_config_with_schemas(source_schemas, models_dir, target_dialects);
     compile::compile(&config).context("failed to compile models for blast-radius analysis")
 }
 
@@ -1670,6 +1682,7 @@ mod tests {
 
     fn actor(id: &str) -> rocky_core::config::PrincipalRef {
         rocky_core::config::PrincipalRef {
+            token_id: None,
             id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
             source: rocky_core::config::PrincipalIdSource::Flag,
         }
@@ -3309,5 +3322,23 @@ mod tests {
 
         compile_project(&cfg, &tmp.path().join("state.redb"), &models_dir)
             .expect("a missing rocky.toml must not refuse the audit compile");
+    }
+}
+
+/// #3009: see [`super::warehouse_reading_fixture`].
+#[cfg(test)]
+mod warehouse_reading_tests {
+    use super::super::warehouse_reading_fixture::*;
+
+    /// Mutation that must turn this red: compile with default dialects in
+    /// `compile_project`.
+    #[test]
+    fn audit_reads_as_the_warehouse_does() {
+        let fx = fixture();
+        let result = super::compile_project(&fx.config, &fx.state, &fx.models).expect("compiles");
+        assert_eq!(
+            super::blast_radius_of(&result, "up").map(|(direct, _)| direct),
+            Some(vec!["down".to_string()])
+        );
     }
 }

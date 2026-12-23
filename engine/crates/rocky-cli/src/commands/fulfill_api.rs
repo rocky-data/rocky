@@ -269,6 +269,13 @@ fn compile_for_propose(
 /// The sources a propose describes to settle its contract verdicts. Empty
 /// when nothing needs a describe, or when the config or the adapter cannot be
 /// resolved: the propose then keeps its cache-only verdict, as before #2896.
+///
+/// It describes for the whole project, also for a `--model` propose, and it
+/// runs before the policy gate (#2934). Both are deliberate: the described
+/// map is part of the plan's capabilities, which the `plan_id` hashes, and
+/// the gate needs that id. So an `E011` in another model refuses a `--model`
+/// propose (as any compile error there already does in `build_ai_run_plan`),
+/// and a propose the policy denies has still opened the warehouse read-only.
 async fn describe_for_propose(
     config_path: &Path,
     model_only: bool,
@@ -552,6 +559,7 @@ pub async fn propose_governed_run_plan(
     // is handed the policy directly and never loads a config, so it can never
     // report `Unloadable` itself. The refusal has to happen HERE, at the read.
     // A genuinely absent config still yields `None` and the pre-policy posture.
+    let target_dialects = &super::compile::target_dialects_at(config_path);
     let cfg =
         super::apply::load_config_for_gate(config_path).map_err(ProposeError::PolicyUnreadable)?;
     // Durable freeze-marker LIST, hoisted beside the gate — a
@@ -582,6 +590,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
             None,
@@ -600,6 +609,7 @@ pub async fn propose_governed_run_plan(
             &touched,
             super::EmptyTouched::NoOp,
             models_dir,
+            target_dialects,
             state_path,
             &marker_freezes,
         ),
@@ -884,6 +894,7 @@ pub async fn observe_max_time_column(
         .context("failed to build the adapter registry")?;
 
     let compiler_cfg = CompilerConfig {
+        target_dialects: super::compile::target_dialects_at(config_path),
         models_dir: models_dir.to_path_buf(),
         contracts_dir: None,
         source_schemas: std::collections::HashMap::new(),

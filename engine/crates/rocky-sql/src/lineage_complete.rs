@@ -64,11 +64,13 @@
 //! builds. A false "incomplete" verdict costs at most a redundant rebuild; a
 //! false "complete" verdict could let the gate skip on stale data.
 
+use crate::dialect::ParseDialect;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 
-use crate::parser::parse_single_statement;
+use crate::parser::parse_single_statement_with;
+use crate::with_names::{NameRules, WithNames, WithRead};
 
 /// Returns `true` iff the plain FROM/JOIN table walk is *guaranteed* to
 /// enumerate every upstream source of `sql` — i.e. `sql` is a single plain
@@ -79,8 +81,8 @@ use crate::parser::parse_single_statement;
 /// The caller must treat `false` as "lineage may be incomplete — do not trust
 /// the enumerated source set", not merely "is complex".
 #[must_use]
-pub fn lineage_is_provably_complete(sql: &str) -> bool {
-    let Ok(statement) = parse_single_statement(sql) else {
+pub fn lineage_is_provably_complete(sql: &str, dialect: ParseDialect) -> bool {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return false;
     };
     let Statement::Query(query) = &statement else {
@@ -145,6 +147,17 @@ impl Visitor for CompletenessVisitor {
     }
 }
 
+/// The reads [`containment_read_set`] lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainmentReads {
+    /// Reads that are a table on every warehouse the model runs on.
+    pub tables: Vec<String>,
+    /// One-part reads that are a table on some warehouses or settings and a
+    /// `WITH` name on others (#2696). Whoever orders by them should treat
+    /// them as a weaker guess than a bare read.
+    pub unsure: Vec<String>,
+}
+
 /// Every table `sql` reads, for failure containment only, or `None` when the
 /// read set cannot be listed (#2737).
 ///
@@ -156,13 +169,15 @@ impl Visitor for CompletenessVisitor {
 /// arguments) is a read, lowercased as the containment caller reads
 /// `source_tables`.
 ///
-/// A one-part, unquoted name that a `WITH` clause in scope defines is a
-/// reference to that CTE, not a read. The scope follows SQL: a CTE body sees
-/// the CTEs declared before it; the query body, its sub-queries and its
-/// derived tables see every CTE of the clause.
-/// A quoted CTE name, or a quoted reference, is never taken as the CTE, so
-/// the name stays a read. Any doubt keeps the read: an extra read can only
-/// withhold a model, a missing one could let it build on stale output.
+/// A one-part name that reads a `WITH` name in scope, on every warehouse
+/// `dialect` stands for ([`ParseDialect::with_names`], #2696), is a reference
+/// to that CTE, not a read, even when which `WITH` name is not known. The
+/// scope follows SQL: a CTE body sees the CTEs
+/// declared before it; the query body, its sub-queries and its derived tables
+/// see every CTE of the clause. A name that is the CTE on some warehouses and
+/// a table on others stays a read, listed in [`ContainmentReads::unsure`].
+/// Any doubt keeps the read: an extra read can only withhold a model, a
+/// missing one could let it build on stale output.
 ///
 /// `None` (fail closed) when:
 ///
@@ -179,16 +194,17 @@ impl Visitor for CompletenessVisitor {
 ///   listed;
 /// - any query body is `TABLE t` or a DML form.
 #[must_use]
-pub fn containment_read_set(sql: &str) -> Option<Vec<String>> {
-    let Ok(statement) = parse_single_statement(sql) else {
+pub fn containment_read_set(sql: &str, dialect: ParseDialect) -> Option<ContainmentReads> {
+    let Ok(statement) = parse_single_statement_with(sql, dialect) else {
         return None;
     };
     if !matches!(statement, Statement::Query(_)) {
         return None;
     }
     let mut visitor = ReadSetVisitor {
+        rules: dialect.with_names,
         frames: Vec::new(),
-        reads: Vec::new(),
+        reads: ContainmentReads::default(),
         unlistable: false,
     };
     let _: ControlFlow<()> = statement.visit(&mut visitor);
@@ -196,23 +212,27 @@ pub fn containment_read_set(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut reads = visitor.reads;
-    reads.sort();
-    reads.dedup();
+    for list in [&mut reads.tables, &mut reads.unsure] {
+        list.sort();
+        list.dedup();
+    }
     Some(reads)
 }
 
 /// One `Query` node on the walk: the CTE names its table factors see, and
 /// its own `WITH` clause, to scope its children.
 struct ReadSetFrame {
-    /// Lowercased unquoted CTE names visible to this query's own body.
-    scope: Vec<String>,
+    /// The CTE names visible to this query's own body.
+    scope: WithNames<()>,
     /// This query's CTE bodies, by address, with the names each body sees.
-    cte_scopes: Vec<(*const Query, Vec<String>)>,
+    cte_scopes: Vec<(*const Query, WithNames<()>)>,
 }
 
 struct ReadSetVisitor {
+    /// How the warehouses compare a read with a `WITH` name.
+    rules: NameRules,
     frames: Vec<ReadSetFrame>,
-    reads: Vec<String>,
+    reads: ContainmentReads,
     unlistable: bool,
 }
 
@@ -235,15 +255,6 @@ fn body_is_listable(body: &SetExpr) -> bool {
     }
 }
 
-/// A CTE name that a reference can bind to: lowercased, unquoted only.
-fn cte_name(cte: &sqlparser::ast::Cte) -> Option<String> {
-    let ident = &cte.alias.name;
-    ident
-        .quote_style
-        .is_none()
-        .then(|| ident.value.to_lowercase())
-}
-
 impl Visitor for ReadSetVisitor {
     type Break = ();
 
@@ -256,7 +267,7 @@ impl Visitor for ReadSetVisitor {
         // sees all of them.
         let address: *const Query = query;
         let outer = match self.frames.last() {
-            None => Vec::new(),
+            None => WithNames::new(self.rules),
             Some(parent) => parent
                 .cte_scopes
                 .iter()
@@ -273,10 +284,9 @@ impl Visitor for ReadSetVisitor {
             }
             let mut declared = outer;
             for cte in &with.cte_tables {
-                let name = cte_name(cte);
                 let seen = declared.clone();
                 cte_scopes.push((std::ptr::from_ref(cte.query.as_ref()), seen));
-                declared.extend(name);
+                declared.insert(&cte.alias.name, ());
             }
             scope = declared;
         }
@@ -307,17 +317,17 @@ impl Visitor for ReadSetVisitor {
                     }
                     parts.push(ident);
                 }
-                let cte_reference = match parts.as_slice() {
-                    [only] if only.quote_style.is_none() => {
-                        let folded = only.value.to_lowercase();
-                        self.frames
-                            .last()
-                            .is_some_and(|frame| frame.scope.contains(&folded))
-                    }
-                    _ => false,
+                let written = name.to_string();
+                let read = match (parts.as_slice(), self.frames.last()) {
+                    ([_], Some(frame)) => match frame.scope.get(&written) {
+                        WithRead::Cte(_) | WithRead::SomeCte => None,
+                        WithRead::NotACte => Some(&mut self.reads.tables),
+                        WithRead::Unsure => Some(&mut self.reads.unsure),
+                    },
+                    _ => Some(&mut self.reads.tables),
                 };
-                if !cte_reference {
-                    self.reads.push(name.to_string().to_lowercase());
+                if let Some(list) = read {
+                    list.push(written.to_lowercase());
                 }
                 ControlFlow::Continue(())
             }
@@ -335,9 +345,13 @@ mod tests {
 
     #[test]
     fn plain_select_from_bare_table_is_complete() {
-        assert!(lineage_is_provably_complete("SELECT id FROM main.src"));
         assert!(lineage_is_provably_complete(
-            "SELECT id, name FROM cat.sch.t WHERE id > 10"
+            "SELECT id FROM main.src",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(lineage_is_provably_complete(
+            "SELECT id, name FROM cat.sch.t WHERE id > 10",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -348,12 +362,14 @@ mod tests {
         // stay eligible (otherwise the feature is inert for joined models).
         assert!(lineage_is_provably_complete(
             "SELECT o.id, c.name FROM cat.sch.orders o \
-             JOIN cat.sch.customers c ON o.cid = c.id"
+             JOIN cat.sch.customers c ON o.cid = c.id",
+            ParseDialect::UNTARGETED
         ));
         assert!(lineage_is_provably_complete(
             "SELECT a.id FROM s.a a \
              JOIN s.b b ON a.id = b.id \
-             LEFT JOIN s.c c ON b.id = c.id"
+             LEFT JOIN s.c c ON b.id = c.id",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -361,7 +377,8 @@ mod tests {
     fn aggregation_over_bare_table_is_complete() {
         assert!(lineage_is_provably_complete(
             "SELECT customer_id, SUM(amount) AS total \
-             FROM cat.sch.orders GROUP BY customer_id HAVING SUM(amount) > 0"
+             FROM cat.sch.orders GROUP BY customer_id HAVING SUM(amount) > 0",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -369,7 +386,8 @@ mod tests {
     fn subquery_in_from_is_incomplete() {
         // Derived table — the lineage walk records only `(subquery)`.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM (SELECT id FROM main.src) t"
+            "SELECT id FROM (SELECT id FROM main.src) t",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -378,7 +396,8 @@ mod tests {
         // Parenthesised join parses as TableFactor::NestedJoin, dropped by the
         // lineage walk's `_ => {}` arm.
         assert!(!lineage_is_provably_complete(
-            "SELECT a.id FROM (cat.sch.a a JOIN cat.sch.b b ON a.id = b.id)"
+            "SELECT a.id FROM (cat.sch.a a JOIN cat.sch.b b ON a.id = b.id)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -386,7 +405,8 @@ mod tests {
     fn pivot_source_is_incomplete() {
         assert!(!lineage_is_provably_complete(
             "SELECT * FROM main.monthly_sales \
-             PIVOT(SUM(amount) FOR month IN ('jan', 'feb'))"
+             PIVOT(SUM(amount) FOR month IN ('jan', 'feb'))",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -396,13 +416,15 @@ mod tests {
         // (a table-valued function), so the plain walk would record only the
         // bare "UNNEST" name and miss the real input column.
         assert!(!lineage_is_provably_complete(
-            "SELECT x FROM UNNEST(ARRAY[1, 2, 3]) AS t(x)"
+            "SELECT x FROM UNNEST(ARRAY[1, 2, 3]) AS t(x)",
+            ParseDialect::UNTARGETED
         ));
         // The realistic lateral-over-a-source form: the source `main.events`
         // IS enumerable, but the UNNEST table function still disqualifies the
         // whole model (fail-safe over partial enumeration).
         assert!(!lineage_is_provably_complete(
-            "SELECT id, e FROM main.events CROSS JOIN UNNEST(items) AS t(e)"
+            "SELECT id, e FROM main.events CROSS JOIN UNNEST(items) AS t(e)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -412,7 +434,8 @@ mod tests {
         // as `Table { args: Some(...) }` — reject it; its inputs aren't a
         // surfaced source.
         assert!(!lineage_is_provably_complete(
-            "SELECT v FROM generate_series(1, 10) AS t(v)"
+            "SELECT v FROM generate_series(1, 10) AS t(v)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -421,7 +444,8 @@ mod tests {
         // The hidden source `facts` lives only inside the IN sub-query, which
         // the lineage walk never descends into.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM cat.sch.dim WHERE id IN (SELECT dim_id FROM cat.sch.facts)"
+            "SELECT id FROM cat.sch.dim WHERE id IN (SELECT dim_id FROM cat.sch.facts)",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -429,14 +453,16 @@ mod tests {
     fn exists_subquery_is_incomplete() {
         assert!(!lineage_is_provably_complete(
             "SELECT id FROM cat.sch.dim d \
-             WHERE EXISTS (SELECT 1 FROM cat.sch.facts f WHERE f.dim_id = d.id)"
+             WHERE EXISTS (SELECT 1 FROM cat.sch.facts f WHERE f.dim_id = d.id)",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn scalar_subquery_in_projection_is_incomplete() {
         assert!(!lineage_is_provably_complete(
-            "SELECT id, (SELECT MAX(v) FROM cat.sch.facts) AS m FROM cat.sch.dim"
+            "SELECT id, (SELECT MAX(v) FROM cat.sch.facts) AS m FROM cat.sch.dim",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -446,7 +472,8 @@ mod tests {
         // `Exists`, so an Expr-variant blacklist would miss it — but it adds a
         // Query node, so the structural count rejects it.
         assert!(!lineage_is_provably_complete(
-            "SELECT ARRAY(SELECT v FROM cat.sch.facts) AS vs FROM cat.sch.dim"
+            "SELECT ARRAY(SELECT v FROM cat.sch.facts) AS vs FROM cat.sch.dim",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -454,7 +481,8 @@ mod tests {
     fn cte_is_incomplete() {
         // CTE bodies are never walked by the lineage extractor.
         assert!(!lineage_is_provably_complete(
-            "WITH c AS (SELECT id FROM cat.sch.facts) SELECT id FROM c"
+            "WITH c AS (SELECT id FROM cat.sch.facts) SELECT id FROM c",
+            ParseDialect::UNTARGETED
         ));
     }
 
@@ -463,19 +491,33 @@ mod tests {
         // A top-level UNION's branches are not enumerated by the plain walk and
         // do not add a nested Query node — the body-shape check rejects them.
         assert!(!lineage_is_provably_complete(
-            "SELECT id FROM cat.sch.a UNION ALL SELECT id FROM cat.sch.b"
+            "SELECT id FROM cat.sch.a UNION ALL SELECT id FROM cat.sch.b",
+            ParseDialect::UNTARGETED
         ));
     }
 
     #[test]
     fn unparseable_or_non_select_is_incomplete() {
-        assert!(!lineage_is_provably_complete("SELCT FROM"));
-        assert!(!lineage_is_provably_complete(""));
-        assert!(!lineage_is_provably_complete("CREATE TABLE t (id INT)"));
+        assert!(!lineage_is_provably_complete(
+            "SELCT FROM",
+            ParseDialect::UNTARGETED
+        ));
+        assert!(!lineage_is_provably_complete("", ParseDialect::UNTARGETED));
+        assert!(!lineage_is_provably_complete(
+            "CREATE TABLE t (id INT)",
+            ParseDialect::UNTARGETED
+        ));
     }
 
     fn reads(sql: &str) -> Option<Vec<String>> {
-        containment_read_set(sql)
+        containment_read_set(sql, ParseDialect::UNTARGETED).map(all)
+    }
+
+    /// Sure and unsure reads together.
+    fn all(reads: ContainmentReads) -> Vec<String> {
+        let mut all = [reads.tables, reads.unsure].concat();
+        all.sort();
+        all
     }
 
     fn list(names: &[&str]) -> Option<Vec<String>> {
@@ -526,8 +568,8 @@ mod tests {
     }
 
     /// A CTE name is a CTE only where SQL scopes it: a body sees the CTEs
-    /// before it, not itself; a quoted name is kept as a
-    /// read. A CTE that shadows a produced table never hides a real read.
+    /// before it, not itself. A CTE that shadows a produced table never hides
+    /// a real read.
     #[test]
     fn a_cte_name_hides_a_read_only_in_its_scope() {
         // The CTE shadows `orders`; the model reads only the CTE.
@@ -559,14 +601,14 @@ mod tests {
             reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM main.orders"),
             list(&["main.orders"])
         );
-        // Quoted on either side: kept as a read.
+        // Quoted on either side: DuckDB ignores case and quotes (#2696).
         assert_eq!(
             reads("WITH \"orders\" AS (SELECT 1 AS id) SELECT id FROM orders"),
-            list(&["orders"])
+            list(&[])
         );
         assert_eq!(
-            reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""),
-            list(&["\"orders\""])
+            reads("WITH orders AS (SELECT 1 AS id) SELECT id FROM \"Orders\""),
+            list(&[])
         );
         // A CTE of a sub-query is not in scope outside it.
         assert_eq!(
@@ -615,5 +657,99 @@ mod tests {
         ] {
             assert_eq!(reads(sql), None, "{sql}");
         }
+    }
+
+    /// #2696: a read that is the CTE on only some of the warehouses the model
+    /// can meet stays a read, so a failed producer of that table withholds
+    /// the model.
+    #[test]
+    fn a_read_that_may_be_a_table_stays_a_read() {
+        use crate::with_names::{NameRule, NameRules};
+        let on = |rules: NameRules, sql: &str| {
+            containment_read_set(
+                sql,
+                ParseDialect {
+                    with_names: rules,
+                    ..ParseDialect::UNTARGETED
+                },
+            )
+            .map(all)
+        };
+        let snowflake = NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper);
+        let clickhouse = NameRules::only(NameRule::AsSpelled);
+        // Snowflake: the CTE or the table, by a session setting.
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""
+            ),
+            list(&["\"orders\""])
+        );
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders"
+            ),
+            list(&["orders"])
+        );
+        // One name under every Snowflake reading.
+        assert_eq!(
+            on(
+                snowflake,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"ORDERS\""
+            ),
+            list(&[])
+        );
+        // ClickHouse: case always matters, quoted or not.
+        assert_eq!(
+            on(
+                clickhouse,
+                "WITH Orders AS (SELECT 1 AS id) SELECT id FROM orders"
+            ),
+            list(&["orders"])
+        );
+        assert_eq!(
+            on(
+                clickhouse,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \"orders\""
+            ),
+            list(&[])
+        );
+        // A rule Rocky does not know: only an exact spelling is the CTE.
+        assert_eq!(
+            on(
+                NameRules::ANY,
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM ORDERS"
+            ),
+            list(&["orders"])
+        );
+    }
+
+    /// #3038: a read that may be a `WITH` name is listed apart from the sure
+    /// reads, and one that is a `WITH` name under every rule is not listed.
+    #[test]
+    fn a_read_that_may_be_a_with_name_is_listed_as_unsure() {
+        use crate::with_names::{NameRule, NameRules};
+        let snowflake = ParseDialect {
+            with_names: NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let split = |sql: &str| containment_read_set(sql, snowflake).unwrap();
+        assert_eq!(
+            split("WITH \"Orders\" AS (SELECT 1 AS id) SELECT id FROM orders JOIN raw.y ON true"),
+            ContainmentReads {
+                tables: vec!["raw.y".to_string()],
+                unsure: vec!["orders".to_string()],
+            }
+        );
+        // The outer `orders` matches under every rule, so the inner read is
+        // one `WITH` name or the other.
+        assert_eq!(
+            split(
+                "WITH orders AS (SELECT 1 AS id) SELECT id FROM \
+                 (WITH \"Orders\" AS (SELECT 2 AS id) SELECT id FROM orders) AS d"
+            ),
+            ContainmentReads::default()
+        );
     }
 }

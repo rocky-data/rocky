@@ -36,6 +36,7 @@
 //! POST /api/v1/jobs/product_approve             → approve a product spec (= rocky product approve) → 202 {job_id}
 //! POST /api/v1/jobs/compact                     → plan a compaction (= rocky compact) → 202 {job_id}
 //! POST /api/v1/jobs/diff                        → structural model diff (= rocky ci-diff) → 202 {job_id}
+//! POST /api/v1/jobs/lineage_diff                → model diff + downstream impact (= rocky lineage-diff) → 202 {job_id}
 //! GET  /api/v1/jobs                             → jobs in flight + the newest finished, newest first
 //! GET  /api/v1/jobs/:id                          → job status (+ embedded result when done)
 //! POST /api/v1/jobs/:id/cancel                   → stop a job this process started → 202 {job_id, signal, terminates_delivered}
@@ -91,6 +92,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use rocky_core::config::PolicyPrincipal;
 use rocky_core::state::PersistedJob;
 use rocky_server::auth::{build_cors_layer, require_bearer_token};
 use rocky_server::state::ServerState;
@@ -104,7 +106,8 @@ use crate::commands::product::{
     product_list_in, product_names_in, product_status_in,
 };
 use crate::commands::review::{
-    ReviewMarkerState, compute_review_queue, compute_review_status, review_marker_state,
+    ReviewMarkerState, compute_review_queue, compute_review_status_with_approver,
+    review_marker_state,
 };
 use crate::commands::{BriefSince, compute_brief};
 use crate::commands::{
@@ -112,8 +115,9 @@ use crate::commands::{
     policy_show_remote_backend, policy_show_unconsulted_ledger, read_policy_show_ledger,
 };
 use crate::commands::{
-    ScheduleStatusError, column_lineage_output, compile_output, dag_output, history_runs_output,
-    lineage_output, metrics_output, model_history_output, schedule_status_output, schemas_hash,
+    ScheduleStatusError, column_lineage_output, compile_output_scoped, dag_output,
+    history_runs_output, lineage_output, metrics_output, model_history_output,
+    schedule_status_output, schemas_hash,
 };
 use crate::output::{
     AuditForOutput, AuditOutput, AuditScorecardOutput, BranchListOutput, BriefOutput,
@@ -123,7 +127,7 @@ use crate::output::{
 use crate::output::{
     ColumnLineageOutput, CompileOutput, DagExecutionOutput, DagLayersOutput, DagNodeResultOutput,
     DagNodeStatusOutput, DagOutput, DagStatusOutput, ErrorEnvelope, HealthOutput, HistoryOutput,
-    JOB_LIST_FINISHED_LIMIT, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
+    JOB_LIST_FINISHED_LIMIT, JobActor, JobKind, JobListOutput, JobState, JobStatus, LineageOutput,
     MetaOutput, MetricsOutput, ModelColumnOutput, ModelDetailOutput, ModelHistoryOutput,
     ModelListEntry, ModelListOutput, ScheduleSpoolOutput, ScheduleStatusOutput, SettingsOutput,
     TokenScopeLabel, TokenSettings, TypedColumnOutput, WebhookSecretStatus, cap_model_sql,
@@ -137,8 +141,9 @@ use crate::output::ConfigStatus;
 use crate::output::{CatalogOutput, GcReportOutput, HooksListOutput, LintOutput};
 use crate::output::{ComplianceOutput, RecipeHistoryOutput, ReplayCheckOutput};
 use rocky_core::process::GroupSignal;
-use rocky_server::auth::TokenScope;
+use rocky_server::auth::{ServeAuth, TokenScope};
 use rocky_server::jobs::{CancelMessage, CancelRequest, DeliveryRecorder};
+use rocky_server::token_file::Caller;
 
 /// Bind config for [`serve`].
 ///
@@ -218,6 +223,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/jobs/product_approve", post(submit_product_approve))
         .route("/api/v1/jobs/compact", post(submit_compact))
         .route("/api/v1/jobs/diff", post(submit_diff))
+        .route("/api/v1/jobs/lineage_diff", post(submit_lineage_diff))
         .route("/api/v1/branches", get(list_branches))
         .route("/api/v1/jobs", get(list_jobs))
         .route("/api/v1/jobs/{id}", get(get_job))
@@ -282,9 +288,9 @@ pub fn router(state: Arc<ServerState>) -> Router {
 
     app
         // The `Host`/`Origin` guard is outermost so it precedes routing for
-        // every request, UI files included. It runs on every loopback bind
-        // and every `--ui` bind; it is a no-op only on a non-loopback bind
-        // without `--ui`.
+        // every request, UI files included. It runs on every loopback bind,
+        // every `--ui` bind and with `--tls-terminated`; it is a no-op only
+        // on a non-loopback bind with neither flag.
         .layer(middleware::from_fn_with_state(
             state,
             rocky_server::auth::require_known_host,
@@ -338,11 +344,11 @@ pub async fn serve(
     shutdown: rocky_core::schedule::Drain,
     ready: rocky_core::schedule::Drain,
 ) -> anyhow::Result<()> {
-    if !is_loopback(&config.host) && state.auth.is_none() {
+    if !is_loopback(&config.host) && state.auth.is_open() {
         anyhow::bail!(
             "rocky serve refuses to bind {host} without a Bearer token. \
-             Pass --token <secret> (or set ROCKY_SERVE_TOKEN), or bind to \
-             127.0.0.1 (the default).",
+             Pass --token <secret> (or set ROCKY_SERVE_TOKEN), pass \
+             --token-file <path>, or bind to 127.0.0.1 (the default).",
             host = config.host,
         );
     }
@@ -684,7 +690,7 @@ impl ApiError {
         err
     }
 
-    /// `409` — a `diff` job is already running. Same code and `running_job_id`
+    /// `409` — a `diff` or `lineage_diff` job is already running. Same code and `running_job_id`
     /// as [`Self::mutation_in_progress`], so an embedder handles one refusal.
     fn diff_in_progress(running_job_id: &str) -> Self {
         let mut err = Self::new(
@@ -1074,6 +1080,7 @@ pub(crate) fn api_v1_routes() -> Vec<String> {
         "POST /api/v1/jobs/product_approve",
         "POST /api/v1/jobs/compact",
         "POST /api/v1/jobs/diff",
+        "POST /api/v1/jobs/lineage_diff",
         "GET /api/v1/branches",
         "GET /api/v1/jobs",
         "GET /api/v1/jobs/{id}",
@@ -1353,7 +1360,10 @@ fn pipeline_type_label(cfg: &rocky_core::config::PipelineConfig) -> &'static str
 /// Every field is computed at request time — never a baked literal — so the
 /// schema version, the schema-set hash, and the config hash track the live
 /// engine and the on-disk config even across a long-running sidecar.
-async fn meta(State(state): State<Arc<ServerState>>) -> PrettyJson<MetaOutput> {
+async fn meta(
+    State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
+) -> PrettyJson<MetaOutput> {
     // Per-request hash of the resolved `rocky.toml` (contents + path). Reveals
     // a config that drifted out from under a running sidecar; `None` when no
     // config was resolved at bind time.
@@ -1374,18 +1384,30 @@ async fn meta(State(state): State<Arc<ServerState>>) -> PrettyJson<MetaOutput> {
         config_hash,
         capabilities: capabilities(),
         routes: api_v1_routes(),
-        token_scope: meta_token_scope(state.auth.as_ref()),
+        token_scope: meta_token_scope(&state.auth, caller.as_ref()),
+        can_approve: caller.as_ref().is_some_and(|caller| {
+            caller.scope == TokenScope::Full
+                && refuse_approval_without_a_person(JobKind::Approve, Some(caller)).is_ok()
+        }),
     })
 }
 
-/// The scope `GET /api/v1/meta` reports: the installed token's, or `None`
-/// when no token is configured. Reads the scope field only, never the secret.
+/// The scope `GET /api/v1/meta` reports: what the credential on THIS request
+/// may do, or `None` when the server asks for none. With a token file the
+/// scope differs per caller, and the UI enables its write controls from it.
+/// Reads the scope only, never a secret.
 fn meta_token_scope(
-    token: Option<&rocky_server::auth::ServeToken>,
+    auth: &ServeAuth,
+    caller: Option<&Caller>,
 ) -> Option<crate::output::MetaTokenScope> {
-    token.map(|token| match token.scope {
-        rocky_server::auth::TokenScope::Full => crate::output::MetaTokenScope::Full,
-        rocky_server::auth::TokenScope::ReadOnly => crate::output::MetaTokenScope::ReadOnly,
+    let scope = match auth {
+        ServeAuth::Open => return None,
+        ServeAuth::Shared(token) => token.scope,
+        ServeAuth::Named(_) => caller?.scope,
+    };
+    Some(match scope {
+        TokenScope::Full => crate::output::MetaTokenScope::Full,
+        TokenScope::ReadOnly => crate::output::MetaTokenScope::ReadOnly,
     })
 }
 
@@ -1512,12 +1534,21 @@ async fn compile_status(
     let models_dir = state.models_dir.clone();
     let contracts_dir = state.contracts_dir.clone();
     let state_path = state_path_for(&state);
+    // No `--models`: every transformation pipeline's folder, as the server's
+    // own compile and `GET /api/v1/lint` read them. One folder would let a
+    // clean `models/` hide an error in another pipeline's folder.
+    let scope = if state.models_dir_is_explicit {
+        crate::commands::ModelScope::Dir
+    } else {
+        crate::commands::ModelScope::WholeProject
+    };
 
     let output = store_read(&state, move || {
-        compile_output(
+        compile_output_scoped(
             config_path.as_deref(),
             &state_path,
             &models_dir,
+            scope,
             contracts_dir.as_deref(),
             None,  // model_filter
             false, // do_expand_macros
@@ -1529,7 +1560,28 @@ async fn compile_status(
     .await?
     .map_err(|e| ApiError::internal(read_error_text(&e, &state)))?;
 
+    // Project-relative file paths, as `GET /api/v1/lint` gives them. A config
+    // named by an absolute path makes the compiler's paths absolute.
+    let mut output = output;
+    if let Ok(root) = std::path::absolute(served_project_root(&state)) {
+        for diagnostic in &mut output.diagnostics {
+            if let Some(span) = diagnostic.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+    }
+
     Ok(PrettyJson(output))
+}
+
+/// `file` relative to `root`, with `./` taken off, when it lies under `root`.
+/// A relative `file` is read against the working directory.
+fn project_relative(file: &str, root: &std::path::Path) -> Option<String> {
+    let absolute = std::path::absolute(file).ok()?;
+    let relative = absolute.strip_prefix(root).ok()?;
+    Some(relative.to_string_lossy().into_owned())
 }
 
 /// `POST /api/v1/compile` — recompile in place.
@@ -1807,9 +1859,18 @@ async fn list_products(
     Ok(PrettyJson(output))
 }
 
+/// Fixed text for a monthly cost that cannot be computed, when the config loads.
+const COST_MONTH_ERROR_TEXT: &str = "the monthly cost could not be computed; \
+run `rocky product status` for the reason";
+
+/// Fixed text for a `[schedule].timezone` that is not an IANA name.
+const SCHEDULE_TIMEZONE_ERROR_TEXT: &str =
+    "[schedule].timezone is not an IANA time zone name; check it in rocky.toml";
+
 /// `GET /api/v1/products/:name` — canonical [`ProductStatusOutput`].
 ///
-/// The same bytes as `rocky product status <name> --output json`. A name
+/// The same bytes as `rocky product status <name> --output json`, except that a
+/// `cost_month_error` is fixed text (the CLI prints the full error). A name
 /// with neither a spec file nor a state record is `404 product_not_found`;
 /// a spec that exists but does not parse is `200` with `spec_error` set,
 /// exactly as the CLI reports it.
@@ -1842,13 +1903,18 @@ async fn get_product(
                 &state_path,
                 chrono::Utc::now(),
             );
-            // `cost_month_error` can quote the config load error. A config
-            // that does not load replaces it with the redacted report.
-            if status.cost_month_error.is_some()
-                && let Err(error) =
-                    rocky_core::config::load_optional_project_config(Some(config_path))
-            {
-                status.cost_month_error = Some(error.redacted_message());
+            // `cost_month_error` can quote a config value: the load error, or
+            // a `[schedule].timezone` that is not an IANA name (the loader
+            // accepts it). A config that does not load gets the redacted
+            // report. Any other error gets fixed text, as
+            // `GET /api/v1/schedule` does.
+            if status.cost_month_error.is_some() {
+                status.cost_month_error = Some(
+                    match rocky_core::config::load_optional_project_config(Some(config_path)) {
+                        Err(error) => error.redacted_message(),
+                        Ok(_) => COST_MONTH_ERROR_TEXT.to_string(),
+                    },
+                );
             }
         }
         Ok(Some(status))
@@ -1931,7 +1997,17 @@ async fn cost_month(
         crate::commands::compute_month_cost(&state_path, &config_path, &month, now)
     })
     .await?
-    .map_err(|e| map_state_err(e, &state))?;
+    .map_err(|e| {
+        // The error quotes `[schedule].timezone`, which the loader accepts as
+        // any string: serve fixed text, as `GET /api/v1/schedule` does.
+        if e.downcast_ref::<crate::commands::cost::ScheduleTimeZoneError>()
+            .is_some()
+        {
+            ApiError::internal(SCHEDULE_TIMEZONE_ERROR_TEXT.to_string())
+        } else {
+            map_state_err(e, &state)
+        }
+    })?;
     // A warning can carry the reason a model file did not load.
     for warning in &mut output.warnings {
         *warning = with_config_errors_redacted(warning);
@@ -1977,6 +2053,7 @@ async fn review_status(
         return Err(ApiError::plan_not_found(&plan_id));
     }
     let root = project_root_for(&state)?;
+    let state_path = state_path_for(&state);
     let lookup = plan_id.clone();
     let output = store_read(&state, move || -> anyhow::Result<ReviewStatusLookup> {
         if !plan_file_path(&root, &lookup).is_file() {
@@ -1985,7 +2062,7 @@ async fn review_status(
         if let ReviewMarkerState::Invalid { reason } = review_marker_state(&root, &lookup) {
             return Ok(ReviewStatusLookup::MalformedMarker { reason });
         }
-        compute_review_status(&root, &lookup)
+        compute_review_status_with_approver(&root, &state_path, &lookup)
             .map(|status| ReviewStatusLookup::Found(Box::new(status)))
     })
     .await?
@@ -2177,8 +2254,8 @@ async fn review_diff(
 ///   pool, so the deadline is observed while it runs (#1816). Only one sample
 ///   runs at a time — a second is refused at once rather than queued behind
 ///   a call that may take the whole 30 seconds — and the permit rides with
-///   the blocking stage, so a compile the route stopped waiting for keeps the
-///   lane until it returns.
+///   the work, so a compile or a query the route stopped waiting for keeps
+///   the lane until it returns (#2987).
 ///
 /// The response carries `Cache-Control: no-store`: the body is warehouse rows,
 /// and `GET` is the one method a browser, a proxy or a service worker caches
@@ -2223,25 +2300,33 @@ async fn model_rows(
     };
 
     let timeout = state.sample_timeout();
-    let sample = tokio::time::timeout(
-        timeout,
-        crate::commands::compute_preview_rows(
-            &config,
+    let models_dir = state.models_dir.clone();
+    let run_config = config.clone();
+    let runtime = tokio::runtime::Handle::current();
+    // The whole sample runs on the blocking pool and the permit rides with it,
+    // as in `bounded_warehouse_read`: a compile or a query that outlives the
+    // deadline keeps the lane until it ends (#1816). A query left running
+    // still holds its DuckDB lease, so freeing the lane early would let the
+    // next read collide with it (#2987).
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(crate::commands::compute_preview_rows(
+            &run_config,
             &name,
             query.cte.as_deref(),
             limit,
             consented,
             query.pipeline.as_deref(),
-            &state.models_dir,
+            &models_dir,
             // Ad-hoc SQL is never reachable over HTTP.
             None,
-            // The permit goes with the sample, into its blocking stage: a
-            // compile that outlives the deadline keeps the lane until it
-            // returns (#1816).
             Some(permit),
-        ),
-    )
-    .await;
+        ))
+    });
+    let sample = match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(join)) => return Err(map_join_err(&join)),
+        Err(elapsed) => Err(elapsed),
+    };
 
     match sample {
         Ok(Ok(output)) => {
@@ -3602,9 +3687,10 @@ async fn schedule_status(
 /// [`resolve_config_labels`].
 async fn settings(
     State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
 ) -> Result<PrettyJson<SettingsOutput>, ApiError> {
     let labels = resolve_config_labels(&state).await?;
-    Ok(PrettyJson(settings_output(&state, labels)))
+    Ok(PrettyJson(settings_output(&state, labels, caller.as_ref())))
 }
 
 /// How long the one `rocky.toml` read behind this route may take before the
@@ -3711,6 +3797,7 @@ async fn resolve_config_labels(
 pub(crate) fn settings_output(
     state: &ServerState,
     labels: rocky_server::state::ConfigLabels,
+    caller: Option<&Caller>,
 ) -> SettingsOutput {
     use rocky_server::state::{ConfigStatus as SnapStatus, WebhookSecret};
 
@@ -3718,7 +3805,7 @@ pub(crate) fn settings_output(
     SettingsOutput {
         bind_host: snapshot.bind_host.clone(),
         // What the guard ENFORCES. `--allowed-host` is only wired into a guard
-        // on a loopback or `--ui` bind, so with no guard there is no list --
+        // on a loopback, `--ui` or `--tls-terminated` server, so with no guard there is no list --
         // reporting the flags anyway would claim a check that is not running.
         allowed_hosts: state
             .host_guard
@@ -3736,20 +3823,30 @@ pub(crate) fn settings_output(
             WebhookSecret::Absent => WebhookSecretStatus::Absent,
             WebhookSecret::SetButUnusable => WebhookSecretStatus::SetButUnusable,
         },
-        // `.secret` is deliberately not read. Only the scope crosses.
-        token: state.auth.as_ref().map(|token| TokenSettings {
-            name: "default".to_string(),
-            scope: match token.scope {
-                TokenScope::Full => TokenScopeLabel::Full,
-                TokenScope::ReadOnly => TokenScopeLabel::ReadOnly,
-            },
-        }),
+        // `.secret` is deliberately not read. Only a name and a scope cross.
+        token: match &state.auth {
+            ServeAuth::Open => None,
+            ServeAuth::Shared(token) => Some(token_settings("default", token.scope)),
+            ServeAuth::Named(_) => {
+                caller.map(|caller| token_settings(caller.name.as_str(), caller.scope))
+            }
+        },
         state_backend: labels.state_backend,
         concurrency_control: labels.concurrency_control,
         config_status: match labels.config_status {
             SnapStatus::Loaded => ConfigStatus::Loaded,
             SnapStatus::Absent => ConfigStatus::Absent,
             SnapStatus::Unreadable => ConfigStatus::Unreadable,
+        },
+    }
+}
+
+fn token_settings(name: &str, scope: TokenScope) -> TokenSettings {
+    TokenSettings {
+        name: name.to_string(),
+        scope: match scope {
+            TokenScope::Full => TokenScopeLabel::Full,
+            TokenScope::ReadOnly => TokenScopeLabel::ReadOnly,
         },
     }
 }
@@ -4218,7 +4315,7 @@ pub(crate) fn scrub_job_outcome(
     (result, error, rocky_core::state::CURRENT_REDACTION_VERSION)
 }
 
-fn job_status_from(job: PersistedJob) -> JobStatus {
+pub(crate) fn job_status_from(job: PersistedJob) -> JobStatus {
     // A record written before the scrub existed may hold an unredacted result
     // or error, and nothing distinguishes a safe legacy string from one
     // carrying a resolved value. Lifecycle fields still answer — a poller
@@ -4232,7 +4329,9 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
         submitted_at: job.submitted_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
-        principal: job.principal,
+        from_scheduler: job.from_scheduler,
+        actor: job.actor.map(JobActor::from),
+        cancelled_by: job.cancelled_by.map(JobActor::from),
         error: if legacy { None } else { job.error },
         result: if legacy { None } else { job.result },
         terminates_delivered: None,
@@ -4242,42 +4341,108 @@ fn job_status_from(job: PersistedJob) -> JobStatus {
 /// [`job_status_from`], plus how many terminates this process delivered to
 /// the job while it still runs it ([`JobStatus::terminates_delivered`]).
 fn job_status_for(state: &ServerState, job: PersistedJob) -> JobStatus {
-    let terminates_delivered = if job.is_in_flight() {
-        state.job_cancels.terminates(&job.job_id)
+    let (terminates_delivered, cancelled_by) = if job.is_in_flight() {
+        (
+            state.job_cancels.terminates(&job.job_id),
+            state.job_cancels.cancelled_by(&job.job_id),
+        )
     } else {
-        None
+        (None, None)
     };
+    let status = job_status_from(job);
     JobStatus {
         terminates_delivered,
-        ..job_status_from(job)
+        // The record gets the name when the job settles; until then the live
+        // cancel registration holds it.
+        cancelled_by: status
+            .cancelled_by
+            .clone()
+            .or_else(|| cancelled_by.map(JobActor::from)),
+        ..status
     }
 }
 
-/// Read and validate the advisory `X-Rocky-Principal` header.
+impl From<rocky_core::state::PersistedJobActor> for JobActor {
+    fn from(actor: rocky_core::state::PersistedJobActor) -> Self {
+        Self {
+            name: actor.name,
+            token_id: Some(actor.token_id).filter(|t| !t.is_empty()),
+        }
+    }
+}
+
+/// The checked caller of this request: `None` unless the server runs with a
+/// token file.
 ///
-/// Spoofable by construction under the single-shared-secret auth ceiling, so it
-/// is recorded for audit only — never an authorization input. Validated against
-/// the engine's principal charset (`^[a-zA-Z0-9_ \-.@]+$`); a malformed value is
-/// a `400`, an absent one is `None`.
-fn principal_from_headers(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(raw) = headers.get("x-rocky-principal") else {
-        return Ok(None);
-    };
-    let value = raw
-        .to_str()
-        .map_err(|_| ApiError::bad_request("X-Rocky-Principal must be valid ASCII"))?;
-    if value.is_empty() {
-        return Ok(None);
+/// With one, a request that carries no caller is refused. The auth middleware
+/// attaches it to every request it lets through, so that means a route sits
+/// outside the middleware, and it must not run as nobody.
+struct RequestCaller(Option<Caller>);
+
+impl FromRequestParts<Arc<ServerState>> for RequestCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let caller = parts.extensions.get::<Caller>().cloned();
+        match (&state.auth, caller) {
+            (ServeAuth::Named(_), None) => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid bearer token",
+                Some("supply `Authorization: Bearer <token>`"),
+            )),
+            (ServeAuth::Named(_), Some(caller)) => Ok(Self(Some(caller))),
+            (ServeAuth::Open | ServeAuth::Shared(_), _) => Ok(Self(None)),
+        }
     }
-    let valid = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '-' | '.' | '@'));
-    if !valid {
-        return Err(ApiError::bad_request(
-            "X-Rocky-Principal contains characters outside ^[a-zA-Z0-9_ \\-.@]+$",
-        ));
+}
+
+/// Only a person's named token may approve (ADR-IDENTITY-WRITES, R2 and R11).
+///
+/// With no named token the server cannot say who approved, on loopback
+/// included. An `agent`-class token is refused because an agent's approval
+/// needs a proof that a token is not. Every other kind is open to both, an
+/// agent's under agent rules ([`job_subprocess_command`]).
+fn refuse_approval_without_a_person(
+    kind: JobKind,
+    caller: Option<&Caller>,
+) -> Result<(), ApiError> {
+    match kind {
+        JobKind::Approve | JobKind::ProductApprove => {}
+        JobKind::Run
+        | JobKind::Plan
+        | JobKind::Apply
+        | JobKind::Test
+        | JobKind::Ci
+        | JobKind::Freeze
+        | JobKind::Unfreeze
+        | JobKind::Preview
+        | JobKind::Promote
+        | JobKind::Compact
+        | JobKind::Diff
+        | JobKind::LineageDiff => return Ok(()),
     }
-    Ok(Some(value.to_string()))
+    match caller.map(|caller| caller.class) {
+        Some(PolicyPrincipal::Human) => Ok(()),
+        Some(PolicyPrincipal::Agent) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "agent_token_cannot_approve",
+            "this token has class `agent`; only a person's token may approve",
+            Some("ask a person to approve, with a token of class `human` or in a terminal"),
+        )),
+        None => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "approval_needs_named_token",
+            "an approval over HTTP needs a named token, so that the record says who approved",
+            Some(
+                "start the server with `rocky serve --token-file` and use your own token, or \
+                 approve in a terminal",
+            ),
+        )),
+    }
 }
 
 /// Mark every persisted job stranded [in flight](rocky_core::state::PersistedJob::is_in_flight)
@@ -4357,9 +4522,9 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
         // **WHAT THE STAMP SPEAKS FOR IS `result` AND `error`** — that is the
         // pair `job_status_from` withholds on a legacy record, and the pair
         // this sweep replaces with process-local values. It does NOT speak for
-        // `principal`, which is inherited here: caller-supplied, advisory,
-        // served unconditionally, redacted on the wire by the response filter,
-        // and durable-record exposure disclosed under #1919.
+        // `actor` and `cancelled_by`, which are inherited here: names from the
+        // token file, served unconditionally and redacted on the wire by the
+        // response filter.
         //
         // The literal below is EXPLICIT on every field rather than
         // `..job`/`let mut done = job`, so adding a field to `PersistedJob`
@@ -4376,7 +4541,10 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
             kind: job.kind,
             submitted_at: job.submitted_at,
             started_at: job.started_at,
-            principal: job.principal,
+            from_scheduler: job.from_scheduler,
+            // Names from the token file, checked when the job was submitted.
+            actor: job.actor,
+            cancelled_by: job.cancelled_by,
         };
         // The sweep writes directly rather than through `persist_job`, so it
         // needs the same sink check.
@@ -4416,20 +4584,19 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
 ///              The raw scan misses it; serializing the record escapes the
 ///              quote and writes exactly the registered bytes.
 ///
-/// other fields `principal` comes from a caller-supplied X-Rocky-Principal
-///              header and was never scanned at all. Nor is any field added
-///              to this struct in future.
+/// other fields `actor` is text from the token file, which the field scrub
+///              never scans. Nor is any field added to this struct in future.
 ///
 /// field seams  a value can span two fields — `null,"result":null` sits
 ///              across the `error` value and the `result` key that follows
 ///              it. No single field contains it; the record does.
 /// ```
 ///
-/// Checking the serialized record catches those three ways a caller-supplied
-/// or job-derived value can survive the field scrub.
+/// Checking the serialized record catches those three ways a value from the
+/// token file or the job can survive the field scrub.
 ///
 /// **Withholding replaces the record, it does not patch it.** Blanking
-/// `result` and `error` would not help when the survivor is in `principal`, so
+/// `result` and `error` would not help when the survivor is in `actor`, so
 /// the fields that are kept are named explicitly and everything else is
 /// dropped. That is also why this is a full literal rather than `..job`: a
 /// field added to `PersistedJob` stops compiling here instead of being
@@ -4439,7 +4606,7 @@ pub(crate) fn sweep_interrupted_jobs(state_path: &std::path::Path) -> anyhow::Re
 /// value, including the generated `redaction_version` key or a fixed state.
 /// It is not re-scanned: every retained field is generated by this process
 /// (`new_job_id`, fixed kind and state, timestamps, and fixed replacements).
-/// The guarantee is that caller-supplied and job-derived fields are dropped
+/// The guarantee is that token-file and job-derived fields are dropped
 /// when the serialized record matches, not that no registered value survives
 /// in generated fields. Both the cache and durable writers use this scrub.
 pub(crate) fn sanitize_for_storage(job: PersistedJob) -> PersistedJob {
@@ -4468,8 +4635,11 @@ pub(crate) fn sanitize_for_storage(job: PersistedJob) -> PersistedJob {
         submitted_at: job.submitted_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
-        // Dropped: caller-supplied, and advisory rather than load-bearing.
-        principal: None,
+        from_scheduler: job.from_scheduler,
+        // Dropped: they are text from a file, not generated here, and a
+        // record that names nobody is better than one that holds a secret.
+        actor: None,
+        cancelled_by: None,
         // The same fallbacks `scrub_job_outcome` uses, and safe for the same
         // reason: `{"h":1}` serializes to seven bytes, below the eight-byte
         // floor, so it has no substring the registry could hold.
@@ -4508,28 +4678,28 @@ pub(crate) async fn persist_job(
 /// `POST /api/v1/jobs/run` — submit a run job (mutating; takes the permit).
 async fn submit_run(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Run, state, &headers, &body).await
+    submit_job(JobKind::Run, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/plan` — submit a plan job (non-mutating; no permit).
 async fn submit_plan(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Plan, state, &headers, &body).await
+    submit_job(JobKind::Plan, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/apply` — submit an apply job (mutating; takes the permit).
 async fn submit_apply(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Apply, state, &headers, &body).await
+    submit_job(JobKind::Apply, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/approve` — approve a plan: `rocky review <plan_id>
@@ -4540,30 +4710,30 @@ async fn submit_apply(
 /// refuses (`approver_identity_unresolved`) when that identity cannot be read.
 async fn submit_approve(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Approve, state, &headers, &body).await
+    submit_job(JobKind::Approve, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/test` — submit a test job: `rocky test` in local
 /// DuckDB (non-mutating; no permit). Body `{"model": "<name>"}` is optional.
 async fn submit_test(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Test, state, &headers, &body).await
+    submit_job(JobKind::Test, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/ci` — submit a ci job: `rocky ci`, compile + test with
 /// no warehouse credentials (non-mutating; no permit). The body is ignored.
 async fn submit_ci(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Ci, state, &headers, &body).await
+    submit_job(JobKind::Ci, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/freeze` — submit a freeze job: `rocky policy freeze`,
@@ -4572,10 +4742,10 @@ async fn submit_ci(
 /// every field optional: no principal freezes both, no scope freezes every model.
 async fn submit_freeze(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Freeze, state, &headers, &body).await
+    submit_job(JobKind::Freeze, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/unfreeze` — submit an unfreeze job: `rocky policy
@@ -4583,10 +4753,10 @@ async fn submit_freeze(
 /// and scope must match the freeze being lifted.
 async fn submit_unfreeze(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Unfreeze, state, &headers, &body).await
+    submit_job(JobKind::Unfreeze, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/preview` — submit a preview job: `rocky preview create`
@@ -4596,10 +4766,10 @@ async fn submit_unfreeze(
 /// both optional.
 async fn submit_preview(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Preview, state, &headers, &body).await
+    submit_job(JobKind::Preview, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/promote` — plan a branch promote: `rocky plan promote
@@ -4611,10 +4781,10 @@ async fn submit_preview(
 /// `POST /api/v1/jobs/apply`, behind the same check.
 async fn submit_promote(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Promote, state, &headers, &body).await
+    submit_job(JobKind::Promote, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/product_approve` — approve a product's working spec:
@@ -4626,10 +4796,10 @@ async fn submit_promote(
 /// approval covers the spec as it is on disk when the job runs.
 async fn submit_product_approve(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::ProductApprove, state, &headers, &body).await
+    submit_job(JobKind::ProductApprove, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/compact` — plan a compaction: `rocky compact <table>` or
@@ -4639,10 +4809,10 @@ async fn submit_product_approve(
 /// `POST /api/v1/jobs/apply` with the returned `plan_id`.
 async fn submit_compact(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Compact, state, &headers, &body).await
+    submit_job(JobKind::Compact, state, caller.as_ref(), &body).await
 }
 
 /// `POST /api/v1/jobs/diff` — the structural model diff: `rocky ci-diff`
@@ -4657,10 +4827,29 @@ async fn submit_compact(
 /// remote (a missing object fails the job and names the partial clone).
 async fn submit_diff(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    submit_job(JobKind::Diff, state, &headers, &body).await
+    submit_job(JobKind::Diff, state, caller.as_ref(), &body).await
+}
+
+/// `POST /api/v1/jobs/lineage_diff` — the model diff with its downstream
+/// impact: `rocky lineage-diff` (read-only; no mutation permit). It takes the
+/// same body as `diff` except `semantic`: `{"base": "<git ref>"}`, optional,
+/// default `main`. Any other field is `400 bad_request`. It compares the
+/// merge base of `base` and `HEAD` with the `HEAD` commit; uncommitted edits
+/// are not compared. The result is the command's `LineageDiffOutput`: each
+/// changed column's downstream consumers on `HEAD`, `consumer_impact` for a
+/// removed column, and both refs (`base_ref`, `head_ref`, `base_commit`). It
+/// shares the diff's single-flight slot: while a `diff` or a `lineage_diff`
+/// runs, a second submission of either is refused `409 mutation_in_progress`
+/// with the running job's id. Seed, git and trace rules are those of `diff`.
+async fn submit_lineage_diff(
+    State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    submit_job(JobKind::LineageDiff, state, caller.as_ref(), &body).await
 }
 
 /// `GET /api/v1/branches` — canonical [`BranchListOutput`].
@@ -4690,9 +4879,10 @@ async fn list_branches(
 async fn submit_job(
     kind: JobKind,
     state: Arc<ServerState>,
-    headers: &HeaderMap,
+    caller: Option<&Caller>,
     body: &Bytes,
 ) -> Result<Response, ApiError> {
+    refuse_approval_without_a_person(kind, caller)?;
     let request = parse_job_request(body)?;
     validate_job_plan_id(kind, &request)?;
     validate_freeze_fields(kind, &request)?;
@@ -4705,15 +4895,14 @@ async fn submit_job(
     // Project-state gates that need a read of the config or the plan: they run
     // before the permit, so a refused job never holds it.
     gate_job_against_project(kind, &state, &request).await?;
-    let principal = principal_from_headers(headers)?;
     let job_id = new_job_id();
 
     // Layer 1: the app-level single-mutating-job guard. `plan` never takes it.
     // A second `run`/`apply` while one is held returns the holder's id as a
     // `409 mutation_in_progress` rather than colliding on the redb flock.
-    // `diff` is read-only but single-flight: it takes its own slot, never the
-    // mutation permit, so it cannot block a run.
-    let permit = if kind == JobKind::Diff {
+    // `diff` and `lineage_diff` are read-only but single-flight: they share
+    // their own slot, never the mutation permit, so they cannot block a run.
+    let permit = if kind.is_diff() {
         match state.diff_permit.try_acquire(&job_id) {
             Ok(guard) => Some(guard),
             Err(running_job_id) => return Err(ApiError::diff_in_progress(&running_job_id)),
@@ -4735,7 +4924,9 @@ async fn submit_job(
         submitted_at: now.clone(),
         started_at: Some(now),
         finished_at: None,
-        principal,
+        from_scheduler: false,
+        actor: caller.map(Caller::job_actor),
+        cancelled_by: None,
         error: None,
         result: None,
         // Stamped at creation; the terminal write re-stamps after scrubbing.
@@ -4745,6 +4936,7 @@ async fn submit_job(
     let state_path = state_path_for(&state);
     let config_path = state.config_path.clone();
     let dirs = JobProjectDirs::of(&state);
+    let job_caller = caller.cloned();
 
     // Register + persist the `running` record BEFORE spawning the subprocess and
     // BEFORE returning 202, so a crash immediately after submission still reports
@@ -4787,10 +4979,18 @@ async fn submit_job(
             dirs,
             state_path.clone(),
             request,
+            job_caller,
             cancel_rx,
             recorder,
         )
         .await;
+
+        // The registration is still held, so this reads every cancel the
+        // child could have been sent.
+        let record = PersistedJob {
+            cancelled_by: task_state.job_cancels.cancelled_by(&record.job_id),
+            ..record
+        };
 
         finish_job(
             task_state,
@@ -4827,7 +5027,8 @@ fn validate_job_plan_id(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         | JobKind::Promote
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
         JobKind::Apply | JobKind::Approve => match request.plan_id.as_deref() {
             Some(plan_id) if is_plan_id(plan_id) => Ok(()),
             Some(_) | None => Err(ApiError::invalid_plan_id(kind)),
@@ -4937,12 +5138,13 @@ fn validate_base_field(request: &JobRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Refuse a `diff` body the CLI would not take, before the permit is taken or
-/// an argv is built. `base` is passed to `git` as a revision, so it is held to
-/// the same rule as the `preview` and `promote` base. Other kinds ignore the
-/// diff fields.
+/// Refuse a `diff` or `lineage_diff` body the CLI would not take, before the
+/// permit is taken or an argv is built. `base` is passed to `git` as a
+/// revision, so it is held to the same rule as the `preview` and `promote`
+/// base. `semantic` is a `diff` field only: `rocky lineage-diff` has no
+/// `--semantic`. Other kinds ignore the diff fields.
 fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiError> {
-    if kind != JobKind::Diff {
+    if !kind.is_diff() {
         return Ok(());
     }
     // Destructured without `..`, so a field added to `JobRequest` cannot pass
@@ -4960,8 +5162,14 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         table,
         catalog,
         base: _,
-        semantic: _,
+        semantic,
     } = request;
+    let takes = if kind == JobKind::Diff {
+        "a diff job does not take `{field}`: it takes only `base` and `semantic`"
+    } else {
+        "a lineage_diff job does not take `{field}`: it takes only `base`"
+    };
+    let semantic_refused = kind == JobKind::LineageDiff && semantic.is_some();
     for (field, given) in [
         ("filter", filter.is_some()),
         ("pipeline", pipeline.is_some()),
@@ -4974,11 +5182,10 @@ fn validate_diff_fields(kind: JobKind, request: &JobRequest) -> Result<(), ApiEr
         ("name", name.is_some()),
         ("table", table.is_some()),
         ("catalog", catalog.is_some()),
+        ("semantic", semantic_refused),
     ] {
         if given {
-            return Err(ApiError::bad_request(format!(
-                "a diff job does not take `{field}`: it takes only `base` and `semantic`"
-            )));
+            return Err(ApiError::bad_request(takes.replace("{field}", field)));
         }
     }
     validate_base_field(request)
@@ -5311,7 +5518,8 @@ async fn gate_job_against_project(
         | JobKind::Preview
         | JobKind::ProductApprove
         | JobKind::Compact
-        | JobKind::Diff => Ok(()),
+        | JobKind::Diff
+        | JobKind::LineageDiff => Ok(()),
     }
 }
 
@@ -5585,6 +5793,21 @@ fn job_subprocess_args(
                 args.push(base.into());
             }
         }
+        JobKind::LineageDiff => {
+            // `rocky lineage-diff [<base>]`, under the `diff` rules: the seed
+            // comes from `HEAD`, and the ref is its own entry after `--`.
+            // `validate_diff_fields` refused `semantic`, which this command
+            // does not take.
+            if let Some(models) = &dirs.models {
+                args.push("--models".into());
+                args.push(models.into());
+            }
+            args.push("--seed-from-head".into());
+            if let Some(base) = &request.base {
+                args.push("--".into());
+                args.push(base.into());
+            }
+        }
         JobKind::Test | JobKind::Ci => {
             if let Some(models) = &dirs.models {
                 args.push("--models".into());
@@ -5611,12 +5834,14 @@ fn job_subprocess_args(
 /// a long-lived redb write handle for the job's duration. The subprocess
 /// acquires the state flock for the run; the server's own reads/writes stay
 /// brief. The verbatim stdout JSON becomes the embedded `result`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_job_subprocess(
     kind: JobKind,
     config_path: Option<std::path::PathBuf>,
     dirs: JobProjectDirs,
     state_path: std::path::PathBuf,
     request: JobRequest,
+    caller: Option<Caller>,
     cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     recorder: DeliveryRecorder,
 ) -> (JobState, Option<serde_json::Value>, Option<String>) {
@@ -5638,10 +5863,21 @@ async fn execute_job_subprocess(
         &dirs,
         &state_path,
         &request,
+        caller.as_ref(),
     );
+    let stdin = match job_stdin(caller.as_ref()) {
+        Ok(stdin) => stdin,
+        Err(e) => {
+            return (
+                JobState::Failed,
+                None,
+                Some(format!("could not hand the caller to the job: {e}")),
+            );
+        }
+    };
 
-    let output = match run_job_child(cmd, cancel, FORCED_EXIT_KILL_AFTER, |signal| {
-        recorder.record(signal)
+    let output = match run_job_child(cmd, stdin, cancel, FORCED_EXIT_KILL_AFTER, |signal, by| {
+        recorder.record(signal, by)
     })
     .await
     {
@@ -5773,19 +6009,20 @@ struct JobChildOutput {
 /// That keeps a child that ignores the terminate (or never reaches its
 /// settle step) from running on, without skipping the cancel hook.
 ///
-/// stdin is closed and stdout and stderr are read to the end in parallel with
+/// `stdin` is empty, or holds the caller ([`job_stdin`]). stdout and stderr are read to the end in parallel with
 /// the wait, as `Command::output` did, so a child that writes more than a pipe
 /// buffer never blocks.
 async fn run_job_child(
     mut cmd: tokio::process::Command,
+    stdin: std::process::Stdio,
     mut cancel: tokio::sync::mpsc::UnboundedReceiver<CancelMessage>,
     kill_after: std::time::Duration,
-    on_delivered: impl Fn(GroupSignal) + Send,
+    on_delivered: impl Fn(GroupSignal, Option<rocky_core::state::PersistedJobActor>) + Send,
 ) -> std::io::Result<JobChildOutput> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    cmd.stdin(Stdio::null())
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -5818,12 +6055,12 @@ async fn run_job_child(
         tokio::select! {
             status = child.wait() => break status,
             request = cancel.recv(), if cancel_open => match request {
-                Some((signal, reply)) => {
+                Some(CancelMessage { signal, by, reply }) => {
                     let delivered = signal_job_child(&mut child, signal);
                     if delivered {
                         // Counted here, where it was sent, before the answer:
                         // the cancel route may never read the answer.
-                        on_delivered(signal);
+                        on_delivered(signal, by);
                         signalled = Some(strongest(signalled, signal));
                         match signal {
                             GroupSignal::Terminate => {
@@ -5850,7 +6087,7 @@ async fn run_job_child(
                     "a job child did not exit after its forced-exit terminate; killing it"
                 );
                 if signal_job_child(&mut child, GroupSignal::Kill) {
-                    on_delivered(GroupSignal::Kill);
+                    on_delivered(GroupSignal::Kill, None);
                     signalled = Some(GroupSignal::Kill);
                 }
             }
@@ -5947,13 +6184,17 @@ const SHUTDOWN_TERMINATE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// record).
 async fn cancel_job(
     State(state): State<Arc<ServerState>>,
+    RequestCaller(caller): RequestCaller,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     // The state file is the server's own, never derived from the request.
     // Resolve it before the request id is handed to `job_cancels`.
     let state_path = state_path_for(&state);
     let prior_terminates = state.job_cancels.terminates(&id).unwrap_or(0);
-    match state.job_cancels.request(&id) {
+    match state
+        .job_cancels
+        .request(&id, caller.as_ref().map(Caller::job_actor))
+    {
         CancelRequest::Sent(signal, answer) => {
             // The job's task answers as soon as its select loop takes the
             // request; it never blocks between the two. A dropped reply means
@@ -6311,6 +6552,33 @@ const HTTP_API_SESSION_SOURCE: &str = "http_api";
 /// Git's switch that stops it fetching a missing object from a promisor remote.
 const DIFF_NO_LAZY_FETCH_ENV: &str = "GIT_NO_LAZY_FETCH";
 
+/// The stdin of a job child: the holder of the named token that submitted the
+/// job, as the one line [`rocky_core::serve_caller`] reads, or nothing.
+///
+/// The line is written, and the pipe's writing end closed, before the child
+/// exists. It always fits the pipe's buffer. So the child never waits for it,
+/// and a child that dies early never breaks a write here: this process dies on
+/// `SIGPIPE`.
+fn job_stdin(caller: Option<&Caller>) -> Result<std::process::Stdio, JobStdinError> {
+    use std::io::Write as _;
+    let Some(caller) = caller else {
+        return Ok(std::process::Stdio::null());
+    };
+    let line = rocky_core::serve_caller::encode(&caller.name, &caller.token_id)?;
+    let (reader, mut writer) = std::io::pipe()?;
+    writer.write_all(&line)?;
+    Ok(reader.into())
+}
+
+/// Why [`job_stdin`] could not hand the caller over.
+#[derive(Debug, thiserror::Error)]
+enum JobStdinError {
+    #[error(transparent)]
+    Caller(#[from] rocky_core::serve_caller::ServeCallerError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
 fn job_subprocess_command(
     exe: std::path::PathBuf,
     kind: JobKind,
@@ -6318,6 +6586,8 @@ fn job_subprocess_command(
     dirs: &JobProjectDirs,
     state_path: &std::path::Path,
     request: &JobRequest,
+    // The holder of the named token that submitted the job, if one did.
+    caller: Option<&Caller>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(exe);
     rocky_core::process::strip_dagster_pipes_env(cmd.as_std_mut());
@@ -6338,7 +6608,7 @@ fn job_subprocess_command(
     // from a partial clone's remote, which would write into the repository.
     // `ROCKY_TRACE_DISABLE` stops the child writing `.rocky/traces`. None of
     // these is ever set on this server process.
-    if kind == JobKind::Diff {
+    if kind.is_diff() {
         cmd.env(
             crate::commands::GIT_OPTIONAL_LOCKS_ENV,
             crate::commands::GIT_OPTIONAL_LOCKS_VALUE,
@@ -6348,14 +6618,27 @@ fn job_subprocess_command(
     }
     // The server's own `ROCKY_PRINCIPAL_ID` names whoever started
     // `rocky serve`, not the caller of this request, so no job child inherits
-    // it. Rows the child writes then read `unnamed`, which is true, until
-    // named tokens can name the caller. Scheduled and webhook runs are not
-    // HTTP jobs and still inherit it (`rocky_core::schedule::spawn`).
+    // it. The holder of a named token is handed over on stdin instead
+    // (`job_stdin`); with no named token, the rows read `unnamed`, which is
+    // true. Scheduled and webhook runs are not HTTP jobs and still inherit the
+    // variable (`rocky_core::schedule::spawn`).
     cmd.env_remove("ROCKY_PRINCIPAL_ID");
+    if caller.is_some() {
+        cmd.arg(rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG);
+    }
     // `ROCKY_PRINCIPAL` is the class that policy evaluates, so removing it
     // can change what a job may do. Only the approve job drops it.
     if kind == JobKind::Approve {
         cmd.env_remove("ROCKY_PRINCIPAL");
+    }
+    // The stricter of the token's class and the server's. An `agent` token
+    // makes the job an agent's. A `human` token changes nothing: it must not
+    // lift a server started with `ROCKY_PRINCIPAL=agent` to human.
+    match caller.map(|caller| caller.class) {
+        Some(PolicyPrincipal::Agent) => {
+            cmd.env("ROCKY_PRINCIPAL", "agent");
+        }
+        Some(PolicyPrincipal::Human) | None => {}
     }
     // The child runs in the project root: the directory of the bound
     // `rocky.toml`, the same root the review and product GET routes read
@@ -6512,9 +6795,27 @@ async fn list_jobs(
     Ok(PrettyJson(JobListOutput { jobs, complete }))
 }
 
+/// Stop a probe of `POST /api/v1/jobs/*` before it starts work.
+///
+/// The body is not JSON, so the route answers `400` before the permit, the
+/// record and the subprocess. Requests to other routes are unchanged.
+#[cfg(test)]
+pub(crate) fn without_submitting_a_job(
+    request: reqwest::RequestBuilder,
+    method: &reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    if *method == reqwest::Method::POST && path.starts_with("/api/v1/jobs/") {
+        request.body("not json")
+    } else {
+        request
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::compile_output;
     use std::io::Write;
     use std::path::PathBuf;
     use tower::ServiceExt;
@@ -6609,6 +6910,7 @@ mod tests {
             &JobProjectDirs::default(),
             &dir.path().join("state.redb"),
             &JobRequest::default(),
+            None,
         );
         let output = command.output().await.expect("spawn serve job child");
         assert!(output.status.success());
@@ -6924,38 +7226,38 @@ mod tests {
         );
     }
 
-    /// Codex A, second instance. `principal` comes from a caller-supplied
-    /// header and was never scanned. Withholding the PAYLOAD does not help
+    /// Codex A, second instance. `actor` is text from the token file, which the
+    /// field scrub never scans. Withholding the PAYLOAD does not help
     /// here, which is why the sink replaces the record instead of blanking two
     /// fields.
     #[test]
     fn a_value_in_a_non_outcome_field_is_caught_at_the_sink() {
-        // Inside the header's own charset, so this is a value a caller can send.
-        let secret = "SINKPRINCIPAL-8e26660e";
-        rocky_core::secret_registry::register_substitution("ROCKY_SINK_PRINCIPAL", secret);
+        // Inside the name grammar, so this is a value a token file can hold.
+        let secret = "sinkactor-8e26660e";
+        rocky_core::secret_registry::register_substitution("ROCKY_SINK_ACTOR", secret);
 
-        let mut job = persisted_job("sink-principal", "running");
-        job.principal = Some(secret.to_string());
+        let mut job = persisted_job("sink-actor", "running");
+        job.actor = Some(actor_named(secret));
 
-        // **The survivor must be the principal and nothing else.** The registry
+        // **The survivor must be the actor and nothing else.** The registry
         // is process-global and monotonic, so a value registered by any other
         // test in this binary could trip the sink instead and this test would
         // still pass — it would just be proving something else. Ordering
         // experiments cannot close that; this can. The same record with
-        // `principal` cleared must be clean.
+        // `actor` cleared must be clean.
         let mut without = job.clone();
-        without.principal = None;
+        without.actor = None;
         assert!(
             !crate::secret_filter::any_value_survives(
                 &serde_json::to_string(&without).expect("serializes")
             ),
             "PRECONDITION: this record must trip the sink ONLY through \
-             `principal`. Something else registered in this process is \
-             matching it, so this test is no longer testing principal."
+             `actor`. Something else registered in this process is \
+             matching it, so this test is no longer testing actor."
         );
 
         let held = sanitize_for_storage(job);
-        assert_eq!(held.principal, None, "a caller-supplied field is dropped");
+        assert_eq!(held.actor, None, "a field the scrub never scans is dropped");
         let after = serde_json::to_string(&held).expect("serializes");
         assert!(
             !crate::secret_filter::any_value_survives(&after),
@@ -6966,8 +7268,8 @@ mod tests {
     /// Codex B. A value that no single field contains and the RECORD does,
     /// because serialization composes them.
     ///
-    /// `principal` and `error` are adjacent, so the span below sits across the
-    /// END of the principal value and the `error` key that follows it. A
+    /// `actor` and `error` are adjacent, so the span below sits across the
+    /// END of the actor value and the `error` key that follows it. A
     /// field-level check cannot see it: it is in neither field, nor in the
     /// `(result, error)` tuple the earlier test serializes, which carries
     /// neither field names nor order.
@@ -6976,12 +7278,12 @@ mod tests {
     /// `null,"result":null` would also work here and would be far worse: the
     /// registry is process-global and monotonic, so registering a generic
     /// structural string permanently changes every later test whose record has
-    /// those fields empty — including the principal test above, whose sink
+    /// those fields empty — including the actor test above, whose sink
     /// would then fire for the wrong reason while still passing.
     #[test]
     fn a_value_spanning_two_record_fields_is_caught_at_the_sink() {
-        let principal = "SPANBOUNDARY-4f1a77c3";
-        let span = "4f1a77c3\",\"error\":null";
+        let token_id = "SPANBOUNDARY-4f1a77c3";
+        let span = "4f1a77c3\"},\"error\":null";
         assert!(
             span.len() >= rocky_core::secret_registry::SECRET_LENGTH_FLOOR,
             "PRECONDITION: the span must be registerable"
@@ -6989,10 +7291,13 @@ mod tests {
         rocky_core::secret_registry::register_substitution("ROCKY_SINK_SPAN", span);
 
         let mut job = persisted_job("sink-span", "failed");
-        job.principal = Some(principal.to_string());
+        job.actor = Some(rocky_core::state::PersistedJobActor {
+            name: "an-operator".to_string(),
+            token_id: token_id.to_string(),
+        });
         job.error = None;
         assert!(
-            !principal.contains(span),
+            !token_id.contains(span),
             "PRECONDITION: no single field may contain the span, or this is \
              not testing the seam"
         );
@@ -7016,7 +7321,7 @@ mod tests {
     #[test]
     fn a_clean_record_is_stored_unchanged() {
         let mut job = persisted_job("sink-clean", "succeeded");
-        job.principal = Some("an-operator".to_string());
+        job.actor = Some(actor_named("an-operator"));
         job.result = Some(serde_json::json!({ "tables_copied": 3 }));
 
         assert_eq!(
@@ -7027,7 +7332,7 @@ mod tests {
     }
 
     /// A generated JSON key may equal a registered value. The storage rule
-    /// still withholds caller-supplied and job-derived fields. Run this in a
+    /// still withholds token-file and job-derived fields. Run this in a
     /// child test process: the registry is monotonic, and registering a common
     /// key in the main test process would change unrelated tests.
     #[tokio::test]
@@ -7065,7 +7370,7 @@ mod tests {
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
         let mut raw = persisted_job("collision-record", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         raw.error = Some(supplied.to_string());
         raw.result = Some(serde_json::json!({ "detail": supplied }));
         persist_job(&state, path.clone(), raw).await.unwrap();
@@ -7077,8 +7382,11 @@ mod tests {
             .unwrap();
         let bytes = serde_json::to_string(&stored).unwrap();
         assert!(bytes.contains("redaction_version"), "generated key remains");
-        assert!(!bytes.contains(supplied), "caller payload must be withheld");
-        assert!(stored.principal.is_none());
+        assert!(
+            !bytes.contains(supplied),
+            "supplied payload must be withheld"
+        );
+        assert!(stored.actor.is_none());
         assert_eq!(stored.result, Some(serde_json::json!({ "h": 1 })));
         assert_eq!(stored.state, "failed", "polling must still terminate");
         let redacted = crate::secret_filter::redact(&bytes);
@@ -7238,7 +7546,9 @@ mod tests {
             submitted_at: "2026-09-11T00:00:00Z".to_string(),
             started_at: Some("2026-09-11T00:00:01Z".to_string()),
             finished_at: Some("2026-09-11T00:00:02Z".to_string()),
-            principal: Some("someone".to_string()),
+            from_scheduler: false,
+            actor: None,
+            cancelled_by: None,
             error: Some("PRE-FIX-ERROR-TEXT".to_string()),
             result: Some(serde_json::json!({ "pre": "fix" })),
             redaction_version: None,
@@ -8788,6 +9098,46 @@ mod tests {
         assert!(!err.message.contains(&cwd), "{}", err.message);
     }
 
+    /// `GET /api/v1/compile` reads every transformation pipeline's folder
+    /// when no `--models` was named, like the server's own compile and
+    /// `GET /api/v1/lint`. One folder alone would let a clean `models/` hide
+    /// an error in the second pipeline's folder (#2860).
+    #[tokio::test]
+    async fn compile_route_covers_every_pipeline_folder() {
+        let rel = RelativeDir::new();
+        let (config, models, state_path) = pipelines_project(&rel.0, true);
+        let state = pinned_server(models, config, &state_path);
+        wait_compiled(&state).await;
+        let served = state
+            .compile_result
+            .read()
+            .await
+            .as_ref()
+            .map(|r| r.project.models.len())
+            .unwrap();
+        let base = spawn_router(Arc::clone(&state)).await;
+
+        let resp = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let out: serde_json::Value = resp.json().await.unwrap();
+        let models = out["models"].as_u64().unwrap() as usize;
+        assert_eq!(models, served, "{out}");
+        // `other/` holds `extra`; `models/` alone would miss it.
+        let only_models_dir = std::fs::read_dir(state.models_dir.clone())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "sql")
+            })
+            .count();
+        assert!(models > only_models_dir, "{models} vs {only_models_dir}");
+    }
+
     /// With no `rocky.toml` the routes answer as the CLI does: the catalog
     /// has an `unknown` project and config hash, lint reads the models
     /// directory, hooks and packages are empty.
@@ -9276,6 +9626,64 @@ mod tests {
         }
     }
 
+    /// #2987. A sample the route stopped waiting for leaves its query running,
+    /// and the query holds the DuckDB lease. The permit stays with it, so the
+    /// next read is told the engine is busy instead of colliding with the
+    /// lease as `InUseInProcess`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_timed_out_sample_query_keeps_the_lane_until_it_releases_the_database() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let database = root.join("w.duckdb");
+        rocky_duckdb::DuckDbConnector::open(&database).unwrap();
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n\
+                 [pipeline.main]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+                 [pipeline.main.target.governance]\nauto_create_schemas = true\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("models/orders.sql"), "SELECT 1 AS id\n").unwrap();
+        std::fs::write(
+            root.join("models/orders.toml"),
+            "name = \"orders\"\n[target]\ncatalog = \"w\"\nschema = \"main\"\ntable = \"orders\"\n",
+        )
+        .unwrap();
+
+        let hold = Duration::from_millis(3000);
+        *crate::commands::QUERY_HOLD_FOR_TEST.lock().unwrap() = Some((config.clone(), hold));
+        let state_path = root.join("models/.rocky-state.redb");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.set_sample_timeout(Duration::from_millis(1000));
+        let base = spawn_router(Arc::clone(&state)).await;
+        wait_compiled(&state).await;
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/models/orders/rows")).await;
+        assert_eq!(status, 504, "{body}");
+
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"engine_busy\""), "{body}");
+
+        // The query ends, the lease goes, and the next read opens the file.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.warehouse_samples.available_permits() == 0 {
+            assert!(Instant::now() < deadline, "the permit never came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state.set_sample_timeout(Duration::from_secs(30));
+        let (status, _, body) = get_text(format!("{base}/api/v1/estimate")).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
     /// One sample at a time: the second is refused at once, with `Retry-After`,
     /// rather than queued behind a call that may run the full 30 seconds.
     #[tokio::test]
@@ -9520,7 +9928,8 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), 200, "{plan_id}");
             let text = resp.text().await.unwrap();
-            let expected = compute_review_status(&root, plan_id).unwrap();
+            let expected =
+                compute_review_status_with_approver(&root, &state_path, plan_id).unwrap();
             assert_eq!(text, reference_bytes(&expected));
             assert_eq!(expected.reviewed, reviewed, "{plan_id}");
         }
@@ -9588,11 +9997,14 @@ mod tests {
         let store = StateStore::open(&state_path).expect("store");
         store
             .record_run(&RunRecord {
+                actor: None,
+                model_decisions: Vec::new(),
                 run_id: "run-orders-1".to_string(),
                 started_at: started,
                 finished_at: started + chrono::Duration::minutes(1),
                 status: RunStatus::Success,
                 models_executed: vec![ModelExecution {
+                    failure: None,
                     reused_from_run_id: None,
                     row_count: None,
                     model_name: "orders".to_string(),
@@ -10112,6 +10524,7 @@ mod tests {
             verify_after: Vec::new(),
             auto_apply: None,
             principal_ref: who.map(|id| PrincipalRef {
+                token_id: None,
                 id: rocky_core::config::PrincipalId::parse_asserted(id).unwrap(),
                 source: PrincipalIdSource::Flag,
             }),
@@ -10466,6 +10879,7 @@ mod tests {
             Some(rocky_server::ui::HostGuard {
                 bind_host: "127.0.0.1".to_string(),
                 allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
+                tls_terminated: false,
             }),
             rocky_server::state::SettingsSnapshot {
                 bind_host: "127.0.0.1".to_string(),
@@ -11222,20 +11636,28 @@ mod tests {
         let api = resp.text().await.unwrap();
 
         let state_path = state_path_for(&state);
-        let reference = reference_bytes(
-            &compile_output(
-                None,
-                &state_path,
-                &simple_project_models(),
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-            )
-            .unwrap(),
-        );
+        let mut reference_output = compile_output(
+            None,
+            &state_path,
+            &simple_project_models(),
+            None,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        // The route gives project-relative file paths; the CLI does not.
+        let root = std::path::absolute(served_project_root(&state)).unwrap();
+        for d in &mut reference_output.diagnostics {
+            if let Some(span) = d.span.as_mut()
+                && let Some(relative) = project_relative(&span.file, &root)
+            {
+                span.file = relative;
+            }
+        }
+        let reference = reference_bytes(&reference_output);
 
         // `compile_timings` is wall-clock and inherently non-deterministic;
         // drop that top-level object from both texts, then require
@@ -11423,6 +11845,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rpt.status(), 404);
+    }
+
+    /// A pipeline whose models folder is missing: `GET /api/v1/compile` gives
+    /// the `W014` warning the server's own compile gives, so the Problems tab
+    /// does not show green for a project `rocky run` refuses (#2860).
+    #[tokio::test]
+    async fn the_compile_route_warns_about_a_missing_pipeline_folder() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w014: Vec<_> = out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "W014")
+            .collect();
+        assert_eq!(w014.len(), 1, "{out}");
+        assert!(
+            w014[0]["message"].as_str().unwrap().contains("reporting"),
+            "{out}"
+        );
+        assert_eq!(out["has_errors"], false, "{out}");
+    }
+
+    /// `allow_empty_models = true` says the empty pipeline is on purpose: no
+    /// warning, so the tab can be green.
+    #[tokio::test]
+    async fn the_compile_route_is_silent_for_an_allowed_empty_pipeline() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let toml = std::fs::read_to_string(&config_path).unwrap().replace(
+            "models = \"reporting/**\"\n",
+            "models = \"reporting/**\"\nallow_empty_models = true\n",
+        );
+        assert!(toml.contains("allow_empty_models"), "{toml}");
+        std::fs::write(&config_path, toml).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = pinned_server(dir.path().join("models"), Some(config_path), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    /// With an explicit `--models`, `GET /api/v1/compile` reads only that
+    /// folder, and does not warn about another pipeline's missing folder.
+    #[tokio::test]
+    async fn the_compile_route_reads_only_an_explicit_models_dir() {
+        let (dir, config_path) = two_root_project();
+        std::fs::remove_dir_all(dir.path().join("reporting")).unwrap();
+        let state_path = pinned_state_path(dir.path());
+        let state = ServerState::with_auth_and_webhook(
+            dir.path().join("models"),
+            true, // `serve --models models`
+            None,
+            Some(config_path),
+            None,
+            Vec::new(),
+            Some(state_path),
+            None,
+            None,
+            None,
+            rocky_server::state::SettingsSnapshot::default(),
+        );
+        state.recompile().await;
+        let base = spawn_router(state.clone()).await;
+        let out: serde_json::Value = reqwest::get(format!("{base}/api/v1/compile"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["models"], 1, "{out}");
+        assert!(
+            out["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "W014"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn project_relative_strips_the_project_root() {
+        let root = std::path::Path::new("/p/proj");
+        assert_eq!(
+            project_relative("/p/proj/models/a.sql", root).as_deref(),
+            Some("models/a.sql")
+        );
+        assert_eq!(project_relative("/elsewhere/a.sql", root), None);
     }
 
     /// The union applies each pipeline's `models` glob, as the DAG does: a
@@ -12185,6 +12720,8 @@ mod tests {
         assert!(p.awaiting_first_anchor);
         assert!(p.next_fire_at.is_none());
         assert!(p.last_evaluated_at.is_none());
+        assert!(!p.paused);
+        assert_eq!(body.counts.paused, 0);
     }
 
     /// The bytes the endpoint returns are exactly what the backing function
@@ -12678,6 +13215,7 @@ mod tests {
         let output = settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         );
         // The fixture configures one installable origin and one that is not.
         // The valid one survives (so the filter does not simply empty the
@@ -12781,6 +13319,7 @@ mod tests {
         let value = serde_json::to_value(settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
 
@@ -12834,7 +13373,7 @@ mod tests {
 
         // The fixture really does carry all three.
         assert_eq!(
-            state.auth.as_ref().unwrap().secret,
+            state.auth.shared().unwrap().secret,
             "BEARER_SECRET_ABC",
             "the fixture must hold a real Bearer secret or the grep proves nothing"
         );
@@ -12858,6 +13397,7 @@ mod tests {
         let body = serde_json::to_string(&settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
         // Named, never printed. The obvious spelling interpolates the secret
@@ -12880,7 +13420,8 @@ mod tests {
         }
     }
 
-    /// `--allowed-host` only becomes a guard on a loopback or `--ui` bind.
+    /// `--allowed-host` only becomes a guard on a loopback, `--ui` or
+    /// `--tls-terminated` server.
     /// Reporting the flag list without a guard would name a check that is
     /// not running.
     #[tokio::test]
@@ -12889,6 +13430,7 @@ mod tests {
         let output = settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         );
 
         assert!(!output.ui, "this fixture has no UI");
@@ -12910,10 +13452,11 @@ mod tests {
         let value = serde_json::to_value(settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ))
         .unwrap();
 
-        assert!(state.auth.is_none(), "this fixture configures no token");
+        assert!(state.auth.is_open(), "this fixture configures no token");
         assert!(value["token"].is_null(), "{value}");
     }
 
@@ -12928,6 +13471,7 @@ mod tests {
         let reference = reference_bytes(&settings_output(
             &state,
             crate::commands::serve::config_posture(state.config_path.as_deref()),
+            None,
         ));
 
         let base = spawn_router(state).await;
@@ -13557,15 +14101,17 @@ mod tests {
     /// A second `run`/`apply` submission while the permit is held is a
     /// `409 mutation_in_progress` carrying the holder's `job_id` — never a redb
     /// collision, never a queue.
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_second_mutation_returns_409_with_running_job_id() {
-        let state = test_state();
+        let server = named_server().await;
+        let base = &server.base;
         // Simulate a run/apply already in flight by holding the permit.
-        let held = state
+        let held = server
+            .state
             .mutation_permit
             .try_acquire("job_incumbent")
             .expect("permit is free");
-        let base = spawn_router(state).await;
 
         let client = reqwest::Client::new();
         let plan_id = "a".repeat(64);
@@ -13574,6 +14120,7 @@ mod tests {
         for route in ["apply", "approve"] {
             let resp = client
                 .post(format!("{base}/api/v1/jobs/{route}"))
+                .bearer_auth(named_secret('a'))
                 .json(&serde_json::json!({ "plan_id": plan_id }))
                 .send()
                 .await
@@ -14072,6 +14619,7 @@ mod tests {
             &dirs,
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         let args: Vec<PathBuf> = command.as_std().get_args().map(PathBuf::from).collect();
         let cwd = std::env::current_dir().unwrap();
@@ -14217,9 +14765,10 @@ mod tests {
         assert_eq!(body.code, "job_not_found");
     }
 
-    /// A malformed `X-Rocky-Principal` is rejected before any work starts.
+    /// The server does not read `X-Rocky-Principal` (#3119): a value it once
+    /// refused is accepted, and no value reaches the job record.
     #[tokio::test]
-    async fn job_invalid_principal_returns_400() {
+    async fn a_principal_header_is_ignored() {
         let base = spawn_router(test_state()).await;
         let client = reqwest::Client::new();
         let resp = client
@@ -14228,9 +14777,27 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 400);
-        let body: ErrorEnvelope = resp.json().await.unwrap();
-        assert_eq!(body.code, "bad_request");
+        assert_eq!(resp.status(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let id = body["job_id"].as_str().unwrap();
+        let status: serde_json::Value = reqwest::get(format!("{base}/api/v1/jobs/{id}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!status.to_string().contains("bad/slash"), "{status}");
+        for absent in ["principal", "actor", "from_scheduler"] {
+            assert!(status.get(absent).is_none(), "{absent}: {status}");
+        }
+    }
+
+    /// A submitter with the given name, as a job record stores it.
+    fn actor_named(name: &str) -> rocky_core::state::PersistedJobActor {
+        rocky_core::state::PersistedJobActor {
+            name: name.to_string(),
+            token_id: "t-1".to_string(),
+        }
     }
 
     /// A [`PersistedJob`] fixture in the given lifecycle `state`.
@@ -14242,7 +14809,9 @@ mod tests {
             submitted_at: "2026-07-07T00:00:00Z".to_string(),
             started_at: Some("2026-07-07T00:00:00Z".to_string()),
             finished_at: None,
-            principal: None,
+            from_scheduler: false,
+            actor: None,
+            cancelled_by: None,
             error: None,
             result: None,
             // A fixture for lifecycle tests, so it is stamped current: an
@@ -14255,19 +14824,23 @@ mod tests {
 
     #[tokio::test]
     async fn submit_caches_the_scrubbed_running_record() {
-        let supplied = "CACHE-RUNNING-62df184a";
+        let supplied = "cache-running-62df184a";
         rocky_core::secret_registry::register_substitution("ROCKY_CACHE_RUNNING", supplied);
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
-        let mut headers = HeaderMap::new();
-        headers.insert("x-rocky-principal", supplied.parse().unwrap());
+        let caller = Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted(supplied).unwrap(),
+            token_id: "t-1".to_string(),
+            class: PolicyPrincipal::Human,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
 
         // A current-thread runtime does not poll the spawned subprocess task
         // before this handler returns, so this observes the running write.
-        let response = submit_job(JobKind::Plan, state.clone(), &headers, &Bytes::new())
+        let response = submit_job(JobKind::Plan, state.clone(), Some(&caller), &Bytes::new())
             .await
             .unwrap_or_else(|_| panic!("job submission failed"));
         assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -14281,8 +14854,8 @@ mod tests {
         let cached = state.jobs.get(&id).await.unwrap();
         assert_eq!(cached.state, "running");
         assert!(
-            cached.principal.is_none(),
-            "caller value reached running cache"
+            cached.actor.is_none(),
+            "token-file value reached running cache"
         );
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
@@ -14297,7 +14870,7 @@ mod tests {
         let path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &path);
         let mut record = persisted_job("finished-scrub", "running");
-        record.principal = Some(supplied.to_string());
+        record.actor = Some(actor_named(supplied));
 
         finish_job(
             state.clone(),
@@ -14322,8 +14895,8 @@ mod tests {
             "cache and restart must serve the same record"
         );
         assert!(
-            cached.principal.is_none(),
-            "caller value reached terminal cache"
+            cached.actor.is_none(),
+            "token-file value reached terminal cache"
         );
         assert_eq!(cached.state, "failed");
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
@@ -14338,7 +14911,7 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let mut raw = persisted_job("cold-scrub", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         rocky_core::state::StateStore::open(&path)
             .unwrap()
             .record_job(&raw)
@@ -14349,12 +14922,9 @@ mod tests {
         let response = get_job(State(state.clone()), ApiPath("cold-scrub".to_string()))
             .await
             .unwrap_or_else(|_| panic!("job read failed"));
-        assert!(
-            response.0.principal.is_none(),
-            "cold read must be presentable"
-        );
+        assert!(response.0.actor.is_none(), "cold read must be presentable");
         let cached = state.jobs.get("cold-scrub").await.unwrap();
-        assert!(cached.principal.is_none(), "durable read warmed raw cache");
+        assert!(cached.actor.is_none(), "durable read warmed raw cache");
         assert_eq!(cached.state, "failed");
         assert!(!serde_json::to_string(&cached).unwrap().contains(supplied));
     }
@@ -14373,7 +14943,7 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         let path = pinned_state_path(&models_dir);
         let mut raw = persisted_job("cold-list", "failed");
-        raw.principal = Some(supplied.to_string());
+        raw.actor = Some(actor_named(supplied));
         raw.submitted_at = "2026-07-07T00:00:02Z".to_string();
         let mut stale = persisted_job("overlaid", "running");
         stale.submitted_at = "2026-07-07T00:00:01Z".to_string();
@@ -14399,10 +14969,7 @@ mod tests {
         assert_eq!(ids, ["cache-only", "cold-list", "overlaid"]);
         assert!(list.complete, "the durable table was read");
         let cold = &list.jobs[1];
-        assert!(
-            cold.principal.is_none(),
-            "a durable record listed unscrubbed"
-        );
+        assert!(cold.actor.is_none(), "a durable record listed unscrubbed");
         assert!(!serde_json::to_string(&list).unwrap().contains(supplied));
         assert!(
             matches!(list.jobs[2].state, JobState::Succeeded),
@@ -14842,10 +15409,9 @@ mod tests {
         let state_path = pinned_state_path(&models_dir);
         let state = pinned_server(models_dir, None, &state_path);
 
-        let headers = HeaderMap::new();
         let body = Bytes::new();
         {
-            let future = submit_job(JobKind::Plan, state.clone(), &headers, &body);
+            let future = submit_job(JobKind::Plan, state.clone(), None, &body);
             let mut future = std::pin::pin!(future);
             let mut cx = Context::from_waker(Waker::noop());
             assert!(
@@ -15665,16 +16231,13 @@ mod tests {
         for entry in api_v1_routes() {
             let (method, path) = entry.split_once(' ').expect("entries are 'METHOD /path'");
             let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            // The malformed principal short-circuits the POST /jobs/* routes
-            // with a 400 BEFORE any permit/persist/subprocess side effect —
-            // the probe needs "the route answered", not a submitted job. GET
-            // routes ignore the header.
-            let resp = client
-                .request(method, probe_url(&base, path))
-                .header("X-Rocky-Principal", "bad/slash")
+            // The probe needs "the route answered", not a submitted job.
+            let request = client.request(method.clone(), probe_url(&base, path));
+            let resp = without_submitting_a_job(request, &method, path)
                 .send()
                 .await
                 .unwrap();
+            assert_ne!(resp.status(), 202, "{entry}: the probe started work");
             assert_ne!(
                 resp.status(),
                 405,
@@ -16108,12 +16671,12 @@ mod tests {
         assert!(!body.routes.is_empty());
     }
 
-    /// **Bar item 3.** A full-scope token still reaches the mutating routes —
-    /// the change is opt-in and breaks no existing deployment.
+    /// **Bar item 3.** A full-scope token still reaches the mutating routes,
+    /// except the two that approve.
     ///
-    /// The malformed `X-Rocky-Principal` short-circuits `POST /jobs/*` with a
-    /// `400` *before* the permit, the persist, and the subprocess spawn, so
-    /// this asserts reachability without actually launching Rocky.
+    /// [`without_submitting_a_job`] stops `POST /jobs/*` with a `400` *before*
+    /// the permit, the persist, and the subprocess spawn, so this asserts
+    /// reachability without actually launching Rocky.
     #[tokio::test]
     async fn full_scope_token_still_reaches_every_mutating_route() {
         let state = test_state_with_scoped_token(ServeToken::full("s3cret"));
@@ -16124,19 +16687,30 @@ mod tests {
         for entry in declared_mutating_routes() {
             let (method, path) = entry.split_once(' ').expect("entries are 'METHOD /path'");
             let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            let resp = client
-                .request(method, probe_url(&base, path))
-                .bearer_auth("s3cret")
-                .header("X-Rocky-Principal", "bad/slash")
+            let request = client
+                .request(method.clone(), probe_url(&base, path))
+                .bearer_auth("s3cret");
+            let resp = without_submitting_a_job(request, &method, path)
                 .send()
                 .await
                 .unwrap();
+            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
+            // The scope lets it through, but this token names nobody, and an
+            // approval needs a person.
+            if matches!(
+                path,
+                "/api/v1/jobs/approve" | "/api/v1/jobs/product_approve"
+            ) {
+                assert_eq!(resp.status(), 403, "{entry}");
+                let envelope: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(envelope.code, "approval_needs_named_token", "{entry}");
+                continue;
+            }
             assert_ne!(
                 resp.status(),
                 403,
                 "{entry}: a full-scope token must keep reaching mutating routes"
             );
-            assert_ne!(resp.status(), 401, "{entry}: the token must authenticate");
         }
     }
 
@@ -16715,6 +17289,7 @@ adapter = "db"
             Some(rocky_server::ui::HostGuard {
                 bind_host: "127.0.0.1".to_string(),
                 allowed_hosts: Vec::new(),
+                tls_terminated: false,
             }),
             rocky_server::state::SettingsSnapshot {
                 bind_host: "127.0.0.1".to_string(),
@@ -17146,11 +17721,16 @@ adapter = "db"
     /// `apply` and `approve` refuse a `plan_id` that is not 64 lowercase hex
     /// characters, with `400 invalid_plan_id`, BEFORE the permit: a held
     /// permit would otherwise answer 409.
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_and_approve_refuse_a_malformed_plan_id_before_the_permit() {
-        let state = test_state();
-        let _held = state.mutation_permit.try_acquire("job_incumbent").unwrap();
-        let base = spawn_router(state).await;
+        let server = named_server().await;
+        let base = &server.base;
+        let _held = server
+            .state
+            .mutation_permit
+            .try_acquire("job_incumbent")
+            .unwrap();
         let client = reqwest::Client::new();
         let upper = "A".repeat(64);
         let short = "a".repeat(63);
@@ -17166,6 +17746,7 @@ adapter = "db"
             ] {
                 let resp = client
                     .post(format!("{base}/api/v1/jobs/{route}"))
+                    .bearer_auth(named_secret('a'))
                     .json(&body)
                     .send()
                     .await
@@ -17237,6 +17818,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 &dir.path().join("state.redb"),
                 &JobRequest::default(),
+                None,
             );
             let envs: Vec<_> = built
                 .as_std()
@@ -17256,6 +17838,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 &dir.path().join("state.redb"),
                 &JobRequest::default(),
+                None,
             )
             .output()
             .await
@@ -17288,7 +17871,8 @@ adapter = "db"
             JobKind::Promote => Some(JobKind::ProductApprove),
             JobKind::ProductApprove => Some(JobKind::Compact),
             JobKind::Compact => Some(JobKind::Diff),
-            JobKind::Diff => None,
+            JobKind::Diff => Some(JobKind::LineageDiff),
+            JobKind::LineageDiff => None,
         });
         for kind in kinds {
             let command = job_subprocess_command(
@@ -17298,6 +17882,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("state.redb"),
                 &JobRequest::default(),
+                None,
             );
             let env_of = |name: &str| {
                 command
@@ -17331,6 +17916,7 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("relative-state.redb"),
             &request,
+            None,
         );
         let std = command.as_std();
         assert_eq!(
@@ -17350,6 +17936,7 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         assert_eq!(
             command.as_std().get_current_dir(),
@@ -17364,8 +17951,536 @@ adapter = "db"
             &JobProjectDirs::default(),
             std::path::Path::new("state.redb"),
             &JobRequest::default(),
+            None,
         );
         assert_eq!(command.as_std().get_current_dir(), None);
+    }
+
+    /// A `--ui` server on a token file in a private directory of its own.
+    #[cfg(unix)]
+    struct NamedServer {
+        _dir: tempfile::TempDir,
+        file: std::path::PathBuf,
+        state: Arc<ServerState>,
+        base: String,
+    }
+
+    #[cfg(unix)]
+    fn named_secret(fill: char) -> String {
+        format!("rocky_{}", fill.to_string().repeat(64))
+    }
+
+    #[cfg(unix)]
+    fn named_entry(name: &str, class: &str, scope: &str, secret: &str) -> String {
+        use sha2::Digest as _;
+        let digest: String = sha2::Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!(
+            "[[token]]\ntoken_id = \"{name}-1\"\nname = \"{name}\"\nclass = \"{class}\"\n\
+             scope = \"{scope}\"\ndigest = \"sha256:{digest}\"\nexpires = \"never\"\n\
+             revoked = false\n"
+        )
+    }
+
+    /// alice: human, full (`a…`). viewer: human, read-only (`b…`). bot: agent,
+    /// full (`c…`).
+    #[cfg(unix)]
+    async fn named_server() -> NamedServer {
+        named_server_behind(rocky_server::ui::HostGuard {
+            bind_host: "127.0.0.1".to_string(),
+            allowed_hosts: Vec::new(),
+            tls_terminated: false,
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn named_server_behind(guard: rocky_server::ui::HostGuard) -> NamedServer {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tokens.toml");
+        std::fs::write(
+            &file,
+            named_entry("alice", "human", "full", &named_secret('a'))
+                + &named_entry("viewer", "human", "read-only", &named_secret('b'))
+                + &named_entry("bot", "agent", "full", &named_secret('c')),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("index.html".to_string(), b"<!doctype html>".to_vec());
+        let state = ServerState::with_auth_and_webhook(
+            simple_project_models(),
+            false,
+            None,
+            None,
+            ServeAuth::Named(rocky_server::token_file::TokenFile::new(
+                file.clone(),
+                vec![simple_project_models()],
+                true,
+            )),
+            Vec::new(),
+            Some(dir.path().join("state.redb")),
+            None,
+            Some(rocky_server::ui::UiConfig {
+                assets: Arc::new(rocky_server::ui::InMemoryAssets(files)),
+            }),
+            Some(guard),
+            rocky_server::state::SettingsSnapshot::default(),
+        );
+        let base = spawn_router(state.clone()).await;
+        NamedServer {
+            _dir: dir,
+            file,
+            state,
+            base,
+        }
+    }
+
+    /// Sign in through the form; the cookie pair, or the refusal's status.
+    #[cfg(unix)]
+    async fn named_sign_in(server: &NamedServer, secret: &str) -> Result<String, StatusCode> {
+        let resp = no_redirect_client()
+            .post(format!("{}/login", server.base))
+            .header("Origin", &server.base)
+            .body(format!("t={secret}"))
+            .send()
+            .await
+            .unwrap();
+        match resp.headers().get("set-cookie") {
+            Some(cookie) => {
+                assert_eq!(resp.status(), 303);
+                let cookie = cookie.to_str().unwrap();
+                assert!(!cookie.contains(secret), "the cookie is not the secret");
+                Ok(cookie.split(';').next().unwrap().to_string())
+            }
+            None => Err(resp.status()),
+        }
+    }
+
+    /// With a token file, a request is the person whose token it carries, on
+    /// loopback too, and what it may do is that entry's scope.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_token_gives_its_own_name_and_scope() {
+        let server = named_server().await;
+        let client = reqwest::Client::new();
+        let get = |path: &str, secret: Option<String>| {
+            let request = client.get(format!("{}{path}", server.base));
+            match secret {
+                Some(secret) => request.bearer_auth(secret),
+                None => request,
+            }
+            .send()
+        };
+        for secret in [None, Some(named_secret('d')), Some("s3cret".to_string())] {
+            let resp = get("/api/v1/models", secret).await.unwrap();
+            assert_eq!(resp.status(), 401);
+        }
+        for (fill, name, meta_scope, scope) in [
+            ('a', "alice", "full", "full"),
+            ('b', "viewer", "read_only", "read-only"),
+        ] {
+            let meta: serde_json::Value = get("/api/v1/meta", Some(named_secret(fill)))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(meta["token_scope"], meta_scope);
+            let settings = get("/api/v1/settings", Some(named_secret(fill)))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!settings.contains("sha256") && !settings.contains("rocky_"));
+            let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+            assert_eq!(settings["token"]["name"], name);
+            assert_eq!(settings["token"]["scope"], scope);
+        }
+        let resp = client
+            .post(format!("{}/api/v1/jobs/plan", server.base))
+            .bearer_auth(named_secret('b'))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "a read-only token cannot submit a job");
+    }
+
+    /// A job record names the person who submitted it, by bearer and by
+    /// cookie, and an `agent` token may submit but not approve.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_names_its_submitter_and_an_agent_token_cannot_approve() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        let post = |kind: &str, body: String| {
+            client
+                .post(format!("{}/api/v1/jobs/{kind}", server.base))
+                .body(body)
+        };
+        let job = |resp: reqwest::Response| async {
+            assert_eq!(resp.status(), 202);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let id = body["job_id"].as_str().unwrap().to_string();
+            let status: serde_json::Value = client
+                .get(format!("{}/api/v1/jobs/{id}", server.base))
+                .bearer_auth(named_secret('b'))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            status
+        };
+
+        let sent = post("plan", "{}".into()).bearer_auth(named_secret('a'));
+        let status = job(sent.send().await.unwrap()).await;
+        assert_eq!(status["actor"]["name"], "alice", "{status}");
+        assert_eq!(status["actor"]["token_id"], "alice-1", "{status}");
+
+        let cookie = named_sign_in(&server, &named_secret('c')).await.unwrap();
+        let sent = post("plan", "{}".into())
+            .header("Cookie", &cookie)
+            .header("Origin", &server.base)
+            .header("X-Rocky-UI", "1");
+        let status = job(sent.send().await.unwrap()).await;
+        assert_eq!(status["actor"]["name"], "bot", "{status}");
+
+        let plan = format!(r#"{{"plan_id":"{}"}}"#, "0".repeat(64));
+        let product = r#"{"product":"p","expect_spec_digest":"d"}"#.to_string();
+        for (kind, body) in [("approve", plan), ("product_approve", product)] {
+            let resp = post(kind, body.clone())
+                .bearer_auth(named_secret('c'))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{kind}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "agent_token_cannot_approve", "{kind}");
+            let resp = post(kind, body)
+                .bearer_auth(named_secret('a'))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            assert_ne!(status, 403, "{kind}: a human token passes the class check");
+            assert_ne!(status, 401, "{kind}");
+        }
+    }
+
+    /// **A person writes through a TLS proxy.** The requests are what a proxy
+    /// sends: its own name as `Host`, the page's `https` origin, and no
+    /// `X-Forwarded-Proto`. The session is `Secure`, its write names the
+    /// person, and a page that came over plain http gets neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_person_writes_through_a_tls_proxy() {
+        let server = named_server_behind(rocky_server::ui::HostGuard {
+            bind_host: "0.0.0.0".to_string(),
+            allowed_hosts: vec!["rocky.example.test".to_string()],
+            tls_terminated: true,
+        })
+        .await;
+        let client = no_redirect_client();
+        let post = |path: &str, host: &str, scheme: &str| {
+            client
+                .post(format!("{}{path}", server.base))
+                .header("Host", host)
+                .header("Origin", format!("{scheme}://{host}"))
+        };
+        let sign_in = |scheme: &str| {
+            post("/login", "rocky.example.test", scheme)
+                .body(format!("t={}", named_secret('a')))
+                .send()
+        };
+
+        assert_eq!(sign_in("http").await.unwrap().status(), 403);
+        let resp = sign_in("https").await.unwrap();
+        assert_eq!(resp.status(), 303);
+        let set = resp.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(set.ends_with("; Secure"), "{set}");
+        let cookie = set.split(';').next().unwrap().to_string();
+
+        let write = |host: &str, scheme: &str| {
+            post("/api/v1/jobs/plan", host, scheme)
+                .header("Cookie", &cookie)
+                .header("X-Rocky-UI", "1")
+                .body("{}")
+                .send()
+        };
+        let resp = write("rocky.example.test", "http").await.unwrap();
+        assert_eq!(resp.status(), 403);
+        let envelope: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(envelope.code, "ui_write_not_from_ui");
+        assert_eq!(
+            write("other.example.test", "https").await.unwrap().status(),
+            421
+        );
+
+        let resp = write("rocky.example.test", "https").await.unwrap();
+        assert_eq!(resp.status(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let status: serde_json::Value = client
+            .get(format!(
+                "{}/api/v1/jobs/{}",
+                server.base,
+                body["job_id"].as_str().unwrap()
+            ))
+            .header("Host", "rocky.example.test")
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["actor"]["name"], "alice", "{status}");
+    }
+
+    /// A server that cannot say who is calling refuses both approve routes,
+    /// on loopback too, and before it reads the body. `can_approve` in `/meta`
+    /// says the same thing in advance. Every other job stays open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_needs_a_persons_named_token() {
+        let can_approve = |base: String, secret: Option<String>| async move {
+            let mut request = reqwest::Client::new().get(format!("{base}/api/v1/meta"));
+            if let Some(secret) = secret {
+                request = request.bearer_auth(secret);
+            }
+            let meta: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            meta["can_approve"].as_bool().unwrap()
+        };
+        let open = test_state();
+        let shared = ui_state_scoped(TokenScope::Full, &[], None);
+        for (state, secret) in [(open, None), (shared, Some(OPERATOR_TOKEN.to_string()))] {
+            // Held, so the control below answers without spawning a job.
+            let _held = state.mutation_permit.try_acquire("job_incumbent").unwrap();
+            let base = spawn_router(state.clone()).await;
+            for (kind, status, code) in [
+                ("approve", 403, "approval_needs_named_token"),
+                ("product_approve", 403, "approval_needs_named_token"),
+                ("freeze", 409, "mutation_in_progress"),
+            ] {
+                let mut request = reqwest::Client::new()
+                    .post(format!("{base}/api/v1/jobs/{kind}"))
+                    .body("{}");
+                if let Some(secret) = &secret {
+                    request = request.bearer_auth(secret);
+                }
+                let resp = request.send().await.unwrap();
+                assert_eq!(resp.status(), status, "{kind}");
+                let envelope: ErrorEnvelope = resp.json().await.unwrap();
+                assert_eq!(envelope.code, code, "{kind}");
+            }
+            assert!(!can_approve(base, secret).await);
+        }
+
+        let server = named_server().await;
+        for (fill, expected) in [('a', true), ('b', false), ('c', false)] {
+            let got = can_approve(server.base.clone(), Some(named_secret(fill))).await;
+            assert_eq!(got, expected, "{fill}");
+        }
+    }
+
+    /// A cookie write still needs this server's origin, and an edit of the
+    /// file ends a session at the next request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_session_needs_the_ui_origin_and_ends_with_its_entry() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        let cookie = named_sign_in(&server, &named_secret('a')).await.unwrap();
+        let read = || {
+            client
+                .get(format!("{}/api/v1/models", server.base))
+                .header("Cookie", &cookie)
+                .send()
+        };
+        assert_ne!(read().await.unwrap().status(), 401);
+        let resp = client
+            .post(format!("{}/api/v1/jobs/plan", server.base))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let envelope: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(envelope.code, "ui_write_not_from_ui");
+
+        let text = std::fs::read_to_string(&server.file).unwrap();
+        let revoked = text.replacen("revoked = false", "revoked = true", 1);
+        std::fs::write(&server.file, revoked).unwrap();
+        assert_eq!(read().await.unwrap().status(), 401);
+        assert_eq!(
+            named_sign_in(&server, &named_secret('a')).await,
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(named_sign_in(&server, &named_secret('b')).await.is_ok());
+    }
+
+    /// A personal secret is taken from the form only, never from a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_link_never_signs_in_with_a_named_token() {
+        let server = named_server().await;
+        let client = no_redirect_client();
+        // In process, so the secret in the query never crosses a socket.
+        let resp = router(server.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/login?t={}", named_secret('a')))
+                    .header("host", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert!(resp.headers().get("set-cookie").is_none());
+        let page = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(!page.contains(&named_secret('a')), "{page}");
+
+        let resp = client
+            .get(format!("{}/login", server.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "the printed address is the form");
+        assert!(resp.text().await.unwrap().contains("<form"));
+    }
+
+    /// The first named person whose cancel was delivered is on the job, while
+    /// it still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_names_the_person_who_sent_it() {
+        let server = named_server().await;
+        let (_guard, mut rx) = server.state.job_cancels.register("job_live");
+        cache_job(&server.state, persisted_job("job_live", "running")).await;
+        let recorder = server.state.job_cancels.recorder("job_live");
+        tokio::spawn(async move {
+            while let Some(CancelMessage { signal, by, reply }) = rx.recv().await {
+                recorder.record(signal, by);
+                let _ = reply.send(true);
+            }
+        });
+        let client = reqwest::Client::new();
+        for fill in ['c', 'a'] {
+            let resp = client
+                .post(format!("{}/api/v1/jobs/job_live/cancel", server.base))
+                .bearer_auth(named_secret(fill))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 202);
+        }
+        let job: serde_json::Value = client
+            .get(format!("{}/api/v1/jobs/job_live", server.base))
+            .bearer_auth(named_secret('b'))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["cancelled_by"]["name"], "bot", "{job}");
+    }
+
+    /// The holder of a named token travels on stdin only. The command line has
+    /// the flag that says so and not the name, and neither does a variable, so
+    /// a process the job starts inherits neither.
+    #[test]
+    fn the_caller_travels_on_stdin_and_nowhere_else() {
+        use std::io::Read as _;
+        let caller = Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted("alice").unwrap(),
+            token_id: "alice-1".to_string(),
+            class: PolicyPrincipal::Human,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
+        let command = |caller| {
+            job_subprocess_command(
+                PathBuf::from("rocky"),
+                JobKind::Approve,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+                caller,
+            )
+        };
+        let flag = rocky_core::serve_caller::CALLER_FROM_STDIN_FLAG;
+        let named = command(Some(&caller));
+        assert_eq!(named.as_std().get_args().next(), Some(flag.as_ref()));
+        assert!(!format!("{:?}", named.as_std()).contains("alice"));
+        assert!(!command(None).as_std().get_args().any(|arg| arg == flag));
+
+        // What a child would read: the one line, then the end.
+        let mut child = std::process::Command::new("cat")
+            .stdin(job_stdin(Some(&caller)).unwrap())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut line)
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(line, "{\"name\":\"alice\",\"token_id\":\"alice-1\"}\n");
+    }
+
+    /// A job child's class is the stricter of the token's and the server's:
+    /// an `agent` token sets it, and a `human` one leaves the server's alone.
+    #[test]
+    fn an_agent_token_makes_its_job_an_agents() {
+        let caller = |class| Caller {
+            name: rocky_core::config::PrincipalId::parse_asserted("alice").unwrap(),
+            token_id: "alice-1".to_string(),
+            class,
+            scope: rocky_server::auth::TokenScope::Full,
+        };
+        let class_of = |kind, class| {
+            let command = job_subprocess_command(
+                PathBuf::from("rocky"),
+                kind,
+                None,
+                &JobProjectDirs::default(),
+                std::path::Path::new("state.redb"),
+                &JobRequest::default(),
+                Some(&caller(class)),
+            );
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "ROCKY_PRINCIPAL")
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        for kind in [
+            JobKind::Run,
+            JobKind::Apply,
+            JobKind::Freeze,
+            JobKind::Promote,
+        ] {
+            assert_eq!(
+                class_of(kind, PolicyPrincipal::Agent),
+                Some(Some("agent".into())),
+                "{kind:?}"
+            );
+            // `None` is "inherited from the server".
+            assert_eq!(class_of(kind, PolicyPrincipal::Human), None, "{kind:?}");
+        }
     }
 
     // --- Cancel (`POST /api/v1/jobs/{id}/cancel`) ---
@@ -17529,7 +18644,15 @@ adapter = "db"
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), 400, "{route}: the page's own submit");
+            // An approve route answers a shared token with its own refusal.
+            let answer = if *route == "product_approve" {
+                (403, "approval_needs_named_token")
+            } else {
+                (400, "bad_request")
+            };
+            assert_eq!(resp.status(), answer.0, "{route}: the page's own submit");
+            let body: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(body.code, answer.1, "{route}: the page's own submit");
             let resp = client
                 .post(url(&full))
                 .bearer_auth(OPERATOR_TOKEN)
@@ -17537,7 +18660,7 @@ adapter = "db"
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), 400, "{route}: a full-scope Bearer");
+            assert_eq!(resp.status(), answer.0, "{route}: a full-scope Bearer");
 
             let read_only = spawn_router(ui_state_scoped(TokenScope::ReadOnly, &[], None)).await;
             let resp = client
@@ -17612,7 +18735,14 @@ adapter = "db"
         signal: GroupSignal,
     ) -> (CancelMessage, tokio::sync::oneshot::Receiver<bool>) {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        ((signal, reply), answer)
+        (
+            CancelMessage {
+                signal,
+                by: None,
+                reply,
+            },
+            answer,
+        )
     }
 
     /// A cancel actually stops a long-running child: `sleep 30` is gone in
@@ -17628,7 +18758,13 @@ adapter = "db"
         tx.send(message).unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}),
+            run_job_child(
+                cmd,
+                std::process::Stdio::null(),
+                rx,
+                FORCED_EXIT_KILL_AFTER,
+                |_, _| {},
+            ),
         )
         .await
         .expect("the cancelled child must exit long before `sleep 30` would")
@@ -17659,9 +18795,13 @@ adapter = "db"
         tx.send(message).unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |signal| {
-                recorder.record(signal)
-            }),
+            run_job_child(
+                cmd,
+                std::process::Stdio::null(),
+                rx,
+                FORCED_EXIT_KILL_AFTER,
+                |signal, by| recorder.record(signal, by),
+            ),
         )
         .await
         .expect("the cancelled child must exit")
@@ -17679,7 +18819,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("trap '' INT; sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Terminate);
         tx.send(message).unwrap();
@@ -17703,7 +18849,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & wait");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         // Let the shell start its background sleep before the kill lands.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (message, answer) = cancel_message(GroupSignal::Kill);
@@ -17729,7 +18881,13 @@ adapter = "db"
         cmd.arg("-c").arg("trap '' TERM; sleep 30");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let kill_after = std::time::Duration::from_millis(300);
-        let run = tokio::spawn(run_job_child(cmd, rx, kill_after, |_| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            kill_after,
+            |_, _| {},
+        ));
         // Let the shell install its trap before the first terminate lands.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -17765,7 +18923,13 @@ adapter = "db"
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 3 & exit 0");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let run = tokio::spawn(run_job_child(cmd, rx, FORCED_EXIT_KILL_AFTER, |_| {}));
+        let run = tokio::spawn(run_job_child(
+            cmd,
+            std::process::Stdio::null(),
+            rx,
+            FORCED_EXIT_KILL_AFTER,
+            |_, _| {},
+        ));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !run.is_finished(),
@@ -17798,10 +18962,10 @@ adapter = "db"
             let recorder = state.job_cancels.recorder("job_live");
             tokio::spawn(async move {
                 let mut first = true;
-                while let Some((signal, reply)) = rx.recv().await {
+                while let Some(CancelMessage { signal, by, reply }) = rx.recv().await {
                     seen.lock().unwrap().push(signal);
                     if !first {
-                        recorder.record(signal);
+                        recorder.record(signal, by);
                     }
                     let _ = reply.send(!first);
                     first = false;
@@ -18044,6 +19208,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/tmp/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()
@@ -18523,14 +19688,16 @@ adapter = "db"
     /// The product name is checked before the permit and the argv: a missing
     /// or non-bare name is a `400` that never spawns a child, and a good name
     /// takes the permit like a run (`409` while one is held).
+    #[cfg(unix)]
     #[tokio::test]
     async fn product_approve_route_validates_its_name_and_takes_the_permit() {
-        let state = test_state();
-        let held = state
+        let server = named_server().await;
+        let base = &server.base;
+        let held = server
+            .state
             .mutation_permit
             .try_acquire("job_incumbent")
             .expect("permit is free");
-        let base = spawn_router(state).await;
         let client = reqwest::Client::new();
         let url = format!("{base}/api/v1/jobs/product_approve");
         let digest = format!("sha256:{}", "1".repeat(64));
@@ -18556,13 +19723,25 @@ adapter = "db"
             serde_json::json!({ "name": "revenue_daily", "expect_spec_digest": "d".repeat(201) }),
         ];
         for body in &bad {
-            let resp = client.post(&url).json(body).send().await.unwrap();
+            let resp = client
+                .post(&url)
+                .bearer_auth(named_secret('a'))
+                .json(body)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 400, "{body}");
             let envelope: ErrorEnvelope = resp.json().await.unwrap();
             assert_eq!(envelope.code, "bad_request", "{body}");
         }
         for name in ["revenue_daily", "_x", "A1"] {
-            let resp = client.post(&url).json(&named(name)).send().await.unwrap();
+            let resp = client
+                .post(&url)
+                .bearer_auth(named_secret('a'))
+                .json(&named(name))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 409, "{name}");
             let envelope: ErrorEnvelope = resp.json().await.unwrap();
             assert_eq!(envelope.code, "mutation_in_progress", "{name}");
@@ -18571,6 +19750,7 @@ adapter = "db"
         // Another kind ignores the field: a bad `name` on `freeze` is not a 400.
         let resp = client
             .post(format!("{base}/api/v1/jobs/freeze"))
+            .bearer_auth(named_secret('a'))
             .json(&serde_json::json!({ "name": "a-b" }))
             .send()
             .await
@@ -18781,6 +19961,174 @@ adapter = "db"
         assert_routes_behind_the_write_gate(&["diff"]).await;
     }
 
+    /// `lineage_diff` is read-only and runs `rocky lineage-diff`. Its persisted
+    /// name round-trips through `parse` and serde.
+    #[test]
+    fn lineage_diff_kind_is_read_only_and_named_lineage_diff() {
+        assert!(!JobKind::LineageDiff.mutates());
+        assert!(JobKind::LineageDiff.is_diff());
+        assert!(JobKind::Diff.is_diff());
+        assert!(!JobKind::Ci.is_diff());
+        assert_eq!(JobKind::LineageDiff.verb(), "lineage_diff");
+        assert_eq!(JobKind::LineageDiff.subcommand(), "lineage-diff");
+        assert_eq!(JobKind::parse("lineage_diff"), Some(JobKind::LineageDiff));
+        assert_eq!(
+            serde_json::to_value(JobKind::LineageDiff).unwrap(),
+            serde_json::json!("lineage_diff")
+        );
+        assert_eq!(
+            serde_json::from_value::<JobKind>(serde_json::json!("lineage_diff")).unwrap(),
+            JobKind::LineageDiff
+        );
+    }
+
+    #[tokio::test]
+    async fn lineage_diff_route_is_behind_the_write_gate() {
+        assert_routes_behind_the_write_gate(&["lineage_diff"]).await;
+    }
+
+    /// `diff` and `lineage_diff` share one single-flight slot: each is refused
+    /// while the other holds it, with the holder's id, and neither takes the
+    /// mutation permit.
+    #[tokio::test]
+    async fn diff_and_lineage_diff_share_one_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let held = state
+            .diff_permit
+            .try_acquire("job_incumbent")
+            .expect("the diff slot is free");
+        let base = spawn_router(state.clone()).await;
+        for route in ["diff", "lineage_diff"] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/{route}"))
+                .json(&serde_json::json!({ "base": "main" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 409, "{route}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "mutation_in_progress", "{route}");
+            assert_eq!(
+                envelope.running_job_id.as_deref(),
+                Some("job_incumbent"),
+                "{route}"
+            );
+        }
+        assert_eq!(state.mutation_permit.running_job(), None);
+        drop(held);
+    }
+
+    /// The lineage diff takes only `base`. `semantic` is a `diff` field:
+    /// `rocky lineage-diff` has no `--semantic`, so it is refused, not
+    /// dropped. Any other field and a base git would read as an option are
+    /// refused too, all before the slot is taken.
+    #[tokio::test]
+    async fn lineage_diff_route_refuses_semantic_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = promote_gate_project(dir.path(), "");
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        let base = spawn_router(state.clone()).await;
+        for (body, named) in [
+            (serde_json::json!({ "semantic": true }), "semantic"),
+            (serde_json::json!({ "semantic": false }), "semantic"),
+            (serde_json::json!({ "model": "orders" }), "model"),
+            (serde_json::json!({ "working_tree": true }), "working_tree"),
+            (serde_json::json!({ "base": "-x" }), "base"),
+        ] {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}/api/v1/jobs/lineage_diff"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+            let envelope: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(envelope.code, "bad_request", "{body}");
+            assert!(
+                envelope.message.contains(named),
+                "{body}: {}",
+                envelope.message
+            );
+        }
+        assert_eq!(state.diff_permit.running_job(), None);
+    }
+
+    /// The argv a lineage-diff job runs: `lineage-diff`, the server's
+    /// `--models`, `--seed-from-head` always, and the ref after `--`.
+    #[test]
+    fn lineage_diff_job_argv_carries_the_ref_models_and_seed_from_head() {
+        let dirs = JobProjectDirs {
+            models: Some("/p/models".into()),
+            contracts: None,
+        };
+        let argv = |request: &JobRequest| -> Vec<String> {
+            job_subprocess_args(
+                JobKind::LineageDiff,
+                Some(std::path::Path::new("/p/rocky.toml")),
+                &dirs,
+                std::path::Path::new("/p/state.redb"),
+                request,
+            )
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        let head = [
+            "--output",
+            "json",
+            "--config",
+            "/p/rocky.toml",
+            "--state-path",
+            "/p/state.redb",
+            "lineage-diff",
+        ];
+        let with_base: JobRequest =
+            serde_json::from_value(serde_json::json!({ "base": "origin/main" })).unwrap();
+        assert_eq!(
+            argv(&with_base),
+            [
+                &head[..],
+                &[
+                    "--models",
+                    "/p/models",
+                    "--seed-from-head",
+                    "--",
+                    "origin/main"
+                ]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            argv(&JobRequest::default()),
+            [&head[..], &["--models", "/p/models", "--seed-from-head"]].concat()
+        );
+    }
+
+    /// The lineage-diff child gets the diff's read-only environment.
+    #[test]
+    fn lineage_diff_job_child_carries_the_diff_environment() {
+        let cmd = job_subprocess_command(
+            std::path::PathBuf::from("/bin/rocky"),
+            JobKind::LineageDiff,
+            Some(std::path::Path::new("/p/rocky.toml")),
+            &JobProjectDirs::default(),
+            std::path::Path::new("/p/state.redb"),
+            &JobRequest::default(),
+            None,
+        );
+        let env = |name: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(env("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(env("ROCKY_TRACE_DISABLE").as_deref(), Some("1"));
+    }
+
     /// A second diff submitted while one runs is refused with the same
     /// `409 mutation_in_progress` the mutating kinds answer, carrying the
     /// running job's id. The refusal comes before any argv is built, so no
@@ -18907,6 +20255,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/p/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()
@@ -18930,6 +20279,7 @@ adapter = "db"
                 &JobProjectDirs::default(),
                 std::path::Path::new("/p/state.redb"),
                 &JobRequest::default(),
+                None,
             );
             cmd.as_std()
                 .get_envs()
@@ -19220,6 +20570,13 @@ adapter = "db"
                 .replace("{subject}", "s1")
                 .replace("{column}", "id")
                 .replace("{pipeline}", pipeline);
+            // A route that needs a query value answers `400` before it loads
+            // the config unless the sweep fills it in.
+            let path = match path.as_str() {
+                "/api/v1/estimate" => format!("{path}?model=m&pipeline={pipeline}"),
+                "/api/v1/freshness" => format!("{path}?pipeline={pipeline}"),
+                _ => path,
+            };
             let body = client
                 .get(format!("{base}{path}"))
                 .send()
@@ -19348,6 +20705,76 @@ adapter = "db"
             }
         }
         assert!(quoting.is_empty(), "{}", quoting.join("\n\n"));
+    }
+
+    /// A product budget with a `[schedule].timezone` that is no IANA name: the
+    /// config loads, and the cost error served for the product does not quote
+    /// the value.
+    #[tokio::test]
+    async fn a_bad_timezone_is_not_quoted_in_the_product_cost_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        std::fs::write(
+            root.join("products/m.toml"),
+            "[product]\nname = \"m\"\nintent = \"one row\"\ndeliver_by = \"0 6 * * *\"\n\
+             timezone = \"UTC\"\n\n[product.source]\ntables = [\"c.s.src\"]\n\n\
+             [product.output]\nmodel = \"m\"\ngrain = [\"id\"]\n\
+             columns = [ { name = \"id\", type = \"Int64\", nullable = false } ]\n\n\
+             [product.trust]\nagent = \"propose_only\"\n",
+        )
+        .unwrap();
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[schedule]\ntimezone = \"{LOAD_MARKER}\"\n\n\
+             [product_budget.m]\nmax_usd = 1\n"
+        ));
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        let body = reqwest::get(format!("{base}/api/v1/products/m"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains(COST_MONTH_ERROR_TEXT), "control: {body}");
+        assert!(!body.contains(LOAD_MARKER), "{body}");
+    }
+
+    /// The same bad timezone on `GET /api/v1/cost/month`, with and without
+    /// `?month`: the `500` body does not quote it.
+    #[tokio::test]
+    async fn a_bad_timezone_is_not_quoted_by_the_cost_month_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, config, state_path) = marker_project(dir.path());
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("\n[schedule]\ntimezone = \"{LOAD_MARKER}\"\n"));
+        std::fs::write(&config, &text).unwrap();
+        assert!(
+            rocky_core::config::load_rocky_config(&config).is_ok(),
+            "control: the config loads"
+        );
+        let state = pinned_server(root.join("models"), Some(config), &state_path);
+        state.recompile().await;
+        let base = spawn_router(state).await;
+        for query in ["", "?month=2026-10"] {
+            let resp = reqwest::get(format!("{base}/api/v1/cost/month{query}"))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, 500, "control {query}: {body}");
+            assert!(
+                body.contains("not an IANA time zone name"),
+                "{query}: {body}"
+            );
+            assert!(!body.contains(LOAD_MARKER), "{query}: {body}");
+        }
     }
 
     /// A config that loads but that the adapters refuse: the sample route's

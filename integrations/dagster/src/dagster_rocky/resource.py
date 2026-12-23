@@ -833,6 +833,11 @@ class RockyResource(dg.ConfigurableResource):
         Every project shape content-addresses a plan and persists it to
         ``.rocky/plans/<plan_id>.json``. Call :meth:`apply` with the returned
         ``plan_id`` to execute it.
+
+        The governance previews (``classification_actions``, ``mask_actions``,
+        ``retention_actions``) are always empty here: ``rocky plan`` lists them
+        only with ``--all`` or ``--models``, and this method passes neither.
+        An empty list does not mean "not configured".
         """
         with _translating():
             return self._get_client().plan(filter, pipeline=pipeline, env=env)

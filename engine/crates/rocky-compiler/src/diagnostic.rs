@@ -52,7 +52,9 @@ pub const E023: &str = "E023";
 /// model emits (absent, or only in a comment, string or the SELECT list).
 pub const E024: &str = "E024";
 /// A `time_interval` model's window filter, which passes [`E024`], does not
-/// bound `time_column` or a column the SQL renames to it (#2770). The run
+/// bound `time_column` or a column the SQL renames to it (#2770). A rename
+/// or a filter term that shifts the value, or truncates it coarser than the
+/// granularity, does not count (#2907). The run
 /// deletes only the target rows whose `time_column` is in the window, so a
 /// row outside it is inserted again on each re-run. A warning, because Rocky
 /// cannot see through every rename. Escalate with
@@ -309,8 +311,9 @@ pub const W068: &str = "W068";
 /// [`crate::column_type_check`] when the model runs on DuckDB. It is judged
 /// only for a column that provably is a source column, and is an error only
 /// where DuckDB is shown to bind the call (the list [`E068`] uses) and the
-/// source schema is a seed, a live read or a trusted cache entry; otherwise
-/// it is [`W069`].
+/// source schema is a seed or a live read; otherwise it is [`W069`]. A
+/// schema-cache entry always gives [`W069`]: the cache does not record the
+/// catalog or the warehouse an entry came from (#2954).
 pub const E069: &str = "E069";
 /// The warning form of [`E069`]: a call in a place DuckDB may skip, a source
 /// schema Rocky cannot confirm is current, or a seed file that may change the
@@ -828,13 +831,24 @@ pub const W058: &str = "W058";
 /// the code when its own compile knows the key's type from the schema cache.
 pub const W075: &str = "W075";
 
+/// The warehouses a model runs on read its SQL differently (#3028): one ends a
+/// comment or string where another does not (a nested `/*`, a `\\` in a
+/// string, an `E'...'` string). No single reading is right for every target, so
+/// the compile reads the model with no warehouse's rules and its other checks
+/// can pass on SQL that one warehouse runs as something else.
+///
+/// Emitted by `rocky compile` (`typecheck.rs`). A difference in what `\u`
+/// means alone does not fire it. A warning, because the checks still run on
+/// the neutral reading. Escalate with `rocky compile --deny-warnings W076`.
+pub const W076: &str = "W076";
+
 /// Every warning code the compile pipeline can emit: the `W###` codes above
 /// plus [`P002`]. `rocky compile --deny-warnings` accepts only these.
 /// A unit test checks this list against the constants in this file.
 pub const WARNING_CODES: &[&str] = &[
     W001, W002, W004, W005, W006, W010, W011, W012, W013, W014, W024, W030, W031, W041, W042, W043,
     W044, W045, W046, W048, W049, W050, W051, W052, W053, W056, W057, W068, W069, W070, W071, W072,
-    W075, P002,
+    W075, W076, P002,
 ];
 
 /// Warning codes other commands emit, never `rocky compile`, so

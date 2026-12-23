@@ -18,11 +18,12 @@
 //! construct we don't know about is silently portable. That's safer than
 //! false-positive-heavy over-rejection for the first wave.
 
+use crate::dialect::ParseDialect;
 use sqlparser::ast::{Expr, Function, ObjectName, Query, Select, SelectItem, SetExpr, TableFactor};
 use sqlparser::ast::{Visit, Visitor};
 use std::ops::ControlFlow;
 
-use crate::parser::parse_sql;
+use crate::parser::parse_sql_with;
 use crate::transpile::Dialect;
 
 /// A portability issue found in a SQL body.
@@ -44,8 +45,12 @@ pub struct PortabilityIssue {
 /// target-portable constructs. Parse failures return an empty vec too —
 /// the compile pipeline already surfaces parse errors elsewhere, and
 /// re-emitting them here would double-report.
-pub fn detect_portability_issues(sql: &str, target: Dialect) -> Vec<PortabilityIssue> {
-    let statements = match parse_sql(sql) {
+pub fn detect_portability_issues(
+    sql: &str,
+    target: Dialect,
+    dialect: ParseDialect,
+) -> Vec<PortabilityIssue> {
+    let statements = match parse_sql_with(sql, dialect) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -322,7 +327,7 @@ mod tests {
     #[test]
     fn star_exclude_and_replace_are_flagged_on_targets_without_them() {
         let constructs = |sql: &str, target| -> Vec<String> {
-            detect_portability_issues(sql, target)
+            detect_portability_issues(sql, target, ParseDialect::UNTARGETED)
                 .into_iter()
                 .map(|i| i.construct)
                 .collect()
@@ -353,26 +358,42 @@ mod tests {
 
     #[test]
     fn clean_sql_has_no_issues() {
-        let issues = detect_portability_issues("SELECT id, name FROM users", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT id, name FROM users",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.is_empty());
     }
 
     #[test]
     fn nvl_flagged_on_bigquery() {
-        let issues = detect_portability_issues("SELECT NVL(a, b) FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT NVL(a, b) FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].construct, "NVL");
     }
 
     #[test]
     fn nvl_ok_on_snowflake() {
-        let issues = detect_portability_issues("SELECT NVL(a, b) FROM t", Dialect::Snowflake);
+        let issues = detect_portability_issues(
+            "SELECT NVL(a, b) FROM t",
+            Dialect::Snowflake,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.is_empty());
     }
 
     #[test]
     fn ifnull_flagged_on_snowflake() {
-        let issues = detect_portability_issues("SELECT IFNULL(a, b) FROM t", Dialect::Snowflake);
+        let issues = detect_portability_issues(
+            "SELECT IFNULL(a, b) FROM t",
+            Dialect::Snowflake,
+            ParseDialect::UNTARGETED,
+        );
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].construct, "IFNULL");
     }
@@ -382,6 +403,7 @@ mod tests {
         let issues = detect_portability_issues(
             "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY t) AS rn FROM t QUALIFY rn = 1",
             Dialect::DuckDB,
+            ParseDialect::UNTARGETED,
         );
         assert!(issues.iter().any(|i| i.construct == "QUALIFY"));
     }
@@ -391,28 +413,38 @@ mod tests {
         let issues = detect_portability_issues(
             "SELECT id FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY g ORDER BY t) = 1",
             Dialect::Snowflake,
+            ParseDialect::UNTARGETED,
         );
         assert!(issues.is_empty());
     }
 
     #[test]
     fn ilike_flagged_on_bigquery() {
-        let issues =
-            detect_portability_issues("SELECT * FROM t WHERE name ILIKE 'a%'", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT * FROM t WHERE name ILIKE 'a%'",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.iter().any(|i| i.construct == "ILIKE"));
     }
 
     #[test]
     fn ilike_ok_on_snowflake() {
-        let issues =
-            detect_portability_issues("SELECT * FROM t WHERE name ILIKE 'a%'", Dialect::Snowflake);
+        let issues = detect_portability_issues(
+            "SELECT * FROM t WHERE name ILIKE 'a%'",
+            Dialect::Snowflake,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.is_empty());
     }
 
     #[test]
     fn dateadd_flagged_on_bigquery() {
-        let issues =
-            detect_portability_issues("SELECT DATEADD(day, 1, ts) FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT DATEADD(day, 1, ts) FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.iter().any(|i| i.construct == "DATEADD"));
     }
 
@@ -421,32 +453,49 @@ mod tests {
         let issues = detect_portability_issues(
             "SELECT DATE_ADD(ts, INTERVAL 1 DAY) FROM t",
             Dialect::Snowflake,
+            ParseDialect::UNTARGETED,
         );
         assert!(issues.iter().any(|i| i.construct == "DATE_ADD"));
     }
 
     #[test]
     fn to_varchar_flagged_on_non_snowflake() {
-        let issues = detect_portability_issues("SELECT TO_VARCHAR(x) FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT TO_VARCHAR(x) FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.iter().any(|i| i.construct == "TO_VARCHAR"));
     }
 
     #[test]
     fn len_flagged_on_non_snowflake() {
-        let issues = detect_portability_issues("SELECT LEN(s) FROM t", Dialect::DuckDB);
+        let issues = detect_portability_issues(
+            "SELECT LEN(s) FROM t",
+            Dialect::DuckDB,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.iter().any(|i| i.construct == "LEN"));
     }
 
     #[test]
     fn array_size_flagged_on_bigquery() {
-        let issues = detect_portability_issues("SELECT ARRAY_SIZE(arr) FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT ARRAY_SIZE(arr) FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(issues.iter().any(|i| i.construct == "ARRAY_SIZE"));
     }
 
     #[test]
     fn no_false_positive_on_identifier_named_nvl() {
         // `nvl` as a column name should not trigger — it's not a function call.
-        let issues = detect_portability_issues("SELECT nvl FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT nvl FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(
             issues.is_empty(),
             "false positive on column named nvl: {issues:?}"
@@ -456,8 +505,11 @@ mod tests {
     #[test]
     fn no_false_positive_on_string_literal() {
         // `NVL` inside a string literal should not trigger.
-        let issues =
-            detect_portability_issues("SELECT 'QUALIFY NVL(x)' AS msg FROM t", Dialect::BigQuery);
+        let issues = detect_portability_issues(
+            "SELECT 'QUALIFY NVL(x)' AS msg FROM t",
+            Dialect::BigQuery,
+            ParseDialect::UNTARGETED,
+        );
         assert!(
             issues.is_empty(),
             "false positive on string literal: {issues:?}"
@@ -468,7 +520,8 @@ mod tests {
     fn parse_failure_returns_empty() {
         // Garbled SQL → empty (not panic, not error). Parse errors are
         // surfaced by the upstream compile pipeline.
-        let issues = detect_portability_issues("SELEC BOGUS", Dialect::BigQuery);
+        let issues =
+            detect_portability_issues("SELEC BOGUS", Dialect::BigQuery, ParseDialect::UNTARGETED);
         assert!(issues.is_empty());
     }
 }

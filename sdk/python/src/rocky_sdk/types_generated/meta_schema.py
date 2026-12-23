@@ -31,6 +31,10 @@ class MetaOutput(BaseModel):
     Fingerprints the running engine + bound config so an embedder can pin against a build without version-sniffing. Every field is computed at request time — none are baked literals — so `state_schema_version`, `schemas_hash`, and `config_hash` track the live engine and the on-disk config even across a long-running sidecar.
     """
 
+    can_approve: bool | None = False
+    """
+    Whether this request could approve a plan or a product: its token is a person's named token (class `human`) with scope `full`. The UI reads it to enable or disable its approve controls.
+    """
     capabilities: list[str]
     """
     Feature/capability tokens the build advertises.
@@ -57,5 +61,5 @@ class MetaOutput(BaseModel):
     """
     token_scope: MetaTokenScope1 | MetaTokenScope2 | None = None
     """
-    What the server's bearer token may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret.
+    What the bearer token on this request may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret.
     """

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use rocky_cli::commands::fulfill_api::{
     ProposeError, ProposeOutcome, ProposeRequest, propose_governed_run_plan,
 };
-use rocky_core::config::PrincipalRef;
+use rocky_core::config::{PolicyPrincipal, PrincipalRef};
 use rocky_core::traits::WarehouseAdapter;
 use rocky_duckdb::adapter::DuckDbWarehouseAdapter;
 
@@ -91,9 +91,66 @@ column_match = false
 
 /// A contract that names a type the `BIGINT` source column does not have.
 /// The cache cannot check it (`I003`); the describe can, and must refuse it
-/// with `E011`.
-const WRONG_TYPE_CONTRACT: &str =
-    "[[columns]]\nname = \"customer_id\"\ntype = \"STRING\"\nnullable = false\n";
+/// with `E011`. It has no `nullable = false`, so it raises no `E012`: without
+/// the describe it compiles clean and the plan is saved (#2934).
+const WRONG_TYPE_CONTRACT: &str = "[[columns]]\nname = \"customer_id\"\ntype = \"STRING\"\n";
+
+/// Seed the schema cache in `state` with `ext.customers.customer_id` as
+/// `data_type`, NOT NULL, as `rocky discover --with-schemas` would.
+fn warm_cache(state: &Path, data_type: &str) {
+    use rocky_core::schema_cache::{SchemaCacheEntry, StoredColumn, schema_cache_key};
+    let store = rocky_core::state::StateStore::open(state).expect("open state");
+    store
+        .write_schema_cache_entry(
+            &schema_cache_key("wh", "ext", "customers"),
+            &SchemaCacheEntry {
+                columns: vec![StoredColumn {
+                    name: "customer_id".into(),
+                    data_type: data_type.into(),
+                    nullable: false,
+                }],
+                cached_at: chrono::Utc::now(),
+            },
+        )
+        .expect("write cache entry");
+}
+
+/// No plan is saved under `root`.
+fn no_plan_saved(root: &Path) -> bool {
+    let plans = root.join(".rocky").join("plans");
+    !plans.exists()
+        || std::fs::read_dir(&plans)
+            .expect("plans dir")
+            .next()
+            .is_none()
+}
+
+/// The id of the one plan saved under `root`.
+fn saved_plan_id(root: &Path) -> String {
+    let plans = root.join(".rocky").join("plans");
+    let ids: Vec<String> = std::fs::read_dir(&plans)
+        .expect("plans dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".json").map(str::to_string)
+        })
+        .collect();
+    assert_eq!(ids.len(), 1, "expected one saved plan: {ids:?}");
+    ids[0].clone()
+}
+
+/// Whether `main.fct` exists in the project's warehouse.
+async fn fct_exists(root: &Path) -> bool {
+    let a = DuckDbWarehouseAdapter::open(&root.join("wh.duckdb")).expect("reopen db");
+    let rows = a
+        .execute_query(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = 'main' AND table_name = 'fct'",
+        )
+        .await
+        .expect("query");
+    rows.rows[0][0].as_i64() == Some(1) || rows.rows[0][0].as_str() == Some("1")
+}
 
 /// Replace the contract that `project` wrote.
 fn write_contract(root: &Path, contract: &str) {
@@ -228,36 +285,81 @@ async fn propose_without_a_warehouse_keeps_e012_and_creates_nothing() {
     );
 }
 
+/// The steps that write under the current directory, in one test because
+/// `cargo test` runs the tests of a file as threads of one process:
+/// `run_backfill` writes its plan there, and `run_apply` and `run_review`
+/// resolve the project root from it. Each step is boxed: the apply futures
+/// are large, and five of them inline overflow the test thread's stack.
+#[tokio::test]
+async fn current_directory_round_trips() {
+    Box::pin(backfill_describes_a_not_null_source()).await;
+    Box::pin(backfill_refuses_a_contract_type_the_described_source_lacks()).await;
+    Box::pin(backfill_reads_a_warm_schema_cache()).await;
+    Box::pin(propose_then_apply_writes_the_model()).await;
+    Box::pin(backfill_then_apply_writes_the_model()).await;
+}
+
+/// Run `rocky backfill fct` on the project under `root`.
+async fn backfill(config: &Path, models: &Path, root: &Path) -> anyhow::Result<()> {
+    std::env::set_current_dir(root).expect("cd");
+    rocky_cli::commands::run_backfill(
+        config,
+        &root.join("state.redb"),
+        models,
+        &["fct".to_string()],
+        false,
+        None,
+        None,
+        false,
+        &PrincipalRef::unnamed(),
+        true,
+    )
+    .await
+}
+
+/// Run `rocky review <plan_id> --approve` as a human on the project under
+/// `root`.
+async fn approve(config: &Path, root: &Path, plan_id: &str) {
+    std::env::set_current_dir(root).expect("cd");
+    rocky_cli::commands::run_review(
+        config,
+        &root.join("state.redb"),
+        plan_id,
+        "main",
+        Some(rocky_cli::commands::ApprovalContext {
+            actor: PrincipalRef::unnamed(),
+            principal: PolicyPrincipal::Human,
+        }),
+        true,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the review approves {plan_id}: {e:#}"));
+}
+
+/// Run `rocky apply <plan_id>` as an agent on the project under `root`.
+async fn apply(config: &Path, root: &Path, plan_id: &str) -> anyhow::Result<()> {
+    std::env::set_current_dir(root).expect("cd");
+    rocky_cli::commands::apply::run_apply(
+        config,
+        plan_id,
+        &root.join("state.redb"),
+        PolicyPrincipal::Agent,
+        &PrincipalRef::unnamed(),
+        None,
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// `rocky backfill` describes the source on the warehouse its apply runs on,
 /// saves the plan, and stores the described source. A nullable source keeps
-/// the refusal. A contract type the described source lacks (`E011`) refuses
-/// too: without the describe the type stays unchecked and the plan is saved.
-///
-/// One test, because `run_backfill` writes under the current directory and
-/// `cargo test` runs the tests of a file as threads of one process.
-#[tokio::test]
+/// the `E012` refusal.
 async fn backfill_describes_a_not_null_source() {
-    let backfill = |config: PathBuf, models: PathBuf, root: PathBuf| async move {
-        std::env::set_current_dir(&root).expect("cd");
-        rocky_cli::commands::run_backfill(
-            &config,
-            &root.join("state.redb"),
-            &models,
-            &["fct".to_string()],
-            false,
-            None,
-            None,
-            false,
-            &PrincipalRef::unnamed(),
-            true,
-        )
-        .await
-    };
-
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("root");
     let (config, models) = project(&root, Some("NOT NULL")).await;
-    backfill(config, models, root.clone())
+    backfill(&config, &models, &root)
         .await
         .expect("the backfill must accept the contract");
     let capabilities = saved_capabilities(&root);
@@ -270,39 +372,102 @@ async fn backfill_describes_a_not_null_source() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("root");
     let (config, models) = project(&root, Some("")).await;
-    let error = backfill(config, models, root.clone())
+    let error = backfill(&config, &models, &root)
         .await
         .expect_err("a nullable source must keep the E012");
     assert!(
-        format!("{error:#}").contains("compile error"),
-        "refused on the compile error: {error:#}"
+        format!("{error:#}").contains("E012 (fct)"),
+        "refused on the E012: {error:#}"
     );
-    assert!(
-        !root.join(".rocky").join("plans").exists()
-            || std::fs::read_dir(root.join(".rocky").join("plans"))
-                .expect("plans dir")
-                .next()
-                .is_none(),
-        "no plan is saved"
-    );
+    assert!(no_plan_saved(&root), "no plan is saved on the E012");
+}
 
+/// A contract type the described source lacks is refused with `E011` and no
+/// plan is saved. The contract has no `nullable = false`, so without the
+/// describe the type stays unchecked (`I003`) and the plan is saved.
+async fn backfill_refuses_a_contract_type_the_described_source_lacks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("root");
     let (config, models) = project(&root, Some("NOT NULL")).await;
     write_contract(&root, WRONG_TYPE_CONTRACT);
-    let error = backfill(config, models, root.clone())
+    let error = backfill(&config, &models, &root)
         .await
         .expect_err("a contract type the source lacks must refuse with E011");
+    let error = format!("{error:#}");
     assert!(
-        format!("{error:#}").contains("1 compile error"),
-        "refused on the one E011: {error:#}"
+        error.contains("1 compile error(s) in its model scope: E011 (fct)"),
+        "refused on the one E011: {error}"
     );
+    assert!(no_plan_saved(&root), "no plan is saved on the E011");
+}
+
+/// `rocky backfill` reads the schema cache. With no warehouse to describe, a
+/// warm cache entry alone settles the contract: a NOT NULL entry clears the
+/// `E012`, and a cached type the contract does not name is an `E011` that
+/// refuses the backfill. Before #2914 the backfill held the state store open,
+/// its own cache load failed with `Busy`, and the source looked unknown.
+async fn backfill_reads_a_warm_schema_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let (config, models) = project(&root, None).await;
+    warm_cache(&root.join("state.redb"), "BIGINT");
+    backfill(&config, &models, &root)
+        .await
+        .expect("a NOT NULL cache entry must clear the E012");
     assert!(
-        !root.join(".rocky").join("plans").exists()
-            || std::fs::read_dir(root.join(".rocky").join("plans"))
-                .expect("plans dir")
-                .next()
-                .is_none(),
-        "no plan is saved on the E011"
+        !root.join("wh.duckdb").exists(),
+        "the cache settles the contract without opening the warehouse"
     );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let (config, models) = project(&root, None).await;
+    warm_cache(&root.join("state.redb"), "BIGINT");
+    write_contract(&root, WRONG_TYPE_CONTRACT);
+    let error = backfill(&config, &models, &root)
+        .await
+        .expect_err("a cached type the contract does not name must refuse with E011");
+    assert!(
+        format!("{error:#}").contains("E011 (fct)"),
+        "refused on the E011 from the cache: {error:#}"
+    );
+    assert!(no_plan_saved(&root), "no plan is saved on the E011");
+}
+
+/// Propose to apply: an AI-authored `--model fct` plan on a NOT NULL source
+/// is saved, and
+/// once reviewed the agent's apply replays the described source and writes
+/// the model.
+async fn propose_then_apply_writes_the_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let (config, models) = project(&root, Some("NOT NULL")).await;
+    let outcome = propose(&root, &config, &models, Some("fct"))
+        .await
+        .expect("the propose must accept the contract");
+    let ProposeOutcome::Written { plan_id, .. } = outcome else {
+        panic!("the plan is written: {outcome:?}");
+    };
+    approve(&config, &root, &plan_id).await;
+    apply(&config, &root, &plan_id)
+        .await
+        .unwrap_or_else(|e| panic!("the agent's apply must replay the described source: {e:#}"));
+    assert!(fct_exists(&root).await, "the apply writes the model");
+}
+
+/// Backfill to apply: a reviewed backfill plan on a NOT NULL source replays
+/// the described source and writes the model.
+async fn backfill_then_apply_writes_the_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let (config, models) = project(&root, Some("NOT NULL")).await;
+    backfill(&config, &models, &root)
+        .await
+        .expect("the backfill must accept the contract");
+    let plan_id = saved_plan_id(&root);
+    approve(&config, &root, &plan_id).await;
+    apply(&config, &root, &plan_id)
+        .await
+        .unwrap_or_else(|e| panic!("the apply must replay the described source: {e:#}"));
+    assert!(fct_exists(&root).await, "the apply writes the model");
 }

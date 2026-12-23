@@ -21,7 +21,8 @@ export type JobKind =
   | "promote"
   | "product_approve"
   | "compact"
-  | "diff";
+  | "diff"
+  | "lineage_diff";
 /**
  * Lifecycle state of a job.
  */
@@ -50,6 +51,14 @@ export interface JobListOutput {
  */
 export interface JobStatus {
   /**
+   * The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run.
+   */
+  actor?: JobActor | null;
+  /**
+   * The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`.
+   */
+  cancelled_by?: JobActor | null;
+  /**
    * Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.
    */
   error?: string | null;
@@ -58,6 +67,10 @@ export interface JobStatus {
    */
   finished_at?: string | null;
   /**
+   * `true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.
+   */
+  from_scheduler?: boolean;
+  /**
    * Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).
    */
   job_id: string;
@@ -65,10 +78,6 @@ export interface JobStatus {
    * Which operation the job wraps.
    */
   kind: JobKind;
-  /**
-   * The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.
-   */
-  principal?: string | null;
   /**
    * The canonical output of the underlying `rocky <kind>` command, embedded verbatim once the job is terminal (`null` while queued/running). Its shape is the `run` / `plan` / `apply` schema selected by [`kind`](Self::kind).
    */
@@ -91,5 +100,21 @@ export interface JobStatus {
    * How many `SIGTERM`s `POST /api/v1/jobs/{id}/cancel` (or the server's shutdown) has delivered to the job: `1` is the stop, `2` the forced exit. Present only while the job is in flight and this server process runs it, so its presence also says the job can be cancelled here. Absent for a finished job, a scheduled run, or another process's record.
    */
   terminates_delivered?: number | null;
+  [k: string]: unknown;
+}
+/**
+ * The person a checked named token stands for (`rocky serve --token-file`).
+ *
+ * It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+ */
+export interface JobActor {
+  /**
+   * The person: the entry's `name` in the token file.
+   */
+  name: string;
+  /**
+   * Which of that person's tokens was used. Absent when the record does not say.
+   */
+  token_id?: string | null;
   [k: string]: unknown;
 }

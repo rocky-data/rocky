@@ -86,7 +86,7 @@ Code: `ModelFreshnessConfig` (`engine/crates/rocky-core/src/models.rs`), `Pipeli
 
 - **A floor.** The check runs on every AI-authored apply, whatever `[policy]` says. A policy `allow` cannot waive it. A policy rule can only add restrictions.
 - **Parse-and-match, not file-exists.** A truncated, malformed or mispasted marker is refused with its own error.
-- **Not cryptographic.** The marker records who approved (best-effort git identity) and when (`rocky review <plan-id> --status` reports it). It has no signature: it proves an approval was recorded on this machine, not who wrote the bytes. Signed approvals are planned.
+- **Not cryptographic.** The marker records a best-effort git identity and the time, and points to the approval row that names the approver (`rocky review <plan-id> --status` reports both). It has no signature: it proves an approval was recorded on this machine, not who wrote the bytes. Signed approvals are planned.
 
 Engine v1.70.1 and earlier check only that a marker file exists, and skip even that when a `[policy]` rule resolves to `allow`. Use v1.71.0 or later.
 

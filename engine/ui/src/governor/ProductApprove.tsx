@@ -1,12 +1,17 @@
 import { useState } from "react";
 import type { JobStatus } from "@rocky-types/job_status";
+import type { ProductApproveOutput } from "@rocky-types/product_approve";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
+import { productApproverLine } from "../approver";
+import { CommandBlock } from "../CommandBlock";
 import {
   ConfirmedWrite,
   JobLine,
+  approveBlockedReason,
   defaultJobClient,
   jobBusy,
   useJob,
+  useWriteAccess,
   type JobClient,
   type JobView,
 } from "../operator";
@@ -15,11 +20,12 @@ import {
 export interface ProductApproveSummary {
   specDigest: string;
   approver: string;
+  approvedBy: ProductApproveOutput["approved_by"];
   alreadyApproved: boolean;
 }
 
 /**
- * Read the three fields the page says something about. The result is the
+ * Read the four fields the page says something about. The result is the
  * command's own JSON; nothing else in it is shown.
  */
 export function productApproveSummary(job: JobStatus): ProductApproveSummary | null {
@@ -28,6 +34,7 @@ export function productApproveSummary(job: JobStatus): ProductApproveSummary | n
   return {
     specDigest: result.spec_digest,
     approver: typeof result.approver === "string" ? result.approver : "",
+    approvedBy: (result.approved_by ?? null) as ProductApproveOutput["approved_by"],
     alreadyApproved: result.already_approved === true,
   };
 }
@@ -71,8 +78,7 @@ function ApproveResult({ summary, shown }: { summary: ProductApproveSummary; sho
       </p>
       {summary.approver !== "" && !summary.alreadyApproved && (
         <p className="break-words text-xs text-zinc-600 dark:text-zinc-300">
-          Recorded approver: {summary.approver}. The label names the channel and the server&apos;s git
-          identity. It does not prove who was at the page.
+          {sentence(productApproverLine(summary.approver, summary.approvedBy))}.
         </p>
       )}
     </div>
@@ -87,10 +93,10 @@ function ApproveResult({ summary, shown }: { summary: ProductApproveSummary; sho
  *
  * The digest the person confirmed is sent with the job, and the command
  * refuses, writing nothing, when the spec on disk has a different digest. The
- * result is still compared with the confirmed digest, as a second check. The recorded
- * approver is the server's git identity with the channel, `<email>
- * (http_api)`; the server refuses the approval when it has no usable
- * identity. The engine also refuses a new revision while fulfillment work is
+ * result is still compared with the confirmed digest, as a second check. The approval
+ * names the person whose token signed in, so a session with no such token gets
+ * the terminal command instead. The record also holds the server's git identity
+ * as `<email> (http_api)`, and the server refuses when it has none. The engine also refuses a new revision while fulfillment work is
  * in flight, and the job line shows that refusal.
  */
 export function ProductApprove({
@@ -109,6 +115,7 @@ export function ProductApprove({
   const [confirmed, setConfirmed] = useState<string | null>(
     typeof approve.body?.expect_spec_digest === "string" ? approve.body.expect_spec_digest : null,
   );
+  const blocked = approveBlockedReason(useWriteAccess());
   const digest = approvableSpec(status);
   const summary = succeededSummary(approve.view);
   if (digest === null && approve.view.kind === "idle") return null;
@@ -132,9 +139,10 @@ export function ProductApprove({
               output === null ? "" : `, output model ${output}`
             })?${
               replaces === null ? "" : ` This replaces the approval of ${replaces}.`
-            } Only this exact digest is approved: if the spec changed since the page read it, the approval is refused and nothing is written. It records this server's git identity with the channel http_api. The engine also refuses it while fulfillment work is in flight.`}
+            } Only this exact digest is approved: if the spec changed since the page read it, the approval is refused and nothing is written. It records the name on your token as the approver. The engine also refuses it while fulfillment work is in flight.`}
             confirmLabel="Yes, approve this spec"
             busy={jobBusy(approve.view)}
+            disabledReason={blocked}
             onConfirm={() => {
               setConfirmed(digest);
               // The digest the person confirmed rides along. The command
@@ -142,6 +150,9 @@ export function ProductApprove({
               approve.start({ name, expect_spec_digest: digest });
             }}
           />
+          {blocked !== undefined && (
+            <CommandBlock command={`rocky product approve ${name} --expect-digest ${digest}`} />
+          )}
         </>
       )}
       {summary === null ? (
@@ -151,4 +162,9 @@ export function ProductApprove({
       )}
     </section>
   );
+}
+
+/** Start a line with a capital letter, so it reads as a sentence. */
+function sentence(line: string): string {
+  return line.charAt(0).toUpperCase() + line.slice(1);
 }

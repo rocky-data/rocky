@@ -267,6 +267,16 @@ describe("BriefScreen", () => {
     );
   });
 
+  it("shows the agent-limits note and no degraded count when the budget count was skipped", async () => {
+    const note = "[state] is a remote backend and this brief read only the local ledger mirror, which can be stale — autonomy budget failures not counted";
+    const skipped = { ...BRIEF, autonomy: { ...BRIEF.autonomy, degraded_rules: [], note } };
+    render(<BriefScreen load={async () => skipped} now={NOW} />);
+    const autonomy = await screen.findByRole("region", { name: "Agent limits" });
+    expect(within(autonomy).getByText(note)).toBeInTheDocument();
+    expect(within(autonomy).getByText("1 change freeze(s)")).toBeInTheDocument();
+    expect(autonomy.textContent).not.toMatch(/degraded rule\(s\)/);
+  });
+
   it("says nothing needs you only when every section behind it was read", async () => {
     const quiet = {
       ...BRIEF,
@@ -434,7 +444,7 @@ describe("BriefScreen", () => {
   });
 });
 
-const OPERATOR: WriteAccess = { kind: "operator", scope: "full" };
+const OPERATOR: WriteAccess = { kind: "operator", scope: "full", canApprove: true };
 const READ_ONLY: WriteAccess = { kind: "read_only", reason: READ_ONLY_REASON };
 
 function job(kind: JobKind, state: JobStatus["state"], extra: Partial<JobStatus> = {}): JobStatus {

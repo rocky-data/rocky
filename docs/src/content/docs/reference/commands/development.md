@@ -292,14 +292,16 @@ The server binds `127.0.0.1` and, with no token, asks no request for one. A non-
 |------|------|---------|-------------|
 | `--models <PATH>` | `PathBuf` | `models` | Directory containing model files. When omitted and `rocky.toml` declares a transformation pipeline, the server compiles every transformation pipeline's own `models` set, the same set `GET /api/v1/dag` and `rocky dag` read. If those models cannot be loaded (for example two files with one model name in two pipelines, or a malformed sidecar), the server compiles `models/` alone and reports the load error as a `W014` warning that names the pipeline and file. If `models/` is absent or has no model, the server answers `engine_not_ready` with the load error. A pipeline whose models directory does not exist is not a load error: the others are still served, with a `W014` warning unless the pipeline sets `allow_empty_models = true`. When given, only this directory is compiled. |
 | `--contracts <PATH>` | `PathBuf` | | Directory containing data contract definitions. |
-| `--host <HOST>` | `String` | `127.0.0.1` | Bind host. Non-loopback (`0.0.0.0`, etc.) requires `--token`. |
+| `--host <HOST>` | `String` | `127.0.0.1` | Bind host. Non-loopback (`0.0.0.0`, etc.) requires `--token` or `--token-file`. |
 | `--port <PORT>` | `u16` | `8080` | Port to listen on. |
-| `--token <SECRET>` | `String` | | Bearer token. Falls back to `ROCKY_SERVE_TOKEN`. **Required when `--host` is non-loopback, including with `--ui`.** With `--ui` on loopback and no token, the server generates a per-process token: full scope, or read-only with `--read-only` or when `--allowed-host` / `--allowed-origin` is given. |
+| `--token <SECRET>` | `String` | | Bearer token. Falls back to `ROCKY_SERVE_TOKEN`. **Required when `--host` is non-loopback, including with `--ui`, unless you pass `--token-file`.** With `--ui` on loopback and no token, the server generates a per-process token: full scope, or read-only with `--read-only` or when `--allowed-host` / `--allowed-origin` is given. |
+| `--token-file <PATH>` | `PathBuf` | | A TOML file with one [named token](/guides/embedding/#named-tokens) per entry. Falls back to `ROCKY_SERVE_TOKEN_FILE`. Replaces `--token`, `--token-scope` and `--read-only`: each of them, or its variable, is an error with it. Every API request then needs a token, on loopback too, except `GET /api/v1/health` and the signed webhook. Requires `ROCKY_WEBHOOK_SECRET` with `--scheduler`. Unix only. |
+| `--tls-terminated` | `bool` | `false` | States that a proxy in front terminates TLS and that nothing else on the network reaches the port. The server cannot check it. It then accepts `full` named tokens on a shared server. Requires `--token-file`, and `--allowed-host` with the proxy's name. See [Shared writes](/guides/embedding/#shared-writes). |
 | `--token-scope <SCOPE>` | `full` \| `read-only` | `full` | What `--token` may do. `read-only` allows `GET`, `HEAD` and `OPTIONS` only; anything else gets `403 forbidden_read_only_token`. Falls back to `ROCKY_SERVE_TOKEN_SCOPE`. A scope without a token is an error, except `--ui` on loopback, which generates a token with that scope. With `--ui` on loopback and `--allowed-host` or `--allowed-origin`, `full` is refused. |
 | `--read-only` | `bool` | `false` | Alias for `--token-scope read-only`. Conflicts with `--token-scope full`. |
 | `--allowed-origin <ORIGIN>` | `String` (repeatable) | `[]` | Add an origin to the CORS allowlist (e.g. `--allowed-origin http://localhost:5173`). With `--ui`, makes the server count as shared, so the UI token stays read-only. |
-| `--allowed-host <HOST>` | `String` (repeatable) | `[]` | An extra `Host` header value to accept, for a reverse proxy in front of the server. With `--ui`, makes the server count as shared. |
-| `--ui` | `bool` | `false` | Serve the browser UI at `/ui/`. Release binaries carry it; from source, build with `--features ui`. On loopback with no token, the server generates one for the process: full scope (operator mode), or read-only with `--read-only`. On any other host, pass `--token` with `--read-only`. A shared server stays read-only. Requires `ROCKY_WEBHOOK_SECRET` with `--scheduler`. Prints the address to open, token included. See [Open the UI](/guides/browser-ui/#open-the-ui). |
+| `--allowed-host <HOST>` | `String` (repeatable) | `[]` | An extra `Host` header value to accept, for a reverse proxy in front of the server. With `--ui`, makes the server count as shared. A non-loopback bind checks `Host` only with `--ui` or `--tls-terminated`. |
+| `--ui` | `bool` | `false` | Serve the browser UI at `/ui/`. Release binaries carry it; from source, build with `--features ui`. On loopback with no token, the server generates one for the process: full scope (operator mode), or read-only with `--read-only`. On any other host, pass `--token` with `--read-only`. A shared server stays read-only, except for named tokens with `--tls-terminated`. Requires `ROCKY_WEBHOOK_SECRET` with `--scheduler`. Prints the address to open, token included. See [Open the UI](/guides/browser-ui/#open-the-ui). |
 | `--watch` | `bool` | `false` | Watch the models directory, `functions/` beside it and the bound `rocky.toml`, and recompile on a change. Without `--models`, also watch each transformation pipeline's models directory that exists at startup. A pipeline root that does not exist at startup, or a pipeline added later, is compiled but watched only after a restart. A missing default `models/` is skipped when pipeline roots exist. |
 | `--scheduler` | `bool` | `false` | Also run the resident scheduler: a timer loop that evaluates every pipeline's `[schedule]` and runs what is due, in-process. On SIGTERM or Ctrl-C the server drains a running scheduled child before it exits. Run one instance per project directory. Experimental. |
 | `--poll-interval-seconds <SECONDS>` | `u64` | `15` | Seconds between scheduler ticks. Must be at least 1. Only with `--scheduler`. |
@@ -333,6 +335,65 @@ rocky serve --host 0.0.0.0 --token "$ROCKY_SERVE_TOKEN" --allowed-origin https:/
 - [`rocky lsp`](#rocky-lsp) -- IDE integration via Language Server Protocol
 - [`rocky compile`](/reference/commands/modeling/#rocky-compile) -- one-shot compilation without the server
 - [`rocky lineage`](/reference/commands/modeling/#rocky-lineage) -- CLI lineage (the server exposes the same data via HTTP)
+
+---
+
+## `rocky token new`
+
+Make a [named token](/guides/embedding/#named-tokens) for `rocky serve --token-file`: a 256-bit secret, and the `[[token]]` entry to add to the file. Rocky stores neither.
+
+```bash
+rocky token new --token-id <ID> --name <NAME> --class <CLASS> --scope <SCOPE> --expires <TIME>
+```
+
+### Flags
+
+Every flag is required. There are no defaults, so the command line states what the token may do.
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--token-id <ID>` | `String` | This token's own id. Never reuse one. The command does not read your file, so it cannot check. |
+| `--name <NAME>` | `String` | The person who holds the token. `unnamed`, `unrecorded` and names that start with `mcp-` are reserved. |
+| `--class <CLASS>` | `human` \| `agent` | An `agent` token's jobs follow the agent policy rules, and it cannot approve. |
+| `--scope <SCOPE>` | `full` \| `read-only` | What the token may do. |
+| `--expires <TIME>` | `String` | An RFC 3339 time in the future, such as `2027-06-30T00:00:00Z`, or `never`. |
+
+A bad value is refused before anything prints.
+
+### Output
+
+```text
+stderr:  secret: rocky_<64 hex digits>     for the token's owner, shown once
+stdout:  [[token]] ...                     for the token file, digest only
+```
+
+`>> file` therefore saves the entry without the secret. The output is always text: `--output json` and `--output md` are refused.
+
+Do not run the command in CI, and do not redirect stderr to a file. Both keep the secret. A terminal's scrollback keeps it too.
+
+### Example
+
+```bash
+rocky token new --token-id alice-laptop --name alice \
+  --class human --scope full --expires 2027-06-30T00:00:00Z
+```
+
+```toml
+[[token]]
+token_id = "alice-laptop"
+name = "alice"
+class = "human"
+scope = "full"
+digest = "sha256:<64 hex digits>"
+expires = "2027-06-30T00:00:00Z"
+revoked = false
+```
+
+To add an entry while the server runs, append to a copy and `mv` it into place. See [Named tokens](/guides/embedding/#named-tokens).
+
+### Related Commands
+
+- [`rocky serve`](#rocky-serve) -- `--token-file` reads the entry
 
 ---
 

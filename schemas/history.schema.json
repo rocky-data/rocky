@@ -1,6 +1,26 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "JobActor": {
+      "description": "The person a checked named token stands for (`rocky serve --token-file`).\n\nIt says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.",
+      "properties": {
+        "name": {
+          "description": "The person: the entry's `name` in the token file.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Which of that person's tokens was used. Absent when the record does not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "RecipeIdentityView": {
       "description": "The recipe-identity triple surfaced on a model record — the answer to \"what exact program, over what inputs, in what environment produced this?\".\n\nRead back from the persisted [`rocky_core::state::ModelExecution`]. Every field is optional: a record written before the triple was captured (state schema predating it) or a failed execution carries none of them, and the input side is absent on the default run path (which observes no inputs). The whole object is omitted from JSON when nothing was recorded — see [`Self::from_execution`] — so output for pre-triple records is unchanged.",
       "properties": {
@@ -45,6 +65,17 @@
     "RunHistoryRecord": {
       "description": "One run from the state store, mirroring `rocky_core::state::RunRecord` with serializable field types (no enums or non-JSON-friendly Rust types).\n\nThe governance audit fields (`triggering_identity`, `session_source`, `git_commit`, `git_branch`, `idempotency_key`, `target_catalog`, `hostname`, `rocky_version`) are only populated in the `rocky history --audit` shape; the default shape continues to emit just the existing 7 fields. The `#[serde(skip_serializing_if = \"…\")]` attributes keep the default payload byte-identical to schema v5 unless `--audit` flips the fields on.",
       "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobActor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The person whose named token started this run through `rocky serve --token-file`. Absent for any other run."
+        },
         "duration_ms": {
           "description": "Duration in milliseconds (`finished_at - started_at`).",
           "format": "uint64",
@@ -78,6 +109,13 @@
             "string",
             "null"
           ]
+        },
+        "model_decisions": {
+          "description": "The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.",
+          "items": {
+            "$ref": "#/definitions/RunModelDecisionRecord"
+          },
+          "type": "array"
         },
         "models": {
           "description": "Per-model execution details for this run.",
@@ -178,6 +216,36 @@
         "started_at",
         "status",
         "trigger"
+      ],
+      "type": "object"
+    },
+    "RunModelDecisionRecord": {
+      "description": "One persisted skip, build or reuse decision in `rocky history`.\n\nThe values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.",
+      "properties": {
+        "decision": {
+          "description": "`build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "The model's name.",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.",
+          "type": "string"
+        },
+        "reused_from_run_id": {
+          "description": "The prior run a `reused` model points to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decision",
+        "model_name",
+        "reason_code"
       ],
       "type": "object"
     },

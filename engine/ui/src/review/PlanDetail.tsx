@@ -1,11 +1,12 @@
 import { useCallback, useState } from "react";
 import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/20/solid";
 import type { ProductStatusOutput } from "@rocky-types/product_status";
-import type { BreakingFinding, ReviewOutput } from "@rocky-types/review";
+import type { ReviewOutput } from "@rocky-types/review";
 import type { ReviewQueueEntry, ReviewQueueOutput } from "@rocky-types/review_queue";
-import type { ApproverIdentity, ReviewStatusOutput } from "@rocky-types/review_status";
+import type { ReviewStatusOutput } from "@rocky-types/review_status";
 import type { ProjectOutput } from "@rocky-types/project";
 import { apiGet } from "../api";
+import { approverLine } from "../approver";
 import { Clip, StatusCard, ToneDot, type Tone } from "../components";
 import { type Resource, useResource } from "../estate/useResource";
 import { formatInstant } from "../format";
@@ -14,6 +15,7 @@ import {
   ConfirmedWrite,
   JobLine,
   WriteButton,
+  approveBlockedReason,
   defaultJobClient,
   jobBusy,
   useJob,
@@ -22,9 +24,13 @@ import {
   type JobView,
 } from "../operator";
 import { navigateTo } from "../router";
-import { reviewPath } from "./paths";
+import { changeTabPath, reviewPath, type ChangeTab } from "./paths";
 import { ResourceState } from "./ResourceState";
 import { SamplePanel } from "./SamplePanel";
+import { describeFinding } from "./findings";
+import { ImpactTab } from "./ImpactTab";
+
+export { describeFinding };
 
 export interface PlanLoaders {
   status: (planId: string) => Promise<ReviewStatusOutput>;
@@ -100,43 +106,6 @@ export function previewTargetsOf(entries: ReviewQueueEntry[]): string[] {
       ),
     ),
   );
-}
-
-function recordedType(value: unknown): string | null {
-  if (value === undefined || value === null || value === "?") return null;
-  return String(value);
-}
-
-/** One breaking finding as a sentence, from the tagged union the engine emits. */
-export function describeFinding(finding: BreakingFinding): string {
-  const change = finding.change as Record<string, unknown>;
-  const kind = String(change.kind ?? "unknown");
-  const model = String(change.model ?? "?");
-  const column = change.column === undefined ? null : String(change.column);
-  switch (kind) {
-    case "model_removed":
-      return `${model} is removed`;
-    case "model_added":
-      return `${model} is added`;
-    case "column_dropped": {
-      const dataType = recordedType(change.data_type);
-      return dataType === null
-        ? `${model}.${column} is dropped (type not recorded)`
-        : `${model}.${column} is dropped (was ${dataType})`;
-    }
-    case "column_added":
-      return `${model}.${column} is added (${recordedType(change.data_type) ?? "type not recorded"}${
-        change.nullable === false ? ", not null" : ""
-      })`;
-    case "column_type_changed":
-      return `${model}.${column} changes type, ${recordedType(change.old_type) ?? "type not recorded"} to ${
-        recordedType(change.new_type) ?? "type not recorded"
-      }${change.narrowing === true ? " (narrowing)" : ""}`;
-    case "column_nullability_changed":
-      return `${model}.${column} becomes ${change.new_nullable === true ? "nullable" : "not null"}`;
-    default:
-      return `${model}${column === null ? "" : `.${column}`}: ${kind.replace(/_/g, " ")}`;
-  }
 }
 
 function BreakingChanges({ diff }: { diff: ReviewOutput }) {
@@ -352,26 +321,6 @@ function Escalation({ lookup, planId }: { lookup: QueueLookup; planId: string })
   );
 }
 
-/**
- * Who approved, through which channel, said only as far as the marker says.
- * `http_api` names the channel (the server's job API), not the person, and
- * never "the browser": anything holding the token can call that route.
- */
-export function approverLine(approver: ApproverIdentity | null | undefined): string {
-  if (approver === null || approver === undefined) return "approved; the marker names no approver";
-  const who = approver.email;
-  switch (approver.source) {
-    case "http_api":
-      return `approved over the HTTP API by ${who}`;
-    case "local":
-      return `approved locally by ${who}`;
-    case "ci_oidc":
-      return `approved from CI (OIDC) by ${who}`;
-    case "pat":
-      return `approved with a personal access token by ${who}`;
-  }
-}
-
 /** The plan kind the server never applies over the HTTP API. */
 export const ARCHIVE_PLAN_KIND = "archive";
 
@@ -449,12 +398,13 @@ function productApplyCommand(planId: string): string {
  * Approve and Apply, or the reason they are not available.
  *
  * In operator mode the buttons submit `POST /api/v1/jobs/approve` and
- * `/jobs/apply` and follow the job. The terminal command stays visible as a
- * secondary hint. A read-only page draws the buttons disabled with the
- * reason. A plan bound to a data product asks the reader to TYPE the spec
- * digest they approved (`ProductApply`). The page never reads that digest
- * from the plan it is checking, nor from the product status, nor from any
- * response: the input starts empty, always.
+ * `/jobs/apply` and follow the job. Approve also needs a person's named
+ * token (`canApprove`); without one it is disabled. The terminal command
+ * stays visible as a secondary hint. A read-only page draws the buttons
+ * disabled with the reason. A plan bound to a data product asks the reader
+ * to TYPE the spec digest they approved (`ProductApply`). The page never
+ * reads that digest from the plan it is checking, nor from the product
+ * status, nor from any response: the input starts empty, always.
  */
 function Approval({
   status,
@@ -512,7 +462,7 @@ function Approval({
           label="approval"
           value="signed off"
           tone="ok"
-          sub={`${approverLine(status.approver)} on ${formatInstant(
+          sub={`${approverLine(status.approver, status.approved_by)} on ${formatInstant(
             status.reviewed_at ?? null,
           )}. ${status.breaking_change_count ?? 0} breaking finding(s) were signed off.`}
         />
@@ -522,12 +472,13 @@ function Approval({
             label="Approve change"
             primary
             busy={jobBusy(approve.view)}
+            disabledReason={approveBlockedReason(access)}
             onClick={() => approve.start({ plan_id: planId })}
           />
           <JobLine label="Approve change" view={approve.view} cancel={approve.cancel} />
-          {access.kind === "operator" && (
+          {access.kind === "operator" && access.canApprove && (
             <p className="text-xs text-zinc-600 dark:text-zinc-300">
-              Approving records this server's git identity as the approver, over the HTTP API.
+              Approving records the name on your token as the approver, over the HTTP API.
             </p>
           )}
           {entries.length > 1 && (
@@ -834,19 +785,22 @@ function SampleFallback({
  * One plan: what it is, what it would break, why policy stopped it, whether
  * the spec moved under it, a sample of the data, and its approval.
  *
- * In operator mode the approval section can approve and apply; on a
- * read-only page the same buttons are disabled with the reason. The engine
- * enforces that too: a read-only session gets `403` on any job route.
+ * In operator mode the approval section can apply, and approve when the
+ * session's token names a person; otherwise the buttons are disabled with
+ * the reason. The engine enforces that too: it answers `403`.
  */
 export function PlanDetail({
   planId,
   loaders = defaultPlanLoaders,
   jobs = defaultJobClient,
+  tab = "overview",
 }: {
   planId: string;
   loaders?: PlanLoaders;
-  /** Where Approve and Apply submit their jobs. Tests hand in a fake. */
+  /** Where Approve, Apply and the Impact diff submit their jobs. Tests hand in a fake. */
   jobs?: JobClient;
+  /** Which tab of the change page is open. */
+  tab?: ChangeTab;
 }) {
   const loadStatus = useCallback(() => loaders.status(planId), [loaders, planId]);
   const loadDiff = useCallback(() => loaders.diff(planId), [loaders, planId]);
@@ -948,8 +902,13 @@ export function PlanDetail({
         </dl>
       </section>
 
-      {/* `minmax(0, 1fr)` below lg too: an unsized track grows to its widest
-          child, and the terminal command then pushed the page sideways. */}
+      <ChangeTabs planId={planId} tab={tab} />
+
+      {tab === "impact" ? (
+        <ImpactTab jobs={jobs} />
+      ) : (
+      // `minmax(0, 1fr)` below lg too: an unsized track grows to its widest
+      // child, and the terminal command then pushed the page sideways.
       <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="min-w-0 space-y-4">
           {diff.kind === "ready" ? (
@@ -1000,7 +959,40 @@ export function PlanDetail({
           />
         )}
       </div>
+      )}
     </div>
+  );
+}
+
+const CHANGE_TABS: { id: ChangeTab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "impact", label: "Impact" },
+];
+
+/** The change page's tabs. Each is its own address, so a tab can be linked. */
+function ChangeTabs({ planId, tab }: { planId: string; tab: ChangeTab }) {
+  return (
+    <nav aria-label="Change screens" className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line text-sm">
+      {CHANGE_TABS.map((entry) => {
+        const path = changeTabPath(planId, entry.id);
+        return (
+          <a
+            key={entry.id}
+            href={path}
+            aria-current={entry.id === tab ? "page" : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              navigateTo(path);
+            }}
+            className={
+              entry.id === tab ? "-mb-px border-b-2 border-ink pb-2 font-medium text-ink" : "pb-2 text-ink-2 hover:text-ink"
+            }
+          >
+            {entry.label}
+          </a>
+        );
+      })}
+    </nav>
   );
 }
 

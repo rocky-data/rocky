@@ -76,7 +76,7 @@ Sidecar merges drop comments on re-serialize. An unparseable sidecar is never ov
 
 | Tool | What it does |
 |---|---|
-| `propose` | Record an AI-authored plan. Compiles offline, no LLM call, no warehouse write. Returns a `plan_id`. |
+| `propose` | Record an AI-authored plan. No LLM call, no warehouse write. Returns a `plan_id`. It compiles the whole project, also with `model`, and refuses on a compile error in any model. When a contract needs a source the schema cache does not know, it opens the warehouse read-only to describe that source, before the policy check. See [contracts on external sources](/reference/commands/core-pipeline/#contracts-on-every-run). |
 | `estate_brief` | The digest [`rocky brief`](/reference/commands/governance-reclamation/#rocky-brief) prints. Read-only. |
 | `audit_query` | The custody chain for a model, run id or plan id (`rocky audit --for`). Read-only. |
 | `scorecard` | Acceptance, denial and review rates per principal, rule or scope (`rocky audit --scorecard`). Read-only. |

@@ -34,10 +34,14 @@
 //! # Severity
 //!
 //! An error when DuckDB is shown to bind the expression
-//! ([`crate::set_operation::bound_exprs`]) and the source schema is a seed, a
-//! live read or a schema-cache entry within `[cache.schemas]
-//! trusted_max_age_seconds`. Otherwise a warning. Not bound includes every
-//! CTE body, every ephemeral model, and an argument of another call.
+//! ([`crate::set_operation::bound_exprs`]) and the source schema is a seed or
+//! a live read. Otherwise a warning. Not bound includes every CTE body, every
+//! ephemeral model, and an argument of another call.
+//!
+//! A schema-cache entry always gives a warning, even inside `[cache.schemas]
+//! trusted_max_age_seconds`. The cache drops the catalog from its key and does
+//! not record the warehouse that wrote the entry. So an entry may describe a
+//! table in another catalog or warehouse than the one the model reads (#2954).
 //!
 //! It is also a warning when the seed's text has a statement that may change
 //! the DuckDB session ([`SeedFunctions::session_change`]). `SET
@@ -46,6 +50,8 @@
 //! and `rocky ci` set their own search path before each model, so there the
 //! second only costs an error DuckDB then gives.)
 
+use crate::operand_check::TargetDialects;
+use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -55,7 +61,8 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Spanned, Statement, TableAlias, TableFactor, TableWithJoins, Visit,
     Visitor,
 };
-use sqlparser::parser::Parser;
+
+use rocky_sql::with_names::{WithNames, WithRead};
 
 use crate::diagnostic::{Diagnostic, E069, E070, SourceSpan, W069, W070};
 use crate::duckdb_signatures::{self, ArgClass};
@@ -73,6 +80,7 @@ use crate::udf::FunctionRegistry;
 /// own functions, which are not judged against DuckDB's built-ins.
 /// `written_for` is the dialect `[portability] target_dialect` names: a
 /// project written for another dialect is not judged.
+#[allow(clippy::too_many_arguments)]
 pub fn check_column_types(
     models: &[rocky_core::models::Model],
     typed_models: &IndexMap<String, Vec<TypedColumn>>,
@@ -81,6 +89,7 @@ pub fn check_column_types(
     seeds: &SeedFunctions,
     target_for: &dyn Fn(&str) -> OperandTarget,
     written_for: Option<OperandDialect>,
+    dialects: &TargetDialects,
 ) -> Vec<Diagnostic> {
     if written_for.is_some_and(|w| w != OperandDialect::DuckDb) {
         return Vec::new();
@@ -96,7 +105,14 @@ pub fn check_column_types(
             OperandTarget::Targets { dialects, .. } if dialects.contains(&OperandDialect::DuckDb)
         );
         if on_duckdb {
-            check_model(model, &sources, registry, seeds, &mut out);
+            check_model(
+                model,
+                &sources,
+                registry,
+                seeds,
+                &mut out,
+                dialects.parse_dialect(&model.config.name),
+            );
         }
     }
     out
@@ -129,8 +145,9 @@ struct Rel {
     columns: Option<Columns>,
 }
 
-/// The CTEs in scope, by lower-cased name; `None` is opaque.
-type Ctes = HashMap<String, Option<Columns>>;
+/// The CTEs in scope, matched by DuckDB's rules (#3038); `None`
+/// is opaque.
+type Ctes = WithNames<Option<Columns>>;
 
 struct Sources<'a> {
     by_key: HashMap<String, (&'a [TypedColumn], Origin)>,
@@ -155,7 +172,9 @@ impl<'a> Sources<'a> {
             let (current, seed) = match origin {
                 SourceSchemaOrigin::Seed => (true, true),
                 SourceSchemaOrigin::Live => (true, false),
-                SourceSchemaOrigin::Cache { trusted, .. } => (*trusted, false),
+                // Never current: the entry is not tied to one catalog or
+                // warehouse (#2954).
+                SourceSchemaOrigin::Cache { .. } => (false, false),
             };
             let origin = Origin { current, seed };
             let lower = key.to_lowercase();
@@ -234,9 +253,9 @@ fn check_model(
     registry: &FunctionRegistry,
     seeds: &SeedFunctions,
     out: &mut Vec<Diagnostic>,
+    dialect: ParseDialect,
 ) {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, &model.sql)
-    else {
+    let Ok(statements) = dialect.parse(&model.sql) else {
         return;
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -259,7 +278,12 @@ fn check_model(
         bound,
         out,
     };
-    check.query(query, &Ctes::new());
+    // The checks judge what DuckDB binds, and DuckDB reads the CTE whatever
+    // else the model runs on: its rule, not the target's.
+    check.query(
+        query,
+        &Ctes::new(crate::with_names::rules_of(OperandDialect::DuckDb)),
+    );
 }
 
 struct Check<'m, 'a> {
@@ -350,16 +374,13 @@ impl Check<'_, '_> {
             if with.recursive {
                 // A body that reads its own name reads the CTE, not a table.
                 for cte in &with.cte_tables {
-                    ctes.insert(cte.alias.name.value.to_lowercase(), None);
+                    ctes.insert(&cte.alias.name, None);
                 }
             }
             for cte in &with.cte_tables {
                 let columns = self.query(&cte.query, &ctes);
                 let known = !with.recursive && cte.alias.columns.is_empty();
-                ctes.insert(
-                    cte.alias.name.value.to_lowercase(),
-                    columns.filter(|_| known),
-                );
+                ctes.insert(&cte.alias.name, columns.filter(|_| known));
             }
         }
         self.body(&query.body, &ctes)
@@ -489,9 +510,17 @@ impl Check<'_, '_> {
                 && is_table_name(name) =>
             {
                 let parts = name_parts(name).unwrap_or_default();
-                let columns = match parts.as_slice() {
-                    [bare] if ctes.contains_key(bare) => ctes.get(bare).cloned().flatten(),
-                    _ => self.sources.columns(&parts),
+                let with_read = if parts.len() == 1 {
+                    ctes.get(&name.to_string())
+                } else {
+                    WithRead::NotACte
+                };
+                let columns = match with_read {
+                    WithRead::Cte(cte) => cte.clone(),
+                    // The warehouse, or a setting Rocky cannot read, decides
+                    // which one this reads: name neither.
+                    WithRead::SomeCte | WithRead::Unsure => None,
+                    WithRead::NotACte => self.sources.columns(&parts),
                 };
                 Rel {
                     binding: binding(alias.as_ref()).or_else(|| parts.last().cloned()),
@@ -600,7 +629,7 @@ impl Check<'_, '_> {
             return;
         };
         let bound = self.is_bound(at);
-        if let Some(seed) = self.unreadable_seed(bound, proven.origin.current) {
+        if let Some(seed) = self.unreadable_seed(bound, proven.origin.current, false) {
             // The call may be a macro of the seed that could not be read.
             let file = self.model.file_path.display().to_string();
             let (line, col) = self.position(at);
@@ -671,7 +700,7 @@ impl Check<'_, '_> {
             + seed_hint(a.origin.seed || b.origin.seed);
         let current = columns.iter().all(|(_, p)| p.origin.current);
         let bound = self.is_bound(at);
-        if let Some(seed) = self.unreadable_seed(bound, current) {
+        if let Some(seed) = self.unreadable_seed(bound, current, true) {
             // The seed that could not be read may change the DuckDB session.
             let file = self.model.file_path.display().to_string();
             let (line, col) = self.position(at);
@@ -687,14 +716,22 @@ impl Check<'_, '_> {
     /// The seed that could not be read, when E069 or E070 would be an error
     /// at this place. Rocky cannot tell what that seed creates or whether it
     /// changes the DuckDB session, so the check fails closed with E073
-    /// (#2753, #2906). A warning stays a warning.
+    /// (#2753, #2906). A warning stays a warning. `session` is true for
+    /// E070, which only a seed file can change: a DuckDB adapter's database
+    /// file that could not be opened (#2751) may hold a macro, but it does
+    /// not change the session.
     fn unreadable_seed(
         &self,
         bound: bool,
         current: bool,
+        session: bool,
     ) -> Option<&crate::function_check::UnreadableSeed> {
         if bound && current && self.seeds.session_change.is_none() {
-            self.seeds.unreadable.first()
+            if session {
+                self.seeds.unreadable_session()
+            } else {
+                self.seeds.unreadable_names()
+            }
         } else {
             None
         }

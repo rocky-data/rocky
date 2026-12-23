@@ -3,7 +3,76 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 from pydantic import BaseModel, conint
+
+
+class PrincipalIdSource21(StrEnum):
+    """
+    The global `--principal-id` flag.
+    """
+
+    flag = "flag"
+
+
+class PrincipalIdSource22(StrEnum):
+    """
+    The `ROCKY_PRINCIPAL_ID` environment variable.
+    """
+
+    env = "env"
+
+
+class PrincipalIdSource23(StrEnum):
+    """
+    Derived from the `rocky mcp --profile` the server runs under (`mcp-default`, `mcp-approver`, `mcp-worker`).
+    """
+
+    mcp_profile = "mcp_profile"
+
+
+class PrincipalIdSource24(StrEnum):
+    """
+    Nobody named the actor; the id is [`PRINCIPAL_ID_UNNAMED`].
+    """
+
+    default = "default"
+
+
+class PrincipalIdSource25(StrEnum):
+    """
+    `rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.
+    """
+
+    serve_token = "serve_token"
+
+
+class ApprovedBy(BaseModel):
+    """
+    The person an approval record names, in `rocky review --status` and the product commands.
+
+    It is shown, never enforced: no policy rule and no approval gate reads it (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).
+    """
+
+    id: str
+    """
+    The approver's id. `unnamed` when the approval was recorded and nobody named the approver.
+    """
+    source: (
+        PrincipalIdSource21
+        | PrincipalIdSource22
+        | PrincipalIdSource23
+        | PrincipalIdSource24
+        | PrincipalIdSource25
+    )
+    """
+    Where the id came from. `serve_token` means `rocky serve` checked a named token. `flag` and `env` are what the caller said. `default` means that nobody named the approver.
+    """
+    verified: bool | None = False
+    """
+    Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same record.
+    """
 
 
 class ProductApprovalOutput(BaseModel):
@@ -14,6 +83,10 @@ class ProductApprovalOutput(BaseModel):
     approved_at: str | None = None
     """
     RFC3339 approval instant.
+    """
+    approved_by: ApprovedBy | None = None
+    """
+    The person whose `rocky serve` named token approved. Absent when the record names none: the approval was made in a terminal, or by a release that did not record one.
     """
     approver: str
     """

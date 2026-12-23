@@ -28,10 +28,12 @@ pub async fn explain_model(
         }
     }
 
-    // Build context: upstream models and their schemas
+    // Build context: the upstream models the SQL reads and their schemas. A
+    // model listed in `depends_on` whose name the SQL reads as another table
+    // is left out (#2695).
     let mut upstream_desc = String::new();
-    if let Some(schema) = compile_result.semantic_graph.model_schema(model_name) {
-        for up_name in &schema.upstream {
+    {
+        for up_name in compile_result.semantic_graph.read_upstream(model_name) {
             upstream_desc.push_str(&format!("\nUpstream model '{up_name}':\n"));
             if let Some(cols) = compile_result.type_check.typed_models.get(up_name) {
                 for col in cols {

@@ -300,11 +300,12 @@ async fn merge_round_trip(mode: MergeMode, schema: &str) {
     let Some(a) = setup(schema, mode).await else {
         return;
     };
+    // `order` is a reserved word, so the merge must quote it (#3194).
     // No unique index up front: as on a table Rocky's first-run CTAS
     // created. `on_conflict` must build the one it needs.
     let unique = "";
     a.execute_statement(&format!(
-        "CREATE TABLE {schema}.tgt (id INTEGER, name TEXT, amount INTEGER{unique}); \
+        "CREATE TABLE {schema}.tgt (id INTEGER, name TEXT, \"order\" INTEGER{unique}); \
          INSERT INTO {schema}.tgt VALUES (1, 'a', 10), (2, 'b', 20)"
     ))
     .await
@@ -312,14 +313,16 @@ async fn merge_round_trip(mode: MergeMode, schema: &str) {
     let d = a.dialect();
     let tgt = d.format_table_ref("", schema, "tgt").unwrap();
     let keys: Vec<Arc<str>> = vec![Arc::from("id")];
-    let cols = ColumnSelection::Explicit(vec!["id".into(), "name".into(), "amount".into()]);
-    let src = "SELECT 2 AS id, 'B' AS name, 21 AS amount UNION ALL SELECT 3, 'c', 30";
+    let cols = ColumnSelection::Explicit(vec!["id".into(), "name".into(), "order".into()]);
+    let src = "SELECT 2 AS id, 'B' AS name, 21 AS \"order\" UNION ALL SELECT 3, 'c', 30";
     let sql = d.merge_into(&tgt, src, &keys, &cols).unwrap();
     a.execute_statement(&sql).await.unwrap();
     // Re-running is idempotent.
     a.execute_statement(&sql).await.unwrap();
     let r = a
-        .execute_query(&format!("SELECT id, name, amount FROM {tgt} ORDER BY id"))
+        .execute_query(&format!(
+            "SELECT id, name, \"order\" FROM {tgt} ORDER BY id"
+        ))
         .await
         .unwrap();
     let got: Vec<Vec<String>> = r

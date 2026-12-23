@@ -698,6 +698,11 @@
       },
       "AiSyncProposal": {
         "properties": {
+          "applied": {
+            "default": false,
+            "description": "Whether `--apply` wrote this proposal to the model file and advanced its upstream baseline. Always `false` without `--apply`.",
+            "type": "boolean"
+          },
           "diff": {
             "type": "string"
           },
@@ -1047,6 +1052,33 @@
           "artifact_path",
           "command",
           "version"
+        ],
+        "type": "object"
+      },
+      "ApprovedBy": {
+        "description": "The person an approval record names, in `rocky review --status` and the product commands.\n\nIt is shown, never enforced: no policy rule and no approval gate reads it (`docs/adr/ADR-IDENTITY-WRITES.md`, section 6).",
+        "properties": {
+          "id": {
+            "description": "The approver's id. `unnamed` when the approval was recorded and nobody named the approver.",
+            "type": "string"
+          },
+          "source": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalIdSource"
+              }
+            ],
+            "description": "Where the id came from. `serve_token` means `rocky serve` checked a named token. `flag` and `env` are what the caller said. `default` means that nobody named the approver."
+          },
+          "verified": {
+            "default": false,
+            "description": "Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same record.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "source"
         ],
         "type": "object"
       },
@@ -1581,12 +1613,19 @@
                 "type": "null"
               }
             ],
-            "description": "Where the id came from (`flag`, `env`, `mcp_profile`, `default`). `null` when the id is unrecorded."
+            "description": "Where the id came from (`flag`, `env`, `mcp_profile`, `default`, `serve_token`). `null` when the id is unrecorded."
           },
           "principal_id_verified": {
             "default": false,
-            "description": "Whether anything verified the id. Always `false` today: ids are self-asserted until signed approvals exist. Defaulted, so a consumer reading an older binary's output sees `false`.",
+            "description": "Whether there is proof of the id that a gate may rely on. Always `false` until signed approvals exist, for `serve_token` too: the server checked a token, but a process on its host can write the same row. Defaulted, so a consumer reading an older binary's output sees `false`.",
             "type": "boolean"
+          },
+          "principal_token_id": {
+            "description": "Which of the person's named tokens was used. Present only when the source is `serve_token`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "reason": {
             "description": "Human-readable explanation of how the effect was reached. A resolved `${VAR}` value prints as `${NAME}` (#1919).",
@@ -3236,7 +3275,7 @@
         "type": "object"
       },
       "BriefAutonomySection": {
-        "description": "Autonomy section — rules whose autonomy budget is currently exhausted (degraded to `require_review`) and policy freezes in force.\n\nThis is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, `no_data` when nothing is degraded or frozen.",
+        "description": "Autonomy section — rules whose autonomy budget is currently exhausted (degraded to `require_review`) and policy freezes in force.\n\nThis is a *current-state* projection over the whole decision ledger — each budget uses its own configured window, independent of the digest's `--since`. It fails closed: `unavailable` when the ledger or config can't be read, or when `[state]` is a remote backend, nothing is frozen, and either a `[policy]` rule has an `autonomy_budget` or a `[policy]` block exists with no durable freeze-marker tier read (Valkey, or an unreadable tier). The local ledger is only a mirror there: budget failures are not counted, freezes may be missing, and the note says which. `no_data` when nothing is degraded or frozen.",
         "properties": {
           "active_freezes": {
             "description": "Policy freezes currently in force.",
@@ -6847,7 +6886,7 @@
         "description": "How a pipeline's cron compares with its latest start.\n\nChecked in this order; the first that applies wins.",
         "oneOf": [
           {
-            "description": "The schedule is disabled or cannot be resolved, so the scheduler never starts the pipeline: neither its cron nor its `after` trigger will meet the deadline. `warning` says so.",
+            "description": "The schedule is disabled or cannot be resolved, or the pipeline is paused (`rocky state schedule pause`), so the scheduler does not start it: neither its cron nor its `after` trigger will meet the deadline. `warning` says which. A pause is reported here even when a slot is already overdue.",
             "enum": [
               "disabled"
             ],
@@ -11723,6 +11762,26 @@
         },
         "type": "object"
       },
+      "JobActor": {
+        "description": "The person a checked named token stands for (`rocky serve --token-file`).\n\nIt says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.",
+        "properties": {
+          "name": {
+            "description": "The person: the entry's `name` in the token file.",
+            "type": "string"
+          },
+          "token_id": {
+            "description": "Which of that person's tokens was used. Absent when the record does not say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "JobKind": {
         "description": "The kind of long-running operation a job wraps.",
         "oneOf": [
@@ -11814,6 +11873,13 @@
             "description": "`rocky ci-diff` — the structural model diff between a git ref and the `HEAD` commit, with the column lineage it moves. Uncommitted edits are not compared. Read-only: the job writes nothing itself, except its job record, which the server keeps in its state store (by default `models/.rocky-state.redb`, inside the project). It reads `data/seed.sql` from `HEAD`; a seed committed there runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`, so in a partial clone a missing object fails the job and nothing is fetched. It takes no mutation permit, so it never blocks a run. At most one runs at a time; a second submission is refused `409 mutation_in_progress`.",
             "enum": [
               "diff"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "`rocky lineage-diff` — the same comparison as `diff` (a git ref against the `HEAD` commit; uncommitted edits are not compared), with each changed column's downstream consumers and, for a removed column, `consumer_impact`. The result is a `LineageDiffOutput`, which names both refs (`base_ref`, `head_ref`) and the merge-base commit. It runs under the same rules as `diff`: read-only, the seed read from `HEAD`, the same git environment, and no mutation permit. It shares the diff's single-flight slot, so while a `diff` or a `lineage_diff` runs, a second one of either kind is refused `409 mutation_in_progress`.",
+            "enum": [
+              "lineage_diff"
             ],
             "type": "string"
           }
@@ -11994,6 +12060,28 @@
       "JobStatus": {
         "description": "Status of a `rocky serve` long-running job (`GET /api/v1/jobs/{id}`).\n\nThe presentation type over `rocky-core`'s `PersistedJob`: it carries the same lifecycle facts with typed [`JobKind`]/[`JobState`] enums for embedder ergonomics, and — once the job is terminal — the canonical `RunOutput` / `PlanOutput` / `ApplyOutput` the underlying subprocess emitted, embedded **verbatim** in [`result`](Self::result). An embedder switches on [`kind`](Self::kind) to know which schema `result` conforms to (the same `run` / `plan` / `apply` schemas the CLI exports).",
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run."
+          },
+          "cancelled_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first person whose named token stopped the job. Present as soon as the stop is delivered. A job that finished first keeps it and is still `succeeded`."
+          },
           "error": {
             "description": "Failure detail when [`state`](Self::state) is [`JobState::Failed`], what stopped the job when it is [`JobState::Cancelled`], else `null`.",
             "type": [
@@ -12008,6 +12096,10 @@
               "null"
             ]
           },
+          "from_scheduler": {
+            "description": "`true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.",
+            "type": "boolean"
+          },
           "job_id": {
             "description": "Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).",
             "type": "string"
@@ -12019,13 +12111,6 @@
               }
             ],
             "description": "Which operation the job wraps."
-          },
-          "principal": {
-            "description": "The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "result": {
             "description": "The canonical output of the underlying `rocky <kind>` command, embedded verbatim once the job is terminal (`null` while queued/running). Its shape is the `run` / `plan` / `apply` schema selected by [`kind`](Self::kind)."
@@ -13694,6 +13779,11 @@
       "MetaOutput": {
         "description": "Feature-detection payload for `GET /api/v1/meta`.\n\nFingerprints the running engine + bound config so an embedder can pin against a build without version-sniffing. Every field is computed at request time — none are baked literals — so `state_schema_version`, `schemas_hash`, and `config_hash` track the live engine and the on-disk config even across a long-running sidecar.",
         "properties": {
+          "can_approve": {
+            "default": false,
+            "description": "Whether this request could approve a plan or a product: its token is a person's named token (class `human`) with scope `full`. The UI reads it to enable or disable its approve controls.",
+            "type": "boolean"
+          },
           "capabilities": {
             "description": "Feature/capability tokens the build advertises.",
             "items": {
@@ -13738,7 +13828,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the server's bearer token may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret."
+            "description": "What the bearer token on this request may do: `full` reaches every route, `read_only` only safe methods. `null` when no token is configured (a loopback server without `--ui`, which asks no request for one). The UI reads it to enable or disable its write controls. Never the secret."
           }
         },
         "required": [
@@ -14075,7 +14165,7 @@
         "type": "object"
       },
       "ModelDecision": {
-        "description": "The per-model build decision the engine made this run — what the skip-gate and content-addressed reuse machinery actually decided.\n\nReporting-only: this never changes build behavior, it surfaces a decision that today only reaches the run log. Populated on [`RunOutput::model_decisions`] only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; a default run (both off) emits an empty list and the field is omitted.",
+        "description": "The per-model build decision the engine made this run — what the skip-gate and content-addressed reuse machinery actually decided.\n\nReporting-only: this never changes build behavior, it surfaces a decision that otherwise only reaches the run log. See [`RunOutput::model_decisions`] for when one is recorded.",
         "oneOf": [
           {
             "description": "The model was (re-)materialized this run — its SQL ran (or its content-addressed write executed).",
@@ -16717,6 +16807,15 @@
             "minimum": 0.0,
             "type": "integer"
           },
+          "used": {
+            "description": "Verify-after failures this rule has burned inside `window`, counted by the evaluator's own counter. The budget is exhausted when `used` reaches `failures`. Absent when `window` does not parse (the evaluator never trips such a budget), and absent when the ledger source is `local_mirror`: a mirror of a remote ledger can be missing or stale, so any count from it could be too low.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "window": {
             "type": "string"
           }
@@ -18553,7 +18652,7 @@
         "type": "object"
       },
       "PrincipalIdSource": {
-        "description": "Where a [`PrincipalId`] came from.\n\nP1 knows four sources, and every one is self-asserted. RV4-P2 adds signed sources (a local key, CI OIDC). C2 adds `serve_token` for the HTTP API. A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.",
+        "description": "Where a [`PrincipalId`] came from.\n\n`flag`, `env`, `mcp_profile` and `default` are self-asserted. `serve_token` is what `rocky serve` read from a checked named token; a process on the server's host can write the same row, so no gate may read it (`docs/adr/ADR-IDENTITY-WRITES.md`). RV4-P2 adds signed sources (a local key, CI OIDC). A new variant is a change in meaning for an older binary, so the phase that adds one bumps the state schema.",
         "oneOf": [
           {
             "description": "The global `--principal-id` flag.",
@@ -18582,6 +18681,13 @@
               "default"
             ],
             "type": "string"
+          },
+          {
+            "description": "`rocky serve --token-file` checked a named token and handed its holder's name to the job. No flag and no environment variable gives this source.",
+            "enum": [
+              "serve_token"
+            ],
+            "type": "string"
           }
         ]
       },
@@ -18594,6 +18700,17 @@
               "string",
               "null"
             ]
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovedBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose `rocky serve` named token approved. Absent when the record names none: the approval was made in a terminal, or by a release that did not record one."
           },
           "approver": {
             "description": "Best-effort approver identity.",
@@ -18625,6 +18742,17 @@
           "approved_at": {
             "description": "RFC3339 approval instant.",
             "type": "string"
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovedBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose `rocky serve` named token approved. Absent when the record names none: the approval was made in a terminal, or by a release that did not record one."
           },
           "approver": {
             "description": "Best-effort approver identity recorded on the approval.",
@@ -22853,6 +22981,17 @@
       "ReviewStatusOutput": {
         "description": "JSON output for `rocky review <plan-id> --status` — the marker oracle.\n\nA read-only projection of the plan's review state: whether a well-formed sign-off marker naming the plan exists, who approved it and when, and the plan's product binding when it carries one. The fulfillment runner polls this instead of probing the marker path (the marker file itself stays an engine-internal artifact).",
         "properties": {
+          "approved_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovedBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person the approval row names. Read only from the row that the marker points to, in the local state store. Absent when the plan is not approved, and when the approver is unknown: the marker points to no row (an approval from an older release), or that row cannot be read here."
+          },
           "approver": {
             "anyOf": [
               {
@@ -23675,6 +23814,17 @@
       "RunHistoryRecord": {
         "description": "One run from the state store, mirroring `rocky_core::state::RunRecord` with serializable field types (no enums or non-JSON-friendly Rust types).\n\nThe governance audit fields (`triggering_identity`, `session_source`, `git_commit`, `git_branch`, `idempotency_key`, `target_catalog`, `hostname`, `rocky_version`) are only populated in the `rocky history --audit` shape; the default shape continues to emit just the existing 7 fields. The `#[serde(skip_serializing_if = \"…\")]` attributes keep the default payload byte-identical to schema v5 unless `--audit` flips the fields on.",
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose named token started this run through `rocky serve --token-file`. Absent for any other run."
+          },
           "duration_ms": {
             "description": "Duration in milliseconds (`finished_at - started_at`).",
             "format": "uint64",
@@ -23708,6 +23858,13 @@
               "string",
               "null"
             ]
+          },
+          "model_decisions": {
+            "description": "The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.",
+            "items": {
+              "$ref": "#/components/schemas/RunModelDecisionRecord"
+            },
+            "type": "array"
           },
           "models": {
             "description": "Per-model execution details for this run.",
@@ -23854,6 +24011,36 @@
             "type": "string"
           }
         ]
+      },
+      "RunModelDecisionRecord": {
+        "description": "One persisted skip, build or reuse decision in `rocky history`.\n\nThe values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.",
+        "properties": {
+          "decision": {
+            "description": "`build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.",
+            "type": "string"
+          },
+          "model_name": {
+            "description": "The model's name.",
+            "type": "string"
+          },
+          "reason_code": {
+            "description": "Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.",
+            "type": "string"
+          },
+          "reused_from_run_id": {
+            "description": "The prior run a `reused` model points to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision",
+          "model_name",
+          "reason_code"
+        ],
+        "type": "object"
       },
       "RunModelRecord": {
         "description": "Per-model execution record embedded in [`RunHistoryRecord`].",
@@ -24023,7 +24210,7 @@
             ]
           },
           "model_decisions": {
-            "description": "Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Populated only when the `--skip-unchanged` gate is active or `[reuse]` is enabled; empty (and omitted) for a default run, which stays byte-identical.",
+            "description": "Per-model build/skip/reuse decision + reason, surfaced for transformation runs so orchestrators can explain *why* each model ran, was skipped, or was reused. Recorded by the `--skip-unchanged` gate, by `[reuse]` and by the column-level skip (`[reuse] column_level`, on by default). Omitted when empty.",
             "items": {
               "$ref": "#/components/schemas/ModelDecisionOutput"
             },
@@ -24667,16 +24854,28 @@
             "description": "The latest time this pipeline can start and still meet every product deadline it feeds, directly or through pipelines that run `after` it. Present on each pipeline that has a `delivery`; on each transformation pipeline whose models cannot all be read, whenever any product declares `deliver_by` (then `unknown`, reason `models_unreadable`, with a `warning`: neither config nor run history can show that it builds no deadlined output model); and on every pipeline any of those runs `after`, directly or through others. Absent otherwise. A deadline only derives this value: it never adds an `after` edge and never moves a cron."
           },
           "next_fire_at": {
-            "description": "When the cron is next expected to fire.\n\n**A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.",
+            "description": "When the cron is next expected to fire.\n\n**A timestamp in the past means overdue.** The projection is anchored on the stored cursor, not on the clock, so a stalled timer reports the slot it missed rather than a healthy-looking future one. Null for `after`/`freshness` schedules, which have no projectable instant.\n\nA paused pipeline (`paused`) does not fire at this instant. The value is the occurrence that becomes due when it is resumed, subject to `catchup`.",
             "format": "date-time",
             "type": [
               "string",
               "null"
             ]
           },
+          "paused": {
+            "description": "True when the pipeline is paused at runtime by `rocky state schedule pause`. A paused pipeline does not fire until `rocky state schedule resume`, whatever its triggers say. False when no state store exists yet: no pause was ever recorded.",
+            "type": "boolean"
+          },
           "pipeline": {
             "description": "The pipeline name.",
             "type": "string"
+          },
+          "planned_fires": {
+            "description": "The cron slots in the next 24 hours after `now`, oldest first.\n\nA slot is a time the cron expression matches. Slots missed between two ticks follow the pipeline's `catchup` setting: `latest` runs one of them and `skip` runs none. Computed by the engine from the same anchor and catch-up rules as `next_fire_at`. A slot that is already due is not listed. Empty (and left out) for `after`/`freshness` schedules, a disabled schedule, and a cron with no fire anchor yet, and for a paused pipeline (it does not fire until resumed). At most 1440 entries, so a cron with a seconds field can list fewer than 24 hours.",
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "type": "array"
           },
           "throttle": {
             "anyOf": [
@@ -24695,6 +24894,7 @@
           "catchup",
           "consecutive_failures",
           "enabled",
+          "paused",
           "pipeline"
         ],
         "type": "object"
@@ -24781,7 +24981,13 @@
             "type": "integer"
           },
           "overdue": {
-            "description": "How many have a `next_fire_at` in the past (overdue).",
+            "description": "How many have a `next_fire_at` in the past (overdue). A paused pipeline is not counted: it is held, not late.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "paused": {
+            "description": "How many are paused at runtime (`paused`).",
             "format": "uint",
             "minimum": 0.0,
             "type": "integer"
@@ -24804,6 +25010,7 @@
           "enabled",
           "in_flight",
           "overdue",
+          "paused",
           "scheduled",
           "throttled"
         ],
@@ -25313,7 +25520,7 @@
         "description": "The running server's posture, served by `GET /api/v1/settings`.\n\n**An allowlist, not a config dump.** Every field below is projected individually, by hand, in `crate::api::settings_output` — from a [`rocky_server::state::SettingsSnapshot`] of primitives plus two fieldless enum labels taken out of the config file, after which the config is dropped. No `RockyConfig` is serialised or `Debug`-printed anywhere on that path: `AdapterConfig`'s `Debug` prints its `.extra` map, which is unbounded caller-supplied TOML, so a config that merely *passed through* this type would be a disclosure surface.\n\nNo secret appears — not the Bearer token, not `ROCKY_WEBHOOK_SECRET`. The token is reported as its name and scope; the webhook secret as whether it is usable.\n\nTo be exact about what enforces that: the **projection function** does, not the type. Rust would happily let a future field carry a secret. What makes it hold is that the projection names every field explicitly, and three tests stand behind it — `settings_reports_exactly_the_allowlisted_fields` fails when a field is *added*, `settings_never_discloses_a_configured_secret` greps this document for three real configured secrets, and `no_safe_route_discloses_a_configured_secret` greps every safe route for the same three.\n\n**API-only, deliberately.** There is no `rocky settings` verb, because this document describes *a server that is running* and a one-shot CLI invocation would have to invent one. [`ScheduleStatusOutput`] is the established precedent for a route with no CLI oracle.\n\n**Freshness.** Everything except `state_backend` and `concurrency_control` is fixed when the process starts and cannot change while it runs.\n\nThose two come from `rocky.toml`, and are read **once, on the first request to this route**, then fixed for the life of the process. Deliberately not at startup: on a plain `rocky serve` nothing on the path to binding the listener reads a file, and an eager read would put one there — letting a `rocky.toml` that is a FIFO or sits on a stalled mount stop the server binding at all. (`--scheduler` without an explicit `--poll-interval` already reads the config before binding; that path is unchanged.)\n\nThat read is bounded by one permit and a deadline, so a stuck file cannot starve the server either: a caller that finds it busy gets `503 engine_busy`, and one whose read blows the deadline gets `504 settings_config_timeout`. Every other field is unaffected.\n\nSo they are a snapshot, not a live view, and the scheduler re-reads that same file every tick — a config edited after the first request to this route is not reflected here, while the scheduler acts on the new one.",
         "properties": {
           "allowed_hosts": {
-            "description": "Extra `Host` header values the `Host`/`Origin` guard accepts.\n\nThis is what is **enforced**, not what was typed: the guard runs on a loopback bind and on a `--ui` bind, so this is `[]` on a non-loopback bind without `--ui`, whatever `--allowed-host` said. Reporting the raw flag list would claim a guard that is not running.",
+            "description": "Extra `Host` header values the `Host`/`Origin` guard accepts.\n\nThis is what is **enforced**, not what was typed: the guard runs on a loopback bind, on a `--ui` bind and with `--tls-terminated`, so this is `[]` on a non-loopback bind with neither flag, whatever `--allowed-host` said. Reporting the raw flag list would claim a guard that is not running.",
             "items": {
               "type": "string"
             },
@@ -27961,7 +28168,7 @@
         "description": "The configured Bearer token, described without disclosing it.",
         "properties": {
           "name": {
-            "description": "Always `default`. `rocky serve` holds exactly one token; the name exists so a future multi-token server does not have to change this shape.",
+            "description": "`default` for the one shared token. With `--token-file`, the name of the person whose token sent this request.",
             "type": "string"
           },
           "scope": {
@@ -29000,6 +29207,10 @@
       },
       "WatermarkEntry": {
         "properties": {
+          "append_unconfirmed": {
+            "description": "An earlier copy applied, or may have applied, rows past `last_value` without storing a new watermark. The next incremental run refuses the table. Omitted when false.",
+            "type": "boolean"
+          },
           "last_value": {
             "format": "date-time",
             "type": "string"
@@ -30380,7 +30591,7 @@
             }
           },
           {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "description": "HMAC-SHA256 (hex) of the raw body, keyed on `ROCKY_WEBHOOK_SECRET`. Required when the server has that secret.",
             "in": "header",
             "name": "X-Rocky-Signature",
             "required": false,
@@ -30389,7 +30600,7 @@
             }
           },
           {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "description": "The sender's delivery id. A repeat of the same id within 24 hours queues nothing. Without it, the body hash is the id while the demand is pending.",
             "in": "header",
             "name": "X-Rocky-Delivery",
             "required": false,
@@ -30485,17 +30696,6 @@
       "post": {
         "description": "Submit a mutating `apply` job. Takes the single-mutating-job permit; a second run/apply while one is held returns 409. `plan_id` must be 64 lowercase hex characters (400 `invalid_plan_id`). The server reads the plan before it takes the permit. An archive plan is refused (409 `archive_apply_terminal_only`): it deletes rows and vacuums with no retention window, so it is applied in a terminal. A promote plan is refused unless the config sets `[branch.approval] required = true` (409 `branch_approval_not_required`) and the plan was built behind that gate (409 `promote_plan_not_approved`).",
         "operationId": "submitApplyJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30555,19 +30755,8 @@
     },
     "/api/v1/jobs/approve": {
       "post": {
-        "description": "Approve a plan: runs `rocky review <plan_id> --approve` as a job. Takes the single-mutating-job permit (409 while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `plan_id` must be 64 lowercase hex characters (400 `invalid_plan_id`). The marker records approver source `http_api` and the server's git identity; with no git identity the job fails with `approver_identity_unresolved`.",
+        "description": "Approve a plan: runs `rocky review <plan_id> --approve` as a job. Takes the single-mutating-job permit (409 while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `plan_id` must be 64 lowercase hex characters (400 `invalid_plan_id`). Only a person's named token may approve: 403 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` for an `agent` token. The marker records approver source `http_api` and the server's git identity; with no git identity the job fails with `approver_identity_unresolved`.",
         "operationId": "submitApproveJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30608,6 +30797,16 @@
             },
             "description": "The request body or a header could not be parsed."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request does not carry a person's named token (`approval_needs_named_token`, `agent_token_cannot_approve`)."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -30629,17 +30828,6 @@
       "post": {
         "description": "Submit a non-mutating `ci` job: `rocky ci`, compile plus test with no warehouse credentials. Does not take the mutating permit. The body is ignored.",
         "operationId": "submitCiJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30691,17 +30879,6 @@
       "post": {
         "description": "Submit a `compact` job: `rocky compact <table>` or `rocky compact --catalog <name>`. Writes a compaction plan and runs no statement. It writes only the plan file and takes no lock; a `catalog` on a replication pipeline asks the source adapter to discover tables. The result is the `compact` output: `plan_id` (absent when the plan could not be saved), the statements, and for a catalog the `tables` and `totals`. Applying the plan is a separate `apply` job with that `plan_id`, which runs `OPTIMIZE` and `VACUUM` on Databricks. Give exactly one of `table` (`catalog.schema.table`, each part letters, digits or `_`) or `catalog` (one such name); both are validated before the job starts. The command's `--dry-run` is not offered: it still writes an applicable plan.",
         "operationId": "submitCompactJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30753,17 +30930,6 @@
       "post": {
         "description": "Submit a `diff` job: `rocky ci-diff`, the structural model diff between a git ref and `HEAD`, with the column lineage it moves. The result is the `ci-diff` output. It is read-only: the job writes nothing itself, except its job record, which the server keeps in its state store (by default `models/.rocky-state.redb`, inside the project). It reads `data/seed.sql` from `HEAD`, never from the working tree; a seed committed there runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`, so in a partial clone a missing object fails the job with a message that names the partial clone, and nothing is fetched. It takes no mutation permit, so it never blocks a run. At most one diff runs at a time: a second submission answers `409 mutation_in_progress` with the running job's id. Body fields, both optional: `base` (a git ref, default `main`, validated before the job starts) and `semantic` (also run the breaking-change classifier). Any other field is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
         "operationId": "submitDiffJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30812,7 +30978,7 @@
                 }
               }
             },
-            "description": "Another diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
           }
         },
         "summary": "Submit a model diff job",
@@ -30825,17 +30991,6 @@
       "post": {
         "description": "Submit a mutating `freeze` job: `rocky policy freeze`, the kill switch. Records a freeze decision in the policy ledger. Takes the mutating permit: a freeze opens the local state store, which a run holds, so it is refused (409 `mutation_in_progress`) while a run, apply or approve is in progress. Retry once it finishes, or cancel that job. The optional `principal` (`agent` or `human`; both when absent), `scope` (a selector; every model when absent) and `reason` fields are validated before the job starts.",
         "operationId": "submitFreezeJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30893,21 +31048,71 @@
         ]
       }
     },
+    "/api/v1/jobs/lineage_diff": {
+      "post": {
+        "description": "Submit a `lineage_diff` job: `rocky lineage-diff`, the same model diff as `diff` with each changed column's downstream consumers on `HEAD` and, for a removed column, `consumer_impact` (what happened to each model that read it). The result is the `lineage-diff` output, which names both refs (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It runs under the rules of `diff`: read-only, `data/seed.sql` read from `HEAD`, the same git environment, no mutation permit. It shares the diff's single-flight slot: while a `diff` or a `lineage_diff` runs, a second submission of either answers `409 mutation_in_progress` with the running job's id. Body field, optional: `base` (a git ref, default `main`, validated before the job starts). Any other field, `semantic` included, is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
+        "operationId": "submitLineageDiffJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobRequest"
+              }
+            }
+          },
+          "description": "Optional job parameters. An empty body runs the verb with its defaults.",
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "job_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "job_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Job accepted. Poll `GET /api/v1/jobs/{id}` for status."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request body or a header could not be parsed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Another diff or lineage diff job is already running (`mutation_in_progress`). Its id is carried in `running_job_id`."
+          }
+        },
+        "summary": "Submit a lineage diff job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
     "/api/v1/jobs/plan": {
       "post": {
         "description": "Submit a non-mutating `plan` job. Does not take the mutating permit, so it is never blocked by a running run/apply.",
         "operationId": "submitPlanJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30959,17 +31164,6 @@
       "post": {
         "description": "Submit a mutating `preview` job: `rocky preview create`. Registers a branch in the state store (the job fails if the name is taken) and copies the unchanged models from their production schema into the warehouse schema `branch__<name>`, using the warehouse credentials in `rocky.toml`. It reads production tables and writes only the branch schema; it does not re-run the changed models (`run_status` is `planned`). Takes the mutating permit (409 `mutation_in_progress` while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). The optional `name` (1 to 64 letters, digits or underscores; derived from the git branch when absent) and `base` (a git ref, default `main`) are validated before the job starts.",
         "operationId": "submitPreviewJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31029,19 +31223,8 @@
     },
     "/api/v1/jobs/product_approve": {
       "post": {
-        "description": "Submit a mutating `product_approve` job: `rocky product approve <name> --expect-digest <digest>`. Approves the product's working spec, but only if its digest is exactly `expect_spec_digest` (required; 400 without it). If the spec on disk has changed, the job fails with `approval-digest-mismatch` and writes nothing. When it matches, it writes an immutable snapshot file and records the approval, the loop state and a journal row in one state-store transaction. The record names the server's git identity with the channel, `<email> (http_api)`; with no usable git identity the job fails with `approver_identity_unresolved` and writes nothing. It refuses a new spec revision while fulfillment work is in flight. Takes the mutating permit (409 `mutation_in_progress` while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `name` is required: a bare product name (an ASCII letter or `_`, then letters, digits or `_`), validated before the job starts.",
+        "description": "Submit a mutating `product_approve` job: `rocky product approve <name> --expect-digest <digest>`. Approves the product's working spec, but only if its digest is exactly `expect_spec_digest` (required; 400 without it). If the spec on disk has changed, the job fails with `approval-digest-mismatch` and writes nothing. Only a person's named token may approve: 403 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` for an `agent` token. When it matches, it writes an immutable snapshot file and records the approval, the loop state and a journal row in one state-store transaction. The record names the server's git identity with the channel, `<email> (http_api)`; with no usable git identity the job fails with `approver_identity_unresolved` and writes nothing. It refuses a new spec revision while fulfillment work is in flight. Takes the mutating permit (409 `mutation_in_progress` while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `name` is required: a bare product name (an ASCII letter or `_`, then letters, digits or `_`), validated before the job starts.",
         "operationId": "submitProductApproveJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31082,6 +31265,16 @@
             },
             "description": "The request body or a header could not be parsed."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request does not carry a person's named token (`approval_needs_named_token`, `agent_token_cannot_approve`)."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -31103,17 +31296,6 @@
       "post": {
         "description": "Submit a `promote` job: `rocky plan promote <name>`. Runs the branch's approval and breaking-change gates and writes a promote plan; the result lists each production table the plan would replace. It replaces nothing and takes no permit. Applying the plan is a separate `apply` job with the returned `plan_id`. Refused with 409 `branch_approval_not_required` unless the config sets `[branch.approval] required = true`. `name` (the branch; 1 to 64 letters, digits, `_`, `.` or `-`) is required; `base` (a git ref, default `main`) and `pipeline` are optional. All are validated before the job starts.",
         "operationId": "submitPromoteJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31175,17 +31357,6 @@
       "post": {
         "description": "Submit a mutating `run` job. Takes the single-mutating-job permit; a second run/apply while one is held returns 409.",
         "operationId": "submitRunJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31247,17 +31418,6 @@
       "post": {
         "description": "Submit a non-mutating `test` job: `rocky test` in local DuckDB. Does not take the mutating permit. The optional `model` field limits the run to one model.",
         "operationId": "submitTestJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31309,17 +31469,6 @@
       "post": {
         "description": "Submit a mutating `unfreeze` job: `rocky policy unfreeze`. Lifts a freeze; `principal` and `scope` must match the freeze being lifted. A freeze marker with an unreadable body is lifted only with no `principal` and `scope` `any`. Takes the mutating permit.",
         "operationId": "submitUnfreezeJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -32069,7 +32218,7 @@
     },
     "/api/v1/policy": {
       "get": {
-        "description": "The `[policy]` rules in file order with their positional ids (the `matched_rule` that `policy check` reports), the default agent effect, and the freezes in force that this read could see, from the decision ledger and the durable freeze markers. Read `freeze_sources` before treating the list as exhaustive: `not_consulted` means no `[policy]` block, so nothing is enforced; `local_mirror` means a remote `[state]` backend whose authoritative ledger this read-only route does not download, so another pod's freeze can be missing while an apply still denies. A missing `rocky.toml` is the default posture. A source that exists but cannot be read is a `500`, never an empty list. The same bytes as `rocky policy show --output json`.",
+        "description": "The `[policy]` rules in file order with their positional ids (the `matched_rule` that `policy check` reports), the default agent effect, and the freezes in force that this read could see, from the decision ledger and the durable freeze markers. Read `freeze_sources` before treating the list as exhaustive: `not_consulted` means no `[policy]` block, so nothing is enforced; `local_mirror` means a remote `[state]` backend whose authoritative ledger this read-only route does not download, so another pod's freeze can be missing while an apply still denies, and a rule's `autonomy_budget.used` is left out. A missing `rocky.toml` is the default posture. A source that exists but cannot be read is a `500`, never an empty list. The same bytes as `rocky policy show --output json`.",
         "operationId": "getPolicy",
         "responses": {
           "200": {
@@ -32910,7 +33059,7 @@
     },
     "/api/v1/schedule": {
       "get": {
-        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
+        "description": "A read-only scheduler snapshot: what is scheduled, each pipeline's cursors, throttle and in-flight claims, the projected next fire, the cron slots planned for the next 24 hours (slots missed between ticks follow `catchup`), and the tick-lock state. Reports stored state rather than evaluating demand, so it is side-effect free. A `next_fire_at` in the past means overdue, and a `tick_lock.state` of `free` is the normal state between ticks.",
         "operationId": "getScheduleStatus",
         "responses": {
           "200": {

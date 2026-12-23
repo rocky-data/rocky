@@ -170,6 +170,7 @@ pub async fn run_tick(
             // replication run's check gate — there is no gate to report here.
             check_gate_failed: false,
             statement_may_still_run: false,
+            append_refused: false,
             // `rocky tick` holds no remote-state session of its own, and this
             // sentinel is the reconciler's tally rather than one run's record.
             // `Lost` is the honest value: no record was written for THIS error,

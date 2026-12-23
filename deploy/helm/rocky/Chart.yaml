@@ -10,7 +10,7 @@ type: application
 # (`gh release list --repo rocky-data/rocky`). `rocky serve --ui` and
 # `--allowed-host` arrived in 1.74.0 (rocky #1687). Every default in this
 # chart is therefore installable today, the page included.
-version: 0.1.2
+version: 0.1.4
 appVersion: "1.76.0"
 
 home: https://rocky-data.github.io

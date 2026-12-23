@@ -8,6 +8,23 @@ from enum import StrEnum
 from pydantic import AwareDatetime, BaseModel, conint
 
 
+class JobActor(BaseModel):
+    """
+    The person a checked named token stands for (`rocky serve --token-file`).
+
+    It says that a holder of that token sent the request to this server. A process on the server's host could write the same name, so treat it as a record, not as a proof.
+    """
+
+    name: str
+    """
+    The person: the entry's `name` in the token file.
+    """
+    token_id: str | None = None
+    """
+    Which of that person's tokens was used. Absent when the record does not say.
+    """
+
+
 class RecipeIdentityView(BaseModel):
     """
     The recipe-identity triple surfaced on a model record — the answer to "what exact program, over what inputs, in what environment produced this?".
@@ -34,6 +51,31 @@ class RecipeIdentityView(BaseModel):
     recipe_hash: str | None = None
     """
     The program **identity** key: blake3 (hex) of the canonical `ModelIr` JSON. Stable across environments and engine versions for the same program text. The value `rocky history --recipe <hash>` filters on.
+    """
+
+
+class RunModelDecisionRecord(BaseModel):
+    """
+    One persisted skip, build or reuse decision in `rocky history`.
+
+    The values are strings, not enums: a newer engine can add a code without breaking a consumer generated from this schema.
+    """
+
+    decision: str
+    """
+    `build`, `skip` or `reused`. The decision, not proof the model was built: `models` carries the outcomes.
+    """
+    model_name: str
+    """
+    The model's name.
+    """
+    reason_code: str
+    """
+    Stable token naming why: `skipped_unchanged`, `consumed_columns_unchanged`, `reused_prior_bytes`, `not_eligible`, `upstreams_not_enumerable`, `no_state_store`, `no_prior_build`, `last_build_not_success`, `no_logic_key`, `logic_changed`, `upstream_changed`, `target_not_found`, `no_reusable_run`, `content_addressed` or `time_interval`.
+    """
+    reused_from_run_id: str | None = None
+    """
+    The prior run a `reused` model points to.
     """
 
 
@@ -163,6 +205,10 @@ class RunHistoryRecord(BaseModel):
     The governance audit fields (`triggering_identity`, `session_source`, `git_commit`, `git_branch`, `idempotency_key`, `target_catalog`, `hostname`, `rocky_version`) are only populated in the `rocky history --audit` shape; the default shape continues to emit just the existing 7 fields. The `#[serde(skip_serializing_if = "…")]` attributes keep the default payload byte-identical to schema v5 unless `--audit` flips the fields on.
     """
 
+    actor: JobActor | None = None
+    """
+    The person whose named token started this run through `rocky serve --token-file`. Absent for any other run.
+    """
     duration_ms: conint(ge=0)
     """
     Duration in milliseconds (`finished_at - started_at`).
@@ -182,6 +228,10 @@ class RunHistoryRecord(BaseModel):
     idempotency_key: str | None = None
     """
     The `--idempotency-key` value supplied to `rocky run`, if any.
+    """
+    model_decisions: list[RunModelDecisionRecord] | None = None
+    """
+    The skip, build and reuse decisions this run recorded. Omitted when it recorded none. An absent list does not say which options were on, and never means that nothing was skipped. Not audit-gated.
     """
     models: list[RunModelRecord]
     """

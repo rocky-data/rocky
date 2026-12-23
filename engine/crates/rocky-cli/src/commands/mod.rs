@@ -102,6 +102,8 @@ pub mod scheduler;
 mod seed;
 pub(crate) mod serve;
 pub(crate) mod shadow_lifecycle;
+#[cfg(test)]
+pub(crate) mod shadowed_table_fixture;
 mod shell;
 mod skip_gate;
 mod snapshot;
@@ -110,10 +112,13 @@ mod state;
 mod test;
 mod test_adapter;
 mod tick;
+mod token;
 mod trace;
 mod validate;
 mod validate_migration;
 mod warehouse_read;
+#[cfg(test)]
+pub(crate) mod warehouse_reading_fixture;
 mod watch;
 
 pub use adapter::{
@@ -158,9 +163,10 @@ pub use ci_diff::{
 pub(crate) use ci_diff::{GIT_OPTIONAL_LOCKS_ENV, GIT_OPTIONAL_LOCKS_VALUE};
 pub use compact::{run_compact, run_compact_apply, run_compact_catalog, run_measure_dedup};
 pub use compare::compare;
+pub(crate) use compile::checked_target_dialects_at;
 pub use compile::{
-    ModelScope, apply_model_target_gates, compile_output, run_compile, run_compile_dbt_attach,
-    run_compile_with_options,
+    ModelScope, apply_model_target_gates, compile_output, compile_output_scoped, run_compile,
+    run_compile_dbt_attach, run_compile_with_options,
 };
 pub use completions::run_completions;
 pub use compliance::{
@@ -250,7 +256,7 @@ pub use preview::{
     PreviewDiffAlgorithmSelector, run_preview_cost, run_preview_create, run_preview_diff,
 };
 #[cfg(test)]
-pub(crate) use preview_rows::PREPARE_HOLD_FOR_TEST;
+pub(crate) use preview_rows::{PREPARE_HOLD_FOR_TEST, QUERY_HOLD_FOR_TEST};
 pub use preview_rows::{PreviewFailure, compute_preview_rows, run_preview_rows};
 pub use product::{
     run_product_approve, run_product_clear_breach, run_product_compile, run_product_journal,
@@ -271,8 +277,9 @@ pub(crate) use retention_status::{
 };
 pub use review::{
     ApprovalContext, compute_review, compute_review_queue, compute_review_status,
-    compute_review_with_disclosure, compute_review_with_state_path, plan_is_reviewable, run_review,
-    run_review_queue, run_review_status,
+    compute_review_status_with_approver, compute_review_with_disclosure,
+    compute_review_with_state_path, plan_is_reviewable, run_review, run_review_queue,
+    run_review_status,
 };
 pub use schedule_spool::{ScheduleSpoolError, compute_schedule_spool, state_schedule_spool};
 pub use schedule_status::{ScheduleStatusError, schedule_status_output};
@@ -309,6 +316,7 @@ pub use test::run_declarative_tests;
 pub use test::{dialect_warning, run_test, run_test_with_selection, test_output};
 pub use test_adapter::{run_test_adapter, run_test_adapter_builtin};
 pub use tick::run_tick;
+pub use token::{NewToken, run_token_new};
 pub use trace::{compute_trace, run_trace};
 pub use validate::validate;
 pub use validate_migration::run_validate_migration;

@@ -85,11 +85,7 @@ pub async fn state_reconcile_watermark(
                 "target '{key}' is not a catalog.schema.table name"
             );
             anyhow::ensure!(
-                !components[0].is_empty()
-                    || config
-                        .adapters
-                        .get(&pipeline.target.adapter)
-                        .is_some_and(|adapter| adapter.adapter_type == "duckdb"),
+                !components[0].is_empty() || has_catalogless_targets(&adapter.adapter_type),
                 "target '{key}' has no pinned catalog; repair requires a physical catalog"
             );
             let target = TableRef {
@@ -176,6 +172,17 @@ pub async fn state_reconcile_watermark(
         }
     }
     Ok(())
+}
+
+/// Adapters whose targets may name no catalog: DuckDB, ClickHouse (which
+/// refuses one), PostgreSQL, Redshift and SQL Server (the connected database).
+/// There the schema and table, with the endpoint the plan recorded, name one
+/// physical table (#2939).
+fn has_catalogless_targets(adapter_type: &str) -> bool {
+    matches!(
+        adapter_type,
+        "duckdb" | "clickhouse" | "postgres" | "redshift" | "sqlserver"
+    )
 }
 
 /// Resolve against the same discovered connector and rendered target names
@@ -291,6 +298,7 @@ pub fn state_show(state_path: &Path, output_json: bool) -> Result<()> {
                 table,
                 last_value: wm.last_value,
                 updated_at: wm.updated_at,
+                append_unconfirmed: wm.append_unconfirmed,
             })
             .collect(),
         // Forward-incompatible store: still report the version fields (the
@@ -324,7 +332,12 @@ pub fn state_show(state_path: &Path, output_json: bool) -> Result<()> {
                 .unwrap_or_else(|| "none".to_string()),
         );
         for e in &entries {
-            println!("{} | {} | {}", e.table, e.last_value, e.updated_at);
+            let mark = if e.append_unconfirmed {
+                " | append_unconfirmed"
+            } else {
+                ""
+            };
+            println!("{} | {} | {}{mark}", e.table, e.last_value, e.updated_at);
         }
         if entries.is_empty() {
             println!("No watermarks stored.");
@@ -691,6 +704,79 @@ table = "other"
         );
     }
 
+    /// #3170: after the Snowflake `database` is set, a target recorded without
+    /// one is refused by name, not reported as never recorded.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn reconcile_watermark_names_a_catalogless_target_after_a_database_pin() {
+        use rocky_core::state::{ResumeScope, ResumeTarget};
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("rocky.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[adapter.default]
+type = "snowflake"
+account = "acct"
+username = "user"
+password = "unused"
+warehouse = "wh"
+database = "db"
+[adapter.source]
+type = "duckdb"
+[state]
+backend = "local"
+[pipeline.p]
+type = "replication"
+strategy = "incremental"
+timestamp_column = "ts"
+[pipeline.p.source.discovery]
+adapter = "source"
+[pipeline.p.source.schema_pattern]
+prefix = "src__"
+separator = "__"
+components = ["source"]
+[pipeline.p.target]
+adapter = "default"
+catalog_template = ""
+schema_template = "tgt"
+"#,
+        )
+        .unwrap();
+        let config = load_rocky_config(&config_path).unwrap();
+        let mut endpoint = config.adapters["default"].endpoint_identity();
+        endpoint.locators.remove("database");
+        let state_path = tmp.path().join("state.redb");
+        let store = StateStore::open(&state_path).unwrap();
+        store
+            .init_run_progress(
+                "old",
+                &[".tgt.events".into()],
+                Some(&ResumeScope {
+                    pipeline: "p".into(),
+                    filter: None,
+                    target: Some(ResumeTarget {
+                        adapter: "default".into(),
+                        catalog_template: String::new(),
+                        schema_template: Some("tgt".into()),
+                        separator_role: None,
+                        endpoint,
+                        shadow: None,
+                    }),
+                    source: None,
+                }),
+            )
+            .unwrap();
+        drop(store);
+        let error = state_reconcile_watermark(&config_path, &state_path, "p", &[], true, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no pinned catalog"),
+            "{error:#}"
+        );
+    }
+
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn reconcile_watermark_clears_empty_target_and_resolves_selected_overrides() {
@@ -950,6 +1036,16 @@ table = "special"
     }
 
     #[test]
+    fn only_catalogless_adapters_accept_an_empty_catalog() {
+        for adapter in ["duckdb", "clickhouse", "postgres", "redshift", "sqlserver"] {
+            assert!(has_catalogless_targets(adapter), "{adapter}");
+        }
+        for adapter in ["databricks", "snowflake", "bigquery", "trino"] {
+            assert!(!has_catalogless_targets(adapter), "{adapter}");
+        }
+    }
+
+    #[test]
     fn clear_on_empty_cache_returns_zero() {
         // `rocky run` has opened state.redb but nothing has written to
         // SCHEMA_CACHE yet (PR 2 write tap not exercised). Clearing should
@@ -979,6 +1075,8 @@ mod retention_sweep_config_tests {
     fn aged_run(id: &str, days_old: i64) -> RunRecord {
         let at = chrono::Utc::now() - chrono::Duration::days(days_old);
         RunRecord {
+            actor: None,
+            model_decisions: Vec::new(),
             check_gate_failed: false,
             verify_after_failed: false,
             run_id: id.to_string(),

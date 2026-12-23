@@ -86,6 +86,7 @@ rocky history --model fct_revenue --since 2026-03-01
 | Field | Description |
 |-------|-------------|
 | `triggering_identity` | Principal that initiated the run (OS user, CI service account, etc.). |
+| `actor` | The holder of the [named token](/guides/embedding/#named-tokens) that started the run through `rocky serve`: `name` and `token_id`. Absent for any other run. |
 | `session_source` | One of `cli`, `dagster`, `lsp`, `http_api`, auto-detected at run start. |
 | `git_commit` | Commit SHA at the project root (`None` when not a git repo). |
 | `git_branch` | Branch name at the project root (`None` when not a git repo). |
@@ -784,7 +785,7 @@ rocky state schedule spool                 # list queued webhook demands
 
 | Subcommand | Description |
 |------------|-------------|
-| `show` (default) | Display stored watermarks. Same output as bare `rocky state`; the named form is provided so scripts can be explicit. |
+| `show` (default) | Display stored watermarks, and mark `append_unconfirmed` on one whose next append is refused. Same output as bare `rocky state`; the named form is provided so scripts can be explicit. |
 | `reconcile-watermark` | Set incremental cursors from physical target tables. See [`rocky state reconcile-watermark`](#rocky-state-reconcile-watermark). |
 | `clear-schema-cache` | Flush the `DESCRIBE TABLE` schema cache. See [`rocky state clear-schema-cache`](#rocky-state-clear-schema-cache). |
 | `retention sweep` | Delete history rows that fall outside `[state.retention]`. See [`rocky state retention sweep`](#rocky-state-retention-sweep). |
@@ -820,6 +821,11 @@ An empty target has no cursor, so the next incremental run replaces it.
 Rocky updates all selected cursors in one state transaction.
 A new cursor also clears an unconfirmed mark, which a copy that failed after its write leaves. Until then, the next incremental run refuses that table.
 The remote state upload uses the same authority and CAS rules as a run.
+A target with no catalog (`.schema.table`) is accepted on DuckDB, ClickHouse, PostgreSQL, Redshift and SQL Server.
+A target that was dropped cannot be read: copy it once with the `full_refresh` strategy.
+If `prune_unchanged` is on, add `--no-prune` to that run.
+That copy can store the run time as the watermark. After the last one, run this command with `--table` for that table
+before the next incremental run. If the run time stays stored, that run can skip a late source row with an older timestamp.
 
 ```bash
 rocky state reconcile-watermark --pipeline bronze --dry-run
@@ -836,7 +842,7 @@ rocky state reconcile-watermark --pipeline bronze --table wh.raw.orders
 
 Stop earlier warehouse writes before repair. Use `--dry-run` to inspect the values.
 If a recorded plan includes a removed target, select the current targets with `--table`.
-The command refuses an unpinned remote catalog.
+On other adapters, the command refuses a target with no catalog.
 It also refuses a connector-specific override when it cannot identify the target's source connector.
 
 ### Related Commands

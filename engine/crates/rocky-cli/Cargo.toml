@@ -1,6 +1,6 @@
 [package]
 name = "rocky-cli"
-version = "1.97.0"
+version = "1.98.0"
 description = "CLI framework for Rocky"
 edition.workspace = true
 license.workspace = true
@@ -68,6 +68,8 @@ async-trait = { workspace = true }
 include_dir = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Digests for the named-token file in the `serve` tests.
+sha2 = { workspace = true }
 async-trait = { workspace = true }
 # `SparkError::Status` carries a `tonic::Code`; the copy-write tests build one.
 tonic = { workspace = true }

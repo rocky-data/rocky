@@ -52,6 +52,8 @@
 //! - Subqueries are checked as their own scopes. Outer references inside a
 //!   subquery (correlation) are never reported, in either scope.
 
+use rocky_sql::dialect::ParseDialect;
+use rocky_sql::with_names::{WithNames, WithRead};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -59,7 +61,6 @@ use sqlparser::ast::{
     self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Query,
     Select, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor, WindowType,
 };
-use sqlparser::parser::Parser;
 
 use crate::diagnostic::{Diagnostic, E044, Severity, W044};
 
@@ -102,15 +103,16 @@ pub(crate) fn check_group_by(
     model_name: &str,
     sql: &str,
     relation_columns: &dyn Fn(&str) -> Option<Vec<String>>,
+    dialect: ParseDialect,
 ) -> Vec<Diagnostic> {
-    let Ok(statements) = Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql) else {
+    let Ok(statements) = dialect.parse(sql) else {
         return Vec::new();
     };
     let [Statement::Query(query)] = statements.as_slice() else {
         return Vec::new();
     };
     let mut findings = Vec::new();
-    check_query(query, &Env::default(), relation_columns, &mut findings);
+    check_query(query, &Env::new(dialect), relation_columns, &mut findings);
 
     let mut seen = HashSet::new();
     findings
@@ -121,18 +123,19 @@ pub(crate) fn check_group_by(
 }
 
 /// CTEs visible at a point in the query, innermost last.
-#[derive(Clone, Default)]
+///
+/// A `FROM` name matches a `WITH` name by the rules of the target warehouse
+/// (#3038), not by lower case.
+#[derive(Clone)]
 pub(crate) struct Env {
-    pub(crate) ctes: Vec<(String, Option<HashSet<String>>)>,
+    pub(crate) ctes: WithNames<Option<HashSet<String>>>,
 }
 
 impl Env {
-    pub(crate) fn lookup(&self, name: &str) -> Option<&Option<HashSet<String>>> {
-        self.ctes
-            .iter()
-            .rev()
-            .find(|(cte, _)| cte == name)
-            .map(|(_, columns)| columns)
+    pub(crate) fn new(dialect: ParseDialect) -> Self {
+        Self {
+            ctes: WithNames::new(dialect.with_names),
+        }
     }
 }
 
@@ -204,17 +207,16 @@ fn check_query(
     let mut env = outer.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let name = lower(&cte.alias.name);
             let columns = if cte.alias.columns.is_empty() {
                 query_output_names(&cte.query)
             } else {
                 Some(cte.alias.columns.iter().map(|c| lower(&c.name)).collect())
             };
             if with.recursive {
-                env.ctes.push((name.clone(), columns.clone()));
+                env.ctes.insert(&cte.alias.name, columns.clone());
             }
             check_query(&cte.query, &env, relation_columns, findings);
-            env.ctes.push((name, columns));
+            env.ctes.insert(&cte.alias.name, columns);
         }
     }
 
@@ -491,19 +493,27 @@ pub(crate) fn collect_bindings(
                 });
                 return;
             }
+            // A single-part name may read a `WITH` name. `Unsure` (the
+            // warehouse, or a setting Rocky cannot read, decides) gives no
+            // relation: naming either could be wrong.
+            let with_read = if parts.len() == 1 {
+                env.ctes.get(&name.to_string())
+            } else {
+                WithRead::NotACte
+            };
             let columns = if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
                 Some(alias.columns.iter().map(|c| lower(&c.name)).collect())
-            } else if let [single] = parts.as_slice()
-                && let Some(cte) = env.lookup(&single.to_lowercase())
-            {
-                cte.clone()
             } else {
-                relation_columns(&parts.join(".")).map(|columns| {
-                    columns
-                        .into_iter()
-                        .map(|column| column.to_lowercase())
-                        .collect()
-                })
+                match with_read {
+                    WithRead::Cte(cte) => cte.clone(),
+                    WithRead::SomeCte | WithRead::Unsure => None,
+                    WithRead::NotACte => relation_columns(&parts.join(".")).map(|columns| {
+                        columns
+                            .into_iter()
+                            .map(|column| column.to_lowercase())
+                            .collect()
+                    }),
+                }
             };
             let binding_name = alias
                 .as_ref()
@@ -1092,7 +1102,7 @@ mod tests {
     }
 
     fn check(sql: &str) -> Vec<Diagnostic> {
-        check_group_by("m", sql, &lookup)
+        check_group_by("m", sql, &lookup, ParseDialect::UNTARGETED)
     }
 
     #[test]
@@ -1128,7 +1138,7 @@ mod tests {
             diags[0].message
         );
         // Another model's E044 is untouched.
-        let mut other = check_group_by("n", sql, &lookup);
+        let mut other = check_group_by("n", sql, &lookup, ParseDialect::UNTARGETED);
         downgrade_for_postgres(&mut other, |m| m == "m");
         assert_eq!(&*other[0].code, E044);
     }
@@ -1254,7 +1264,7 @@ mod tests {
         for sql in VALID {
             // A clean result must come from the check, not a parse failure.
             assert_eq!(
-                Parser::parse_sql(&rocky_sql::dialect::DatabricksDialect, sql).is_ok(),
+                ParseDialect::UNTARGETED.parse(sql).is_ok(),
                 *sql != UNPARSEABLE,
                 "parse outcome for `{sql}`"
             );
@@ -1365,5 +1375,49 @@ mod tests {
             "{}",
             diags[0].message
         );
+    }
+
+    /// #3038: a `FROM` name reads a `WITH` name as the target warehouse
+    /// matches them. The table `orders` has `status`; the CTE has not, so
+    /// E044 fires only when the read is the table.
+    #[test]
+    fn a_with_name_is_matched_by_the_target_warehouse() {
+        use crate::operand_check::OperandDialect;
+        use rocky_sql::with_names::{NameRule, NameRules};
+        let duckdb = OperandDialect::parse_dialect_of("duckdb");
+        let snowflake = ParseDialect {
+            with_names: NameRules::only(NameRule::UnquotedUpper),
+            ..ParseDialect::UNTARGETED
+        };
+        let snowflake_either = OperandDialect::parse_dialect_of("snowflake");
+        let fires = |with: &str, read: &str, dialect: ParseDialect| {
+            let sql =
+                format!("WITH {with} AS (SELECT 1 AS x) SELECT status, COUNT(*) AS n FROM {read}");
+            let lookup = |name: &str| match name.to_lowercase().as_str() {
+                "orders" => Some(vec!["status".to_string()]),
+                _ => None,
+            };
+            !check_group_by("m", &sql, &lookup, dialect).is_empty()
+        };
+        for (with, read, duck_table, snow_table) in [
+            ("\"Orders\"", "orders", false, true),
+            ("orders", "\"Orders\"", false, true),
+            ("orders", "\"ORDERS\"", false, false),
+            ("\"ORDERS\"", "orders", false, false),
+            ("orders", "orders", false, false),
+            ("\"orders\"", "orders", false, true),
+        ] {
+            assert_eq!(
+                fires(with, read, duckdb),
+                duck_table,
+                "DuckDB {with} / {read}"
+            );
+            assert_eq!(
+                fires(with, read, snowflake),
+                snow_table,
+                "Snowflake {with} / {read}"
+            );
+        }
+        assert!(!fires("\"Orders\"", "orders", snowflake_either));
     }
 }

@@ -2298,9 +2298,8 @@ fn a_time_column_read_from_a_shadowed_source_is_checked_against_the_source() {
 /// and `extra`. Every reader declares `orders`.
 ///
 /// The checks that walk a reader's upstream models (ambiguous columns
-/// `E029`, join keys `E001`) still take the model's columns, as before
-/// #2674: that walk is keyed by model, not by read, so it cannot tell a bare
-/// read of `orders` from a read of `orders_v2` (per-read upstream: #2695).
+/// `E029`, join keys `E001`) walk each read (#3059): a bare `orders` is the
+/// source table, so its `k` collides with `b`'s.
 #[test]
 fn a_star_over_a_shadowed_name_expands_the_source_table() {
     use rocky_compiler::types::TypedColumn;
@@ -2373,8 +2372,8 @@ fn a_star_over_a_shadowed_name_expands_the_source_table() {
             .map(|d| d.code.to_string())
             .collect()
     };
-    // As before #2674 (see above).
-    assert!(!codes("ambiguous").contains(&"E029".to_string()));
+    // `orders.k` is the source table's, so `k` is ambiguous, as DuckDB says.
+    assert!(codes("ambiguous").contains(&"E029".to_string()));
     assert!(!codes("joined").contains(&"E001".to_string()));
     for model in ["derived_star", "cte_star"] {
         let star: Vec<String> = result
@@ -2497,11 +2496,15 @@ fn a_mixed_case_model_read_twice_stays_bound_to_the_model() {
     assert_eq!(columns_2674(&result, "e_both2"), expected);
 }
 
-/// #2674 red team: a model's read of its own name is typed as before the
-/// fix. Which table a self-read reaches (the last build, or a stale cache of
-/// it) is out of #2674's scope; the operand check must not start refusing it.
+/// #2695: a model's read of its own name reads the table as its last build
+/// left it, so it is typed from the schema cache of that table, not from the
+/// model's output. A run does not change a column's type before an
+/// incremental insert reads the table: `on_schema_change` fails the run or
+/// only adds columns (`run_incremental.rs`). Here the cache says `amt` is a
+/// string, so `SUM(amt)` warns with no target dialect (`W042`). Before, the
+/// operand check took the model's `amt INTEGER` and said nothing.
 #[test]
-fn a_self_read_is_typed_as_before() {
+fn a_self_read_is_typed_from_the_schema_cache() {
     use rocky_ir::RockyType;
     let result = compile_2674(
         &[(
@@ -2529,7 +2532,12 @@ fn a_self_read_is_typed_as_before() {
         &result.type_check.shadowed_sources,
         None,
     );
-    assert!(diags.is_empty(), "{diags:?}");
+    let codes: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d.code.as_ref(), d.model.as_str()))
+        .collect();
+    assert_eq!(codes, vec![("W042", "inc4")], "{diags:?}");
+    assert!(diags[0].message.contains("`amt` is STRING"), "{diags:?}");
 }
 
 /// #2674 red team: model `customers` writes `customers_v2`, and model
@@ -2819,12 +2827,11 @@ fn a_join_through_the_target_table_keeps_the_models_columns() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// #2674 red team: lineage lowercases a nested read, so a nested read of the
-/// mixed-case ephemeral model `Eph` does not bind to it. A mixed-case model
-/// name keeps the typing it had before #2674: the run inlines the ephemeral
-/// model (BIGINT), not the source table `Eph` (VARCHAR), so `SUM` is fine.
+/// #2674, #3059: a nested read of the mixed-case ephemeral model `Eph` binds to
+/// it. The run inlines the ephemeral model (DOUBLE), not the source table `Eph`
+/// (VARCHAR), so `SUM` is fine.
 #[test]
-fn a_nested_read_of_a_mixed_case_model_is_typed_as_before() {
+fn a_nested_read_of_a_mixed_case_ephemeral_model_binds_to_it() {
     use rocky_ir::RockyType;
     let result = compile_2674(
         &[
@@ -3197,4 +3204,45 @@ fn w075_ignores_a_key_of_unknown_type() {
         assert!(key.nullable, "{sql}");
         assert_eq!(w075_count(&result), 0, "{sql}: {:?}", result.diagnostics);
     }
+}
+
+/// #3059: `SELECT *` over the source table `orders`, by a model that only
+/// declares `depends_on = ["orders"]`, warns `W002` when the source has no
+/// schema. The check took model `orders`' columns and said `I001`.
+#[test]
+fn a_star_over_a_shadowed_source_with_no_schema_warns_w002() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let write = |name: &str, table: &str, sql: &str, deps: &str| {
+        std::fs::write(models.join(format!("{name}.sql")), sql).unwrap();
+        std::fs::write(
+            models.join(format!("{name}.toml")),
+            format!(
+                "name = \"{name}\"\n{deps}\n[target]\ncatalog = \"cat\"\n\
+                 schema = \"sch\"\ntable = \"{table}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("orders", "orders_v2", "SELECT 1 AS id", "");
+    write(
+        "star",
+        "star",
+        "SELECT * FROM orders",
+        "depends_on = [\"orders\"]",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: models,
+        ..Default::default()
+    })
+    .expect("compile");
+    let codes: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == "star")
+        .map(|d| &*d.code)
+        .collect();
+    assert!(codes.contains(&"W002"), "{codes:?}");
+    assert!(!codes.contains(&"I001"), "{codes:?}");
 }

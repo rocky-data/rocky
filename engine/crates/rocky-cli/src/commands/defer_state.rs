@@ -287,6 +287,7 @@ pub(crate) mod tests {
 
     fn exec(name: &str, status: &str, target: Option<(&str, &str)>) -> ModelExecution {
         ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: name.to_string(),
@@ -325,6 +326,8 @@ pub(crate) mod tests {
 
     fn run(id: &str, at: i64, scope: Option<RunScope>, models: Vec<ModelExecution>) -> RunRecord {
         RunRecord {
+            actor: None,
+            model_decisions: Vec::new(),
             run_id: id.to_string(),
             started_at: Utc.timestamp_opt(at, 0).unwrap(),
             finished_at: Utc.timestamp_opt(at + 1, 0).unwrap(),

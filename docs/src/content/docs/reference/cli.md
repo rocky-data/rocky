@@ -115,6 +115,7 @@ The groups and their order match `rocky --help`. The core commands come first.
 | Command | What it does |
 |---|---|
 | [`serve`](/reference/commands/development/#rocky-serve) | Start the HTTP API (`/api/v1`), with the optional browser UI (`--ui`) and scheduler (`--scheduler`). |
+| [`token new`](/reference/commands/development/#rocky-token-new) | Make a named token for `rocky serve --token-file`. |
 | [`lsp`](/reference/commands/development/#rocky-lsp) | Start the language server for editors. |
 | [`export-schemas`](#rocky-export-schemas) | Write a JSON Schema file for every `--output json` payload. |
 | [`export-openapi`](#rocky-export-openapi) | Write the OpenAPI 3.1 document for `rocky serve`. |
@@ -166,6 +167,7 @@ Rules for `--principal-id`:
 - `unnamed`, `unrecorded` and every id that starts with `mcp-` are reserved.
 - Precedence: the flag, then `ROCKY_PRINCIPAL_ID`, then `mcp-<profile>` for `rocky mcp`, then `unnamed`. An empty `ROCKY_PRINCIPAL_ID` counts as unset. Any other invalid value is an error.
 - Rocky never reads `$USER` or a CI variable for it.
+- A job that a [named token](/guides/embedding/#named-tokens) submits to `rocky serve` records the token holder instead.
 - The id is self-asserted. Nothing verifies it, and it does not change what a gate decides.
 
 ---
