@@ -237,14 +237,6 @@ fn merge_all_unique_key(model_ir: &ModelIr) -> Option<&[std::sync::Arc<str>]> {
     }
 }
 
-/// Whether the dialect renders `UPDATE SET *`. Rendering a MERGE is how a
-/// dialect says so.
-fn renders_update_star(dialect: &dyn SqlDialect, unique_key: &[std::sync::Arc<str>]) -> bool {
-    dialect
-        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
-        .is_ok()
-}
-
 /// A copy of `model_ir` for SQL generation only, with `names` as its columns.
 fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     let mut ir = model_ir.clone();
@@ -259,10 +251,16 @@ fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     ir
 }
 
-/// Whether the offline SQL for `model_ir` is a MERGE with `UPDATE SET *`,
-/// which `rocky run` renders only after a check the printed statement lacks.
+/// Whether the offline SQL for `model_ir` is a MERGE with `INSERT *`, which
+/// `rocky run` renders only after a check the printed statement lacks. That is
+/// every `merge` model, and a keyed `incremental`, on a dialect with
+/// `UPDATE SET *`.
 pub(super) fn offline_update_star(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
-    merge_all_unique_key(model_ir).is_some_and(|key| renders_update_star(dialect, key))
+    let unique_key = match &model_ir.materialization {
+        MaterializationStrategy::Merge { unique_key, .. } => Some(unique_key.as_ref()),
+        _ => merge_all_unique_key(model_ir),
+    };
+    unique_key.is_some_and(|key| renders_update_star(dialect, key))
 }
 
 /// Every output column of the model, or `None` when the compiler cannot prove
