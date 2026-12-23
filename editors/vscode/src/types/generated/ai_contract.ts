@@ -27,7 +27,7 @@ export interface AiContractOutput {
   checks_toml?: string | null;
   command: string;
   /**
-   * What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model.
+   * What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.
    */
   contract_notes?: string[];
   /**

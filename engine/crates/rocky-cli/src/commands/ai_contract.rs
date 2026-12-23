@@ -945,16 +945,8 @@ pub async fn run_ai_contract(
     } else {
         (SavedDrafts::default(), None)
     };
-    checks.notes.extend(version_alias_note(model));
     checks.notes.extend(saved.note);
-    let mut contract_notes = Vec::new();
-    if let Some(winner) = project_contract_file(Path::new(models_dir), model_name) {
-        contract_notes.push(format!(
-            "{} also holds a contract for this model, and `rocky compile` uses that file, not the \
-             one beside the model",
-            winner.display()
-        ));
-    }
+    let contract_notes = contract_notes(model, Path::new(models_dir));
     let saved_path = saved.contract;
     let saved_checks_path = saved.sidecar;
 
@@ -1097,8 +1089,7 @@ fn has_own_file(model: &Model) -> bool {
 
 /// Where the drafts for a versioned model's bare name belong, or `None` when
 /// `model` is not one.
-#[must_use]
-pub fn version_alias_note(model: &Model) -> Option<String> {
+fn version_alias_note(model: &Model) -> Option<String> {
     let version = model.config.governance.version.as_ref()?;
     version.is_latest_alias().then(|| {
         let latest =
@@ -1109,6 +1100,22 @@ pub fn version_alias_note(model: &Model) -> Option<String> {
             model.config.name
         )
     })
+}
+
+/// What a reviewer should know about a contract drafted for `model`: that it
+/// belongs to another model, or that a file in the project's `contracts/`
+/// directory wins over the one beside the model.
+#[must_use]
+pub fn contract_notes(model: &Model, models_dir: &Path) -> Vec<String> {
+    let mut notes: Vec<String> = version_alias_note(model).into_iter().collect();
+    if let Some(winner) = project_contract_file(models_dir, &model.config.name) {
+        notes.push(format!(
+            "{} also holds a contract for this model, and `rocky compile` uses that file, not one \
+             beside the model",
+            winner.display()
+        ));
+    }
+    notes
 }
 
 /// Where `--save` put the drafts.

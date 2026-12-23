@@ -52,7 +52,7 @@ class AiContractOutput(BaseModel):
     command: str
     contract_notes: list[str] | None = None
     """
-    What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model.
+    What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.
     """
     contract_toml: str
     """

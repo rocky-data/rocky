@@ -4443,7 +4443,8 @@ pub struct AiContractOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_notes: Vec<String>,
     /// What to know about the contract, one message each: a file in the
-    /// project's `contracts/` directory wins over the one beside the model.
+    /// project's `contracts/` directory wins over the one beside the model, or
+    /// the draft belongs to one version of a versioned model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_notes: Vec<String>,
 }

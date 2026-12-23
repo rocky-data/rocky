@@ -257,7 +257,7 @@ async fn save_refuses_the_alias_of_a_versioned_model() {
 
     // The drafts are readable for the alias, and say where they belong.
     let printed = draft(root, &server, &[]);
-    let notes = printed["check_notes"].to_string();
+    let notes = printed["contract_notes"].to_string();
     assert!(notes.contains("'orders_out_v1'"), "{notes}");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 

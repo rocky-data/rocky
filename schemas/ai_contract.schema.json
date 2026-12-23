@@ -88,7 +88,7 @@
       "type": "string"
     },
     "contract_notes": {
-      "description": "What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model.",
+      "description": "What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.",
       "items": {
         "type": "string"
       },
