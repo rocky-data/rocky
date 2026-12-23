@@ -1200,13 +1200,10 @@ pub fn build_semantic_graph(
         // schema. Same answer as the type checker (`named_read`, then
         // `bound_in_default_schema`) (#3059).
         let star_model = |name: &str| -> Option<String> {
-            // Where names match by exact spelling, a star over a qualified
-            // read stays unexpanded: the binding behind it ignores case.
-            if name.contains('.') && default_schema.as_ref().is_some_and(|d| d.exact.is_some()) {
-                return None;
-            }
             // Where names match by exact spelling, a bare read reaches a
-            // model only when it is spelled as that model's table.
+            // model only when it is spelled as that model's table. A
+            // qualified name never is, so a star over one stays unexpanded:
+            // the binding behind it ignores case.
             let spelled = |model: &str| can_reach(model, name);
             if star_reads_model(name) && models.contains_key(name) {
                 return spelled(name).then(|| name.to_string());
