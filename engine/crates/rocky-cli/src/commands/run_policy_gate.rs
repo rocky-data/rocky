@@ -562,10 +562,10 @@ pub(crate) async fn gate_dag<'a>(
     let nodes: Vec<_> = nodes.into_iter().collect();
     let external = super::run_dag_exec::dag_external_names(nodes.iter().copied());
     let mut groups = dag_subjects(cfg, nodes.iter().copied());
-    // As in the apply gate, a name a transformation group holds is evaluated
-    // there, with that model's attributes.
-    let mut tables = groups.remove(&None).unwrap_or_default();
-    tables.retain(|name, _| !groups.values().any(|models| models.contains_key(name)));
+    // A table is a write of its own, so it is gated even when a transformation
+    // group holds a model of the same name (#3213): the config's models
+    // directory may hold a different model under that name.
+    let tables = groups.remove(&None).unwrap_or_default();
     let dialects = super::compile::target_dialects(Some(cfg), config_path);
     for (pipeline, touched) in &groups {
         // The directory and file glob the pipeline's nodes are loaded from.
@@ -1232,6 +1232,70 @@ mod loaded_files_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// #3213: a table that shares its name with two models takes the
+    /// attributes of the one the graph runs and of the one in the config's
+    /// models directory.
+    #[tokio::test]
+    async fn a_dag_table_shared_by_two_models_takes_both_sets_of_attributes() {
+        for tagged in ["first", "second"] {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |rel: &str, body: &str| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            };
+            // `first` is the config's models directory, and runs `orders` only.
+            // `second` runs a `customers` of its own.
+            for (dir_name, name) in [
+                ("first", "orders"),
+                ("first", "customers"),
+                ("second", "customers"),
+            ] {
+                let gold = if dir_name == tagged && name == "customers" {
+                    "\n[tags]\nlayer = \"gold\"\n"
+                } else {
+                    ""
+                };
+                write(&format!("{dir_name}/{name}.sql"), "SELECT 1 AS v\n");
+                write(
+                    &format!("{dir_name}/{name}.toml"),
+                    &format!(
+                        "[target]\ncatalog = \"proj\"\nschema = \"{dir_name}\"\n\
+                         table = \"{name}\"\n{gold}"
+                    ),
+                );
+            }
+            let pipeline = |name: &str, glob: &str| {
+                format!(
+                    "[pipeline.{name}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\n\
+                     [pipeline.{name}.target]\nadapter = \"default\"\n\n"
+                )
+            };
+            write(
+                "rocky.toml",
+                &format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{}{}\
+                     [pipeline.snap]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+                     updated_at = \"updated_at\"\n\n\
+                     [pipeline.snap.source]\ncatalog = \"proj\"\nschema = \"raw\"\n\
+                     table = \"customers\"\n\n\
+                     [pipeline.snap.target]\ncatalog = \"proj\"\nschema = \"history\"\n\
+                     table = \"customers\"\n\n\
+                     [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+                    dir.path().join("proj.duckdb").display(),
+                    pipeline("first", "first/orders*"),
+                    pipeline("second", "second/**"),
+                    deny("models = [\"customers\"], layer = \"gold\""),
+                ),
+            );
+            let err = gate_the_dag(&dir.path().join("rocky.toml"))
+                .await
+                .expect_err(tagged);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("'customers'"), "{tagged}: {msg}");
         }
     }
 

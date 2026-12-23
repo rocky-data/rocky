@@ -1123,6 +1123,10 @@ struct GateGroup {
     unknown_writers: BTreeSet<String>,
     /// Names a `--dag` graph provides outside `models_dir`; empty otherwise.
     external_dependencies: BTreeSet<String>,
+    /// The tables of a `--dag` plan: `models_dir` is the config's whole models
+    /// directory, and each table is judged both by name alone and with the
+    /// attributes of a model of the same name (#3213).
+    dag_tables: bool,
 }
 
 /// The gate verdict of a run plan and what it was taken over.
@@ -1167,6 +1171,7 @@ fn run_plan_gate_groups(
             tables: true,
             unknown_writers: BTreeSet::new(),
             external_dependencies: BTreeSet::new(),
+            dag_tables: false,
         }]);
     }
     // Gate on the models this apply will ACTUALLY execute (fresh compile +
@@ -1190,6 +1195,7 @@ fn run_plan_gate_groups(
         tables: false,
         unknown_writers: BTreeSet::new(),
         external_dependencies: BTreeSet::new(),
+        dag_tables: false,
     }])
 }
 
@@ -1221,13 +1227,11 @@ fn dag_gate_groups(
     );
     let tables = writes.groups.remove(&None).unwrap_or_default();
     let mut groups = Vec::new();
-    let mut named = BTreeSet::new();
     for (pipeline, models) in writes.groups {
         let mut selection = run_plan.clone();
         selection.pipeline = pipeline;
         let (models_dir, models_glob) = run_model_selection_at(cfg, root, config_path, &selection)?;
         let models: Vec<String> = models.into_iter().collect();
-        named.extend(models.iter().cloned());
         groups.push(GateGroup {
             touched: touched_models_for_run(plan, &models),
             empty_touched: EmptyTouched::NoOp,
@@ -1236,26 +1240,29 @@ fn dag_gate_groups(
             tables: false,
             unknown_writers: BTreeSet::new(),
             external_dependencies: external_dependencies.clone(),
+            dag_tables: false,
         });
     }
-    // A name a transformation group already holds is evaluated once, there,
-    // with that model's attributes. No model the DAG runs describes the names
-    // left, so no models directory is read for them: a file outside every
-    // pipeline's glob cannot refuse the apply.
+    // As in `gate_dag`, a table is a write of its own, gated even when a
+    // transformation group holds a model of the same name (#3213). One named
+    // like a model of the config's models directory takes that model's
+    // attributes, also when no pipeline runs that model, so the whole directory
+    // is read. A file there that does not compile refuses the apply only when
+    // a rule or freeze reads attributes.
     let table_keys: BTreeMap<String, PolicyCapability> = tables
         .into_iter()
-        .filter(|name| !named.contains(name))
         .map(|name| (name, PolicyCapability::Apply))
         .collect();
     if !table_keys.is_empty() {
         groups.push(GateGroup {
             touched: table_keys,
             empty_touched: EmptyTouched::NoOp,
-            models_dir: None,
+            models_dir: Some(resolve_confined_config_models_dir(config_path, Some(cfg))?),
             models_glob: None,
             tables: true,
             unknown_writers: BTreeSet::new(),
-            external_dependencies: BTreeSet::new(),
+            external_dependencies: external_dependencies.clone(),
+            dag_tables: true,
         });
     }
     // A write set nobody can name cannot be checked against any rule: refuse,
@@ -1269,6 +1276,7 @@ fn dag_gate_groups(
             tables: true,
             unknown_writers: writes.unknown,
             external_dependencies: BTreeSet::new(),
+            dag_tables: false,
         });
     }
     // Nothing to write still meets the `[policy]` block as a no-op.
@@ -1281,6 +1289,7 @@ fn dag_gate_groups(
             tables: true,
             unknown_writers: BTreeSet::new(),
             external_dependencies: BTreeSet::new(),
+            dag_tables: false,
         });
     }
     Ok(groups)
@@ -1329,6 +1338,11 @@ async fn evaluate_run_plan_gate(
         // models.
         let subjects = match (&group.models_dir, group.tables) {
             (None, _) => GateSubjects::Unmodelled,
+            (Some(_), _) if group.dag_tables => GateSubjects::DagTables {
+                external: &group.external_dependencies,
+                must_compile: false,
+                or_by_name: true,
+            },
             (Some(_), true) => GateSubjects::Resolved(&no_compiled_models),
             (Some(_), false) => GateSubjects::DagModels(&group.external_dependencies),
         };
@@ -1390,15 +1404,35 @@ fn run_plan_verify_after(
     let checks: BTreeSet<String> = groups
         .iter()
         .flat_map(|group| {
-            required_verify_after(
-                policy,
-                principal,
-                &group.touched,
-                group.models_dir.as_deref(),
-                group.models_glob.as_deref(),
-                target_dialects,
-                &group.external_dependencies,
-            )
+            let over = |models_dir: Option<&Path>| {
+                required_verify_after(
+                    policy,
+                    principal,
+                    &group.touched,
+                    models_dir,
+                    group.models_glob.as_deref(),
+                    target_dialects,
+                    &group.external_dependencies,
+                )
+            };
+            if !group.dag_tables {
+                return over(group.models_dir.as_deref());
+            }
+            // As the gate judges them: by name, and with attributes. A directory
+            // that does not compile counts only when a rule reads attributes.
+            let mut checks = over(None);
+            let reads_attributes = policy.is_some_and(|policy| {
+                group.touched.iter().any(|(name, capability)| {
+                    policy::needs_model_attributes(policy, principal, *capability, name, &[], &[])
+                })
+            });
+            let compiles = group.models_dir.as_deref().is_some_and(|dir| {
+                model_attributes(dir, None, target_dialects, &group.external_dependencies).is_ok()
+            });
+            if compiles || reads_attributes {
+                checks.extend(over(group.models_dir.as_deref()));
+            }
+            checks
         })
         .collect();
     checks.into_iter().collect()
@@ -3304,6 +3338,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         GateSubjects::DagTables {
             external,
             must_compile: false,
+            ..
         } => Some(external),
         _ => None,
     };
@@ -3440,7 +3475,17 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     // including the common case where the redraft changed no classification —
     // keep the post-image, so behavior without a strictly-tighter pre-image
     // is byte-identical to a plain evaluation.
-    let (eval_attrs, pre_image_won) = match &pre_attrs_map {
+    // The `--dag` apply's tables: the second set is no attributes at all.
+    let by_name = BTreeMap::new();
+    let other_attrs_map = pre_attrs_map.as_ref().or(matches!(
+        subjects,
+        GateSubjects::DagTables {
+            or_by_name: true,
+            ..
+        }
+    )
+    .then_some(&by_name));
+    let (eval_attrs, other_won) = match other_attrs_map {
         None => (&attrs_map, false),
         Some(pre_attrs) => {
             let probe = |attrs: &BTreeMap<String, ModelAttributes>| {
@@ -3530,7 +3575,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         );
     }
     let gate = refuse_unrecorded_gate(gate, audit_write_failed.get(), principal, touched);
-    if !pre_image_won {
+    if !other_won || pre_attrs_map.is_none() {
         return gate;
     }
     // The pre-image evaluation was strictly more restrictive — say so, so the
@@ -3893,15 +3938,18 @@ pub(crate) enum GateSubjects<'a> {
     DagTables {
         external: &'a BTreeSet<String>,
         must_compile: bool,
+        /// Also judge each table by name alone and keep the stricter verdict,
+        /// so a model's attributes only add to the gate (the `--dag` apply).
+        or_by_name: bool,
     },
     /// Keys are replication target table names, gated under bare `apply`.
     /// The set holds the names a `--dag` graph provides outside the models
     /// directory, so the attribute compile matches the gate's up-front one
     /// (empty outside `--dag`).
     ReplicationTargets(&'a BTreeSet<String>),
-    /// Keys are tables a `--dag` apply writes outside any compiled model, and
-    /// no model directory describes them: attributes are not loaded, so a
-    /// models directory the DAG never reads cannot refuse the apply.
+    /// No compiled model describes the keys and no models directory is read
+    /// for them: the empty group of a `--dag` apply. Its tables are
+    /// [`GateSubjects::DagTables`].
     Unmodelled,
     /// Only the keys in this set were resolved to compiled models; any other
     /// key is a target string the caller kept verbatim because it could not
@@ -3930,6 +3978,7 @@ impl RunKeys {
             RunKeys::DagTables { must_compile } => GateSubjects::DagTables {
                 external,
                 must_compile,
+                or_by_name: false,
             },
         }
     }
@@ -13179,6 +13228,166 @@ mode = "tag"
                 assert!(msg.contains("'countries'"), "{msg}");
             } else {
                 outcome.expect("a file outside every glob must not refuse the apply");
+            }
+        }
+        Ok(())
+    }
+
+    /// A seed `countries`, a narrowed `gold` glob, and in `gold/` a model
+    /// `countries` that no pipeline runs. With `silver_model`, `silver/` runs a
+    /// model of that name too. `gold` sorts first, so `gold/` is the config's
+    /// models directory.
+    fn seed_collision_project(root: &Path, silver_model: bool) -> anyhow::Result<PathBuf> {
+        let config = two_pipeline_dag_project(root)?;
+        let toml = std::fs::read_to_string(&config)?
+            .replace("models = \"gold/**\"", "models = \"gold/totals*\"");
+        std::fs::write(&config, toml)?;
+        std::fs::create_dir_all(root.join("seeds"))?;
+        std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+        std::fs::write(
+            root.join("seeds/countries.toml"),
+            "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+             schema = \"seeds\"\ntable = \"countries\"\n",
+        )?;
+        let model = |dir: &str, extra: &str| -> std::io::Result<()> {
+            std::fs::write(root.join(dir).join("countries.sql"), "SELECT 1 AS email\n")?;
+            std::fs::write(
+                root.join(dir).join("countries.toml"),
+                format!(
+                    "depends_on = []\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                     [target]\ncatalog = \"proj\"\nschema = \"marts\"\n\
+                     table = \"countries_{dir}\"\n{extra}"
+                ),
+            )
+        };
+        model(
+            "gold",
+            "\n[tags]\nlayer = \"gold\"\n\n[classification]\nemail = \"pii\"\n",
+        )?;
+        if silver_model {
+            model("silver", "")?;
+        }
+        Ok(config)
+    }
+
+    /// A human rule over `countries` with `scope`, plus `extra` rule lines.
+    fn human_rule(config: &Path, scope: &str, effect: &str, extra: &str) -> anyhow::Result<()> {
+        let mut toml = std::fs::read_to_string(config)?;
+        toml.push_str(&format!(
+            "\n[policy]\nversion = 1\n\n[[policy.rules]]\nprincipal = \"human\"\n\
+             capability = \"apply\"\nscope = {{ {scope} }}\neffect = \"{effect}\"\n{extra}"
+        ));
+        std::fs::write(config, toml)?;
+        Ok(())
+    }
+
+    /// #3213: a table of a `--dag` apply named like a model of the config's
+    /// models directory takes that model's attributes, whether or not a
+    /// pipeline runs a model of that name. Attributes only add to the gate.
+    #[tokio::test]
+    async fn dag_apply_gate_gives_a_table_the_attributes_of_a_same_named_model()
+    -> anyhow::Result<()> {
+        let gold = "models = [\"countries\"], layer = \"gold\"";
+        // (scope, effect, extra, refusal expected)
+        let cases = [
+            (gold, "deny", "", Some("policy DENIES")),
+            (
+                "models = [\"countries\"], layer = \"silver\"",
+                "deny",
+                "",
+                None,
+            ),
+            // Matches the bare name only: the model's `pii` must not lift it.
+            (
+                "models = [\"countries\"], exclude_classifications = [\"pii\"]",
+                "deny",
+                "",
+                Some("policy DENIES"),
+            ),
+            (
+                gold,
+                "allow",
+                "verify_after = [\"row_count\"]\n",
+                Some("verify_after"),
+            ),
+        ];
+        for silver_model in [false, true] {
+            for (scope, effect, extra, refusal) in cases {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path();
+                let config = seed_collision_project(root, silver_model)?;
+                human_rule(&config, scope, effect, extra)?;
+                let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+                let outcome = apply_dag_plan_as_human(root, &config, &plan_id).await;
+                let case = format!("silver_model={silver_model} {scope} {effect}");
+                match (outcome, refusal) {
+                    (Ok(_), None) => {}
+                    (Ok(_), Some(want)) => panic!("{case}: must refuse with {want}"),
+                    (Err(e), want) => {
+                        let msg = format!("{e:#}");
+                        assert!(want.is_some_and(|w| msg.contains(w)), "{case}: {msg}");
+                        assert!(!root.join("proj.duckdb").exists(), "{case}: {msg}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #3213: when the config's models directory does not compile, a `--dag`
+    /// apply refuses a table only if a rule reads attributes. A second model of
+    /// the same name in that directory counts as not compiling.
+    #[tokio::test]
+    async fn dag_apply_gate_refuses_a_table_over_a_broken_directory_only_on_attributes()
+    -> anyhow::Result<()> {
+        for duplicate in [false, true] {
+            // (scope, effect, extra, refused)
+            for (scope, effect, extra, refused) in [
+                (
+                    "models = [\"countries\"], layer = \"silver\"",
+                    "deny",
+                    "",
+                    true,
+                ),
+                ("models = [\"no_such_model\"]", "deny", "", false),
+                (
+                    "models = [\"no_such_model\"]",
+                    "allow",
+                    "verify_after = [\"row_count\"]\n",
+                    false,
+                ),
+            ] {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path();
+                let config = seed_collision_project(root, false)?;
+                if duplicate {
+                    std::fs::copy(root.join("gold/countries.sql"), root.join("gold/twin.sql"))?;
+                    let twin = std::fs::read_to_string(root.join("gold/countries.toml"))?
+                        .replace("countries_gold", "countries_twin");
+                    std::fs::write(
+                        root.join("gold/twin.toml"),
+                        format!("name = \"countries\"\n{twin}"),
+                    )?;
+                } else {
+                    std::fs::write(root.join("gold/wip.sql"), "SELECT 1\n")?;
+                    std::fs::write(root.join("gold/wip.toml"), "not toml [")?;
+                }
+                human_rule(&config, scope, effect, extra)?;
+                let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+                let outcome = apply_dag_plan_as_human(root, &config, &plan_id).await;
+                let case = format!("duplicate={duplicate} {scope} {effect}");
+                match outcome {
+                    Ok(_) => assert!(!refused, "{case}: must refuse"),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        assert!(
+                            refused && msg.contains("could not be established"),
+                            "{case}: {msg}"
+                        );
+                    }
+                }
             }
         }
         Ok(())
