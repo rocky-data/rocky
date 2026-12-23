@@ -7196,6 +7196,10 @@ struct StarOptions<'q> {
     duckdb: bool,
 }
 
+/// The error for a `*` over columns Rocky does not know all of. Any number of
+/// them can be missing, so no later position is known (#3244).
+const STAR_OVER_UNKNOWN_COLUMNS: &str = "star over a relation whose columns are not known";
+
 impl<'q> StarOptions<'q> {
     /// The star's options, or an error for one inference does not read
     /// (`ILIKE`, `RENAME`, a star alias, a qualified `EXCLUDE` name). The
@@ -7247,7 +7251,7 @@ impl<'q> StarOptions<'q> {
             excluded,
             replaced,
             replaced_names: HashSet::new(),
-            duckdb: !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb),
+            duckdb: every_target_is_duckdb(&dialects),
         })
     }
 
@@ -7341,6 +7345,9 @@ fn infer_select_types_in_scope(
             }
             SelectItem::Wildcard(options) => {
                 let mut star = StarOptions::read(options, env.target)?;
+                if from_scope.unknown_columns {
+                    return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
+                }
                 for (col, &repeated) in from_scope.columns.iter().zip(&from_scope.repeated) {
                     let inexact = from_scope.inexact.contains(CiStr::new(&col.name));
                     star.push(&mut inferred, col, repeated, inexact, &type_scope)?;
@@ -7356,6 +7363,9 @@ fn infer_select_types_in_scope(
                 };
                 for relation in &from_scope.relations {
                     if relation.qualifier.eq_ignore_ascii_case(&name.value) {
+                        if relation.unknown_columns {
+                            return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
+                        }
                         let repeated = repeated_names(&relation.columns);
                         for (col, repeated) in relation.columns.iter().zip(repeated) {
                             let inexact = relation.inexact.contains(CiStr::new(&col.name));
@@ -7612,6 +7622,7 @@ pub(crate) fn select_type_scope(
         from_scope.columns.extend(joined.columns);
         from_scope.repeated.extend(joined.repeated);
         from_scope.inexact.extend(joined.inexact);
+        from_scope.unknown_columns |= joined.unknown_columns;
     }
     let mut type_scope = TypeScope::with_target(env.target.clone());
     type_scope.plain_group_by = has_plain_group_by(select);
@@ -7658,6 +7669,8 @@ pub(crate) struct RelationColumns {
     columns: Vec<TypedColumn>,
     /// Names in `columns` whose type is a guess (see [`RelationRef`]).
     inexact: HashSet<CiKey<'static>>,
+    /// Rocky does not know all of `columns`: a `*` over them is an error.
+    unknown_columns: bool,
 }
 
 #[derive(Default)]
@@ -7672,6 +7685,8 @@ pub(crate) struct JoinScope {
     /// Names in `columns` whose type is a guess. A name that is a guess in
     /// any relation counts, which also covers a merged USING key.
     inexact: HashSet<CiKey<'static>>,
+    /// Rocky does not know all of `columns`: a `*` over them is an error.
+    unknown_columns: bool,
 }
 
 fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> JoinScope {
@@ -7689,7 +7704,30 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
         }
         previous = &join.relation;
         left.inexact.extend(std::mem::take(&mut right.inexact));
+        left.unknown_columns |= right.unknown_columns;
         let merged = merged_join_columns(&left.columns, &right.columns, &join.join_operator);
+        let natural = is_natural_join(&join.join_operator);
+        // How many columns of each merged key's name a side has.
+        let count = |columns: &[TypedColumn]| {
+            let mut counts: HashMap<CiKey<'static>, usize> = HashMap::new();
+            for col in columns {
+                if merged.contains_key(CiStr::new(&col.name)) {
+                    *counts.entry(CiKey::owned(col.name.clone())).or_default() += 1;
+                }
+            }
+            counts
+        };
+        let (left_counts, right_counts) = (count(&left.columns), count(&right.columns));
+        // Another warehouse may merge a repeated key in another way, so which
+        // columns the join outputs is not known there (#3244).
+        if left_counts
+            .values()
+            .chain(right_counts.values())
+            .any(|&n| n > 1)
+            && !every_target_is_duckdb(&env.target.known_dialects())
+        {
+            left.unknown_columns = true;
+        }
         if matches!(
             join.join_operator,
             JoinOperator::Right(_) | JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
@@ -7708,24 +7746,73 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
         ) {
             null_extend_scope(&mut right);
         }
-        // A merged key is the first column of its name on each side. A later
-        // one stays as it is (#3244).
+        // The first column of a key's name on the left is the merged key.
+        // `NATURAL` also pairs the k-th left column with the k-th right one,
+        // so a later paired column is a merged key too: an outer join can
+        // read it from the right. `USING` merges the first pair only (#3244).
+        let mut seen: HashMap<CiKey<'static>, usize> = HashMap::new();
         for (col, &repeated) in left.columns.iter_mut().zip(&left.repeated) {
-            if !repeated && let Some(key) = merged.get(CiStr::new(&col.name)) {
+            let Some(key) = merged.get(CiStr::new(&col.name)) else {
+                continue;
+            };
+            let at = seen.entry(CiKey::owned(col.name.clone())).or_default();
+            let paired = natural
+                && right_counts
+                    .get(CiStr::new(&col.name))
+                    .is_some_and(|&n| *at < n);
+            *at += 1;
+            if !repeated {
                 *col = key.clone();
+            } else if paired {
+                col.data_type = RockyType::Unknown;
+                col.nullable = true;
             }
         }
+        // The right side loses one column of a key's name for each pair.
+        let mut seen: HashMap<CiKey<'static>, usize> = HashMap::new();
         let (columns, repeated): (Vec<_>, Vec<_>) = right
             .columns
             .into_iter()
             .zip(right.repeated)
-            .filter(|(col, repeated)| *repeated || !merged.contains_key(CiStr::new(&col.name)))
+            .filter(|(col, _)| {
+                let name = CiStr::new(&col.name);
+                if !merged.contains_key(name) {
+                    return true;
+                }
+                let at = seen.entry(CiKey::owned(col.name.clone())).or_default();
+                let pairs = if natural {
+                    left_counts.get(name).copied().unwrap_or_default()
+                } else {
+                    1
+                };
+                *at += 1;
+                *at > pairs
+            })
             .unzip();
         left.columns.extend(columns);
         left.repeated.extend(repeated);
         left.relations.extend(right.relations);
     }
     left
+}
+
+fn every_target_is_duckdb(dialects: &[OperandDialect]) -> bool {
+    !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb)
+}
+
+/// Whether `join` is a `NATURAL` join that merges its keys.
+fn is_natural_join(join: &ast::JoinOperator) -> bool {
+    use ast::{JoinConstraint::Natural, JoinOperator};
+    matches!(
+        join,
+        JoinOperator::Join(Natural)
+            | JoinOperator::Inner(Natural)
+            | JoinOperator::Left(Natural)
+            | JoinOperator::LeftOuter(Natural)
+            | JoinOperator::Right(Natural)
+            | JoinOperator::RightOuter(Natural)
+            | JoinOperator::FullOuter(Natural)
+    )
 }
 
 /// Whether `join`, after the relation `previous`, is how DuckDB's
@@ -7823,8 +7910,8 @@ fn merged_join_columns(
     ) {
         return HashMap::new();
     }
-    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) has no one
-    // type: the warehouse does not join on the later column (#3229).
+    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) is given no
+    // type: which column the warehouse joins on differs by join (#3229).
     let repeated: HashSet<CiKey<'static>> = [left, right]
         .into_iter()
         .flat_map(|side| {
@@ -7899,6 +7986,7 @@ fn null_extend_scope(scope: &mut JoinScope) {
 
 fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinScope {
     // `inexact` holds positions, so it survives the alias renaming below.
+    let mut unknown_columns = false;
     let (qualifier, mut columns, inexact, alias) = match factor {
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
@@ -7916,7 +8004,11 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
         TableFactor::Derived {
             subquery, alias, ..
         } => {
-            let inferred = infer_query_types(subquery, env).unwrap_or_default();
+            // A query Rocky cannot read may have any number of columns.
+            let inferred = infer_query_types(subquery, env).unwrap_or_else(|_| {
+                unknown_columns = true;
+                SelectInference::default()
+            });
             (
                 String::new(),
                 inferred.columns,
@@ -7939,6 +8031,7 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
                 .filter(|(_, col)| scope.inexact.contains(CiStr::new(&col.name)))
                 .map(|(index, _)| index)
                 .collect();
+            unknown_columns = scope.unknown_columns;
             (String::new(), scope.columns, inexact, alias)
         }
         _ => return JoinScope::default(),
@@ -7959,10 +8052,12 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
             qualifier,
             columns: columns.clone(),
             inexact: inexact.clone(),
+            unknown_columns,
         }],
         repeated: repeated_names(&columns),
         columns,
         inexact,
+        unknown_columns,
     }
 }
 
