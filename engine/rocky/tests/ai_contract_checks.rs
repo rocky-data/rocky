@@ -225,6 +225,62 @@ async fn a_sidecar_that_cannot_take_the_checks_saves_nothing() {
     assert!(!root.join("models/orders_out.contract.toml").exists());
 }
 
+/// The sidecar write runs out of room after the contract is written. A shell
+/// file-size limit stands in for a full disk: the sidecar is over it, and
+/// every other file is under it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_write_that_fails_part_way_changes_no_file() {
+    let server = llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    std::fs::write(
+        root.join("models/orders_out.sql"),
+        "SELECT order_id, status FROM main.raw_orders",
+    )
+    .unwrap();
+    let padding = format!("# {}\n", "x".repeat(1022)).repeat(12 * 1024);
+    std::fs::write(
+        root.join("models/orders_out.toml"),
+        format!("{padding}{SIDECAR}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/orders_out.contract.toml"),
+        "[rules]\nrequired = [\"status\"]\n",
+    )
+    .unwrap();
+    let before = model_files(root);
+
+    // 8192 blocks are 4 MiB or 8 MiB: the block size of `ulimit -f` differs
+    // between shells. The sidecar is 12 MiB. Ignoring the signal makes the
+    // write return an error, as a full disk does.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 8192; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_rocky"))
+        .args(["--config", "rocky.toml", "ai-contract", "orders_out"])
+        .arg("--save")
+        .current_dir(root)
+        .env("ANTHROPIC_API_KEY", "test-key")
+        .env("ROCKY_AI_BASE_URL", server.uri())
+        .output()
+        .expect("spawn rocky");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing was saved: writing"), "{stderr}");
+    assert!(stderr.contains("orders_out.toml"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[[tests]]"), "{stdout}");
+    assert!(model_files(root) == before, "a model file changed");
+    let left: Vec<_> = std::fs::read_dir(root.join("models"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The bare name of a versioned model is a view whose `file_path` is the
 /// version declaration. That file refuses `[[tests]]`, so writing the checks
 /// there would stop every later compile.
@@ -270,6 +326,81 @@ async fn save_refuses_the_alias_of_a_versioned_model() {
     assert_eq!(model_files(root), before);
     assert!(!root.join("models/orders_out.contract.toml").exists());
     assert!(rocky(root, &server, &["compile"]).status.success());
+}
+
+/// The table is left over from an earlier strategy, so its rows are not the
+/// model's, and an ephemeral model refuses `[[tests]]` (`E038`). The strategy
+/// comes from the directory defaults, which the model's own file does not show.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ephemeral_model_with_an_old_table_gets_no_drafts() {
+    let server = llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    std::fs::write(
+        root.join("models/orders_out.sql"),
+        "SELECT order_id, status FROM main.raw_orders",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/orders_out.toml"),
+        "name = \"orders_out\"\n\n[target]\ncatalog = \"wh\"\nschema = \"main\"\n\
+         table = \"orders\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/_defaults.toml"),
+        "[strategy]\ntype = \"ephemeral\"\n",
+    )
+    .unwrap();
+    let before = model_files(root);
+
+    for args in [
+        vec!["ai-contract", "orders_out"],
+        vec!["ai-contract", "orders_out", "--save"],
+    ] {
+        let out = rocky(root, &server, &args);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("is ephemeral"), "{stderr}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(model_files(root), before);
+    assert!(!root.join("models/orders_out.contract.toml").exists());
+    assert!(rocky(root, &server, &["compile"]).status.success());
+}
+
+/// A model may already hold a filtered test on a column that gets a drafted
+/// one. The saved sidecar must still give a graph `rocky dag` can order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_beside_a_filtered_test_keeps_the_dag_readable() {
+    let server = llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    std::fs::write(
+        root.join("models/orders_out.sql"),
+        "SELECT order_id, status FROM main.raw_orders",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/orders_out.toml"),
+        format!(
+            "{SIDECAR}\n[[tests]]\ntype = \"not_null\"\ncolumn = \"order_id\"\n\
+             filter = \"order_id > 5\"\n"
+        ),
+    )
+    .unwrap();
+
+    let saved = draft(root, &server, &["--save"]);
+    let checks = saved["checks_toml"].as_str().unwrap();
+    assert!(checks.contains("type = \"not_null\""), "{checks}");
+    let out = rocky(root, &server, &["dag"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A contract in the project's `contracts/` directory wins. That is a note

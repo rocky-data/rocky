@@ -230,7 +230,9 @@ The checks follow fixed rules, with no second AI request. Rocky drafts a check o
 
 A contract may say `nullable = true` for a column that has a `not_null` check. That is not a conflict. `nullable = true` says the SQL does not prove the column is never NULL. The check looks at the rows.
 
-Review both drafts before you save them. `rocky run` runs the saved checks by default, and a failed `error` check stops the models downstream. Rocky tells you when it finds no unique key. It never drafts a check the model already has. A model with no sidecar gets no checks saved: copy the printed blocks by hand. If the save fails, Rocky still prints both drafts.
+Review both drafts before you save them. `rocky run` runs the saved checks by default, and a failed `error` check stops the models downstream. Rocky tells you when it finds no unique key. It never drafts a check the model already has. A model with no sidecar gets no checks saved: copy the printed blocks by hand. If the save fails, Rocky leaves the model's files as they were and still prints both drafts.
+
+An ephemeral model is refused, because Rocky builds no table for it. Draft the contract for a model that reads it.
 
 For a [versioned model](/concepts/model-governance/), save the drafts for one version, such as `orders_v2`. `--save` refuses the bare name `orders`, which is a view with no files of its own.
 

@@ -129,8 +129,8 @@ pub use ai::{
 };
 pub use ai_contract::{
     CellValues, LiveLeafSchemas, contract_notes, describe_leaf_sources, leaf_source_reads,
-    live_describe_scope, overlay_live_schemas, profile_column, profile_data_regions,
-    run_ai_contract,
+    live_describe_scope, no_table_reason, overlay_live_schemas, profile_column,
+    profile_data_regions, run_ai_contract,
 };
 pub use apply::{
     EmptyTouched, PolicyGate, evaluate_apply_policy, evaluate_apply_policy_durable,

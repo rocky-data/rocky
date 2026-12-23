@@ -3647,6 +3647,21 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&model_name));
         }
 
+        // An ephemeral model has no table: refuse before any query.
+        let no_table = compiled
+            .project
+            .models
+            .iter()
+            .find(|m| m.config.name == model_name)
+            .and_then(rocky_cli::commands::no_table_reason);
+        if no_table.is_some() {
+            return Ok(Json(AiContractResult {
+                model: model_name,
+                message: no_table,
+                ..Default::default()
+            }));
+        }
+
         // Type the leaf sources from the warehouse and compile again, for
         // this tool only. A transformation-only project has an empty schema
         // cache, so every leaf column is otherwise `Unknown`: the validator

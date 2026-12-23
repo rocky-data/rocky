@@ -250,7 +250,7 @@ With `--save`, each assertion is written as a `.sql` file under `tests/`. `rocky
 
 ## `rocky ai-contract`
 
-Draft a data contract and matching data checks from a model's observed data. Rocky profiles the target table once, sends the shape to Anthropic, and prints both drafts. The checks are `[[tests]]` blocks, drafted from the same profile by [fixed rules](/guides/ai-features/#7-draft-a-data-contract-and-its-checks) with no second request. It works on any configured warehouse. The profile reads the whole table, once per column, which costs money on a metered warehouse such as Snowflake, BigQuery or Databricks.
+Draft a data contract and matching data checks from a model's observed data. Rocky profiles the target table once, sends the shape to Anthropic, and prints both drafts. The checks are `[[tests]]` blocks, drafted from the same profile by [fixed rules](/guides/ai-features/#7-draft-a-data-contract-and-its-checks) with no second request. It works on any configured warehouse. An ephemeral model is refused, because it has no table. The profile reads the whole table, once per column, which costs money on a metered warehouse such as Snowflake, BigQuery or Databricks.
 
 ```bash
 rocky ai-contract <model> [flags]
@@ -266,7 +266,7 @@ rocky ai-contract <model> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--save` | `bool` | `false` | Write the contract to `<model file>.contract.toml` beside the model file, and add the checks to the model's sidecar. A model with no sidecar gets only the contract. If the sidecar cannot take the checks, nothing is saved: Rocky prints both drafts and exits non-zero. Refused for the bare name of a versioned model. |
+| `--save` | `bool` | `false` | Write the contract to `<model file>.contract.toml` beside the model file, and add the checks to the model's sidecar. A model with no sidecar gets only the contract. If either file cannot be written, or the sidecar cannot take the checks, nothing is saved: Rocky prints both drafts and exits non-zero. Refused for the bare name of a versioned model. |
 | `--with-data` | `bool` | `false` | Also send observed cell **values** (min/max and samples of low-cardinality columns). Without it, only the schema and the row, null and distinct counts leave the machine. |
 | `--models <PATH>` | `string` | `models` | Models directory. |
 
