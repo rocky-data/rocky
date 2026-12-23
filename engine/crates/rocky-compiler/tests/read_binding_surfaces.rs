@@ -895,6 +895,57 @@ fn a_listed_name_over_known_positions_keeps_its_nullability() {
     }
 }
 
+/// A listed name that repeats a column the list leaves alone has no one
+/// type, qualified or not: DuckDB gives it the listed position (#3229).
+#[test]
+fn a_listed_name_that_repeats_a_later_column_is_unknown() {
+    for reader in [
+        "SELECT k.ts FROM up AS k(ts)",
+        "SELECT ts FROM up AS k(ts) CROSS JOIN raw.other AS o",
+        "WITH x AS (SELECT * FROM up AS k(ts)) SELECT x.ts FROM x",
+        "WITH k(ts) AS (SELECT id, ts FROM up) SELECT k.ts FROM k",
+    ] {
+        let result = compile_reader(
+            "SELECT id, CAST(ts AS DATE) AS ts FROM raw.events",
+            reader,
+            "",
+        );
+        let columns = &result.type_check.typed_models["reader"];
+        assert_eq!(
+            (&columns[0].data_type, columns[0].nullable),
+            (&RockyType::Unknown, true),
+            "{reader}"
+        );
+    }
+}
+
+/// A `USING` or `NATURAL` key that one side exposes twice has no one type
+/// either: DuckDB joins on the first column, not the later one (#3229).
+#[test]
+fn a_repeated_name_under_a_merged_join_is_unknown() {
+    for reader in [
+        "SELECT ts FROM raw.other AS o RIGHT JOIN up AS k(ts) USING (ts)",
+        "SELECT ts FROM raw.other AS o FULL JOIN up AS k(ts) USING (ts)",
+        "SELECT ts FROM raw.other AS o NATURAL RIGHT JOIN up AS k(ts)",
+        "SELECT * FROM raw.other AS o RIGHT JOIN up AS k(ts) USING (ts)",
+        "SELECT ts FROM up AS k(ts) JOIN raw.other AS o USING (ts)",
+        "SELECT * FROM up AS k(ts) LEFT JOIN raw.other AS o USING (ts)",
+    ] {
+        let result = compile_reader(
+            "SELECT id, CAST(ts AS DATE) AS ts FROM raw.events",
+            reader,
+            "",
+        );
+        let columns = &result.type_check.typed_models["reader"];
+        let ts = columns.iter().find(|c| c.name == "ts").expect("ts column");
+        assert_eq!(
+            (&ts.data_type, ts.nullable),
+            (&RockyType::Unknown, true),
+            "{reader}: {columns:?}"
+        );
+    }
+}
+
 /// A star over a model whose positions are not known keeps every listed and
 /// known name, and traces none (#3197).
 #[test]
