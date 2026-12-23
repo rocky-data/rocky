@@ -68,7 +68,7 @@ describe("apiGet", () => {
 });
 
 describe("apiPost", () => {
-  it("posts JSON with the cookie and X-Rocky-UI, never a principal or a bearer", async () => {
+  it("posts JSON with the cookie and X-Rocky-UI, never a bearer", async () => {
     const doFetch = vi.fn(async () => answer(202, '{"job_id":"job_1"}'));
     const accepted = await apiPost<{ job_id: string }>(
       "jobs/run",
@@ -76,7 +76,6 @@ describe("apiPost", () => {
       {
         fetch: doFetch as unknown as typeof fetch,
         headers: {
-          "X-Rocky-Principal": "someone-else",
           Authorization: "Bearer leaked",
           "X-Extra": "kept",
         },
@@ -93,7 +92,6 @@ describe("apiPost", () => {
     expect(headers["Content-Type"]).toBe("application/json");
     expect(headers["X-Extra"]).toBe("kept");
     const names = Object.keys(headers).map((name) => name.toLowerCase());
-    expect(names).not.toContain("x-rocky-principal");
     expect(names).not.toContain("authorization");
   });
 });

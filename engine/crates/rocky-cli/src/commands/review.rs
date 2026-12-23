@@ -5845,7 +5845,7 @@ mod tests {
                 &Default::default(),
                 &ledger,
                 &[],
-                crate::commands::apply::GateSubjects::ReplicationTargets,
+                crate::commands::apply::GateSubjects::ReplicationTargets(&Default::default()),
                 &mut Vec::new(),
             );
             let rows = ledger.list_policy_decisions().unwrap();
