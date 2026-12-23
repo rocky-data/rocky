@@ -657,6 +657,12 @@ pub struct LineageResult {
     /// extraction to resolve reads through a CTE (#2307); not serialized.
     #[serde(skip)]
     column_origins: Vec<Option<ColumnOrigin>>,
+    /// A read here, or in a `WITH` body under it, names a column that only a
+    /// column list gave, so it traces to no source ([`CteRead::Listed`],
+    /// #3197). Built during extraction for [`Self::lineage_gaps`]; not
+    /// serialized.
+    #[serde(skip)]
+    reads_listed_name: bool,
 }
 
 impl LineageResult {
@@ -680,6 +686,7 @@ impl LineageResult {
             row_selection: Vec::new(),
             lineage_gaps: None,
             column_origins: Vec::new(),
+            reads_listed_name: false,
         }
     }
 }
@@ -908,7 +915,8 @@ pub fn extract_lineage_with(sql: &str, dialect: ParseDialect) -> Result<LineageR
                 || result
                     .row_selection
                     .iter()
-                    .any(|r| r.source_table.is_none());
+                    .any(|r| r.source_table.is_none())
+                || result.reads_listed_name;
             if unattributed {
                 gaps.insert(LineageGap::UnattributedColumn);
             }
@@ -1156,6 +1164,8 @@ struct CteBody {
     star_list: Vec<String>,
     /// See [`TableReference::derived_list_unplaced`].
     list_unplaced: bool,
+    /// See [`LineageResult::reads_listed_name`].
+    reads_listed_name: bool,
 }
 
 impl CteBody {
@@ -1265,7 +1275,10 @@ impl CteBody {
     /// body may have a `WITH` clause of its own, which the scope around the
     /// body does not hold (#3038).
     fn from_result(result: &LineageResult) -> Self {
-        let mut body = CteBody::default();
+        let mut body = CteBody {
+            reads_listed_name: result.reads_listed_name,
+            ..CteBody::default()
+        };
         for (i, col) in result.columns.iter().enumerate() {
             let origin = result.column_origins.get(i).cloned().flatten();
             // One entry per source column of an expression (#2318): the later
@@ -1297,18 +1310,18 @@ impl CteBody {
                     }
                 };
             let mut carried: Vec<StarModifiers> = Vec::new();
-            let mut lists: Vec<(&[String], bool)> = Vec::new();
+            let mut lists: Vec<(&[String], bool, StarModifiers)> = Vec::new();
             for t in &result.source_tables {
                 let list = if t.column_list.is_empty() {
                     &t.derived_column_list
                 } else {
                     &t.column_list
                 };
+                let own_t = own.for_relation(&relation_names(t));
                 if !list.is_empty() || t.derived_list_unplaced {
-                    lists.push((list, t.derived_list_unplaced));
+                    lists.push((list, t.derived_list_unplaced, own_t.clone()));
                 }
                 body.star_reads_with_name |= t.star_reads_with_name;
-                let own_t = own.for_relation(&relation_names(t));
                 match t.binding {
                     TableBinding::Cte => {
                         // One entry per origin of a column: the ones after
@@ -1344,18 +1357,20 @@ impl CteBody {
             // it replaced is unknown.
             match lists.as_slice() {
                 [] => {}
-                [(list, unplaced)] if result.source_tables.len() == 1 && own.is_empty() => {
+                [(list, unplaced, _)] if result.source_tables.len() == 1 && own.is_empty() => {
                     body.star_list = list.to_vec();
                     body.list_unplaced = *unplaced;
                 }
                 _ => {
                     body.list_unplaced = true;
-                    for name in lists.iter().flat_map(|(list, _)| list.iter()) {
-                        // This star drops an excluded name.
-                        if own.column(name) != StarColumn::Excluded
-                            && !body.star_list.contains(name)
-                        {
-                            body.star_list.push(name.clone());
+                    for (list, _, own_t) in &lists {
+                        for name in *list {
+                            // This star drops a name excluded for the relation.
+                            if own_t.column(name) != StarColumn::Excluded
+                                && !body.star_list.contains(name)
+                            {
+                                body.star_list.push(name.clone());
+                            }
                         }
                     }
                 }
@@ -1397,6 +1412,13 @@ impl CteBody {
             .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
+    /// Whether a column list over the body's star gave the name `column`.
+    fn lists(&self, column: &str) -> bool {
+        self.star_list
+            .iter()
+            .any(|listed| listed.eq_ignore_ascii_case(column))
+    }
+
     /// The origin of `column` read from this CTE. A column the body does not
     /// list passes through its `SELECT *` only when exactly one table feeds
     /// the star; with several, the owner is unknown.
@@ -1411,13 +1433,7 @@ impl CteBody {
         match self.star_sources.as_slice() {
             // A name a column list gave: which table column it is stays
             // unknown here (#3197).
-            _ if self
-                .star_list
-                .iter()
-                .any(|listed| listed.eq_ignore_ascii_case(column)) =>
-            {
-                Vec::new()
-            }
+            _ if self.lists(column) => Vec::new(),
             // The column may come from the `WITH` name that is not listed.
             _ if self.star_reads_with_name => Vec::new(),
             [only] => {
@@ -1500,6 +1516,9 @@ enum CteRead {
     Origins(Vec<ColumnOrigin>),
     /// The read goes through a CTE whose column origin is unknown.
     Unknown,
+    /// The read names a column that a column list gave. It is a column of the
+    /// table under another name, and which one is not known here (#3197).
+    Listed,
 }
 
 fn read_through_cte(table: &str, column: &str, source_tables: &[TableReference]) -> CteRead {
@@ -1539,22 +1558,27 @@ fn read_through_cte(table: &str, column: &str, source_tables: &[TableReference])
         }
     };
     match relation.binding {
-        // `FROM u AS k(z)`: `z` is a column of `u` under another name, and
-        // which one is not known here (#3197).
+        // `FROM u AS k(z)`.
         TableBinding::Physical
             if relation
                 .column_list
                 .iter()
                 .any(|listed| listed.eq_ignore_ascii_case(column)) =>
         {
-            CteRead::Unknown
+            CteRead::Listed
         }
         TableBinding::Physical => CteRead::NotCte,
         TableBinding::Unsure => CteRead::Unknown,
-        TableBinding::Cte => match relation.body.as_ref().map(|body| body.origins_of(column)) {
-            Some(origins) if !origins.is_empty() => CteRead::Origins(origins),
-            _ => CteRead::Unknown,
-        },
+        TableBinding::Cte => {
+            let Some(body) = relation.body.as_ref() else {
+                return CteRead::Unknown;
+            };
+            match body.origins_of(column) {
+                origins if !origins.is_empty() => CteRead::Origins(origins),
+                _ if body.lists(column) => CteRead::Listed,
+                _ => CteRead::Unknown,
+            }
+        }
     }
 }
 
@@ -1582,7 +1606,7 @@ fn resolve_row_selection(
                 ..rs.clone()
             })
             .collect(),
-        CteRead::Unknown => vec![RowSelectionLineage {
+        CteRead::Unknown | CteRead::Listed => vec![RowSelectionLineage {
             source_table: None,
             ..rs
         }],
@@ -1601,13 +1625,20 @@ fn resolve_row_selection(
 fn resolve_through_ctes(result: &mut LineageResult) {
     let mut columns = Vec::with_capacity(result.columns.len());
     let mut origins = Vec::with_capacity(result.columns.len());
+    let mut reads_listed_name = result
+        .source_tables
+        .iter()
+        .filter_map(|t| t.body.as_ref())
+        .any(|body| body.reads_listed_name);
     for mut col in std::mem::take(&mut result.columns) {
         let Some(table) = col.source_table.clone() else {
             columns.push(col);
             origins.push(None);
             continue;
         };
-        match read_through_cte(&table, &col.source_column, &result.source_tables) {
+        let read = read_through_cte(&table, &col.source_column, &result.source_tables);
+        reads_listed_name |= matches!(read, CteRead::Listed);
+        match read {
             CteRead::NotCte => {
                 let origin = match find_relation(&table, &result.source_tables) {
                     Some(t) if t.name == "(subquery)" => None,
@@ -1645,7 +1676,7 @@ fn resolve_through_ctes(result: &mut LineageResult) {
                     columns.push(entry);
                 }
             }
-            CteRead::Unknown => {
+            CteRead::Unknown | CteRead::Listed => {
                 col.source_table = None;
                 columns.push(col);
                 origins.push(None);
@@ -1669,6 +1700,7 @@ fn resolve_through_ctes(result: &mut LineageResult) {
         .unzip();
     result.columns = columns;
     result.column_origins = origins;
+    result.reads_listed_name = reads_listed_name;
     let source_tables = &result.source_tables;
     let mut seen = HashSet::new();
     result.row_selection = std::mem::take(&mut result.row_selection)
@@ -2127,6 +2159,7 @@ fn extract_set_expr_lineage(
                 row_selection,
                 lineage_gaps: None,
                 column_origins: Vec::new(),
+                reads_listed_name: false,
             };
             result.add_nested(nested);
             resolve_through_ctes(&mut result);

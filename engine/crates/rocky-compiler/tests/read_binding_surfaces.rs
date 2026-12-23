@@ -22,6 +22,7 @@ use rocky_compiler::operand_check::{
     OperandDialect, TargetDialects, check_operand_types_per_model,
 };
 use rocky_compiler::types::{RockyType, TypedColumn};
+use rocky_sql::lineage::LineageGap;
 
 fn write_model(dir: &Path, name: &str, table: &str, sql: &str, extra: &str) {
     std::fs::write(
@@ -1056,4 +1057,127 @@ fn an_excluded_name_of_a_column_list_is_not_listed() {
         column_list_model("SELECT * FROM (SELECT * EXCLUDE (a) FROM up AS k(a)) AS d");
     assert!(!names.iter().any(|n| n == "a"), "{names:?}");
     assert!(!missing);
+}
+
+/// The edges into `reader` as `(output, source column)`, its columns and its
+/// lineage gaps.
+#[allow(clippy::type_complexity)]
+fn reader_lineage(up: &str, reader: &str) -> (Vec<(String, String)>, Vec<String>, Vec<LineageGap>) {
+    let result = compile_reader(up, reader, "");
+    let graph = &result.semantic_graph;
+    let mut edges: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|e| &*e.target.model == "reader")
+        .map(|e| (e.target.column.to_string(), e.source.column.to_string()))
+        .collect();
+    edges.sort();
+    let schema = graph.model_schema("reader").expect("schema");
+    let names = schema.columns.iter().map(|c| c.name.clone()).collect();
+    (edges, names, schema.lineage_gaps.clone().expect("gaps"))
+}
+
+/// An upstream whose columns are listed but not proven complete.
+const UNPROVEN_UP: &str = "SELECT * FROM raw.events";
+/// An upstream whose columns and positions are known.
+const KNOWN_UP: &str = "SELECT id, ts FROM raw.events";
+
+/// A list over a `*` that traces no column says so in the lineage gaps: the
+/// upstream's positions are unknown, or the list has no place (#3197).
+#[test]
+fn a_column_list_that_traces_no_star_column_sets_the_gap() {
+    for (up, reader) in [
+        (
+            UNPROVEN_UP,
+            "WITH i(a) AS (SELECT * FROM up) SELECT * FROM i",
+        ),
+        (
+            UNPROVEN_UP,
+            "WITH i AS (SELECT * FROM up AS k(a)) SELECT * FROM i",
+        ),
+        (
+            UNPROVEN_UP,
+            "WITH i AS (SELECT * FROM up) SELECT * FROM i AS k(a)",
+        ),
+        // A list that changes nothing.
+        (
+            UNPROVEN_UP,
+            "WITH i(id) AS (SELECT * FROM up) SELECT * FROM i",
+        ),
+        (UNPROVEN_UP, "SELECT * FROM up AS k(a)"),
+        (
+            KNOWN_UP,
+            "WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i",
+        ),
+        // The star excludes every listed name.
+        (
+            KNOWN_UP,
+            "WITH d AS (SELECT * EXCLUDE (a) FROM up AS k(a)) SELECT * FROM d",
+        ),
+    ] {
+        let (edges, _, gaps) = reader_lineage(up, reader);
+        assert_eq!(edges, [], "{reader}");
+        assert_eq!(gaps, [LineageGap::UnresolvedStar], "{reader}");
+    }
+}
+
+/// A list whose every column traces sets no gap, and neither does a star with
+/// no list over the same upstream (#3197).
+#[test]
+fn a_column_list_that_traces_every_column_sets_no_gap() {
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    for reader in [
+        "WITH i(a) AS (SELECT * FROM up) SELECT * FROM i",
+        "WITH i AS (SELECT * FROM up AS k(a)) SELECT * FROM i",
+        "WITH i AS (SELECT * FROM up) SELECT * FROM i AS k(a)",
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, [pair("a", "id"), pair("ts", "ts")], "{reader}");
+        assert_eq!(gaps, [], "{reader}");
+    }
+    let (edges, _, gaps) =
+        reader_lineage(UNPROVEN_UP, "WITH i AS (SELECT * FROM up) SELECT * FROM i");
+    assert_eq!(edges, [pair("id", "id"), pair("ts", "ts")]);
+    assert_eq!(gaps, []);
+}
+
+/// A listed name read by name inside a `WITH` body traces to no source, and
+/// the gap reaches the query that reads the body (#3197).
+#[test]
+fn a_listed_name_read_inside_a_with_body_sets_the_gap() {
+    for reader in [
+        "WITH i(id) AS (SELECT * FROM up), x AS (SELECT id FROM i) SELECT * FROM x",
+        "WITH i(id) AS (SELECT * FROM up), x AS (SELECT id FROM i), y AS (SELECT * FROM x) \
+         SELECT id FROM y",
+        "WITH i(a) AS (SELECT * FROM up), x AS (SELECT COALESCE(a, ts) AS c FROM i) \
+         SELECT c FROM x",
+        "WITH i AS (SELECT *, 1 AS v FROM up AS k(a)), x AS (SELECT a FROM i) SELECT * FROM x",
+        "WITH x AS (SELECT k.a FROM up AS k(a)) SELECT * FROM x",
+    ] {
+        let (_, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(gaps, [LineageGap::UnattributedColumn], "{reader}");
+    }
+    // A name the list does not give still traces, with no gap.
+    for reader in [
+        "WITH i(a) AS (SELECT * FROM up), x AS (SELECT ts FROM i) SELECT * FROM x",
+        "WITH x AS (SELECT k.ts FROM up AS k(a)) SELECT * FROM x",
+        "WITH i(a) AS (SELECT * FROM up), x AS (SELECT a FROM i) SELECT ts FROM up",
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, [("ts".to_string(), "ts".to_string())], "{reader}");
+        assert_eq!(gaps, [], "{reader}");
+    }
+}
+
+/// A name one relation's star excludes is not listed, when another relation
+/// has a star of its own (#3197).
+#[test]
+fn a_name_excluded_for_one_relation_is_not_listed() {
+    let (edges, names, gaps) = reader_lineage(
+        KNOWN_UP,
+        "WITH d AS (SELECT k.* EXCLUDE (a), o.* FROM up AS k(a), raw.other AS o) SELECT * FROM d",
+    );
+    assert_eq!(names, ["id", "ts"]);
+    assert_eq!(edges, []);
+    assert_eq!(gaps, [LineageGap::UnresolvedStar]);
 }

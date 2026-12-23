@@ -697,7 +697,9 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
 /// body, as `(output name, source column, effect)`. The inner star's
 /// modifiers act on the source's names, then a column list renames them
 /// ([`lineage::TableReference::derived_column_list`], #3197), then the outer
-/// star's modifiers act on the new names.
+/// star's modifiers act on the new names. With
+/// [`lineage::TableReference::derived_list_unplaced`] set, no name has a
+/// source column, also when a star excluded every listed name.
 fn star_columns<'a>(
     names: impl Iterator<Item = &'a str>,
     table_ref: &'a lineage::TableReference,
@@ -711,8 +713,9 @@ fn star_columns<'a>(
         let through = outer
             .over(&table_ref.star_modifiers)
             .for_relation(source_names);
+        let placed = !table_ref.derived_list_unplaced;
         return names
-            .map(|name| (name, Some(name), through.column(name)))
+            .map(|name| (name, placed.then_some(name), through.column(name)))
             .collect();
     }
     let kept = names.filter(|name| inner.column(name) != StarColumn::Excluded);
@@ -1312,12 +1315,17 @@ pub fn build_semantic_graph(
                         if through.unmodelled {
                             continue;
                         }
+                        // A list over unknown positions traces no column, as
+                        // for a table read directly (#3197).
+                        let positions_known = positions_known(inner_name);
+                        star_unresolved |=
+                            !table_ref.derived_column_list.is_empty() && !positions_known;
                         for (name, source, effect) in star_columns(
                             inner_columns.into_iter(),
                             table_ref,
                             &rel,
                             &inner_names,
-                            positions_known(inner_name),
+                            positions_known,
                         ) {
                             if effect == StarColumn::Excluded {
                                 continue;
