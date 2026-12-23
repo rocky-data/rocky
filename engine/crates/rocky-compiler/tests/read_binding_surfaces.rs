@@ -712,3 +712,213 @@ fn a_left_out_with_name_keeps_the_lineage_gap() {
         "{gaps:?}"
     );
 }
+
+/// A column list on a plain table's alias renames its first columns by
+/// position, and the star claims no renamed name (#3197).
+#[test]
+fn a_column_list_on_a_table_alias_renames_by_position() {
+    for (sql, expected, missing) in [
+        // A model upstream and a source table, both with known columns.
+        ("SELECT * FROM up AS k(a)", &["a", "ts", "s"][..], false),
+        ("SELECT * FROM raw.events AS k(a)", &["a", "ts", "s"], false),
+        ("SELECT * FROM up AS k(a, day)", &["a", "day", "s"], true),
+        (
+            "SELECT * FROM raw.events AS k(a, day)",
+            &["a", "day", "s"],
+            true,
+        ),
+        // Columns not known: none is claimed.
+        ("SELECT * FROM raw.unknown AS k(a)", &[], true),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(column_list_model(sql), (expected, missing), "{sql}");
+    }
+}
+
+/// `x AS (SELECT * FROM i)` has `i`'s positions, so a second column list
+/// renames them too (#3197).
+#[test]
+fn a_column_list_applies_over_a_bare_star_of_a_renamed_with_name() {
+    for (sql, expected) in [
+        (
+            "WITH i(a) AS (SELECT ts, id FROM up UNION ALL SELECT ts, id + 5 FROM up), \
+             x AS (SELECT * FROM i) SELECT * FROM x AS k(ts)",
+            ["ts", "id"],
+        ),
+        (
+            "WITH i(z) AS (SELECT id, ts FROM up), x(y) AS (SELECT * FROM i) SELECT * FROM x",
+            ["y", "ts"],
+        ),
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (expected.map(String::from).to_vec(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// A star over a renamed column of a model traces it to the column at that
+/// position, and keeps its type (#3197).
+#[test]
+fn a_renamed_column_traces_to_the_column_at_its_position() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", "SELECT id, ts FROM raw.events", "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "SELECT * FROM up AS k(a)",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![
+                column("id", RockyType::Int64),
+                column("ts", RockyType::Date),
+            ],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let traced: Vec<(&str, &str)> = result
+        .semantic_graph
+        .edges
+        .iter()
+        .filter(|edge| &*edge.target.model == "reader")
+        .map(|edge| (&*edge.source.column, &*edge.target.column))
+        .collect();
+    assert_eq!(traced, vec![("id", "a"), ("ts", "ts")]);
+    let types: Vec<(&str, &RockyType)> = result.type_check.typed_models["reader"]
+        .iter()
+        .map(|column| (column.name.as_str(), &column.data_type))
+        .collect();
+    assert_eq!(
+        types,
+        vec![("a", &RockyType::Int64), ("ts", &RockyType::Date)]
+    );
+}
+
+/// Compile `up` and `reader`, with `raw.events` and `raw.other` known.
+fn compile_reader(up: &str, reader: &str, extra: &str) -> CompileResult {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", up, "");
+    write_model(dir.path(), "reader", "reader", reader, extra);
+    let columns = || {
+        vec![
+            column("id", RockyType::Int64),
+            column("ts", RockyType::Date),
+        ]
+    };
+    compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.events".to_string(), columns()),
+            ("raw.other".to_string(), columns()),
+        ]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile")
+}
+
+/// A `*` over two relations is not the `WITH` name's positions, also when
+/// only one of them is a table (#3197).
+#[test]
+fn a_star_over_a_join_with_a_derived_table_has_no_known_positions() {
+    for from in [
+        "(SELECT 1 AS v) CROSS JOIN i",
+        "(SELECT 1 AS v), i",
+        "i CROSS JOIN (SELECT 1 AS v)",
+    ] {
+        let sql = format!(
+            "WITH i(ts) AS (SELECT ts FROM up), x AS (SELECT * FROM {from}) \
+             SELECT * FROM x AS k(d)"
+        );
+        assert!(!column_list_model(&sql).1, "{sql}");
+    }
+}
+
+/// A watermark renamed by an alias column list is still a column passed
+/// straight through from one table (#3197).
+#[test]
+fn a_watermark_named_by_a_column_list_passes_through_a_join() {
+    let result = compile_reader(
+        "SELECT id, ts FROM raw.events",
+        "SELECT k.wm, o.id FROM raw.events AS k(key, wm) JOIN raw.other AS o ON o.id = k.key",
+        "[strategy]\ntype = \"incremental\"\ntimestamp_column = \"wm\"\n",
+    );
+    let errors: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == "reader" && &*d.code == "E046")
+        .map(|d| &*d.message)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A listed name is never claimed non-null when the upstream's positions are
+/// not known: the column there may be another one (#3197).
+#[test]
+fn a_listed_name_over_unknown_positions_stays_nullable() {
+    let up = "SELECT x.*, e.id AS one FROM raw.unknown AS x CROSS JOIN raw.events AS e";
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "WITH x AS (SELECT * FROM up) SELECT k.a FROM x AS k(a)",
+        "SELECT k.a FROM (SELECT * FROM up) AS k(a)",
+    ] {
+        let result = compile_reader(up, reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert!(columns.iter().all(|c| c.nullable), "{reader}: {columns:?}");
+    }
+}
+
+/// Over a table of known positions a listed name keeps its non-null answer
+/// (#3197).
+#[test]
+fn a_listed_name_over_known_positions_keeps_its_nullability() {
+    for reader in [
+        "SELECT k.a FROM up AS k(a)",
+        "SELECT k.a FROM raw.events AS k(a)",
+    ] {
+        let result = compile_reader("SELECT id, ts FROM raw.events", reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        assert_eq!(
+            (&columns[0].data_type, columns[0].nullable),
+            (&RockyType::Int64, false),
+            "{reader}"
+        );
+    }
+}
+
+/// A star over a model whose positions are not known keeps every listed and
+/// known name, and traces none (#3197).
+#[test]
+fn a_column_list_over_unknown_positions_traces_nothing() {
+    let result = compile_reader(
+        "SELECT *, 1 AS one FROM raw.unknown",
+        "SELECT * FROM up AS k(a)",
+        "",
+    );
+    let names: Vec<&str> = result
+        .semantic_graph
+        .model_schema("reader")
+        .expect("schema")
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "one"]);
+    assert!(
+        result
+            .semantic_graph
+            .edges
+            .iter()
+            .all(|edge| &*edge.target.model != "reader"),
+        "{:?}",
+        result.semantic_graph.edges
+    );
+}
