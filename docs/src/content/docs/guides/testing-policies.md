@@ -33,7 +33,7 @@ A `rocky run --branch <name>` writes branch schemas, not production. `default_ag
 | `quality` with `[checks.quarantine]` on | Per listed table, what the mode writes: `split` writes `<table><suffix_valid>` and `<table><suffix_quarantine>` (`t__valid`, `t__quarantine` by default) and a working table `_quarantine_labels_<token>` (match it with `_quarantine_labels_*`), `drop` writes `<table><suffix_valid>`, `tag` rewrites `<table>`. A table entry with no `table` is seen as `catalog.schema`. |
 | `quality` without quarantine | Nothing. It only reads, so no rule applies. |
 
-These names carry no tags, layer, classifications or contract, so a rule scoped by those keys does not match them. `any = true` does. A table named like a compiled model of the project takes that model's attributes. An agent's `rocky run --dag`, and a `--dag` apply, refuse such a table when the models directory does not compile and a rule or a freeze that covers the table is scoped by those keys.
+These names carry no tags, layer, classifications or contract, so a rule scoped by those keys does not match them. `any = true` does. A table named like a compiled model of the project takes that model's attributes. A `--dag` apply also judges such a table by name alone and keeps the stricter verdict, unless a model the graph runs has that name. An agent's `rocky run --dag`, and a `--dag` apply, refuse such a table when the models directory does not compile and a rule or a freeze that covers the table is scoped by those keys.
 
 ## Writing scenarios
 
