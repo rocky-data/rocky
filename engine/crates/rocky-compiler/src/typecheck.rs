@@ -1613,7 +1613,7 @@ fn select_names_are_fixed(select: &ast::Select, plain_star_is_known: bool) -> bo
 ///
 /// | Code  | Severity | Meaning |
 /// |-------|----------|---------|
-/// | E020  | Error    | `time_column` not in the model's output schema |
+/// | E020  | Error    | `time_column` not in the model's output schema, or a `[[surrogate_key]]` column |
 /// | E021  | Error    | `time_column` is not a date/timestamp type |
 /// | E022  | Error    | `time_column` is nullable |
 /// | E023  | Error    | `time_column` failed SQL identifier validation |
@@ -1657,22 +1657,38 @@ fn check_time_interval_strategy(
         );
     }
 
-    // E020: time_column must exist in the typed output schema.
-    let column = typed_cols.iter().find(|c| c.name == *time_column);
+    // E020: time_column must exist in the typed output schema, and the model's
+    // own SELECT must produce it. A `[[surrogate_key]]` column is in the schema
+    // (#3257), but it is a hash added around the SELECT: the partition filter
+    // would compare it with a timestamp, match nothing, and a re-run would
+    // insert the same rows again. Keys that cannot be read add no column.
+    let keys: Vec<String> =
+        match rocky_core::models::surrogate_keys_for_model_file(&model.file_path) {
+            Ok(Some((_, specs))) => specs.into_iter().map(|spec| spec.name).collect(),
+            _ => Vec::new(),
+        };
+    let is_key = keys.iter().any(|key| key == time_column);
+    let column = typed_cols
+        .iter()
+        .find(|c| !is_key && c.name == *time_column);
     let Some(column) = column else {
+        let problem = if is_key {
+            "is a [[surrogate_key]] column, not a column of the SELECT, in"
+        } else {
+            "is not in the output schema of"
+        };
         diagnostics.push(
             Diagnostic::error(
                 E020,
                 model_name,
-                format!(
-                    "time_column '{time_column}' is not in the output schema of model '{model_name}'"
-                ),
+                format!("time_column '{time_column}' {problem} model '{model_name}'"),
             )
             .with_suggestion(format!(
                 "Available columns: {}",
                 typed_cols
                     .iter()
                     .map(|c| c.name.as_str())
+                    .filter(|name| !keys.iter().any(|key| key == name))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -17394,6 +17410,37 @@ mod tests {
             RockyType::DecimalUnsized { scale: None }
         );
         assert!(column(&result, "m", "amount").nullable);
+    }
+
+    /// A `[[surrogate_key]]` column is in the schema of a `time_interval`
+    /// model, but it cannot be the partition column (#3257).
+    #[test]
+    fn a_surrogate_key_as_the_time_column_raises_e020() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("m.toml"),
+            "[[surrogate_key]]\nname = \"sk\"\ncolumns = [\"order_date\"]\n",
+        )
+        .unwrap();
+        let mut model = make_model(
+            "m",
+            "SELECT CAST(order_date AS DATE) AS order_date FROM raw.orders \
+             WHERE order_date >= @start_date AND order_date < @end_date",
+        );
+        model.file_path = dir.path().join("m.sql");
+        model.config.strategy = StrategyConfig::TimeInterval {
+            time_column: "sk".to_string(),
+            granularity: TimeGrain::Day,
+            lookback: 0,
+            batch_size: NonZeroU32::new(1).unwrap(),
+            first_partition: None,
+        };
+        let config = crate::compile::CompilerConfig::default();
+        let result =
+            crate::compile::compile_preloaded_models(vec![model], &config).expect("compile");
+        // The key is in the schema, so only the refusal keeps it out.
+        column(&result, "m", "sk");
+        assert!(has_code(&result, "E020"), "{:?}", result.diagnostics);
     }
 
     /// Why `E022` is withheld for a cast over an unknown input: the cast gives
