@@ -107,7 +107,7 @@ The groups and their order match `rocky --help`. The core commands come first.
 | [`ai-sync`](/reference/commands/ai/#rocky-ai-sync) | Propose model updates after a source schema changes. |
 | [`ai-explain`](/reference/commands/ai/#rocky-ai-explain) | Describe what a model does, in plain English. |
 | [`ai-test`](/reference/commands/ai/#rocky-ai-test) | Draft test assertions from a model's intent. |
-| <span id="rocky-ai-contract"></span>[`ai-contract`](/reference/commands/ai/#rocky-ai-contract) | Draft a data contract from a model's observed data. |
+| <span id="rocky-ai-contract"></span>[`ai-contract`](/reference/commands/ai/#rocky-ai-contract) | Draft a data contract and matching data checks from a model's observed data. |
 | [`mcp`](/reference/commands/ai/#rocky-mcp) | Serve Rocky's tools to an AI agent over MCP. |
 
 ### Integrations and tooling
