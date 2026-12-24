@@ -268,10 +268,8 @@ pub enum UnboundReason {
     CatalogNotEstablished,
 }
 
-/// `referenced_tables` already lowercases and unquotes what the parser
-/// returns, so folding the READ side here is defense-in-depth; the fold is
-/// load-bearing for the TARGET side (configured `[target]` components come
-/// through verbatim).
+/// Both sides need it: configured `[target]` components come through
+/// verbatim, and so do the reads `table_reads_spelled` returns (#3230).
 ///
 /// Public because the compile-time resolver asks the same question about the
 /// same two strings (#1354) and a second spelling of this fold is a second
@@ -558,7 +556,7 @@ pub fn derive_physical_edges(
     // parser lists twice is reported once.
     let mut reported_unbound: HashSet<(String, String)> = HashSet::new();
     for m in models {
-        let reads = match rocky_sql::lineage::table_reads_with(m.sql, m.parse_dialect) {
+        let reads = match rocky_sql::lineage::table_reads_spelled(m.sql, m.parse_dialect) {
             Ok(reads) => reads,
             Err(_) => {
                 out.unparsed.push(m.name.to_string());

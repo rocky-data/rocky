@@ -1128,6 +1128,25 @@ pub fn build_semantic_graph(
                         .or_default()
                         .insert(m.clone());
                 }
+                // Exact binding leaves `Orders` unbound beside an upstream
+                // `orders`, and the two reads share the folded key below, so
+                // the reader is not judged against that upstream.
+                if default_schema.is_some()
+                    && exact_names
+                    && matches!(binding, crate::resolve::BareBinding::External)
+                {
+                    let folded = fold_identifier(name);
+                    for upstream in reader_upstream.iter().filter(|up| {
+                        model_by_name
+                            .get(up.as_str())
+                            .is_some_and(|m| fold_identifier(&m.config.target.table) == folded)
+                    }) {
+                        missed
+                            .entry(model_name.clone())
+                            .or_default()
+                            .insert(upstream.clone());
+                    }
+                }
                 let target = match binding {
                     crate::resolve::BareBinding::Model(m)
                         if reader_upstream.contains(&m) && !reads_source_instead(&m, name) =>
