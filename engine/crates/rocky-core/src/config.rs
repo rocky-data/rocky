@@ -6188,6 +6188,19 @@ pub enum S3UrlStyle {
     Vhost,
 }
 
+/// The database a ClickHouse session reads a bare table name from: the
+/// adapter's `database`, or ClickHouse's own `default` when it is unset.
+///
+/// The adapter sends it with every request, and the compiler types a bare
+/// read by it (#3059), so both take it from here.
+#[must_use]
+pub fn clickhouse_default_database(configured: Option<&str>) -> &str {
+    configured
+        .map(str::trim)
+        .filter(|database| !database.is_empty())
+        .unwrap_or("default")
+}
+
 /// Configuration for a named adapter instance.
 ///
 /// The `type` field determines which adapter crate handles this config.

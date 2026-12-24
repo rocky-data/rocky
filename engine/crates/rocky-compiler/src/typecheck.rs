@@ -151,11 +151,8 @@ impl<'a> Relations<'a> {
         };
         bare.or_else(|| {
             // A warehouse schema cache is keyed `<schema>.<table>`.
-            let schema = &self.graph.default_schema.as_ref()?.schema;
-            self.typed.get(&format!("{schema}.{read}")).or_else(|| {
-                self.typed
-                    .get(&rocky_core::schema_cache::bare_read_cache_key(schema, read))
-            })
+            let [qualified, bare] = self.graph.default_schema.as_ref()?.cache_keys(read)?;
+            self.typed.get(&qualified).or_else(|| self.typed.get(&bare))
         })
         .map(Vec::as_slice)
     }
@@ -168,7 +165,26 @@ impl<'a> Relations<'a> {
         default.writers.contains(model).then_some(model)
     }
 
+    /// [`Self::reach_by_binding`], less a model's table that the read's
+    /// spelling misses on a warehouse that matches names exactly.
     fn reach(&self, reader: &str, read: &str) -> Reach {
+        match self.reach_by_binding(reader, read) {
+            Reach::Typed(model)
+                if !read.contains('.')
+                    && self.graph.models.contains_key(&model)
+                    && self
+                        .graph
+                        .default_schema
+                        .as_ref()
+                        .is_some_and(|d| !d.spells(&model, read)) =>
+            {
+                Reach::Unknown
+            }
+            reach => reach,
+        }
+    }
+
+    fn reach_by_binding(&self, reader: &str, read: &str) -> Reach {
         let reader_schema = self.graph.model_schema(reader);
         // A qualified read of an upstream model's own target table
         // (`FROM analytics.main.customer_ltv`) types from that model.
@@ -263,6 +279,11 @@ impl<'a> Relations<'a> {
             .graph
             .model_schema(reader)
             .is_some_and(|s| !s.reads_model(upstream))
+            || self
+                .graph
+                .default_schema
+                .as_ref()
+                .is_some_and(|d| !d.reaches(reader, upstream))
         {
             return None;
         }
@@ -1239,6 +1260,13 @@ fn compute_model_typecheck(
     // Step 3: SELECT * warning
     let schema_incomplete = model_schema.has_star
         && model_schema.upstream.iter().any(|up| {
+            if graph
+                .default_schema
+                .as_ref()
+                .is_some_and(|d| d.misses(model_name, up))
+            {
+                return true;
+            }
             let columns = if model_schema.reads_model(up) {
                 relations.upstream(model_name, up)
             } else if model_schema.named_read(up) == NamedRead::Source {
@@ -1398,7 +1426,12 @@ fn check_known_missing_upstream_refs(
         let Some(upstream_model) = model_by_name.get(upstream.as_str()) else {
             continue;
         };
-        if !model_schema.reads_model(upstream) {
+        if !model_schema.reads_model(upstream)
+            || graph
+                .default_schema
+                .as_ref()
+                .is_some_and(|d| !d.reaches(model_name, upstream) || d.misses(model_name, upstream))
+        {
             continue;
         }
         let Some(upstream_schema) = graph

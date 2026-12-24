@@ -135,6 +135,12 @@ pub struct ModelSchema {
     /// hand-built graph: read it through [`Self::named_read`]. Not serialized.
     #[serde(skip)]
     pub reads: Option<HashMap<String, ReadTarget>>,
+    /// Models a read of this model may reach although [`Self::reads`] does
+    /// not bind it to them (#3059): an ambiguous or unsure read, a binding
+    /// dropped to break a cycle (`D013`), or a qualified read that several
+    /// upstream models write. Not serialized.
+    #[serde(skip)]
+    pub possible_reads: HashSet<String>,
 }
 
 /// What a bare name read in a model's SQL reaches when it runs (#2674).
@@ -276,6 +282,70 @@ pub(crate) struct DefaultSchema {
     /// The models a bare read reaches: their table is in [`Self::schema`],
     /// or they are inlined by name (ephemeral).
     pub(crate) writers: HashSet<String>,
+    /// Set for a warehouse that matches names by exact spelling.
+    pub(crate) exact: Option<ExactReads>,
+}
+
+/// What an exact-spelling warehouse needs a read to be before it reaches a
+/// model.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactReads {
+    /// The one spelling a bare read must have to reach each writer: its
+    /// table, or its name when it is ephemeral.
+    spelling: HashMap<String, String>,
+    /// Per reader, the models one of its reads reaches.
+    reached: HashMap<String, HashSet<String>>,
+    /// Per reader, the models one of its bare reads is bound to but spelled
+    /// so that it cannot reach them.
+    missed: HashMap<String, HashSet<String>>,
+}
+
+impl DefaultSchema {
+    /// Whether the bare read spelled `read` can reach the table `model`
+    /// writes. Always true where names fold.
+    pub(crate) fn spells(&self, model: &str, read: &str) -> bool {
+        self.exact.as_ref().is_none_or(|exact| {
+            // Quotes are not part of the name.
+            let read = rocky_core::physical_edges::unquote_identifier(read);
+            exact.spelling.get(model).is_some_and(|s| *s == read)
+        })
+    }
+
+    /// Whether some bare read of `reader` is bound to `model` and cannot reach
+    /// it by its spelling. A check keyed by the model's name cannot tell that
+    /// read from another one of `reader` that does reach it. Always false
+    /// where names fold.
+    pub(crate) fn misses(&self, reader: &str, model: &str) -> bool {
+        self.exact.as_ref().is_some_and(|exact| {
+            exact
+                .missed
+                .get(reader)
+                .is_some_and(|models| models.contains(model))
+        })
+    }
+
+    /// Whether any read of `reader` reaches the table `model` writes. Always
+    /// true where names fold.
+    pub(crate) fn reaches(&self, reader: &str, model: &str) -> bool {
+        self.exact.as_ref().is_none_or(|exact| {
+            exact
+                .reached
+                .get(reader)
+                .is_some_and(|models| models.contains(model))
+        })
+    }
+
+    /// The key of a cached source schema for a bare read. An exact-spelling
+    /// warehouse writes no cache entries, and their keys are lower-cased, so
+    /// it has none.
+    pub(crate) fn cache_keys(&self, read: &str) -> Option<[String; 2]> {
+        self.exact.is_none().then(|| {
+            [
+                format!("{}.{read}", self.schema),
+                rocky_core::schema_cache::bare_read_cache_key(&self.schema, read),
+            ]
+        })
+    }
 }
 
 /// The full semantic graph for a project.
@@ -469,23 +539,38 @@ impl SemanticGraph {
     }
 
     /// Whether `reader` may read the output of project model `model` (#2695).
-    /// `false` only when the read bindings prove it does not: no read of the
-    /// reader binds to `model`, and its read spelled with `model`'s name
-    /// reaches another table (a source, or a model that writes a table of
-    /// that name). A `depends_on` entry orders the run but rewrites no read,
-    /// so a model the reader lists there may still be one it never reads.
+    ///
+    /// `true` when a read of the reader binds to `model` and can reach it, or
+    /// may reach it ([`ModelSchema::possible_reads`]), or the read bindings
+    /// were not computed. On a warehouse that matches names by exact spelling,
+    /// a binding no read can reach is `false`. A model no read names, such as a `depends_on` entry that
+    /// only orders the run, is `true` only when Rocky does not know all the
+    /// reader reads ([`ModelSchema::lineage_is_incomplete`]). A read spelled
+    /// with `model`'s name that reaches another table stays `false`.
     ///
     /// Surfaces that list what a model reads (LSP hover, quick fixes, AI
     /// prompts) filter the reader's upstream models with this.
     #[must_use]
     pub fn may_read_model(&self, reader: &str, model: &str) -> bool {
-        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+        let Some(schema) = self.models.get(reader) else {
             return true;
         };
-        reads
-            .values()
-            .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
-            || !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model))
+        let Some(reads) = schema.reads.as_ref() else {
+            return true;
+        };
+        // A binding orders the run and carries lineage even where no read of
+        // the reader is spelled so as to reach the model's table.
+        let reaches = self
+            .default_schema
+            .as_ref()
+            .is_none_or(|d| d.reaches(reader, model));
+        (reaches
+            && reads
+                .values()
+                .any(|target| matches!(target, ReadTarget::Model(m) if m == model)))
+            || schema.possible_reads.contains(model)
+            || (schema.lineage_is_incomplete()
+                && !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model)))
     }
 
     /// The upstream models of `reader` whose output it may read
@@ -902,21 +987,47 @@ pub fn build_semantic_graph(
     // Process models in topological order
     let default_schema = project.target_dialects.default_schema().map(|schema| {
         let folded = fold_identifier(schema);
+        let is_exact = project.target_dialects.default_schema_is_exact();
+        let ephemeral = |m: &rocky_core::models::Model| {
+            matches!(
+                m.config.strategy,
+                rocky_core::models::StrategyConfig::Ephemeral
+            )
+        };
+        let writers: Vec<&rocky_core::models::Model> = project
+            .models
+            .iter()
+            .filter(|m| {
+                ephemeral(m)
+                    || if is_exact {
+                        m.config.target.schema == schema
+                    } else {
+                        fold_identifier(&m.config.target.schema) == folded
+                    }
+            })
+            .collect();
         DefaultSchema {
             schema: schema.to_string(),
-            writers: project
-                .models
-                .iter()
-                .filter(|m| {
-                    matches!(
-                        m.config.strategy,
-                        rocky_core::models::StrategyConfig::Ephemeral
-                    ) || fold_identifier(&m.config.target.schema) == folded
-                })
-                .map(|m| m.config.name.clone())
-                .collect(),
+            exact: is_exact.then(|| ExactReads {
+                spelling: writers
+                    .iter()
+                    .map(|m| {
+                        let spelled = if ephemeral(m) {
+                            &m.config.name
+                        } else {
+                            &m.config.target.table
+                        };
+                        (m.config.name.clone(), spelled.clone())
+                    })
+                    .collect(),
+                reached: HashMap::new(),
+                missed: HashMap::new(),
+            }),
+            writers: writers.iter().map(|m| m.config.name.clone()).collect(),
         }
     });
+    let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut missed: HashMap<String, HashSet<String>> = HashMap::new();
     // Whether a bare `read` bound to model `bound`, or spelled like the table
     // the reader `bound` writes, reaches a source table instead: `bound`
     // writes another schema, and Rocky knows a table of that name in the
@@ -927,9 +1038,8 @@ pub fn build_semantic_graph(
         default_schema.as_ref().is_some_and(|d| {
             !d.writers.contains(bound)
                 && (source_schemas.contains_key(read)
-                    || source_schemas.contains_key(&rocky_core::schema_cache::bare_read_cache_key(
-                        &d.schema, read,
-                    )))
+                    || d.cache_keys(read)
+                        .is_some_and(|[_, key]| source_schemas.contains_key(&key)))
         })
     };
 
@@ -960,6 +1070,30 @@ pub fn build_semantic_graph(
             .copied()
             .unwrap_or_default();
         let mut reads: HashMap<String, ReadTarget> = HashMap::new();
+        let mut possible_reads: HashSet<String> = HashSet::new();
+        // The reads that may be a `WITH` name or a table (#2696).
+        let unsure = lineage_result
+            .source_tables
+            .iter()
+            .filter(|t| t.binding == lineage::TableBinding::Unsure)
+            .map(|t| &t.name)
+            .chain(lineage_result.unsure_sources.iter());
+        // Whether a bare read spelled `read` can reach `m`'s table at all.
+        let can_reach =
+            |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
+        for name in unsure {
+            match bare_reads.bind(name, model) {
+                crate::resolve::BareBinding::Model(m) => {
+                    if can_reach(&m, name) {
+                        possible_reads.insert(m);
+                    }
+                }
+                crate::resolve::BareBinding::Ambiguous(several) => {
+                    possible_reads.extend(several.into_iter().filter(|m| can_reach(m, name)));
+                }
+                crate::resolve::BareBinding::External => {}
+            }
+        }
         let bound = lineage_result
             .source_tables
             .iter()
@@ -968,7 +1102,33 @@ pub fn build_semantic_graph(
             .chain(lineage_result.nested_sources.iter())
             .filter(|name| !name.contains('.'))
             .map(|name| {
-                let target = match bare_reads.bind(name, model) {
+                let binding = bare_reads.bind(name, model);
+                match &binding {
+                    crate::resolve::BareBinding::Model(m)
+                        if !reader_upstream.contains(m) && can_reach(m, name) =>
+                    {
+                        possible_reads.insert(m.clone());
+                    }
+                    crate::resolve::BareBinding::Ambiguous(several) => {
+                        possible_reads
+                            .extend(several.iter().filter(|m| can_reach(m, name)).cloned());
+                    }
+                    crate::resolve::BareBinding::Model(_)
+                    | crate::resolve::BareBinding::External => {}
+                }
+                if default_schema.is_some()
+                    && let crate::resolve::BareBinding::Model(m) = &binding
+                {
+                    let seen = if can_reach(m, name) {
+                        &mut reached
+                    } else {
+                        &mut missed
+                    };
+                    seen.entry(model_name.clone())
+                        .or_default()
+                        .insert(m.clone());
+                }
+                let target = match binding {
                     crate::resolve::BareBinding::Model(m)
                         if reader_upstream.contains(&m) && !reads_source_instead(&m, name) =>
                     {
@@ -1035,9 +1195,29 @@ pub fn build_semantic_graph(
             if let Some(m) =
                 crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
             {
+                reached
+                    .entry(model_name.clone())
+                    .or_default()
+                    .insert(m.to_string());
                 reads
                     .entry(rocky_core::physical_edges::fold_identifier(name))
                     .or_insert_with(|| ReadTarget::Model(m.to_string()));
+            } else {
+                possible_reads.extend(
+                    reader_upstream
+                        .iter()
+                        .filter(|up| {
+                            model_by_name.get(up.as_str()).is_some_and(|m| {
+                                crate::typecheck::qualified_upstream_model(
+                                    name,
+                                    std::slice::from_ref(up),
+                                    &model_by_name,
+                                )
+                                .is_some_and(|found| found == m.config.name)
+                            })
+                        })
+                        .cloned(),
+                );
             }
         }
         // A read that may be the `WITH` name or a table (#2696) is listed as
@@ -1074,12 +1254,19 @@ pub fn build_semantic_graph(
         // schema. Same answer as the type checker (`named_read`, then
         // `bound_in_default_schema`) (#3059).
         let star_model = |name: &str| -> Option<String> {
+            // Where names match by exact spelling, a bare read reaches a
+            // model only when it is spelled as that model's table. A
+            // qualified name never is, so a star over one stays unexpanded:
+            // the binding behind it ignores case.
+            let spelled = |model: &str| can_reach(model, name);
             if star_reads_model(name) && models.contains_key(name) {
-                return Some(name.to_string());
+                return spelled(name).then(|| name.to_string());
             }
             let default = default_schema.as_ref()?;
             match reads.get(&fold_identifier(name))? {
-                ReadTarget::Model(m) if default.writers.contains(m) && models.contains_key(m) => {
+                ReadTarget::Model(m)
+                    if default.writers.contains(m) && models.contains_key(m) && spelled(m) =>
+                {
                     Some(m.clone())
                 }
                 _ => None,
@@ -1094,7 +1281,7 @@ pub fn build_semantic_graph(
                 return None;
             }
             source_schemas.get(name).or_else(|| {
-                let schema = &default_schema.as_ref()?.schema;
+                let [qualified, bare] = default_schema.as_ref()?.cache_keys(name)?;
                 let key = fold_identifier(name);
                 if !matches!(
                     reads.get(&key),
@@ -1102,9 +1289,9 @@ pub fn build_semantic_graph(
                 ) {
                     return None;
                 }
-                source_schemas.get(&format!("{schema}.{name}")).or_else(|| {
-                    source_schemas.get(&rocky_core::schema_cache::bare_read_cache_key(schema, name))
-                })
+                source_schemas
+                    .get(&qualified)
+                    .or_else(|| source_schemas.get(&bare))
             })
         };
 
@@ -1670,12 +1857,19 @@ pub fn build_semantic_graph(
                     .unwrap_or_default(),
                 intent: model.config.intent.clone(),
                 reads: Some(reads),
+                possible_reads,
             },
         );
     }
 
     let mut graph = SemanticGraph::new(models, edges).with_row_selection_edges(row_selection_edges);
-    graph.default_schema = default_schema;
+    graph.default_schema = default_schema.map(|mut default| {
+        if let Some(exact) = default.exact.as_mut() {
+            exact.reached = reached;
+            exact.missed = missed;
+        }
+        default
+    });
     Ok(graph)
 }
 
