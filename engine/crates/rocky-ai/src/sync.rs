@@ -484,6 +484,7 @@ mod tests {
         use indexmap::IndexMap;
         use rocky_compiler::semantic::SemanticGraph;
         CompileResult {
+            surrogate_keys: Default::default(),
             project: rocky_compiler::project::Project {
                 models: vec![],
                 dag_nodes: vec![],
