@@ -126,7 +126,7 @@ use sqlparser::ast::{self, Expr, InTarget, SetExpr, Spanned, Statement, TableFac
 use crate::diagnostic::{Diagnostic, E042, E043, SourceSpan, W042, W043};
 use crate::semantic::SemanticGraph;
 use crate::typecheck::{
-    InferEnv, RelationRef, Relations, TypeScope, infer_expr_type, infer_query_types,
+    InferEnv, RelationRef, Relations, SharedNames, TypeScope, infer_expr_type, infer_query_types,
     rename_relation_columns, select_type_scope,
 };
 use crate::types::{RockyType, TypedColumn};
@@ -865,6 +865,7 @@ fn walk_query<'a>(
             let env = InferEnv {
                 lookup: &relation,
                 target: &ctx.target,
+                shared_names: SharedNames::InEvery,
             };
             let mut columns = infer_query_types(&cte.query, env)
                 .unwrap_or_default()
@@ -966,6 +967,7 @@ fn walk_select<'a>(
     let env = InferEnv {
         lookup: &relation,
         target: &ctx.target,
+        shared_names: SharedNames::InEvery,
     };
     let (_, scope) = select_type_scope(select, env);
 

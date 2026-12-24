@@ -8,6 +8,7 @@
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use rocky_sql::lineage::calls_expanding_function;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -327,6 +328,27 @@ pub(crate) struct TypeScope {
     /// The `SELECT` this scope belongs to groups by a plain key list, so
     /// every group has at least one row ([`has_plain_group_by`]).
     plain_group_by: bool,
+    /// What a column of a shared name answers.
+    shared_names: SharedNames,
+}
+
+/// What inference answers for a column read through a name that several
+/// relations of one `FROM` share (`t1 AS "O" JOIN t2 AS o`, #3183). The
+/// qualifier has lost its quotes, so any of them may be the one read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SharedNames {
+    /// What holds whichever relation is read. A column is non-null only when
+    /// it is so in every one, and has a type only when all agree.
+    #[default]
+    InEvery,
+    /// The reading with the fewest NULLs, to prove a column nullable: what is
+    /// nullable here is so whichever relation is read. A column is nullable
+    /// only when it is so in every one. One whose types disagree, or that a
+    /// relation does not list, is `(Unknown, false)`: undecided. A rule that
+    /// calls a result nullable for the type of its input skips such a column
+    /// ([`TypeScope::reads_undecided`]), since another reading may have a
+    /// type the rule accepts.
+    FewestNulls,
 }
 
 impl TypeScope {
@@ -344,7 +366,30 @@ impl TypeScope {
             qualified_inexact: HashMap::new(),
             target,
             plain_group_by: false,
+            shared_names: SharedNames::default(),
         }
+    }
+
+    /// Whether `expr` reads a column that [`SharedNames::FewestNulls`] leaves
+    /// undecided. Always `false` in the other mode.
+    fn reads_undecided(&self, expr: &Expr) -> bool {
+        self.shared_names == SharedNames::FewestNulls
+            && ast::visit_expressions(expr, |part| {
+                let column = match part {
+                    Expr::Identifier(ident) => self.lookup(&ident.value),
+                    Expr::CompoundIdentifier(parts) if parts.len() >= 2 => self.lookup_qualified(
+                        &parts[parts.len() - 2].value,
+                        &parts[parts.len() - 1].value,
+                    ),
+                    _ => return ControlFlow::Continue(()),
+                };
+                if column == (RockyType::Unknown, false) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
     }
 
     /// Whether the bare column `name` has a type read from the SQL, not a
@@ -1339,7 +1384,8 @@ fn compute_model_typecheck(
         // unknown input. That guess must not refuse the model.
         if let rocky_core::models::StrategyConfig::TimeInterval { time_column, .. } =
             &model.config.strategy
-            && !nullability_is_proven(graph, relations, model_name, time_column)
+            && time_interval_diagnostics.iter().any(|d| &*d.code == E022)
+            && !nullability_is_proven(graph, relations, dialects, model_name, time_column)
         {
             time_interval_diagnostics.retain(|d| &*d.code != E022);
         }
@@ -1353,7 +1399,7 @@ fn compute_model_typecheck(
         diagnostics.extend(check_merge_key_nullability(
             model,
             &typed_cols,
-            |column| nullability_is_proven(graph, relations, model_name, column),
+            |column| nullability_is_proven(graph, relations, dialects, model_name, column),
             dialect,
         ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
@@ -4983,12 +5029,12 @@ fn edge_input_is_known(edge: &crate::semantic::LineageEdge, relations: Relations
 /// `NOT NULL` check, but not evidence). A check that would refuse a model
 /// because the column "is nullable" must ask this first.
 ///
-/// A read through a name that two relations share has an edge from each, and
-/// only one of them is the read (#3183). Its nullable bit is proven when the
-/// column is nullable in every one.
+/// A read through a name that several relations share may be of any of them
+/// (#3183), so the bit must hold for each: see [`nullable_in_every_reading`].
 fn nullability_is_proven(
     graph: &SemanticGraph,
     relations: Relations<'_>,
+    dialects: &TargetDialects,
     model: &str,
     column: &str,
 ) -> bool {
@@ -5010,13 +5056,94 @@ fn nullability_is_proven(
                 .is_none()
     });
     !reaches_edgeless_column
-        && edges.into_iter().all(|edge| {
-            edge_input_is_known(edge, relations)
-                && (!graph.is_shared_name_read(&edge.target.model, &edge.source.column)
-                    || relations
-                        .column(&edge.target.model, &edge.source.model, &edge.source.column)
-                        .is_some_and(|input| input.nullable))
+        && edges
+            .iter()
+            .all(|edge| edge_input_is_known(edge, relations))
+        && nullable_in_every_reading(graph, relations, dialects, model, column, &edges)
+}
+
+/// Whether the nullable column `(model, column)`, whose lineage is `edges`,
+/// is nullable whichever relation each shared name in its lineage means
+/// (#3183).
+///
+/// The model's own answer is nullable when one of those relations makes it
+/// so. Here inference runs again with [`SharedNames::FewestNulls`], on the
+/// nullable bits in scope: after the outer joins, and through the whole
+/// expression. An upstream model on the way back is read again first when it
+/// has a shared name, or reads a model whose bits that changed.
+fn nullable_in_every_reading(
+    graph: &SemanticGraph,
+    relations: Relations<'_>,
+    dialects: &TargetDialects,
+    model: &str,
+    column: &str,
+    edges: &[&crate::semantic::LineageEdge],
+) -> bool {
+    let Some(model_by_name) = relations.model_by_name else {
+        return true;
+    };
+    let on_the_way: HashSet<&str> = edges.iter().map(|edge| &*edge.target.model).collect();
+    let sharing: HashSet<&str> = on_the_way
+        .iter()
+        .copied()
+        .filter(|name| {
+            model_by_name.get(name).is_some_and(|m| {
+                sql_shares_a_relation_name(&m.sql, dialects.for_model(name).parse_dialect())
+            })
         })
+        .collect();
+    if sharing.is_empty() {
+        return true;
+    }
+    // The columns of `name` in the reading with the fewest NULLs, or `None`
+    // when inference cannot answer, which proves nothing.
+    let columns_of = |name: &str, relations: Relations<'_>| {
+        let inferred = infer_select_types_reading(
+            &model_by_name.get(name)?.sql,
+            &|read| relations.get(name, read),
+            dialects.for_model(name),
+            SharedNames::FewestNulls,
+        );
+        inferred.ok().map(|inferred| inferred.columns)
+    };
+    let is_nullable = |columns: &Option<Vec<TypedColumn>>, column: &str| {
+        columns
+            .iter()
+            .flatten()
+            .find(|col| col.name == column)
+            .is_some_and(|col| col.nullable)
+    };
+
+    let mut typed = relations.typed.clone();
+    let mut changed: HashSet<String> = HashSet::new();
+    for name in derive_execution_layers(graph).into_iter().flatten() {
+        let reads_changed = graph
+            .model_schema(&name)
+            .is_some_and(|schema| schema.upstream.iter().any(|up| changed.contains(up)));
+        if !on_the_way.contains(name.as_str())
+            || !(sharing.contains(name.as_str()) || reads_changed)
+        {
+            continue;
+        }
+        let columns = columns_of(
+            &name,
+            Relations {
+                typed: &typed,
+                ..relations
+            },
+        );
+        if name == model {
+            return is_nullable(&columns, column);
+        }
+        for col in typed.get_mut(&name).into_iter().flatten() {
+            if col.nullable && !is_nullable(&columns, &col.name) {
+                col.nullable = false;
+                changed.insert(name.clone());
+            }
+        }
+    }
+    // The shared names upstream changed nothing this model reads.
+    true
 }
 
 /// Refine explicit casts by parsing their target types from the model SQL.
@@ -5147,7 +5274,8 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
                     // cast provably cannot fail.
                     source_nullable
                         || (cast_can_fail(&source, has_exact_type(expr, scope), data_type, &target)
-                            && !integer_literal_fits(expr, data_type, &target))
+                            && !integer_literal_fits(expr, data_type, &target)
+                            && !scope.reads_undecided(expr))
                 }
                 ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
             };
@@ -5236,7 +5364,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
                 ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime)
             ) {
                 let (ty, nullable) = infer_expr_type(expr, scope);
-                let exact = ty.is_integer() || ty.is_float();
+                let exact = ty.is_integer() || ty.is_float() || scope.reads_undecided(expr);
                 (ty, nullable || !exact)
             } else {
                 (RockyType::Unknown, true)
@@ -5478,7 +5606,7 @@ const NULL_PRESERVING_SCALARS: &[&str] = &[
 /// `Unknown` is never accepted by the integer and float predicates.
 fn is_non_null_of(expr: &ast::Expr, scope: &TypeScope, accept: fn(&RockyType) -> bool) -> bool {
     let (ty, nullable) = infer_expr_type(expr, scope);
-    !nullable && accept(&ty)
+    !nullable && (accept(&ty) || scope.reads_undecided(expr))
 }
 
 /// True when `name` is a null-preserving scalar and the call is a plain
@@ -5683,6 +5811,9 @@ fn grouped_sum_is_never_null(func: &ast::Function, scope: &TypeScope) -> bool {
     let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
         return false;
     };
+    if scope.reads_undecided(arg) {
+        return !infer_expr_type(arg, scope).1;
+    }
     // The argument's type must be read from the SQL, not guessed: Rocky
     // types every number literal as `Int64`, so `x * 1.5` would look like
     // an integer sum, but it is a decimal one (red team, #2658).
@@ -6824,12 +6955,22 @@ impl<'a> From<&'a [TypedColumn]> for RelationRef<'a> {
 pub(crate) struct InferEnv<'e, 'a> {
     pub(crate) lookup: &'e dyn Fn(&str) -> Option<RelationRef<'a>>,
     pub(crate) target: &'e OperandTarget,
+    pub(crate) shared_names: SharedNames,
 }
 
 fn infer_select_types_with_lookup<'a>(
     sql: &str,
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
+) -> Result<SelectInference, String> {
+    infer_select_types_reading(sql, lookup, target, SharedNames::InEvery)
+}
+
+fn infer_select_types_reading<'a>(
+    sql: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
+    target: &OperandTarget,
+    shared_names: SharedNames,
 ) -> Result<SelectInference, String> {
     let stmts = target
         .parse_dialect()
@@ -6844,6 +6985,7 @@ fn infer_select_types_with_lookup<'a>(
         InferEnv {
             lookup: &relation,
             target,
+            shared_names,
         },
     )
 }
@@ -6868,6 +7010,7 @@ pub(crate) fn infer_query_types(
                     InferEnv {
                         lookup: &lookup,
                         target: env.target,
+                        shared_names: env.shared_names,
                     },
                 )?
             };
@@ -6882,6 +7025,7 @@ pub(crate) fn infer_query_types(
         InferEnv {
             lookup: &lookup,
             target: env.target,
+            shared_names: env.shared_names,
         },
     )
 }
@@ -7057,6 +7201,7 @@ fn check_set_branch_types<'a>(
     let env = InferEnv {
         lookup: &relation,
         target,
+        shared_names: SharedNames::InEvery,
     };
     let mut walk = SetBranchWalk {
         model_name,
@@ -7099,6 +7244,7 @@ impl SetBranchWalk<'_> {
                     let inner = InferEnv {
                         lookup: &lookup,
                         target: env.target,
+                        shared_names: env.shared_names,
                     };
                     let place = format!("in CTE `{}`", cte.alias.name.value);
                     self.query(&cte.query, inner, Some(&place), true);
@@ -7116,6 +7262,7 @@ impl SetBranchWalk<'_> {
         let env = InferEnv {
             lookup: &lookup,
             target: env.target,
+            shared_names: env.shared_names,
         };
         self.body(&query.body, env, place, report);
         if let Some(order_by) = &query.order_by {
@@ -7684,6 +7831,7 @@ pub(crate) fn select_type_scope(
     }
     let mut type_scope = TypeScope::with_target(env.target.clone());
     type_scope.plain_group_by = has_plain_group_by(select);
+    type_scope.shared_names = env.shared_names;
     type_scope.inexact.clone_from(&from_scope.inexact);
     for relation in &from_scope.relations {
         if !relation.inexact.is_empty() {
@@ -7701,45 +7849,173 @@ pub(crate) fn select_type_scope(
             .and_modify(|ty| *ty = (RockyType::Unknown, true))
             .or_insert_with(|| (col.data_type.clone(), col.nullable));
     }
-    for (i, relation) in from_scope.relations.iter().enumerate() {
-        // `t1 AS "O" JOIN t2 AS o`: a qualifier has lost its quotes here, so
-        // it may name either one. A column is then non-null only when it is so
-        // in both, and has a type only when both agree (#3183).
-        let shares_name = from_scope.relations[..i].iter().any(|earlier| {
-            earlier.qualifier != relation.qualifier
-                && CiStr::new(&earlier.qualifier) == CiStr::new(&relation.qualifier)
-        });
-        let columns = type_scope
-            .qualified
-            .entry(CiKey::owned(relation.qualifier.clone()))
-            .or_default();
-        // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
-        // ambiguous too: the warehouse does not read the later column by it
-        // (#3229).
-        let mut seen = HashSet::new();
-        for col in &relation.columns {
-            let mut ty = if seen.insert(CiStr::new(&col.name)) {
-                (col.data_type.clone(), col.nullable)
-            } else {
-                (RockyType::Unknown, true)
-            };
-            if shares_name && let Some(earlier) = columns.get(CiStr::new(&col.name)) {
-                ty.1 |= earlier.1;
-                if ty.0 != earlier.0 {
-                    ty.0 = RockyType::Unknown;
-                }
-            }
-            columns.insert(CiKey::owned(col.name.clone()), ty);
+    for relation in &from_scope.relations {
+        let name = CiStr::new(&relation.qualifier);
+        if type_scope.qualified.contains_key(name) {
+            continue;
         }
+        let named: Vec<&RelationColumns> = from_scope
+            .relations
+            .iter()
+            .filter(|other| CiStr::new(&other.qualifier) == name)
+            .collect();
+        let columns = if shares_one_name(&named) {
+            shared_name_columns(&named, env.shared_names)
+        } else {
+            // One relation, or tables of one name and no alias (`a.t JOIN
+            // b.t`): the last one's column wins (#3196).
+            named.iter().flat_map(|r| relation_columns(r)).collect()
+        };
+        type_scope
+            .qualified
+            .insert(CiKey::owned(relation.qualifier.clone()), columns);
     }
     (from_scope, type_scope)
 }
 
+/// Whether `named`, the relations of one `FROM` whose names match ignoring
+/// case, are several that one column qualifier can mean (#3183): two aliases
+/// (`t1 AS "O" JOIN t2 AS o`), also when only the quotes differ
+/// (`t1 AS o JOIN t2 AS "o"`), or an alias and a table's name. Tables of one
+/// name with no alias (`a.t JOIN b.t`) are not: a column can name the schema
+/// (`a.t.id`), which this scope does not keep (#3196).
+fn shares_one_name(named: &[&RelationColumns]) -> bool {
+    named.len() > 1
+        && named
+            .iter()
+            .any(|r| r.aliased || r.qualifier != named[0].qualifier)
+}
+
+/// The columns of `relation` by name. A name it exposes twice
+/// (`up AS k(ts)` over `id, ts`) is ambiguous: the warehouse does not read
+/// the later column by it (#3229).
+fn relation_columns(relation: &RelationColumns) -> HashMap<CiKey<'static>, (RockyType, bool)> {
+    let mut columns = HashMap::with_capacity(relation.columns.len());
+    for col in &relation.columns {
+        columns
+            .entry(CiKey::owned(col.name.clone()))
+            .and_modify(|ty| *ty = (RockyType::Unknown, true))
+            .or_insert_with(|| (col.data_type.clone(), col.nullable));
+    }
+    columns
+}
+
+/// The columns that a name shared by all of `named` can read, by name. See
+/// [`SharedNames`] for what each one answers. A column that one of them does
+/// not list, as when its schema is not known, may still be that one's.
+fn shared_name_columns(
+    named: &[&RelationColumns],
+    shared_names: SharedNames,
+) -> HashMap<CiKey<'static>, (RockyType, bool)> {
+    let relations: Vec<_> = named.iter().map(|r| relation_columns(r)).collect();
+    let names: HashSet<CiKey<'static>> =
+        relations.iter().flat_map(HashMap::keys).cloned().collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let listed: Vec<_> = relations.iter().filter_map(|r| r.get(&name)).collect();
+            let in_all = listed.len() == named.len();
+            let one_type = in_all && listed.iter().all(|(ty, _)| *ty == listed[0].0);
+            let (one_type, nullable) = match shared_names {
+                SharedNames::InEvery => (one_type, !in_all || listed.iter().any(|(_, n)| *n)),
+                SharedNames::FewestNulls => {
+                    let guesses = named.iter().filter(|r| r.inexact.contains(&name)).count();
+                    (
+                        one_type && (guesses == 0 || guesses == named.len()),
+                        in_all && listed.iter().all(|(_, n)| *n),
+                    )
+                }
+            };
+            let ty = if one_type {
+                listed[0].0.clone()
+            } else {
+                RockyType::Unknown
+            };
+            (name, (ty, nullable))
+        })
+        .collect()
+}
+
+/// Whether a `SELECT` anywhere in `sql` has relations that share a name, so
+/// that [`SharedNames`] changes what inference answers. A query that does not
+/// parse answers `false`.
+fn sql_shares_a_relation_name(sql: &str, dialect: ParseDialect) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+
+    fn names(table: &ast::TableWithJoins, out: &mut Vec<RelationColumns>) {
+        let factors =
+            std::iter::once(&table.relation).chain(table.joins.iter().map(|j| &j.relation));
+        for factor in factors {
+            match (factor, table_factor_alias(factor)) {
+                (
+                    TableFactor::NestedJoin {
+                        table_with_joins, ..
+                    },
+                    None,
+                ) => names(table_with_joins, out),
+                (TableFactor::Table { name, .. }, None) => {
+                    out.push(RelationColumns::named(table_qualifier(name), false));
+                }
+                (_, Some(alias)) => {
+                    out.push(RelationColumns::named(alias.name.value.clone(), true));
+                }
+                (_, None) => {}
+            }
+        }
+    }
+
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+            let mut relations = Vec::new();
+            for from in &select.from {
+                names(from, &mut relations);
+            }
+            let shared = relations.iter().any(|relation| {
+                let named: Vec<_> = relations
+                    .iter()
+                    .filter(|r| CiStr::new(&r.qualifier) == CiStr::new(&relation.qualifier))
+                    .collect();
+                shares_one_name(&named)
+            });
+            if shared {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    dialect
+        .parse(sql)
+        .is_ok_and(|statements| statements.visit(&mut Finder).is_break())
+}
+
+/// The name a table with no alias goes by: the last part, as written.
+fn table_qualifier(name: &ast::ObjectName) -> String {
+    let name = name.to_string();
+    name.rsplit('.').next().unwrap_or(&name).to_string()
+}
+
 pub(crate) struct RelationColumns {
     qualifier: String,
+    /// Whether `qualifier` is an alias.
+    aliased: bool,
     columns: Vec<TypedColumn>,
     /// Names in `columns` whose type is a guess (see [`RelationRef`]).
     inexact: HashSet<CiKey<'static>>,
+}
+
+impl RelationColumns {
+    /// A relation of that name, with no columns.
+    fn named(qualifier: String, aliased: bool) -> Self {
+        Self {
+            qualifier,
+            aliased,
+            columns: Vec::new(),
+            inexact: HashSet::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -7976,15 +8252,15 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     // `inexact` holds positions, so it survives the alias renaming below.
     let (qualifier, mut columns, inexact, alias) = match factor {
         TableFactor::Table { name, alias, .. } => {
+            let qualifier = table_qualifier(name);
             let name = name.to_string();
-            let short = name.rsplit('.').next().unwrap_or(&name);
             let relation = (env.lookup)(&name);
             let columns = relation.map(|r| r.columns).unwrap_or_default().to_vec();
             let inexact = relation
                 .and_then(|r| r.inexact)
                 .cloned()
                 .unwrap_or_default();
-            (short.to_string(), columns, inexact, alias)
+            (qualifier, columns, inexact, alias)
         }
         // A derived table keeps which columns are exact, as a CTE does
         // (#2320).
@@ -8032,6 +8308,7 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     JoinScope {
         relations: vec![RelationColumns {
             qualifier,
+            aliased: alias.is_some(),
             columns: columns.clone(),
             inexact: inexact.clone(),
         }],
@@ -17980,6 +18257,296 @@ mod tests {
                     "{sql}: {:?}",
                     result.diagnostics
                 );
+            }
+        }
+    }
+
+    /// Sources for the shared-name tests: two tables per nullable bit, one
+    /// whose `order_date` is text, and columns only some tables have.
+    fn shared_name_sources() -> HashMap<String, Vec<TypedColumn>> {
+        let table = |ty: RockyType, nullable| {
+            source_schema(&[
+                ("order_date", ty, nullable),
+                ("ts", RockyType::Timestamp, false),
+                ("n", RockyType::Int64, false),
+            ])
+        };
+        HashMap::from([
+            ("raw.nullable".to_string(), table(RockyType::Date, true)),
+            ("raw.nullable2".to_string(), table(RockyType::Date, true)),
+            ("raw.required".to_string(), table(RockyType::Date, false)),
+            ("raw.required2".to_string(), table(RockyType::Date, false)),
+            ("raw.text".to_string(), table(RockyType::String, false)),
+            (
+                "raw.odd".to_string(),
+                source_schema(&[
+                    ("order_date", RockyType::Date, false),
+                    ("n", RockyType::String, false),
+                ]),
+            ),
+        ])
+    }
+
+    /// #3183: a column that is NULL whichever relation the name means still
+    /// raises `E022`: the bits in scope count, not the ones in the source. A
+    /// column that only one of them makes NULL does not.
+    #[test]
+    fn a_time_column_nullable_in_every_reading_raises_e022() {
+        for (projection, from, e022) in [
+            // An outer join that pads both.
+            (
+                "CAST(o.order_date AS DATE)",
+                "raw.required AS \"O\" FULL JOIN raw.required2 AS o ON TRUE",
+                true,
+            ),
+            // One that pads one of the two.
+            (
+                "CAST(o.order_date AS DATE)",
+                "raw.required AS \"O\" LEFT JOIN raw.required2 AS o ON TRUE",
+                false,
+            ),
+            (
+                "CAST(o.order_date AS DATE)",
+                "raw.nullable AS \"O\" LEFT JOIN raw.required2 AS o ON TRUE",
+                true,
+            ),
+            // Two aliases of one table: lineage has one source, the bits differ.
+            (
+                "o.order_date",
+                "raw.required AS \"O\" LEFT JOIN raw.required AS o ON TRUE",
+                false,
+            ),
+            (
+                "o.order_date",
+                "raw.required AS \"O\" FULL JOIN raw.required AS o ON TRUE",
+                true,
+            ),
+            // The expression makes the NULL.
+            (
+                "CASE WHEN o.ts IS NULL THEN o.order_date END",
+                "raw.required AS \"O\" JOIN raw.required2 AS o ON TRUE",
+                true,
+            ),
+            (
+                "TRY_CAST(o.order_date AS DATE)",
+                "raw.required AS \"O\" JOIN raw.required2 AS o ON TRUE",
+                true,
+            ),
+            (
+                "COALESCE(o.order_date, CAST(o.ts AS DATE))",
+                "raw.nullable AS \"O\" JOIN raw.nullable2 AS o ON TRUE",
+                false,
+            ),
+            // A certain read, next to a shared name.
+            (
+                "CAST(x.order_date AS DATE)",
+                "raw.required AS a FULL JOIN raw.required2 AS x ON TRUE \
+                 JOIN raw.nullable AS o ON TRUE JOIN raw.text AS \"O\" ON TRUE",
+                true,
+            ),
+            (
+                "CAST(x.order_date AS DATE)",
+                "raw.required AS x JOIN raw.nullable AS o ON TRUE \
+                 JOIN raw.text AS \"O\" ON TRUE",
+                false,
+            ),
+            // A cast that can fail for one of the two types only.
+            (
+                "CAST(o.order_date AS DATE)",
+                "raw.required AS \"O\" JOIN raw.text AS o ON TRUE",
+                false,
+            ),
+            (
+                "CAST(o.order_date AS DATE)",
+                "raw.required AS \"O\" FULL JOIN raw.text AS o ON TRUE",
+                true,
+            ),
+            // The relations are inside a parenthesised join.
+            (
+                "CAST(x.order_date AS DATE)",
+                "(raw.required AS \"X\" LEFT JOIN raw.required2 AS b ON TRUE) \
+                 LEFT JOIN raw.required AS x ON TRUE",
+                false,
+            ),
+        ] {
+            let sql = format!(
+                "SELECT {projection} AS order_date, o.order_date AS d2 FROM {from} \
+                 WHERE o.ts >= @start_date AND o.ts < @end_date"
+            );
+            let sql = if from.contains(" AS o ") {
+                sql
+            } else {
+                sql.replace(", o.order_date AS d2", "")
+                    .replace("o.ts", "x.ts")
+            };
+            let result = time_interval_compile(&sql, shared_name_sources());
+            assert_eq!(
+                has_code(&result, "E022"),
+                e022,
+                "{sql}: {:?} {:?}",
+                column(&result, "m", "order_date"),
+                result.diagnostics
+            );
+        }
+    }
+
+    /// #3183: `E022` and `W075` read a nullable bit that an upstream model
+    /// took from a shared name as unproven, unless it holds either way.
+    #[test]
+    fn a_shared_name_upstream_proves_only_a_bit_that_holds_either_way() {
+        for (first, second, proven) in [
+            ("nullable", "required", false),
+            ("nullable", "nullable2", true),
+        ] {
+            let up = format!(
+                "SELECT CAST(o.order_date AS DATE) AS order_date, o.ts AS ts \
+                 FROM raw.{first} AS \"O\" JOIN raw.{second} AS o ON TRUE"
+            );
+            for (reader, always) in [
+                ("SELECT order_date FROM mid", false),
+                (
+                    "SELECT m.order_date FROM raw.required AS r LEFT JOIN mid AS m ON TRUE",
+                    true,
+                ),
+            ] {
+                let mut interval = make_model("interval", reader);
+                interval.config.strategy = StrategyConfig::TimeInterval {
+                    time_column: "order_date".to_string(),
+                    granularity: TimeGrain::Day,
+                    lookback: 0,
+                    batch_size: NonZeroU32::new(1).unwrap(),
+                    first_partition: None,
+                };
+                let models = vec![
+                    make_model("up", &up),
+                    make_model("mid", "SELECT order_date FROM up"),
+                    interval,
+                    make_merge_project_model("merged", reader, &["order_date"]),
+                ];
+                let config = crate::compile::CompilerConfig {
+                    source_schemas: shared_name_sources(),
+                    ..Default::default()
+                };
+                let result =
+                    crate::compile::compile_preloaded_models(models, &config).expect("compile");
+                for (model, code) in [("interval", "E022"), ("merged", "W075")] {
+                    assert!(column(&result, model, "order_date").nullable);
+                    assert_eq!(
+                        result
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.model == model && &*d.code == code),
+                        proven || always,
+                        "{code} {up} {reader}: {:?}",
+                        result.diagnostics
+                    );
+                }
+            }
+        }
+    }
+
+    /// #3183: two aliases that differ only in their quotes are two names on
+    /// Snowflake and PostgreSQL. The last one's type and bit must not win.
+    #[test]
+    fn aliases_that_differ_only_in_quotes_share_a_name_in_types() {
+        // The bare column's type and bit, and the bit of a cast to `DATE`: text
+        // may not convert.
+        for (from, data_type, nullable, cast_nullable) in [
+            (
+                "raw.required AS o JOIN raw.text AS \"o\" ON TRUE",
+                None,
+                false,
+                true,
+            ),
+            (
+                "raw.nullable AS o JOIN raw.required AS \"o\" ON TRUE",
+                Some(RockyType::Date),
+                true,
+                true,
+            ),
+            (
+                "raw.required AS \"o\" JOIN raw.nullable AS o ON TRUE",
+                Some(RockyType::Date),
+                true,
+                true,
+            ),
+            (
+                "raw.required AS o JOIN raw.required2 AS \"o\" ON TRUE",
+                Some(RockyType::Date),
+                false,
+                false,
+            ),
+            // A table with no known schema may have the column too.
+            (
+                "raw.unlisted AS \"O\" JOIN raw.required AS o ON TRUE",
+                None,
+                true,
+                true,
+            ),
+            (
+                "raw.required AS \"O\" JOIN raw.unlisted AS o ON TRUE",
+                None,
+                true,
+                true,
+            ),
+        ] {
+            let sources = shared_name_sources();
+            for qualifier in ["o", "\"o\""] {
+                let bare = format!("SELECT {qualifier}.order_date AS d FROM {from}");
+                let got = &infer_select_types(&bare, &sources, "m").unwrap()[0];
+                let expected = data_type.clone().unwrap_or(RockyType::Unknown);
+                assert_eq!(
+                    (&got.data_type, got.nullable),
+                    (&expected, nullable),
+                    "{bare}"
+                );
+                let cast = format!("SELECT CAST({qualifier}.order_date AS DATE) AS d FROM {from}");
+                let got = &infer_select_types(&cast, &sources, "m").unwrap()[0];
+                assert_eq!(
+                    (&got.data_type, got.nullable),
+                    (&RockyType::Date, cast_nullable),
+                    "{cast}"
+                );
+            }
+        }
+    }
+
+    /// #3183: an expression is nullable in the reading with the fewest NULLs
+    /// only for a reason that holds for either relation. A rule that turns on
+    /// the type of a column whose types disagree gives no such reason.
+    #[test]
+    fn the_reading_with_the_fewest_nulls_ignores_a_type_the_relations_disagree_on() {
+        let sources = shared_name_sources();
+        let lookup = |name: &str| sources.get(name).map(Vec::as_slice);
+        for (from, nullable) in [
+            ("raw.required AS \"O\" JOIN raw.odd AS o ON TRUE", false),
+            ("raw.required AS \"O\" FULL JOIN raw.odd AS o ON TRUE", true),
+        ] {
+            for (expr, tail) in [
+                ("CAST(o.n AS BIGINT)", ""),
+                ("ABS(o.n)", ""),
+                ("CEIL(o.n)", ""),
+                ("SUBSTRING('abc', o.n)", ""),
+                ("SUBSTRING('abc' FROM o.n)", ""),
+                ("SUM(o.n)", " GROUP BY o.order_date"),
+                ("d.n2", ""),
+            ] {
+                let sql = if expr == "d.n2" {
+                    format!(
+                        "WITH d AS (SELECT o.n AS n2 FROM {from}) \
+                         SELECT CAST(d.n2 AS BIGINT) AS x FROM d"
+                    )
+                } else {
+                    format!("SELECT {expr} AS x FROM {from}{tail}")
+                };
+                let infer = |mode| {
+                    infer_select_types_reading(&sql, &lookup, &duckdb(), mode)
+                        .unwrap()
+                        .columns[0]
+                        .nullable
+                };
+                assert_eq!(infer(SharedNames::FewestNulls), nullable, "{sql}");
+                assert!(infer(SharedNames::InEvery), "{sql}");
             }
         }
     }
