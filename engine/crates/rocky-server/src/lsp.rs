@@ -1354,13 +1354,18 @@ impl RockyLsp {
     /// Read a model's sidecar `.toml` and return its URI + raw contents.
     /// `model_file_path` is the model's `.sql` (or `.rocky`) source path;
     /// the sidecar is the same path with a `.toml` extension. Returns
-    /// `None` when the sidecar is missing or unreadable — the W005 AI arm
-    /// then skips itself rather than fabricating an edit target. A missing
-    /// sidecar is fine: the AI edit creates the `[freshness]` block in a
-    /// fresh file via [`end_of_document_position`] on the empty text.
+    /// A missing or unreadable sidecar reads as empty: the AI edit creates
+    /// the `[freshness]` block in a fresh file via
+    /// [`end_of_document_position`]. `None` when the model keeps its settings
+    /// in `---toml` frontmatter, which a new sidecar would replace — the W005
+    /// AI arm then skips itself.
     async fn load_model_sidecar(
         model_file_path: &std::path::Path,
     ) -> Option<(tower_lsp::lsp_types::Url, String)> {
+        // A new sidecar would replace the model's `---toml` frontmatter.
+        if rocky_core::models::settings_are_inline(model_file_path).unwrap_or(true) {
+            return None;
+        }
         let sidecar_path = model_file_path.with_extension("toml");
         let text = tokio::fs::read_to_string(&sidecar_path)
             .await
@@ -9077,6 +9082,7 @@ adapter = "db"
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
                 surrogate_key_repeats: Vec::new(),
+                exact_names: false,
                 name_quoting: Default::default(),
                 upstream: vec![],
                 downstream: vec!["staging".to_string()],
@@ -9101,6 +9107,7 @@ adapter = "db"
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
                 surrogate_key_repeats: Vec::new(),
+                exact_names: false,
                 name_quoting: Default::default(),
                 upstream: vec!["source_table".to_string()],
                 downstream: vec!["mart".to_string()],
@@ -9120,6 +9127,7 @@ adapter = "db"
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
                 surrogate_key_repeats: Vec::new(),
+                exact_names: false,
                 name_quoting: Default::default(),
                 upstream: vec!["staging".to_string()],
                 downstream: vec![],

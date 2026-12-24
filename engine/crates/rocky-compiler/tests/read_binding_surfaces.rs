@@ -19,7 +19,7 @@ use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::operand_check::{
-    OperandDialect, TargetDialects, check_operand_types_per_model,
+    OperandDialect, OperandTarget, TargetDialects, check_operand_types_per_model,
 };
 use rocky_compiler::types::{RockyType, TypedColumn};
 use rocky_sql::lineage::LineageGap;
@@ -642,20 +642,299 @@ fn a_column_list_over_a_star_loses_no_column() {
     }
 }
 
-/// A star in a derived table claims no column of a `WITH` name (#3187). The
-/// known columns can be only a part of the model's, and a `MERGE` from
-/// `rocky emit-sql` would then update only those (#3192).
+/// A star in a derived table gives the columns of a `WITH` name it reads
+/// (#3208). No `time_interval` model is refused for a column the query returns.
 #[test]
-fn a_derived_star_over_a_with_name_claims_no_column() {
-    for sql in [
-        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
-        "WITH i AS (SELECT id, ts FROM up) \
-         SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
-        "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
-         SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d",
-        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) AS d(a, ts)",
+fn a_derived_star_over_a_with_name_lists_its_columns() {
+    for (sql, expected) in [
+        (
+            "WITH i AS (SELECT id, ts FROM up) SELECT * FROM (SELECT * FROM i) d",
+            &["id", "ts"][..],
+        ),
+        (
+            "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT *, id * 2 AS total FROM i) d",
+            &["id", "ts", "s", "total"],
+        ),
+        // A `WITH` name over the table of the same name: its body's columns,
+        // not the table's.
+        (
+            "WITH up AS (SELECT id, ts FROM up) SELECT * FROM (SELECT * FROM up) d",
+            &["id", "ts"],
+        ),
+        // Next to a table Rocky has not described, only a part is known.
+        (
+            "WITH i AS (SELECT id, ts FROM up) \
+             SELECT * FROM (SELECT * FROM i) d JOIN raw.unknown r ON r.k = d.id",
+            &["id", "ts"],
+        ),
+        // The outer star's `EXCEPT` and a qualified one inside.
+        (
+            "WITH i AS (SELECT id, ts, s FROM up) \
+             SELECT * FROM (SELECT i.* EXCLUDE (s) FROM i) d",
+            &["id", "ts"],
+        ),
     ] {
-        assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+        assert_eq!(
+            column_list_model(sql),
+            (expected.iter().map(ToString::to_string).collect(), false),
+            "{sql}"
+        );
+    }
+}
+
+/// Qualified stars over two relations: which columns they return is not told
+/// apart, so none is claimed (#3208).
+#[test]
+fn a_derived_qualified_star_over_two_with_names_claims_no_column() {
+    let sql = "WITH i AS (SELECT id FROM up), j AS (SELECT ts FROM up) \
+               SELECT * FROM (SELECT i.* FROM i JOIN j ON true) d";
+    assert_eq!(column_list_model(sql), (Vec::new(), true), "{sql}");
+}
+
+/// Behind a `WITH` body that passes a table through its `*`, a join that
+/// returns one side only must not list the other side's columns: a contract
+/// would then pass for a column the query does not return (#3208).
+#[test]
+fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
+    const WITH: &str = "WITH i AS (SELECT id FROM up), j AS (SELECT * FROM up)";
+    let mut readers = Vec::new();
+    for inner in [
+        "SELECT i.* FROM i JOIN j ON i.id = j.id",
+        "SELECT * FROM i SEMI JOIN j ON i.id = j.id",
+        "SELECT * FROM i ANTI JOIN j ON i.id = j.id",
+        "SELECT i.*, 1 AS b FROM i JOIN j ON i.id = j.id",
+        "SELECT m.* FROM (SELECT id FROM up) m JOIN j ON m.id = j.id",
+    ] {
+        readers.push(format!("{WITH} SELECT * FROM ({inner}) d"));
+        readers.push(format!(
+            "{WITH}, x AS (SELECT * FROM ({inner}) d) SELECT * FROM x"
+        ));
+        // The same join in a `WITH` body, read through a derived table.
+        readers.push(format!(
+            "{WITH}, x AS ({inner}) SELECT * FROM (SELECT * FROM x) d"
+        ));
+        readers.push(format!(
+            "{WITH}, x AS ({inner}), y AS (SELECT * FROM x) SELECT * FROM (SELECT * FROM y) d"
+        ));
+    }
+    // The same join over plain tables, under two derived tables.
+    for inner in [
+        "SELECT * FROM t SEMI JOIN up ON t.id = up.id",
+        "SELECT * FROM t ANTI JOIN up ON t.id = up.id",
+        "SELECT t.* FROM t JOIN up ON t.id = up.id",
+    ] {
+        for reader in [
+            format!("SELECT * FROM (SELECT * FROM ({inner}) x) d"),
+            format!("SELECT * FROM (SELECT x.* FROM ({inner}) x) d"),
+            format!("SELECT * FROM (SELECT * FROM (SELECT * FROM ({inner}) x) y) d"),
+            format!("WITH x AS (SELECT * FROM ({inner}) a) SELECT * FROM (SELECT * FROM x) d"),
+        ] {
+            readers.push(reader);
+        }
+    }
+    // The star that does not return the relation is the model's own, or that
+    // of a `WITH` body the model reads.
+    const BODIES: &str = "WITH i AS (SELECT * FROM up), y AS (SELECT * FROM (SELECT * FROM i) q), \
+                          n AS (SELECT * FROM (SELECT * FROM (SELECT * FROM up) p) q)";
+    for hidden in [
+        "(SELECT * FROM i)",
+        "(SELECT * FROM (SELECT * FROM up) p)",
+        "(SELECT *, 1 AS ts, 'x' AS s FROM t)",
+        "y",
+        "n",
+    ] {
+        for star in [
+            format!("SELECT t.* FROM t JOIN {hidden} d ON d.id = t.id"),
+            format!("SELECT t.* FROM {hidden} d JOIN t ON d.id = t.id"),
+            format!("SELECT * FROM t SEMI JOIN {hidden} d ON t.id = d.id"),
+            format!("SELECT * FROM t ANTI JOIN {hidden} d ON t.id = d.id"),
+        ] {
+            readers.push(format!("{BODIES} {star}"));
+            readers.push(format!("{BODIES}, x AS ({star}) SELECT * FROM x"));
+            readers.push(format!("{BODIES} SELECT * FROM ({star}) z"));
+        }
+    }
+    // Names only a column list gives.
+    readers
+        .push("SELECT t.* FROM t JOIN (SELECT id + 1, id + 2 FROM up) AS d(ts, s) ON true".into());
+    readers.push(
+        "WITH i(ts, s) AS (SELECT id + 1, id + 2 FROM up) SELECT t.* FROM t JOIN i ON true".into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT id + 1, id + 2 FROM up) SELECT t.* FROM t JOIN i AS k(ts, s) ON true"
+            .into(),
+    );
+    // An unnamed item, whose output the warehouse names.
+    readers.push(
+        "SELECT * FROM (SELECT * EXCLUDE (ts, s), max(ts) OVER (), CAST(s AS VARCHAR) FROM up) d"
+            .into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT max(ts), min(s) FROM up) SELECT * FROM (SELECT * FROM i) d".into(),
+    );
+    // A struct star returns the fields, not the columns next to it.
+    readers.push("WITH i AS (SELECT id, ts, s FROM up) SELECT * FROM (SELECT s.* FROM i) d".into());
+    readers.push("WITH i AS (SELECT * FROM up) SELECT s.* FROM (SELECT * FROM i) d".into());
+    // A column list replaced the names.
+    readers.push(
+        "WITH i(a, b, c) AS (SELECT q.* FROM (SELECT * FROM (SELECT * FROM up) p) q \
+         JOIN (SELECT 1 AS k) o ON true) SELECT * FROM i"
+            .into(),
+    );
+    readers.push(
+        "WITH w AS (SELECT * FROM up), i(a, b, c) AS (SELECT * FROM (SELECT * FROM w) q \
+         JOIN t ON true) SELECT * FROM i"
+            .into(),
+    );
+    readers.push(
+        "WITH i(id, ts, s) AS (SELECT COLUMNS(*) FROM t) SELECT * FROM i AS k(a, b, c)".into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT * FROM up), y AS (SELECT * FROM (SELECT * FROM i) q JOIN t ON true) \
+         SELECT * FROM y AS k(a, b, c)"
+            .into(),
+    );
+    readers.push(
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM up AS k(a, b, c) JOIN t ON k.a = t.id) x) d"
+            .into(),
+    );
+    readers.push("SELECT * FROM (SELECT *, 1 AS ts, 'x' AS s FROM t) d(a, b, c, e)".into());
+    readers.push(
+        "WITH i(a, b, c, e) AS (SELECT *, 1 AS ts, 'x' AS s FROM t) \
+         SELECT * FROM (SELECT * FROM i) d"
+            .into(),
+    );
+    for reader in readers {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(
+            dir.path(),
+            "up",
+            "up",
+            "SELECT id, ts, s FROM raw.events",
+            "",
+        );
+        write_model(dir.path(), "t", "t", "SELECT id, z FROM raw.tt", "");
+        write_model(dir.path(), "reader", "reader", &reader, "");
+        std::fs::write(
+            dir.path().join("reader.contract.toml"),
+            "[rules]\nrequired = [\"ts\"]\nprotected = [\"s\"]\n",
+        )
+        .unwrap();
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            source_schemas: HashMap::from([(
+                "raw.events".to_string(),
+                vec![
+                    column("id", RockyType::Int64),
+                    column("ts", RockyType::Date),
+                    column("s", RockyType::String),
+                ],
+            )]),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .expect("compile");
+        for code in ["E010", "E013"] {
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| &*d.model == "reader" && &*d.code == code),
+                "{code}: {reader}"
+            );
+        }
+        let edges: Vec<&str> = result
+            .semantic_graph
+            .edges
+            .iter()
+            .filter(|e| &*e.target.model == "reader")
+            .map(|e| &*e.target.column)
+            .filter(|c| *c == "ts" || *c == "s")
+            .collect();
+        assert!(edges.is_empty(), "{edges:?}: {reader}");
+    }
+}
+
+/// The columns a derived table does return stay listed next to the guard above
+/// (#3208).
+#[test]
+fn a_derived_star_keeps_the_time_column_it_returns() {
+    for sql in [
+        // The output is not fixed by the SQL, so any column may be there.
+        "SELECT * FROM (SELECT COLUMNS(*) FROM up) d",
+        "SELECT * FROM (SELECT (ts) FROM up) d",
+        // A derived table the outer star names, with its columns listed.
+        "SELECT d.* FROM up JOIN (SELECT id, ts FROM up) d ON d.id = up.id",
+        // A list that names every output leaves no guessed name.
+        "WITH i(id, ts) AS (SELECT id, max(ts) FROM up GROUP BY id) \
+         SELECT * FROM (SELECT * FROM i) d",
+        // The relation under a qualified star, by alias and by name.
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT k.* FROM i AS k) d",
+        "WITH \"I\" AS (SELECT * FROM up) SELECT * FROM (SELECT i.* FROM \"I\") d",
+        "WITH i AS (SELECT * FROM up) SELECT d.* FROM (SELECT * FROM (SELECT * FROM i) x) d",
+        // Every relation is returned.
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) d JOIN (SELECT 1 AS k) j ON true",
+    ] {
+        let (columns, refused) = column_list_model(sql);
+        assert!(
+            columns.iter().any(|c| c == "ts") && !refused,
+            "{columns:?}: {sql}"
+        );
+    }
+}
+
+/// A read of a column a left-out derived table may give is not traced to the
+/// table next to it (#3208).
+#[test]
+fn a_column_of_a_left_out_derived_table_is_not_traced_to_another_table() {
+    for sql in [
+        "WITH x AS (SELECT d.* FROM t JOIN (SELECT * FROM (SELECT * FROM up) y) d ON d.id = t.id) \
+         SELECT ts FROM x",
+        "WITH i AS (SELECT * FROM up), \
+         x AS (SELECT d.* FROM t JOIN (SELECT * FROM i) d ON d.id = t.id) SELECT ts FROM x",
+    ] {
+        let sources = rocky_sql::lineage::extract_lineage(sql).unwrap();
+        assert_eq!(sources.columns[0].source_table, None, "{sql}");
+    }
+}
+
+/// A schema built from a derived star over a `WITH` name is never complete,
+/// so a `MERGE` reads the warehouse instead of listing a part (#3192).
+#[test]
+fn a_derived_star_over_a_with_name_is_never_a_complete_schema() {
+    for sql in [
+        "WITH i AS (SELECT id FROM up) SELECT * FROM (SELECT * FROM i) d",
+        "WITH i AS (SELECT id FROM up) SELECT * FROM (SELECT * FROM i JOIN raw.unknown ON true) d",
+        "WITH i(n) AS (SELECT id + 1 FROM up) SELECT * FROM i",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "up", "up", "SELECT id FROM raw.events", "");
+        write_model(dir.path(), "reader", "reader", sql, "");
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .expect("compile");
+        let schema = result.semantic_graph.model_schema("reader").unwrap();
+        assert!(!schema.columns.is_empty(), "{sql}");
+        assert!(!schema.schema_is_complete(), "{sql}");
+    }
+}
+
+/// A column list names the columns of a body with no known column (#3208).
+#[test]
+fn a_column_list_over_a_body_with_no_known_column_names_it() {
+    for sql in [
+        "WITH i(ts) AS (SELECT ts + 0 FROM up) SELECT * FROM i",
+        "WITH i AS (SELECT ts + 0 FROM up) SELECT * FROM i AS k(ts)",
+        "SELECT * FROM (SELECT ts + 0 FROM up) AS d(ts)",
+    ] {
+        assert_eq!(
+            column_list_model(sql),
+            (vec!["ts".to_string()], false),
+            "{sql}"
+        );
     }
 }
 
@@ -667,12 +946,12 @@ fn a_with_name_in_a_derived_table_hides_no_time_column() {
         // A `WITH` name over the table of the same name.
         (
             "WITH up AS (SELECT *, id * 2 AS total FROM up) SELECT * FROM (SELECT * FROM up) d",
-            &["id", "ts", "s"][..],
+            &["id", "ts", "s", "total"][..],
         ),
         // A join with a table.
         (
             "WITH i AS (SELECT 1 AS k) SELECT * FROM (SELECT * FROM i JOIN up ON true) d",
-            &["id", "ts", "s"],
+            &["id", "ts", "s", "k"],
         ),
         // A list over items read from a body with no lineage.
         (
@@ -832,6 +1111,51 @@ fn an_exact_spelling_warehouse_reports_a_missing_column_only_over_an_exact_read(
     assert!(!codes(&result, "folded").contains(&"E039"));
     assert!(!codes(&result, "both").contains(&"E039"));
     assert!(codes(&result, "both_star").contains(&"W002"));
+}
+
+/// #3230: a reader of both `orders` and `Orders` has a lineage edge from the
+/// model for the first read only, with or without a known default database.
+#[test]
+fn an_exact_spelling_warehouse_keeps_two_spellings_apart_in_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "orders", "orders", "SELECT 1 AS id", "");
+    write_model(
+        dir.path(),
+        "both",
+        "both",
+        "SELECT a.id AS lower_id, b.id AS upper_id FROM orders AS a CROSS JOIN Orders AS b",
+        "",
+    );
+    // A qualifier in another case than the table it names.
+    write_model(
+        dir.path(),
+        "upper",
+        "upper",
+        "SELECT orders.id AS upper_id FROM Orders",
+        "",
+    );
+    let clickhouse = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        }),
+        ..Default::default()
+    })
+    .expect("compile");
+    for result in [compile_exact(dir.path()), clickhouse] {
+        let graph = &result.semantic_graph;
+        assert_eq!(graph.read_model("both", "orders"), Some("orders"));
+        assert_eq!(graph.read_model("both", "Orders"), None);
+        let source = |model: &str, column: &str| {
+            let edge = graph.producing_edge(model, column).expect("edge");
+            graph.edge_source_model(edge).map(str::to_string)
+        };
+        assert_eq!(source("both", "lower_id").as_deref(), Some("orders"));
+        assert_eq!(source("both", "upper_id"), None);
+        assert_eq!(source("upper", "upper_id"), None);
+        assert!(!graph.may_read_model("upper", "orders"));
+    }
 }
 
 /// #3059: a star takes a model's columns only from a bare read spelled as its
@@ -1027,6 +1351,15 @@ fn a_renamed_column_traces_to_the_column_at_its_position() {
 
 /// Compile `up` and `reader`, with `raw.events` and `raw.other` known.
 fn compile_reader(up: &str, reader: &str, extra: &str) -> CompileResult {
+    compile_reader_on(up, reader, extra, OperandDialect::DuckDb)
+}
+
+fn compile_reader_on(
+    up: &str,
+    reader: &str,
+    extra: &str,
+    dialect: OperandDialect,
+) -> CompileResult {
     let dir = tempfile::tempdir().unwrap();
     write_model(dir.path(), "up", "up", up, "");
     write_model(dir.path(), "reader", "reader", reader, extra);
@@ -1042,7 +1375,7 @@ fn compile_reader(up: &str, reader: &str, extra: &str) -> CompileResult {
             ("raw.events".to_string(), columns()),
             ("raw.other".to_string(), columns()),
         ]),
-        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        target_dialects: TargetDialects::uniform(Some(dialect).into()),
         ..Default::default()
     })
     .expect("compile")
@@ -1478,4 +1811,426 @@ fn a_name_excluded_for_one_relation_is_not_listed() {
     assert_eq!(names, ["id", "ts"]);
     assert_eq!(edges, []);
     assert_eq!(gaps, [LineageGap::UnresolvedStar]);
+}
+
+/// `up`, read as `up AS k(n)`, has two columns named `n`: `id` and `id AS n`.
+const UP_WITH_TWO_N: &str = "SELECT id, id AS n, CAST(id AS VARCHAR) AS x FROM raw.events";
+
+/// The types of the columns of `reader`, over [`UP_WITH_TWO_N`].
+fn types_over_two_n(reader: &str) -> Vec<(String, RockyType)> {
+    let result = compile_reader(UP_WITH_TWO_N, reader, "");
+    result.type_check.typed_models["reader"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone()))
+        .collect()
+}
+
+fn types(columns: &[(&str, RockyType)]) -> Vec<(String, RockyType)> {
+    columns
+        .iter()
+        .map(|(name, data_type)| (name.to_string(), data_type.clone()))
+        .collect()
+}
+
+/// A `USING` or `NATURAL` join drops only the first right column of a key's
+/// name, so a later one keeps its place and type, as in DuckDB (#3244).
+#[test]
+fn a_merged_join_keeps_the_later_right_column_of_the_key_name() {
+    for join in [
+        "o JOIN up AS k(n) USING (n)",
+        "o NATURAL JOIN up AS k(n)",
+        "o FULL JOIN up AS k(n) USING (n)",
+    ] {
+        let reader = format!(
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.b, d.c FROM (SELECT * FROM {join}) AS d(a, b, c)"
+        );
+        assert_eq!(
+            types_over_two_n(&reader),
+            types(&[("b", RockyType::Date), ("c", RockyType::Int64)]),
+            "{join}"
+        );
+    }
+}
+
+/// A later left column of a key's name is not the key either (#3244).
+#[test]
+fn a_merged_join_keeps_the_later_left_column_of_the_key_name() {
+    let reader = "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+                  SELECT d.b, d.c FROM (SELECT * FROM up AS k(n) JOIN o USING (n)) AS d(a, b, c)";
+    assert_eq!(
+        types_over_two_n(reader),
+        types(&[("b", RockyType::Int64), ("c", RockyType::String)])
+    );
+}
+
+/// `EXCLUDE` and `REPLACE` act on the first column of a name in each
+/// relation, as in DuckDB (#3244).
+#[test]
+fn a_star_option_acts_on_the_first_column_of_a_repeated_name() {
+    for (reader, expected) in [
+        (
+            "SELECT d.a FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d(a)",
+            &[("a", RockyType::Int64)][..],
+        ),
+        (
+            "SELECT d.a FROM (SELECT k.* EXCLUDE (N) FROM up AS k(n)) AS d(a)",
+            &[("a", RockyType::Int64)],
+        ),
+        (
+            "SELECT d.a, d.b FROM (SELECT * REPLACE (ts AS n) \
+             FROM up AS k(n) CROSS JOIN raw.other) AS d(a, b)",
+            &[("a", RockyType::Date), ("b", RockyType::Int64)],
+        ),
+        // Each relation's first `n` is excluded.
+        (
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.a, d.b FROM (SELECT * EXCLUDE (n) FROM o, up AS k(n)) AS d(a, b)",
+            &[("a", RockyType::Date), ("b", RockyType::Int64)],
+        ),
+        // `REPLACE` keeps one new column and drops the other relation's.
+        (
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.b, d.c FROM (SELECT * REPLACE (ts AS n) FROM o, up AS k(n)) AS d(a, b, c)",
+            &[("b", RockyType::Date), ("c", RockyType::Int64)],
+        ),
+    ] {
+        assert_eq!(types_over_two_n(reader), types(expected), "{reader}");
+    }
+}
+
+/// Another warehouse may act on a repeated name in another way, so nothing is
+/// claimed about the columns there (#3244).
+#[test]
+fn a_star_option_on_a_repeated_name_is_unknown_off_duckdb() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", UP_WITH_TWO_N, "");
+    write_model(
+        dir.path(),
+        "reader",
+        "reader",
+        "SELECT d.a FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d(a)",
+        "",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::Snowflake).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let columns = &result.type_check.typed_models["reader"];
+    assert_eq!(columns[0].data_type, RockyType::Unknown, "{columns:?}");
+}
+
+/// `NATURAL` pairs the k-th column of a name on each side and drops every
+/// paired right column, as in DuckDB (#3244).
+#[test]
+fn a_natural_join_drops_every_paired_right_column() {
+    // `n`, `n`, `x`, then `raw.other`.
+    let reader = "SELECT d.c, d.e FROM (SELECT * FROM up AS k(n) \
+                  NATURAL JOIN up AS k2(n), raw.other) AS d(a, b, c, f, e)";
+    assert_eq!(
+        types_over_two_n(reader),
+        types(&[("c", RockyType::String), ("e", RockyType::Date)]),
+        "{reader}"
+    );
+}
+
+/// A right column with no left partner stays, and so does the type of a left
+/// one (#3244).
+#[test]
+fn a_natural_join_keeps_an_unpaired_column_of_either_side() {
+    let extra_left = "WITH o AS (SELECT id AS n FROM raw.other) \
+                      SELECT d.b, d.c FROM (SELECT * FROM up AS k(n) NATURAL JOIN o) AS d(a, b, c)";
+    assert_eq!(
+        types_over_two_n(extra_left),
+        types(&[("b", RockyType::Int64), ("c", RockyType::String)])
+    );
+    let extra_right = "WITH o AS (SELECT id AS n, id AS n, ts AS n FROM raw.other) \
+                       SELECT d.d FROM (SELECT * FROM up AS k(n) NATURAL JOIN o) AS d(a, b, c, d)";
+    assert_eq!(
+        types_over_two_n(extra_right),
+        types(&[("d", RockyType::Date)])
+    );
+}
+
+/// A later left column that `NATURAL` pairs is a merged key, so an outer join
+/// can read it from the right side (#3244).
+#[test]
+fn a_paired_later_left_column_has_no_known_type() {
+    for join in ["NATURAL RIGHT JOIN", "NATURAL FULL JOIN", "NATURAL JOIN"] {
+        let reader = format!(
+            "WITH o AS (SELECT id AS n, ts AS n FROM raw.other) \
+             SELECT d.b FROM (SELECT * FROM up AS k(n) {join} o) AS d(a, b, c)"
+        );
+        assert_eq!(
+            types_over_two_n(&reader),
+            types(&[("b", RockyType::Unknown)]),
+            "{join}"
+        );
+    }
+}
+
+/// The types of the columns of `reader` on a warehouse that is not DuckDB.
+fn types_off_duckdb(reader: &str) -> Vec<(String, RockyType)> {
+    let result = compile_reader_on(UP_WITH_TWO_N, reader, "", OperandDialect::Snowflake);
+    result.type_check.typed_models["reader"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone()))
+        .collect()
+}
+
+/// A query Rocky cannot read has an unknown number of columns, so a `*` over
+/// it and another relation claims no position (#3244).
+#[test]
+fn a_star_over_an_unread_derived_table_claims_no_position() {
+    for from in [
+        "(SELECT * EXCLUDE (n) FROM up AS k(n)) AS e, raw.other",
+        "(SELECT * REPLACE (x AS n) FROM raw.other, up AS k(n)) AS e, raw.other",
+        "(SELECT id FROM up UNION ALL SELECT id, ts FROM raw.other) AS e, raw.other",
+        "(raw.other CROSS JOIN (SELECT * EXCLUDE (n) FROM up AS k(n)) AS e) AS j, raw.events",
+    ] {
+        for star in ["*", "e.*, raw.other.*"] {
+            // `e` is not a qualifier outside the parentheses.
+            if from.starts_with("(raw") && star != "*" {
+                continue;
+            }
+            let reader = format!("SELECT d.a, d.b FROM (SELECT {star} FROM {from}) AS d(a, b)");
+            assert_eq!(
+                types_off_duckdb(&reader),
+                types(&[("a", RockyType::Unknown), ("b", RockyType::Unknown)]),
+                "{reader}"
+            );
+        }
+    }
+}
+
+/// Another warehouse may merge a repeated key in another way (#3244).
+#[test]
+fn a_merged_join_over_a_repeated_key_claims_no_position_off_duckdb() {
+    for join in ["NATURAL JOIN o", "JOIN o USING (n)"] {
+        let reader = format!(
+            "WITH o AS (SELECT id AS n, ts FROM raw.other) \
+             SELECT d.c FROM (SELECT * FROM up AS k(n) {join}) AS d(a, b, c)"
+        );
+        assert_eq!(
+            types_off_duckdb(&reader),
+            types(&[("c", RockyType::Unknown)]),
+            "{join}"
+        );
+    }
+}
+
+/// Every column of `reader` has no known type, over `up`, on DuckDB and on
+/// another warehouse.
+fn assert_claims_nothing(up: &str, reader: &str) {
+    for dialect in [OperandDialect::DuckDb, OperandDialect::Snowflake] {
+        let result = compile_reader_on(up, reader, "", dialect);
+        let columns = &result.type_check.typed_models["reader"];
+        assert!(!columns.is_empty(), "{reader}");
+        for col in columns {
+            assert_eq!(
+                col.data_type,
+                RockyType::Unknown,
+                "{dialect:?}: {reader}: {columns:?}"
+            );
+            assert!(col.nullable, "{dialect:?}: {reader}: {columns:?}");
+        }
+    }
+}
+
+/// DuckDB names the second `n` of `up AS k(n)` as `n_1`, and `NATURAL` pairs
+/// it with a real `n_1` on the other side. Nothing is claimed there (#3244).
+#[test]
+fn a_natural_join_with_a_real_column_named_like_a_rename_claims_nothing() {
+    for join in [
+        "NATURAL JOIN",
+        "NATURAL LEFT JOIN",
+        "NATURAL RIGHT JOIN",
+        "NATURAL FULL JOIN",
+    ] {
+        for o in [
+            "SELECT id AS n, CAST(id AS VARCHAR) AS n_1 FROM raw.other",
+            "SELECT id AS n, CAST(id AS VARCHAR) AS N_1 FROM raw.other",
+            // The only common name is the one DuckDB gives.
+            "SELECT CAST(id AS VARCHAR) AS n_1, ts FROM raw.other",
+        ] {
+            assert_claims_nothing(
+                UP_WITH_TWO_N,
+                &format!(
+                    "WITH o AS ({o}) SELECT d.a, d.b, d.c \
+                     FROM (SELECT * FROM up AS k(n) {join} o) AS d(a, b, c)"
+                ),
+            );
+            // The same, with the repeated name on the right.
+            assert_claims_nothing(
+                UP_WITH_TWO_N,
+                &format!(
+                    "WITH o AS ({o}) SELECT d.a, d.b, d.c \
+                     FROM (SELECT * FROM o {join} up AS k(n)) AS d(a, b, c)"
+                ),
+            );
+            // An alias on the parenthesised join renames by position too.
+            assert_claims_nothing(
+                UP_WITH_TWO_N,
+                &format!(
+                    "WITH o AS ({o}) SELECT j.a, j.b, j.c \
+                     FROM (up AS k(n) {join} o) AS j(a, b, c)"
+                ),
+            );
+            assert_claims_nothing(
+                UP_WITH_TWO_N,
+                &format!("WITH o AS ({o}) SELECT n_1 AS a FROM up AS k(n) {join} o"),
+            );
+        }
+    }
+}
+
+/// Here the real `n_2` is beside the repeated `n`, and DuckDB pairs it with
+/// the third `n` of `o` (#3244).
+#[test]
+fn a_star_after_a_natural_join_on_a_renamed_column_claims_no_position() {
+    assert_claims_nothing(
+        "SELECT id, id AS n, ts AS n_2 FROM raw.events",
+        "WITH o AS (SELECT id AS n, id AS n, ts AS n FROM raw.other) \
+         SELECT d.a, d.b, d.c, d.d \
+         FROM (SELECT * FROM up AS k(n) NATURAL JOIN o, raw.other) AS d(a, b, c, d)",
+    );
+}
+
+/// `up` with a real `n_1`: DuckDB names `up AS k(n)` as `n`, `n_1`, `n_1_1`.
+const UP_WITH_A_REAL_N_1: &str = "SELECT id, id AS n, ts AS n_1 FROM raw.events";
+
+/// A read by a name that DuckDB may give to a later repeated column claims
+/// nothing, with or without a real column of that name (#3247).
+#[test]
+fn a_name_duckdb_may_give_a_repeated_column_claims_nothing() {
+    for up in [UP_WITH_A_REAL_N_1, UP_WITH_TWO_N] {
+        for reader in [
+            "SELECT d.a FROM (SELECT k.n_1 FROM up AS k(n)) AS d(a)",
+            "SELECT d.a FROM (SELECT k.N_1 FROM up AS k(n)) AS d(a)",
+            "SELECT d.a FROM (SELECT n_1 FROM up AS k(n)) AS d(a)",
+            "SELECT d.a, d.b FROM (SELECT * EXCLUDE (n_1) FROM up AS k(n)) AS d(a, b)",
+            "SELECT d.a, d.b FROM (SELECT k.* EXCLUDE (n_1) FROM up AS k(n)) AS d(a, b)",
+            "SELECT d.a, d.b FROM (SELECT * REPLACE (TRUE AS n_1) FROM up AS k(n)) AS d(a, b)",
+            "WITH o AS (SELECT id AS n_1, ts FROM raw.other) SELECT d.a, d.b, d.c, d.d \
+             FROM (SELECT * FROM up AS k(n) JOIN o USING (n_1)) AS d(a, b, c, d)",
+        ] {
+            assert_claims_nothing(up, reader);
+        }
+    }
+}
+
+/// The real `n_1` can come first, and can be in a CTE or a model whose alias
+/// hides the first `n` (#3247).
+#[test]
+fn a_real_column_named_like_a_rename_leaves_a_star_unknown() {
+    for reader in [
+        "WITH o AS (SELECT ts AS n_1, id AS n, ts AS n FROM raw.other) \
+         SELECT d.a, d.b, d.c FROM (SELECT * FROM o) AS d(a, b, c)",
+        "WITH o AS (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other) \
+         SELECT z.n_1 AS a, z.n AS b FROM o AS z(q)",
+        "SELECT d.a, d.b, d.c FROM (SELECT * FROM raw.other AS k(n_1, n) \
+         NATURAL JOIN up AS k2(n)) AS d(a, b, c)",
+    ] {
+        assert_claims_nothing(UP_WITH_TWO_N, reader);
+    }
+}
+
+/// On DuckDB the column that `EXCLUDE (n)` leaves is `n_1`, not `n`, so a
+/// later join does not merge it with a real `n` (#3244).
+#[test]
+fn a_later_repeated_column_keeps_its_duckdb_name() {
+    for (reader, expected) in [
+        (
+            "WITH o AS (SELECT CAST(id AS VARCHAR) AS n, ts, id AS x FROM raw.other) \
+             SELECT e.b, e.d FROM (SELECT * FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d \
+             NATURAL JOIN o) AS e(a, b, c, d)",
+            &[("b", RockyType::Unknown), ("d", RockyType::Date)][..],
+        ),
+        (
+            "SELECT d.n_1 AS a FROM (SELECT * EXCLUDE (n) FROM up AS k(n)) AS d",
+            &[("a", RockyType::Int64)],
+        ),
+    ] {
+        assert_eq!(types_over_two_n(reader), types(expected), "{reader}");
+    }
+}
+
+/// A `*` over a relation that only repeats a name keeps its types, and so
+/// does a real `n_1` where no `n` repeats (#3247).
+#[test]
+fn a_name_like_a_rename_is_typed_where_nothing_repeats() {
+    for (reader, expected) in [
+        (
+            "WITH o AS (SELECT id AS n, ts AS n_1 FROM raw.other) SELECT o.n_1 AS a FROM o",
+            &[("a", RockyType::Date)][..],
+        ),
+        (
+            "WITH o AS (SELECT id AS n, ts AS n_1 FROM raw.other) \
+             SELECT d.a, d.b FROM (SELECT * FROM o JOIN raw.events AS e(n, u) USING (n)) \
+             AS d(a, b, c)",
+            &[("a", RockyType::Int64), ("b", RockyType::Date)],
+        ),
+        (
+            "WITH o AS (SELECT id AS n, ts AS n FROM raw.other) \
+             SELECT d.a, d.b FROM (SELECT * FROM o) AS d(a, b)",
+            &[("a", RockyType::Int64), ("b", RockyType::Date)],
+        ),
+        ("SELECT k.x FROM up AS k(n)", &[("x", RockyType::String)]),
+    ] {
+        assert_eq!(types_over_two_n(reader), types(expected), "{reader}");
+    }
+}
+
+/// Lineage finds a real `n_1` by name too, so its type does not stand where
+/// inference says it is not known, with no column list in the SQL (#3247).
+#[test]
+fn a_real_column_named_like_a_rename_takes_no_type_from_lineage() {
+    for reader in [
+        "WITH o AS (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other) SELECT r.n_1 FROM o AS r",
+        "SELECT d.n_1 AS a FROM (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other) AS d",
+        "SELECT MAX(d.n_1) AS a FROM (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other) AS d",
+        "WITH o AS (SELECT id AS n, ts AS n_1 FROM raw.other), p AS (SELECT id AS n FROM raw.other) \
+         SELECT d.n_1 AS a FROM (SELECT p.n, o.* FROM p CROSS JOIN o) AS d",
+    ] {
+        assert_claims_nothing(UP_WITH_TWO_N, reader);
+    }
+    // The model's own output: DuckDB creates the table with `n`, `n_1`, `n_1_1`.
+    for expr in ["ts", "CAST(id AS VARCHAR)", "MAX(id)"] {
+        for reader in [
+            format!("SELECT id AS n, id AS n, {expr} AS n_1 FROM raw.other GROUP BY ALL"),
+            format!(
+                "WITH o AS (SELECT {expr} AS n_1 FROM raw.other GROUP BY ALL) \
+                 SELECT a.id AS n, a.id AS n, o.* FROM raw.events AS a CROSS JOIN o"
+            ),
+        ] {
+            let result = compile_reader(UP_WITH_TWO_N, &reader, "");
+            let columns = &result.type_check.typed_models["reader"];
+            let n_1 = columns.iter().find(|c| c.name == "n_1").expect("n_1");
+            assert_eq!(n_1.data_type, RockyType::Unknown, "{reader}: {columns:?}");
+        }
+    }
+}
+
+/// A bare name after a `NATURAL` or `USING` join can read a side Rocky cannot
+/// read, so it does not take the type of the other side (#3247).
+#[test]
+fn a_bare_name_merged_with_an_unread_side_is_unknown() {
+    let nested = "(up AS k(n) NATURAL JOIN (SELECT ts AS n_1 FROM raw.other) AS p) AS e(n)";
+    let unread = "(SELECT * EXCLUDE (n_1) FROM up AS k(n)) AS e";
+    for reader in [
+        format!("SELECT n AS a FROM {nested} NATURAL JOIN up AS r(q)"),
+        format!("SELECT n AS a FROM {nested} JOIN up AS r(q) USING (n)"),
+        format!("SELECT n AS a FROM up AS r(q) NATURAL JOIN {nested}"),
+        format!("SELECT n AS a FROM up AS r(q) JOIN {nested} USING (n)"),
+        format!("SELECT d.a FROM (SELECT n FROM {unread} NATURAL JOIN up AS r) AS d(a)"),
+        format!("SELECT d.a FROM (SELECT n FROM {unread} JOIN up AS r USING (n)) AS d(a)"),
+    ] {
+        assert_claims_nothing(UP_WITH_TWO_N, &reader);
+    }
 }
