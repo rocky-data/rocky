@@ -18552,7 +18552,7 @@ mod tests {
         // One type, but a guess for one of the two (`n + 1` in a `WITH`): the
         // cast is safe if the other is the one read.
         let sql = "WITH g AS (SELECT n + 1 AS n FROM raw.required2) \
-                   SELECT CAST(o.n AS BIGINT) AS x \
+                   SELECT CAST(o.n AS DECIMAL(19, 0)) AS x \
                    FROM raw.required AS \"O\" JOIN g AS o ON TRUE";
         for (mode, nullable) in [
             (SharedNames::FewestNulls, false),
