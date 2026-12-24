@@ -21,7 +21,7 @@ Each model is a `.sql` file with a same-named `.toml` sidecar (recommended). A l
 
 For a `merge` strategy, `update_columns` is optional. Without it a matched row updates every column, keys included. The warehouse decides how:
 
-- **Databricks and Spark** render `UPDATE SET *`. That form can skip a column the target lacks. When the compiler typed such a column, the run fails and names it: add the column to the table in the warehouse. A new column under a `SELECT *` the compiler could not type gets no such check.
+- **Databricks and Spark** render `UPDATE SET *`. That form, and the `INSERT *` that goes with it, can skip a column the target lacks. So before the MERGE, when the target already exists, the run compares the model's columns (one zero-row query) with the target's. A column the target lacks fails the run and is named: add it to the table in the warehouse, also when automatic schema evolution is on. This check also applies with explicit `update_columns`, because new rows are still inserted with `INSERT *`. A new field inside a struct column is not compared.
 - **Other warehouses** have no such form, so the run reads the column list with a zero-row query of the model. A column the compiler could not type is updated too. When a column name is not a plain identifier, the run fails and names the column. Alias it in the model's `SELECT`.
 
 ## Examples
