@@ -802,7 +802,7 @@ pub async fn run_ai_contract(
 
     // Refuse a save that has nowhere to go before the table is profiled and
     // before any LLM token is spent.
-    if save && !has_own_file(model) {
+    if save && !model.has_own_file() {
         anyhow::bail!(
             "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
                  of its own ({} declares it). {}",
@@ -1095,19 +1095,6 @@ pub fn no_table_reason(model: &Model) -> Option<String> {
     })
 }
 
-/// Whether `model` comes from a `.sql` or `.rocky` file, so that the files
-/// beside it are its own contract and sidecar.
-///
-/// The view Rocky adds for a versioned model's bare name does not: its
-/// `file_path` is the version declaration. That file has the name a sidecar
-/// would have, and it refuses `[[tests]]`.
-fn has_own_file(model: &Model) -> bool {
-    model
-        .file_path
-        .extension()
-        .is_some_and(|e| e == "sql" || e == "rocky")
-}
-
 /// Where the drafts for a versioned model's bare name belong, or `None` when
 /// `model` is not one.
 fn version_alias_note(model: &Model) -> Option<String> {
@@ -1152,7 +1139,7 @@ struct SavedDrafts {
 /// sidecar.
 ///
 /// Both paths come from the model file, because that is where the loaders
-/// look ([`has_own_file`] must hold): a contract named for a model whose file
+/// look ([`Model::has_own_file`] must hold): a contract named for a model whose file
 /// has another name, or left at the top of the models directory for a model in
 /// a subdirectory, is never read.
 ///

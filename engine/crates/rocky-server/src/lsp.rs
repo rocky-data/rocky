@@ -1354,13 +1354,18 @@ impl RockyLsp {
     /// Read a model's sidecar `.toml` and return its URI + raw contents.
     /// `model_file_path` is the model's `.sql` (or `.rocky`) source path;
     /// the sidecar is the same path with a `.toml` extension. Returns
-    /// `None` when the sidecar is missing or unreadable — the W005 AI arm
-    /// then skips itself rather than fabricating an edit target. A missing
-    /// sidecar is fine: the AI edit creates the `[freshness]` block in a
-    /// fresh file via [`end_of_document_position`] on the empty text.
+    /// A missing or unreadable sidecar reads as empty: the AI edit creates
+    /// the `[freshness]` block in a fresh file via
+    /// [`end_of_document_position`]. `None` when the model keeps its settings
+    /// in `---toml` frontmatter, which a new sidecar would replace — the W005
+    /// AI arm then skips itself.
     async fn load_model_sidecar(
         model_file_path: &std::path::Path,
     ) -> Option<(tower_lsp::lsp_types::Url, String)> {
+        // A new sidecar would replace the model's `---toml` frontmatter.
+        if rocky_core::models::settings_are_inline(model_file_path).unwrap_or(true) {
+            return None;
+        }
         let sidecar_path = model_file_path.with_extension("toml");
         let text = tokio::fs::read_to_string(&sidecar_path)
             .await
@@ -2984,6 +2989,10 @@ impl LanguageServer for RockyLsp {
                     let Some(model) = self.model_for_uri(result, uri) else {
                         continue;
                     };
+                    // A version view's file is the declaration, not SQL.
+                    if !model.has_own_file() {
+                        continue;
+                    }
                     let code_str = code.unwrap();
                     // Edits land in the editor's buffer, which `model.sql`
                     // is only a processed copy of.
@@ -3090,6 +3099,11 @@ impl LanguageServer for RockyLsp {
                     let Some(model) = self.model_for_uri(result, uri) else {
                         continue;
                     };
+                    // A version view's "sidecar" is the declaration, which
+                    // refuses a `[freshness]` block (#3231).
+                    if !model.has_own_file() {
+                        continue;
+                    }
 
                     let Some((sidecar_uri, sidecar_text)) =
                         Self::load_model_sidecar(&model.file_path).await
@@ -8424,6 +8438,75 @@ adapter = "db"
             lsp_state_path(&models, &ns_flag),
             rocky_core::state::resolve_state_path_ns(None, &models, Some("other")).path
         );
+    }
+
+    /// #3231: the view over a versioned model's latest version has the
+    /// version declaration as its file, so the W005 fix, which appends to the
+    /// model's sidecar, is not offered for it. The version itself keeps it.
+    #[tokio::test]
+    async fn no_freshness_fix_for_the_version_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(
+            models.join("orders_v1.sql"),
+            "SELECT id, updated_at FROM raw.events",
+        )
+        .unwrap();
+        std::fs::write(
+            models.join("orders_v1.toml"),
+            "[target]\ncatalog = \"c\"\nschema = \"s\"\n",
+        )
+        .unwrap();
+        std::fs::write(models.join("orders.toml"), "[[versions]]\nv = 1\n").unwrap();
+        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: models.clone(),
+            source_schemas: HashMap::from([(
+                "raw.events".to_string(),
+                vec![
+                    rocky_compiler::types::TypedColumn {
+                        name: "id".to_string(),
+                        data_type: rocky_compiler::types::RockyType::Int64,
+                        nullable: false,
+                    },
+                    rocky_compiler::types::TypedColumn {
+                        name: "updated_at".to_string(),
+                        data_type: rocky_compiler::types::RockyType::Timestamp,
+                        nullable: false,
+                    },
+                ],
+            )]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (service, _socket) = LspService::new(test_lsp);
+        let lsp = service.inner();
+        lsp.init_done.store(true, Ordering::SeqCst);
+        *lsp.compile_result.write().await = Some(result);
+
+        for (file, offered) in [("orders_v1.sql", true), ("orders.toml", false)] {
+            let actions = lsp
+                .code_action(CodeActionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Url::from_file_path(models.join(file)).unwrap(),
+                    },
+                    range: Range::default(),
+                    context: CodeActionContext {
+                        diagnostics: vec![Diagnostic {
+                            code: Some(NumberOrString::String("W005".to_string())),
+                            message: "no [freshness] block".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(actions.is_some(), offered, "{file}");
+        }
     }
 
     /// The LSP records AI usage through the spool and never opens the state

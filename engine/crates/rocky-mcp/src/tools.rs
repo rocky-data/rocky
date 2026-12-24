@@ -4615,6 +4615,34 @@ impl RockyMcpServer {
             || self.models_dir.join(format!("{stem}.rocky")).exists()
     }
 
+    /// Refuse to write for a model whose settings are in `---toml`
+    /// frontmatter. Every draft write here goes to `<stem>.toml`, and the
+    /// loader would read that file in place of the frontmatter.
+    fn refuse_inline_settings(&self, paths: &DraftPaths) -> Result<(), Json<ToolError>> {
+        let shown = rel_display(&self.root, &paths.sql_path);
+        let inline = rocky_core::models::settings_are_inline(&paths.sql_path).map_err(|e| {
+            ToolError::internal(
+                format!("failed to read {shown}: {e}"),
+                "Ensure the model file is readable, then retry.",
+            )
+        })?;
+        if !inline {
+            return Ok(());
+        }
+        let sidecar = rel_display(&self.root, &paths.sidecar_path);
+        Err(ToolError::invalid_argument(
+            format!(
+                "model '{}' keeps its settings in `---toml` frontmatter in {shown}. Creating \
+                 {sidecar} would replace them. Nothing was written.",
+                paths.stem
+            ),
+            format!(
+                "Edit {shown} directly, and add any new tables inside its `---toml` block. Or \
+                 move the whole block into {sidecar}, delete it from the SQL file, then retry."
+            ),
+        ))
+    }
+
     /// Consult the agent-policy plane for a `propose`-class authorship of `stem`,
     /// scoped to a stable `decision_id`. Mirrors the gate `draft_model` and the
     /// `propose` tool share (`evaluate_apply_policy`) so a write into a governed
@@ -4831,6 +4859,10 @@ impl RockyMcpServer {
     ) -> ToolResult<DraftModelResult> {
         let args = params.0;
         let paths = self.resolve_draft_paths(&args.name)?;
+
+        // An inline model would get a sidecar that replaces its frontmatter,
+        // and its SQL file would lose that block to the new body.
+        self.refuse_inline_settings(&paths)?;
 
         // A cold project may not have a models/ directory yet.
         std::fs::create_dir_all(&self.models_dir).map_err(|e| {
@@ -5324,6 +5356,8 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&paths.stem));
         }
 
+        self.refuse_inline_settings(&paths)?;
+
         // Snapshot the sidecar so a DENY (or a failure/panic before the
         // verdict) restores the model's PRIOR sidecar (the name/intent
         // draft_model wrote), never deletes it — the check is what rolls back,
@@ -5515,6 +5549,8 @@ impl RockyMcpServer {
         if !self.model_source_exists(&paths.stem) {
             return Err(ToolError::model_not_found(&paths.stem));
         }
+
+        self.refuse_inline_settings(&paths)?;
 
         // Snapshot the sidecar so a DENY (or a write/compile failure, or a
         // panic before the verdict) restores the model's PRIOR sidecar bytes.
