@@ -178,7 +178,7 @@ rocky ai-explain fct_revenue
 }
 ```
 
-`rocky ai-explain --all --save` explains every model without intent and sets `saved: true` on each entry. `--models <PATH>` selects another directory.
+`rocky ai-explain --all --save` explains every model without intent and sets `saved: true` on each entry. `--models <PATH>` selects another directory. A model whose settings are in `---toml` frontmatter is explained but not saved: a new sidecar would replace those settings. Its entry has `saved: false`, and Rocky prints a warning.
 
 ### Related Commands
 
