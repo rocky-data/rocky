@@ -8998,10 +8998,13 @@ adapter = "db"
                 unresolved_projections: 0,
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec![],
                 downstream: vec!["staging".to_string()],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -9019,10 +9022,13 @@ adapter = "db"
                 unresolved_projections: 0,
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["source_table".to_string()],
                 downstream: vec!["mart".to_string()],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -9035,10 +9041,13 @@ adapter = "db"
                 unresolved_projections: 0,
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["staging".to_string()],
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
 

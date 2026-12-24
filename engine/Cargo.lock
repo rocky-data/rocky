@@ -3978,6 +3978,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -4004,6 +4005,7 @@ dependencies = [
  "reqwest",
  "rocky-compiler",
  "rocky-core",
+ "rocky-duckdb",
  "rocky-ir",
  "rocky-lang",
  "rocky-sql",

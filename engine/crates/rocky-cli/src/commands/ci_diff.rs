@@ -1196,6 +1196,49 @@ fn compile_models_at_ref(
     repo_dir: Option<&Path>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, BaseCompileError> {
+    compile_models_at_ref_reading(
+        base_ref,
+        models_dir,
+        source_schemas,
+        models_glob,
+        repo_dir,
+        target_dialects,
+        |_| (),
+    )
+    .map(|(result, ())| result)
+}
+
+/// [`extract_base_compile_in`], with `read` run on the result while the
+/// extracted base files still exist. The files are deleted on return, so a
+/// sidecar the compile result does not carry must be read here.
+pub(crate) fn extract_base_compile_reading<T>(
+    base_ref: &str,
+    models_dir: &Path,
+    repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    read: impl FnOnce(&rocky_compiler::compile::CompileResult) -> T,
+) -> Result<(rocky_compiler::compile::CompileResult, T), String> {
+    compile_models_at_ref_reading(
+        base_ref,
+        models_dir,
+        HashMap::new(),
+        None,
+        repo_dir,
+        target_dialects,
+        read,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn compile_models_at_ref_reading<T>(
+    base_ref: &str,
+    models_dir: &Path,
+    source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    models_glob: Option<&str>,
+    repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    read: impl FnOnce(&rocky_compiler::compile::CompileResult) -> T,
+) -> Result<(rocky_compiler::compile::CompileResult, T), BaseCompileError> {
     let models_rel = find_models_relative_path(base_ref, models_dir, repo_dir)?;
     verify_commit_ref(base_ref, repo_dir)?;
 
@@ -1295,6 +1338,10 @@ fn compile_models_at_ref(
         Some(glob) => compile::compile_matching(&config, glob),
         None => compile::compile(&config),
     }
+    .map(|result| {
+        let read = read(&result);
+        (result, read)
+    })
     .map_err(|e| {
         let no_models = matches!(
             e,
@@ -2030,7 +2077,12 @@ fn semantic_findings(
         (Some(b), Some(h)) => {
             let old = project_ir_from_compile(b);
             let new = project_ir_from_compile(h);
-            rocky_core::breaking_change::diff_project_ir(&old, &new)
+            rocky_core::breaking_change::diff_project_ir_with_keys(
+                &old,
+                &b.surrogate_keys,
+                &new,
+                &h.surrogate_keys,
+            )
         }
         _ => Vec::new(),
     }
@@ -3983,6 +4035,83 @@ mod tests {
         run_git(dir, &["add", "."]);
         run_git(dir, &["commit", "-q", "-m", "base"]);
         models_dir
+    }
+
+    /// #3254: a change to the inputs of a surrogate key alone is a finding.
+    /// The base files are gone by the time the diff runs, so this also covers
+    /// the compile carrying the base side's keys.
+    #[test]
+    fn e2e_semantic_reports_a_changed_surrogate_key_input() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let keyed = |columns: &str| {
+            format!(
+                "{}\n[[surrogate_key]]\nname = \"sk\"\ncolumns = {columns}\n",
+                inferred_sidecar("marts")
+            )
+        };
+        let models_dir = init_repo(
+            dir,
+            &[
+                ("a.sql", "SELECT 1 AS id, 2 AS n\n"),
+                ("a.toml", &keyed("[\"id\"]")),
+            ],
+        );
+        fs::write(models_dir.join("a.toml"), keyed("[\"id\", \"n\"]")).unwrap();
+        run_git(dir, &["commit", "-q", "-am", "change key inputs"]);
+
+        let data = compute_in(dir, &models_dir);
+        let findings = semantic_findings(data.base_compile.as_ref(), data.head_compile.as_ref());
+        assert!(
+            matches!(
+                findings.as_slice(),
+                [rocky_core::breaking_change::BreakingFinding {
+                    change: rocky_core::breaking_change::BreakingChange::SqlBodyChanged { .. },
+                    ..
+                }]
+            ),
+            "{findings:?}"
+        );
+    }
+
+    /// #3254: the compiler does not know the columns of a `SELECT *` from a
+    /// raw table, so only the specs show a dropped key.
+    #[test]
+    fn e2e_semantic_reports_a_dropped_key_on_an_unknown_schema() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .fold(inferred_sidecar("marts"), |sidecar, name| {
+                    format!("{sidecar}\n[[surrogate_key]]\nname = \"{name}\"\ncolumns = [\"id\"]\n")
+                })
+        };
+        let models_dir = init_repo(
+            dir,
+            &[
+                ("a.sql", "SELECT * FROM raw.t\n"),
+                ("a.toml", &keys(&["k1", "k2"])),
+            ],
+        );
+        fs::write(models_dir.join("a.toml"), keys(&["k1"])).unwrap();
+        run_git(dir, &["commit", "-q", "-am", "drop a key"]);
+
+        let data = compute_in(dir, &models_dir);
+        let findings = semantic_findings(data.base_compile.as_ref(), data.head_compile.as_ref());
+        assert!(
+            matches!(
+                findings.as_slice(),
+                [rocky_core::breaking_change::BreakingFinding {
+                    change: rocky_core::breaking_change::BreakingChange::ColumnDropped {
+                        column,
+                        ..
+                    },
+                    ..
+                }] if column == "k2"
+            ),
+            "{findings:?}"
+        );
     }
 
     fn inferred_sidecar(schema: &str) -> String {

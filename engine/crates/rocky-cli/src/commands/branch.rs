@@ -865,7 +865,7 @@ fn order_planned_promotes(
                     ir.target.full_name(),
                     p.prod.full_name()
                 );
-                production_view_sql(dialect, ir, &p.upstreams)?
+                production_view_sql(dialect, ir, &p.surrogate_keys, &p.upstreams)?
             } else {
                 (
                     build_promote_sql(dialect, &p.prod, &p.branch_source, p.kind)?,
@@ -1419,6 +1419,10 @@ struct PlannedPromote {
     kind: PromoteKind,
     strategy: String,
     model_ir: Option<ModelIr>,
+    /// The view model's `[[surrogate_key]]` specs, which `rocky run` adds to
+    /// the view it builds. Empty for a table promote, which copies the branch
+    /// table and its columns.
+    surrogate_keys: Vec<rocky_core::models::SurrogateKeySpec>,
     upstreams: Vec<TargetRef>,
 }
 
@@ -1652,6 +1656,7 @@ fn assert_generated_promote_target(
 fn production_view_sql(
     dialect: &dyn rocky_core::traits::SqlDialect,
     ir: &ModelIr,
+    surrogate_keys: &[rocky_core::models::SurrogateKeySpec],
     upstreams: &[TargetRef],
 ) -> Result<(String, Vec<TargetRef>)> {
     use rocky_sql::defer::{DeferTarget, TargetIdentity};
@@ -1699,6 +1704,8 @@ fn production_view_sql(
     );
     let mut production_ir = ir.clone();
     production_ir.sql = rewritten.sql;
+    // Wrap after the rewrite, so the rewrite reads the model's own query.
+    rocky_core::models::apply_surrogate_keys(&mut production_ir, surrogate_keys, dialect)?;
     // The same SQL generator that `rocky run` uses for a production view.
     let sql = rocky_core::sql_gen::generate_view_sql(&production_ir, dialect)?;
     let mut used_upstreams: Vec<TargetRef> = rewritten
@@ -1896,6 +1903,7 @@ async fn discover_replication_branch_targets(
                 kind,
                 strategy: pipeline.strategy.clone(),
                 model_ir: None,
+                surrogate_keys: Vec::new(),
                 upstreams: Vec::new(),
             });
         }
@@ -2032,20 +2040,24 @@ fn plan_transformation_from_models(
             );
         }
         let branch_source = shadow::shadow_target(&prod, &shadow_cfg);
-        let model_ir = if matches!(kind, PromoteKind::View) {
-            Some(
-                compiled
-                    .project
-                    .models
-                    .iter()
-                    .find(|model| model.config.name == *model_name)
-                    .with_context(|| {
-                        format!("model '{model_name}' disappeared during promotion planning")
-                    })?
-                    .to_model_ir(),
+        let (model_ir, surrogate_keys) = if matches!(kind, PromoteKind::View) {
+            let model = compiled
+                .project
+                .models
+                .iter()
+                .find(|model| model.config.name == *model_name)
+                .with_context(|| {
+                    format!("model '{model_name}' disappeared during promotion planning")
+                })?;
+            let surrogate_keys = rocky_core::models::surrogate_keys_for_model_file(
+                std::path::Path::new(&model.file_path),
             )
+            .context("invalid surrogate_key configuration")?
+            .map(|(_, specs)| specs)
+            .unwrap_or_default();
+            (Some(model.to_model_ir()), surrogate_keys)
         } else {
-            None
+            (None, Vec::new())
         };
         planned.push(PlannedPromote {
             prod,
@@ -2057,6 +2069,7 @@ fn plan_transformation_from_models(
             }
             .to_string(),
             model_ir,
+            surrogate_keys,
             upstreams: upstreams.clone(),
         });
     }
@@ -2508,7 +2521,15 @@ fn evaluate_breaking_change_gate(
         Some(compile) => compile_result_to_project_ir(compile),
         None => empty_project_ir(),
     };
-    Ok(Some(breaking_change::diff_project_ir(&base_ir, &head_ir)))
+    let no_keys = Default::default();
+    Ok(Some(breaking_change::diff_project_ir_with_keys(
+        &base_ir,
+        &base_compile.surrogate_keys,
+        &head_ir,
+        head_compile
+            .as_ref()
+            .map_or(&no_keys, |c| &c.surrogate_keys),
+    )))
 }
 
 /// The project IR of a HEAD that holds no models. Diffed against a base that
@@ -5310,7 +5331,7 @@ adapter = "default"
         );
         std::fs::write(
             models.join("b_view.toml"),
-            "name = \"b_view\"\n[strategy]\ntype = \"view\"\n[target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"b_view\"\n",
+            "name = \"b_view\"\n[strategy]\ntype = \"view\"\n[target]\ncatalog = \"warehouse\"\nschema = \"marts\"\ntable = \"b_view\"\n[[surrogate_key]]\nname = \"view_key\"\ncolumns = [\"id\"]\n",
         )
         .unwrap();
         let adapter = DuckDbWarehouseAdapter::open(&db).unwrap();
@@ -5376,6 +5397,16 @@ adapter = "default"
             .await
             .unwrap();
         assert_eq!(view_rows.rows[0][0].as_str(), Some("us"));
+        // #3250: the promoted view has the key column the branch view has.
+        let keys = adapter
+            .execute_query(
+                "SELECT p.view_key, b.view_key FROM marts.b_view p \
+                 JOIN branch__fix_price.b_view b USING (id)",
+            )
+            .await
+            .unwrap();
+        assert!(keys.rows[0][0].as_str().is_some());
+        assert_eq!(keys.rows[0][0], keys.rows[0][1]);
         let rows = adapter.execute_query("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'marts' ORDER BY table_name").await.unwrap();
         assert_eq!(rows.rows.len(), 2);
         assert_eq!(rows.rows[0][1].as_str(), Some("BASE TABLE"));
@@ -5627,7 +5658,7 @@ adapter = "default"
         let ir = planned[0].model_ir.as_ref().unwrap();
         assert_eq!(ir.target.table, "original");
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
-        let (sql, _) = production_view_sql(&dialect, ir, &planned[0].upstreams).unwrap();
+        let (sql, _) = production_view_sql(&dialect, ir, &[], &planned[0].upstreams).unwrap();
         assert_generated_promote_target(&dialect, PromoteKind::View, &planned[0].prod, &sql)
             .unwrap();
         let swapped = TargetRef {
@@ -5680,7 +5711,7 @@ adapter = "default"
         let bind = |sql: &str| {
             let mut ir = base.clone();
             ir.sql = sql.to_string();
-            production_view_sql(&dialect, &ir, &upstreams)
+            production_view_sql(&dialect, &ir, &[], &upstreams)
         };
 
         let (control, used) = bind("SELECT * FROM orders").expect("control binds");

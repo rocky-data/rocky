@@ -4,17 +4,22 @@
 //! asks the LLM to propose a `.contract.toml` grounded in that profile. The
 //! proposal is compile-verified against the model before it's accepted, so the
 //! reported contract is one `rocky compile` will accept.
+//!
+//! The matching data checks (`[[tests]]` blocks) come from the same profile and
+//! the accepted contract. `--save` writes both beside the model file.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use rocky_ai::checks::{DraftedChecks, append_checks, draft_checks};
 use rocky_ai::client::{AiConfig, DEFAULT_MAX_TOKENS, LlmClient};
 use rocky_ai::contract::{ColumnProfile, TableProfile, contract_type_name, draft_contract};
 use rocky_ai::residency::AiResidency;
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::types::TypedColumn;
+use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::redacted::RedactedString;
 use rocky_core::traits::WarehouseAdapter;
 
@@ -790,6 +795,22 @@ pub async fn run_ai_contract(
         );
     }
 
+    let model = find_model(&compile_result, model_name)?;
+    if let Some(reason) = no_table_reason(model) {
+        anyhow::bail!(reason);
+    }
+
+    // Refuse a save that has nowhere to go before the table is profiled and
+    // before any LLM token is spent.
+    if save && !has_own_file(model) {
+        anyhow::bail!(
+            "`--save` cannot save drafts for '{model_name}': it has no `.sql` or `.rocky` file \
+                 of its own ({} declares it). {}",
+            model.file_path.display(),
+            version_alias_note(model).unwrap_or_default()
+        );
+    }
+
     // Resolve the target table before any LLM tokens are spent. `Strict`
     // policy: refuse if the model isn't materialized rather than drafting a
     // contract from source data (which would be semantically wrong for
@@ -905,15 +926,31 @@ pub async fn run_ai_contract(
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Optionally persist as `<model>.contract.toml` next to the models dir.
-    let saved_path = if save {
-        let path = PathBuf::from(models_dir).join(format!("{model_name}.contract.toml"));
-        std::fs::write(&path, &drafted.toml)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Some(path.display().to_string())
+    // The checks come from the same profile and the accepted contract.
+    let model = find_model(&compile_result, model_name)?;
+    let mut checks = draft_checks(
+        &table_profile,
+        &drafted,
+        &model.config.strategy,
+        &model.config.tests,
+        prepared.adapter.dialect(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // A failed save is reported after the drafts are printed: the profile and
+    // the AI request are spent, so the drafts must not be lost with it.
+    let (saved, save_error) = if save {
+        match save_drafts(&model.file_path, &drafted.toml, &checks) {
+            Ok(saved) => (saved, None),
+            Err(e) => (SavedDrafts::default(), Some(e)),
+        }
     } else {
-        None
+        (SavedDrafts::default(), None)
     };
+    checks.notes.extend(saved.note);
+    let contract_notes = contract_notes(model, Path::new(models_dir));
+    let saved_path = saved.contract;
+    let saved_checks_path = saved.sidecar;
 
     let profile_out: Vec<AiContractColumnProfile> = table_profile
         .columns
@@ -944,6 +981,10 @@ pub async fn run_ai_contract(
             unmatched_columns: drafted.unmatched_columns.clone(),
             unproven_non_null: drafted.unproven_non_null.clone(),
             unresolved_sources: live.unresolved.clone(),
+            checks_toml: (!checks.tests.is_empty()).then(|| checks.toml.clone()),
+            saved_checks_path,
+            check_notes: checks.notes,
+            contract_notes,
         };
         print_json(&output)?;
     } else {
@@ -951,6 +992,9 @@ pub async fn run_ai_contract(
         println!("Attempts: {}", drafted.attempts);
         if let Some(path) = &saved_path {
             println!("Wrote: {path}");
+        }
+        if let Some(path) = &saved_checks_path {
+            println!("Added {} check(s) to: {path}", checks.tests.len());
         }
         // Said out loud, because the draft otherwise reads as verified.
         if !drafted.unmatched_columns.is_empty() {
@@ -995,11 +1039,274 @@ pub async fn run_ai_contract(
                 println!("  - {message}");
             }
         }
+        if !contract_notes.is_empty() {
+            println!();
+            for note in &contract_notes {
+                println!("Note: {note}");
+            }
+        }
         println!();
         println!("{}", drafted.toml);
+        println!(
+            "{} drafted check(s) for the model's sidecar:",
+            checks.tests.len()
+        );
+        for note in &checks.notes {
+            println!("  - {note}");
+        }
+        if !checks.tests.is_empty() {
+            println!();
+            println!("{}", checks.toml);
+        }
     }
 
-    Ok(())
+    match save_error {
+        Some(e) => Err(e.context("the drafts are printed above, but `--save` failed")),
+        None => Ok(()),
+    }
+}
+
+/// The compiled model named `model_name`.
+fn find_model<'a>(compiled: &'a CompileResult, model_name: &str) -> Result<&'a Model> {
+    compiled
+        .project
+        .models
+        .iter()
+        .find(|m| m.config.name == model_name)
+        .ok_or_else(|| anyhow::anyhow!("model '{model_name}' not found in project"))
+}
+
+/// Why no contract can be drafted for `model`, when Rocky builds no table for
+/// it.
+///
+/// A table at an ephemeral model's target is left over from an earlier
+/// strategy, so its rows are not the model's. The model also refuses
+/// `[[tests]]` (`E038`), so saving checks for it would stop every later
+/// compile.
+#[must_use]
+pub fn no_table_reason(model: &Model) -> Option<String> {
+    matches!(model.config.strategy, StrategyConfig::Ephemeral).then(|| {
+        format!(
+            "model '{}' is ephemeral: Rocky builds no table for it, so there is nothing to \
+             profile. Draft the contract for a model that reads it, or give it a materialized \
+             strategy such as `type = \"view\"` and run it first",
+            model.config.name
+        )
+    })
+}
+
+/// Whether `model` comes from a `.sql` or `.rocky` file, so that the files
+/// beside it are its own contract and sidecar.
+///
+/// The view Rocky adds for a versioned model's bare name does not: its
+/// `file_path` is the version declaration. That file has the name a sidecar
+/// would have, and it refuses `[[tests]]`.
+fn has_own_file(model: &Model) -> bool {
+    model
+        .file_path
+        .extension()
+        .is_some_and(|e| e == "sql" || e == "rocky")
+}
+
+/// Where the drafts for a versioned model's bare name belong, or `None` when
+/// `model` is not one.
+fn version_alias_note(model: &Model) -> Option<String> {
+    let version = model.config.governance.version.as_ref()?;
+    version.is_latest_alias().then(|| {
+        let latest =
+            rocky_core::model_governance::versioned_name(&version.model, version.latest_version);
+        format!(
+            "'{}' is the view over the latest version of a versioned model. It has no contract \
+             file or sidecar beside it. Draft the contract and the checks for '{latest}'",
+            model.config.name
+        )
+    })
+}
+
+/// What a reviewer should know about a contract drafted for `model`: that it
+/// belongs to another model, or that a file in the project's `contracts/`
+/// directory wins over the one beside the model.
+#[must_use]
+pub fn contract_notes(model: &Model, models_dir: &Path) -> Vec<String> {
+    let mut notes: Vec<String> = version_alias_note(model).into_iter().collect();
+    if let Some(winner) = project_contract_file(models_dir, &model.config.name) {
+        notes.push(format!(
+            "{} also holds a contract for this model, and `rocky compile` uses that file, not one \
+             beside the model",
+            winner.display()
+        ));
+    }
+    notes
+}
+
+/// Where `--save` put the drafts.
+#[derive(Debug, Default)]
+struct SavedDrafts {
+    contract: Option<String>,
+    sidecar: Option<String>,
+    /// Why the checks were not saved, when they were not.
+    note: Option<String>,
+}
+
+/// Write the contract beside `model_file` and append the checks to its
+/// sidecar.
+///
+/// Both paths come from the model file, because that is where the loaders
+/// look ([`has_own_file`] must hold): a contract named for a model whose file
+/// has another name, or left at the top of the models directory for a model in
+/// a subdirectory, is never read.
+///
+/// A model with no sidecar keeps its settings in frontmatter, or takes them
+/// all from defaults. A new sidecar would replace the frontmatter, so none is
+/// created: the contract is saved and the checks are only printed.
+///
+/// The merged sidecar is checked before anything is written. Both files are
+/// then written in full under temporary names before either takes its place,
+/// so a full disk leaves the model's files as they were.
+fn save_drafts(
+    model_file: &Path,
+    contract_toml: &str,
+    checks: &DraftedChecks,
+) -> Result<SavedDrafts> {
+    let contract_path = model_file.with_extension("contract.toml");
+    let sidecar_path = model_file.with_extension("toml");
+    let mut out = SavedDrafts::default();
+
+    let sidecar = if checks.tests.is_empty() {
+        None
+    } else if rocky_core::path_presence::entry_is_present(&sidecar_path) {
+        let text = std::fs::read_to_string(&sidecar_path)
+            .with_context(|| format!("reading {}", sidecar_path.display()))?;
+        let merged = append_checks(&text, checks).map_err(|e| {
+            anyhow::anyhow!(
+                "nothing was saved: the drafted checks cannot be added to {}: {e}",
+                sidecar_path.display()
+            )
+        })?;
+        Some(merged)
+    } else {
+        out.note = Some(format!(
+            "the checks were not saved: the model has no sidecar ({}), and creating one could \
+             change its settings. Add the blocks by hand",
+            sidecar_path.display()
+        ));
+        None
+    };
+
+    let contract = StagedFile::new(&contract_path, contract_toml.as_bytes())
+        .with_context(|| format!("nothing was saved: writing {}", contract_path.display()))?;
+    if let Some(merged) = sidecar {
+        let sidecar = StagedFile::new(&sidecar_path, merged.as_bytes())
+            .with_context(|| format!("nothing was saved: writing {}", sidecar_path.display()))?;
+        publish_both(contract, sidecar)?;
+        out.sidecar = Some(sidecar_path.display().to_string());
+    } else {
+        contract
+            .publish()
+            .with_context(|| format!("nothing was saved: writing {}", contract_path.display()))?;
+    }
+    out.contract = Some(contract_path.display().to_string());
+    Ok(out)
+}
+
+/// The full new content of a file, under a temporary name beside it. Dropping
+/// it removes the temporary file and leaves the destination alone.
+struct StagedFile {
+    temp: tempfile::NamedTempFile,
+    dest: PathBuf,
+}
+
+impl StagedFile {
+    /// Write `bytes` for `path`. A link is followed, and a file that exists
+    /// keeps its permissions and must be writable: replacing a file needs only
+    /// a writable directory, so a read-only file would otherwise be replaced.
+    fn new(path: &Path, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write as _;
+
+        let mut builder = tempfile::Builder::new();
+        // The mode of a plain new file. The umask still applies.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let (dest, permissions) = if rocky_core::path_presence::entry_is_present(path) {
+            let dest = std::fs::canonicalize(path)?;
+            let file = std::fs::OpenOptions::new().write(true).open(&dest)?;
+            (dest, Some(file.metadata()?.permissions()))
+        } else {
+            (path.to_path_buf(), None)
+        };
+        let dir = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        let mut temp = builder
+            .prefix(&format!(".{name}."))
+            .suffix(".tmp")
+            .tempfile_in(dir)?;
+        temp.write_all(bytes)?;
+        if let Some(permissions) = permissions {
+            temp.as_file().set_permissions(permissions)?;
+        }
+        temp.as_file().sync_all()?;
+        Ok(Self { temp, dest })
+    }
+
+    /// Rename the staged content over its destination.
+    fn publish(self) -> std::io::Result<()> {
+        self.temp.persist(&self.dest).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+/// Publish the contract, then the sidecar. When the second rename fails, the
+/// contract is put back from a copy staged before the first one, so putting it
+/// back needs no disk space.
+fn publish_both(contract: StagedFile, sidecar: StagedFile) -> Result<()> {
+    let contract_path = contract.dest.clone();
+    let sidecar_path = sidecar.dest.clone();
+    let prior = match std::fs::read(&contract_path) {
+        Ok(bytes) => Some(StagedFile::new(&contract_path, &bytes).with_context(|| {
+            format!(
+                "nothing was saved: keeping a copy of {}",
+                contract_path.display()
+            )
+        })?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("nothing was saved: reading {}", contract_path.display())
+            });
+        }
+    };
+    contract
+        .publish()
+        .with_context(|| format!("nothing was saved: writing {}", contract_path.display()))?;
+    let Err(e) = sidecar.publish() else {
+        return Ok(());
+    };
+    let restored = match prior {
+        Some(prior) => prior.publish(),
+        None => std::fs::remove_file(&contract_path),
+    };
+    let state = match restored {
+        Ok(()) => "nothing was saved".to_string(),
+        Err(r) => format!(
+            "the sidecar was not changed, but {} holds the new draft and could not be put back: {r}",
+            contract_path.display()
+        ),
+    };
+    Err(e).with_context(|| format!("{state}: writing {}", sidecar_path.display()))
+}
+
+/// The file for `model_name` in the project's `contracts/` directory, which
+/// wins over the one beside the model.
+fn project_contract_file(models_dir: &Path, model_name: &str) -> Option<PathBuf> {
+    let dir = rocky_compiler::contracts::project_contracts_dir_for(models_dir)?;
+    let file = rocky_compiler::contracts::contract_file_in(&dir, model_name);
+    rocky_core::path_presence::entry_is_present(&file).then_some(file)
 }
 
 #[cfg(test)]
@@ -1042,6 +1349,80 @@ mod tests {
         let same = load("\n[ai]\nregion = \"eu\"\n");
         let data = profile_data_regions(Some(&same), "orders");
         assert!(rocky_core::config::check_ai_residency(Some(&same), &data).is_ok());
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The second rename fails: the contract goes back to what it was, or
+    /// away when there was none, and no temporary file stays behind.
+    #[test]
+    fn a_failed_sidecar_rename_puts_the_contract_back() {
+        for prior in [Some("old contract"), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let contract = tmp.path().join("m.contract.toml");
+            let sidecar = tmp.path().join("m.toml");
+            if let Some(text) = prior {
+                std::fs::write(&contract, text).unwrap();
+            }
+            let staged_contract = StagedFile::new(&contract, b"new contract").unwrap();
+            let staged_sidecar = StagedFile::new(&sidecar, b"new sidecar").unwrap();
+            // No file can be renamed over a directory that holds something.
+            std::fs::create_dir_all(sidecar.join("in-the-way")).unwrap();
+
+            let err = publish_both(staged_contract, staged_sidecar).unwrap_err();
+            assert!(err.to_string().starts_with("nothing was saved"), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&contract).ok().as_deref(), prior);
+            let expected: &[&str] = match prior {
+                Some(_) => &["m.contract.toml", "m.toml"],
+                None => &["m.toml"],
+            };
+            assert_eq!(names_in(tmp.path()), expected);
+        }
+    }
+
+    /// Replacing a file by rename must not change what the file is: its mode,
+    /// a link to it, or that it is read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_keeps_the_mode_and_the_link_and_respects_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+
+        let real = tmp.path().join("real.toml");
+        std::fs::write(&real, "old").unwrap();
+        set(&real, 0o640);
+        let link = tmp.path().join("m.toml");
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        StagedFile::new(&link, b"new").unwrap().publish().unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(mode(&real), 0o640);
+
+        // A new file gets the mode a plain write gives.
+        let plain = tmp.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        let fresh = tmp.path().join("fresh");
+        StagedFile::new(&fresh, b"x").unwrap().publish().unwrap();
+        assert_eq!(mode(&fresh), mode(&plain));
+
+        set(&real, 0o440);
+        // Root may write a read-only file.
+        if std::fs::OpenOptions::new().write(true).open(&real).is_err() {
+            assert!(StagedFile::new(&link, b"newer").is_err());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        }
     }
 
     #[test]

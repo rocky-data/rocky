@@ -79,10 +79,7 @@ impl ChConfig {
             .filter(|h| !h.trim().is_empty())
             .ok_or_else(|| ChError::Config("host is required for clickhouse".into()))?;
         let (host, port) = split_host_port(raw_host)?;
-        let database = database
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .unwrap_or("default");
+        let database = rocky_core::config::clickhouse_default_database(database);
         rocky_sql::validation::validate_identifier(database)
             .map_err(|e| ChError::Config(format!("database: {e}")))?;
         let user = user
