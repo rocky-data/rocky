@@ -626,14 +626,16 @@ pub(super) fn spell_replication_merge(
     dialect: &dyn SqlDialect,
     target_ref: &str,
 ) -> Result<ModelIr> {
-    let outputs: Vec<String> = match &model_ir.materialization {
-        MaterializationStrategy::Merge {
-            update_columns: ColumnSelection::Explicit(columns),
-            ..
-        } => columns.iter().map(ToString::to_string).collect(),
+    let outputs: Vec<String> = if let MaterializationStrategy::Merge {
+        update_columns: ColumnSelection::Explicit(columns),
+        ..
+    } = &model_ir.materialization
+    {
+        columns.iter().map(ToString::to_string).collect()
+    } else {
         // The source could not be described: PostgreSQL and Redshift refuse a
         // MERGE with no column list.
-        _ => Vec::new(),
+        Vec::new()
     };
     refuse_shared_column(model_ir, &outputs, stored, dialect, target_ref)?;
     Ok(with_stored_spelling(model_ir, stored, dialect))
@@ -1013,6 +1015,9 @@ mod tests {
         names.iter().map(ToString::to_string).collect()
     }
 
+    /// The key, `update_columns`, model outputs and stored columns of a merge.
+    type MergeCase<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
     /// [`refuse_shared_column`] for a `merge` on `key`; empty `update` means no
     /// `update_columns`.
     fn shared(key: &str, update: &[&str], outputs: &[&str], stored: &[&str]) -> Option<String> {
@@ -1053,7 +1058,7 @@ mod tests {
     /// are named (#3201).
     #[test]
     fn two_columns_that_reach_one_stored_column_are_refused() {
-        let cases: &[(&str, &[&str], &[&str], &[&str])] = &[
+        let cases: &[MergeCase] = &[
             // The target stores one of the two, mixed case or lower case.
             ("id", &[], &["id", "Name", "NAME"], &["id", "Name"]),
             ("id", &[], &["id", "Name", "NAME"], &["id", "NAME"]),
@@ -1086,7 +1091,7 @@ mod tests {
     /// What must keep working: only a lost column is refused.
     #[test]
     fn columns_that_reach_their_own_stored_column_are_accepted() {
-        let cases: &[(&str, &[&str], &[&str], &[&str])] = &[
+        let cases: &[MergeCase] = &[
             // Both are stored.
             ("id", &[], &["id", "Name", "NAME"], &["id", "Name", "NAME"]),
             // A key or column typed in another case than the only output.
