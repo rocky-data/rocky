@@ -1776,6 +1776,19 @@ pub struct Model {
 }
 
 impl Model {
+    /// Whether this model comes from a `.sql` or `.rocky` file, so that
+    /// [`Model::file_path`] and the files beside it are its own.
+    ///
+    /// The view Rocky adds for a versioned model's bare name does not: its
+    /// `file_path` is the version declaration. A command that writes the model
+    /// file or its sidecar must check this first, or it overwrites the
+    /// declaration.
+    pub fn has_own_file(&self) -> bool {
+        self.file_path
+            .extension()
+            .is_some_and(|e| e == "sql" || e == "rocky")
+    }
+
     /// Converts to a DagNode for topological sorting.
     pub fn to_dag_node(&self) -> DagNode {
         DagNode {
