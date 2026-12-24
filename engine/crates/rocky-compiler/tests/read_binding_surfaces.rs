@@ -1897,9 +1897,16 @@ fn a_real_column_named_like_a_rename_takes_no_type_from_lineage() {
 /// read, so it does not take the type of the other side (#3247).
 #[test]
 fn a_bare_name_merged_with_an_unread_side_is_unknown() {
-    for join in ["NATURAL JOIN raw.other", "JOIN raw.other USING (id)"] {
-        let reader =
-            format!("SELECT id AS a FROM (SELECT * EXCLUDE (n_1) FROM up AS k(n)) AS e(id) {join}");
+    let nested = "(up AS k(n) NATURAL JOIN (SELECT ts AS n_1 FROM raw.other) AS p) AS e(n)";
+    let unread = "(SELECT * EXCLUDE (n_1) FROM up AS k(n)) AS e";
+    for reader in [
+        format!("SELECT n AS a FROM {nested} NATURAL JOIN up AS r(q)"),
+        format!("SELECT n AS a FROM {nested} JOIN up AS r(q) USING (n)"),
+        format!("SELECT n AS a FROM up AS r(q) NATURAL JOIN {nested}"),
+        format!("SELECT n AS a FROM up AS r(q) JOIN {nested} USING (n)"),
+        format!("SELECT d.a FROM (SELECT n FROM {unread} NATURAL JOIN up AS r) AS d(a)"),
+        format!("SELECT d.a FROM (SELECT n FROM {unread} JOIN up AS r USING (n)) AS d(a)"),
+    ] {
         assert_claims_nothing(UP_WITH_TWO_N, &reader);
     }
 }
