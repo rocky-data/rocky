@@ -690,9 +690,10 @@ impl ColumnDiff {
         Self {
             added: model
                 .iter()
-                .zip(model_paired)
-                .filter(|(_, paired)| !paired)
-                .map(|(m, _)| m.clone())
+                .enumerate()
+                // A name the model repeats is one column to add, at most.
+                .filter(|&(m, name)| !model_paired[m] && !model[..m].contains(name))
+                .map(|(_, name)| name.clone())
                 .collect(),
             removed: target
                 .iter()
@@ -744,6 +745,8 @@ mod tests {
         assert_eq!((diff.added, diff.removed), (model(&["ID"]), model(&[])));
         let diff = ColumnDiff::new(&model(&["ID"]), &[col("id"), col("ID")]);
         assert_eq!((diff.added, diff.removed), (model(&[]), model(&["id"])));
+        let diff = ColumnDiff::new(&model(&["id", "id"]), &[col("id")]);
+        assert_eq!((diff.added, diff.removed), (model(&[]), model(&[])));
         // A warehouse that folds the case of what it describes.
         let diff = ColumnDiff::new(&model(&["Id"]), &[col("ID")]);
         assert_eq!((diff.added, diff.removed), (model(&[]), model(&[])));

@@ -503,6 +503,19 @@ pub fn validate_contract_with(
     diagnostics
 }
 
+/// Whether case counts when a contract name is compared with an output name.
+/// Read from a model's warehouses by
+/// [`crate::duplicate_output::contract_name_case`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractNameCase {
+    /// No target is ClickHouse: case never counts.
+    Ignored,
+    /// ClickHouse and another warehouse: a name must hold on both.
+    Mixed,
+    /// ClickHouse only: case always counts, so `id` does not declare `ID`.
+    AsSpelled,
+}
+
 /// The contract checks on the shape of the model's output that need more than
 /// its inferred schema (#2613).
 ///
@@ -515,26 +528,30 @@ pub fn validate_contract_with(
 ///
 /// Names compare ignoring ASCII case: a contract that spells `Orders` for an
 /// output `orders` is not reporting an extra column on DuckDB, and a repeat
-/// is reported only when its name is constrained either way.
+/// is reported only when its name is constrained either way. ClickHouse
+/// compares names as spelled, so `case` decides there (#3264): with
+/// [`ContractNameCase::Mixed`], `E063` counts case and `E062` does not, since
+/// each must report what any one of the warehouses would do.
 pub fn validate_contract_shape(
     model_name: &str,
     inferred_schema: &[TypedColumn],
     contract: &CompilerContract,
     repeated: &[(String, usize)],
     schema_complete: bool,
+    case: ContractNameCase,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    let constrained = |name: &str| {
+    let constrained = |name: &str, as_spelled: bool| {
         contract
             .columns
             .iter()
             .map(|c| c.name.as_str())
             .chain(contract.rules.required.iter().map(String::as_str))
             .chain(contract.rules.protected.iter().map(String::as_str))
-            .any(|c| c.eq_ignore_ascii_case(name))
+            .any(|c| c == name || (!as_spelled && c.eq_ignore_ascii_case(name)))
     };
     for (name, count) in repeated {
-        if constrained(name) {
+        if constrained(name, case == ContractNameCase::AsSpelled) {
             diagnostics.push(
                 Diagnostic::error(
                     E062,
@@ -572,7 +589,7 @@ pub fn validate_contract_shape(
         } else {
             // A column the contract requires or protects is declared too.
             for col in inferred_schema {
-                if !constrained(&col.name) {
+                if !constrained(&col.name, case != ContractNameCase::Ignored) {
                     diagnostics.push(
                         Diagnostic::error(
                             E063,
@@ -759,6 +776,17 @@ mod tests {
         }
     }
 
+    /// The shape checks where no target is ClickHouse.
+    fn shape(
+        schema: &[TypedColumn],
+        contract: &CompilerContract,
+        repeated: &[(String, usize)],
+        schema_complete: bool,
+    ) -> Vec<Diagnostic> {
+        let case = ContractNameCase::Ignored;
+        validate_contract_shape("m", schema, contract, repeated, schema_complete, case)
+    }
+
     fn codes(diags: &[Diagnostic]) -> Vec<&str> {
         diags.iter().map(|d| &*d.code).collect()
     }
@@ -781,14 +809,14 @@ mod tests {
                 },
             },
         ] {
-            let diags = validate_contract_shape("m", &schema, &contract, &repeated, true);
+            let diags = shape(&schema, &contract, &repeated, true);
             assert_eq!(codes(&diags), vec![E062], "{contract:?}");
             assert!(diags[0].message.contains("2 columns called 'orders'"));
         }
         let unconstrained = shape_contract(&["customer_id"], &[], false);
-        assert!(validate_contract_shape("m", &schema, &unconstrained, &repeated, true).is_empty());
+        assert!(shape(&schema, &unconstrained, &repeated, true).is_empty());
         let declared = shape_contract(&["orders"], &[], false);
-        assert!(validate_contract_shape("m", &schema, &declared, &[], true).is_empty());
+        assert!(shape(&schema, &declared, &[], true).is_empty());
     }
 
     /// #2613: `no_extra_columns` refuses an undeclared output column, and a
@@ -797,19 +825,46 @@ mod tests {
     fn no_extra_columns_refuses_undeclared_and_unprovable_columns() {
         let schema = [shape_column("customer_id"), shape_column("n")];
         let strict = shape_contract(&["customer_id", "orders"], &[], true);
-        let diags = validate_contract_shape("m", &schema, &strict, &[], true);
+        let diags = shape(&schema, &strict, &[], true);
         assert_eq!(codes(&diags), vec![E063], "{diags:?}");
         assert!(diags[0].message.contains("'n'"), "{diags:?}");
-        let diags = validate_contract_shape("m", &schema, &strict, &[], false);
+        let diags = shape(&schema, &strict, &[], false);
         assert_eq!(codes(&diags), vec![E063], "{diags:?}");
         assert!(diags[0].message.contains("cannot prove"), "{diags:?}");
         let declared = shape_contract(&["Customer_Id", "n"], &[], true);
-        assert!(validate_contract_shape("m", &schema, &declared, &[], true).is_empty());
+        assert!(shape(&schema, &declared, &[], true).is_empty());
         // A required column counts as declared (#2613 red team).
         let required = shape_contract(&["customer_id"], &["n"], true);
-        assert!(validate_contract_shape("m", &schema, &required, &[], true).is_empty());
+        assert!(shape(&schema, &required, &[], true).is_empty());
         let off = shape_contract(&["customer_id"], &[], false);
-        assert!(validate_contract_shape("m", &schema, &off, &[], false).is_empty());
+        assert!(shape(&schema, &off, &[], false).is_empty());
+    }
+
+    /// On ClickHouse `ID` is not the declared `id` (#3264).
+    #[test]
+    fn a_contract_name_covers_only_its_own_spelling_on_clickhouse() {
+        use ContractNameCase::{AsSpelled, Ignored, Mixed};
+        let check = |outputs: &[&str], repeated: &[(&str, usize)], case| {
+            let schema: Vec<TypedColumn> = outputs.iter().map(|name| shape_column(name)).collect();
+            let repeated: Vec<(String, usize)> =
+                repeated.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+            let contract = shape_contract(&["id"], &[], true);
+            validate_contract_shape("m", &schema, &contract, &repeated, true, case)
+        };
+        for case in [AsSpelled, Mixed] {
+            let diags = check(&["id", "ID"], &[], case);
+            assert_eq!(codes(&diags), [E063], "{case:?}");
+            assert!(diags[0].message.contains("'ID'"), "{diags:?}");
+            assert_eq!(codes(&check(&["ID"], &[], case)), [E063], "{case:?}");
+            assert!(check(&["id"], &[], case).is_empty(), "{case:?}");
+        }
+        assert!(check(&["ID"], &[], Ignored).is_empty());
+        // The contract does not name the repeated `ID` on ClickHouse. A second
+        // warehouse that ignores case reads both as the declared `id`.
+        let twice = [("ID", 2)];
+        assert!(!codes(&check(&["id", "ID", "ID"], &twice, AsSpelled)).contains(&E062));
+        assert!(codes(&check(&["id", "ID", "ID"], &twice, Mixed)).contains(&E062));
+        assert!(codes(&check(&["id", "id"], &[("id", 2)], AsSpelled)).contains(&E062));
     }
 
     /// `no_extra_columns` parses from a contract file and defaults to off.

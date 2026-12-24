@@ -1676,6 +1676,7 @@ fn validate_all_contracts(
                 contract,
                 &repeated,
                 schema_complete,
+                crate::duplicate_output::contract_name_case(target),
             ));
         } else {
             all_diags.push(Diagnostic::warning(
@@ -3187,6 +3188,49 @@ mod tests {
             result.diagnostics
         );
         assert!(result.has_errors);
+    }
+
+    /// #3264: on ClickHouse `id` and `ID` are two columns. The compile accepts
+    /// both, and a contract that declares `id` does not declare `ID`.
+    #[test]
+    fn a_clickhouse_contract_tells_case_twins_apart_through_compile() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::create_dir_all(&contracts_dir).expect("contracts dir");
+        write_flat_models(&models_dir, 2);
+        std::fs::write(models_dir.join("m00.sql"), "SELECT 1 AS id, 2 AS ID\n").expect("sql");
+        let codes = |target: OperandTarget, contract: &str| {
+            std::fs::write(contracts_dir.join("m00.contract.toml"), contract).expect("contract");
+            let config = CompilerConfig {
+                models_dir: models_dir.clone(),
+                contracts_dir: Some(contracts_dir.clone()),
+                target_dialects: TargetDialects::uniform(target),
+                ..Default::default()
+            };
+            codes_for(&compile(&config).expect("compile"), "m00")
+        };
+        let clickhouse = || OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let has = |codes: &[String], code: &str| codes.iter().any(|c| c == code);
+
+        let id = "[[columns]]\nname = \"id\"\n[rules]\nno_extra_columns = true\n";
+        let found = codes(clickhouse(), id);
+        assert!(has(&found, "E063"), "{found:?}");
+        assert!(!has(&found, "E062") && !has(&found, "W002"), "{found:?}");
+        let both = format!("[[columns]]\nname = \"ID\"\n{id}");
+        let found = codes(clickhouse(), &both);
+        for code in ["E061", "E062", "E063", "W002", "W010"] {
+            assert!(!has(&found, code), "{found:?}");
+        }
+        // DuckDB reads the two as one name.
+        let found = codes(Some(OperandDialect::DuckDb).into(), id);
+        assert!(has(&found, "E062"), "{found:?}");
     }
 
     /// #2620: `E064` reads every model's name, so adding a model changes the

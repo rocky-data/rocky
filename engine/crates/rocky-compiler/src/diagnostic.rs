@@ -267,7 +267,8 @@ pub const E062: &str = "E062";
 /// contract's `[[columns]]` do not declare, or Rocky cannot prove the
 /// model's column list (a `SELECT *` or an unnamed expression) and so cannot
 /// show there is none (#2613). Opt-in per contract; off by default. Emitted by
-/// `rocky compile` from [`crate::contracts::validate_contract_shape`].
+/// `rocky compile` from [`crate::contracts::validate_contract_shape`]. Names
+/// compare ignoring ASCII case, but as spelled for a ClickHouse target (#3264).
 pub const E063: &str = "E063";
 /// A one-part read (`FROM stg_ordrs`) names no model, no `WITH` name and no
 /// known source table, and is a near-miss of a model name (#2620). Without

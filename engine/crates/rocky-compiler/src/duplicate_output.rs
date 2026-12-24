@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use rocky_core::models::{Model, StrategyConfig};
 use sqlparser::ast::{Expr, Ident, Query, SelectItem, SetExpr, Statement};
 
+use crate::contracts::ContractNameCase;
 use crate::diagnostic::{Diagnostic, E061, E075, W002};
 use crate::operand_check::{OperandDialect, OperandTarget};
 
@@ -360,6 +361,19 @@ pub(crate) fn repeated_names_for(model: &Model, target: &OperandTarget) -> Vec<(
     )
 }
 
+/// How the names of a contract on a model that runs on `target` compare with
+/// the model's output names (`E062`, `E063`).
+pub(crate) fn contract_name_case(target: &OperandTarget) -> ContractNameCase {
+    let folds = NameFold::for_target(target);
+    if !folds.contains(&NameFold::AsSpelled) {
+        ContractNameCase::Ignored
+    } else if folds.len() == 1 {
+        ContractNameCase::AsSpelled
+    } else {
+        ContractNameCase::Mixed
+    }
+}
+
 /// The provable output names the outermost projection repeats under any of
 /// `folds`, with how often each appears, in projection order. Unparsable SQL
 /// repeats nothing.
@@ -381,16 +395,17 @@ fn repeated_output_names(
 
     // One entry per repeat, merged across the rules by the case-blind name so
     // a repeat that several rules see is reported once. Two repeats one rule
-    // tells apart (`id, id, ID, ID` on ClickHouse) both stay.
+    // tells apart (`id, id, ID, ID` on ClickHouse) both stay, unless they are
+    // spelled the same (`id, id, "id", "id"` on Snowflake).
     let mut repeated: Vec<(String, usize)> = Vec::new();
     for fold in folds {
         let earlier = repeated.len();
         for (name, count) in repeated_under(&names, *fold) {
-            let seen = &repeated[..earlier];
-            let at = seen
-                .iter()
-                .position(|(s, _)| *s == name)
-                .or_else(|| seen.iter().position(|(s, _)| s.eq_ignore_ascii_case(&name)));
+            let at = repeated.iter().position(|(s, _)| *s == name).or_else(|| {
+                repeated[..earlier]
+                    .iter()
+                    .position(|(s, _)| s.eq_ignore_ascii_case(&name))
+            });
             match at.map(|at| &mut repeated[at]) {
                 Some(entry) => entry.1 = entry.1.max(count),
                 None => repeated.push((name, count)),
@@ -650,6 +665,10 @@ mod tests {
             on(&snowflake, "clickhouse", r#"SELECT "id", id FROM up"#),
             [id(2)]
         );
+        // One rule tells the two pairs apart, but both are spelled `id`.
+        let pairs = r#"SELECT id, id, "id", "id" FROM up"#;
+        assert_eq!(on(&snowflake, "custom", pairs), [id(2)]);
+        assert_eq!(on(&snowflake, "clickhouse", pairs), [id(4)]);
         // A warehouse Rocky does not know keeps the conservative rule.
         assert_eq!(on(&[], "custom", "SELECT id, ID FROM up"), [id(2)]);
         // Postgres and ClickHouse count each spelling on its own.
@@ -660,6 +679,26 @@ mod tests {
                 r#"SELECT "id", "id", "ID", "ID", "ID" FROM up"#
             ),
             [id(2), ("ID".to_string(), 3)]
+        );
+    }
+
+    #[test]
+    fn contract_names_count_case_where_clickhouse_is_a_target() {
+        let on = |dialects: &[OperandDialect], unruled: &[&str]| {
+            contract_name_case(&OperandTarget::Targets {
+                dialects: dialects.to_vec(),
+                unruled: unruled.iter().map(ToString::to_string).collect(),
+            })
+        };
+        let duckdb = [OperandDialect::DuckDb];
+        assert_eq!(on(&[], &["clickhouse"]), ContractNameCase::AsSpelled);
+        assert_eq!(on(&duckdb, &["clickhouse"]), ContractNameCase::Mixed);
+        assert_eq!(on(&[], &["clickhouse", "spark"]), ContractNameCase::Mixed);
+        assert_eq!(on(&duckdb, &[]), ContractNameCase::Ignored);
+        assert_eq!(on(&[], &["custom"]), ContractNameCase::Ignored);
+        assert_eq!(
+            contract_name_case(&OperandTarget::Unconfigured),
+            ContractNameCase::Ignored
         );
     }
 
