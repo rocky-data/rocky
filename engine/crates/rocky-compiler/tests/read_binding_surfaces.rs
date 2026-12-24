@@ -776,6 +776,10 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
     readers.push("WITH i AS (SELECT id, ts, s FROM up) SELECT * FROM (SELECT s.* FROM i) d".into());
     readers.push("WITH i AS (SELECT * FROM up) SELECT s.* FROM (SELECT * FROM i) d".into());
     // A column list replaced the names.
+    readers.push(
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM up AS k(a, b, c) JOIN t ON k.a = t.id) x) d"
+            .into(),
+    );
     readers.push("SELECT * FROM (SELECT *, 1 AS ts, 'x' AS s FROM t) d(a, b, c, e)".into());
     readers.push(
         "WITH i(a, b, c, e) AS (SELECT *, 1 AS ts, 'x' AS s FROM t) \
