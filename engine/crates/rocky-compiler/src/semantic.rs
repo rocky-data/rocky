@@ -109,6 +109,12 @@ pub struct ModelSchema {
     /// listed in [`Self::columns`] for it. Read by `E075`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surrogate_key_repeats: Vec<String>,
+    /// Whether each name in [`Self::columns`] was written quoted (#3262), kept
+    /// through a `SELECT *` over project models. A name that is absent has no
+    /// known quoting, such as one a star takes from a source table, a CTE or a
+    /// subquery. Read by `E075`. Not serialized.
+    #[serde(skip)]
+    pub name_quoting: HashMap<String, bool>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -1169,6 +1175,12 @@ pub fn build_semantic_graph(
         // dominated star-expanded models.
         let mut output_columns: Vec<ColumnDef> = Vec::new();
         let mut output_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Quoting of the names the projection spells out; the star pass below
+        // adds what it takes from upstream models.
+        let mut name_quoting = crate::duplicate_output::written_quoting(
+            &model.sql,
+            project.target_dialects.parse_dialect(model_name),
+        );
 
         for col_lineage in &lineage_result.columns {
             // An output built from several columns has one lineage entry per
@@ -1446,6 +1458,14 @@ pub fn build_semantic_graph(
                             star_complete = false;
                         }
                         if output_names.insert(name.to_string()) {
+                            // A column list or a `REPLACE` changes what is
+                            // written, so only a plain pass-through keeps it.
+                            if table_ref.column_list.is_empty()
+                                && effect != StarColumn::Replaced
+                                && let Some(quoted) = upstream_schema.name_quoting.get(name)
+                            {
+                                name_quoting.insert(name.to_string(), *quoted);
+                            }
                             let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
                                 name: name.to_string(),
@@ -1612,6 +1632,8 @@ pub fn build_semantic_graph(
                             unresolved_projections += 1;
                         } else {
                             output_names.insert(spec.name.clone());
+                            // The run writes the key name unquoted.
+                            name_quoting.insert(spec.name.clone(), false);
                             output_columns.push(ColumnDef { name: spec.name });
                         }
                     }
@@ -1637,6 +1659,7 @@ pub fn build_semantic_graph(
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
                 surrogate_key_repeats,
+                name_quoting,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())

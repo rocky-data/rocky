@@ -1230,6 +1230,7 @@ fn compute_model_typecheck(
             model,
             target,
             &model_schema.surrogate_key_repeats,
+            &model_schema.name_quoting,
         );
         diagnostics.extend(key_diagnostics);
         e075_column_keys = clashes;
@@ -17511,22 +17512,54 @@ mod tests {
         keys: &[&str],
         strategy: StrategyConfig,
     ) -> crate::compile::CompileResult {
+        keyed_compile_over(
+            target,
+            &[("up", "SELECT 1 AS id, 'a' AS sk")],
+            sql,
+            keys,
+            strategy,
+        )
+    }
+
+    /// [`keyed_compile_on`] with `upstreams` as the `(name, SQL)` models beside
+    /// `m`. `m` depends on the last one.
+    fn keyed_compile_over(
+        target: OperandTarget,
+        upstreams: &[(&str, &str)],
+        sql: &str,
+        keys: &[&str],
+        strategy: StrategyConfig,
+    ) -> crate::compile::CompileResult {
         let dir = tempfile::tempdir().unwrap();
         let sidecar: String = keys
             .iter()
             .map(|key| format!("[[surrogate_key]]\nname = \"{key}\"\ncolumns = [\"id\"]\n"))
             .collect();
         std::fs::write(dir.path().join("m.toml"), sidecar).unwrap();
-        let up = make_model("up", "SELECT 1 AS id, 'a' AS sk");
+        let mut models: Vec<_> = upstreams
+            .iter()
+            .enumerate()
+            .map(|(index, (name, sql))| {
+                let mut up = make_model(name, sql);
+                if index > 0 {
+                    up.config.depends_on = vec![upstreams[index - 1].0.to_string()];
+                }
+                up
+            })
+            .collect();
         let mut model = make_model("m", sql);
         model.file_path = dir.path().join("m.sql");
         model.config.strategy = strategy;
-        model.config.depends_on = vec!["up".to_string()];
+        model.config.depends_on = upstreams
+            .last()
+            .map(|(name, _)| vec![(*name).to_string()])
+            .unwrap_or_default();
+        models.push(model);
         let config = crate::compile::CompilerConfig {
             target_dialects: TargetDialects::uniform(target),
             ..Default::default()
         };
-        crate::compile::compile_preloaded_models(vec![up, model], &config).expect("compile")
+        crate::compile::compile_preloaded_models(models, &config).expect("compile")
     }
 
     fn e075(result: &crate::compile::CompileResult) -> Vec<String> {
@@ -17561,6 +17594,51 @@ mod tests {
         let found = e075(&result);
         assert!(found[0].contains("'ORDER_DATE'"), "{found:?}");
         assert!(found[0].contains("'order_date'"), "{found:?}");
+    }
+
+    /// #3262: a column a star expands to keeps its quoting, so a warehouse
+    /// that keeps quoted case checks it like a selected column.
+    #[test]
+    fn a_surrogate_key_named_like_a_star_column_follows_its_quoting() {
+        use crate::operand_check::OperandDialect::{Postgres, Redshift, Snowflake, SqlServer};
+
+        // (upstream column, key, warehouse, E075 count)
+        for (column, key, dialect, expected) in [
+            ("sk", "SK", Some(Snowflake), 1),
+            (r#""SK""#, "sk", Some(Snowflake), 1),
+            (r#""sk""#, "sk", Some(Snowflake), 0),
+            ("SK", "sk", Some(Postgres), 1),
+            (r#""sk""#, "SK", Some(Postgres), 1),
+            (r#""SK""#, "sk", Some(Postgres), 0),
+            ("sk", "SK", Some(Redshift), 1),
+            (r#""SK""#, "sk", Some(Redshift), 0),
+            ("sk", "SK", Some(SqlServer), 1),
+            (r#""sk""#, "sk", Some(SqlServer), 0),
+            ("sk", "sk", None, 1),
+            (r#""sk""#, "sk", None, 0),
+        ] {
+            let up = format!("SELECT 1 AS id, 'a' AS {column}");
+            // Directly, and through a second star.
+            for upstreams in [
+                &[("up", up.as_str())][..],
+                &[("up", up.as_str()), ("mid", "SELECT * FROM up")][..],
+            ] {
+                let from = upstreams[upstreams.len() - 1].0;
+                let result = keyed_compile_over(
+                    dialect.into(),
+                    upstreams,
+                    &format!("SELECT * FROM {from}"),
+                    &[key],
+                    StrategyConfig::FullRefresh,
+                );
+                assert_eq!(
+                    e075(&result).len(),
+                    expected,
+                    "{column} {key} {dialect:?} {from}: {:?}",
+                    result.diagnostics
+                );
+            }
+        }
     }
 
     #[test]
