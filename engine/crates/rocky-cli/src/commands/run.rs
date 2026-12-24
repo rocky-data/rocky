@@ -17404,7 +17404,9 @@ async fn execute_models_phase(
                     // A failed partition left its own time on the output. A
                     // failure before any partition ran (planning, bootstrap)
                     // did not, so the model's elapsed time stands in (#2470).
-                    note_failed_recipe(output, model_name, || Ok(model.to_model_ir()));
+                    note_failed_recipe(output, model_name, || {
+                        surrogate_keyed_ir(model, exec_ctx.surrogate_keys, warehouse.dialect())
+                    });
                     output.record_unretried_failure(
                         model_name,
                         model_start.elapsed().as_millis() as u64,
@@ -18596,6 +18598,22 @@ fn typed_model_ir(
     // Mirror the materialization-time SQL wrap so the skip-hash reflects a
     // declared surrogate key: a model that *gains* a key changes its IR and
     // re-materializes instead of being skipped as unchanged.
+    if let Some(specs) = surrogate_keys.get(&model.config.name) {
+        rocky_core::models::apply_surrogate_keys(&mut ir, specs, dialect)?;
+    }
+    Ok(ir)
+}
+
+/// The static IR of a model with its declared surrogate-key columns wrapped
+/// around the SELECT, and no typed columns. The `time_interval` path builds its
+/// bootstrap, partition and recipe IR from this, so all three name the columns
+/// the table holds (#3257).
+fn surrogate_keyed_ir(
+    model: &rocky_core::models::Model,
+    surrogate_keys: &HashMap<String, Vec<rocky_core::models::SurrogateKeySpec>>,
+    dialect: &dyn rocky_core::traits::SqlDialect,
+) -> Result<rocky_ir::ModelIr> {
+    let mut ir = model.to_model_ir();
     if let Some(specs) = surrogate_keys.get(&model.config.name) {
         rocky_core::models::apply_surrogate_keys(&mut ir, specs, dialect)?;
     }
@@ -20067,12 +20085,11 @@ async fn execute_time_interval_model(
         }
         Err(_) => false,
     };
+    // Static IR (window=None) shared by the bootstrap and every partition.
+    let base_ir = surrogate_keyed_ir(model, exec_ctx.surrogate_keys, dialect)?;
     if !target_exists {
-        let bootstrap_ir = model.to_model_ir();
-        let bootstrap_sql = sql_gen::generate_time_interval_bootstrap_sql(&bootstrap_ir, dialect)
-            .with_context(|| {
-            format!("failed to render bootstrap SQL for model '{model_name}'")
-        })?;
+        let bootstrap_sql = sql_gen::generate_time_interval_bootstrap_sql(&base_ir, dialect)
+            .with_context(|| format!("failed to render bootstrap SQL for model '{model_name}'"))?;
         info!(
             model = model_name,
             target = target_table.as_str(),
@@ -20135,6 +20152,7 @@ async fn execute_time_interval_model(
             run_one_partition(
                 partition_plan,
                 model,
+                &base_ir,
                 warehouse,
                 dialect,
                 state_ref,
@@ -20241,6 +20259,7 @@ struct PartitionExecutionResult {
 async fn run_one_partition(
     partition_plan: rocky_core::plan_partition::PartitionPlan,
     model: &rocky_core::models::Model,
+    base_ir: &rocky_ir::ModelIr,
     warehouse: &dyn rocky_core::traits::WarehouseAdapter,
     dialect: &dyn rocky_core::traits::SqlDialect,
     state_ref: &StateStore,
@@ -20313,7 +20332,7 @@ async fn run_one_partition(
 
     // Build the per-partition IR: take the base ModelIr and inject the
     // PartitionWindow into the TimeInterval strategy.
-    let mut tplan_ir = model.to_model_ir();
+    let mut tplan_ir = base_ir.clone();
     if let MaterializationStrategy::TimeInterval { window, .. } = &mut tplan_ir.materialization {
         *window = Some(partition_plan.window.clone());
     }
@@ -20480,7 +20499,7 @@ async fn run_one_partition(
             // Recipe hash from the STATIC IR (window=None) so it is
             // partition-invariant across a model's partitions.
             recipe_identity: Some(crate::output::recipe_identity_internal(
-                &model.to_model_ir(),
+                base_ir,
                 warehouse.dialect().name(),
             )),
             // Not the content-addressed write path — no in-process column bytes.
@@ -40530,6 +40549,62 @@ backend = "local"
         assert_eq!(r.rows.len(), 1);
         let sk = r.rows[0][0].as_str().unwrap_or_default();
         assert_eq!(sk.len(), 32, "md5 hex should be 32 chars, got {sk:?}");
+    }
+
+    /// #3257: a `time_interval` model builds its surrogate-key column, both in
+    /// the bootstrapped table and in each partition's rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn surrogate_key_column_is_materialized_for_time_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let day = Utc::now().date_naive().pred_opt().unwrap().to_string();
+        std::fs::write(
+            models.join("daily.sql"),
+            "SELECT CAST(order_at AS DATE) AS order_date FROM main.orders \
+             WHERE order_at >= @start_date AND order_at < @end_date",
+        )
+        .unwrap();
+        std::fs::write(
+            models.join("daily.toml"),
+            format!(
+                "[strategy]\ntype = \"time_interval\"\ntime_column = \"order_date\"\n\
+                 granularity = \"day\"\nlookback = 0\nfirst_partition = \"{day}\"\n\n\
+                 [target]\ncatalog = \"\"\nschema = \"main\"\n\n\
+                 [[surrogate_key]]\nname = \"sk\"\ncolumns = [\"order_date\"]\n"
+            ),
+        )
+        .unwrap();
+        // A reader of the key: the compiler must know the column too.
+        std::fs::write(models.join("reader.sql"), "SELECT sk FROM daily").unwrap();
+        std::fs::write(
+            models.join("reader.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\nschema = \"main\"\n",
+        )
+        .unwrap();
+        let db_path = dir.path().join("t.duckdb");
+        rocky_duckdb::DuckDbConnector::open(&db_path)
+            .expect("open db")
+            .execute_statement(&format!(
+                "CREATE TABLE main.orders AS SELECT TIMESTAMP '{day} 12:00:00' AS order_at"
+            ))
+            .expect("seed source");
+
+        let (_out, result) = run_models_against_duckdb(&models, &db_path, false, 1).await;
+        result.expect("run should succeed");
+
+        let conn = rocky_duckdb::DuckDbConnector::open(&db_path).expect("open db");
+        let r = conn
+            .execute_sql("SELECT sk FROM main.daily")
+            .expect("query sk");
+        assert_eq!(r.rows.len(), 1);
+        let sk = r.rows[0][0].as_str().unwrap_or_default();
+        assert_eq!(sk.len(), 32, "md5 hex should be 32 chars, got {sk:?}");
+        let r = conn
+            .execute_sql("SELECT sk FROM main.reader")
+            .expect("query the reader");
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Write a `[strategy] time_interval` model whose `time_column` is
