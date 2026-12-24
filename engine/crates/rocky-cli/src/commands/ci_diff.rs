@@ -1196,6 +1196,49 @@ fn compile_models_at_ref(
     repo_dir: Option<&Path>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<rocky_compiler::compile::CompileResult, BaseCompileError> {
+    compile_models_at_ref_reading(
+        base_ref,
+        models_dir,
+        source_schemas,
+        models_glob,
+        repo_dir,
+        target_dialects,
+        |_| (),
+    )
+    .map(|(result, ())| result)
+}
+
+/// [`extract_base_compile_in`], with `read` run on the result while the
+/// extracted base files still exist. The files are deleted on return, so a
+/// sidecar the compile result does not carry must be read here.
+pub(crate) fn extract_base_compile_reading<T>(
+    base_ref: &str,
+    models_dir: &Path,
+    repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    read: impl FnOnce(&rocky_compiler::compile::CompileResult) -> T,
+) -> Result<(rocky_compiler::compile::CompileResult, T), String> {
+    compile_models_at_ref_reading(
+        base_ref,
+        models_dir,
+        HashMap::new(),
+        None,
+        repo_dir,
+        target_dialects,
+        read,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn compile_models_at_ref_reading<T>(
+    base_ref: &str,
+    models_dir: &Path,
+    source_schemas: HashMap<String, Vec<rocky_compiler::types::TypedColumn>>,
+    models_glob: Option<&str>,
+    repo_dir: Option<&Path>,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    read: impl FnOnce(&rocky_compiler::compile::CompileResult) -> T,
+) -> Result<(rocky_compiler::compile::CompileResult, T), BaseCompileError> {
     let models_rel = find_models_relative_path(base_ref, models_dir, repo_dir)?;
     verify_commit_ref(base_ref, repo_dir)?;
 
@@ -1295,6 +1338,10 @@ fn compile_models_at_ref(
         Some(glob) => compile::compile_matching(&config, glob),
         None => compile::compile(&config),
     }
+    .map(|result| {
+        let read = read(&result);
+        (result, read)
+    })
     .map_err(|e| {
         let no_models = matches!(
             e,
