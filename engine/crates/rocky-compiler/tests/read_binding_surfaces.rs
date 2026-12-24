@@ -717,6 +717,71 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
             "{WITH}, x AS ({inner}), y AS (SELECT * FROM x) SELECT * FROM (SELECT * FROM y) d"
         ));
     }
+    // The same join over plain tables, under two derived tables.
+    for inner in [
+        "SELECT * FROM t SEMI JOIN up ON t.id = up.id",
+        "SELECT * FROM t ANTI JOIN up ON t.id = up.id",
+        "SELECT t.* FROM t JOIN up ON t.id = up.id",
+    ] {
+        for reader in [
+            format!("SELECT * FROM (SELECT * FROM ({inner}) x) d"),
+            format!("SELECT * FROM (SELECT x.* FROM ({inner}) x) d"),
+            format!("SELECT * FROM (SELECT * FROM (SELECT * FROM ({inner}) x) y) d"),
+            format!("WITH x AS (SELECT * FROM ({inner}) a) SELECT * FROM (SELECT * FROM x) d"),
+        ] {
+            readers.push(reader);
+        }
+    }
+    // The star that does not return the relation is the model's own, or that
+    // of a `WITH` body the model reads.
+    const BODIES: &str = "WITH i AS (SELECT * FROM up), y AS (SELECT * FROM (SELECT * FROM i) q), \
+                          n AS (SELECT * FROM (SELECT * FROM (SELECT * FROM up) p) q)";
+    for hidden in [
+        "(SELECT * FROM i)",
+        "(SELECT * FROM (SELECT * FROM up) p)",
+        "(SELECT *, 1 AS ts, 'x' AS s FROM t)",
+        "y",
+        "n",
+    ] {
+        for star in [
+            format!("SELECT t.* FROM t JOIN {hidden} d ON d.id = t.id"),
+            format!("SELECT t.* FROM {hidden} d JOIN t ON d.id = t.id"),
+            format!("SELECT * FROM t SEMI JOIN {hidden} d ON t.id = d.id"),
+            format!("SELECT * FROM t ANTI JOIN {hidden} d ON t.id = d.id"),
+        ] {
+            readers.push(format!("{BODIES} {star}"));
+            readers.push(format!("{BODIES}, x AS ({star}) SELECT * FROM x"));
+            readers.push(format!("{BODIES} SELECT * FROM ({star}) z"));
+        }
+    }
+    // Names only a column list gives.
+    readers
+        .push("SELECT t.* FROM t JOIN (SELECT id + 1, id + 2 FROM up) AS d(ts, s) ON true".into());
+    readers.push(
+        "WITH i(ts, s) AS (SELECT id + 1, id + 2 FROM up) SELECT t.* FROM t JOIN i ON true".into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT id + 1, id + 2 FROM up) SELECT t.* FROM t JOIN i AS k(ts, s) ON true"
+            .into(),
+    );
+    // An unnamed item, whose output the warehouse names.
+    readers.push(
+        "SELECT * FROM (SELECT * EXCLUDE (ts, s), max(ts) OVER (), CAST(s AS VARCHAR) FROM up) d"
+            .into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT max(ts), min(s) FROM up) SELECT * FROM (SELECT * FROM i) d".into(),
+    );
+    // A struct star returns the fields, not the columns next to it.
+    readers.push("WITH i AS (SELECT id, ts, s FROM up) SELECT * FROM (SELECT s.* FROM i) d".into());
+    readers.push("WITH i AS (SELECT * FROM up) SELECT s.* FROM (SELECT * FROM i) d".into());
+    // A column list replaced the names.
+    readers.push("SELECT * FROM (SELECT *, 1 AS ts, 'x' AS s FROM t) d(a, b, c, e)".into());
+    readers.push(
+        "WITH i(a, b, c, e) AS (SELECT *, 1 AS ts, 'x' AS s FROM t) \
+         SELECT * FROM (SELECT * FROM i) d"
+            .into(),
+    );
     for reader in readers {
         let dir = tempfile::tempdir().unwrap();
         write_model(
@@ -726,6 +791,7 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
             "SELECT id, ts, s FROM raw.events",
             "",
         );
+        write_model(dir.path(), "t", "t", "SELECT id, z FROM raw.tt", "");
         write_model(dir.path(), "reader", "reader", &reader, "");
         std::fs::write(
             dir.path().join("reader.contract.toml"),
@@ -764,6 +830,49 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
             .filter(|c| *c == "ts" || *c == "s")
             .collect();
         assert!(edges.is_empty(), "{edges:?}: {reader}");
+    }
+}
+
+/// The columns a derived table does return stay listed next to the guard above
+/// (#3208).
+#[test]
+fn a_derived_star_keeps_the_time_column_it_returns() {
+    for sql in [
+        // The output is not fixed by the SQL, so any column may be there.
+        "SELECT * FROM (SELECT COLUMNS(*) FROM up) d",
+        "SELECT * FROM (SELECT (ts) FROM up) d",
+        // A derived table the outer star names, with its columns listed.
+        "SELECT d.* FROM up JOIN (SELECT id, ts FROM up) d ON d.id = up.id",
+        // A list that names every output leaves no guessed name.
+        "WITH i(id, ts) AS (SELECT id, max(ts) FROM up GROUP BY id) \
+         SELECT * FROM (SELECT * FROM i) d",
+        // The relation under a qualified star, by alias and by name.
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT k.* FROM i AS k) d",
+        "WITH \"I\" AS (SELECT * FROM up) SELECT * FROM (SELECT i.* FROM \"I\") d",
+        "WITH i AS (SELECT * FROM up) SELECT d.* FROM (SELECT * FROM (SELECT * FROM i) x) d",
+        // Every relation is returned.
+        "WITH i AS (SELECT * FROM up) SELECT * FROM (SELECT * FROM i) d JOIN (SELECT 1 AS k) j ON true",
+    ] {
+        let (columns, refused) = column_list_model(sql);
+        assert!(
+            columns.iter().any(|c| c == "ts") && !refused,
+            "{columns:?}: {sql}"
+        );
+    }
+}
+
+/// A read of a column a left-out derived table may give is not traced to the
+/// table next to it (#3208).
+#[test]
+fn a_column_of_a_left_out_derived_table_is_not_traced_to_another_table() {
+    for sql in [
+        "WITH x AS (SELECT d.* FROM t JOIN (SELECT * FROM (SELECT * FROM up) y) d ON d.id = t.id) \
+         SELECT ts FROM x",
+        "WITH i AS (SELECT * FROM up), \
+         x AS (SELECT d.* FROM t JOIN (SELECT * FROM i) d ON d.id = t.id) SELECT ts FROM x",
+    ] {
+        let sources = rocky_sql::lineage::extract_lineage(sql).unwrap();
+        assert_eq!(sources.columns[0].source_table, None, "{sql}");
     }
 }
 

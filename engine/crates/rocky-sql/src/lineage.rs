@@ -8,8 +8,9 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
-    Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec, WindowType,
+    Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef,
+    TableFactor, TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec,
+    WindowType,
 };
 
 use crate::dialect::ParseDialect;
@@ -788,7 +789,10 @@ impl TableReference {
     fn is_qualified_by(&self, name: &str) -> bool {
         let same = |own: &str| {
             own.eq_ignore_ascii_case(name)
-                || match (crate::with_names::unquoted(own), crate::with_names::unquoted(name)) {
+                || match (
+                    crate::with_names::unquoted(own),
+                    crate::with_names::unquoted(name),
+                ) {
                     (Some(own), Some(name)) => own.eq_ignore_ascii_case(&name),
                     _ => false,
                 }
@@ -2528,9 +2532,8 @@ fn derived_read(
             // The inner star's `EXCEPT` / `REPLACE` travel with its sources,
             // so the consumer that expands them drops and retypes the same
             // columns (#2618).
-            star_modifiers: star.map_or_else(StarModifiers::default, |star| {
-                star.star_modifiers.clone()
-            }),
+            star_modifiers: star
+                .map_or_else(StarModifiers::default, |star| star.star_modifiers.clone()),
             some_cte: false,
             star_reads_with_name,
             column_list: Vec::new(),
@@ -3611,8 +3614,7 @@ mod tests {
         );
     }
 
-    /// A list over a body with no known column names nothing: the names would
-    /// be new columns, not renamed ones.
+    /// A list over a body with no known column names its outputs (#3208).
     #[test]
     fn test_column_list_names_the_columns_of_a_body_with_no_known_column() {
         for sql in [
@@ -3625,6 +3627,16 @@ mod tests {
         assert_eq!(
             result.source_tables[0].derived_columns,
             Some(vec!["n".to_string()])
+        );
+    }
+
+    /// DuckDB takes a list longer than the output of a `WITH` body. The extra
+    /// names are no columns (#3208).
+    #[test]
+    fn test_column_list_longer_than_an_unnamed_output_adds_no_name() {
+        assert_eq!(
+            read_columns("WITH i(n, m) AS (SELECT a + b FROM u) SELECT * FROM i"),
+            [("n".into(), None, "n".into())]
         );
     }
 
