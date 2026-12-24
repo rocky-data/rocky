@@ -5895,6 +5895,14 @@ mod tests {
         assert_eq!(result.columns[0].transform, TransformKind::Direct);
         assert!(result.shared_name_columns.is_empty());
 
+        // With other column lists, one name is not the same column in each: `b`
+        // is a column of `t1` under `"O"`, and an unknown one under `o`.
+        let (columns, _, result) =
+            sources("SELECT o.b AS a FROM t1 AS \"O\"(a) JOIN t1 AS o(b) ON TRUE");
+        assert_eq!(columns, [column("t1", "b", false)]);
+        assert_eq!(result.columns[0].transform, TransformKind::Expression);
+        assert!(result.shared_name_columns.contains("b"));
+
         let (columns, ..) = sources("SELECT a.id FROM t1 AS a JOIN t2 AS o ON TRUE");
         assert_eq!(columns, [column("t1", "id", false)]);
     }
