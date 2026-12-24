@@ -3608,8 +3608,10 @@ impl RockyMcpServer {
          required/protected columns and per-column types; the draft is compile-verified against \
          the model's inferred schema before it is returned. Returns the contract TOML as a DRAFT \
          — hand it to `draft_contract` to write + policy-gate it, or save it next to the model and \
-         run `compile`; it mutates nothing itself. The model's target table must be materialized. \
-         Egress: only aggregate STATISTICS (row/null/distinct counts) are sent to the LLM — no raw \
+         run `compile`; it mutates nothing itself. Also returns matching data checks from the same \
+         profile in `checks_toml` (`[[tests]]` blocks) — hand them to `draft_check`. No \
+         accepted_values check is drafted here, because no cell value is read. The model's target \
+         table must be materialized. Egress: only aggregate STATISTICS (row/null/distinct counts) are sent to the LLM — no raw \
          cell values. Requires ANTHROPIC_API_KEY in the server environment — without it (or when \
          the target isn't reachable), `contract_toml` is null and `message` explains why."
     )]
@@ -3650,6 +3652,21 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&model_name));
         }
 
+        // An ephemeral model has no table: refuse before any query.
+        let no_table = compiled
+            .project
+            .models
+            .iter()
+            .find(|m| m.config.name == model_name)
+            .and_then(rocky_cli::commands::no_table_reason);
+        if no_table.is_some() {
+            return Ok(Json(AiContractResult {
+                model: model_name,
+                message: no_table,
+                ..Default::default()
+            }));
+        }
+
         // Type the leaf sources from the warehouse and compile again, for
         // this tool only. A transformation-only project has an empty schema
         // cache, so every leaf column is otherwise `Unknown`: the validator
@@ -3685,6 +3702,26 @@ impl RockyMcpServer {
             .await
             .map_err(|e| ToolError::ai_error(format!("contract draft failed: {e}")))?;
 
+        // The checks come from the same profile and the accepted contract.
+        let model = compiled
+            .project
+            .models
+            .iter()
+            .find(|m| m.config.name == model_name)
+            .ok_or_else(|| ToolError::model_not_found(&model_name))?;
+        let adapter = self
+            .warehouse_adapter()
+            .map_err(|e| ToolError::config_invalid(format!("{e:#}")))?
+            .ok_or_else(|| ToolError::config_invalid("no warehouse adapter is configured"))?;
+        let checks = rocky_ai::checks::draft_checks(
+            &profile,
+            &drafted,
+            &model.config.strategy,
+            &model.config.tests,
+            adapter.dialect(),
+        )
+        .map_err(|e| ToolError::ai_error(format!("check draft failed: {e}")))?;
+
         Ok(Json(AiContractResult {
             model: model_name,
             contract_toml: Some(drafted.toml),
@@ -3694,6 +3731,9 @@ impl RockyMcpServer {
             unmatched_columns: drafted.unmatched_columns,
             unproven_non_null: drafted.unproven_non_null,
             unresolved_sources,
+            checks_toml: (!checks.tests.is_empty()).then_some(checks.toml),
+            check_notes: checks.notes,
+            contract_notes: rocky_cli::commands::contract_notes(model, &self.models_dir),
         }))
     }
 

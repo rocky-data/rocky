@@ -204,9 +204,18 @@ pub(super) struct MergeColumns {
     /// empty. A dialect without `UPDATE SET *` then refuses, and the run names
     /// this column.
     pub unlisted: Option<String>,
-    /// The MERGE renders `UPDATE SET *`, which can skip a model column the target
-    /// lacks. [`refuse_unstored_merge_columns`] then checks for one.
-    pub update_star: bool,
+}
+
+/// Whether `dialect` has `UPDATE SET *` (Databricks, Spark). Rendering a MERGE
+/// is how a dialect says so. Such a dialect also writes new rows with
+/// `INSERT *`, also when `update_columns` is explicit.
+pub(super) fn renders_update_star(
+    dialect: &dyn SqlDialect,
+    unique_key: &[std::sync::Arc<str>],
+) -> bool {
+    dialect
+        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
+        .is_ok()
 }
 
 /// The `unique_key` of a model whose MERGE updates every column: a `merge`
@@ -222,14 +231,6 @@ fn merge_all_unique_key(model_ir: &ModelIr) -> Option<&[std::sync::Arc<str>]> {
         }
         _ => None,
     }
-}
-
-/// Whether the dialect renders `UPDATE SET *`. Rendering a MERGE is how a
-/// dialect says so.
-fn renders_update_star(dialect: &dyn SqlDialect, unique_key: &[std::sync::Arc<str>]) -> bool {
-    dialect
-        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
-        .is_ok()
 }
 
 /// Whether the MERGE for `model_ir` updates every column and has to name each
@@ -260,10 +261,16 @@ fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     ir
 }
 
-/// Whether the offline SQL for `model_ir` is a MERGE with `UPDATE SET *`,
-/// which `rocky run` renders only after a check the printed statement lacks.
+/// Whether the offline SQL for `model_ir` is a MERGE with `INSERT *`, which
+/// `rocky run` renders only after a check the printed statement lacks. That is
+/// every `merge` model, and a keyed `incremental`, on a dialect with
+/// `UPDATE SET *`.
 pub(super) fn offline_update_star(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
-    merge_all_unique_key(model_ir).is_some_and(|key| renders_update_star(dialect, key))
+    let unique_key = match &model_ir.materialization {
+        MaterializationStrategy::Merge { unique_key, .. } => Some(unique_key.as_ref()),
+        _ => merge_all_unique_key(model_ir),
+    };
+    unique_key.is_some_and(|key| renders_update_star(dialect, key))
 }
 
 /// Every output column of the model, or `None` when the compiler cannot prove
@@ -371,9 +378,8 @@ pub(super) fn offline_column_ir<'a>(
 /// A dialect that renders `UPDATE SET *` (Databricks, Spark) keeps it and is
 /// not queried. The returned IR then has no `typed_columns`, so a partial list
 /// cannot replace the `*`. `*` can also skip a source column that the target
-/// lacks, where an explicit list makes the warehouse reject the MERGE. For a
-/// column the compiler typed, [`refuse_unstored_merge_columns`] keeps that
-/// failure.
+/// lacks, where an explicit list makes the warehouse reject the MERGE.
+/// [`refuse_unstored_merge_columns`] keeps that failure.
 ///
 /// Otherwise the returned IR carries those names in `typed_columns`. It is for
 /// SQL generation only: the recipe identity keeps the compiler's IR. When the
@@ -409,60 +415,64 @@ pub(super) async fn merge_columns_ir(
     Ok(Some(MergeColumns {
         ir: with_column_names(model_ir, names),
         unlisted,
-        update_star,
     }))
 }
 
-/// Refuses a `merge` that renders `UPDATE SET *` when the existing target
-/// lacks a column the compiler typed for the model.
+/// Refuses a `merge` that renders `INSERT *` when the existing target lacks a
+/// column the model outputs, with or without `update_columns` (#3191, #3203).
 ///
-/// `UPDATE SET *` with `INSERT *` can skip such a column: the MERGE succeeds
-/// and the column is never stored (per the Databricks docs; not run live). An
+/// `UPDATE SET *` and `INSERT *` can skip such a column: the MERGE succeeds and
+/// the column is never stored (per the Databricks docs; not run live). An
 /// explicit column list makes the warehouse reject the MERGE instead, so this
 /// check keeps that failure.
 ///
-/// `target_columns` is the existence probe's describe of the target, so a
-/// target that holds every typed column costs no query. The compiler can name
-/// an unaliased expression differently from the warehouse, so a zero-row query
-/// of the model confirms a missing column before the run is refused. A column
-/// the compiler did not type (a star over a source it has not described) is
-/// not checked.
+/// `model_columns` is the zero-row query of the model, and `target_columns` the
+/// existence probe's describe of the target. The compiler's typed list is not
+/// enough: it can miss a column under a star, and can name an unaliased
+/// expression differently from the warehouse. It is used only when the query
+/// reports no column names, and then a passing check returns a warning.
+///
+/// Nested fields of a struct column are not compared.
 ///
 /// # Errors
 ///
-/// The target lacks a typed column that the model outputs, or the zero-row
-/// query failed.
-pub(super) async fn refuse_unstored_merge_columns(
+/// The target lacks a column the model outputs.
+pub(super) fn refuse_unstored_merge_columns(
     model_ir: &ModelIr,
+    model_columns: &[String],
     target_columns: &[ColumnInfo],
-    warehouse: &dyn WarehouseAdapter,
-    dialect: &dyn SqlDialect,
     target_ref: &str,
-) -> Result<()> {
-    let typed: Vec<String> = model_ir
-        .typed_columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
-    let mut missing = ColumnDiff::new(&typed, target_columns).added;
-    if missing.is_empty() {
-        return Ok(());
+) -> Result<Option<String>> {
+    let typed: Vec<String>;
+    let outputs = if model_columns.is_empty() {
+        typed = model_ir
+            .typed_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        &typed
+    } else {
+        model_columns
+    };
+    let missing = ColumnDiff::new(outputs, target_columns).added;
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "model '{}': the model outputs column(s) {} that the target {target_ref} lacks. \
+             The MERGE can skip them, so their values are not stored. Add them to the table in \
+             the warehouse (ALTER TABLE ... ADD COLUMN), also when automatic schema evolution \
+             is on; `--full-refresh` does not rebuild a merge model",
+            model_ir.name,
+            missing.join(", ")
+        )
     }
-    let model_columns = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
-    // No reported names confirm nothing: keep the compiler's answer.
-    if !model_columns.is_empty() {
-        missing.retain(|name| model_columns.iter().any(|m| m.eq_ignore_ascii_case(name)));
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "model '{}': the model outputs column(s) {} that the target {target_ref} lacks. The \
-         MERGE can skip them, so their values are not stored. Add them to the table in the \
-         warehouse (ALTER TABLE ... ADD COLUMN); `--full-refresh` does not rebuild a merge model",
-        model_ir.name,
-        missing.join(", ")
-    )
+    Ok(model_columns.is_empty().then(|| {
+        format!(
+            "model '{}': the warehouse reported no column names for the model, so Rocky could \
+             not check that the target {target_ref} holds every column. A MERGE can skip a \
+             column the target lacks",
+            model_ir.name
+        )
+    }))
 }
 
 /// A warning for a `merge` model whose existing target still has columns the
@@ -480,13 +490,15 @@ pub(super) async fn refuse_unstored_merge_columns(
 /// candidates: a zero-row probe of the model confirms them before the
 /// warning names any column, because the typed list can be incomplete (an
 /// unknown star, a surrogate key). Any probe failure gives no warning; this
-/// check never fails the run.
+/// check never fails the run. `probed` is the answer of that query when the
+/// caller already ran it.
 pub(super) async fn merge_stale_columns_note(
     model_ir: &ModelIr,
     target_columns: &[ColumnInfo],
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
     target_ref: &str,
+    probed: Option<Vec<String>>,
 ) -> Option<String> {
     let typed: Vec<String> = model_ir
         .typed_columns
@@ -496,7 +508,11 @@ pub(super) async fn merge_stale_columns_note(
     if ColumnDiff::new(&typed, target_columns).removed.is_empty() {
         return None;
     }
-    let model_columns = match probe_output_columns(model_ir, warehouse, dialect, target_ref).await {
+    let answer = match probed {
+        Some(columns) => Ok(columns),
+        None => probe_output_columns(model_ir, warehouse, dialect, target_ref).await,
+    };
+    let model_columns = match answer {
         Ok(columns) => columns,
         Err(e) => {
             tracing::debug!(
@@ -560,9 +576,9 @@ pub(super) async fn query_max(
 
 /// The model's output column names, in order, from a zero-row query.
 ///
-/// Empty when the adapter reports no columns for an empty result; the caller
-/// then skips the comparison rather than guessing.
-async fn probe_output_columns(
+/// Empty when the adapter reports no columns for an empty result. A caller must
+/// not read that as a model with no columns.
+pub(super) async fn probe_output_columns(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
