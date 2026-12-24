@@ -345,3 +345,160 @@ async fn merge_is_refused_before_any_ddl() {
         "no database may be created for a refused model"
     );
 }
+
+/// #3059: the adapter sends `database` with every request, so a bare read
+/// reaches that database, spelled exactly. Rocky types such a read from a
+/// model only when the model writes the table the server reads; every other
+/// bare read is `Unknown`, and the server builds its column from another
+/// table. Rocky has no cast rules for ClickHouse, so the models write
+/// `count(*)`, which it types `Int64` (ClickHouse builds `UInt64`).
+#[tokio::test]
+async fn a_bare_read_is_typed_from_the_table_the_default_database_holds() {
+    let Some(l) = live() else {
+        return;
+    };
+    let a = adapter(&l);
+    exec(
+        &a,
+        &[
+            "DROP DATABASE IF EXISTS rocky_e2e_ch_dflt",
+            "DROP DATABASE IF EXISTS rocky_e2e_ch_other",
+            "CREATE DATABASE rocky_e2e_ch_dflt",
+            "CREATE DATABASE rocky_e2e_ch_other",
+            // Same-named or case-differing tables the bare reads below reach
+            // in place of a model's table.
+            "CREATE TABLE rocky_e2e_ch_dflt.Orders (c String) ENGINE = MergeTree ORDER BY c",
+            "CREATE TABLE rocky_e2e_ch_dflt.items (c String) ENGINE = MergeTree ORDER BY c",
+            "CREATE TABLE rocky_e2e_ch_dflt.stats (n String) ENGINE = MergeTree ORDER BY n",
+        ],
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let models = project.join("models");
+    fs::create_dir(&models).unwrap();
+    fs::write(
+        project.join("rocky.toml"),
+        format!(
+            "[adapter]\ntype = \"clickhouse\"\nhost = \"{}\"\nusername = \"{}\"\n\
+             password = \"${{ROCKY_E2E_CH_PASSWORD}}\"\n\
+             database = \"rocky_e2e_ch_dflt\"\n\n\
+             [pipeline.ch]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n[pipeline.ch.target.governance]\nauto_create_schemas = true\n",
+            l.host, l.user
+        ),
+    )
+    .unwrap();
+    let target = |database: &str, table: &str| {
+        format!(
+            "[strategy]\ntype = \"full_refresh\"\n[target]\ncatalog = \"\"\n\
+             schema = \"{database}\"\ntable = \"{table}\"\n"
+        )
+    };
+    let dflt = "rocky_e2e_ch_dflt";
+    let other = "rocky_e2e_ch_other";
+    model(
+        &models,
+        "w",
+        "SELECT count(*) AS c",
+        &target(dflt, "orders"),
+    );
+    model(
+        &models,
+        "items",
+        "SELECT count(*) AS c",
+        &target(other, "items"),
+    );
+    model(
+        &models,
+        "o",
+        "SELECT count(*) AS n",
+        &target(other, "stats"),
+    );
+    model(
+        &models,
+        "exact",
+        "SELECT c FROM orders",
+        &target(dflt, "exact"),
+    );
+    model(
+        &models,
+        "folded",
+        "SELECT c FROM Orders",
+        &target(dflt, "folded"),
+    );
+    model(
+        &models,
+        "same_name",
+        "SELECT c FROM items",
+        &target(dflt, "same_name"),
+    );
+    model(
+        &models,
+        "other_name",
+        "SELECT n FROM stats",
+        &target(dflt, "other_name"),
+    );
+    model(
+        &models,
+        "v",
+        "SELECT c FROM orders",
+        "[strategy]\ntype = \"view\"\n[target]\ncatalog = \"\"\n\
+         schema = \"rocky_e2e_ch_dflt\"\ntable = \"v\"\n",
+    );
+
+    let (ok, text) = rocky(project, &l, &["--config", "rocky.toml", "compile"]);
+    assert!(ok, "{text}");
+    let (ok, text) = rocky(
+        project,
+        &l,
+        &["--config", "rocky.toml", "run", "--pipeline", "ch"],
+    );
+    assert!(ok, "{text}");
+    let (ok, text) = rocky(
+        project,
+        &l,
+        &[
+            "--config",
+            "rocky.toml",
+            "publish-ir",
+            "--models",
+            "models",
+            "--out",
+            "snapshot.json",
+        ],
+    );
+    assert!(ok, "{text}");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.join("snapshot.json")).unwrap()).unwrap();
+    let ir: rocky_ir::ProjectIr = serde_json::from_value(snapshot["ir"].clone()).unwrap();
+
+    for (reader, built, claimed) in [
+        ("exact", "UInt64", Some(rocky_ir::RockyType::Int64)),
+        ("v", "UInt64", Some(rocky_ir::RockyType::Int64)),
+        ("folded", "String", None),
+        ("same_name", "String", None),
+        ("other_name", "String", None),
+    ] {
+        let column = rows(
+            &a,
+            &format!(
+                "SELECT type FROM system.columns \
+                 WHERE database = '{dflt}' AND table = '{reader}'"
+            ),
+        )
+        .await;
+        assert_eq!(column, vec![vec![built.to_string()]], "{reader}");
+        let typed = &ir
+            .models
+            .iter()
+            .find(|m| &*m.name == reader)
+            .unwrap_or_else(|| panic!("{reader} is in the IR"))
+            .typed_columns;
+        assert_eq!(
+            typed[0].data_type,
+            claimed.unwrap_or(rocky_ir::RockyType::Unknown),
+            "{reader}"
+        );
+    }
+}
