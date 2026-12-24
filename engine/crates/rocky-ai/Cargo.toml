@@ -24,6 +24,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+rocky-duckdb = { path = "../rocky-duckdb" }
 tempfile = "3"
 wiremock = { workspace = true }
 

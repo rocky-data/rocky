@@ -1,4 +1,4 @@
-//! Repeated output column names (`E061`, `W002`).
+//! Repeated output column names (`E061`, `W002`, `E075`).
 //!
 //! `SELECT a.id, b.id FROM a JOIN b ON …` gives the model two output columns
 //! called `id`. A strategy that writes into the model's existing table cannot
@@ -31,12 +31,13 @@
 //!   letters only; a non-ASCII letter compares exactly.
 
 use rocky_sql::dialect::ParseDialect;
+use rocky_sql::with_names::same_name;
 use std::collections::HashMap;
 
 use rocky_core::models::{Model, StrategyConfig};
 use sqlparser::ast::{Expr, Ident, Query, SelectItem, SetExpr, Statement};
 
-use crate::diagnostic::{Diagnostic, E061, W002};
+use crate::diagnostic::{Diagnostic, E061, E075, W002};
 use crate::operand_check::{OperandDialect, OperandTarget};
 
 /// How a repeated output name is reported for a strategy.
@@ -194,6 +195,134 @@ pub fn check_duplicate_output_names(model: &Model, target: &OperandTarget) -> Ve
             .with_suggestion(suggestion)
         })
         .collect()
+}
+
+/// `E075`: one diagnostic per `[[surrogate_key]]` name that matches a column
+/// the model selects, or an earlier key, by the rules of each warehouse in
+/// `target`. A warehouse with no [`NameFold`] (ClickHouse, Spark) compares by
+/// [`crate::with_names::rules_of_unruled`], and only a certain match counts:
+/// ClickHouse keeps `sk` and `SK` apart, so that pair is accepted there.
+///
+/// `star_repeats` are the columns the semantic graph found a key to repeat,
+/// ignoring ASCII case. It is the only source for a column a `SELECT *`
+/// expands to, and it does not know the column's quoting, so it is read only
+/// where every ruled warehouse in `target` ignores case. Keys that cannot be read
+/// are not reported here.
+///
+/// Also returns the key names reported against a selected column. A repeat of
+/// an earlier key is not among them.
+pub(crate) fn check_surrogate_key_names(
+    model: &Model,
+    target: &OperandTarget,
+    star_repeats: &[String],
+) -> (Vec<Diagnostic>, Vec<String>) {
+    // An ephemeral model is inlined into its readers without the key wrap.
+    if matches!(model.config.strategy, StrategyConfig::Ephemeral) {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(Some((_, specs))) = rocky_core::models::surrogate_keys_for_model_file(&model.file_path)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    // With no ruled warehouse, `for_target` guesses that case never matters.
+    // That guess would refuse a model ClickHouse builds.
+    let folds = if target.only_unruled().is_empty() {
+        NameFold::for_target(target)
+    } else {
+        Vec::new()
+    };
+    let unruled: &[String] = match target {
+        OperandTarget::Targets { unruled, .. } => unruled,
+        OperandTarget::Unconfigured => &[],
+    };
+    let statements = target.parse_dialect().parse(&model.sql).unwrap_or_default();
+    let selected: Vec<&Ident> = match statements.as_slice() {
+        [Statement::Query(query)] => output_projection(query)
+            .map(|projection| projection.iter().flat_map(provable_names).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let ignores_case =
+        !folds.is_empty() && folds.iter().all(|fold| *fold == NameFold::AllIgnoreCase);
+    // The run writes the key name unquoted.
+    let keys: Vec<Ident> = specs.iter().map(|spec| Ident::new(&spec.name)).collect();
+    let same = |a: &Ident, b: &Ident| {
+        folds.iter().any(|fold| fold.key(a) == fold.key(b))
+            || unruled.iter().any(|adapter| {
+                same_name(crate::with_names::rules_of_unruled(adapter), a, b) == Some(true)
+            })
+    };
+    let model_name = model.config.name.as_str();
+    let mut column_clashes = Vec::new();
+
+    let diagnostics = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
+            let name = key.value.as_str();
+            let column = selected
+                .iter()
+                .find(|column| same(column, key))
+                .map(|column| column.value.as_str())
+                .or_else(|| {
+                    star_repeats
+                        .iter()
+                        .find(|column| ignores_case && column.eq_ignore_ascii_case(name))
+                        .map(String::as_str)
+                });
+            let (other, drop_one) = if let Some(column) = column {
+                column_clashes.push(key.value.clone());
+                (
+                    format!("the selected column '{column}'"),
+                    format!(
+                        "drop one of them: the [[surrogate_key]] block '{name}', or the column \
+                         '{column}' from the SELECT"
+                    ),
+                )
+            } else {
+                let earlier = keys[..index].iter().find(|earlier| same(earlier, key))?;
+                (
+                    format!("the earlier [[surrogate_key]] '{}'", earlier.value),
+                    format!("drop one of the two [[surrogate_key]] blocks, or rename '{name}'"),
+                )
+            };
+            Some(
+                Diagnostic::error(
+                    E075,
+                    model_name,
+                    format!(
+                        "[[surrogate_key]] '{name}' has the same name as {other}. The run adds \
+                         the key as a new column, so the output would hold the name twice"
+                    ),
+                )
+                .with_suggestion(drop_one),
+            )
+        })
+        .collect();
+    (diagnostics, column_clashes)
+}
+
+/// Whether a warehouse `dialect` stands for can read `a` and `b`, both written
+/// unquoted, as one column. `true` when it is not known.
+pub(crate) fn can_be_one_unquoted_name(dialect: ParseDialect, a: &str, b: &str) -> bool {
+    same_name(dialect.with_names, &Ident::new(a), &Ident::new(b)) != Some(false)
+}
+
+/// Whether `model`'s outermost projection names `column`, whatever the quoting
+/// ([`can_be_one_unquoted_name`]).
+pub(crate) fn projects_name(model: &Model, dialect: ParseDialect, column: &str) -> bool {
+    let Ok(statements) = dialect.parse(&model.sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    output_projection(query).is_some_and(|projection| {
+        projection
+            .iter()
+            .flat_map(provable_names)
+            .any(|name| can_be_one_unquoted_name(dialect, &name.value, column))
+    })
 }
 
 /// The provable output names `model`'s outermost projection repeats, with how
@@ -487,5 +616,85 @@ mod tests {
             repeated("SELECT id, id FROM t UNION ALL SELECT a, b FROM u"),
             [("id".to_string(), 2)]
         );
+    }
+
+    fn key_diagnostics(dialect: OperandDialect, sql: &str, star_repeats: &[&str]) -> usize {
+        key_diagnostics_on(&Some(dialect).into(), &["sk"], sql, star_repeats)
+    }
+
+    /// How many `E075` a model with one key block per name in `keys` gets.
+    fn key_diagnostics_on(
+        target: &OperandTarget,
+        keys: &[&str],
+        sql: &str,
+        star_repeats: &[&str],
+    ) -> usize {
+        let sidecar: String = keys
+            .iter()
+            .map(|key| format!("[[surrogate_key]]\nname = \"{key}\"\ncolumns = [\"id\"]\n"))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.toml"), sidecar).unwrap();
+        let model = Model {
+            config: toml::from_str(
+                "name = \"m\"\n[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n",
+            )
+            .unwrap(),
+            drop_existing_kind: None,
+            sql: sql.to_string(),
+            file_path: dir.path().join("m.sql"),
+            contract_path: None,
+        };
+        let repeats: Vec<String> = star_repeats.iter().map(ToString::to_string).collect();
+        check_surrogate_key_names(&model, target, &repeats).0.len()
+    }
+
+    #[test]
+    fn a_surrogate_key_name_compares_as_the_warehouse_compares_it() {
+        use OperandDialect::{DuckDb, Postgres, Snowflake};
+        // The run writes the key unquoted.
+        assert_eq!(key_diagnostics(Snowflake, r#"SELECT "SK" FROM t"#, &[]), 1);
+        assert_eq!(key_diagnostics(Snowflake, r#"SELECT "sk" FROM t"#, &[]), 0);
+        assert_eq!(key_diagnostics(Postgres, r#"SELECT "sk" FROM t"#, &[]), 1);
+        assert_eq!(key_diagnostics(Postgres, r#"SELECT "SK" FROM t"#, &[]), 0);
+        assert_eq!(key_diagnostics(DuckDb, r#"SELECT "Sk" FROM t"#, &[]), 1);
+        // A star's column has no known quoting, so only a warehouse that
+        // ignores case is certain.
+        assert_eq!(key_diagnostics(DuckDb, "SELECT * FROM up", &["sk"]), 1);
+        assert_eq!(key_diagnostics(Snowflake, "SELECT * FROM up", &["sk"]), 0);
+    }
+
+    /// ClickHouse compares names as spelled, quoted or not, so it builds a
+    /// table with both `sk` and `SK`.
+    #[test]
+    fn a_surrogate_key_in_another_case_is_accepted_on_clickhouse_alone() {
+        let on = |dialects: &[OperandDialect], unruled: &str| OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: vec![unruled.to_string()],
+        };
+        let clickhouse = on(&[], "clickhouse");
+        let count = |target: &OperandTarget, keys: &[&str], sql: &str| {
+            key_diagnostics_on(target, keys, sql, &[])
+        };
+        assert_eq!(count(&clickhouse, &["SK"], "SELECT id, sk FROM up"), 0);
+        assert_eq!(count(&clickhouse, &["sk", "SK"], "SELECT id FROM up"), 0);
+        assert_eq!(
+            key_diagnostics_on(&clickhouse, &["SK"], "SELECT * FROM up", &["sk"]),
+            0
+        );
+        // Spelled the same, they are one column there too.
+        assert_eq!(count(&clickhouse, &["sk"], "SELECT id, sk FROM up"), 1);
+        assert_eq!(count(&clickhouse, &["sk"], "SELECT \"sk\" FROM up"), 1);
+        assert_eq!(count(&clickhouse, &["sk", "sk"], "SELECT id FROM up"), 1);
+        // The model also runs on DuckDB, which ignores case.
+        let both = on(&[OperandDialect::DuckDb], "clickhouse");
+        assert_eq!(count(&both, &["SK"], "SELECT id, sk FROM up"), 1);
+        // A warehouse Rocky does not know: only a certain match counts.
+        let custom = on(&[], "custom");
+        assert_eq!(count(&custom, &["SK"], "SELECT id, sk FROM up"), 0);
+        assert_eq!(count(&custom, &["sk"], "SELECT id, sk FROM up"), 1);
+        // Spark ignores case by default.
+        let spark = on(&[], "spark");
+        assert_eq!(count(&spark, &["SK"], "SELECT id, sk FROM up"), 1);
     }
 }

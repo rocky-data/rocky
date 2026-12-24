@@ -121,10 +121,11 @@ struct EmitResult {
     skipped: Vec<String>,
 }
 
-/// Written above a MERGE that says `UPDATE SET *`. `rocky run` refuses a
-/// target that lacks a model column before it runs that statement.
-const UPDATE_STAR_NOTE: &str = "-- UPDATE SET * skips a model column the target lacks. `rocky run` checks for that,\n\
-     -- this script does not. Add new columns to the target first.";
+/// Written above a MERGE that says `INSERT *`, with or without
+/// `UPDATE SET *`. `rocky run` refuses a target that lacks a model column
+/// before it runs that statement.
+const UPDATE_STAR_NOTE: &str = "-- INSERT * and UPDATE SET * can skip a model column the target lacks. `rocky run`\n\
+     -- checks for that, this script does not. Add new columns to the target first.";
 
 /// Whether a strategy emits a statement that assumes the target already exists
 /// (so the emitted SQL is the steady-state op, not a complete from-scratch build).
@@ -1458,6 +1459,18 @@ mod tests {
             )
             .unwrap();
         }
+        // Explicit `update_columns` still insert with `INSERT *`.
+        write_merge_all(&models, "listed", "SELECT 1 AS id, 2 AS v");
+        std::fs::write(
+            models.join("listed.toml"),
+            MERGE_ALL
+                .replace("catalog = \"\"", "catalog = \"c\"")
+                .replace(
+                    "unique_key = [\"id\"]",
+                    "unique_key = [\"id\"]\nupdate_columns = [\"v\"]",
+                ),
+        )
+        .unwrap();
         let cfg = dir.path().join("rocky.toml");
         std::fs::write(
             &cfg,
@@ -1477,6 +1490,9 @@ mod tests {
                 emitted[name]
             );
         }
+        let listed = &emitted["listed"];
+        assert!(listed.contains("INSERT *"), "{listed}");
+        assert!(listed.contains(UPDATE_STAR_NOTE), "{listed}");
     }
 
     /// `UNION BY NAME` adds the right branch's columns, which lineage does not
