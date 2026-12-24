@@ -18549,6 +18549,18 @@ mod tests {
                 assert!(infer(SharedNames::InEvery), "{sql}");
             }
         }
+        // One type, but a guess for one of the two (`n + 1` in a `WITH`): the
+        // cast is safe if the other is the one read.
+        let sql = "WITH g AS (SELECT n + 1 AS n FROM raw.required2) \
+                   SELECT CAST(o.n AS BIGINT) AS x \
+                   FROM raw.required AS \"O\" JOIN g AS o ON TRUE";
+        for (mode, nullable) in [
+            (SharedNames::FewestNulls, false),
+            (SharedNames::InEvery, true),
+        ] {
+            let inferred = infer_select_types_reading(sql, &lookup, &duckdb(), mode).unwrap();
+            assert_eq!(inferred.columns[0].nullable, nullable, "{mode:?}");
+        }
     }
 
     /// #3183: through a shared name, a bare read has no known type (the two
