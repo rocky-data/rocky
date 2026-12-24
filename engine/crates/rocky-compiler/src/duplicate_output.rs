@@ -26,12 +26,13 @@
 //!   fold an unquoted name to lower case and keep a quoted one as spelled.
 //!   With no known target, or on SQL Server, two unquoted names match
 //!   ignoring case, two quoted names match only when spelled the same, and a
-//!   quoted name never matches an unquoted one. A model that runs on several
-//!   warehouses is checked under each rule. "Ignoring case" folds ASCII
-//!   letters only; a non-ASCII letter compares exactly.
+//!   quoted name never matches an unquoted one. ClickHouse compares every name
+//!   as spelled, quoted or not. A model that runs on several warehouses is
+//!   checked under each rule. "Ignoring case" folds ASCII letters only; a
+//!   non-ASCII letter compares exactly.
 
 use rocky_sql::dialect::ParseDialect;
-use rocky_sql::with_names::same_name;
+use rocky_sql::with_names::{NameRule, NameRules, same_name};
 use std::collections::HashMap;
 
 use rocky_core::models::{Model, StrategyConfig};
@@ -86,6 +87,8 @@ enum NameFold {
     /// (`enable_case_sensitive_identifier = false`), so this rule can miss a
     /// Redshift repeat but never reports a false one.
     UnquotedLower,
+    /// Every name, quoted or not, compares as spelled: ClickHouse.
+    AsSpelled,
     /// No known rule: unquoted names compare ignoring case, quoted names by
     /// spelling, and a quoted name never matches an unquoted one.
     Conservative,
@@ -107,14 +110,25 @@ impl NameFold {
         }
     }
 
-    /// The rules to check a model under: one per target dialect, or the
-    /// conservative rule when no target dialect is known (ClickHouse and
-    /// other unruled adapters included).
+    /// The rules to check a model under: one per target dialect, plus
+    /// [`Self::AsSpelled`] for a ClickHouse target, or the conservative rule
+    /// when none of those applies (other unruled adapters included).
     fn for_target(target: &OperandTarget) -> Vec<Self> {
         let mut folds: Vec<Self> = Vec::new();
         match target {
-            OperandTarget::Targets { dialects, .. } => {
-                for fold in dialects.iter().copied().map(Self::for_dialect) {
+            OperandTarget::Targets { dialects, unruled } => {
+                // Unruled adapters other than ClickHouse add no rule of their
+                // own. Last, so a repeat another rule sees keeps its count.
+                let spelled = unruled.iter().any(|adapter| {
+                    crate::with_names::rules_of_unruled(adapter)
+                        == NameRules::only(NameRule::AsSpelled)
+                });
+                for fold in dialects
+                    .iter()
+                    .copied()
+                    .map(Self::for_dialect)
+                    .chain(spelled.then_some(Self::AsSpelled))
+                {
                     if !folds.contains(&fold) {
                         folds.push(fold);
                     }
@@ -145,6 +159,7 @@ impl NameFold {
             Self::UnquotedUpper => (false, value.to_ascii_uppercase()),
             Self::UnquotedLower if quoted => (false, value.clone()),
             Self::UnquotedLower => (false, value.to_ascii_lowercase()),
+            Self::AsSpelled => (false, value.clone()),
             Self::Conservative if quoted => (true, value.clone()),
             Self::Conservative => (false, value.to_ascii_lowercase()),
         }
@@ -356,11 +371,13 @@ fn repeated_output_names(
     let names: Vec<&Ident> = projection.iter().flat_map(provable_names).collect();
 
     // One entry per repeat, merged across the rules by the case-blind name so
-    // a repeat that several rules see is reported once.
+    // a repeat that several rules see is reported once. Two repeats one rule
+    // tells apart (`id, id, ID, ID` on ClickHouse) both stay.
     let mut repeated: Vec<(String, usize)> = Vec::new();
     for fold in folds {
+        let earlier = repeated.len();
         for (name, count) in repeated_under(&names, *fold) {
-            match repeated
+            match repeated[..earlier]
                 .iter_mut()
                 .find(|(seen, _)| seen.eq_ignore_ascii_case(&name))
             {
@@ -587,6 +604,43 @@ mod tests {
             );
         }
         assert_eq!(snowflake.key(&Ident::new("id")), (false, "ID".to_string()));
+    }
+
+    /// ClickHouse keeps names that differ only by case apart, quoted or not
+    /// (#3264).
+    #[test]
+    fn clickhouse_compares_names_as_spelled() {
+        let on = |dialects: &[OperandDialect], unruled: &str, sql: &str| {
+            let target = OperandTarget::Targets {
+                dialects: dialects.to_vec(),
+                unruled: vec![unruled.to_string()],
+            };
+            repeated_output_names(
+                sql,
+                &NameFold::for_target(&target),
+                ParseDialect::UNTARGETED,
+            )
+        };
+        let id = |count| ("id".to_string(), count);
+        assert!(on(&[], "clickhouse", "SELECT id, sk AS ID FROM up").is_empty());
+        assert!(on(&[], "ClickHouse", r#"SELECT "id", "ID" FROM up"#).is_empty());
+        assert_eq!(on(&[], "clickhouse", "SELECT id, id FROM up"), [id(2)]);
+        assert_eq!(on(&[], "clickhouse", r#"SELECT "id", id FROM up"#), [id(2)]);
+        assert_eq!(
+            on(&[], "clickhouse", "SELECT id, ID, id, ID FROM up"),
+            [id(2), ("ID".to_string(), 2)]
+        );
+        // The model also runs on a warehouse that ignores case.
+        let duckdb = [OperandDialect::DuckDb];
+        assert_eq!(on(&duckdb, "clickhouse", "SELECT id, ID FROM up"), [id(2)]);
+        // Snowflake keeps `"id"` and `id` apart; ClickHouse does not.
+        let snowflake = [OperandDialect::Snowflake];
+        assert_eq!(
+            on(&snowflake, "clickhouse", r#"SELECT "id", id FROM up"#),
+            [id(2)]
+        );
+        // A warehouse Rocky does not know keeps the conservative rule.
+        assert_eq!(on(&[], "custom", "SELECT id, ID FROM up"), [id(2)]);
     }
 
     #[test]
