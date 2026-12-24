@@ -865,6 +865,7 @@ fn walk_query<'a>(
             let env = InferEnv {
                 lookup: &relation,
                 target: &ctx.target,
+                real_rename: None,
             };
             let mut columns = infer_query_types(&cte.query, env)
                 .unwrap_or_default()
@@ -966,6 +967,7 @@ fn walk_select<'a>(
     let env = InferEnv {
         lookup: &relation,
         target: &ctx.target,
+        real_rename: None,
     };
     let (_, scope) = select_type_scope(select, env);
 
