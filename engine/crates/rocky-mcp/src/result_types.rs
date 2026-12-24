@@ -831,6 +831,19 @@ pub struct AiContractResult {
     /// untyped without one. Empty when every leaf source was described.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_sources: Vec<String>,
+    /// The drafted data checks, as `[[tests]]` blocks to pass to
+    /// `draft_check`. They come from the same profile as the contract.
+    /// Absent when the profile supports no check; `check_notes` says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_toml: Option<String>,
+    /// What to know when you review the checks, one message each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_notes: Vec<String>,
+    /// What to know about the contract, one message each: a file in the
+    /// project's `contracts/` directory wins over the one beside the model, or
+    /// the draft belongs to one version of a versioned model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_notes: Vec<String>,
 }
 
 /// One generated test assertion in an `ai_test` result.

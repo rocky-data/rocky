@@ -4419,7 +4419,8 @@ pub struct AiContractOutput {
     pub attempts: usize,
     /// The drafted contract serialized as `.contract.toml`.
     pub contract_toml: String,
-    /// Path the contract was written to, when `--save` was passed.
+    /// Path the contract was written to, beside the model file, when `--save`
+    /// was passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_path: Option<String>,
     /// The observed per-column profile that grounded the draft.
@@ -4461,6 +4462,28 @@ pub struct AiContractOutput {
     /// Empty when every leaf source was described.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_sources: Vec<String>,
+    /// The drafted data checks, as `[[tests]]` blocks for the model's sidecar.
+    ///
+    /// They come from the same profile as the contract, so the two cannot
+    /// disagree. Left out when the profile supports no check; `check_notes`
+    /// then says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_toml: Option<String>,
+    /// Path of the sidecar the checks were added to, when `--save` was passed.
+    ///
+    /// Left out when there was no check to add, or the model has no sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_checks_path: Option<String>,
+    /// What to know when you review the checks, one message each: no unique
+    /// key was found, a check already exists, or a check could not be drafted
+    /// or saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_notes: Vec<String>,
+    /// What to know about the contract, one message each: a file in the
+    /// project's `contracts/` directory wins over the one beside the model, or
+    /// the draft belongs to one version of a versioned model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_notes: Vec<String>,
 }
 
 /// Observed profile of one column, as reported by `rocky ai-contract`.
@@ -4474,8 +4497,9 @@ pub struct AiContractColumnProfile {
     pub nulls: u64,
     pub null_rate: f64,
     pub distinct: u64,
-    /// Observed low-cardinality domain. Empty above the cardinality cap. This
-    /// is reported as evidence; it is not encoded into the contract file.
+    /// Observed low-cardinality domain. Empty above the cardinality cap. It is
+    /// not encoded into the contract file. A drafted `accepted_values` check
+    /// may hold it.
     pub observed_values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<String>,
