@@ -777,6 +777,24 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
     readers.push("WITH i AS (SELECT * FROM up) SELECT s.* FROM (SELECT * FROM i) d".into());
     // A column list replaced the names.
     readers.push(
+        "WITH i(a, b, c) AS (SELECT q.* FROM (SELECT * FROM (SELECT * FROM up) p) q \
+         JOIN (SELECT 1 AS k) o ON true) SELECT * FROM i"
+            .into(),
+    );
+    readers.push(
+        "WITH w AS (SELECT * FROM up), i(a, b, c) AS (SELECT * FROM (SELECT * FROM w) q \
+         JOIN t ON true) SELECT * FROM i"
+            .into(),
+    );
+    readers.push(
+        "WITH i(id, ts, s) AS (SELECT COLUMNS(*) FROM t) SELECT * FROM i AS k(a, b, c)".into(),
+    );
+    readers.push(
+        "WITH i AS (SELECT * FROM up), y AS (SELECT * FROM (SELECT * FROM i) q JOIN t ON true) \
+         SELECT * FROM y AS k(a, b, c)"
+            .into(),
+    );
+    readers.push(
         "SELECT * FROM (SELECT * FROM (SELECT * FROM up AS k(a, b, c) JOIN t ON k.a = t.id) x) d"
             .into(),
     );

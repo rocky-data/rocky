@@ -1183,23 +1183,36 @@ impl CteBody {
     /// What `query`, whose lineage is `result`, produces, with the column
     /// list `list` applied.
     fn of_query(query: &Query, result: &LineageResult, list: &[TableAliasColumnDef]) -> CteBody {
-        let build = |result: &LineageResult, narrow: bool| {
+        let build = |result: &LineageResult| {
             let mut body = CteBody::from_result(result);
             body.settle_star(query, result);
             body.slots = positions(&query.body, result)
                 .or_else(|| star_positions(&query.body, result, &body));
-            if narrow && body.columns.is_empty() && body.star_sources.is_empty() {
-                return body;
-            }
-            body.renamed(list).unwrap_or(body)
+            body
         };
-        let mut body = build(result, false);
-        if !list.is_empty() || result.source_tables.iter().any(|t| t.narrowed.is_some()) {
+        let mut body = build(result);
+        if result.source_tables.iter().any(|t| t.narrowed.is_some()) {
             let mut narrowed = result.clone();
             narrow_relations(&mut narrowed.source_tables);
-            body.narrowed = Some(Arc::new(build(&narrowed, true)));
+            body.narrowed = Some(Arc::new(build(&narrowed)));
         }
+        let narrowed = body.narrowed_under(list);
+        body = body.renamed(list).unwrap_or(body);
+        body.narrowed = narrowed.map(Arc::new);
         body
+    }
+
+    /// [`Self::narrowed`] with the column list `list` applied, or `None` when
+    /// that is this body with the list applied. A list over a body with no
+    /// known column gives no name.
+    fn narrowed_under(&self, list: &[TableAliasColumnDef]) -> Option<CteBody> {
+        let own = self.narrowed();
+        let known = !own.columns.is_empty() || !own.star_sources.is_empty();
+        if self.narrowed.is_none() && (known || list.is_empty()) {
+            return None;
+        }
+        let renamed = own.renamed(list).filter(|_| known);
+        Some(renamed.unwrap_or_else(|| own.clone()))
     }
 
     /// See [`Self::narrowed`].
@@ -1216,7 +1229,7 @@ impl CteBody {
     /// Over a plain `*` of one table, the list is carried to the consumer
     /// that knows that table's columns (#3197). Where the positions are not
     /// known (see [`positions`]), or the list is longer than the output, the
-    /// listed names are added and no name is dropped.
+    /// listed names are added and no name of [`Self::narrowed`] is dropped.
     ///
     /// A body with no known column gets the listed names, which the query
     /// returns whatever it reads (#3208). The names may be only a part of the
@@ -1244,24 +1257,31 @@ impl CteBody {
         {
             return Some(self.renamed_by_position(slots, &listed));
         }
-        let mut body = CteBody {
-            slots: None,
-            ..self.clone()
-        };
         if self.in_order
             && self.columns.is_empty()
             && self.star_sources.len() == 1
             && !self.star_modifiers.unmodelled
             && !self.list_unplaced
         {
-            body.star_list = listed;
-            body.star_list
-                .extend(self.star_list.iter().skip(list.len()).cloned());
-            return Some(body);
+            let mut star_list = listed;
+            star_list.extend(self.star_list.iter().skip(list.len()).cloned());
+            return Some(CteBody {
+                slots: None,
+                star_list,
+                ..self.clone()
+            });
         }
-        body.list_unplaced = true;
-        body.over_lists |= !unknown;
-        let add = !self.columns.is_empty() || self.star_sources.is_empty();
+        // The list may have replaced a name that is kept here, so no name is
+        // kept that only a derived table or an earlier list gave (#3208).
+        let kept = self.narrowed();
+        let mut body = CteBody {
+            slots: None,
+            list_unplaced: true,
+            over_lists: !kept.columns.is_empty() || !kept.star_sources.is_empty(),
+            hides_table: self.hides_table,
+            ..kept.clone()
+        };
+        let add = !kept.columns.is_empty() || kept.star_sources.is_empty();
         for name in &listed {
             if add && !body.has_column(name) {
                 body.columns.push((name.clone(), Vec::new()));
@@ -2498,7 +2518,7 @@ fn derived_read(
             .map(|body| if narrow { body.narrowed() } else { body });
         // One name per output, not one per source column of it.
         let derived_columns: Option<Vec<String>> = body
-            .filter(|body| !(narrow && has_star) && !body.columns.is_empty())
+            .filter(|body| !(body.columns.is_empty() || narrow && has_star))
             .map(|body| body.columns.iter().map(|(name, _)| name.clone()).collect());
         // The tables an unresolved inner `SELECT *` reads, so a
         // model/source-graph-aware consumer can resolve the star
@@ -2575,17 +2595,10 @@ fn extract_table_factor(
             let read = |body: Option<Arc<CteBody>>| {
                 table_read(&name, alias.as_ref(), binding, some_cte, body)
             };
-            let narrowed = body.as_ref().and_then(|body| {
-                let own = body.narrowed();
-                let known = !own.columns.is_empty() || !own.star_sources.is_empty();
-                if body.narrowed.is_none() && (known || columns.is_empty()) {
-                    return None;
-                }
-                let renamed = own.renamed(columns).filter(|_| known);
-                Some(Box::new(read(Some(Arc::new(
-                    renamed.unwrap_or_else(|| own.clone()),
-                )))))
-            });
+            let narrowed = body
+                .as_ref()
+                .and_then(|body| body.narrowed_under(columns))
+                .map(|body| Box::new(read(Some(Arc::new(body)))));
             let body = body.map(|body| body.renamed(columns).map_or(body, Arc::new));
             tables.push(TableReference {
                 narrowed,
