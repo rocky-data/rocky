@@ -178,7 +178,7 @@ rocky ai-explain fct_revenue
 }
 ```
 
-`rocky ai-explain --all --save` explains every model without intent and sets `saved: true` on each entry. `--models <PATH>` selects another directory.
+`rocky ai-explain --all --save` explains every model without intent and sets `saved: true` on each entry. `--models <PATH>` selects another directory. A model whose settings are in `---toml` frontmatter is explained but not saved: a new sidecar would replace those settings. Its entry has `saved: false`, and Rocky prints a warning.
 
 ### Related Commands
 
@@ -250,7 +250,7 @@ With `--save`, each assertion is written as a `.sql` file under `tests/`. `rocky
 
 ## `rocky ai-contract`
 
-Draft a data contract from a model's observed data. Rocky profiles the target table, sends the shape to Anthropic, and prints the draft. It works on any configured warehouse. The profile reads the whole table, once per column, which costs money on a metered warehouse such as Snowflake, BigQuery or Databricks.
+Draft a data contract and matching data checks from a model's observed data. Rocky profiles the target table once, sends the shape to Anthropic, and prints both drafts. The checks are `[[tests]]` blocks, drafted from the same profile by [fixed rules](/guides/ai-features/#7-draft-a-data-contract-and-its-checks) with no second request. It works on any configured warehouse. An ephemeral model is refused, because it has no table. The profile reads the whole table, once per column, which costs money on a metered warehouse such as Snowflake, BigQuery or Databricks.
 
 ```bash
 rocky ai-contract <model> [flags]
@@ -266,21 +266,22 @@ rocky ai-contract <model> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--save` | `bool` | `false` | Write the draft to `<model>.contract.toml` in the models directory instead of printing it. |
+| `--save` | `bool` | `false` | Write the contract to `<model file>.contract.toml` beside the model file, and add the checks to the model's sidecar. A model with no sidecar gets only the contract. If either file cannot be written, or the sidecar cannot take the checks, nothing is saved: Rocky prints both drafts and exits non-zero. Refused for the bare name of a versioned model. |
 | `--with-data` | `bool` | `false` | Also send observed cell **values** (min/max and samples of low-cardinality columns). Without it, only the schema and the row, null and distinct counts leave the machine. |
-| `--models <PATH>` | `string` | `models` | Models directory, and the destination for `--save`. |
+| `--models <PATH>` | `string` | `models` | Models directory. |
 
 ### Examples
 
 ```bash
-rocky ai-contract fct_orders           # print the draft
-rocky ai-contract fct_orders --save    # write models/fct_orders.contract.toml
+rocky ai-contract fct_orders           # print both drafts
+rocky ai-contract fct_orders --save    # write the contract, add the checks to models/fct_orders.toml
 ```
 
 ### Related Commands
 
 - [`rocky profile`](/reference/cli/#rocky-profile) -- the per-column profile the draft starts from
 - [`rocky compile`](/reference/commands/modeling/#rocky-compile) -- check the model against the saved contract
+- `rocky test --declarative` -- run the saved checks against the built table
 
 ---
 

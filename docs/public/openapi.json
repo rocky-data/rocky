@@ -448,7 +448,7 @@
             "type": "integer"
           },
           "observed_values": {
-            "description": "Observed low-cardinality domain. Empty above the cardinality cap. This is reported as evidence; it is not encoded into the contract file.",
+            "description": "Observed low-cardinality domain. Empty above the cardinality cap. It is not encoded into the contract file. A drafted `accepted_values` check may hold it.",
             "items": {
               "type": "string"
             },
@@ -484,8 +484,29 @@
             "minimum": 0.0,
             "type": "integer"
           },
+          "check_notes": {
+            "description": "What to know when you review the checks, one message each: no unique key was found, a check already exists, or a check could not be drafted or saved.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checks_toml": {
+            "description": "The drafted data checks, as `[[tests]]` blocks for the model's sidecar.\n\nThey come from the same profile as the contract, so the two cannot disagree. Left out when the profile supports no check; `check_notes` then says why.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "command": {
             "type": "string"
+          },
+          "contract_notes": {
+            "description": "What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "contract_toml": {
             "description": "The drafted contract serialized as `.contract.toml`.",
@@ -502,8 +523,15 @@
             },
             "type": "array"
           },
+          "saved_checks_path": {
+            "description": "Path of the sidecar the checks were added to, when `--save` was passed.\n\nLeft out when there was no check to add, or the model has no sidecar.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "saved_path": {
-            "description": "Path the contract was written to, when `--save` was passed.",
+            "description": "Path the contract was written to, beside the model file, when `--save` was passed.",
             "type": [
               "string",
               "null"
@@ -12069,7 +12097,7 @@
                 "type": "null"
               }
             ],
-            "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token, unlike `principal`. Absent when the server has no token file, and for a scheduled run."
+            "description": "The person whose named token submitted the job (`rocky serve --token-file`). The server checked the token. Absent when the server has no token file, and for a scheduled run."
           },
           "cancelled_by": {
             "anyOf": [
@@ -12096,6 +12124,10 @@
               "null"
             ]
           },
+          "from_scheduler": {
+            "description": "`true` when the server's own scheduler started the job: a scheduled run or a webhook. Absent for a job submitted over HTTP, and for a job an older `rocky` recorded.",
+            "type": "boolean"
+          },
           "job_id": {
             "description": "Opaque job identifier (as returned by `POST /api/v1/jobs/{kind}`).",
             "type": "string"
@@ -12107,13 +12139,6 @@
               }
             ],
             "description": "Which operation the job wraps."
-          },
-          "principal": {
-            "description": "The advisory, spoofable `X-Rocky-Principal` recorded for audit, or `null`. Never an authorization input under the single-shared-secret auth ceiling.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "result": {
             "description": "The canonical output of the underlying `rocky <kind>` command, embedded verbatim once the job is terminal (`null` while queued/running). Its shape is the `run` / `plan` / `apply` schema selected by [`kind`](Self::kind)."
@@ -30594,7 +30619,7 @@
             }
           },
           {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "description": "HMAC-SHA256 (hex) of the raw body, keyed on `ROCKY_WEBHOOK_SECRET`. Required when the server has that secret.",
             "in": "header",
             "name": "X-Rocky-Signature",
             "required": false,
@@ -30603,7 +30628,7 @@
             }
           },
           {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
+            "description": "The sender's delivery id. A repeat of the same id within 24 hours queues nothing. Without it, the body hash is the id while the demand is pending.",
             "in": "header",
             "name": "X-Rocky-Delivery",
             "required": false,
@@ -30699,17 +30724,6 @@
       "post": {
         "description": "Submit a mutating `apply` job. Takes the single-mutating-job permit; a second run/apply while one is held returns 409. `plan_id` must be 64 lowercase hex characters (400 `invalid_plan_id`). The server reads the plan before it takes the permit. An archive plan is refused (409 `archive_apply_terminal_only`): it deletes rows and vacuums with no retention window, so it is applied in a terminal. A promote plan is refused unless the config sets `[branch.approval] required = true` (409 `branch_approval_not_required`) and the plan was built behind that gate (409 `promote_plan_not_approved`).",
         "operationId": "submitApplyJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30771,17 +30785,6 @@
       "post": {
         "description": "Approve a plan: runs `rocky review <plan_id> --approve` as a job. Takes the single-mutating-job permit (409 while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `plan_id` must be 64 lowercase hex characters (400 `invalid_plan_id`). Only a person's named token may approve: 403 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` for an `agent` token. The marker records approver source `http_api` and the server's git identity; with no git identity the job fails with `approver_identity_unresolved`.",
         "operationId": "submitApproveJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30853,17 +30856,6 @@
       "post": {
         "description": "Submit a non-mutating `ci` job: `rocky ci`, compile plus test with no warehouse credentials. Does not take the mutating permit. The body is ignored.",
         "operationId": "submitCiJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30915,17 +30907,6 @@
       "post": {
         "description": "Submit a `compact` job: `rocky compact <table>` or `rocky compact --catalog <name>`. Writes a compaction plan and runs no statement. It writes only the plan file and takes no lock; a `catalog` on a replication pipeline asks the source adapter to discover tables. The result is the `compact` output: `plan_id` (absent when the plan could not be saved), the statements, and for a catalog the `tables` and `totals`. Applying the plan is a separate `apply` job with that `plan_id`, which runs `OPTIMIZE` and `VACUUM` on Databricks. Give exactly one of `table` (`catalog.schema.table`, each part letters, digits or `_`) or `catalog` (one such name); both are validated before the job starts. The command's `--dry-run` is not offered: it still writes an applicable plan.",
         "operationId": "submitCompactJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -30977,17 +30958,6 @@
       "post": {
         "description": "Submit a `diff` job: `rocky ci-diff`, the structural model diff between a git ref and `HEAD`, with the column lineage it moves. The result is the `ci-diff` output. It is read-only: the job writes nothing itself, except its job record, which the server keeps in its state store (by default `models/.rocky-state.redb`, inside the project). It reads `data/seed.sql` from `HEAD`, never from the working tree; a seed committed there runs as it does for `rocky ci-diff`, so a seed with `COPY ... TO` or `ATTACH` still writes where it says. Its git commands set `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`, so in a partial clone a missing object fails the job with a message that names the partial clone, and nothing is fetched. It takes no mutation permit, so it never blocks a run. At most one diff runs at a time: a second submission answers `409 mutation_in_progress` with the running job's id. Body fields, both optional: `base` (a git ref, default `main`, validated before the job starts) and `semantic` (also run the breaking-change classifier). Any other field is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
         "operationId": "submitDiffJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31049,17 +31019,6 @@
       "post": {
         "description": "Submit a mutating `freeze` job: `rocky policy freeze`, the kill switch. Records a freeze decision in the policy ledger. Takes the mutating permit: a freeze opens the local state store, which a run holds, so it is refused (409 `mutation_in_progress`) while a run, apply or approve is in progress. Retry once it finishes, or cancel that job. The optional `principal` (`agent` or `human`; both when absent), `scope` (a selector; every model when absent) and `reason` fields are validated before the job starts.",
         "operationId": "submitFreezeJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31121,17 +31080,6 @@
       "post": {
         "description": "Submit a `lineage_diff` job: `rocky lineage-diff`, the same model diff as `diff` with each changed column's downstream consumers on `HEAD` and, for a removed column, `consumer_impact` (what happened to each model that read it). The result is the `lineage-diff` output, which names both refs (`base_ref`, `head_ref`) and the merge-base commit (`base_commit`). It runs under the rules of `diff`: read-only, `data/seed.sql` read from `HEAD`, the same git environment, no mutation permit. It shares the diff's single-flight slot: while a `diff` or a `lineage_diff` runs, a second submission of either answers `409 mutation_in_progress` with the running job's id. Body field, optional: `base` (a git ref, default `main`, validated before the job starts). Any other field, `semantic` included, is `400 bad_request`. It diffs the `HEAD` commit: uncommitted edits are not compared.",
         "operationId": "submitLineageDiffJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31193,17 +31141,6 @@
       "post": {
         "description": "Submit a non-mutating `plan` job. Does not take the mutating permit, so it is never blocked by a running run/apply.",
         "operationId": "submitPlanJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31255,17 +31192,6 @@
       "post": {
         "description": "Submit a mutating `preview` job: `rocky preview create`. Registers a branch in the state store (the job fails if the name is taken) and copies the unchanged models from their production schema into the warehouse schema `branch__<name>`, using the warehouse credentials in `rocky.toml`. It reads production tables and writes only the branch schema; it does not re-run the changed models (`run_status` is `planned`). Takes the mutating permit (409 `mutation_in_progress` while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). The optional `name` (1 to 64 letters, digits or underscores; derived from the git branch when absent) and `base` (a git ref, default `main`) are validated before the job starts.",
         "operationId": "submitPreviewJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31327,17 +31253,6 @@
       "post": {
         "description": "Submit a mutating `product_approve` job: `rocky product approve <name> --expect-digest <digest>`. Approves the product's working spec, but only if its digest is exactly `expect_spec_digest` (required; 400 without it). If the spec on disk has changed, the job fails with `approval-digest-mismatch` and writes nothing. Only a person's named token may approve: 403 `approval_needs_named_token` without one, 403 `agent_token_cannot_approve` for an `agent` token. When it matches, it writes an immutable snapshot file and records the approval, the loop state and a journal row in one state-store transaction. The record names the server's git identity with the channel, `<email> (http_api)`; with no usable git identity the job fails with `approver_identity_unresolved` and writes nothing. It refuses a new spec revision while fulfillment work is in flight. Takes the mutating permit (409 `mutation_in_progress` while a run, apply, approve, freeze, unfreeze, preview or product approval holds it). `name` is required: a bare product name (an ASCII letter or `_`, then letters, digits or `_`), validated before the job starts.",
         "operationId": "submitProductApproveJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31409,17 +31324,6 @@
       "post": {
         "description": "Submit a `promote` job: `rocky plan promote <name>`. Runs the branch's approval and breaking-change gates and writes a promote plan; the result lists each production table the plan would replace. It replaces nothing and takes no permit. Applying the plan is a separate `apply` job with the returned `plan_id`. Refused with 409 `branch_approval_not_required` unless the config sets `[branch.approval] required = true`. `name` (the branch; 1 to 64 letters, digits, `_`, `.` or `-`) is required; `base` (a git ref, default `main`) and `pipeline` are optional. All are validated before the job starts.",
         "operationId": "submitPromoteJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31481,17 +31385,6 @@
       "post": {
         "description": "Submit a mutating `run` job. Takes the single-mutating-job permit; a second run/apply while one is held returns 409.",
         "operationId": "submitRunJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31553,17 +31446,6 @@
       "post": {
         "description": "Submit a non-mutating `test` job: `rocky test` in local DuckDB. Does not take the mutating permit. The optional `model` field limits the run to one model.",
         "operationId": "submitTestJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -31615,17 +31497,6 @@
       "post": {
         "description": "Submit a mutating `unfreeze` job: `rocky policy unfreeze`. Lifts a freeze; `principal` and `scope` must match the freeze being lifted. A freeze marker with an unreadable body is lifted only with no `principal` and `scope` `any`. Takes the mutating permit.",
         "operationId": "submitUnfreezeJob",
-        "parameters": [
-          {
-            "description": "Advisory principal recorded for audit only. Spoofable under shared-secret auth; never an authorization input.",
-            "in": "header",
-            "name": "X-Rocky-Principal",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {

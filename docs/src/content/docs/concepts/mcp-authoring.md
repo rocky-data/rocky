@@ -54,7 +54,7 @@ Generators never write to disk and never apply. They read only the aggregate dat
 
 | Tool | What it drafts |
 |---|---|
-| `ai_contract` | A `.contract.toml` from the aggregate per-column profile of the target table. |
+| `ai_contract` | A `.contract.toml`, and matching `[[tests]]` checks for `draft_check`, from the aggregate per-column profile of the target table. |
 | `ai_test` | SQL assertions (not-null, grain uniqueness, ranges, referential integrity). |
 | `explain_model` | An intent description from the model's SQL and schema. |
 | `suggest_freshness_block` | A `[freshness]` block for a model with temporal columns. |
@@ -69,6 +69,8 @@ Each tool writes into `models/`, compiles in the same call and is checked agains
 | `draft_contract` | `models/<model>.contract.toml`, validated against the inferred schema. A column the model does not produce returns `W010`. |
 | `draft_check` | `[[tests]]` blocks merged into the sidecar. It infers the SQL dialect when every pipeline shares one. Otherwise pass `pipeline`, here and on `test` (as with `rocky test --declarative --pipeline`). |
 | `draft_metadata` | A freshness or classification patch merged into the sidecar. `freshness` replaces `[freshness]`. `classifications` merges per-column tags into `[classification]`. The policy check judges the sidecar **as patched**. |
+
+`draft_model`, `draft_check` and `draft_metadata` refuse a model whose settings are in `---toml` frontmatter. A new sidecar would replace those settings. Edit the SQL file, or move the frontmatter into `<model>.toml` first.
 
 Sidecar merges drop comments on re-serialize. An unparseable sidecar is never overwritten.
 

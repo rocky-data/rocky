@@ -1311,7 +1311,15 @@ fn compute_review_findings(
         Some(compile) => super::ci_diff::project_ir_from_compile(compile),
         None => crate::commands::branch::empty_project_ir(),
     };
-    let mut findings = breaking_change::diff_project_ir(&base_ir, &head_ir);
+    let no_keys = Default::default();
+    let mut findings = breaking_change::diff_project_ir_with_keys(
+        &base_ir,
+        &base_compile.surrogate_keys,
+        &head_ir,
+        head_compile
+            .as_ref()
+            .map_or(&no_keys, |c| &c.surrogate_keys),
+    );
     if let Some(names) = executed_models {
         // Findings are keyed by target name. Map each executed model to its
         // target on BOTH sides, so a removed or retargeted model still shows.
@@ -5845,7 +5853,7 @@ mod tests {
                 &Default::default(),
                 &ledger,
                 &[],
-                crate::commands::apply::GateSubjects::ReplicationTargets,
+                crate::commands::apply::GateSubjects::ReplicationTargets(&Default::default()),
                 &mut Vec::new(),
             );
             let rows = ledger.list_policy_decisions().unwrap();

@@ -1226,10 +1226,13 @@ mod tests {
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
                 shared_name_columns: Default::default(),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["upstream".into()],
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -1241,10 +1244,13 @@ mod tests {
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
                 shared_name_columns: Default::default(),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["upstream".into()],
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         let graph = SemanticGraph::new(models, Vec::new());
@@ -1496,6 +1502,7 @@ mod tests {
             status: &str,
         ) -> ModelExecution {
             ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: name.to_string(),

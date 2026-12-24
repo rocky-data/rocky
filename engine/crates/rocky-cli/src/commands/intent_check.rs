@@ -19,10 +19,18 @@
 //! # One input snapshot (RV2-D2)
 //!
 //! Both sides of a model build inside one transaction, so they read one
-//! snapshot of the upstream tables. Both sides run the model SQL verbatim,
-//! so they read the same MATERIALIZED upstream tables, even when an upstream
-//! model also changed. Such upstream models are listed in `upstream_changed`.
-//! Per-model matches therefore do not compose into an end-to-end match.
+//! snapshot of the upstream tables. Both sides run the model SQL with its
+//! table references unchanged, so they read the same MATERIALIZED upstream
+//! tables, even when an upstream model also changed. Such upstream models are
+//! listed in `upstream_changed`. Per-model matches therefore do not compose
+//! into an end-to-end match.
+//!
+//! # Surrogate keys
+//!
+//! `rocky run` adds each `[[surrogate_key]]` column to the model's SELECT, so
+//! both sides are compared with their own key columns added. A change to the
+//! inputs of a key is then a changed model, though its SQL did not change. A
+//! key that cannot be read or added makes the model `unverified`.
 //!
 //! # Nondeterminism
 //!
@@ -44,7 +52,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use rocky_compiler::compile::CompileResult;
-use rocky_core::traits::WarehouseAdapter;
+use rocky_core::models::SurrogateKeySpec;
+use rocky_core::traits::{SqlDialect, WarehouseAdapter};
 use rocky_ir::{MaterializationStrategy, ModelIr, ModelIrVariant};
 
 use crate::output::{
@@ -64,14 +73,59 @@ const SUPPORTED_ADAPTER: &str = "duckdb";
 /// One side (base or head) of a changed model.
 #[derive(Debug, Clone)]
 pub(crate) struct ModelSide {
-    /// The compiled model SQL, run verbatim.
+    /// The compiled model SQL, read by the static scans.
     pub sql: String,
+    /// The SQL the check builds: `sql` with the model's `[[surrogate_key]]`
+    /// columns added. `Err` says why they could not be.
+    pub build_sql: std::result::Result<String, String>,
     /// `Some(name)` when the check does not support the model's
     /// materialization; `None` when it does.
     pub unsupported_strategy: Option<&'static str>,
     /// The materialization and target, compared across sides so a `match`
     /// can say when something outside the SELECT also changed.
     pub shape: String,
+}
+
+/// The `[[surrogate_key]]` specs of each model that declares one, by model
+/// name. `Err` when a model's keys cannot be read.
+pub(crate) type SurrogateKeys = HashMap<String, std::result::Result<Vec<SurrogateKeySpec>, String>>;
+
+/// Read every model's keys from its own file, so a bad key on one model does
+/// not hide the others. The files must still exist.
+pub(crate) fn read_surrogate_keys(compiled: &CompileResult) -> SurrogateKeys {
+    compiled
+        .project
+        .models
+        .iter()
+        .filter_map(|m| {
+            let keys = match rocky_core::models::surrogate_keys_for_model_file(&m.file_path) {
+                Ok(Some((_, specs))) => Ok(specs),
+                Ok(None) => return None,
+                Err(e) => Err(e.to_string()),
+            };
+            Some((m.config.name.clone(), keys))
+        })
+        .collect()
+}
+
+/// Add the model's key columns to `ir.sql`, as `rocky run` does.
+///
+/// An ephemeral model is inlined without its key.
+pub(crate) fn add_surrogate_keys(
+    ir: &mut ModelIr,
+    keys: &SurrogateKeys,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<(), String> {
+    if matches!(ir.materialization, MaterializationStrategy::Ephemeral) {
+        return Ok(());
+    }
+    match keys.get(ir.name.as_ref()) {
+        None => Ok(()),
+        Some(Err(e)) => Err(e.clone()),
+        Some(Ok(specs)) => {
+            rocky_core::models::apply_surrogate_keys(ir, specs, dialect).map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// A changed model, with both sides as found.
@@ -97,6 +151,32 @@ pub(crate) async fn run_intent_check(
     adapter: &dyn WarehouseAdapter,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Result<IntentCheckOutput> {
+    // Git runs in the process working directory.
+    run_intent_check_in(
+        None,
+        intent,
+        base_ref,
+        models_dir,
+        model_filter,
+        adapter_type,
+        adapter,
+        target_dialects,
+    )
+    .await
+}
+
+/// [`run_intent_check`], with git optionally rooted at `repo_dir`.
+#[allow(clippy::too_many_arguments)]
+async fn run_intent_check_in(
+    repo_dir: Option<&Path>,
+    intent: PlanIntent,
+    base_ref: &str,
+    models_dir: &Path,
+    model_filter: Option<&str>,
+    adapter_type: &str,
+    adapter: &dyn WarehouseAdapter,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> Result<IntentCheckOutput> {
     use rocky_compiler::compile::{self, CompilerConfig};
 
     super::ci_diff::validate_base_ref(base_ref)?;
@@ -112,16 +192,25 @@ pub(crate) async fn run_intent_check(
         "--intent needs at least one compiled model in '{}'",
         models_dir.display()
     );
-    let base = super::ci_diff::extract_base_compile_in(
+    let base = super::ci_diff::extract_base_compile_reading(
         base_ref,
         models_dir,
-        HashMap::new(),
-        None,
-        None,
+        repo_dir,
         target_dialects,
+        read_surrogate_keys,
     );
+    let dialect = adapter.dialect();
     let (candidates, base_error) = match &base {
-        Ok(base) => (changed_models(base, &head, model_filter), None),
+        Ok((base, base_keys)) => {
+            let head_keys = read_surrogate_keys(&head);
+            let candidates = changed_models(
+                (base, base_keys),
+                (&head, &head_keys),
+                dialect,
+                model_filter,
+            );
+            (candidates, None)
+        }
         Err(reason) => (all_head_models(&head, model_filter), Some(reason.clone())),
     };
     Ok(check_candidates(
@@ -206,7 +295,8 @@ fn all_head_models(head: &CompileResult, model_filter: Option<&str>) -> Vec<Cand
         .map(|m| Candidate {
             name: m.config.name.clone(),
             base: None,
-            head: Some(model_side(&m.to_model_ir(), &m.sql)),
+            // Nothing is built without a base, so no key is added.
+            head: Some(model_side(&m.to_model_ir(), &m.sql, Ok(m.sql.clone()))),
             upstream_changed: Vec::new(),
         })
         .collect()
@@ -215,12 +305,27 @@ fn all_head_models(head: &CompileResult, model_filter: Option<&str>) -> Vec<Cand
 /// The models the typed-IR diff reports as changed between `base` and
 /// `head`, matched by model name, narrowed to `model_filter` when set.
 pub(crate) fn changed_models(
-    base: &CompileResult,
-    head: &CompileResult,
+    (base, base_keys): (&CompileResult, &SurrogateKeys),
+    (head, head_keys): (&CompileResult, &SurrogateKeys),
+    dialect: &dyn SqlDialect,
     model_filter: Option<&str>,
 ) -> Vec<Candidate> {
-    let base_ir = super::ci_diff::project_ir_from_compile(base);
-    let head_ir = super::ci_diff::project_ir_from_compile(head);
+    let mut base_ir = super::ci_diff::project_ir_from_compile(base);
+    let mut head_ir = super::ci_diff::project_ir_from_compile(head);
+    // The diff reads the SQL with the key columns added, so a change to the
+    // inputs of a key is a change to the model.
+    let mut key_errors: [HashMap<String, String>; 2] = Default::default();
+    for ((ir, keys), errors) in [(&mut base_ir, base_keys), (&mut head_ir, head_keys)]
+        .into_iter()
+        .zip(key_errors.iter_mut())
+    {
+        for model in &mut ir.models {
+            if let Err(e) = add_surrogate_keys(model, keys, dialect) {
+                errors.insert(model.name.to_string(), e);
+            }
+        }
+    }
+    let [base_errors, head_errors] = key_errors;
     let findings = rocky_core::breaking_change::diff_project_ir(&base_ir, &head_ir);
 
     // Findings key on `target.full_name()`. Map each target back to the
@@ -234,7 +339,13 @@ pub(crate) fn changed_models(
     };
     let base_names = names_by_target(&base_ir.models);
     let head_names = names_by_target(&head_ir.models);
-    let mut changed: BTreeSet<String> = BTreeSet::new();
+    // A key that could not be added leaves the diff blind to it, so the
+    // model is reported.
+    let mut changed: BTreeSet<String> = base_errors
+        .keys()
+        .chain(head_errors.keys())
+        .cloned()
+        .collect();
     for f in &findings {
         let target = f.change.model();
         changed.extend(base_names.get(target).cloned());
@@ -283,12 +394,20 @@ pub(crate) fn changed_models(
         .filter(|name| model_filter.is_none_or(|f| f == name.as_str()))
         .map(|name| Candidate {
             name: name.clone(),
-            base: base_by_name
-                .get(name.as_str())
-                .map(|(ir, sql)| model_side(ir, sql)),
-            head: head_by_name
-                .get(name.as_str())
-                .map(|(ir, sql)| model_side(ir, sql)),
+            base: base_by_name.get(name.as_str()).map(|(ir, sql)| {
+                let build_sql = match base_errors.get(name) {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(ir.sql.clone()),
+                };
+                model_side(ir, sql, build_sql)
+            }),
+            head: head_by_name.get(name.as_str()).map(|(ir, sql)| {
+                let build_sql = match head_errors.get(name) {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(ir.sql.clone()),
+                };
+                model_side(ir, sql, build_sql)
+            }),
             upstream_changed: changed_ancestors(name, &deps, &changed),
         })
         .collect()
@@ -312,9 +431,14 @@ fn changed_ancestors(
     seen.into_iter().filter(|d| changed.contains(d)).collect()
 }
 
-fn model_side(ir: &ModelIr, sql: &str) -> ModelSide {
+fn model_side(
+    ir: &ModelIr,
+    sql: &str,
+    build_sql: std::result::Result<String, String>,
+) -> ModelSide {
     ModelSide {
         sql: sql.to_string(),
+        build_sql,
         unsupported_strategy: unsupported_strategy(ir),
         shape: format!("{:?} -> {}", ir.materialization, ir.target.full_name()),
     }
@@ -446,9 +570,18 @@ fn static_verdict<'a>(
             );
         }
     }
-    Decision::Build {
-        base_sql: &base.sql,
-        head_sql: &head.sql,
+    let build_sql = |side: &str, model: &'a ModelSide| {
+        model.build_sql.as_deref().map_err(|e| {
+            format!("the {side} side's [[surrogate_key]] columns cannot be added: {e}")
+        })
+    };
+    match (build_sql("base", base), build_sql("head", head)) {
+        (Ok(base_sql), Ok(head_sql)) => Decision::Build { base_sql, head_sql },
+        (Err(detail), _) | (_, Err(detail)) => verdict(
+            IntentVerdict::Unverified,
+            IntentCheckReason::BuildFailed,
+            Some(detail),
+        ),
     }
 }
 
@@ -847,6 +980,7 @@ mod tests {
     fn side(sql: &str) -> Option<ModelSide> {
         Some(ModelSide {
             sql: sql.to_string(),
+            build_sql: Ok(sql.to_string()),
             unsupported_strategy: None,
             shape: "FullRefresh -> t".to_string(),
         })
@@ -1399,5 +1533,151 @@ mod warehouse_reading_tests {
         .await;
         let output = format!("{:?}", output.expect("the working tree compiles"));
         assert!(!output.contains("did not compile"), "{output}");
+    }
+}
+
+/// #3253: the check compares each side with its own surrogate key columns.
+/// Both tests run `run_intent_check` against a real git base.
+#[cfg(all(test, feature = "duckdb"))]
+mod surrogate_key_tests {
+    use super::*;
+    use std::process::Command;
+
+    const SQL: &str = "SELECT * FROM (VALUES (1, 7), (2, 8)) AS v(a, b)\n";
+
+    fn sidecar(key: &str) -> String {
+        format!(
+            "name = \"m\"\n[strategy]\ntype = \"full_refresh\"\n\
+             [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"m\"\n{key}"
+        )
+    }
+
+    fn key(columns: &str) -> String {
+        format!("[[surrogate_key]]\nname = \"k\"\ncolumns = {columns}\n")
+    }
+
+    /// Commit model `m` with `base_key`, then write `head_sql` and `head_key`
+    /// to the working tree and run the check.
+    async fn run(base_key: &str, head_sql: &str, head_key: &str) -> IntentCheckOutput {
+        run_sidecars(&sidecar(base_key), head_sql, &sidecar(head_key)).await
+    }
+
+    async fn run_sidecars(base: &str, head_sql: &str, head: &str) -> IntentCheckOutput {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("m.sql"), SQL).unwrap();
+        std::fs::write(models.join("m.toml"), base).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ][..],
+        ] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::write(models.join("m.sql"), head_sql).unwrap();
+        std::fs::write(models.join("m.toml"), head).unwrap();
+        let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
+        run_intent_check_in(
+            Some(dir.path()),
+            PlanIntent::Refactor,
+            "HEAD",
+            &models,
+            None,
+            "duckdb",
+            &adapter,
+            &Default::default(),
+        )
+        .await
+        .expect("the working tree compiles")
+    }
+
+    fn only(out: &IntentCheckOutput) -> &ModelIntentVerdict {
+        assert_eq!(out.models.len(), 1, "{out:?}");
+        &out.models[0]
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_inputs_of_a_key_is_a_mismatch() {
+        let out = run(&key("[\"a\"]"), SQL, &key("[\"a\", \"b\"]")).await;
+        let v = only(&out);
+        assert_eq!(
+            (v.verdict, v.reason),
+            (IntentVerdict::Mismatch, Some(IntentCheckReason::RowsDiffer)),
+            "{v:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refactor_that_keeps_its_key_matches() {
+        let head = "SELECT v.a, v.b FROM (VALUES (1, 7), (2, 8)) AS v(a, b)\n";
+        let out = run(&key("[\"a\"]"), head, &key("[\"a\"]")).await;
+        let v = only(&out);
+        assert_eq!(v.verdict, IntentVerdict::Match, "{v:?}");
+        assert_eq!(v.rows_head, Some(2));
+    }
+
+    #[tokio::test]
+    async fn an_added_key_is_a_schema_difference() {
+        let out = run("", SQL, &key("[\"a\"]")).await;
+        let v = only(&out);
+        assert_eq!(v.reason, Some(IntentCheckReason::SchemaDiffers), "{v:?}");
+    }
+
+    /// The check cannot build a `time_interval` model, but a changed key
+    /// still changes its table, so the model is listed (#3257).
+    #[tokio::test]
+    async fn a_changed_key_of_a_time_interval_model_is_reported() {
+        let time_interval = |columns: &str| {
+            sidecar(&key(columns)).replace(
+                "type = \"full_refresh\"",
+                "type = \"time_interval\"\ntime_column = \"a\"\ngranularity = \"day\"",
+            )
+        };
+        let out = run_sidecars(&time_interval("[\"a\"]"), SQL, &time_interval("[\"b\"]")).await;
+        let v = only(&out);
+        assert_eq!(
+            (v.verdict, v.reason),
+            (
+                IntentVerdict::Unverified,
+                Some(IntentCheckReason::UnsupportedStrategy)
+            ),
+            "{v:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cannot_be_read_is_reported_as_unverified() {
+        let out = run(&key("[\"a\"]"), SQL, &key("[]")).await;
+        let v = only(&out);
+        assert_eq!(
+            (v.verdict, v.reason),
+            (
+                IntentVerdict::Unverified,
+                Some(IntentCheckReason::BuildFailed)
+            ),
+            "{v:?}"
+        );
+        assert!(
+            v.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("the head side's [[surrogate_key]]")),
+            "{v:?}"
+        );
     }
 }

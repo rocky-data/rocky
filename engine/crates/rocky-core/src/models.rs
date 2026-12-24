@@ -1776,6 +1776,19 @@ pub struct Model {
 }
 
 impl Model {
+    /// Whether this model comes from a `.sql` or `.rocky` file, so that
+    /// [`Model::file_path`] and the files beside it are its own.
+    ///
+    /// The view Rocky adds for a versioned model's bare name does not: its
+    /// `file_path` is the version declaration. A command that writes the model
+    /// file or its sidecar must check this first, or it overwrites the
+    /// declaration.
+    pub fn has_own_file(&self) -> bool {
+        self.file_path
+            .extension()
+            .is_some_and(|e| e == "sql" || e == "rocky")
+    }
+
     /// Converts to a DagNode for topological sorting.
     pub fn to_dag_node(&self) -> DagNode {
         DagNode {
@@ -2432,12 +2445,16 @@ pub fn load_column_docs_from_dir(
 /// `deny_unknown_fields` so a typo in a `[[surrogate_key]]` block (e.g.
 /// `colums = [...]`) fails the load loudly rather than silently dropping the
 /// columns and computing the hash over nothing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurrogateKeySpec {
     pub name: String,
     pub columns: Vec<String>,
 }
+
+/// The `[[surrogate_key]]` specs of each model that declares one, by model
+/// name. `Err` says why a model's keys could not be read.
+pub type SurrogateKeys = std::collections::BTreeMap<String, Result<Vec<SurrogateKeySpec>, String>>;
 
 /// Minimal sidecar view capturing the model `name` and its `[[surrogate_key]]`
 /// blocks, ignoring all other config keys.
@@ -2685,9 +2702,48 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     Some((frontmatter.trim(), sql.trim()))
 }
 
+/// Whether the model at `model_path` keeps its settings in `---toml`
+/// frontmatter: it is a `.sql` file that opens a frontmatter block, and it has
+/// no `<stem>.toml` sidecar.
+///
+/// A writer must not create a sidecar for such a model. The loader reads a
+/// sidecar in place of the frontmatter, so the model's target, strategy and
+/// tests would stop applying.
+///
+/// # Errors
+///
+/// When the model file is there and cannot be read. A missing file is `false`.
+pub fn settings_are_inline(model_path: &Path) -> std::io::Result<bool> {
+    if model_path.extension().is_none_or(|ext| ext != "sql")
+        || crate::path_presence::entry_is_present(&model_path.with_extension("toml"))
+    {
+        return Ok(false);
+    }
+    match std::fs::read(model_path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .trim_start()
+            .starts_with("---toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_inline_only_without_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("m.sql");
+        assert!(!settings_are_inline(&sql).unwrap(), "no file");
+        std::fs::write(&sql, "SELECT 1 AS id\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "bare SQL");
+        std::fs::write(&sql, "\n---toml\nname = \"m\"\n---\nSELECT 1 AS id\n").unwrap();
+        assert!(settings_are_inline(&sql).unwrap(), "frontmatter");
+        std::fs::write(dir.path().join("m.toml"), "name = \"m\"\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "sidecar wins");
+    }
 
     /// `declared_model_name` reads one model's name as the loader does:
     /// sidecar first, then inline frontmatter, after `${VAR}` substitution.

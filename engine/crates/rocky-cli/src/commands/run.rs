@@ -986,6 +986,8 @@ impl CopyFailure {
             } else {
                 Vec::new()
             },
+            // The copy path does not classify a failure into a retry class.
+            failure_class: None,
         }
     }
 }
@@ -6647,6 +6649,7 @@ pub(crate) async fn run_with_direct_gate(
             &state_store,
             &run_id,
             &replication_targets,
+            &defer_opts.external_dependencies,
             &entry_marker_freezes,
             shadow_config.is_some_and(|c| c.branch.is_some()),
             &mut gate_rows,
@@ -16671,6 +16674,14 @@ async fn execute_models_phase(
                         if let Some(failed) = resilience_plan.take_failed(name) {
                             output.failed_attempts.insert(name.to_string(), failed);
                         }
+                        note_failed_recipe(output, name, || {
+                            typed_model_ir(
+                                matched[idx].2,
+                                exec_ctx.typed_models,
+                                exec_ctx.surrogate_keys,
+                                dialect,
+                            )
+                        });
                         // Containment: record + poison EVERY failure in the
                         // layer (two models in one layer can have disjoint
                         // downstream closures — poisoning only the first would
@@ -16701,6 +16712,17 @@ async fn execute_models_phase(
                             }
                             output.fail_fast_model = Some(name.to_string());
                             first_error = Some(e);
+                        } else {
+                            // The run reports its first failure only; the run
+                            // record keeps this one too.
+                            let (failure_kind, _) = classify_anyhow_error_with_cooldown(&e);
+                            output
+                                .unreported_failures
+                                .push(crate::output::UnreportedFailure {
+                                    model: name.to_string(),
+                                    error: format!("{e:#}"),
+                                    failure_kind,
+                                });
                         }
                     }
                 }
@@ -17295,6 +17317,7 @@ async fn execute_models_phase(
                                 ))
                                 .await;
                         }
+                        note_failed_recipe(output, model_name, || Ok(model_ir.clone()));
                         // The retry loop does not run a content-addressed
                         // model: its one attempt's time is the record's
                         // duration, with no trail (#2470).
@@ -17381,6 +17404,9 @@ async fn execute_models_phase(
                     // A failed partition left its own time on the output. A
                     // failure before any partition ran (planning, bootstrap)
                     // did not, so the model's elapsed time stands in (#2470).
+                    note_failed_recipe(output, model_name, || {
+                        surrogate_keyed_ir(model, exec_ctx.surrogate_keys, warehouse.dialect())
+                    });
                     output.record_unretried_failure(
                         model_name,
                         model_start.elapsed().as_millis() as u64,
@@ -17596,6 +17622,14 @@ async fn execute_models_phase(
                             .failed_attempts
                             .insert(model_name.to_string(), failed);
                     }
+                    note_failed_recipe(output, model_name, || {
+                        typed_model_ir(
+                            model,
+                            exec_ctx.typed_models,
+                            exec_ctx.surrogate_keys,
+                            dialect,
+                        )
+                    });
                     if let (Some(reg), Some(pipe)) = (hook_registry, pipeline_name) {
                         let _ = reg
                             .fire(&HookContext::model_error(
@@ -18570,6 +18604,40 @@ fn typed_model_ir(
     Ok(ir)
 }
 
+/// The static IR of a model with its declared surrogate-key columns wrapped
+/// around the SELECT, and no typed columns. The `time_interval` path builds its
+/// bootstrap, partition and recipe IR from this, so all three name the columns
+/// the table holds (#3257).
+fn surrogate_keyed_ir(
+    model: &rocky_core::models::Model,
+    surrogate_keys: &HashMap<String, Vec<rocky_core::models::SurrogateKeySpec>>,
+    dialect: &dyn rocky_core::traits::SqlDialect,
+) -> Result<rocky_ir::ModelIr> {
+    let mut ir = model.to_model_ir();
+    if let Some(specs) = surrogate_keys.get(&model.config.name) {
+        rocky_core::models::apply_surrogate_keys(&mut ir, specs, dialect)?;
+    }
+    Ok(ir)
+}
+
+/// Keep the recipe hash of a model that failed, for its run record's
+/// `FailureRecord`. `ir` builds the same IR a success hashes. Nothing is kept
+/// when the IR cannot be built: that is then the failure itself.
+fn note_failed_recipe(
+    output: &mut RunOutput,
+    model_name: &str,
+    ir: impl FnOnce() -> Result<rocky_ir::ModelIr>,
+) {
+    if let Ok(ir) = ir() {
+        output.failed_recipe_hashes.insert(
+            model_name.to_string(),
+            rocky_core::recipe_identity::recipe_hash(&ir)
+                .to_hex()
+                .to_string(),
+        );
+    }
+}
+
 /// The warehouse-visible [`rocky_core::traits::ObjectKind`] a
 /// materialization strategy's `CREATE OR REPLACE` statement targets — for
 /// the two strategies the #2037 reconciliation check covers. `None` for
@@ -19057,21 +19125,32 @@ async fn execute_one_plain_model(
             bootstrapped = true;
         }
     }
-    // `UPDATE SET *` can skip a model column the target lacks. Refuse, before
-    // any write, when the compiler typed that column. `model_ir` still holds
-    // the typed list; the IR the SQL came from does not.
-    if merge_ir.as_ref().is_some_and(|columns| columns.update_star)
-        && let rocky_ir::MaterializationStrategy::Merge { .. } = &model_ir.materialization
+    // `UPDATE SET *` and `INSERT *` can skip a model column the target lacks.
+    // Refuse, before any write. `merge_ir` is `None` with explicit
+    // `update_columns`, which still inserts with `INSERT *`, so ask the dialect.
+    let mut merge_unchecked_note = None;
+    let mut probed_columns = None;
+    if let rocky_ir::MaterializationStrategy::Merge { unique_key, .. } = &model_ir.materialization
+        && super::run_incremental::renders_update_star(dialect, unique_key)
         && let Some(columns) = &existing_target_columns
     {
-        super::run_incremental::refuse_unstored_merge_columns(
+        let model_columns = super::run_incremental::probe_output_columns(
             &model_ir,
-            columns,
             warehouse,
             dialect,
             &target_ref,
         )
         .await?;
+        merge_unchecked_note = super::run_incremental::refuse_unstored_merge_columns(
+            &model_ir,
+            &model_columns,
+            columns,
+            &target_ref,
+        )?;
+        if let Some(note) = &merge_unchecked_note {
+            eprintln!("warning: {note}");
+        }
+        probed_columns = Some(model_columns);
     }
     // A `merge` keeps a column its SQL stopped selecting (#2707). Warn and
     // name it; never refuse, since `--full-refresh` does not rebuild a merge.
@@ -19085,6 +19164,7 @@ async fn execute_one_plain_model(
             warehouse,
             dialect,
             &target_ref,
+            probed_columns,
         )
         .await;
         if let Some(note) = &merge_stale_note {
@@ -19436,6 +19516,7 @@ async fn execute_one_plain_model(
             })
             .into_iter()
             .chain(kind_probe_note)
+            .chain(merge_unchecked_note)
             .chain(merge_stale_note)
             .chain(incremental_notes)
             .chain(swap_notes)
@@ -20017,12 +20098,11 @@ async fn execute_time_interval_model(
         }
         Err(_) => false,
     };
+    // Static IR (window=None) shared by the bootstrap and every partition.
+    let base_ir = surrogate_keyed_ir(model, exec_ctx.surrogate_keys, dialect)?;
     if !target_exists {
-        let bootstrap_ir = model.to_model_ir();
-        let bootstrap_sql = sql_gen::generate_time_interval_bootstrap_sql(&bootstrap_ir, dialect)
-            .with_context(|| {
-            format!("failed to render bootstrap SQL for model '{model_name}'")
-        })?;
+        let bootstrap_sql = sql_gen::generate_time_interval_bootstrap_sql(&base_ir, dialect)
+            .with_context(|| format!("failed to render bootstrap SQL for model '{model_name}'"))?;
         info!(
             model = model_name,
             target = target_table.as_str(),
@@ -20085,6 +20165,7 @@ async fn execute_time_interval_model(
             run_one_partition(
                 partition_plan,
                 model,
+                &base_ir,
                 warehouse,
                 dialect,
                 state_ref,
@@ -20191,6 +20272,7 @@ struct PartitionExecutionResult {
 async fn run_one_partition(
     partition_plan: rocky_core::plan_partition::PartitionPlan,
     model: &rocky_core::models::Model,
+    base_ir: &rocky_ir::ModelIr,
     warehouse: &dyn rocky_core::traits::WarehouseAdapter,
     dialect: &dyn rocky_core::traits::SqlDialect,
     state_ref: &StateStore,
@@ -20263,7 +20345,7 @@ async fn run_one_partition(
 
     // Build the per-partition IR: take the base ModelIr and inject the
     // PartitionWindow into the TimeInterval strategy.
-    let mut tplan_ir = model.to_model_ir();
+    let mut tplan_ir = base_ir.clone();
     if let MaterializationStrategy::TimeInterval { window, .. } = &mut tplan_ir.materialization {
         *window = Some(partition_plan.window.clone());
     }
@@ -20430,7 +20512,7 @@ async fn run_one_partition(
             // Recipe hash from the STATIC IR (window=None) so it is
             // partition-invariant across a model's partitions.
             recipe_identity: Some(crate::output::recipe_identity_internal(
-                &model.to_model_ir(),
+                base_ir,
                 warehouse.dialect().name(),
             )),
             // Not the content-addressed write path — no in-process column bytes.
@@ -21179,6 +21261,18 @@ fn recovery_target_names(tasks: &[TableTask]) -> std::collections::HashSet<Strin
         .collect()
 }
 
+/// One unfinished append plan, after its targets were checked.
+struct SettledPlan {
+    run_id: String,
+    /// Every target the plan names.
+    targets: Vec<String>,
+    /// Targets whose `MAX` is not taken because of this plan's endpoint.
+    holds: Vec<String>,
+    waiting_for_replace: Vec<String>,
+    /// The run left one of the plan's targets unchecked.
+    unchecked: bool,
+}
+
 /// What to say when the check of a table in an unfinished append plan fails
 /// and stops the run.
 fn unchecked_append_context(
@@ -21204,6 +21298,9 @@ fn unchecked_append_context(
 /// may still be copying it (#3155, #3170). Headers written before
 /// recovery descriptors existed are ignored: they carry no source/timestamp
 /// contract, so they keep the behaviour of the release that wrote them.
+/// A plan of another endpoint stays unconfirmed while it keeps a marked
+/// target from another open plan, listed or not. It then keeps only its
+/// marked targets (#3186).
 /// Returns headers that can be retired after this run replaces their targets.
 async fn reconcile_prior_watermarks(
     warehouse: &dyn WarehouseAdapter,
@@ -21235,27 +21332,43 @@ async fn reconcile_prior_watermarks(
     let mut confirmed = Vec::new();
     let mut replaced = Vec::new();
     let unconfirmed = state.list_unconfirmed_run_progress_for_recovery_scope(scope, &planned)?;
+    let recorded_elsewhere = |progress: &rocky_core::state::RunProgress| {
+        let recorded = progress.scope.as_ref().and_then(|old| old.target.as_ref());
+        recorded.map(|old| &old.endpoint) != scope.target.as_ref().map(|current| &current.endpoint)
+    };
     // A target with no catalog may name another database in a plan recorded
     // under another endpoint. Check such a target, and do not take its `MAX`
     // as a watermark, whichever plan names it (#3159).
-    let moved: std::collections::HashSet<String> = unconfirmed
+    // A plan this run does not list counts too: a filtered run misses a plan
+    // of a renamed pipeline that names more tables (#3186).
+    let open = state.list_unconfirmed_recovery_headers_on_endpoint(scope)?;
+    let moved: std::collections::HashSet<String> = open
         .iter()
-        .filter(|progress| {
-            let recorded = progress.scope.as_ref().and_then(|old| old.target.as_ref());
-            recorded.map(|old| &old.endpoint)
-                != scope.target.as_ref().map(|current| &current.endpoint)
-        })
+        .filter(|progress| recorded_elsewhere(progress))
         .filter_map(|progress| progress.watermark_recovery_tables.as_ref())
         .flatten()
         .filter(|table| table.target.catalog.is_empty())
         .map(|table| table.target.state_key())
         .collect();
+    let mut settled = Vec::new();
     for progress in unconfirmed {
+        let elsewhere = recorded_elsewhere(&progress);
         // The listing skips headers without descriptors; this guard keeps that
         // contract local in case the listing changes.
         let Some(tables) = progress.watermark_recovery_tables.clone() else {
             continue;
         };
+        // The targets this plan alone may keep marked: see below.
+        let holds: Vec<String> = tables
+            .iter()
+            .filter(|table| elsewhere && !current_replacements.contains(&table.target.full_name()))
+            .map(|table| table.target.state_key())
+            .filter(|key| moved.contains(key))
+            .collect();
+        let targets: Vec<String> = tables
+            .iter()
+            .map(|table| table.target.state_key())
+            .collect();
         let mut waiting_for_replace = Vec::new();
         // A `--shadow` or `--branch` plan is never named by a whole-plan run,
         // which is unshadowed, and may still be copying (#3159).
@@ -21374,14 +21487,78 @@ async fn reconcile_prior_watermarks(
                 recovered.insert(key, (table, watermark));
             }
         }
-        if !waiting_for_replace.is_empty() {
+        settled.push(SettledPlan {
+            run_id: progress.run_id,
+            targets,
+            holds,
+            waiting_for_replace,
+            unchecked,
+        });
+    }
+    // A plan of another endpoint is what stops the `MAX` of its target from
+    // being taken. Confirming it while another plan that names the target
+    // stays open would let the next run clear the mark, with no check by a
+    // person (#3186).
+    // The mark as it will be once this run's watermarks are written.
+    let mut marked = std::collections::HashSet::new();
+    for key in settled.iter().flat_map(|plan| &plan.targets) {
+        let flagged = match recovered.get(key).and_then(|(_, wm)| wm.as_ref()) {
+            Some(written) => written.append_unconfirmed,
+            None => state
+                .get_watermark(key)?
+                .is_some_and(|stored| stored.append_unconfirmed),
+        };
+        if flagged {
+            marked.insert(key.clone());
+        }
+    }
+    // A plan this run does not list stays open.
+    let unlisted: std::collections::HashSet<String> = open
+        .iter()
+        .filter(|progress| settled.iter().all(|plan| plan.run_id != progress.run_id))
+        .filter_map(|progress| progress.watermark_recovery_tables.as_ref())
+        .flatten()
+        .map(|table| table.target.state_key())
+        .collect();
+    let held: Vec<bool> = settled
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            plan.holds.iter().any(|key| {
+                marked.contains(key)
+                    && (unlisted.contains(key)
+                        || settled.iter().enumerate().any(|(other_index, other)| {
+                            other_index != index
+                                && (other.unchecked || !other.waiting_for_replace.is_empty())
+                                && other.targets.contains(key)
+                        }))
+            })
+        })
+        .collect();
+    let mut trimmed = Vec::new();
+    for (plan, held) in settled.into_iter().zip(held) {
+        // A kept plan drops the tables it has settled. Left in, one would stay
+        // "moved", and a later killed append on it could not recover (#3186).
+        if held && !plan.unchecked {
+            let done: Vec<String> = plan
+                .targets
+                .iter()
+                .filter(|key| !marked.contains(*key) && !plan.waiting_for_replace.contains(key))
+                .cloned()
+                .collect();
+            if !done.is_empty() {
+                trimmed.push((plan.run_id.clone(), done));
+            }
+        }
+        let confirm = !plan.unchecked && !held;
+        if !plan.waiting_for_replace.is_empty() {
             replaced.push(ReplacementRecovery {
-                run_id: progress.run_id,
-                required_targets: waiting_for_replace,
-                confirm: !unchecked,
+                run_id: plan.run_id,
+                required_targets: plan.waiting_for_replace,
+                confirm,
             });
-        } else if !unchecked {
-            confirmed.push(progress.run_id);
+        } else if confirm {
+            confirmed.push(plan.run_id);
         }
     }
     let entries: Vec<_> = recovered
@@ -21389,7 +21566,15 @@ async fn reconcile_prior_watermarks(
         .filter_map(|(key, (_, wm))| wm.as_ref().map(|wm| (key.as_str(), wm)))
         .collect();
     let runs: Vec<_> = confirmed.iter().map(String::as_str).collect();
-    state.batch_set_watermarks_and_confirm_runs(&entries, &runs)?;
+    let trimmed: Vec<(&str, Vec<&str>)> = trimmed
+        .iter()
+        .map(|(run, keys)| (run.as_str(), keys.iter().map(String::as_str).collect()))
+        .collect();
+    let trimmed: Vec<(&str, &[&str])> = trimmed
+        .iter()
+        .map(|(run, keys)| (*run, keys.as_slice()))
+        .collect();
+    state.batch_set_watermarks_and_settle_runs(&entries, &runs, &trimmed)?;
     Ok(replaced)
 }
 
@@ -29923,6 +30108,8 @@ auto_create_schemas = true
             frozen_stop: false,
             retry_of: None,
             test_failed_models: Default::default(),
+            failed_recipe_hashes: Default::default(),
+            unreported_failures: Default::default(),
             reused_models: Default::default(),
             test_results: Vec::new(),
             error_models: Default::default(),
@@ -33298,11 +33485,11 @@ timestamp_column = "ts"
         typed: &[&str],
     ) -> anyhow::Result<MaterializationOutput> {
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
-        try_run_merge_model_on(adapter, &dialect, "", sql, typed).await
+        try_run_merge_model_on(adapter, &dialect, "", sql, typed, &[]).await
     }
 
-    /// [`try_run_merge_model`] with SQL rendered by `dialect` and the target
-    /// in `catalog`.
+    /// [`try_run_merge_model`] with SQL rendered by `dialect`, the target in
+    /// `catalog` and the model's `update_columns` (none when empty).
     #[cfg(feature = "duckdb")]
     async fn try_run_merge_model_on(
         adapter: &dyn rocky_core::traits::WarehouseAdapter,
@@ -33310,15 +33497,21 @@ timestamp_column = "ts"
         catalog: &str,
         sql: &str,
         typed: &[&str],
+        update_columns: &[&str],
     ) -> anyhow::Result<MaterializationOutput> {
         use rocky_core::models::load_model_pair;
 
+        let update_columns = if update_columns.is_empty() {
+            String::new()
+        } else {
+            format!("update_columns = [\"{}\"]\n", update_columns.join("\", \""))
+        };
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("mrg.toml"),
             format!(
-                "name = \"mrg\"\n\n[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n\n\
-                 [target]\ncatalog = \"{catalog}\"\nschema = \"tgt\"\ntable = \"mrg\"\n"
+                "name = \"mrg\"\n\n[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n\
+                 {update_columns}\n[target]\ncatalog = \"{catalog}\"\nschema = \"tgt\"\ntable = \"mrg\"\n"
             ),
         )
         .unwrap();
@@ -33623,6 +33816,8 @@ timestamp_column = "ts"
         inner: &'a rocky_duckdb::adapter::DuckDbWarehouseAdapter,
         merges: std::sync::Mutex<Vec<String>>,
         probes: std::sync::atomic::AtomicUsize,
+        /// The zero-row query succeeds but reports no column names.
+        no_columns: bool,
     }
 
     #[cfg(feature = "duckdb")]
@@ -33647,7 +33842,10 @@ timestamp_column = "ts"
             if self.record(sql) {
                 return Ok(());
             }
-            self.inner.execute_statement(sql).await
+            // DuckDB has no `USING delta` clause, which a first run's CTAS carries.
+            self.inner
+                .execute_statement(&sql.replace(" USING delta", ""))
+                .await
         }
 
         async fn execute_statement_with_stats(
@@ -33657,7 +33855,9 @@ timestamp_column = "ts"
             if self.record(sql) {
                 return Ok(rocky_core::traits::ExecutionStats::default());
             }
-            self.inner.execute_statement_with_stats(sql).await
+            self.inner
+                .execute_statement_with_stats(&sql.replace(" USING delta", ""))
+                .await
         }
 
         async fn execute_query(
@@ -33667,6 +33867,12 @@ timestamp_column = "ts"
             if sql.contains("_rocky_probe") {
                 self.probes
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.no_columns {
+                    return Ok(rocky_core::traits::QueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    });
+                }
             }
             self.inner.execute_query(sql).await
         }
@@ -33686,15 +33892,36 @@ timestamp_column = "ts"
         }
     }
 
-    /// Run the model once per star dialect (Databricks, Spark) against a
-    /// target with columns `id`, `legacy` and `ts`. Returns, per dialect, the
-    /// run's error text if it failed, the MERGE statements it sent, and the
-    /// count of `_rocky_probe` queries.
+    /// One `merge` run on Databricks or Spark SQL over DuckDB.
     #[cfg(feature = "duckdb")]
-    async fn run_merge_on_star_dialects(
-        sql: &str,
-        typed: &[&str],
-    ) -> Vec<(Option<String>, Vec<String>, usize)> {
+    struct StarRun {
+        error: Option<String>,
+        notes: Vec<String>,
+        merges: Vec<String>,
+        probes: usize,
+    }
+
+    /// The target every [`StarMerge`] starts from, unless it says otherwise:
+    /// the source before `note` was added to it.
+    #[cfg(feature = "duckdb")]
+    const OLD_TARGET: &str = "CREATE TABLE tgt.mrg AS SELECT * FROM src.events";
+
+    #[cfg(feature = "duckdb")]
+    #[derive(Default)]
+    struct StarMerge<'a> {
+        sql: &'a str,
+        typed: &'a [&'a str],
+        update_columns: &'a [&'a str],
+        /// Creates the target; `Some("")` leaves it absent.
+        target: Option<&'a str>,
+        no_columns: bool,
+    }
+
+    /// Runs `run` with Databricks and then Spark SQL over DuckDB, against a
+    /// target that already exists (by default without the source's `note`
+    /// column).
+    #[cfg(feature = "duckdb")]
+    async fn run_merge_on_star_dialects(run: StarMerge<'_>) -> Vec<StarRun> {
         use rocky_core::traits::WarehouseAdapter;
 
         let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
@@ -33704,98 +33931,179 @@ timestamp_column = "ts"
         for dialect in dialects {
             let adapter = merge_fixture().await;
             for setup in [
-                "CREATE TABLE tgt.mrg AS SELECT * FROM src.events",
+                run.target.unwrap_or(OLD_TARGET),
                 "ALTER TABLE src.events ADD COLUMN note VARCHAR",
             ] {
-                adapter.execute_statement(setup).await.unwrap();
+                if !setup.is_empty() {
+                    adapter.execute_statement(setup).await.unwrap();
+                }
             }
             let recorder = MergeRecorder {
                 inner: &adapter,
                 merges: std::sync::Mutex::new(Vec::new()),
                 probes: std::sync::atomic::AtomicUsize::new(0),
+                no_columns: run.no_columns,
             };
-            let error = try_run_merge_model_on(&recorder, dialect, "memory", sql, typed)
-                .await
-                .err()
-                .map(|e| format!("{e:#}"));
-            runs.push((
+            let outcome = try_run_merge_model_on(
+                &recorder,
+                dialect,
+                "memory",
+                run.sql,
+                run.typed,
+                run.update_columns,
+            )
+            .await;
+            let (error, notes) = match outcome {
+                Ok(output) => (None, output.notes),
+                Err(e) => (Some(format!("{e:#}")), Vec::new()),
+            };
+            runs.push(StarRun {
                 error,
-                recorder.merges.into_inner().unwrap(),
-                recorder.probes.into_inner(),
-            ));
+                notes,
+                merges: recorder.merges.into_inner().unwrap(),
+                probes: recorder.probes.into_inner(),
+            });
         }
         runs
     }
 
-    /// #3191: on a dialect with `UPDATE SET *`, a typed column that the target
-    /// lacks refuses the run before the MERGE, which can skip the column.
+    /// #3191, #3203: on a dialect with `INSERT *`, a column the model outputs
+    /// and the target lacks refuses the run before the MERGE, which can skip
+    /// the column. Typed or not, with or without `update_columns`.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn star_merge_refuses_a_typed_column_the_target_lacks() {
-        for (sql, typed) in [
+    async fn star_merge_refuses_a_column_the_target_lacks() {
+        for (sql, typed, update_columns) in [
             // Every column typed.
             (
                 "SELECT id, legacy, ts, note FROM src.events",
                 &["id", "legacy", "ts", "note"][..],
+                &[][..],
             ),
-            // A star the compiler could not type, plus a typed column.
-            ("SELECT *, 1 AS note_flag FROM src.events", &["note_flag"]),
+            // A star the compiler could not type.
+            ("SELECT * FROM src.events", &[], &[]),
+            // Explicit `update_columns`, which the MERGE pairs with `INSERT *`.
+            ("SELECT * FROM src.events", &[], &["legacy"]),
+            (
+                "SELECT id, legacy, ts, note FROM src.events",
+                &["id", "legacy", "ts", "note"],
+                &["legacy"],
+            ),
         ] {
-            let added = *typed.last().unwrap();
-            for (error, merges, _) in run_merge_on_star_dialects(sql, typed).await {
-                let error = error.expect("the run must fail");
+            for run in run_merge_on_star_dialects(StarMerge {
+                sql,
+                typed,
+                update_columns,
+                ..Default::default()
+            })
+            .await
+            {
+                let error = run.error.expect("the run must fail");
                 assert!(
-                    error.contains(&format!(
-                        "outputs column(s) {added} that the target memory.tgt.mrg lacks"
-                    )),
+                    error.contains("outputs column(s) note that the target memory.tgt.mrg lacks"),
                     "{error}"
                 );
-                assert!(merges.is_empty(), "{merges:?}");
+                assert!(run.merges.is_empty(), "{:?}", run.merges);
             }
         }
     }
 
-    /// #3191: a typed model whose columns are all in the target merges with
-    /// `UPDATE SET *` and sends no zero-row query.
+    /// #3203: a target that holds every output column merges, with one
+    /// zero-row query. A difference in letter case is the same column.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn star_merge_runs_when_the_target_has_every_typed_column() {
-        let sql = "SELECT id, legacy, ts FROM src.events";
-        // The target's case differs from the model's: still the same column.
-        for (error, merges, probes) in
-            run_merge_on_star_dialects(sql, &["ID", "legacy", "ts"]).await
-        {
-            assert_eq!(error, None);
-            assert_eq!(merges.len(), 1, "{merges:?}");
-            assert!(merges[0].contains("UPDATE SET *"), "{merges:?}");
-            assert_eq!(probes, 0);
+    async fn star_merge_runs_when_the_target_has_every_column() {
+        let target = "CREATE TABLE tgt.mrg (\"ID\" INTEGER, legacy VARCHAR, ts TIMESTAMP, \
+                      \"Note\" VARCHAR)";
+        for update_columns in [&[][..], &["legacy"][..]] {
+            for run in run_merge_on_star_dialects(StarMerge {
+                sql: "SELECT * FROM src.events",
+                update_columns,
+                target: Some(target),
+                ..Default::default()
+            })
+            .await
+            {
+                assert_eq!(run.error, None);
+                assert_eq!(run.merges.len(), 1, "{:?}", run.merges);
+                assert_eq!(run.probes, 1);
+                assert!(run.notes.is_empty(), "{:?}", run.notes);
+            }
         }
     }
 
-    /// #3191: a new column under a star the compiler could not type does not
-    /// refuse the run: `UPDATE SET *` handles it, as before.
+    /// #3203: a first run has no target to compare with.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
-    async fn star_merge_does_not_refuse_an_untyped_new_column() {
-        for (error, merges, _) in run_merge_on_star_dialects("SELECT * FROM src.events", &[]).await
+    async fn star_merge_first_run_is_not_checked() {
+        for run in run_merge_on_star_dialects(StarMerge {
+            sql: "SELECT * FROM src.events",
+            update_columns: &["legacy"],
+            target: Some(""),
+            ..Default::default()
+        })
+        .await
         {
-            assert_eq!(error, None);
-            assert_eq!(merges.len(), 1, "{merges:?}");
-            assert!(merges[0].contains("UPDATE SET *"), "{merges:?}");
+            assert_eq!(run.error, None);
+            assert_eq!(run.probes, 0);
+        }
+    }
+
+    /// #3203: when the warehouse reports no column names, the typed list still
+    /// refuses a column it names; otherwise the run goes on and says that the
+    /// check did not run.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn star_merge_without_probe_columns_warns_or_uses_the_typed_list() {
+        for run in run_merge_on_star_dialects(StarMerge {
+            sql: "SELECT * FROM src.events",
+            no_columns: true,
+            ..Default::default()
+        })
+        .await
+        {
+            assert_eq!(run.error, None);
+            assert_eq!(run.merges.len(), 1, "{:?}", run.merges);
+            assert!(
+                run.notes
+                    .iter()
+                    .any(|n| n.contains("could not check that the target memory.tgt.mrg")),
+                "{:?}",
+                run.notes
+            );
+        }
+        for run in run_merge_on_star_dialects(StarMerge {
+            sql: "SELECT * FROM src.events",
+            typed: &["note"],
+            no_columns: true,
+            ..Default::default()
+        })
+        .await
+        {
+            let error = run.error.expect("the run must fail");
+            assert!(error.contains("outputs column(s) note"), "{error}");
+            assert!(run.merges.is_empty(), "{:?}", run.merges);
         }
     }
 
     /// #3191: the compiler can name an unaliased expression after its source
-    /// column. The model does not output that name, so the run is not refused.
+    /// column. The check compares the names the warehouse reports.
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn star_merge_does_not_refuse_a_name_the_model_does_not_output() {
         let sql = "SELECT id, legacy, ts, UPPER(note) FROM src.events";
-        for (error, merges, _) in
-            run_merge_on_star_dialects(sql, &["id", "legacy", "ts", "note"]).await
+        let target = "CREATE TABLE tgt.mrg (id INTEGER, legacy VARCHAR, ts TIMESTAMP, \
+                      \"upper(note)\" VARCHAR)";
+        for run in run_merge_on_star_dialects(StarMerge {
+            sql,
+            typed: &["id", "legacy", "ts", "note"],
+            target: Some(target),
+            ..Default::default()
+        })
+        .await
         {
-            assert_eq!(error, None);
-            assert_eq!(merges.len(), 1, "{merges:?}");
+            assert_eq!(run.error, None);
+            assert_eq!(run.merges.len(), 1, "{:?}", run.merges);
         }
     }
 
@@ -40259,6 +40567,7 @@ backend = "local"
             crate::commands::resilience::FailedModelAttempts {
                 duration_ms: 999,
                 attempts: Vec::new(),
+                failure_class: None,
             },
         );
 
@@ -40374,6 +40683,62 @@ backend = "local"
         assert_eq!(r.rows.len(), 1);
         let sk = r.rows[0][0].as_str().unwrap_or_default();
         assert_eq!(sk.len(), 32, "md5 hex should be 32 chars, got {sk:?}");
+    }
+
+    /// #3257: a `time_interval` model builds its surrogate-key column, both in
+    /// the bootstrapped table and in each partition's rows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn surrogate_key_column_is_materialized_for_time_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let day = Utc::now().date_naive().pred_opt().unwrap().to_string();
+        std::fs::write(
+            models.join("daily.sql"),
+            "SELECT CAST(order_at AS DATE) AS order_date FROM main.orders \
+             WHERE order_at >= @start_date AND order_at < @end_date",
+        )
+        .unwrap();
+        std::fs::write(
+            models.join("daily.toml"),
+            format!(
+                "[strategy]\ntype = \"time_interval\"\ntime_column = \"order_date\"\n\
+                 granularity = \"day\"\nlookback = 0\nfirst_partition = \"{day}\"\n\n\
+                 [target]\ncatalog = \"\"\nschema = \"main\"\n\n\
+                 [[surrogate_key]]\nname = \"sk\"\ncolumns = [\"order_date\"]\n"
+            ),
+        )
+        .unwrap();
+        // A reader of the key: the compiler must know the column too.
+        std::fs::write(models.join("reader.sql"), "SELECT sk FROM daily").unwrap();
+        std::fs::write(
+            models.join("reader.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\nschema = \"main\"\n",
+        )
+        .unwrap();
+        let db_path = dir.path().join("t.duckdb");
+        rocky_duckdb::DuckDbConnector::open(&db_path)
+            .expect("open db")
+            .execute_statement(&format!(
+                "CREATE TABLE main.orders AS SELECT TIMESTAMP '{day} 12:00:00' AS order_at"
+            ))
+            .expect("seed source");
+
+        let (_out, result) = run_models_against_duckdb(&models, &db_path, false, 1).await;
+        result.expect("run should succeed");
+
+        let conn = rocky_duckdb::DuckDbConnector::open(&db_path).expect("open db");
+        let r = conn
+            .execute_sql("SELECT sk FROM main.daily")
+            .expect("query sk");
+        assert_eq!(r.rows.len(), 1);
+        let sk = r.rows[0][0].as_str().unwrap_or_default();
+        assert_eq!(sk.len(), 32, "md5 hex should be 32 chars, got {sk:?}");
+        let r = conn
+            .execute_sql("SELECT sk FROM main.reader")
+            .expect("query the reader");
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Write a `[strategy] time_interval` model whose `time_column` is
@@ -43126,6 +43491,50 @@ backend = "local"
             assert_eq!(record.models_executed[0].status, "failed");
             assert_eq!(record.models_executed[0].duration_ms, 1234);
             assert_eq!(record.models_executed[0].model_name, "bad");
+        }
+    }
+
+    /// #3214: two models of one parallel layer fail. The run reports the first
+    /// one only, and the run record stores both, each with its own error.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn fail_fast_stores_every_failure_of_a_parallel_layer() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir(&models_dir).expect("mkdir models");
+        write_plain_model(&models_dir, "bad_a", "SELECT * FROM main.missing_a");
+        write_plain_model(&models_dir, "bad_b", "SELECT * FROM main.missing_b");
+        let db = tmp.path().join("ff.duckdb");
+        let (mut out, result) = run_models_fail_fast(&models_dir, &db, 2).await;
+        let err = result.expect_err("fail-fast surfaces the error");
+        out.tables_failed += 1;
+        out.push_fail_fast_error(crate::output::TableErrorOutput {
+            asset_key: vec!["<runtime>".to_string()],
+            error: format!("{err:#}"),
+            failure_kind: crate::output::FailureKind::Unknown,
+            cooldown_seconds: None,
+        });
+        assert_eq!(out.errors.len(), 1, "the JSON keeps one entry");
+        let record = record_after(&mut out, false);
+        let stored: Vec<_> = record
+            .models_executed
+            .iter()
+            .map(|e| {
+                let failure = e.failure.as_ref().expect("a stored reason");
+                assert_eq!(e.status, "failed");
+                assert!(failure.failure_class.is_some(), "{failure:?}");
+                assert!(failure.recipe_hash.is_some(), "{failure:?}");
+                (e.model_name.as_str(), failure.error.as_str())
+            })
+            .collect();
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        for (model, table) in [("bad_a", "missing_a"), ("bad_b", "missing_b")] {
+            assert!(
+                stored
+                    .iter()
+                    .any(|(name, error)| *name == model && error.contains(table)),
+                "{model}: {stored:?}"
+            );
         }
     }
 
@@ -49214,6 +49623,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Failure,
             models_executed: vec![rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "agg".to_string(),
@@ -52637,6 +53047,7 @@ auto_create_schemas = true
         .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -52865,6 +53276,7 @@ auto_create_schemas = true
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
 
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -53020,6 +53432,7 @@ auto_create_schemas = true
         .unwrap();
         let now = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let prior_exec = rocky_core::state::ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "fct".to_string(),
@@ -53179,6 +53592,7 @@ auto_create_schemas = true
             finished_at: now,
             status: rocky_core::state::RunStatus::Success,
             models_executed: vec![rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
@@ -54201,6 +54615,7 @@ auto_create_schemas = true
 
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap();
             let prior_exec = rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "fct".to_string(),
@@ -54530,6 +54945,7 @@ auto_create_schemas = true
             let store = rocky_core::state::StateStore::open(&tmp.path().join("state")).unwrap();
             let now = chrono::Utc::now();
             let prior_exec = rocky_core::state::ModelExecution {
+                failure: None,
                 reused_from_run_id: None,
                 row_count: None,
                 model_name: "live_d".to_string(),
@@ -65768,6 +66184,290 @@ timestamp_column = "ts"
             assert_eq!(confirmed("run-a"), planned);
             assert_eq!(confirmed("run-b"), planned);
         }
+    }
+
+    /// #3186: a plan of another endpoint stays unfinished while another open
+    /// plan names the same marked target, so no later run takes its `MAX`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_marked_moved_target_keeps_its_plan_while_another_plan_stays_open() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        // The open plan names `events` and a target this run does not plan.
+        let both = append_plan(
+            &killed.pipeline,
+            &[
+                killed.task(),
+                TableTask {
+                    source_table_name: "other".into(),
+                    target_table_name: "other".into(),
+                    ..killed.task()
+                },
+            ],
+            &killed.state,
+        )
+        .unwrap();
+        assert_eq!(both.len(), 2);
+        killed
+            .state
+            .init_run_progress_with_recovery("run-p", &[], Some(&pinned), &both)
+            .unwrap();
+        killed.record("run-moved", &KilledAppend::scope(None));
+        let confirmed = |run: &str| {
+            let progress = killed.state.get_run_progress(run).unwrap().unwrap();
+            progress.watermarks_confirmed
+        };
+
+        for step in ["run c", "run d"] {
+            killed.reconcile(&[killed.task()], &pinned).await;
+            killed.assert_still_refused(step);
+            assert!(!confirmed("run-p"), "{step}");
+            assert!(!confirmed("run-moved"), "{step}");
+        }
+    }
+
+    /// A second copy target of a [`KilledAppend`], with a row past its stored
+    /// watermark only after `append_row`.
+    #[cfg(feature = "duckdb")]
+    impl KilledAppend {
+        async fn add_table(&self, name: &str) -> TableTask {
+            use rocky_core::traits::WarehouseAdapter;
+            self.warehouse
+                .execute_statement(&format!(
+                    "CREATE TABLE tgt.{name} AS SELECT TIMESTAMP '2026-03-01' AS ts"
+                ))
+                .await
+                .unwrap();
+            let task = TableTask {
+                source_table_name: name.into(),
+                target_table_name: name.into(),
+                ..self.task()
+            };
+            let stored = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            self.state
+                .set_watermark(
+                    &copy_endpoints(&task).1.state_key(),
+                    &WatermarkState {
+                        last_value: stored,
+                        updated_at: stored,
+                        append_unconfirmed: false,
+                    },
+                )
+                .unwrap();
+            task
+        }
+
+        async fn append_row(&self, name: &str) {
+            use rocky_core::traits::WarehouseAdapter;
+            self.warehouse
+                .execute_statement(&format!(
+                    "INSERT INTO tgt.{name} VALUES (TIMESTAMP '2026-03-05')"
+                ))
+                .await
+                .unwrap();
+        }
+
+        /// Record one append plan of `tasks` under `scope`.
+        fn record_plan(&self, run_id: &str, scope: &ResumeScope, tasks: &[TableTask]) {
+            let plan = append_plan(&self.pipeline, tasks, &self.state).unwrap();
+            assert_eq!(plan.len(), tasks.len());
+            self.state
+                .init_run_progress_with_recovery(run_id, &[], Some(scope), &plan)
+                .unwrap();
+        }
+
+        fn watermark(&self, task: &TableTask) -> WatermarkState {
+            self.state
+                .get_watermark(&copy_endpoints(task).1.state_key())
+                .unwrap()
+                .unwrap()
+        }
+
+        fn confirmed(&self, run_id: &str) -> bool {
+            let progress = self.state.get_run_progress(run_id).unwrap().unwrap();
+            progress.watermarks_confirmed
+        }
+
+        fn plan_tables(&self, run_id: &str) -> Vec<String> {
+            let progress = self.state.get_run_progress(run_id).unwrap().unwrap();
+            let mut names: Vec<_> = progress
+                .watermark_recovery_tables
+                .unwrap()
+                .into_iter()
+                .map(|table| table.target.table)
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// #3186: a plan that stays unfinished keeps only its marked targets, so a
+    /// later killed append on a healthy one still recovers by itself.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_healthy_table_of_a_kept_plan_still_recovers_after_a_killed_append() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let orders = killed.add_table("orders").await;
+        let other = killed.add_table("other").await;
+        killed.record_plan("run-p", &pinned, &[killed.task(), other]);
+        killed.record_plan(
+            "run-moved",
+            &KilledAppend::scope(None),
+            &[killed.task(), orders.clone()],
+        );
+        let planned = [killed.task(), orders.clone()];
+
+        killed.reconcile(&planned, &pinned).await;
+        killed.assert_still_refused("run c");
+        assert!(!killed.confirmed("run-moved"));
+        assert_eq!(killed.plan_tables("run-moved"), ["events"]);
+
+        killed.record_plan("run-killed", &pinned, std::slice::from_ref(&orders));
+        killed.append_row("orders").await;
+        killed.reconcile(&planned, &pinned).await;
+        let recovered = killed.watermark(&orders);
+        assert!(!recovered.append_unconfirmed);
+        assert_eq!(
+            recovered.last_value.to_rfc3339(),
+            "2026-03-05T00:00:00+00:00"
+        );
+    }
+
+    /// #3186: a filtered run does not list a plan of a renamed pipeline that
+    /// names more tables. That plan still counts as open.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_plan_of_a_renamed_pipeline_that_a_run_does_not_list_keeps_the_mark() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let other = killed.add_table("other").await;
+        let both = [killed.task(), other];
+        let mut old_name = pinned.clone();
+        old_name.pipeline = "old".into();
+        killed.record_plan("run-old", &old_name, &both);
+        killed.record("run-moved", &KilledAppend::scope(None));
+
+        killed.reconcile(&[killed.task()], &pinned).await;
+        killed.assert_still_refused("filtered run");
+        assert!(!killed.confirmed("run-moved"));
+
+        killed.reconcile(&both, &pinned).await;
+        killed.assert_still_refused("full run");
+        assert!(killed.confirmed("run-old"));
+        assert!(killed.confirmed("run-moved"));
+        killed.reconcile(&both, &pinned).await;
+        killed.assert_still_refused("the run after");
+    }
+
+    /// #3186: a moved plan that a filtered run does not list still keeps that
+    /// run from taking the target `MAX`.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unlisted_moved_plan_keeps_the_target_moved() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let other = killed.add_table("other").await;
+        let mut old_name = KilledAppend::scope(None);
+        old_name.pipeline = "old".into();
+        killed.record_plan("run-old", &old_name, &[killed.task(), other]);
+        killed.record("run-a", &pinned);
+
+        killed.reconcile(&[killed.task()], &pinned).await;
+        killed.assert_still_refused("filtered run");
+        assert!(!killed.confirmed("run-old"));
+    }
+
+    /// #3186: the other plan also counts when it waits for a replacement.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_plan_that_waits_for_a_replacement_keeps_the_mark() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let other = killed.add_table("other").await;
+        killed.record_plan("run-p", &pinned, &[killed.task(), other.clone()]);
+        killed.record("run-moved", &KilledAppend::scope(None));
+        let mut replace = other;
+        replace.effective_override.strategy = Some("full_refresh".into());
+
+        killed.reconcile(&[killed.task(), replace], &pinned).await;
+        killed.assert_still_refused("run c");
+        assert!(!killed.confirmed("run-moved"));
+    }
+
+    /// #3186: a moved target that is not marked does not keep its plan.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unmarked_moved_target_does_not_keep_its_plan() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let orders = killed.add_table("orders").await;
+        let other = killed.add_table("other").await;
+        killed.record_plan("run-p", &pinned, &[orders.clone(), other]);
+        killed.record_plan(
+            "run-moved",
+            &KilledAppend::scope(None),
+            std::slice::from_ref(&orders),
+        );
+
+        killed
+            .reconcile(std::slice::from_ref(&orders), &pinned)
+            .await;
+        assert!(!killed.watermark(&orders).append_unconfirmed);
+        assert!(!killed.confirmed("run-p"));
+        assert!(killed.confirmed("run-moved"));
+    }
+
+    /// #3186: only a plan of another endpoint is kept. A plan of this one that
+    /// names the marked target is confirmed.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_plan_of_this_endpoint_is_not_kept_for_a_marked_target() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let other = killed.add_table("other").await;
+        killed.record("run-here", &pinned);
+        killed.record_plan("run-p", &pinned, &[killed.task(), other]);
+        killed.record("run-moved", &KilledAppend::scope(None));
+
+        killed.reconcile(&[killed.task()], &pinned).await;
+        killed.assert_still_refused("run c");
+        assert!(killed.confirmed("run-here"));
+        assert!(!killed.confirmed("run-moved"));
+    }
+
+    /// #3186: a run that replaces the marked target may settle the moved plan.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_run_that_replaces_the_marked_target_may_confirm_the_moved_plan() {
+        let killed = KilledAppend::new().await;
+        let pinned = KilledAppend::scope(Some("db"));
+        let other = killed.add_table("other").await;
+        killed.record_plan("run-p", &pinned, &[killed.task(), other]);
+        killed.record("run-moved", &KilledAppend::scope(None));
+        killed.reconcile(&[killed.task()], &pinned).await;
+        killed.assert_still_refused("run c");
+        let mut replace = killed.task();
+        replace.effective_override.strategy = Some("full_refresh".into());
+
+        let replaced = reconcile_prior_watermarks(
+            &killed.warehouse,
+            &killed.state,
+            &killed.pipeline,
+            &[replace],
+            &pinned,
+            PriorAppends::Rederive,
+            false,
+        )
+        .await
+        .unwrap();
+        let moved = replaced
+            .iter()
+            .find(|replacement| replacement.run_id == "run-moved")
+            .unwrap();
+        assert!(moved.confirm);
     }
 
     /// #3159: `reconcile-watermark` refuses a Snowflake target with no catalog,

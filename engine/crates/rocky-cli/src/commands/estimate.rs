@@ -11,9 +11,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use tracing::{debug, info};
 
+use rocky_compiler::compile::{CompileResult, CompilerConfig};
 use rocky_core::cost::WarehouseCostModel;
 use rocky_core::models;
-use rocky_core::traits::WarehouseAdapter;
+use rocky_core::traits::{SqlDialect, WarehouseAdapter};
 
 use super::warehouse_read::{ReadRouteError, WarehouseAccess};
 use crate::output::{EstimateGap, EstimateOutput, ModelEstimate, print_json};
@@ -161,9 +162,61 @@ pub(crate) async fn compute_estimate_as(
         .adapters
         .get(pipeline.target_adapter())
         .is_some_and(|adapter| adapter.adapter_type.as_str() == "duckdb");
+    // Compiled on the first model that needs it, at most once.
+    let mut compiled = None;
     for model in &models_to_estimate {
-        let model_ir = model.to_model_ir();
+        let mut model_ir = model.to_model_ir();
         let dialect = warehouse_adapter.dialect();
+
+        // `rocky run` adds the `[[surrogate_key]]` columns to the model's
+        // SELECT, and a strategy may name one, so the estimate adds them too.
+        if let Err(reason) = add_surrogate_keys(&mut model_ir, model, dialect) {
+            debug!(model = %model.config.name, "skipping estimate: {reason}");
+            skipped.push(EstimateGap {
+                model_name: model.config.name.clone(),
+                reason,
+            });
+            continue;
+        }
+
+        // A MERGE that updates every column has to list them. `rocky run` reads
+        // the list from the warehouse; an estimate runs no model SQL, so it
+        // takes the compiler's list, as `rocky emit-sql` does.
+        if super::run_incremental::merge_lists_columns(&model_ir, dialect) {
+            // A MERGE of several statements stays unexplained with any column
+            // list, so say that rather than ask for the columns.
+            if let Some(Err(reason)) =
+                super::run_incremental::listed_merge_probe(&model_ir, dialect).map(|probe| {
+                    single_explainable_statement(
+                        &[probe],
+                        "SELECT 1",
+                        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(
+                            dialect.name(),
+                        ),
+                    )
+                })
+            {
+                debug!(model = %model.config.name, "skipping estimate: {reason}");
+                skipped.push(EstimateGap {
+                    model_name: model.config.name.clone(),
+                    reason,
+                });
+                continue;
+            }
+            let compiled = compiled
+                .get_or_insert_with(|| compile_for_columns(&rocky_cfg, config_path, models_dir));
+            match with_listed_columns(compiled, &model_ir, &model.config.name, dialect) {
+                Ok(ir) => model_ir = ir,
+                Err(reason) => {
+                    debug!(model = %model.config.name, "skipping estimate: {reason}");
+                    skipped.push(EstimateGap {
+                        model_name: model.config.name.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+            }
+        }
 
         // A DuckDB database is open read-only, and DuckDB refuses to plan a
         // write there, so the model's input query is what gets explained.
@@ -176,10 +229,13 @@ pub(crate) async fn compute_estimate_as(
                     model_ir.materialization,
                     rocky_ir::MaterializationStrategy::DeleteInsert { .. }
                 );
+                // `@incremental_filter` is not SQL a warehouse can read.
+                let body =
+                    rocky_core::incremental_filter::unfiltered_sql_for(&model_ir.sql, dialect);
                 if !(is_duckdb && replaces_partitions) {
                     let sql = single_explainable_statement(
                         &statements,
-                        &model_ir.sql,
+                        &body,
                         rocky_compiler::operand_check::OperandDialect::parse_dialect_of(
                             dialect.name(),
                         ),
@@ -189,8 +245,8 @@ pub(crate) async fn compute_estimate_as(
                     }
                 }
                 single_explainable_statement(
-                    &[input_query(&model_ir.sql)],
-                    &model_ir.sql,
+                    &[input_query(&body)],
+                    &body,
                     rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
                 )
             });
@@ -377,6 +433,76 @@ fn render_estimates_text(
     out
 }
 
+/// Compile the project, for the output columns of a MERGE that updates every
+/// column. The error is a fixed sentence: a compiler message quotes SQL and
+/// local paths, and a read route returns skip reasons.
+fn compile_for_columns(
+    config: &rocky_core::config::RockyConfig,
+    config_path: &Path,
+    models_dir: &Path,
+) -> std::result::Result<CompileResult, String> {
+    let compiler_config = CompilerConfig {
+        models_dir: models_dir.to_path_buf(),
+        target_dialects: super::compile::target_dialects(Some(config), config_path),
+        project_freshness: config.freshness.clone(),
+        ..Default::default()
+    };
+    match rocky_compiler::compile::compile(&compiler_config) {
+        Ok(result) if !rocky_compiler::consumers::has_model_errors(&result) => Ok(result),
+        outcome => {
+            if let Err(error) = outcome {
+                debug!("compile failed: {error}");
+            }
+            Err(
+                "not estimated: the MERGE lists the columns to update, and the project does not \
+                 compile, so they are unknown; run `rocky compile`"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Wrap the model's SELECT with its `[[surrogate_key]]` columns, or say why
+/// it cannot be. Fixed text: a read route returns skip reasons.
+fn add_surrogate_keys(
+    model_ir: &mut rocky_ir::ModelIr,
+    model: &models::Model,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<(), String> {
+    let refused = |error: models::ModelError| {
+        debug!(model = %model.config.name, "surrogate key: {error}");
+        "not estimated: the model's `[[surrogate_key]]` cannot be applied; run `rocky compile`"
+            .to_string()
+    };
+    // Read from this model's own file, so a bad key on another model does
+    // not skip this one.
+    if let Some((_, specs)) =
+        models::surrogate_keys_for_model_file(&model.file_path).map_err(refused)?
+    {
+        models::apply_surrogate_keys(model_ir, &specs, dialect).map_err(refused)?;
+    }
+    Ok(())
+}
+
+/// `model_ir` with the columns its MERGE lists, or why they are unknown.
+fn with_listed_columns(
+    compiled: &std::result::Result<CompileResult, String>,
+    model_ir: &rocky_ir::ModelIr,
+    model_name: &str,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<rocky_ir::ModelIr, String> {
+    let result = compiled.as_ref().map_err(String::clone)?;
+    super::run_incremental::offline_column_ir(
+        model_ir,
+        &result.project,
+        &result.semantic_graph,
+        model_name,
+        dialect,
+    )
+    .map(std::borrow::Cow::into_owned)
+    .map_err(|reason| format!("not estimated: {reason}"))
+}
+
 /// A query that reads what a model reads and writes nothing.
 fn input_query(model_sql: &str) -> String {
     let body = model_sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
@@ -431,7 +557,7 @@ fn route_explain_failure(
         .filter_map(|cause| cause.downcast_ref::<rocky_core::traits::AdapterError>())
         .any(|cause| adapter.is_missing_object_error(cause));
     if missing {
-        "a referenced table does not exist; run the upstream models first".to_string()
+        "a referenced table does not exist; run the model and its upstream models first".to_string()
     } else {
         "EXPLAIN failed; run `rocky estimate` on the server for the error".to_string()
     }
@@ -1137,5 +1263,238 @@ type = "some-future-warehouse"
             ),
             "{error:#}"
         );
+    }
+
+    /// #3227: a `merge` with no `update_columns`, and a keyed `incremental`,
+    /// list the columns the compiler knows, and nothing is written.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_of_every_column_is_estimated_from_known_columns() {
+        let select = "SELECT a, ts FROM warehouse.main.incoming";
+        for (sql, strategy) in [
+            (select.to_string(), "type = \"merge\"\nunique_key = [\"a\"]"),
+            (
+                format!("{select} WHERE @incremental_filter"),
+                "type = \"incremental\"\ntimestamp_column = \"ts\"\nunique_key = [\"a\"]",
+            ),
+            (
+                select.to_string(),
+                "type = \"merge\"\nunique_key = [\"k\"]\n\n\
+                 [[surrogate_key]]\nname = \"k\"\ncolumns = [\"a\"]",
+            ),
+        ] {
+            let project = OneModel::new(&sql, strategy).await;
+            let before = project.files();
+            let report = project.estimate().await;
+            assert!(report.output.skipped.is_empty(), "{strategy}: {report:?}");
+            assert!(report.output.explain_failed.is_empty(), "{report:?}");
+            assert_eq!(report.output.estimates.len(), 1, "{strategy}: {report:?}");
+            assert!(
+                project.files() == before,
+                "{strategy}: the estimate changed a file"
+            );
+        }
+    }
+
+    /// #3227: a model that lists no MERGE columns is explained with its
+    /// surrogate key column too. DuckDB plans the model's input query, so the
+    /// plan text is where the key column `k` shows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_model_that_lists_no_columns_is_estimated_with_its_surrogate_key() {
+        for strategy in [
+            "type = \"merge\"\nunique_key = [\"k\"]\nupdate_columns = [\"a\"]",
+            "type = \"full_refresh\"",
+        ] {
+            let project = OneModel::new(
+                "SELECT a FROM warehouse.main.incoming",
+                &format!("{strategy}\n\n[[surrogate_key]]\nname = \"k\"\ncolumns = [\"a\"]"),
+            )
+            .await;
+            let report = project.estimate().await;
+            assert!(report.output.skipped.is_empty(), "{strategy}: {report:?}");
+            assert!(report.output.explain_failed.is_empty(), "{report:?}");
+            let plan = &report.output.estimates[0].raw_explain;
+            assert!(plan.contains("a, k"), "{strategy}: {plan}");
+        }
+    }
+
+    /// A key that cannot be read skips the model with fixed text: the model is
+    /// not explained without it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_model_with_a_bad_surrogate_key_is_skipped() {
+        let project = OneModel::new(
+            "SELECT a FROM warehouse.main.incoming",
+            "type = \"full_refresh\"\n\n[[surrogate_key]]\nname = \"k\"\ncolumns = []",
+        )
+        .await;
+        let report = project.estimate().await;
+        assert!(report.output.estimates.is_empty(), "{report:?}");
+        let reason = &report.output.skipped[0].reason;
+        assert!(reason.contains("`[[surrogate_key]]`"), "{reason}");
+        assert!(
+            !reason.contains(&*project.dir.path().to_string_lossy()),
+            "{reason}"
+        );
+    }
+
+    /// The compiler cannot list a star over a source it has not described, so
+    /// the model is skipped with that reason rather than rendered in part.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_with_unknown_columns_is_skipped_with_the_reason() {
+        let project = OneModel::new(
+            "SELECT * FROM warehouse.main.incoming",
+            "type = \"merge\"\nunique_key = [\"a\"]",
+        )
+        .await;
+        let report = project.estimate().await;
+        assert!(report.output.estimates.is_empty(), "{report:?}");
+        assert!(report.output.explain_failed.is_empty(), "{report:?}");
+        let reason = &report.output.skipped[0].reason;
+        assert!(
+            reason.starts_with("not estimated: not every output column is known offline"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_body_holding_a_second_statement_never_runs() {
+        let project = OneModel::new(
+            "SELECT 1 AS a; DROP TABLE victim",
+            "type = \"merge\"\nunique_key = [\"a\"]",
+        )
+        .await;
+        let report = project.estimate().await;
+        assert!(report.output.estimates.is_empty(), "{report:?}");
+        assert_eq!(report.output.skipped.len(), 1, "{report:?}");
+        assert_eq!(
+            project.victim_rows().await,
+            vec![vec![serde_json::json!("victim-row-value")]]
+        );
+    }
+
+    /// A project that does not compile skips only the models that need the
+    /// compiler, with fixed text: a read route returns it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_broken_model_does_not_stop_the_others() {
+        let project = OneModel::new(
+            "SELECT a, ts FROM warehouse.main.incoming",
+            "type = \"merge\"\nunique_key = [\"a\"]",
+        )
+        .await;
+        for (name, sql) in [
+            ("full", "SELECT 1 AS a"),
+            ("broken", "SELECT @var(missing) AS a"),
+        ] {
+            std::fs::write(project.models().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                project.models().join(format!("{name}.toml")),
+                format!(
+                    "[strategy]\ntype = \"full_refresh\"\n\n[target]\n\
+                     catalog = \"warehouse\"\nschema = \"main\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let report = compute_estimate(&project.config(), &project.models(), None, None)
+            .await
+            .unwrap();
+        assert!(
+            report
+                .output
+                .estimates
+                .iter()
+                .any(|e| e.model_name == "full"),
+            "{report:?}"
+        );
+        let gap = report
+            .output
+            .skipped
+            .iter()
+            .find(|g| g.model_name == "t")
+            .expect("the merge is skipped");
+        assert!(gap.reason.contains("does not compile"), "{gap:?}");
+        assert!(
+            !gap.reason.contains(&*project.dir.path().to_string_lossy()),
+            "{gap:?}"
+        );
+    }
+
+    /// Only a MERGE that has to name every column needs the compiler, and the
+    /// PostgreSQL `MERGE` it renders is one statement; the `on_conflict` form
+    /// and Redshift's are not, and stay unexplained.
+    #[test]
+    fn which_dialects_and_strategies_list_merge_columns() {
+        use super::super::run_incremental::merge_lists_columns;
+        use rocky_postgres::config::MergeMode;
+        use rocky_postgres::dialect::{PostgresDialect, RedshiftDialect};
+
+        let model = |update_columns| {
+            rocky_ir::ModelIr::transformation(
+                rocky_ir::TargetRef {
+                    catalog: String::new(),
+                    schema: "s".into(),
+                    table: "t".into(),
+                },
+                rocky_ir::MaterializationStrategy::Merge {
+                    unique_key: vec!["id".into()],
+                    update_columns,
+                },
+                vec![],
+                "SELECT 1 AS id, 2 AS v".into(),
+                rocky_ir::GovernanceConfig {
+                    permissions_file: None,
+                    auto_create_catalogs: false,
+                    auto_create_schemas: false,
+                },
+                None,
+                None,
+            )
+        };
+        let all = model(rocky_ir::ColumnSelection::All);
+        let explicit = model(rocky_ir::ColumnSelection::Explicit(vec!["v".into()]));
+        let spark = rocky_spark::dialect::SparkDialect::default();
+        let postgres = PostgresDialect::new();
+        assert!(merge_lists_columns(&all, &postgres));
+        assert!(!merge_lists_columns(&explicit, &postgres));
+        assert!(!merge_lists_columns(&all, &spark));
+
+        let mut listed = all.clone();
+        listed.typed_columns = ["id", "v"]
+            .map(|name| rocky_ir::TypedColumn {
+                name: name.into(),
+                data_type: rocky_ir::RockyType::Unknown,
+                nullable: true,
+            })
+            .to_vec();
+        let gate = |dialect: &dyn SqlDialect| {
+            let statements =
+                rocky_core::sql_gen::generate_transformation_sql(&listed, dialect).unwrap();
+            single_explainable_statement(
+                &statements,
+                &listed.sql,
+                rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
+            )
+        };
+        // The same answer is known before the columns are.
+        let probe_gate = |dialect: &dyn SqlDialect| {
+            let probe = super::super::run_incremental::listed_merge_probe(&all, dialect).unwrap();
+            single_explainable_statement(
+                &[probe],
+                "SELECT 1",
+                rocky_compiler::operand_check::OperandDialect::parse_dialect_of(dialect.name()),
+            )
+        };
+        probe_gate(&postgres).unwrap();
+        probe_gate(&PostgresDialect::with_merge_mode(MergeMode::OnConflict)).unwrap_err();
+        probe_gate(&RedshiftDialect::new()).unwrap_err();
+        let merge = gate(&postgres).unwrap();
+        assert!(merge.starts_with("MERGE INTO"), "{merge}");
+        gate(&PostgresDialect::with_merge_mode(MergeMode::OnConflict)).unwrap_err();
+        gate(&RedshiftDialect::new()).unwrap_err();
     }
 }

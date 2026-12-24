@@ -2718,7 +2718,12 @@ impl RockyMcpServer {
 
         let base_ir = commands::project_ir_from_compile(&base_compile);
         let head_ir = commands::project_ir_from_compile(&head_compile);
-        let findings = rocky_core::breaking_change::diff_project_ir(&base_ir, &head_ir);
+        let findings = rocky_core::breaking_change::diff_project_ir_with_keys(
+            &base_ir,
+            &base_compile.surrogate_keys,
+            &head_ir,
+            &head_compile.surrogate_keys,
+        );
 
         let breaking_count = findings.iter().filter(|f| f.is_breaking()).count();
         let lite = findings.iter().map(breaking_finding_lite).collect();
@@ -3603,8 +3608,10 @@ impl RockyMcpServer {
          required/protected columns and per-column types; the draft is compile-verified against \
          the model's inferred schema before it is returned. Returns the contract TOML as a DRAFT \
          — hand it to `draft_contract` to write + policy-gate it, or save it next to the model and \
-         run `compile`; it mutates nothing itself. The model's target table must be materialized. \
-         Egress: only aggregate STATISTICS (row/null/distinct counts) are sent to the LLM — no raw \
+         run `compile`; it mutates nothing itself. Also returns matching data checks from the same \
+         profile in `checks_toml` (`[[tests]]` blocks) — hand them to `draft_check`. No \
+         accepted_values check is drafted here, because no cell value is read. The model's target \
+         table must be materialized. Egress: only aggregate STATISTICS (row/null/distinct counts) are sent to the LLM — no raw \
          cell values. Requires ANTHROPIC_API_KEY in the server environment — without it (or when \
          the target isn't reachable), `contract_toml` is null and `message` explains why."
     )]
@@ -3645,6 +3652,21 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&model_name));
         }
 
+        // An ephemeral model has no table: refuse before any query.
+        let no_table = compiled
+            .project
+            .models
+            .iter()
+            .find(|m| m.config.name == model_name)
+            .and_then(rocky_cli::commands::no_table_reason);
+        if no_table.is_some() {
+            return Ok(Json(AiContractResult {
+                model: model_name,
+                message: no_table,
+                ..Default::default()
+            }));
+        }
+
         // Type the leaf sources from the warehouse and compile again, for
         // this tool only. A transformation-only project has an empty schema
         // cache, so every leaf column is otherwise `Unknown`: the validator
@@ -3680,6 +3702,26 @@ impl RockyMcpServer {
             .await
             .map_err(|e| ToolError::ai_error(format!("contract draft failed: {e}")))?;
 
+        // The checks come from the same profile and the accepted contract.
+        let model = compiled
+            .project
+            .models
+            .iter()
+            .find(|m| m.config.name == model_name)
+            .ok_or_else(|| ToolError::model_not_found(&model_name))?;
+        let adapter = self
+            .warehouse_adapter()
+            .map_err(|e| ToolError::config_invalid(format!("{e:#}")))?
+            .ok_or_else(|| ToolError::config_invalid("no warehouse adapter is configured"))?;
+        let checks = rocky_ai::checks::draft_checks(
+            &profile,
+            &drafted,
+            &model.config.strategy,
+            &model.config.tests,
+            adapter.dialect(),
+        )
+        .map_err(|e| ToolError::ai_error(format!("check draft failed: {e}")))?;
+
         Ok(Json(AiContractResult {
             model: model_name,
             contract_toml: Some(drafted.toml),
@@ -3689,6 +3731,9 @@ impl RockyMcpServer {
             unmatched_columns: drafted.unmatched_columns,
             unproven_non_null: drafted.unproven_non_null,
             unresolved_sources,
+            checks_toml: (!checks.tests.is_empty()).then_some(checks.toml),
+            check_notes: checks.notes,
+            contract_notes: rocky_cli::commands::contract_notes(model, &self.models_dir),
         }))
     }
 
@@ -4570,6 +4615,34 @@ impl RockyMcpServer {
             || self.models_dir.join(format!("{stem}.rocky")).exists()
     }
 
+    /// Refuse to write for a model whose settings are in `---toml`
+    /// frontmatter. Every draft write here goes to `<stem>.toml`, and the
+    /// loader would read that file in place of the frontmatter.
+    fn refuse_inline_settings(&self, paths: &DraftPaths) -> Result<(), Json<ToolError>> {
+        let shown = rel_display(&self.root, &paths.sql_path);
+        let inline = rocky_core::models::settings_are_inline(&paths.sql_path).map_err(|e| {
+            ToolError::internal(
+                format!("failed to read {shown}: {e}"),
+                "Ensure the model file is readable, then retry.",
+            )
+        })?;
+        if !inline {
+            return Ok(());
+        }
+        let sidecar = rel_display(&self.root, &paths.sidecar_path);
+        Err(ToolError::invalid_argument(
+            format!(
+                "model '{}' keeps its settings in `---toml` frontmatter in {shown}. Creating \
+                 {sidecar} would replace them. Nothing was written.",
+                paths.stem
+            ),
+            format!(
+                "Edit {shown} directly, and add any new tables inside its `---toml` block. Or \
+                 move the whole block into {sidecar}, delete it from the SQL file, then retry."
+            ),
+        ))
+    }
+
     /// Consult the agent-policy plane for a `propose`-class authorship of `stem`,
     /// scoped to a stable `decision_id`. Mirrors the gate `draft_model` and the
     /// `propose` tool share (`evaluate_apply_policy`) so a write into a governed
@@ -4786,6 +4859,10 @@ impl RockyMcpServer {
     ) -> ToolResult<DraftModelResult> {
         let args = params.0;
         let paths = self.resolve_draft_paths(&args.name)?;
+
+        // An inline model would get a sidecar that replaces its frontmatter,
+        // and its SQL file would lose that block to the new body.
+        self.refuse_inline_settings(&paths)?;
 
         // A cold project may not have a models/ directory yet.
         std::fs::create_dir_all(&self.models_dir).map_err(|e| {
@@ -5279,6 +5356,8 @@ impl RockyMcpServer {
             return Err(ToolError::model_not_found(&paths.stem));
         }
 
+        self.refuse_inline_settings(&paths)?;
+
         // Snapshot the sidecar so a DENY (or a failure/panic before the
         // verdict) restores the model's PRIOR sidecar (the name/intent
         // draft_model wrote), never deletes it — the check is what rolls back,
@@ -5470,6 +5549,8 @@ impl RockyMcpServer {
         if !self.model_source_exists(&paths.stem) {
             return Err(ToolError::model_not_found(&paths.stem));
         }
+
+        self.refuse_inline_settings(&paths)?;
 
         // Snapshot the sidecar so a DENY (or a write/compile failure, or a
         // panic before the verdict) restores the model's PRIOR sidecar bytes.

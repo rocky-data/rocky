@@ -110,6 +110,17 @@ pub struct ModelSchema {
     /// edge of such a column is a possible read, not a certain one.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub shared_name_columns: BTreeSet<String>,
+    /// Output columns that a `[[surrogate_key]]` name repeats, ignoring ASCII
+    /// case (#3259). The run would add the key beside the column, so no key is
+    /// listed in [`Self::columns`] for it. Read by `E075`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_key_repeats: Vec<String>,
+    /// Whether each name in [`Self::columns`] was written quoted (#3262), kept
+    /// through a `SELECT *` over project models. A name that is absent has no
+    /// known quoting, such as one a star takes from a source table, a CTE or a
+    /// subquery. Read by `E075`. Not serialized.
+    #[serde(skip)]
+    pub name_quoting: HashMap<String, bool>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -130,6 +141,12 @@ pub struct ModelSchema {
     /// hand-built graph: read it through [`Self::named_read`]. Not serialized.
     #[serde(skip)]
     pub reads: Option<HashMap<String, ReadTarget>>,
+    /// Models a read of this model may reach although [`Self::reads`] does
+    /// not bind it to them (#3059): an ambiguous or unsure read, a binding
+    /// dropped to break a cycle (`D013`), or a qualified read that several
+    /// upstream models write. Not serialized.
+    #[serde(skip)]
+    pub possible_reads: HashSet<String>,
 }
 
 /// What a bare name read in a model's SQL reaches when it runs (#2674).
@@ -175,17 +192,6 @@ pub enum NamedRead {
     NotComputed,
 }
 
-/// Whether the read binding decides what a bare read spelled with model
-/// `name` reaches (#2674). Only for a name with no upper-case letter: lineage
-/// lowercases a nested read, so a mixed-case name's nested reads bind under
-/// another spelling, and an exact-name binding (such as an ephemeral model's)
-/// can be missed. A read of a mixed-case model name is typed as before #2674:
-/// from the model, and a star expands it when the reader depends on it.
-#[must_use]
-pub fn binding_decides(name: &str) -> bool {
-    !name.bytes().any(|b| b.is_ascii_uppercase())
-}
-
 impl ModelSchema {
     /// Whether [`Self::columns`] is provably the model's **entire** output
     /// schema, so that "column X is absent" is a fact rather than a gap in
@@ -225,9 +231,6 @@ impl ModelSchema {
     /// without rewriting a read, so the name alone never says.
     #[must_use]
     pub fn named_read(&self, name: &str) -> NamedRead {
-        if !binding_decides(name) {
-            return NamedRead::ThatModel;
-        }
         let Some(reads) = &self.reads else {
             return NamedRead::NotComputed;
         };
@@ -260,16 +263,14 @@ impl ModelSchema {
     }
 
     /// Whether some read of this model reaches the project model `model`
-    /// (#3059). `true` where the bindings do not decide: a mixed-case name
-    /// ([`binding_decides`]), or a schema built without bindings. A model
-    /// only listed in `depends_on` is not reached.
+    /// (#3059). `true` for a schema built without bindings. A model only
+    /// listed in `depends_on` is not reached.
     pub(crate) fn reads_model(&self, model: &str) -> bool {
-        !binding_decides(model)
-            || self.reads.as_ref().is_none_or(|reads| {
-                reads
-                    .values()
-                    .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
-            })
+        self.reads.as_ref().is_none_or(|reads| {
+            reads
+                .values()
+                .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
+        })
     }
 
     #[must_use]
@@ -287,6 +288,70 @@ pub(crate) struct DefaultSchema {
     /// The models a bare read reaches: their table is in [`Self::schema`],
     /// or they are inlined by name (ephemeral).
     pub(crate) writers: HashSet<String>,
+    /// Set for a warehouse that matches names by exact spelling.
+    pub(crate) exact: Option<ExactReads>,
+}
+
+/// What an exact-spelling warehouse needs a read to be before it reaches a
+/// model.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactReads {
+    /// The one spelling a bare read must have to reach each writer: its
+    /// table, or its name when it is ephemeral.
+    spelling: HashMap<String, String>,
+    /// Per reader, the models one of its reads reaches.
+    reached: HashMap<String, HashSet<String>>,
+    /// Per reader, the models one of its bare reads is bound to but spelled
+    /// so that it cannot reach them.
+    missed: HashMap<String, HashSet<String>>,
+}
+
+impl DefaultSchema {
+    /// Whether the bare read spelled `read` can reach the table `model`
+    /// writes. Always true where names fold.
+    pub(crate) fn spells(&self, model: &str, read: &str) -> bool {
+        self.exact.as_ref().is_none_or(|exact| {
+            // Quotes are not part of the name.
+            let read = rocky_core::physical_edges::unquote_identifier(read);
+            exact.spelling.get(model).is_some_and(|s| *s == read)
+        })
+    }
+
+    /// Whether some bare read of `reader` is bound to `model` and cannot reach
+    /// it by its spelling. A check keyed by the model's name cannot tell that
+    /// read from another one of `reader` that does reach it. Always false
+    /// where names fold.
+    pub(crate) fn misses(&self, reader: &str, model: &str) -> bool {
+        self.exact.as_ref().is_some_and(|exact| {
+            exact
+                .missed
+                .get(reader)
+                .is_some_and(|models| models.contains(model))
+        })
+    }
+
+    /// Whether any read of `reader` reaches the table `model` writes. Always
+    /// true where names fold.
+    pub(crate) fn reaches(&self, reader: &str, model: &str) -> bool {
+        self.exact.as_ref().is_none_or(|exact| {
+            exact
+                .reached
+                .get(reader)
+                .is_some_and(|models| models.contains(model))
+        })
+    }
+
+    /// The key of a cached source schema for a bare read. An exact-spelling
+    /// warehouse writes no cache entries, and their keys are lower-cased, so
+    /// it has none.
+    pub(crate) fn cache_keys(&self, read: &str) -> Option<[String; 2]> {
+        self.exact.is_none().then(|| {
+            [
+                format!("{}.{read}", self.schema),
+                rocky_core::schema_cache::bare_read_cache_key(&self.schema, read),
+            ]
+        })
+    }
 }
 
 /// The full semantic graph for a project.
@@ -454,9 +519,8 @@ impl SemanticGraph {
     /// binding, as the DAG does.
     ///
     /// Looked up by name, as before #2674, where the bindings do not decide:
-    /// a qualified read, a mixed-case model name ([`binding_decides`]), a read
-    /// the bindings do not list, or a schema built without them (a graph read
-    /// back from JSON).
+    /// a qualified read, a read the bindings do not list, or a schema built
+    /// without them (a graph read back from JSON).
     #[must_use]
     pub fn read_model(&self, reader: &str, read: &str) -> Option<&str> {
         let by_name = || {
@@ -464,7 +528,7 @@ impl SemanticGraph {
                 .get_key_value(read)
                 .map(|(name, _)| name.as_str())
         };
-        if read.contains('.') || (self.models.contains_key(read) && !binding_decides(read)) {
+        if read.contains('.') {
             return by_name();
         }
         let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
@@ -481,26 +545,38 @@ impl SemanticGraph {
     }
 
     /// Whether `reader` may read the output of project model `model` (#2695).
-    /// `false` only when the read bindings prove it does not: no read of the
-    /// reader binds to `model`, and its read spelled with `model`'s name
-    /// reaches another table (a source, or a model that writes a table of
-    /// that name). A `depends_on` entry orders the run but rewrites no read,
-    /// so a model the reader lists there may still be one it never reads.
+    ///
+    /// `true` when a read of the reader binds to `model` and can reach it, or
+    /// may reach it ([`ModelSchema::possible_reads`]), or the read bindings
+    /// were not computed. On a warehouse that matches names by exact spelling,
+    /// a binding no read can reach is `false`. A model no read names, such as a `depends_on` entry that
+    /// only orders the run, is `true` only when Rocky does not know all the
+    /// reader reads ([`ModelSchema::lineage_is_incomplete`]). A read spelled
+    /// with `model`'s name that reaches another table stays `false`.
     ///
     /// Surfaces that list what a model reads (LSP hover, quick fixes, AI
     /// prompts) filter the reader's upstream models with this.
     #[must_use]
     pub fn may_read_model(&self, reader: &str, model: &str) -> bool {
-        if !binding_decides(model) {
-            return true;
-        }
-        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+        let Some(schema) = self.models.get(reader) else {
             return true;
         };
-        reads
-            .values()
-            .any(|target| matches!(target, ReadTarget::Model(m) if m == model))
-            || !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model))
+        let Some(reads) = schema.reads.as_ref() else {
+            return true;
+        };
+        // A binding orders the run and carries lineage even where no read of
+        // the reader is spelled so as to reach the model's table.
+        let reaches = self
+            .default_schema
+            .as_ref()
+            .is_none_or(|d| d.reaches(reader, model));
+        (reaches
+            && reads
+                .values()
+                .any(|target| matches!(target, ReadTarget::Model(m) if m == model)))
+            || schema.possible_reads.contains(model)
+            || (schema.lineage_is_incomplete()
+                && !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model)))
     }
 
     /// The upstream models of `reader` whose output it may read
@@ -729,6 +805,82 @@ pub(crate) fn is_plain_star(item: &sqlparser::ast::SelectItem) -> bool {
     }
 }
 
+/// The columns a star returns over one source of a derived table or `WITH`
+/// body, as `(output name, source column, effect)`. The inner star's
+/// modifiers act on the source's names, then a column list renames them
+/// ([`lineage::TableReference::derived_column_list`], #3197), then the outer
+/// star's modifiers act on the new names. With
+/// [`lineage::TableReference::derived_list_unplaced`] set, no name has a
+/// source column, also when a star excluded every listed name.
+fn star_columns<'a>(
+    names: impl Iterator<Item = &'a str>,
+    table_ref: &'a lineage::TableReference,
+    outer: &lineage::StarModifiers,
+    source_names: &[&str],
+    positions_known: bool,
+) -> Vec<(&'a str, Option<&'a str>, StarColumn)> {
+    let inner = table_ref.star_modifiers.for_relation(source_names);
+    let list = &table_ref.derived_column_list;
+    if list.is_empty() {
+        let through = outer
+            .over(&table_ref.star_modifiers)
+            .for_relation(source_names);
+        let placed = !table_ref.derived_list_unplaced;
+        return names
+            .map(|name| (name, placed.then_some(name), through.column(name)))
+            .collect();
+    }
+    let kept = names.filter(|name| inner.column(name) != StarColumn::Excluded);
+    let positions_known = positions_known && !table_ref.derived_list_unplaced;
+    through_column_list(kept, list, positions_known)
+        .into_iter()
+        .map(|(name, source)| {
+            let effect = match outer.column(name) {
+                StarColumn::Kept
+                    if source.is_some_and(|s| inner.column(s) == StarColumn::Replaced) =>
+                {
+                    StarColumn::Replaced
+                }
+                effect => effect,
+            };
+            (name, source, effect)
+        })
+        .collect()
+}
+
+/// The columns a star returns over a table read with a column list on its
+/// alias, `FROM u AS k(z)` (#3197), as `(output name, table column)`. The
+/// list renames the first of `names`, the table's columns, by position. With
+/// `positions_known` unset, `names` may miss columns or be out of order, so
+/// which were renamed is unknown: every listed and every known name is
+/// returned, none traced. With no known column the list claims none either, as
+/// a partial list would narrow a `MERGE` (#3192). An empty `list` returns
+/// `names` unchanged.
+fn through_column_list<'a>(
+    names: impl Iterator<Item = &'a str>,
+    list: &'a [String],
+    positions_known: bool,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let names: Vec<&str> = names.collect();
+    if list.is_empty() {
+        return names.into_iter().map(|n| (n, Some(n))).collect();
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let listed = list.iter().map(String::as_str);
+    if positions_known {
+        let rest = names.iter().skip(list.len()).map(|&n| (n, Some(n)));
+        listed
+            .enumerate()
+            .map(|(i, out)| (out, names.get(i).copied()))
+            .chain(rest)
+            .collect()
+    } else {
+        listed.chain(names).map(|n| (n, None)).collect()
+    }
+}
+
 /// Whether `sql` has the one shape whose star Rocky can expand exactly
 /// (#2701): one `SELECT` with exactly one plain `*` and no qualified star,
 /// no lateral view and no pipe operator, reading only named tables (no
@@ -851,21 +1003,47 @@ pub fn build_semantic_graph(
     // Process models in topological order
     let default_schema = project.target_dialects.default_schema().map(|schema| {
         let folded = fold_identifier(schema);
+        let is_exact = project.target_dialects.default_schema_is_exact();
+        let ephemeral = |m: &rocky_core::models::Model| {
+            matches!(
+                m.config.strategy,
+                rocky_core::models::StrategyConfig::Ephemeral
+            )
+        };
+        let writers: Vec<&rocky_core::models::Model> = project
+            .models
+            .iter()
+            .filter(|m| {
+                ephemeral(m)
+                    || if is_exact {
+                        m.config.target.schema == schema
+                    } else {
+                        fold_identifier(&m.config.target.schema) == folded
+                    }
+            })
+            .collect();
         DefaultSchema {
             schema: schema.to_string(),
-            writers: project
-                .models
-                .iter()
-                .filter(|m| {
-                    matches!(
-                        m.config.strategy,
-                        rocky_core::models::StrategyConfig::Ephemeral
-                    ) || fold_identifier(&m.config.target.schema) == folded
-                })
-                .map(|m| m.config.name.clone())
-                .collect(),
+            exact: is_exact.then(|| ExactReads {
+                spelling: writers
+                    .iter()
+                    .map(|m| {
+                        let spelled = if ephemeral(m) {
+                            &m.config.name
+                        } else {
+                            &m.config.target.table
+                        };
+                        (m.config.name.clone(), spelled.clone())
+                    })
+                    .collect(),
+                reached: HashMap::new(),
+                missed: HashMap::new(),
+            }),
+            writers: writers.iter().map(|m| m.config.name.clone()).collect(),
         }
     });
+    let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut missed: HashMap<String, HashSet<String>> = HashMap::new();
     // Whether a bare `read` bound to model `bound`, or spelled like the table
     // the reader `bound` writes, reaches a source table instead: `bound`
     // writes another schema, and Rocky knows a table of that name in the
@@ -876,11 +1054,8 @@ pub fn build_semantic_graph(
         default_schema.as_ref().is_some_and(|d| {
             !d.writers.contains(bound)
                 && (source_schemas.contains_key(read)
-                    || source_schemas.contains_key(&format!(
-                        "{}.{}",
-                        d.schema,
-                        fold_identifier(read)
-                    )))
+                    || d.cache_keys(read)
+                        .is_some_and(|[_, key]| source_schemas.contains_key(&key)))
         })
     };
 
@@ -911,6 +1086,30 @@ pub fn build_semantic_graph(
             .copied()
             .unwrap_or_default();
         let mut reads: HashMap<String, ReadTarget> = HashMap::new();
+        let mut possible_reads: HashSet<String> = HashSet::new();
+        // The reads that may be a `WITH` name or a table (#2696).
+        let unsure = lineage_result
+            .source_tables
+            .iter()
+            .filter(|t| t.binding == lineage::TableBinding::Unsure)
+            .map(|t| &t.name)
+            .chain(lineage_result.unsure_sources.iter());
+        // Whether a bare read spelled `read` can reach `m`'s table at all.
+        let can_reach =
+            |m: &str, read: &str| default_schema.as_ref().is_none_or(|d| d.spells(m, read));
+        for name in unsure {
+            match bare_reads.bind(name, model) {
+                crate::resolve::BareBinding::Model(m) => {
+                    if can_reach(&m, name) {
+                        possible_reads.insert(m);
+                    }
+                }
+                crate::resolve::BareBinding::Ambiguous(several) => {
+                    possible_reads.extend(several.into_iter().filter(|m| can_reach(m, name)));
+                }
+                crate::resolve::BareBinding::External => {}
+            }
+        }
         let bound = lineage_result
             .source_tables
             .iter()
@@ -919,7 +1118,33 @@ pub fn build_semantic_graph(
             .chain(lineage_result.nested_sources.iter())
             .filter(|name| !name.contains('.'))
             .map(|name| {
-                let target = match bare_reads.bind(name, model) {
+                let binding = bare_reads.bind(name, model);
+                match &binding {
+                    crate::resolve::BareBinding::Model(m)
+                        if !reader_upstream.contains(m) && can_reach(m, name) =>
+                    {
+                        possible_reads.insert(m.clone());
+                    }
+                    crate::resolve::BareBinding::Ambiguous(several) => {
+                        possible_reads
+                            .extend(several.iter().filter(|m| can_reach(m, name)).cloned());
+                    }
+                    crate::resolve::BareBinding::Model(_)
+                    | crate::resolve::BareBinding::External => {}
+                }
+                if default_schema.is_some()
+                    && let crate::resolve::BareBinding::Model(m) = &binding
+                {
+                    let seen = if can_reach(m, name) {
+                        &mut reached
+                    } else {
+                        &mut missed
+                    };
+                    seen.entry(model_name.clone())
+                        .or_default()
+                        .insert(m.clone());
+                }
+                let target = match binding {
                     crate::resolve::BareBinding::Model(m)
                         if reader_upstream.contains(&m) && !reads_source_instead(&m, name) =>
                     {
@@ -949,10 +1174,9 @@ pub fn build_semantic_graph(
                 (rocky_core::physical_edges::fold_identifier(name), target)
             });
         // Two spellings of one name fold to one key, and they reach one
-        // table. `bind` matches an ephemeral model's name exactly, and lineage
-        // lowercases a nested read, so a binding to a model wins over a
-        // spelling that missed it, one that reads as the model's own table
-        // included.
+        // table. `bind` matches an ephemeral model's name exactly, so a
+        // binding to a model wins over a spelling that missed it, one that
+        // reads as the model's own table included.
         for (key, target) in bound {
             match reads.entry(key) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -987,9 +1211,29 @@ pub fn build_semantic_graph(
             if let Some(m) =
                 crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
             {
+                reached
+                    .entry(model_name.clone())
+                    .or_default()
+                    .insert(m.to_string());
                 reads
                     .entry(rocky_core::physical_edges::fold_identifier(name))
                     .or_insert_with(|| ReadTarget::Model(m.to_string()));
+            } else {
+                possible_reads.extend(
+                    reader_upstream
+                        .iter()
+                        .filter(|up| {
+                            model_by_name.get(up.as_str()).is_some_and(|m| {
+                                crate::typecheck::qualified_upstream_model(
+                                    name,
+                                    std::slice::from_ref(up),
+                                    &model_by_name,
+                                )
+                                .is_some_and(|found| found == m.config.name)
+                            })
+                        })
+                        .cloned(),
+                );
             }
         }
         // A read that may be the `WITH` name or a table (#2696) is listed as
@@ -1008,31 +1252,17 @@ pub fn build_semantic_graph(
         // writes (see `NamedRead::OtherModel`), so a star over it stays
         // unexpanded: neither that model's columns nor the source's (#2674).
         let star_reads_other_model = |name: &str| {
-            binding_decides(name)
-                && model_names.contains(name)
+            model_names.contains(name)
                 && matches!(
                     reads.get(&rocky_core::physical_edges::fold_identifier(name)),
                     Some(ReadTarget::Model(m)) if m != name
                 )
         };
         // Whether this model's star over `name` reads the model of that name.
-        // For a mixed-case name, the rule before #2674: the reader depends on
-        // the model.
         let star_reads_model = |name: &str| {
-            if binding_decides(name) {
-                reads.get(&rocky_core::physical_edges::fold_identifier(name))
-                    == Some(&ReadTarget::Model(name.to_string()))
-            } else {
-                upstream_map
-                    .get(model_name.as_str())
-                    .is_some_and(|deps| deps.iter().any(|dep| dep == name))
-            }
+            reads.get(&rocky_core::physical_edges::fold_identifier(name))
+                == Some(&ReadTarget::Model(name.to_string()))
         };
-
-        // Whether `name` is a model's exact name that the binding does not
-        // decide. The type checker types it from that model, so a star must
-        // not take its names from the table the bare read reaches.
-        let typed_by_spelling = |name: &str| !binding_decides(name) && model_names.contains(name);
 
         // The model whose columns a star over `name` takes: the model of that
         // name when the read reaches it, else, when Rocky knows the default
@@ -1040,15 +1270,19 @@ pub fn build_semantic_graph(
         // schema. Same answer as the type checker (`named_read`, then
         // `bound_in_default_schema`) (#3059).
         let star_model = |name: &str| -> Option<String> {
+            // Where names match by exact spelling, a bare read reaches a
+            // model only when it is spelled as that model's table. A
+            // qualified name never is, so a star over one stays unexpanded:
+            // the binding behind it ignores case.
+            let spelled = |model: &str| can_reach(model, name);
             if star_reads_model(name) && models.contains_key(name) {
-                return Some(name.to_string());
-            }
-            if typed_by_spelling(name) {
-                return None;
+                return spelled(name).then(|| name.to_string());
             }
             let default = default_schema.as_ref()?;
             match reads.get(&fold_identifier(name))? {
-                ReadTarget::Model(m) if default.writers.contains(m) && models.contains_key(m) => {
+                ReadTarget::Model(m)
+                    if default.writers.contains(m) && models.contains_key(m) && spelled(m) =>
+                {
                     Some(m.clone())
                 }
                 _ => None,
@@ -1063,19 +1297,42 @@ pub fn build_semantic_graph(
                 return None;
             }
             source_schemas.get(name).or_else(|| {
-                let schema = &default_schema.as_ref()?.schema;
+                let [qualified, bare] = default_schema.as_ref()?.cache_keys(name)?;
                 let key = fold_identifier(name);
-                if typed_by_spelling(name)
-                    || !matches!(
-                        reads.get(&key),
-                        Some(ReadTarget::Table | ReadTarget::OwnTable)
-                    )
-                {
+                if !matches!(
+                    reads.get(&key),
+                    Some(ReadTarget::Table | ReadTarget::OwnTable)
+                ) {
                     return None;
                 }
                 source_schemas
-                    .get(&format!("{schema}.{name}"))
-                    .or_else(|| source_schemas.get(&format!("{schema}.{key}")))
+                    .get(&qualified)
+                    .or_else(|| source_schemas.get(&bare))
+            })
+        };
+
+        // Whether the columns known for a table read are all of its columns,
+        // in order, so a column list can rename them by position (#3197). A
+        // model needs a complete schema with fixed output names, and the bare
+        // read must reach it. A source schema's columns are taken as ordered.
+        let positions_known = |table: &str| -> bool {
+            let bound = star_model(table);
+            let Some((bound, upstream)) = bound.as_deref().and_then(|m| Some((m, models.get(m)?)))
+            else {
+                return true;
+            };
+            model_by_name.get(bound).is_some_and(|m| {
+                upstream.schema_is_complete()
+                    && crate::typecheck::has_provably_fixed_output_names(
+                        &m.sql,
+                        upstream.star_columns_complete,
+                        project.target_dialects.parse_dialect(bound),
+                    )
+                    && (matches!(
+                        m.config.strategy,
+                        rocky_core::models::StrategyConfig::Ephemeral
+                    ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
+                        == rocky_core::physical_edges::fold_identifier(table))
             })
         };
 
@@ -1121,6 +1378,12 @@ pub fn build_semantic_graph(
         // dominated star-expanded models.
         let mut output_columns: Vec<ColumnDef> = Vec::new();
         let mut output_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Quoting of the names the projection spells out; the star pass below
+        // adds what it takes from upstream models.
+        let mut name_quoting = crate::duplicate_output::written_quoting(
+            &model.sql,
+            project.target_dialects.parse_dialect(model_name),
+        );
 
         for col_lineage in &lineage_result.columns {
             // An output built from several columns has one lineage entry per
@@ -1214,6 +1477,8 @@ pub fn build_semantic_graph(
                 // lists the physical tables it passes through.
                 if table_ref.binding == lineage::TableBinding::Cte {
                     star_complete = false;
+                    star_unresolved |=
+                        table_ref.star_reads_with_name || table_ref.derived_list_unplaced;
                     // A CTE column built from several columns has one entry
                     // per origin: one output column, several edges (#2318).
                     let mut keep = false;
@@ -1267,26 +1532,41 @@ pub fn build_semantic_graph(
                         };
                         let inner_arc: Arc<str> = Arc::from(inner_name.as_str());
                         let inner_names = source_names(inner_name);
-                        for name in inner_columns {
-                            if through.unmodelled {
-                                break;
-                            }
-                            let effect = through.for_relation(&inner_names).column(name);
+                        if through.unmodelled {
+                            continue;
+                        }
+                        // A list over unknown positions traces no column, as
+                        // for a table read directly (#3197). The upstream may
+                        // have no known column at all.
+                        let positions_known = positions_known(inner_name);
+                        star_unresolved |=
+                            !table_ref.derived_column_list.is_empty() && !positions_known;
+                        for (name, source, effect) in star_columns(
+                            inner_columns.into_iter(),
+                            table_ref,
+                            &rel,
+                            &inner_names,
+                            positions_known,
+                        ) {
                             if effect == StarColumn::Excluded {
                                 continue;
                             }
+                            star_unresolved |= source.is_none();
                             if output_names.insert(name.to_string()) {
                                 let col_arc: Arc<str> = Arc::from(name);
                                 output_columns.push(ColumnDef {
                                     name: name.to_string(),
                                 });
+                                let Some(source) = source else {
+                                    continue;
+                                };
                                 if effect == StarColumn::Replaced {
                                     continue;
                                 }
                                 edges.push(LineageEdge {
                                     source: QualifiedColumn {
                                         model: inner_arc.clone(),
-                                        column: col_arc.clone(),
+                                        column: Arc::from(source),
                                     },
                                     target: QualifiedColumn {
                                         model: model_name_arc.clone(),
@@ -1360,28 +1640,49 @@ pub fn build_semantic_graph(
                     {
                         star_complete = false;
                     }
-                    for col in &upstream_schema.columns {
-                        let effect = rel.column(&col.name);
+                    // An alias column list renames by position (#3197).
+                    let positions_known = positions_known(table_name);
+                    if !table_ref.column_list.is_empty() {
+                        star_complete = false;
+                        star_unresolved |= !positions_known;
+                    }
+                    let names = upstream_schema.columns.iter().map(|c| c.name.as_str());
+                    for (name, source) in
+                        through_column_list(names, &table_ref.column_list, positions_known)
+                    {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if star_complete && !star_names.insert(col.name.to_lowercase()) {
+                        star_unresolved |= source.is_none();
+                        if star_complete && !star_names.insert(name.to_lowercase()) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        if output_names.insert(name.to_string()) {
+                            // A column list or a `REPLACE` changes what is
+                            // written, so only a plain pass-through keeps it.
+                            if table_ref.column_list.is_empty()
+                                && effect != StarColumn::Replaced
+                                && let Some(quoted) = upstream_schema.name_quoting.get(name)
+                            {
+                                name_quoting.insert(name.to_string(), *quoted);
+                            }
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc
@@ -1426,32 +1727,33 @@ pub fn build_semantic_graph(
                         if through.unmodelled {
                             break;
                         }
-                        let via = through.for_relation(&source_names(inner_name));
-                        let inner_model = star_model(inner_name)
-                            .or_else(|| (!binding_decides(inner_name)).then(|| inner_name.clone()));
-                        if let Some(upstream_schema) =
+                        let inner_model = star_model(inner_name);
+                        let inner_columns: Vec<&str> = if let Some(upstream_schema) =
                             inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
-                            for col in &upstream_schema.columns {
-                                if via.column(&col.name) == StarColumn::Excluded {
-                                    continue;
-                                }
-                                if output_names.insert(col.name.clone()) {
-                                    output_columns.push(ColumnDef {
-                                        name: col.name.clone(),
-                                    });
-                                }
-                            }
+                            upstream_schema
+                                .columns
+                                .iter()
+                                .map(|c| c.name.as_str())
+                                .collect()
                         } else if let Some(source_cols) = star_source(inner_name) {
-                            for col in source_cols {
-                                if via.column(&col.name) == StarColumn::Excluded {
-                                    continue;
-                                }
-                                if output_names.insert(col.name.clone()) {
-                                    output_columns.push(ColumnDef {
-                                        name: col.name.clone(),
-                                    });
-                                }
+                            source_cols.iter().map(|c| c.name.as_str()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        for (name, _, effect) in star_columns(
+                            inner_columns.into_iter(),
+                            table_ref,
+                            &rel,
+                            &source_names(inner_name),
+                            positions_known(inner_name),
+                        ) {
+                            if effect != StarColumn::Excluded
+                                && output_names.insert(name.to_string())
+                            {
+                                output_columns.push(ColumnDef {
+                                    name: name.to_string(),
+                                });
                             }
                         }
                     }
@@ -1460,23 +1762,28 @@ pub fn build_semantic_graph(
                     // fewer columns than the table has.
                     star_complete = false;
                     // External source with known schema
-                    for col in source_cols {
-                        let effect = rel.column(&col.name);
+                    let names = source_cols.iter().map(|c| c.name.as_str());
+                    for (name, source) in through_column_list(names, &table_ref.column_list, true) {
+                        let effect = rel.column(name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
-                        if output_names.insert(col.name.clone()) {
-                            let col_arc: Arc<str> = Arc::from(col.name.as_str());
+                        star_unresolved |= source.is_none();
+                        if output_names.insert(name.to_string()) {
+                            let col_arc: Arc<str> = Arc::from(name);
                             output_columns.push(ColumnDef {
-                                name: col.name.clone(),
+                                name: name.to_string(),
                             });
+                            let Some(source) = source else {
+                                continue;
+                            };
                             if effect == StarColumn::Replaced {
                                 continue;
                             }
                             edges.push(LineageEdge {
                                 source: QualifiedColumn {
                                     model: table_name_arc.clone(), // cheap: atomic inc
-                                    column: col_arc.clone(),       // cheap: atomic inc
+                                    column: Arc::from(source),
                                 },
                                 target: QualifiedColumn {
                                     model: model_name_arc.clone(), // cheap: atomic inc
@@ -1496,8 +1803,7 @@ pub fn build_semantic_graph(
         // A `[[surrogate_key]]` column: `rocky run` wraps the model's SELECT
         // as `SELECT *, <hash> AS <name> FROM (...)`, so the table holds it
         // (#2705). Not where the run adds no key: an ephemeral model (readers
-        // inline it unwrapped), and `time_interval` / `microbatch`, which
-        // build from the bare model SQL. Only on a schema that is complete
+        // inline it unwrapped). Only on a schema that is complete
         // without the key: on a partial list the key would be the one typed
         // column, and a `merge` would update only the key. A key name that
         // repeats an output column, or keys Rocky cannot read, leave the
@@ -1509,10 +1815,10 @@ pub fn build_semantic_graph(
         let run_adds_key = !matches!(
             model.config.strategy,
             rocky_core::models::StrategyConfig::Ephemeral
-                | rocky_core::models::StrategyConfig::TimeInterval { .. }
-                | rocky_core::models::StrategyConfig::Microbatch { .. }
         );
+        let mut surrogate_key_repeats = Vec::new();
         if run_adds_key && complete_without_key {
+            let selected = output_columns.len();
             match rocky_core::models::surrogate_keys_for_model_file(&model.file_path) {
                 Ok(Some((_, specs))) => {
                     for spec in specs {
@@ -1520,9 +1826,17 @@ pub fn build_semantic_graph(
                             .iter()
                             .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
                         if repeats {
+                            surrogate_key_repeats.extend(
+                                output_columns[..selected]
+                                    .iter()
+                                    .filter(|c| c.name.eq_ignore_ascii_case(&spec.name))
+                                    .map(|c| c.name.clone()),
+                            );
                             unresolved_projections += 1;
                         } else {
                             output_names.insert(spec.name.clone());
+                            // The run writes the key name unquoted.
+                            name_quoting.insert(spec.name.clone(), false);
                             output_columns.push(ColumnDef { name: spec.name });
                         }
                     }
@@ -1548,6 +1862,8 @@ pub fn build_semantic_graph(
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
                 shared_name_columns: lineage_result.shared_name_columns.clone(),
+                surrogate_key_repeats,
+                name_quoting,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())
@@ -1558,12 +1874,19 @@ pub fn build_semantic_graph(
                     .unwrap_or_default(),
                 intent: model.config.intent.clone(),
                 reads: Some(reads),
+                possible_reads,
             },
         );
     }
 
     let mut graph = SemanticGraph::new(models, edges).with_row_selection_edges(row_selection_edges);
-    graph.default_schema = default_schema;
+    graph.default_schema = default_schema.map(|mut default| {
+        if let Some(exact) = default.exact.as_mut() {
+            exact.reached = reached;
+            exact.missed = missed;
+        }
+        default
+    });
     Ok(graph)
 }
 
@@ -1689,6 +2012,25 @@ mod tests {
         assert_eq!(joined("silver", Some("silver.counter")), own);
         assert_eq!(joined("silver", None), own);
         assert_eq!(joined("main", Some("main.counter")), own);
+    }
+
+    /// #3183: the source table is found under the key the schema cache writes,
+    /// which lower-cases ASCII letters only.
+    #[test]
+    fn an_own_table_read_outside_ascii_finds_the_cached_source() {
+        let mut models = vec![make_model("menu", "SELECT n + 1 AS n FROM \"CAF\u{c9}\"")];
+        models[0].config.target.schema = "silver".to_string();
+        models[0].config.target.table = "CAF\u{c9}".to_string();
+        let mut project = Project::from_models(models).unwrap();
+        project.target_dialects.set_default_schema("main");
+        let key = rocky_core::schema_cache::schema_cache_key("c", "main", "CAF\u{c9}");
+        let sources = HashMap::from([(key["c.".len()..].to_string(), Vec::new())]);
+        let read = |sources: &HashMap<String, Vec<ColumnInfo>>| {
+            let graph = build_semantic_graph(&project, sources).unwrap();
+            graph.models["menu"].reads.clone().unwrap()["caf\u{e9}"].clone()
+        };
+        assert_eq!(read(&sources), ReadTarget::Table);
+        assert_eq!(read(&HashMap::new()), ReadTarget::OwnTable);
     }
 
     /// #3061: two spellings of one name fold to one binding. The one that
@@ -1836,17 +2178,11 @@ mod tests {
         assert!(schema.schema_is_complete());
     }
 
-    /// No key column where the run adds none, and no completeness claim where
-    /// the keys cannot be read or repeat a column.
+    /// `rocky run` adds the key to a `time_interval` and a `microbatch` table
+    /// too (#3257).
     #[test]
-    fn a_surrogate_key_the_run_may_not_add_is_not_claimed() {
+    fn a_partitioned_models_surrogate_key_is_in_the_schema() {
         let dir = tempfile::tempdir().unwrap();
-        // Ephemeral: inlined into readers without the key wrap.
-        let mut model = keyed_model(dir.path(), KEY);
-        model.config.strategy = StrategyConfig::Ephemeral;
-        let schema = star_schema(vec![model], "up");
-        assert!(!schema.columns.iter().any(|c| c.name == "sk"));
-        // `time_interval` and `microbatch` build from the bare SQL.
         for strategy in [
             StrategyConfig::TimeInterval {
                 time_column: "id".into(),
@@ -1863,8 +2199,21 @@ mod tests {
             let mut model = keyed_model(dir.path(), KEY);
             model.config.strategy = strategy;
             let schema = star_schema(vec![model], "up");
-            assert!(!schema.columns.iter().any(|c| c.name == "sk"));
+            let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "name", "sk"]);
         }
+    }
+
+    /// No key column where the run adds none, and no completeness claim where
+    /// the keys cannot be read or repeat a column.
+    #[test]
+    fn a_surrogate_key_the_run_may_not_add_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Ephemeral: inlined into readers without the key wrap.
+        let mut model = keyed_model(dir.path(), KEY);
+        model.config.strategy = StrategyConfig::Ephemeral;
+        let schema = star_schema(vec![model], "up");
+        assert!(!schema.columns.iter().any(|c| c.name == "sk"));
         // A star Rocky cannot expand: the key would be the only known
         // column, and a `merge` would update only it.
         let mut model = keyed_model(dir.path(), KEY);

@@ -33,7 +33,8 @@ pub struct RetrySelection {
 ///
 /// A model is kept out of the selection only when that run holds a `success`
 /// row for it whose `sql_hash` equals the hash of the SQL the model generates
-/// now. The hash is recomputed from the model as loaded from disk, so a model
+/// now. The hash is recomputed from the model as loaded from disk, with its
+/// `[[surrogate_key]]` columns added as `rocky run` adds them, so a model
 /// whose generated SQL depends on warehouse state (an incremental model's
 /// insert, a typed merge), on `--var`, or on a Snowflake warehouse name never
 /// matches and is rerun. The selection is then closed over the model graph:
@@ -167,8 +168,22 @@ pub fn resolve_retry_failed(
             )
         })
         .filter(|m| {
+            // `rocky run` hashes the SQL with the model's surrogate key
+            // columns added.
+            let mut ir = m.to_model_ir();
+            match rocky_core::models::surrogate_keys_for_model_file(Path::new(&m.file_path)) {
+                Ok(Some((_, specs))) => {
+                    if rocky_core::models::apply_surrogate_keys(&mut ir, &specs, dialect.as_ref())
+                        .is_err()
+                    {
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return true,
+            }
             let Ok(statements) = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
-                &m.to_model_ir(),
+                &ir,
                 dialect.as_ref(),
                 None,
             ) else {

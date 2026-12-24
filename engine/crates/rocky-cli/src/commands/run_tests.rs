@@ -95,12 +95,15 @@ pub(crate) async fn evaluate_model_tests(
         return None;
     }
     info!(model = name, "tests_on_run = enforce: failing the model");
-    output.test_failed_models.insert(name.to_string());
-    Some(anyhow::anyhow!(
+    let message = format!(
         "model '{name}' failed {} error-severity test(s): {}",
         blocking.len(),
         blocking.join("; ")
-    ))
+    );
+    output
+        .test_failed_models
+        .insert(name.to_string(), message.clone());
+    Some(anyhow::anyhow!(message))
 }
 
 #[cfg(test)]

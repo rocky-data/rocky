@@ -5645,6 +5645,7 @@ fn seed_run_history(models_dir: &Path) {
         finished_at: now + chrono::Duration::seconds(2),
         status: RunStatus::Success,
         models_executed: vec![ModelExecution {
+            failure: None,
             reused_from_run_id: None,
             row_count: None,
             model_name: "orders".to_string(),
@@ -9451,6 +9452,60 @@ async fn unadvertised_methods_answer_method_not_found() {
         assert!(
             err.to_string().contains("-32601"),
             "{method} must answer -32601, got: {err}"
+        );
+    }
+
+    client.cancel().await.unwrap();
+}
+
+/// Every draft tool that writes a sidecar refuses a model whose settings are in
+/// `---toml` frontmatter: a new sidecar would replace them (#3232).
+#[tokio::test]
+async fn draft_tools_leave_an_inline_frontmatter_model_alone() {
+    let dir = TempDir::new().unwrap();
+    write_project(dir.path(), &dir.path().join("test.duckdb"));
+    let models = dir.path().join("models");
+    let inline = "---toml\nname = \"inline\"\n\n[target]\ncatalog = \"warehouse\"\n\
+                  schema = \"out\"\ntable = \"elsewhere\"\n---\nSELECT 1 AS id\n";
+    std::fs::write(models.join("inline.sql"), inline).unwrap();
+    let server = RockyMcpServer::new(dir.path().join("rocky.toml"));
+    let client = connect(server).await;
+
+    let calls = [
+        (
+            "draft_check",
+            serde_json::json!({
+                "model": "inline",
+                "spec": "[[tests]]\ntype = \"not_null\"\ncolumn = \"id\"\n",
+            }),
+        ),
+        (
+            "draft_metadata",
+            serde_json::json!({ "model": "inline", "classifications": { "id": "pii" } }),
+        ),
+        (
+            "draft_model",
+            serde_json::json!({ "name": "inline", "sql": "SELECT 2 AS id", "intent": "x" }),
+        ),
+    ];
+    for (tool, args) in calls {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .expect("tool call");
+        assert_eq!(result.is_error, Some(true), "{tool} must refuse");
+        let message = format!("{:?}", result.structured_content);
+        assert!(message.contains("frontmatter"), "{tool}: {message}");
+        assert!(
+            !models.join("inline.toml").exists(),
+            "{tool} wrote a sidecar"
+        );
+        assert_eq!(
+            std::fs::read_to_string(models.join("inline.sql")).unwrap(),
+            inline,
+            "{tool} changed the model file"
         );
     }
 
