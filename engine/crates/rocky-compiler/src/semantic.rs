@@ -4,7 +4,7 @@
 //! semantic graph tracking which source columns flow through which models to
 //! which final outputs.
 
-use rocky_core::physical_edges::fold_identifier;
+use rocky_core::physical_edges::{fold_identifier, same_identifier};
 use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -109,6 +109,11 @@ pub struct ModelSchema {
     /// listed in [`Self::columns`] for it. Read by `E075`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surrogate_key_repeats: Vec<String>,
+    /// Whether this model's warehouse matches names by exact spelling, so a
+    /// read reaches a model only when it is spelled as the model's target
+    /// (#3230). Set by the graph builder; not serialized.
+    #[serde(skip)]
+    pub exact_names: bool,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -971,7 +976,7 @@ pub fn build_semantic_graph(
         .collect();
 
     // Every model a bare read could bind to (#1354), for `reads` (#2674).
-    let bare_reads = crate::resolve::BareReadIndex::new(&project.models);
+    let bare_reads = crate::resolve::BareReadIndex::new(&project.models, &project.target_dialects);
     let model_names: std::collections::HashSet<&str> = project
         .models
         .iter()
@@ -1063,6 +1068,7 @@ pub fn build_semantic_graph(
             .get(model_name.as_str())
             .copied()
             .unwrap_or_default();
+        let exact_names = project.target_dialects.matches_names_exactly(model_name);
         let mut reads: HashMap<String, ReadTarget> = HashMap::new();
         let mut possible_reads: HashSet<String> = HashSet::new();
         // The reads that may be a `WITH` name or a table (#2696).
@@ -1133,10 +1139,7 @@ pub fn build_semantic_graph(
                     // the one bare names are read from does not read its
                     // own table when a source table of that name is known.
                     crate::resolve::BareBinding::External
-                        if rocky_core::physical_edges::fold_identifier(name)
-                            == rocky_core::physical_edges::fold_identifier(
-                                &model.config.target.table,
-                            )
+                        if same_identifier(name, &model.config.target.table, exact_names)
                             && !matches!(
                                 model.config.strategy,
                                 rocky_core::models::StrategyConfig::Ephemeral
@@ -1186,9 +1189,12 @@ pub fn build_semantic_graph(
             .chain(lineage_result.nested_sources.iter())
             .filter(|name| name.contains('.'));
         for name in qualified {
-            if let Some(m) =
-                crate::typecheck::qualified_upstream_model(name, reader_upstream, &model_by_name)
-            {
+            if let Some(m) = crate::typecheck::qualified_upstream_model(
+                name,
+                reader_upstream,
+                &model_by_name,
+                exact_names,
+            ) {
                 reached
                     .entry(model_name.clone())
                     .or_default()
@@ -1206,6 +1212,7 @@ pub fn build_semantic_graph(
                                     name,
                                     std::slice::from_ref(up),
                                     &model_by_name,
+                                    exact_names,
                                 )
                                 .is_some_and(|found| found == m.config.name)
                             })
@@ -1309,8 +1316,7 @@ pub fn build_semantic_graph(
                     && (matches!(
                         m.config.strategy,
                         rocky_core::models::StrategyConfig::Ephemeral
-                    ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
-                        == rocky_core::physical_edges::fold_identifier(table))
+                    ) || same_identifier(&m.config.target.table, table, exact_names))
             })
         };
 
@@ -1602,8 +1608,7 @@ pub fn build_semantic_graph(
                         matches!(
                             m.config.strategy,
                             rocky_core::models::StrategyConfig::Ephemeral
-                        ) || rocky_core::physical_edges::fold_identifier(&m.config.target.table)
-                            == rocky_core::physical_edges::fold_identifier(table_name)
+                        ) || same_identifier(&m.config.target.table, table_name, exact_names)
                     });
                     if !upstream_schema.schema_is_complete()
                         || is_snapshot
@@ -1824,6 +1829,7 @@ pub fn build_semantic_graph(
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
                 surrogate_key_repeats,
+                exact_names,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())

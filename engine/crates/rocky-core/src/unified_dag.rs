@@ -1177,7 +1177,10 @@ pub fn build_runtime_dag_with_model_edges(
                 let input = PhysicalEdgeModel::from_model(m)
                     .with_parse_dialect(parse_dialect_of(&m.config.name))
                     .with_effective_catalog(catalog)
-                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
+                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"))
+                    .with_exact_names(
+                        adapter_type.is_some_and(|t| t.eq_ignore_ascii_case("clickhouse")),
+                    );
                 let input = match adapter {
                     Some(adapter) => input.with_adapter(adapter),
                     None => input,

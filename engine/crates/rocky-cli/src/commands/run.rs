@@ -12858,7 +12858,13 @@ fn augment_physical_read_edges(
                         .parse_dialect(&m.config.name),
                 )
                 .with_effective_catalog(default_catalog)
-                .with_two_part_reads_catalog_table(catalog_table_reads);
+                .with_two_part_reads_catalog_table(catalog_table_reads)
+                .with_exact_names(
+                    compile_result
+                        .project
+                        .target_dialects
+                        .matches_names_exactly(&m.config.name),
+                );
             if not_run.contains(&m.config.name) {
                 // A query that reads no table: a producer, never a reader.
                 input.sql = "SELECT 1";

@@ -93,6 +93,10 @@ pub struct PhysicalEdgeModel<'a> {
     /// both cases. A producer on an adapter of another known warehouse type
     /// never matches: DuckDB cannot read that table as `catalog.table`.
     pub two_part_reads_catalog_table: bool,
+    /// Whether this model's warehouse matches names by exact spelling
+    /// (ClickHouse). When set, a read of this model derives an edge only to a
+    /// producer whose target is spelled as the read (#3230).
+    pub exact_names: bool,
 }
 
 impl<'a> PhysicalEdgeModel<'a> {
@@ -115,6 +119,7 @@ impl<'a> PhysicalEdgeModel<'a> {
             materializes: !matches!(m.config.strategy, crate::models::StrategyConfig::Ephemeral),
             effective_catalog: None,
             two_part_reads_catalog_table: false,
+            exact_names: false,
         }
     }
 
@@ -130,6 +135,14 @@ impl<'a> PhysicalEdgeModel<'a> {
     #[must_use]
     pub fn with_two_part_reads_catalog_table(mut self, enabled: bool) -> Self {
         self.two_part_reads_catalog_table = enabled;
+        self
+    }
+
+    /// Record that this model's warehouse matches names by exact spelling.
+    /// See [`Self::exact_names`].
+    #[must_use]
+    pub fn with_exact_names(mut self, exact: bool) -> Self {
+        self.exact_names = exact;
         self
     }
 
@@ -289,6 +302,18 @@ pub fn unquote_identifier(s: &str) -> String {
     }
 }
 
+/// Whether two parts of a name are one name: by exact spelling when `exact`
+/// (a warehouse where `Orders` and `orders` are two tables, #3230), else
+/// ignoring case. Quotes are not part of the name either way.
+#[must_use]
+pub fn same_identifier(a: &str, b: &str, exact: bool) -> bool {
+    if exact {
+        unquote_identifier(a) == unquote_identifier(b)
+    } else {
+        fold_identifier(a) == fold_identifier(b)
+    }
+}
+
 /// Whether a bare reference spelled with `model_name` names the table this
 /// model actually writes.
 ///
@@ -376,6 +401,25 @@ fn bind_catalogless<'a>(
     }
 }
 
+/// Whether the read written as `parts` (table last) spells `producer`'s
+/// target. Always true unless `exact`: the caller's folded lookup has already
+/// matched. An empty declared catalog is the established one.
+fn spelled_as(producer: &PhysicalEdgeModel<'_>, parts: &[&str], exact: bool) -> bool {
+    if !exact {
+        return true;
+    }
+    let catalog = if producer.catalog.is_empty() {
+        producer.effective_catalog.unwrap_or_default()
+    } else {
+        producer.catalog
+    };
+    parts
+        .iter()
+        .rev()
+        .zip([producer.table, producer.schema, catalog])
+        .all(|(read, target)| same_identifier(read, target, true))
+}
+
 /// Derive physical-read ordering edges for `models`.
 ///
 /// `existing` is the name-level dependency relation already present in the
@@ -416,8 +460,8 @@ pub fn derive_physical_edges(
     // producer (the label-heuristic HashMap overwrite bug class).
     let mut by_three: BTreeMap<(String, String, String), Vec<&PhysicalEdgeModel<'_>>> =
         BTreeMap::new();
-    let mut by_two: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
-    let mut by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut by_two: BTreeMap<(String, String), Vec<&PhysicalEdgeModel<'_>>> = BTreeMap::new();
+    let mut by_table: BTreeMap<String, Vec<&PhysicalEdgeModel<'_>>> = BTreeMap::new();
     // `(catalog, table)` → producers, for a two-part read that a DuckDB reader
     // binds as `catalog.table` (#2824). A catalogless target counts in its
     // established catalog; one with no established catalog is not indexed.
@@ -437,7 +481,7 @@ pub fn derive_physical_edges(
             fold_identifier(m.table),
         );
         let key2 = (key3.1.clone(), key3.2.clone());
-        by_table.entry(key3.2.clone()).or_default().push(m.name);
+        by_table.entry(key3.2.clone()).or_default().push(m);
         let read_catalog = if key3.0.is_empty() {
             m.effective_catalog.map(fold_identifier).unwrap_or_default()
         } else {
@@ -451,7 +495,7 @@ pub fn derive_physical_edges(
         }
         models_by_two.entry(key2.clone()).or_default().push(m);
         by_three.entry(key3).or_default().push(m);
-        by_two.entry(key2).or_default().push(m.name);
+        by_two.entry(key2).or_default().push(m);
     }
     for same_target in by_three.values() {
         for (index, first) in same_target.iter().enumerate() {
@@ -526,12 +570,17 @@ pub fn derive_physical_edges(
         // writes, so it orders like a bare read, one tier below (#2696).
         for read in &reads.unsure {
             for p in by_table.get(&fold_identifier(read)).into_iter().flatten() {
-                if *p != m.name {
+                if p.name != m.name && spelled_as(p, &[read.as_str()], m.exact_names) {
+                    let p = p.name;
                     candidates.insert((Evidence::Unsure, m.name.to_string(), p.to_string()));
                 }
             }
         }
         for r in reads.tables {
+            let written: Vec<&str> = r.split('.').collect();
+            // Every lookup below is keyed folded; a reader whose warehouse
+            // matches names exactly then drops the producers it cannot name.
+            let spelled = |p: &&PhysicalEdgeModel<'_>| spelled_as(p, &written, m.exact_names);
             let parts: Vec<String> = r.split('.').map(fold_identifier).collect();
             let (evidence, producers): (Evidence, Vec<&str>) = match parts.as_slice() {
                 [catalog, schema, table] => {
@@ -539,6 +588,7 @@ pub fn derive_physical_edges(
                     let exact: Vec<&str> = all_exact
                         .into_iter()
                         .flatten()
+                        .filter(|p| spelled(p))
                         .filter(|p| p.adapter == m.adapter)
                         .map(|p| p.name)
                         .collect();
@@ -554,16 +604,26 @@ pub fn derive_physical_edges(
                         let at_schema_table: Vec<&PhysicalEdgeModel<'_>> = models_by_two
                             .get(&(schema.clone(), table.clone()))
                             .map(|found| {
-                                found.iter().copied().filter(|p| p.name != m.name).collect()
+                                found
+                                    .iter()
+                                    .copied()
+                                    .filter(|p| p.name != m.name && spelled(p))
+                                    .collect()
                             })
                             .unwrap_or_default();
                         match bind_catalogless(catalog, &at_schema_table) {
-                            Binding::Nothing => match all_exact {
-                                Some(found) => {
-                                    (Evidence::Exact3, found.iter().map(|p| p.name).collect())
+                            Binding::Nothing => {
+                                let found: Vec<&str> = all_exact
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|p| spelled(p))
+                                    .map(|p| p.name)
+                                    .collect();
+                                if found.is_empty() {
+                                    continue;
                                 }
-                                None => continue,
-                            },
+                                (Evidence::Exact3, found)
+                            }
                             Binding::Producer(producer) => (Evidence::Fallback, vec![producer]),
                             Binding::Unbound { candidates, reason } => {
                                 let read = parts.join(".");
@@ -582,7 +642,15 @@ pub fn derive_physical_edges(
                 }
                 [schema, table] => {
                     let key = (schema.clone(), table.clone());
-                    let by_schema = by_two.get(&key);
+                    let by_schema: Option<Vec<&str>> = by_two.get(&key).and_then(|found| {
+                        let found: Vec<&str> = found
+                            .iter()
+                            .copied()
+                            .filter(spelled)
+                            .map(|p| p.name)
+                            .collect();
+                        (!found.is_empty()).then_some(found)
+                    });
                     // DuckDB also binds `x.table` as `catalog.table` (#2824).
                     // That reading is a guess about which one the SQL means,
                     // so it orders like a bare read: the loosest tier, where
@@ -599,7 +667,9 @@ pub fn derive_physical_edges(
                             ) {
                                 continue;
                             }
-                            if p.name != m.name && !by_schema.is_some_and(|s| s.contains(&p.name)) {
+                            if p.name != m.name
+                                && !by_schema.as_ref().is_some_and(|s| s.contains(&p.name))
+                            {
                                 candidates.insert((
                                     Evidence::Bare,
                                     m.name.to_string(),
@@ -609,7 +679,7 @@ pub fn derive_physical_edges(
                         }
                     }
                     match by_schema {
-                        Some(found) => (Evidence::Exact2, found.clone()),
+                        Some(found) => (Evidence::Exact2, found),
                         None => continue,
                     }
                 }
@@ -619,7 +689,15 @@ pub fn derive_physical_edges(
                 // matches an in-run model's TABLE component may be that very
                 // table — match on the table alone, in the loosest tier.
                 [table] => match by_table.get(table) {
-                    Some(found) => (Evidence::Bare, found.clone()),
+                    Some(found) => (
+                        Evidence::Bare,
+                        found
+                            .iter()
+                            .copied()
+                            .filter(spelled)
+                            .map(|p| p.name)
+                            .collect(),
+                    ),
                     None => continue,
                 },
                 _ => continue,
@@ -835,6 +913,7 @@ mod tests {
             materializes: true,
             effective_catalog: None,
             two_part_reads_catalog_table: false,
+            exact_names: false,
         }
     }
 
@@ -885,6 +964,38 @@ mod tests {
         // — one fold, one answer.
         assert!(bare_name_binds("customers", " customers "));
         assert!(!bare_name_binds("stg_customers", "customers"));
+    }
+
+    /// #3230: a reader on a warehouse that matches names exactly derives an
+    /// edge only to a target spelled as its read, in every read form.
+    #[test]
+    fn exact_names_derive_no_edge_from_a_read_in_another_case() {
+        for read in [
+            "Orders",
+            "main.Orders",
+            "Main.orders",
+            "db.main.Orders",
+            "Db.main.orders",
+        ] {
+            let sql = format!("SELECT id FROM {read}");
+            let producer = m("orders", "db", "main", "orders", "SELECT 1 AS id");
+            let reader = m("reader", "db", "main", "reader", &sql);
+            let folded = [producer.clone(), reader.clone()];
+            assert_eq!(derive_physical_edges(&folded, &[]).edges.len(), 1, "{read}");
+            let exact = [producer, reader.with_exact_names(true)];
+            assert!(
+                derive_physical_edges(&exact, &[]).edges.is_empty(),
+                "{read}"
+            );
+        }
+        for read in ["orders", "main.orders", "db.main.orders", "main.\"orders\""] {
+            let sql = format!("SELECT id FROM {read}");
+            let models = [
+                m("orders", "db", "main", "orders", "SELECT 1 AS id"),
+                m("reader", "db", "main", "reader", &sql).with_exact_names(true),
+            ];
+            assert_eq!(derive_physical_edges(&models, &[]).edges.len(), 1, "{read}");
+        }
     }
 
     /// #2824: DuckDB binds `c2.bad` as `catalog.table`, so a reader of it must
