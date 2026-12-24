@@ -110,17 +110,13 @@ pub(crate) fn read_surrogate_keys(compiled: &CompileResult) -> SurrogateKeys {
 
 /// Add the model's key columns to `ir.sql`, as `rocky run` does.
 ///
-/// A `time_interval` build takes no key, and an ephemeral model is inlined
-/// without one.
+/// An ephemeral model is inlined without its key.
 fn add_surrogate_keys(
     ir: &mut ModelIr,
     keys: &SurrogateKeys,
     dialect: &dyn SqlDialect,
 ) -> std::result::Result<(), String> {
-    if matches!(
-        ir.materialization,
-        MaterializationStrategy::Ephemeral | MaterializationStrategy::TimeInterval { .. }
-    ) {
+    if matches!(ir.materialization, MaterializationStrategy::Ephemeral) {
         return Ok(());
     }
     match keys.get(ir.name.as_ref()) {
@@ -1563,11 +1559,15 @@ mod surrogate_key_tests {
     /// Commit model `m` with `base_key`, then write `head_sql` and `head_key`
     /// to the working tree and run the check.
     async fn run(base_key: &str, head_sql: &str, head_key: &str) -> IntentCheckOutput {
+        run_sidecars(&sidecar(base_key), head_sql, &sidecar(head_key)).await
+    }
+
+    async fn run_sidecars(base: &str, head_sql: &str, head: &str) -> IntentCheckOutput {
         let dir = tempfile::tempdir().unwrap();
         let models = dir.path().join("models");
         std::fs::create_dir(&models).unwrap();
         std::fs::write(models.join("m.sql"), SQL).unwrap();
-        std::fs::write(models.join("m.toml"), sidecar(base_key)).unwrap();
+        std::fs::write(models.join("m.toml"), base).unwrap();
         for args in [
             &["init", "-q"][..],
             &["add", "."][..],
@@ -1591,7 +1591,7 @@ mod surrogate_key_tests {
             assert!(status.success(), "git {args:?}");
         }
         std::fs::write(models.join("m.sql"), head_sql).unwrap();
-        std::fs::write(models.join("m.toml"), sidecar(head_key)).unwrap();
+        std::fs::write(models.join("m.toml"), head).unwrap();
         let adapter = rocky_duckdb::adapter::DuckDbWarehouseAdapter::in_memory().expect("duckdb");
         run_intent_check_in(
             Some(dir.path()),
@@ -1637,6 +1637,28 @@ mod surrogate_key_tests {
         let out = run("", SQL, &key("[\"a\"]")).await;
         let v = only(&out);
         assert_eq!(v.reason, Some(IntentCheckReason::SchemaDiffers), "{v:?}");
+    }
+
+    /// The check cannot build a `time_interval` model, but a changed key
+    /// still changes its table, so the model is listed (#3257).
+    #[tokio::test]
+    async fn a_changed_key_of_a_time_interval_model_is_reported() {
+        let time_interval = |columns: &str| {
+            sidecar(&key(columns)).replace(
+                "type = \"full_refresh\"",
+                "type = \"time_interval\"\ntime_column = \"a\"\ngranularity = \"day\"",
+            )
+        };
+        let out = run_sidecars(&time_interval("[\"a\"]"), SQL, &time_interval("[\"b\"]")).await;
+        let v = only(&out);
+        assert_eq!(
+            (v.verdict, v.reason),
+            (
+                IntentVerdict::Unverified,
+                Some(IntentCheckReason::UnsupportedStrategy)
+            ),
+            "{v:?}"
+        );
     }
 
     #[tokio::test]
