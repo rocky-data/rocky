@@ -647,6 +647,47 @@ fn retry_rebuilds_a_model_whose_sql_changed_since_it_succeeded() {
     );
 }
 
+/// Declare a `[[surrogate_key]]` on a model written by [`write_model`].
+fn add_surrogate_key(dir: &Path, name: &str) {
+    let path = dir.join("models").join(format!("{name}.toml"));
+    let mut sidecar = fs::read_to_string(&path).unwrap();
+    sidecar.push_str("\n[[surrogate_key]]\nname = \"row_key\"\ncolumns = [\"order_id\"]\n");
+    fs::write(path, sidecar).unwrap();
+}
+
+#[test]
+fn retry_skips_an_unchanged_model_with_a_surrogate_key() {
+    let dir = tempfile::tempdir().unwrap();
+    project_with(dir.path(), FAIL_FAST, "zz_counts", BROKEN_STATUS_COUNTS);
+    add_surrogate_key(dir.path(), "stg_orders");
+    let first = rocky(dir.path(), &["--output", "json", "run"]);
+    assert!(!first.status.success(), "{}", describe(&first));
+    assert_eq!(status_of(&json(&first), "stg_orders"), "built");
+
+    write_model(dir.path(), "zz_counts", FIXED_STATUS_COUNTS);
+    let retry = rocky(dir.path(), &["--output", "json", "run", "--retry-failed"]);
+    assert!(retry.status.success(), "{}", describe(&retry));
+    assert_eq!(built(&json(&retry)), ["customer_orders", "zz_counts"]);
+}
+
+#[test]
+fn retry_rebuilds_a_model_that_gained_a_surrogate_key_since_it_succeeded() {
+    let dir = tempfile::tempdir().unwrap();
+    project_with(dir.path(), FAIL_FAST, "zz_counts", BROKEN_STATUS_COUNTS);
+    let first = rocky(dir.path(), &["--output", "json", "run"]);
+    assert!(!first.status.success(), "{}", describe(&first));
+    assert_eq!(status_of(&json(&first), "stg_orders"), "built");
+
+    add_surrogate_key(dir.path(), "stg_orders");
+    write_model(dir.path(), "zz_counts", FIXED_STATUS_COUNTS);
+    let retry = rocky(dir.path(), &["--output", "json", "run", "--retry-failed"]);
+    assert!(retry.status.success(), "{}", describe(&retry));
+    assert_eq!(
+        built(&json(&retry)),
+        ["customer_orders", "stg_orders", "zz_counts"]
+    );
+}
+
 #[test]
 fn retry_rebuilds_the_downstream_of_a_rebuilt_model() {
     let dir = tempfile::tempdir().unwrap();
