@@ -36,7 +36,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::models::SurrogateKeys;
+use crate::models::{SurrogateKeySpec, SurrogateKeys};
 use rocky_ir::{
     ColumnSelection, LakehouseFormat, LakehouseOptions, MaterializationStrategy, ModelIr,
     ProjectIr, RockyType, TargetRef, TypedColumn,
@@ -230,9 +230,12 @@ pub fn diff_project_ir(old: &ProjectIr, new: &ProjectIr) -> Vec<BreakingFinding>
 /// [`diff_project_ir`], with each side's `[[surrogate_key]]` specs.
 ///
 /// Model SQL does not hold the key columns (`rocky run` adds them), so a
-/// change to the inputs of a key leaves both IRs equal. It is reported here
-/// as [`BreakingChange::SqlBodyChanged`]: the table's values differ and its
-/// schema does not.
+/// change to a key can leave both IRs equal. A change to the inputs of a key
+/// is reported as [`BreakingChange::SqlBodyChanged`]. A key that is added,
+/// dropped or moved is reported as its column. Keys that cannot be read on
+/// either side are a [`BreakingChange::MaterializationKeyChanged`] warning
+/// with `key_kind` `surrogate_key`, so a run plan does not take the model as
+/// a change of values only.
 pub fn diff_project_ir_with_keys(
     old: &ProjectIr,
     old_keys: &SurrogateKeys,
@@ -263,18 +266,13 @@ pub fn diff_project_ir_with_keys(
             Some(new_model) => {
                 let start = findings.len();
                 diff_model(target_name, old_model, new_model, &mut findings);
-                if surrogate_keys_changed(
+                diff_surrogate_keys(
+                    target_name,
                     (old_model, old_keys),
                     (new_model, new_keys),
-                    &findings[start..],
-                ) {
-                    findings.push(BreakingFinding {
-                        change: BreakingChange::SqlBodyChanged {
-                            model: target_name.clone(),
-                        },
-                        severity: BreakingSeverity::Info,
-                    });
-                }
+                    start,
+                    &mut findings,
+                );
             }
         }
     }
@@ -331,60 +329,119 @@ fn diff_model(model_name: &str, old: &ModelIr, new: &ModelIr, findings: &mut Vec
     }
 }
 
-/// Whether the key columns `rocky run` adds to one model differ in a way
-/// that `found`, the model's other findings, does not already say.
+/// Report how the key columns `rocky run` adds to one model differ, where
+/// the model's other findings, `findings[start..]`, do not already say so.
 ///
-/// A key added or removed shows as its column, so it is reported here only
-/// when the typed columns did not show it. A key that cannot be read is
-/// reported: nothing shows it did not change.
-fn surrogate_keys_changed(
+/// The typed columns hold a key column only on a schema the compiler knows in
+/// full. Where they do not (a `SELECT *` from a raw table), an added, dropped
+/// or moved key is read from the specs alone.
+fn diff_surrogate_keys(
+    model: &str,
     (old, old_keys): (&ModelIr, &SurrogateKeys),
     (new, new_keys): (&ModelIr, &SurrogateKeys),
-    found: &[BreakingFinding],
-) -> bool {
-    if found
-        .iter()
-        .any(|f| matches!(f.change, BreakingChange::SqlBodyChanged { .. }))
-    {
-        return false;
+    start: usize,
+    findings: &mut Vec<BreakingFinding>,
+) {
+    let (old_specs, new_specs) = match (key_specs(old, old_keys), key_specs(new, new_keys)) {
+        (Ok(old_specs), Ok(new_specs)) => (old_specs, new_specs),
+        // Nothing shows what changed. The error text stays out: it can hold
+        // a temporary path.
+        (old_specs, new_specs) => {
+            let names = |specs: Result<&[SurrogateKeySpec], &str>| match specs {
+                Ok(specs) => specs.iter().map(|s| s.name.clone()).collect(),
+                Err(_) => vec!["<unreadable>".to_string()],
+            };
+            findings.push(BreakingFinding {
+                change: BreakingChange::MaterializationKeyChanged {
+                    model: model.to_string(),
+                    key_kind: "surrogate_key".to_string(),
+                    old: names(old_specs),
+                    new: names(new_specs),
+                },
+                severity: BreakingSeverity::Warning,
+            });
+            return;
+        }
+    };
+    let typed = |ir: &ModelIr, name: &str| ir.typed_columns.iter().any(|c| c.name == name);
+    // A key in either side's typed columns is `diff_columns`' to report.
+    let shown = |name: &str| typed(old, name) || typed(new, name);
+    // The type and nullability the typed columns give a key column.
+    let data_type = || RockyType::Unknown.to_string();
+
+    for spec in old_specs {
+        if !new_specs.iter().any(|s| s.name == spec.name) && !shown(&spec.name) {
+            findings.push(BreakingFinding {
+                change: BreakingChange::ColumnDropped {
+                    model: model.to_string(),
+                    column: spec.name.clone(),
+                    data_type: data_type(),
+                },
+                severity: BreakingSeverity::Breaking,
+            });
+        }
     }
-    let (Ok(old), Ok(new)) = (key_inputs(old, old_keys), key_inputs(new, new_keys)) else {
-        return true;
-    };
-    let column_reported = |name: &str| {
-        found.iter().any(|f| {
-            matches!(
-                &f.change,
-                BreakingChange::ColumnAdded { column, .. }
-                | BreakingChange::ColumnDropped { column, .. } if column == name
-            )
-        })
-    };
-    old.keys()
-        .chain(new.keys())
-        .any(|name| match (old.get(name), new.get(name)) {
-            (Some(a), Some(b)) => a != b,
-            _ => !column_reported(name),
-        })
+
+    let mut inputs_changed = false;
+    for (new_index, spec) in new_specs.iter().enumerate() {
+        let Some(old_index) = old_specs.iter().position(|s| s.name == spec.name) else {
+            if !shown(&spec.name) {
+                findings.push(BreakingFinding {
+                    change: BreakingChange::ColumnAdded {
+                        model: model.to_string(),
+                        column: spec.name.clone(),
+                        data_type: data_type(),
+                        nullable: true,
+                    },
+                    severity: BreakingSeverity::Info,
+                });
+            }
+            continue;
+        };
+        inputs_changed |= old_specs[old_index].columns != spec.columns;
+        // Most warehouses insert by position, so a moved key can swap values.
+        // The indexes count the model's keys: the run adds them last.
+        if old_index != new_index && !(typed(old, &spec.name) && typed(new, &spec.name)) {
+            findings.push(BreakingFinding {
+                change: BreakingChange::ColumnReordered {
+                    model: model.to_string(),
+                    column: spec.name.clone(),
+                    old_index,
+                    new_index,
+                },
+                severity: BreakingSeverity::Warning,
+            });
+        }
+    }
+
+    if inputs_changed
+        && !findings[start..]
+            .iter()
+            .any(|f| matches!(f.change, BreakingChange::SqlBodyChanged { .. }))
+    {
+        findings.push(BreakingFinding {
+            change: BreakingChange::SqlBodyChanged {
+                model: model.to_string(),
+            },
+            severity: BreakingSeverity::Info,
+        });
+    }
 }
 
-/// The input columns of each key the run adds to `model`, by key name. `Err`
-/// when the model's keys could not be read.
-fn key_inputs<'a>(
+/// The keys the run adds to `model`, in declared order. `Err` when the
+/// model's keys could not be read.
+fn key_specs<'a>(
     model: &ModelIr,
     keys: &'a SurrogateKeys,
-) -> Result<BTreeMap<&'a str, &'a [String]>, &'a str> {
+) -> Result<&'a [SurrogateKeySpec], &'a str> {
     // An ephemeral model is inlined without its key.
     if matches!(model.materialization, MaterializationStrategy::Ephemeral) {
-        return Ok(BTreeMap::new());
+        return Ok(&[]);
     }
     match keys.get(model.name.as_ref()) {
-        None => Ok(BTreeMap::new()),
+        None => Ok(&[]),
         Some(Err(e)) => Err(e),
-        Some(Ok(specs)) => Ok(specs
-            .iter()
-            .map(|s| (s.name.as_str(), s.columns.as_slice()))
-            .collect()),
+        Some(Ok(specs)) => Ok(specs),
     }
 }
 
@@ -1038,6 +1095,8 @@ fn is_type_narrowing(old: &RockyType, new: &RockyType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PolicyCapability;
+    use crate::policy::classify_findings_by_model;
     use rocky_ir::{
         ColumnMask, ColumnSelection, GovernanceConfig, MaterializationStrategy, ModelIr, ProjectIr,
         SourceRef, TargetRef, TypedColumn,
@@ -1189,15 +1248,109 @@ mod tests {
         assert!(key_findings(&m, &old, &old).is_empty());
     }
 
+    /// The capability a run plan gives `findings`' one model.
+    fn capability(model: &ModelIr, findings: &[BreakingChange]) -> PolicyCapability {
+        let findings: Vec<BreakingFinding> = findings
+            .iter()
+            .map(|change| BreakingFinding {
+                change: change.clone(),
+                severity: BreakingSeverity::Info,
+            })
+            .collect();
+        classify_findings_by_model(&findings)[&model.target.full_name()]
+    }
+
     #[test]
-    fn a_key_the_columns_do_not_show_is_a_body_change() {
+    fn an_added_key_the_columns_do_not_show_is_an_added_column() {
         let m = base_model();
         let key = keys_of(&m, &[("sk", &["id"])]);
-        assert!(is_body_change(&key_findings(
-            &m,
+        let changes = key_findings(&m, &SurrogateKeys::new(), &key);
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [BreakingChange::ColumnAdded { column, .. }] if column == "sk"
+            ),
+            "{changes:?}"
+        );
+        assert_eq!(
+            capability(&m, &changes),
+            PolicyCapability::SchemaChangeAdditive
+        );
+    }
+
+    #[test]
+    fn a_dropped_key_the_columns_do_not_show_is_a_dropped_column() {
+        let m = base_model();
+        let key = keys_of(&m, &[("sk", &["id"])]);
+        let ir = project(vec![m.clone()]);
+        let findings = diff_project_ir_with_keys(&ir, &key, &ir, &SurrogateKeys::new());
+        assert!(
+            matches!(
+                findings.as_slice(),
+                [BreakingFinding {
+                    change: BreakingChange::ColumnDropped { column, .. },
+                    severity: BreakingSeverity::Breaking,
+                }] if column == "sk"
+            ),
+            "{findings:?}"
+        );
+        assert_eq!(
+            classify_findings_by_model(&findings)[&m.target.full_name()],
+            PolicyCapability::SchemaChangeBreaking
+        );
+    }
+
+    /// A SQL change does not hide the dropped key.
+    #[test]
+    fn a_dropped_key_is_reported_beside_a_sql_change() {
+        let old = base_model();
+        let mut new = base_model();
+        new.sql.push_str(" WHERE id > 0");
+        let changes: Vec<BreakingChange> = diff_project_ir_with_keys(
+            &project(vec![old.clone()]),
+            &keys_of(&old, &[("sk", &["id"])]),
+            &project(vec![new]),
             &SurrogateKeys::new(),
-            &key
-        )));
+        )
+        .into_iter()
+        .map(|f| f.change)
+        .collect();
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [
+                    BreakingChange::SqlBodyChanged { .. },
+                    BreakingChange::ColumnDropped { .. }
+                ]
+            ),
+            "{changes:?}"
+        );
+        assert_eq!(
+            capability(&old, &changes),
+            PolicyCapability::SchemaChangeBreaking
+        );
+    }
+
+    #[test]
+    fn swapped_keys_are_reordered_columns() {
+        let m = base_model();
+        let old = keys_of(&m, &[("a", &["id"]), ("b", &["amount"])]);
+        let new = keys_of(&m, &[("b", &["amount"]), ("a", &["id"])]);
+        let changes = key_findings(&m, &old, &new);
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [
+                    BreakingChange::ColumnReordered { .. },
+                    BreakingChange::ColumnReordered { .. }
+                ]
+            ),
+            "{changes:?}"
+        );
+        assert_eq!(
+            capability(&m, &changes),
+            PolicyCapability::SchemaChangeBreaking
+        );
     }
 
     #[test]
@@ -1227,10 +1380,35 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_key_is_a_body_change() {
+    fn an_unreadable_key_on_either_side_is_not_a_value_change() {
         let m = base_model();
+        let good = keys_of(&m, &[("sk", &["id"])]);
         let bad = SurrogateKeys::from([(m.name.to_string(), Err("bad".to_string()))]);
-        assert!(is_body_change(&key_findings(&m, &bad, &bad)));
+        let mut edited = m.clone();
+        edited.sql.push_str(" WHERE id > 0");
+        for (old, new) in [(&bad, &good), (&good, &bad), (&bad, &bad)] {
+            for head in [&m, &edited] {
+                let findings = diff_project_ir_with_keys(
+                    &project(vec![m.clone()]),
+                    old,
+                    &project(vec![head.clone()]),
+                    new,
+                );
+                assert!(
+                    findings.iter().any(|f| matches!(
+                        &f.change,
+                        BreakingChange::MaterializationKeyChanged { key_kind, .. }
+                            if key_kind == "surrogate_key"
+                    )),
+                    "{findings:?}"
+                );
+                assert!(findings.iter().all(|f| !f.is_breaking()), "{findings:?}");
+                assert_eq!(
+                    classify_findings_by_model(&findings)[&m.target.full_name()],
+                    PolicyCapability::SchemaChangeBreaking
+                );
+            }
+        }
     }
 
     #[test]

@@ -4074,6 +4074,46 @@ mod tests {
         );
     }
 
+    /// #3254: the compiler does not know the columns of a `SELECT *` from a
+    /// raw table, so only the specs show a dropped key.
+    #[test]
+    fn e2e_semantic_reports_a_dropped_key_on_an_unknown_schema() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .fold(inferred_sidecar("marts"), |sidecar, name| {
+                    format!("{sidecar}\n[[surrogate_key]]\nname = \"{name}\"\ncolumns = [\"id\"]\n")
+                })
+        };
+        let models_dir = init_repo(
+            dir,
+            &[
+                ("a.sql", "SELECT * FROM raw.t\n"),
+                ("a.toml", &keys(&["k1", "k2"])),
+            ],
+        );
+        fs::write(models_dir.join("a.toml"), keys(&["k1"])).unwrap();
+        run_git(dir, &["commit", "-q", "-am", "drop a key"]);
+
+        let data = compute_in(dir, &models_dir);
+        let findings = semantic_findings(data.base_compile.as_ref(), data.head_compile.as_ref());
+        assert!(
+            matches!(
+                findings.as_slice(),
+                [rocky_core::breaking_change::BreakingFinding {
+                    change: rocky_core::breaking_change::BreakingChange::ColumnDropped {
+                        column,
+                        ..
+                    },
+                    ..
+                }] if column == "k2"
+            ),
+            "{findings:?}"
+        );
+    }
+
     fn inferred_sidecar(schema: &str) -> String {
         format!(
             "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"poc\"\nschema = \"{schema}\"\n"
