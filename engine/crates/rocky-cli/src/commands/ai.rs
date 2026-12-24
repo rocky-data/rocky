@@ -819,7 +819,18 @@ pub async fn run_ai_explain(
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        if save {
+        // A new sidecar would replace the model's `---toml` frontmatter.
+        let saved = save && !rocky_core::models::settings_are_inline(&model.file_path)?;
+        if save && !saved {
+            eprintln!(
+                "warning: the intent for {} was not saved: {} keeps its settings in `---toml` \
+                 frontmatter. Add `intent` to that block by hand",
+                model.config.name,
+                model.file_path.display()
+            );
+        }
+
+        if saved {
             rocky_ai::explain::save_intent_to_config(model, &intent)?;
             if !output_json {
                 println!("Saved intent for {}: {}", model.config.name, intent);
@@ -831,7 +842,7 @@ pub async fn run_ai_explain(
         explanations.push(AiExplanation {
             model: model.config.name.clone(),
             intent,
-            saved: save,
+            saved,
         });
     }
 

@@ -2689,9 +2689,48 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     Some((frontmatter.trim(), sql.trim()))
 }
 
+/// Whether the model at `model_path` keeps its settings in `---toml`
+/// frontmatter: it is a `.sql` file that opens a frontmatter block, and it has
+/// no `<stem>.toml` sidecar.
+///
+/// A writer must not create a sidecar for such a model. The loader reads a
+/// sidecar in place of the frontmatter, so the model's target, strategy and
+/// tests would stop applying.
+///
+/// # Errors
+///
+/// When the model file is there and cannot be read. A missing file is `false`.
+pub fn settings_are_inline(model_path: &Path) -> std::io::Result<bool> {
+    if model_path.extension().is_none_or(|ext| ext != "sql")
+        || crate::path_presence::entry_is_present(&model_path.with_extension("toml"))
+    {
+        return Ok(false);
+    }
+    match std::fs::read(model_path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .trim_start()
+            .starts_with("---toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_inline_only_without_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("m.sql");
+        assert!(!settings_are_inline(&sql).unwrap(), "no file");
+        std::fs::write(&sql, "SELECT 1 AS id\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "bare SQL");
+        std::fs::write(&sql, "\n---toml\nname = \"m\"\n---\nSELECT 1 AS id\n").unwrap();
+        assert!(settings_are_inline(&sql).unwrap(), "frontmatter");
+        std::fs::write(dir.path().join("m.toml"), "name = \"m\"\n").unwrap();
+        assert!(!settings_are_inline(&sql).unwrap(), "sidecar wins");
+    }
 
     /// `declared_model_name` reads one model's name as the loader does:
     /// sidecar first, then inline frontmatter, after `${VAR}` substitution.

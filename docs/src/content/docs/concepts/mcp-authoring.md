@@ -70,6 +70,8 @@ Each tool writes into `models/`, compiles in the same call and is checked agains
 | `draft_check` | `[[tests]]` blocks merged into the sidecar. It infers the SQL dialect when every pipeline shares one. Otherwise pass `pipeline`, here and on `test` (as with `rocky test --declarative --pipeline`). |
 | `draft_metadata` | A freshness or classification patch merged into the sidecar. `freshness` replaces `[freshness]`. `classifications` merges per-column tags into `[classification]`. The policy check judges the sidecar **as patched**. |
 
+`draft_model`, `draft_check` and `draft_metadata` refuse a model whose settings are in `---toml` frontmatter. A new sidecar would replace those settings. Edit the SQL file, or move the frontmatter into `<model>.toml` first.
+
 Sidecar merges drop comments on re-serialize. An unparseable sidecar is never overwritten.
 
 ### Propose and governor
