@@ -111,22 +111,28 @@ impl NameFold {
     }
 
     /// The rules to check a model under: one per target dialect, plus
-    /// [`Self::AsSpelled`] for a ClickHouse target, or the conservative rule
-    /// when none of those applies (other unruled adapters included).
+    /// [`Self::AsSpelled`] for a ClickHouse target. With no ruled dialect,
+    /// the conservative rule applies when no target is ClickHouse, and beside
+    /// [`Self::AsSpelled`] when another unruled adapter is a target too.
     fn for_target(target: &OperandTarget) -> Vec<Self> {
         let mut folds: Vec<Self> = Vec::new();
         match target {
             OperandTarget::Targets { dialects, unruled } => {
-                // Unruled adapters other than ClickHouse add no rule of their
-                // own. Last, so a repeat another rule sees keeps its count.
-                let spelled = unruled.iter().any(|adapter| {
+                let as_spelled = |adapter: &String| {
                     crate::with_names::rules_of_unruled(adapter)
                         == NameRules::only(NameRule::AsSpelled)
-                });
+                };
+                let spelled = unruled.iter().any(as_spelled);
+                // ClickHouse's rule must not stand in for Spark or an unknown
+                // adapter.
+                let other = dialects.is_empty() && !unruled.iter().all(as_spelled);
+                // `AsSpelled` last, so a repeat another rule sees keeps its
+                // count.
                 for fold in dialects
                     .iter()
                     .copied()
                     .map(Self::for_dialect)
+                    .chain(other.then_some(Self::Conservative))
                     .chain(spelled.then_some(Self::AsSpelled))
                 {
                     if !folds.contains(&fold) {
@@ -241,11 +247,14 @@ pub(crate) fn check_surrogate_key_names(
     };
     // With no ruled warehouse, `for_target` guesses that case never matters.
     // That guess would refuse a model ClickHouse builds.
-    let folds = if target.only_unruled().is_empty() {
+    let mut folds = if target.only_unruled().is_empty() {
         NameFold::for_target(target)
     } else {
         Vec::new()
     };
+    // The unruled rules below cover ClickHouse. Left in `folds`, its rule
+    // would stop `ignores_case` for a ruled warehouse that does ignore case.
+    folds.retain(|fold| *fold != NameFold::AsSpelled);
     let unruled: &[String] = match target {
         OperandTarget::Targets { unruled, .. } => unruled,
         OperandTarget::Unconfigured => &[],
@@ -377,10 +386,12 @@ fn repeated_output_names(
     for fold in folds {
         let earlier = repeated.len();
         for (name, count) in repeated_under(&names, *fold) {
-            match repeated[..earlier]
-                .iter_mut()
-                .find(|(seen, _)| seen.eq_ignore_ascii_case(&name))
-            {
+            let seen = &repeated[..earlier];
+            let at = seen.iter().position(|(s, _)| *s == name).or_else(|| {
+                seen.iter()
+                    .position(|(s, _)| s.eq_ignore_ascii_case(&name))
+            });
+            match at.map(|at| &mut repeated[at]) {
                 Some(entry) => entry.1 = entry.1.max(count),
                 None => repeated.push((name, count)),
             }
@@ -641,6 +652,34 @@ mod tests {
         );
         // A warehouse Rocky does not know keeps the conservative rule.
         assert_eq!(on(&[], "custom", "SELECT id, ID FROM up"), [id(2)]);
+        // Postgres and ClickHouse count each spelling on its own.
+        assert_eq!(
+            on(
+                &[OperandDialect::Postgres],
+                "clickhouse",
+                r#"SELECT "id", "id", "ID", "ID", "ID" FROM up"#
+            ),
+            [id(2), ("ID".to_string(), 3)]
+        );
+    }
+
+    #[test]
+    fn clickhouse_beside_another_unruled_warehouse_keeps_the_conservative_rule() {
+        for other in ["spark", "custom"] {
+            let target = OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string(), other.to_string()],
+            };
+            assert_eq!(
+                repeated_output_names(
+                    "SELECT id, ID FROM up",
+                    &NameFold::for_target(&target),
+                    ParseDialect::UNTARGETED,
+                ),
+                [("id".to_string(), 2)],
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -743,6 +782,10 @@ mod tests {
         // The model also runs on DuckDB, which ignores case.
         let both = on(&[OperandDialect::DuckDb], "clickhouse");
         assert_eq!(count(&both, &["SK"], "SELECT id, sk FROM up"), 1);
+        assert_eq!(
+            key_diagnostics_on(&both, &["sk"], "SELECT * FROM up", &["sk"]),
+            1
+        );
         // A warehouse Rocky does not know: only a certain match counts.
         let custom = on(&[], "custom");
         assert_eq!(count(&custom, &["SK"], "SELECT id, sk FROM up"), 0);

@@ -629,9 +629,16 @@ async fn typed_added_columns(
     added
         .iter()
         .map(|name| {
+            // The one spelled the same first: ClickHouse can hold `id` and
+            // `ID` side by side.
             described
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
+                .find(|c| c.name == *name)
+                .or_else(|| {
+                    described
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                })
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!("the schema probe {probe_ref} has no column '{name}'")
@@ -640,7 +647,7 @@ async fn typed_added_columns(
         .collect()
 }
 
-/// Case-insensitive difference between model output and target columns.
+/// The difference between model output and target columns, by name.
 struct ColumnDiff {
     /// In the model, not in the target. Model order.
     added: Vec<String>,
@@ -802,6 +809,110 @@ mod tests {
                 assert!(sql.contains("UPDATE SET *"), "{}: {sql}", dialect.name());
             }
         }
+    }
+
+    /// A ClickHouse target that holds `id` and `updated_at`, for a model that
+    /// outputs `id`, `ID` and `updated_at`.
+    #[derive(Default)]
+    struct CaseTwinWarehouse {
+        dialect: rocky_clickhouse::dialect::ClickHouseDialect,
+        statements: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for CaseTwinWarehouse {
+        fn dialect(&self) -> &dyn SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            Ok(rocky_core::traits::QueryResult {
+                columns: ["id", "ID", "updated_at"].map(String::from).to_vec(),
+                rows: Vec::new(),
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            let text = |name: &str| ColumnInfo {
+                data_type: "String".into(),
+                ..col(name)
+            };
+            Ok(if table.table.contains("__rocky_probe_") {
+                vec![col("id"), text("ID"), col("updated_at")]
+            } else {
+                vec![col("id"), col("updated_at")]
+            })
+        }
+    }
+
+    /// `append_new_columns` adds the new twin, not the column the target
+    /// already holds (#3264).
+    #[tokio::test]
+    async fn append_new_columns_adds_the_new_case_twin() {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let strategy = MaterializationStrategy::Incremental {
+            timestamp_column: "updated_at".into(),
+            unique_key: vec![],
+            lookback: None,
+            filter_column: None,
+        };
+        let sql = "SELECT id, sk AS ID, updated_at FROM m.src WHERE @incremental_filter";
+        let model = rocky_core::models::Model {
+            config: toml::from_str(
+                "name = \"fct\"\n\
+                 [target]\ncatalog = \"c\"\nschema = \"m\"\ntable = \"fct\"\n\
+                 [strategy]\ntype = \"incremental\"\ntimestamp_column = \"updated_at\"\n\
+                 on_schema_change = \"append_new_columns\"\n",
+            )
+            .unwrap(),
+            drop_existing_kind: None,
+            sql: sql.into(),
+            file_path: "fct.sql".into(),
+            contract_path: None,
+        };
+        let ir = ModelIr::transformation(
+            TargetRef {
+                catalog: String::new(),
+                schema: "m".into(),
+                table: "fct".into(),
+            },
+            strategy,
+            vec![],
+            sql.into(),
+            GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+            None,
+            None,
+        );
+        let warehouse = CaseTwinWarehouse::default();
+        prepare(&model, &ir, &warehouse, &warehouse.dialect)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let statements = warehouse.statements.lock().unwrap();
+        let alters: Vec<&String> = statements
+            .iter()
+            .filter(|s| s.starts_with("ALTER TABLE"))
+            .collect();
+        assert_eq!(alters.len(), 1, "{statements:?}");
+        assert!(alters[0].contains("ID"), "{alters:?}");
+        assert!(alters[0].contains("String"), "{alters:?}");
     }
 
     #[test]
