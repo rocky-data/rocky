@@ -714,6 +714,228 @@ fn a_left_out_with_name_keeps_the_lineage_gap() {
     );
 }
 
+/// #3059: ClickHouse matches names by exact spelling, and Rocky sends the
+/// default database with every request. A bare read reaches a model only
+/// when it is spelled as the model's table and the model writes that
+/// database. Any other read is unknown, never typed from a model.
+#[test]
+fn an_exact_spelling_warehouse_types_a_bare_read_only_from_the_table_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "w",
+        "orders",
+        "SELECT CAST(1 AS BIGINT) AS id",
+        "",
+    );
+    std::fs::write(
+        dir.path().join("o.toml"),
+        "name = \"o\"\n[target]\ncatalog = \"warehouse\"\nschema = \"analytics\"\n\
+         table = \"stats\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("o.sql"), "SELECT CAST(1 AS BIGINT) AS n").unwrap();
+    write_model(dir.path(), "exact", "exact", "SELECT id FROM orders", "");
+    write_model(dir.path(), "folded", "folded", "SELECT id FROM Orders", "");
+    write_model(dir.path(), "outside", "outside", "SELECT n FROM stats", "");
+    write_model(dir.path(), "star", "star", "SELECT * FROM stats", "");
+    let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+    dialects.set_exact_default_schema("main");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: dialects,
+        ..Default::default()
+    })
+    .expect("compile");
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"][0].data_type, RockyType::Int64);
+    assert_eq!(typed["folded"][0].data_type, RockyType::Unknown);
+    assert_eq!(typed["outside"][0].data_type, RockyType::Unknown);
+    assert!(typed["star"].is_empty(), "{:?}", typed["star"]);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.model == "star" && &*d.code == "W002"),
+        "{:?}",
+        result.diagnostics
+    );
+    // The binding stays for lineage and run order. The model is not listed as
+    // read: no read can reach its table.
+    let graph = &result.semantic_graph;
+    assert_eq!(graph.read_model("outside", "stats"), Some("o"));
+    assert!(!graph.may_read_model("outside", "o"));
+    assert!(!graph.may_read_model("folded", "w"));
+    assert!(graph.may_read_model("exact", "w"));
+}
+
+/// Compile the models under `dir` for an exact-spelling warehouse whose
+/// default database is `main`.
+fn compile_exact(dir: &std::path::Path) -> CompileResult {
+    let mut dialects = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+    dialects.set_exact_default_schema("main");
+    compile(&CompilerConfig {
+        models_dir: dir.to_path_buf(),
+        source_schemas: HashMap::from([(
+            "main.ext".to_string(),
+            vec![column("id", RockyType::Int64)],
+        )]),
+        target_dialects: dialects,
+        ..Default::default()
+    })
+    .expect("compile")
+}
+
+fn codes<'a>(result: &'a CompileResult, model: &str) -> Vec<&'a str> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| &*d.model == model)
+        .map(|d| &*d.code)
+        .collect()
+}
+
+/// #3059: `E039` needs a read spelled as the model's table. A reader of both
+/// spellings is not judged: the check cannot tell its two reads apart.
+#[test]
+fn an_exact_spelling_warehouse_reports_a_missing_column_only_over_an_exact_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = "SELECT CAST(1 AS BIGINT) AS id";
+    write_model(dir.path(), "orders", "orders", w, "");
+    let dep = "depends_on = [\"orders\"]";
+    write_model(dir.path(), "exact", "exact", "SELECT nope FROM orders", "");
+    write_model(
+        dir.path(),
+        "folded",
+        "folded",
+        "SELECT nope FROM Orders",
+        dep,
+    );
+    write_model(
+        dir.path(),
+        "both",
+        "both",
+        "SELECT a.id, b.nope FROM orders AS a CROSS JOIN Orders AS b",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "both_star",
+        "both_star",
+        "SELECT * FROM Orders WHERE 1 IN (SELECT id FROM orders)",
+        "",
+    );
+    let result = compile_exact(dir.path());
+
+    assert!(codes(&result, "exact").contains(&"E039"));
+    assert!(!codes(&result, "folded").contains(&"E039"));
+    assert!(!codes(&result, "both").contains(&"E039"));
+    assert!(codes(&result, "both_star").contains(&"W002"));
+}
+
+/// #3059: a star takes a model's columns only from a bare read spelled as its
+/// table. A qualified read, and a schema cache entry, add none.
+#[test]
+fn an_exact_spelling_warehouse_expands_a_star_only_over_an_exact_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "w", "orders", "SELECT 1 AS id", "");
+    let dep = "depends_on = [\"w\"]";
+    write_model(dir.path(), "exact", "exact", "SELECT * FROM orders", "");
+    write_model(dir.path(), "folded", "folded", "SELECT * FROM Orders", dep);
+    write_model(
+        dir.path(),
+        "qualified",
+        "qualified",
+        "SELECT * FROM main.Orders",
+        dep,
+    );
+    write_model(dir.path(), "cached", "cached", "SELECT * FROM ext", "");
+    let result = compile_exact(dir.path());
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"].len(), 1);
+    for model in ["folded", "qualified", "cached"] {
+        assert!(typed[model].is_empty(), "{model}: {:?}", typed[model]);
+    }
+}
+
+/// #3059: the database of a model matches the default one by exact spelling.
+#[test]
+fn an_exact_spelling_warehouse_matches_the_database_by_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("w.toml"),
+        "name = \"w\"\n[target]\ncatalog = \"warehouse\"\nschema = \"Main\"\n\
+         table = \"orders\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("w.sql"), "SELECT CAST(1 AS BIGINT) AS id").unwrap();
+    write_model(dir.path(), "r", "r", "SELECT id FROM orders", "");
+    let result = compile_exact(dir.path());
+
+    assert_eq!(
+        result.type_check.typed_models["r"][0].data_type,
+        RockyType::Unknown
+    );
+    assert!(!result.semantic_graph.may_read_model("r", "w"));
+}
+
+/// #3059: quotes are not part of a name, so a quoted read reaches the table it
+/// spells.
+#[test]
+fn an_exact_spelling_warehouse_reads_through_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = "SELECT CAST(1 AS BIGINT) AS id";
+    write_model(dir.path(), "w", "orders", w, "");
+    write_model(
+        dir.path(),
+        "exact",
+        "exact",
+        "SELECT id FROM \"orders\"",
+        "",
+    );
+    write_model(
+        dir.path(),
+        "folded",
+        "folded",
+        "SELECT id FROM `Orders`",
+        "",
+    );
+    let result = compile_exact(dir.path());
+
+    let typed = &result.type_check.typed_models;
+    assert_eq!(typed["exact"][0].data_type, RockyType::Int64);
+    assert_eq!(typed["folded"][0].data_type, RockyType::Unknown);
+}
+
+/// #3059: a `depends_on` entry no read names orders the run and no more. An
+/// ambiguous read may reach any of the models that write its table.
+#[test]
+fn a_model_no_read_names_is_not_listed_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "a", "shared", "SELECT 1 AS id", "");
+    write_model(dir.path(), "b", "shared", "SELECT 2 AS id", "");
+    write_model(dir.path(), "c", "c", "SELECT 3 AS id", "");
+    write_model(
+        dir.path(),
+        "r",
+        "r",
+        "SELECT id FROM shared",
+        "depends_on = [\"c\"]",
+    );
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .expect("compile");
+    let graph = &result.semantic_graph;
+    assert!(graph.may_read_model("r", "a"));
+    assert!(graph.may_read_model("r", "b"));
+    assert!(!graph.may_read_model("r", "c"));
+    assert!(graph.read_upstream("r").is_empty());
+}
+
 /// A column list on a plain table's alias renames its first columns by
 /// position, and the star claims no renamed name (#3197).
 #[test]

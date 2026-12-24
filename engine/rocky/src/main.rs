@@ -1923,12 +1923,14 @@ enum Command {
         models: String,
     },
 
-    /// AI-draft a data contract from a model's observed data
+    /// AI-draft a data contract and matching data checks from a model's
+    /// observed data
     AiContract {
         /// Model whose target table to profile and draft a contract for
         model: String,
-        /// Save the drafted contract to `<model>.contract.toml` in the models
-        /// directory (default: print to stdout)
+        /// Save the contract to `<model>.contract.toml` beside the model file,
+        /// and add the checks to the model's sidecar as `[[tests]]` blocks
+        /// (default: print both to stdout)
         #[arg(long)]
         save: bool,
         /// Include observed cell VALUES (min/max + low-cardinality domain
@@ -1937,8 +1939,7 @@ enum Command {
         /// the machine. Opt in when sending sample values is acceptable.
         #[arg(long)]
         with_data: bool,
-        /// Models directory (compiled to obtain the model's inferred schema,
-        /// and the destination directory when `--save` is passed)
+        /// Models directory (compiled to obtain the model's inferred schema)
         #[arg(long, default_value = "models")]
         models: String,
     },

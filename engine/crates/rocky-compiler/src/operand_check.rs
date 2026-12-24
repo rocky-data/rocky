@@ -563,6 +563,9 @@ pub struct TargetDialects {
     /// The schema a bare table name is read from on every warehouse of the
     /// project, when Rocky can know it (#3059).
     default_schema: Option<String>,
+    /// Whether that warehouse matches schema and table names by exact
+    /// spelling.
+    default_schema_is_exact: bool,
 }
 
 impl TargetDialects {
@@ -572,6 +575,7 @@ impl TargetDialects {
             by_model: std::collections::HashMap::new(),
             otherwise: target,
             default_schema: None,
+            default_schema_is_exact: false,
         }
     }
 
@@ -583,6 +587,19 @@ impl TargetDialects {
     /// Every model reads a bare table name from `schema`.
     pub fn set_default_schema(&mut self, schema: impl Into<String>) {
         self.default_schema = Some(schema.into());
+    }
+
+    /// [`Self::set_default_schema`] for a warehouse that matches names by
+    /// exact spelling: `Orders` and `orders` are two tables.
+    pub fn set_exact_default_schema(&mut self, schema: impl Into<String>) {
+        self.set_default_schema(schema);
+        self.default_schema_is_exact = true;
+    }
+
+    /// Whether names in [`Self::default_schema`] match by exact spelling.
+    #[must_use]
+    pub fn default_schema_is_exact(&self) -> bool {
+        self.default_schema_is_exact
     }
 
     /// The schema a bare table name is read from, or `None` when Rocky cannot

@@ -2011,7 +2011,7 @@ class RockyClient:
         return _parse_rocky_json(self.run_cli(args), ProfileOutput, command="profile")
 
     def ai_contract(self, model: str, *, save: bool = False) -> AiContractOutput:
-        """AI-draft a data contract from a model's observed data."""
+        """AI-draft a data contract and matching checks from a model's observed data."""
         args: list[str] = ["ai-contract", model, "--models", self.models_dir]
         if save:
             args.append("--save")

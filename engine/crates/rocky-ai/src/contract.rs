@@ -89,6 +89,8 @@ pub struct DraftedContract {
     /// `nullable = true`. One message per column. Empty when every
     /// `nullable = false` in the draft was proven.
     pub unproven_non_null: Vec<String>,
+    /// The columns `unproven_non_null` describes, by name.
+    pub withheld_non_null: Vec<String>,
 }
 
 /// Map a Rocky `Display` type rendering (e.g. `INT64`, `DECIMAL(10,2)`) to the
@@ -276,6 +278,8 @@ struct VerifiedContract {
     /// `nullable = false` claims withheld because Rocky could not prove them.
     /// See [`withhold_unproven_non_null`].
     unproven_non_null: Vec<String>,
+    /// The columns those messages describe, by name.
+    withheld_non_null: Vec<String>,
 }
 
 fn verify_contract_toml(
@@ -289,7 +293,8 @@ fn verify_contract_toml(
     let mut contract: CompilerContract =
         toml::from_str(toml_body).map_err(|e| format!("contract TOML parse error: {e}"))?;
 
-    let unproven_non_null = withhold_unproven_non_null(&mut contract, profile, inferred_schema);
+    let (withheld_non_null, unproven_non_null) =
+        withhold_unproven_non_null(&mut contract, profile, inferred_schema);
 
     let diagnostics = validate_contract(&profile.model, inferred_schema, &contract);
     let errors: Vec<String> = diagnostics
@@ -327,6 +332,7 @@ fn verify_contract_toml(
         unverified_types: collect_code(rocky_compiler::diagnostic::I003),
         unmatched_columns: collect_code(rocky_compiler::diagnostic::W010),
         unproven_non_null,
+        withheld_non_null,
     })
 }
 
@@ -355,13 +361,14 @@ fn verify_contract_toml(
 /// future runs, which is why the claim is dropped rather than kept.
 /// The withheld column keeps every other key, so its type and its place in
 /// `required` / `protected` still go through validation. Withholding only
-/// weakens the draft; it never makes it claim non-null. Returns one message
-/// per withheld column.
+/// weakens the draft; it never makes it claim non-null. Returns the withheld
+/// columns' names, and one message for each.
 fn withhold_unproven_non_null(
     contract: &mut CompilerContract,
     profile: &TableProfile,
     inferred_schema: &[TypedColumn],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
     let mut withheld = Vec::new();
     for column in &mut contract.columns {
         if column.nullable != Some(false) {
@@ -381,6 +388,7 @@ fn withhold_unproven_non_null(
             continue;
         }
         column.nullable = None;
+        names.push(column.name.clone());
         withheld.push(format!(
             "column '{}' had no NULLs in {} profiled row(s), but Rocky cannot prove it is \
              non-null from the model SQL and the source schemas it has, so the draft leaves \
@@ -391,7 +399,7 @@ fn withhold_unproven_non_null(
             column.name, observed.rows
         ));
     }
-    withheld
+    (names, withheld)
 }
 
 /// The retry message: the rejected draft and why it was rejected.
@@ -453,6 +461,7 @@ pub async fn draft_contract(
                     unverified_types: verified.unverified_types,
                     unmatched_columns: verified.unmatched_columns,
                     unproven_non_null: verified.unproven_non_null,
+                    withheld_non_null: verified.withheld_non_null,
                 });
             }
             Err(errors) => {

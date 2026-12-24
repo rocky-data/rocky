@@ -525,6 +525,7 @@ An `ephemeral` model gets no file of its own and is reported as skipped. Each co
 A `merge` model with no `update_columns`, and an `incremental` model with a `unique_key`, update every column. `rocky run` reads that column list from the warehouse, and `emit-sql` has no warehouse:
 
 - On Databricks and Spark, the statement says `UPDATE SET *`, as `rocky run` does. It is not equally safe to run by hand. `UPDATE SET *` skips a model column that the target lacks. `rocky run` checks for that first, and the printed script does not, so add new columns to the target first. `emit-sql` writes this as a comment above the statement.
+- On Databricks and Spark, a `merge` model with explicit `update_columns` inserts with `INSERT *`. It gets the same comment, for the same reason.
 - On the other dialects, the statement lists the columns. When the compiler does not know them all, the model is reported as skipped. A `SELECT *` over anything but a model of the project is one cause, whether or not Rocky has the source's schema. `UNION BY NAME` is another. Set `update_columns` on the `merge` model, or name every column in the `SELECT`.
 
 A `snapshot` model lists the columns it inserts, on every dialect. It is skipped the same way, and the remedy is to name every column in the `SELECT`.
@@ -1071,7 +1072,7 @@ rocky publish-ir --with-seed --out project-ir.json
 
 Pass `--with-seed` for a self-contained DuckDB producer. Without concrete types, the snapshot gives the consumer's contract nothing to check against.
 
-Rocky reads `rocky.toml` (`--config`) to find the warehouse each model runs on, as `rocky compile` and `rocky run` do. A cast whose type differs between warehouses, such as `CAST(x AS FLOAT)`, gets that warehouse's type. The snapshot's recipe hash for a model then equals the one `rocky run` records. A missing `rocky.toml` leaves such casts `Unknown`. An unreadable one stops the command.
+Rocky reads `rocky.toml` (`--config`) to find the warehouse each model runs on, as `rocky compile` and `rocky run` do. A cast whose type differs between warehouses, such as `CAST(x AS FLOAT)`, gets that warehouse's type. The snapshot's recipe hash for a model then equals the one `rocky run` records. The snapshot's SQL holds each model's `[[surrogate_key]]` columns, so a change to the inputs of a key changes the hash. A missing `rocky.toml` leaves such casts `Unknown`. An unreadable one stops the command.
 
 ### Related Commands
 
