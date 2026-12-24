@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
-    Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAliasColumnDef, TableFactor,
+    Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef, TableFactor,
     TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 
@@ -717,10 +717,10 @@ pub struct TableReference {
     /// so a `WITH` name over a table of the same name (`WITH orders AS
     /// (SELECT … FROM orders)`) lists that table only through a star (#3208).
     ///
-    /// Where that star, or one in a `WITH` body it reads, returns only some
-    /// of the relations read (a `SEMI` join, `i.*` over a join), only tables
-    /// the inner query reads itself are listed, and
-    /// [`Self::derived_columns`] is `None`.
+    /// Where that star, one it reads through, or the star that reads this
+    /// relation may return only a part of what is read (a `SEMI` join, `i.*`
+    /// over a join), only tables the inner query reads itself are listed, and
+    /// [`Self::derived_columns`] is `None` behind a star.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_sources: Vec<String>,
     /// For a [`TableBinding::Cte`] reference: the CTE body's output columns,
@@ -743,17 +743,22 @@ pub struct TableReference {
     some_cte: bool,
     /// The star inside a derived table reads a `WITH` name. Its known columns
     /// are listed, but it can have more (#3187, #3208), so a read of a column
-    /// that is not listed is not traced to a listed table.
+    /// that is not listed is not traced to a listed table. Also set when a
+    /// relation that star reads is left out (see [`Self::derived_sources`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub star_reads_with_name: bool,
     /// The `WITH` body this relation reads, its columns renamed by a table
     /// alias list (`FROM i AS k(z)`, #3187). Read during extraction only.
     #[serde(skip)]
     body: Option<Arc<CteBody>>,
-    /// [`CteBody::over_lists`] of the `WITH` body this relation reads. Read
-    /// during extraction only.
+    /// [`CteBody::over_lists`] of the body this relation reads. Read during
+    /// extraction only.
     #[serde(skip)]
     over_lists: bool,
+    /// This relation for a star that may not return it, when that differs
+    /// (see [`CteBody::narrowed`]). Read during extraction only.
+    #[serde(skip)]
+    narrowed: Option<Box<TableReference>>,
     /// A derived table whose columns are those of one table, by position
     /// ([`CteBody::in_order`]). Read during extraction only.
     #[serde(skip)]
@@ -779,6 +784,21 @@ pub struct TableReference {
 }
 
 impl TableReference {
+    /// Whether the qualifier `name` of a star is certain to be this relation.
+    fn is_qualified_by(&self, name: &str) -> bool {
+        let same = |own: &str| {
+            own.eq_ignore_ascii_case(name)
+                || match (crate::with_names::unquoted(own), crate::with_names::unquoted(name)) {
+                    (Some(own), Some(name)) => own.eq_ignore_ascii_case(&name),
+                    _ => false,
+                }
+        };
+        match &self.alias {
+            Some(alias) => same(alias),
+            None => same(&self.name) || self.name.rsplit('.').next().is_some_and(same),
+        }
+    }
+
     /// Whether this is a read of a `WITH` name (or may be one) that a column
     /// can qualify with `name`, its spelling without the quotes.
     fn is_local_named(&self, name: &str) -> bool {
@@ -1139,14 +1159,50 @@ struct CteBody {
     list_unplaced: bool,
     /// See [`LineageResult::reads_listed_name`].
     reads_listed_name: bool,
-    /// The body's `*`, or one it reads through, returns only some of the
-    /// relations it reads (see [`star_returns_every_relation`]), so
     /// [`Self::columns`] and [`Self::star_sources`] can hold more than the
-    /// query returns (#3208, #3242).
+    /// query returns (#3208, #3242): the body's `*`, or one it reads through,
+    /// may not return every relation (see [`star_returns_every_relation`]), an
+    /// unnamed item is listed under its source's name (see
+    /// [`lists_guessed_name`]), or a column list replaced names that are still
+    /// listed.
     over_lists: bool,
+    /// The body for a star that may not return it, such as `t.*` over a join
+    /// with this body: without the columns known only through a derived
+    /// table's `*` over a `WITH` name or another derived table, and without
+    /// those only a column list names. A star that lists a relation it does
+    /// not return would hide a missing column from a contract (#3208), so it
+    /// lists no more than this. `None` when the two are the same.
+    narrowed: Option<Arc<CteBody>>,
 }
 
 impl CteBody {
+    /// What `query`, whose lineage is `result`, produces, with the column
+    /// list `list` applied.
+    fn of_query(query: &Query, result: &LineageResult, list: &[TableAliasColumnDef]) -> CteBody {
+        let build = |result: &LineageResult, narrow: bool| {
+            let mut body = CteBody::from_result(result);
+            body.settle_star(query, result);
+            body.slots = positions(&query.body, result)
+                .or_else(|| star_positions(&query.body, result, &body));
+            if narrow && body.columns.is_empty() && body.star_sources.is_empty() {
+                return body;
+            }
+            body.renamed(list).unwrap_or(body)
+        };
+        let mut body = build(result, false);
+        if !list.is_empty() || result.source_tables.iter().any(|t| t.narrowed.is_some()) {
+            let mut narrowed = result.clone();
+            narrow_relations(&mut narrowed.source_tables);
+            body.narrowed = Some(Arc::new(build(&narrowed, true)));
+        }
+        body
+    }
+
+    /// See [`Self::narrowed`].
+    fn narrowed(&self) -> &CteBody {
+        self.narrowed.as_deref().unwrap_or(self)
+    }
+
     /// The body as a column list names it: `WITH i(z)`, `FROM i AS k(z)` or
     /// `(SELECT …) AS d(z)` (#3187). The list renames columns by position. A
     /// shorter list leaves the rest of the names as they are. A listed
@@ -1167,8 +1223,16 @@ impl CteBody {
         if list.is_empty() {
             return None;
         }
+        let unknown = self.columns.is_empty() && self.star_sources.is_empty();
+        // DuckDB takes a list longer than the output of a `WITH` body, and
+        // the extra names are no columns.
+        let most = match &self.slots {
+            Some(slots) if unknown => slots.len(),
+            _ => list.len(),
+        };
         let listed: Vec<String> = list
             .iter()
+            .take(most)
             .map(|column| column.name.value.clone())
             .collect();
         if let Some(slots) = self.slots.as_ref()
@@ -1192,6 +1256,7 @@ impl CteBody {
             return Some(body);
         }
         body.list_unplaced = true;
+        body.over_lists |= !unknown;
         let add = !self.columns.is_empty() || self.star_sources.is_empty();
         for name in &listed {
             if add && !body.has_column(name) {
@@ -1211,6 +1276,8 @@ impl CteBody {
         let mut renamed = CteBody {
             columns: Vec::new(),
             slots: Some(Vec::new()),
+            // A list that names every output leaves no other name.
+            over_lists: self.over_lists && listed.len() < slots.len(),
             ..self.clone()
         };
         for &has_entry in slots {
@@ -1233,10 +1300,12 @@ impl CteBody {
     /// plain `*`, and a new one is placed only over a body that is in order.
     fn settle_star(&mut self, query: &Query, result: &LineageResult) {
         let plain = is_plain_star_of_one(query);
-        self.over_lists = result.has_star
-            && (!star_returns_every_relation(&query.body, result)
-                || result.source_tables.iter().any(|t| t.over_lists));
         self.list_unplaced |= !self.star_list.is_empty() && !plain;
+        self.over_lists = lists_guessed_name(&query.body, result)
+            || (result.has_star
+                && (!star_returns_every_relation(&query.body, &result.source_tables)
+                    || (self.list_unplaced && !plain)
+                    || result.source_tables.iter().any(|t| t.over_lists)));
         self.in_order = plain
             && match result.source_tables.as_slice() {
                 [only] => match only.binding {
@@ -1719,10 +1788,7 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
         let body = match extract_query_lineage(&cte.query, &body_scope) {
             Ok(inner) => {
                 collect_nested(&inner, &mut found);
-                let mut body = CteBody::from_result(&inner);
-                body.settle_star(&cte.query, &inner);
-                body.slots = positions(&cte.query.body, &inner)
-                    .or_else(|| star_positions(&cte.query.body, &inner, &body));
+                let mut body = CteBody::of_query(&cte.query, &inner, &cte.alias.columns);
                 body.hides_table = found.reads_table(&own_name.value)
                     || body
                         .columns
@@ -1730,7 +1796,10 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
                         .flat_map(|(_, origins)| origins.iter().map(|(table, ..)| table))
                         .chain(&body.star_sources)
                         .any(|table| same_name(table, &own_name.value));
-                Some(Arc::new(body.renamed(&cte.alias.columns).unwrap_or(body)))
+                if let Some(narrowed) = body.narrowed.as_mut() {
+                    Arc::make_mut(narrowed).hides_table = body.hides_table;
+                }
+                Some(Arc::new(body))
             }
             Err(_) => None,
         };
@@ -1807,16 +1876,15 @@ fn is_plain_star_of_one(query: &Query) -> bool {
         && select.exclude.is_none()
 }
 
-/// Whether the columns of every relation `result` lists are columns of the
-/// star in `query`: not behind a `SEMI` or `ANTI` join, and not when only
-/// qualified stars (`i.*`) pick among several relations.
-fn star_returns_every_relation(query: &SetExpr, result: &LineageResult) -> bool {
+/// Whether every relation in `tables`, those `query` reads, is known to give
+/// its columns to the star in `query`: not behind a `SEMI` or `ANTI` join, and
+/// not when only qualified stars (`i.*`) pick among several relations or name
+/// something else, such as a struct column (`s.*`).
+fn star_returns_every_relation(query: &SetExpr, tables: &[TableReference]) -> bool {
     let select = match query {
         SetExpr::Select(select) => select,
-        SetExpr::Query(inner) => return star_returns_every_relation(&inner.body, result),
-        SetExpr::SetOperation { left, .. } => {
-            return star_returns_every_relation(left, result);
-        }
+        SetExpr::Query(inner) => return star_returns_every_relation(&inner.body, tables),
+        SetExpr::SetOperation { left, .. } => return star_returns_every_relation(left, tables),
         _ => return false,
     };
     let filtering_join = select.from.iter().flat_map(|t| &t.joins).any(|join| {
@@ -1830,16 +1898,52 @@ fn star_returns_every_relation(query: &SetExpr, result: &LineageResult) -> bool 
                 | JoinOperator::RightAnti(_)
         )
     });
-    // A table function is not listed in `source_tables`, so `FROM` itself
-    // must hold one relation for a qualified star to be all of it.
-    let one_relation = result.source_tables.len() == 1
-        && matches!(select.from.as_slice(), [from] if from.joins.is_empty());
+    // A table function is not listed in `tables`, so `FROM` itself must hold
+    // one relation for a qualified star to be all of it.
+    let only = match (tables, select.from.as_slice()) {
+        ([only], [from]) if from.joins.is_empty() => Some(only),
+        _ => None,
+    };
     !filtering_join
-        && (one_relation
-            || select
-                .projection
-                .iter()
-                .any(|item| matches!(item, SelectItem::Wildcard(_))))
+        && select.projection.iter().any(|item| match item {
+            SelectItem::Wildcard(_) => true,
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => only.is_some_and(|only| only.is_qualified_by(&name.to_string())),
+            _ => false,
+        })
+}
+
+/// Whether an unnamed item of `query`, such as `max(ts)`, is listed under the
+/// name of the column it reads (see [`unnamed_entry`]). The warehouse names
+/// that output, so the query may return no column of the listed name.
+fn lists_guessed_name(query: &SetExpr, result: &LineageResult) -> bool {
+    match query {
+        SetExpr::Select(select) => {
+            let alias_map = early_alias_map(&result.source_tables);
+            select.projection.iter().any(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => false,
+                SelectItem::UnnamedExpr(expr) => {
+                    unnamed_entry(expr, &alias_map, &result.source_tables).is_some()
+                }
+                _ => false,
+            })
+        }
+        SetExpr::Query(inner) => lists_guessed_name(&inner.body, result),
+        SetExpr::SetOperation { left, .. } => lists_guessed_name(left, result),
+        _ => false,
+    }
+}
+
+/// Replaces each relation by its form for a star that may not return it (see
+/// [`CteBody::narrowed`]).
+fn narrow_relations(tables: &mut [TableReference]) {
+    for table in tables {
+        if let Some(narrowed) = table.narrowed.take() {
+            *table = *narrowed;
+        }
+    }
 }
 
 /// The positions of a bare `SELECT *` over one `WITH` name, which are that
@@ -2177,6 +2281,11 @@ fn extract_set_expr_lineage(
             };
             result.add_nested(nested);
             resolve_through_ctes(&mut result);
+            // A star that may not return every relation must not list what
+            // is known of one only through its derived tables (#3208).
+            if result.has_star && !star_returns_every_relation(body, &result.source_tables) {
+                narrow_relations(&mut result.source_tables);
+            }
             Ok(result)
         }
         SetExpr::Query(inner) => {
@@ -2259,6 +2368,195 @@ fn binding_of(name: &str, ctes: &CteScope) -> (TableBinding, Option<Arc<CteBody>
     }
 }
 
+/// The read of the table or `WITH` name `name`, whose body, its columns
+/// renamed by the list on `alias`, is `body`.
+fn table_read(
+    name: &str,
+    alias: Option<&TableAlias>,
+    binding: TableBinding,
+    some_cte: bool,
+    body: Option<Arc<CteBody>>,
+) -> TableReference {
+    let cte_columns = body
+        .as_ref()
+        .map(|body| {
+            body.columns
+                .iter()
+                .flat_map(|(target, origins)| {
+                    // One entry per origin: a column built from
+                    // several columns has several (#2318).
+                    let mut entries: Vec<ColumnLineage> = origins
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (table, column, transform))| ColumnLineage {
+                            source_table: Some(table.clone()),
+                            source_column: column.clone(),
+                            target_column: target.clone(),
+                            transform: transform.clone(),
+                            physical: false,
+                            extra_source: i > 0,
+                        })
+                        .collect();
+                    if entries.is_empty() {
+                        entries.push(ColumnLineage {
+                            source_table: None,
+                            source_column: target.clone(),
+                            target_column: target.clone(),
+                            transform: TransformKind::Direct,
+                            physical: false,
+                            extra_source: false,
+                        });
+                    }
+                    entries
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let derived_sources = body
+        .as_ref()
+        .map(|body| body.star_sources.clone())
+        .unwrap_or_default();
+    let star_modifiers = body
+        .as_ref()
+        .map(|body| body.star_modifiers.clone())
+        .unwrap_or_default();
+    let derived_column_list = body
+        .as_ref()
+        .map(|body| body.star_list.clone())
+        .unwrap_or_default();
+    let derived_list_unplaced = body.as_ref().is_some_and(|body| body.list_unplaced);
+    let column_list = match (binding, alias) {
+        (TableBinding::Physical, Some(a)) => {
+            a.columns.iter().map(|c| c.name.value.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    TableReference {
+        name: name.to_string(),
+        column_list,
+        alias: alias.map(|a| a.name.value.clone()),
+        binding,
+        derived_columns: None,
+        derived_sources,
+        cte_columns,
+        star_modifiers,
+        some_cte,
+        star_reads_with_name: body.as_ref().is_some_and(|b| b.star_reads_with_name),
+        over_lists: body.as_ref().is_some_and(|b| b.over_lists),
+        narrowed: None,
+        body,
+        derived_in_order: false,
+        derived_column_list,
+        derived_list_unplaced,
+    }
+}
+
+/// The read of the derived table `(subquery) AS alias`, whose lineage is
+/// `inner` when it can be read.
+///
+/// The inner query is held as a `WITH` body would be, with the column list on
+/// the alias applied (#3187, #3197). Its columns, sources and modifiers are
+/// the derived table's own: a `WITH` name under the inner star gives the
+/// columns of its body, and only the tables that body passes through (#3208).
+fn derived_read(
+    subquery: &Query,
+    inner: Option<&LineageResult>,
+    alias: &TableAlias,
+) -> TableReference {
+    let body = inner.map(|inner| CteBody::of_query(subquery, inner, &alias.columns));
+    // The tables the inner query reads itself.
+    let reads_itself = |source: &str| {
+        inner.iter().flat_map(|q| &q.source_tables).any(|t| {
+            t.name == source
+                && t.name != "(subquery)"
+                && (t.binding == TableBinding::Physical
+                    || t.body.as_ref().is_some_and(|body| body.hides_table))
+        })
+    };
+    let has_star = inner.is_some_and(|inner| inner.has_star);
+    // `SELECT COLUMNS(*) FROM u` or `SELECT (a) FROM u`: no star and no known
+    // column. Any column of `u` may be returned, so all are listed, unless a
+    // column list names every output.
+    let any_column = inner
+        .filter(|inner| !has_star && inner.columns.is_empty())
+        .filter(|inner| {
+            positions(&subquery.body, inner).is_none_or(|slots| alias.columns.len() < slots.len())
+        })
+        .map(|inner| {
+            CteBody::from_result(&LineageResult {
+                has_star: true,
+                ..inner.clone()
+            })
+        });
+    let read = |narrow: bool| {
+        let body = body
+            .as_ref()
+            .map(|body| if narrow { body.narrowed() } else { body });
+        // One name per output, not one per source column of it.
+        let derived_columns: Option<Vec<String>> = body
+            .filter(|body| !(narrow && has_star) && !body.columns.is_empty())
+            .map(|body| body.columns.iter().map(|(name, _)| name.clone()).collect());
+        // The tables an unresolved inner `SELECT *` reads, so a
+        // model/source-graph-aware consumer can resolve the star
+        // transitively. e.g. the importer's microbatch wrapper
+        // `SELECT * FROM (SELECT * FROM up) AS _rocky_microbatch`.
+        let star = any_column.as_ref().or(body);
+        let mut derived_sources = star.map_or_else(Vec::new, |star| star.star_sources.clone());
+        if narrow || any_column.is_some() {
+            derived_sources.retain(|source| reads_itself(source));
+        }
+        // A column of a `WITH` name is listed, but a read of one that is not
+        // listed must not be traced to a table (#3187). Nor must one that a
+        // derived table left out here may give.
+        let star_reads_with_name = inner.is_some_and(|inner| {
+            has_star
+                && inner.source_tables.iter().any(|t| {
+                    t.star_reads_with_name
+                        || (narrow && t.name == "(subquery)")
+                        || (t.binding == TableBinding::Cte
+                            && !t.body.as_ref().is_some_and(|body| body.hides_table))
+                })
+        });
+        let keeps_list = derived_columns.is_none() || !derived_sources.is_empty();
+        TableReference {
+            name: "(subquery)".to_string(),
+            alias: Some(alias.name.value.clone()),
+            binding: TableBinding::Physical,
+            derived_columns,
+            derived_sources,
+            cte_columns: Vec::new(),
+            // The inner star's `EXCEPT` / `REPLACE` travel with its sources,
+            // so the consumer that expands them drops and retypes the same
+            // columns (#2618).
+            star_modifiers: star.map_or_else(StarModifiers::default, |star| {
+                star.star_modifiers.clone()
+            }),
+            some_cte: false,
+            star_reads_with_name,
+            column_list: Vec::new(),
+            derived_column_list: body
+                .filter(|_| keeps_list)
+                .map(|body| body.star_list.clone())
+                .unwrap_or_default(),
+            derived_list_unplaced: body.is_some_and(|body| body.list_unplaced),
+            body: None,
+            over_lists: any_column.is_some() || body.is_some_and(|body| body.over_lists),
+            narrowed: None,
+            derived_in_order: body.is_some_and(|body| body.in_order),
+        }
+    };
+    if body.as_ref().is_some_and(|body| body.over_lists) {
+        return TableReference {
+            over_lists: true,
+            ..read(true)
+        };
+    }
+    TableReference {
+        narrowed: Some(Box::new(read(true))),
+        ..read(false)
+    }
+}
+
 fn extract_table_factor(
     factor: &TableFactor,
     ctes: &CteScope,
@@ -2270,82 +2568,25 @@ fn extract_table_factor(
             let name = name.to_string();
             let (binding, body) = binding_of(&name, ctes);
             let some_cte = matches!(ctes.get(&name), WithRead::SomeCte);
-            let body = body.map(|body| {
-                alias
-                    .as_ref()
-                    .and_then(|a| body.renamed(&a.columns))
-                    .map_or(body, Arc::new)
-            });
-            let cte_columns = body
-                .as_ref()
-                .map(|body| {
-                    body.columns
-                        .iter()
-                        .flat_map(|(target, origins)| {
-                            // One entry per origin: a column built from
-                            // several columns has several (#2318).
-                            let mut entries: Vec<ColumnLineage> = origins
-                                .iter()
-                                .enumerate()
-                                .map(|(i, (table, column, transform))| ColumnLineage {
-                                    source_table: Some(table.clone()),
-                                    source_column: column.clone(),
-                                    target_column: target.clone(),
-                                    transform: transform.clone(),
-                                    physical: false,
-                                    extra_source: i > 0,
-                                })
-                                .collect();
-                            if entries.is_empty() {
-                                entries.push(ColumnLineage {
-                                    source_table: None,
-                                    source_column: target.clone(),
-                                    target_column: target.clone(),
-                                    transform: TransformKind::Direct,
-                                    physical: false,
-                                    extra_source: false,
-                                });
-                            }
-                            entries
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let derived_sources = body
-                .as_ref()
-                .map(|body| body.star_sources.clone())
-                .unwrap_or_default();
-            let star_modifiers = body
-                .as_ref()
-                .map(|body| body.star_modifiers.clone())
-                .unwrap_or_default();
-            let derived_column_list = body
-                .as_ref()
-                .map(|body| body.star_list.clone())
-                .unwrap_or_default();
-            let derived_list_unplaced = body.as_ref().is_some_and(|body| body.list_unplaced);
-            let column_list = match (binding, alias) {
-                (TableBinding::Physical, Some(a)) => {
-                    a.columns.iter().map(|c| c.name.value.clone()).collect()
-                }
-                _ => Vec::new(),
+            let columns = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+            let read = |body: Option<Arc<CteBody>>| {
+                table_read(&name, alias.as_ref(), binding, some_cte, body)
             };
+            let narrowed = body.as_ref().and_then(|body| {
+                let own = body.narrowed();
+                let known = !own.columns.is_empty() || !own.star_sources.is_empty();
+                if body.narrowed.is_none() && (known || columns.is_empty()) {
+                    return None;
+                }
+                let renamed = own.renamed(columns).filter(|_| known);
+                Some(Box::new(read(Some(Arc::new(
+                    renamed.unwrap_or_else(|| own.clone()),
+                )))))
+            });
+            let body = body.map(|body| body.renamed(columns).map_or(body, Arc::new));
             tables.push(TableReference {
-                name,
-                column_list,
-                alias: alias.as_ref().map(|a| a.name.value.clone()),
-                binding,
-                derived_columns: None,
-                derived_sources,
-                cte_columns,
-                star_modifiers,
-                some_cte,
-                star_reads_with_name: body.as_ref().is_some_and(|b| b.star_reads_with_name),
-                over_lists: body.as_ref().is_some_and(|b| b.over_lists),
-                body,
-                derived_in_order: false,
-                derived_column_list,
-                derived_list_unplaced,
+                narrowed,
+                ..read(body)
             });
         }
         TableFactor::Derived {
@@ -2366,85 +2607,7 @@ fn extract_table_factor(
             if let Some(inner) = inner.as_ref() {
                 collect_nested(inner, nested);
             }
-            // The inner query as a `WITH` body would hold it, with the column
-            // list on the alias applied (#3187, #3197). Its columns, sources
-            // and modifiers are the derived table's own: a `WITH` name under
-            // the inner star gives the columns of its body, and only the
-            // tables that body passes through (#3208).
-            let body = inner.as_ref().map(|inner| {
-                let mut body = CteBody::from_result(inner);
-                body.settle_star(subquery, inner);
-                body.slots = positions(&subquery.body, inner)
-                    .or_else(|| star_positions(&subquery.body, inner, &body));
-                body.renamed(&a.columns).unwrap_or(body)
-            });
-            let derived_in_order = body.as_ref().is_some_and(|body| body.in_order);
-            // Where a star does not return every relation it reads, the body
-            // can hold more than the query returns (#3208).
-            let over_lists = body.as_ref().is_some_and(|body| body.over_lists);
-            // One name per output, not one per source column of it.
-            let derived_columns = body
-                .as_ref()
-                .filter(|body| !over_lists && !body.columns.is_empty())
-                .map(|body| body.columns.iter().map(|(name, _)| name.clone()).collect());
-            // The tables an unresolved inner `SELECT *` reads, so a
-            // model/source-graph-aware consumer can resolve the star
-            // transitively. e.g. the importer's microbatch wrapper
-            // `SELECT * FROM (SELECT * FROM up) AS _rocky_microbatch`.
-            // The inner star's `EXCEPT` / `REPLACE` travel with them, so the
-            // consumer that expands them drops and retypes the same columns
-            // (#2618).
-            let star_modifiers = body
-                .as_ref()
-                .map(|body| body.star_modifiers.clone())
-                .unwrap_or_default();
-            let mut derived_sources = body
-                .as_ref()
-                .map(|body| body.star_sources.clone())
-                .unwrap_or_default();
-            // Then only a table the inner query reads itself is kept, never
-            // one a `WITH` body or a derived table passes through (#3242).
-            if over_lists {
-                derived_sources.retain(|source| {
-                    inner.iter().flat_map(|q| &q.source_tables).any(|t| {
-                        t.name == *source
-                            && (t.binding == TableBinding::Physical
-                                || t.body.as_ref().is_some_and(|body| body.hides_table))
-                    })
-                });
-            }
-            // A column of a `WITH` name is listed, but a read of one that is
-            // not listed must not be traced to a table (#3187).
-            let star_reads_with_name = inner.as_ref().is_some_and(|inner| {
-                inner.has_star
-                    && inner.source_tables.iter().any(|t| {
-                        t.star_reads_with_name
-                            || (t.binding == TableBinding::Cte
-                                && !t.body.as_ref().is_some_and(|body| body.hides_table))
-                    })
-            });
-            let keeps_list = derived_columns.is_none() || !derived_sources.is_empty();
-            tables.push(TableReference {
-                name: "(subquery)".to_string(),
-                alias: Some(a.name.value.clone()),
-                binding: TableBinding::Physical,
-                derived_columns,
-                derived_sources,
-                cte_columns: Vec::new(),
-                star_modifiers,
-                some_cte: false,
-                star_reads_with_name,
-                column_list: Vec::new(),
-                derived_column_list: body
-                    .as_ref()
-                    .filter(|_| keeps_list)
-                    .map(|body| body.star_list.clone())
-                    .unwrap_or_default(),
-                derived_list_unplaced: body.is_some_and(|body| body.list_unplaced),
-                body: None,
-                over_lists: false,
-                derived_in_order,
-            });
+            tables.push(derived_read(subquery, inner.as_ref(), a));
         }
         // A derived table with no alias, `FROM (SELECT … FROM t)`, which
         // DuckDB accepts. The outer query cannot name its columns, so it adds
