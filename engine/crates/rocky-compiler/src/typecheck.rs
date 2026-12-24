@@ -1684,31 +1684,40 @@ fn check_time_interval_strategy(
             Ok(Some((_, specs))) => specs.into_iter().map(|spec| spec.name).collect(),
             _ => Vec::new(),
         };
+    // The filter and the key wrap both write their name unquoted, so the
+    // target's rule for unquoted names decides whether they are one column.
+    //
     // Where `E075` reports the key against a selected column, that refusal
-    // stands in for this one. Only there: `E075` matches names by the target's
-    // rules, so a column that differs only by quoting or case can pass it, and
+    // stands in for this one. Only there: `E075` also reads how the column is
+    // quoted, so a column that differs only by quoting or case can pass it, and
     // the filter would still read the hash.
-    let is_key = keys.iter().any(|key| key == time_column)
-        && !e075_column_keys.iter().any(|key| key == time_column);
-    let like_selected = is_key
-        && (key_repeats
-            .iter()
-            .any(|column| column.eq_ignore_ascii_case(time_column))
-            || crate::duplicate_output::projects_name(model, dialect, time_column));
+    let one_name =
+        |a: &str, b: &str| crate::duplicate_output::can_be_one_unquoted_name(dialect, a, b);
+    let filter_key = keys
+        .iter()
+        .find(|key| one_name(key, time_column) && !e075_column_keys.contains(key));
     let column = typed_cols
         .iter()
-        .find(|c| !is_key && c.name == *time_column);
+        .find(|c| filter_key.is_none() && c.name == *time_column);
     let Some(column) = column else {
-        let problem = if like_selected {
-            "is also the name of a [[surrogate_key]], so the partition filter can read the \
-             key's hash instead of the selected column, in"
-        } else if is_key {
-            "is a [[surrogate_key]] column, not a column of the SELECT, in"
+        let clashing_key = filter_key.filter(|_| {
+            key_repeats
+                .iter()
+                .any(|column| one_name(column, time_column))
+                || crate::duplicate_output::projects_name(model, dialect, time_column)
+        });
+        let problem = if let Some(key) = clashing_key {
+            format!(
+                "is also the name of the [[surrogate_key]] '{key}', so the partition filter can \
+                 read the key's hash instead of the selected column, in"
+            )
+        } else if filter_key.is_some() {
+            "is a [[surrogate_key]] column, not a column of the SELECT, in".to_string()
         } else {
-            "is not in the output schema of"
+            "is not in the output schema of".to_string()
         };
-        let suggestion = if like_selected {
-            format!("Drop or rename the [[surrogate_key]] block '{time_column}'")
+        let suggestion = if let Some(key) = clashing_key {
+            format!("Drop or rename the [[surrogate_key]] block '{key}'")
         } else {
             format!(
                 "Available columns: {}",
@@ -17488,16 +17497,16 @@ mod tests {
         strategy: StrategyConfig,
     ) -> crate::compile::CompileResult {
         keyed_compile_on(
-            Some(crate::operand_check::OperandDialect::DuckDb),
+            Some(crate::operand_check::OperandDialect::DuckDb).into(),
             sql,
             keys,
             strategy,
         )
     }
 
-    /// [`keyed_compile`] for a model that runs on `dialect`.
+    /// [`keyed_compile`] for a model that runs on `target`.
     fn keyed_compile_on(
-        dialect: Option<crate::operand_check::OperandDialect>,
+        target: OperandTarget,
         sql: &str,
         keys: &[&str],
         strategy: StrategyConfig,
@@ -17514,7 +17523,7 @@ mod tests {
         model.config.strategy = strategy;
         model.config.depends_on = vec!["up".to_string()];
         let config = crate::compile::CompilerConfig {
-            target_dialects: TargetDialects::uniform(dialect.into()),
+            target_dialects: TargetDialects::uniform(target),
             ..Default::default()
         };
         crate::compile::compile_preloaded_models(vec![up, model], &config).expect("compile")
@@ -17610,40 +17619,53 @@ mod tests {
         }
     }
 
-    /// A `time_column` that names a key is refused on every target: `E020`
+    /// A `time_column` that a target can read as a key is refused: `E020`
     /// stays wherever `E075` does not fire, so the partition filter never
-    /// reads the hash unreported.
+    /// reads the hash unreported. The filter writes the name unquoted, so case
+    /// matters only on ClickHouse.
     #[test]
     fn a_time_column_that_names_a_surrogate_key_is_refused_on_every_target() {
         use crate::operand_check::OperandDialect as D;
-        let targets = [
-            Some(D::DuckDb),
-            Some(D::Databricks),
-            Some(D::BigQuery),
-            Some(D::Trino),
-            Some(D::Snowflake),
-            Some(D::Postgres),
-            Some(D::Redshift),
-            Some(D::SqlServer),
-            None,
-        ];
-        let where_clause = "FROM up WHERE sk >= @start_date AND sk < @end_date";
-        for (select, keys) in [
-            ("*", &["sk"][..]),
-            ("id, sk AS \"SK\"", &["SK"][..]),
-            ("id, sk AS \"sk\"", &["sk"][..]),
-            ("id, sk", &["sk"][..]),
+        let clickhouse = OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let mut targets: Vec<OperandTarget> = [
+            D::DuckDb,
+            D::Databricks,
+            D::BigQuery,
+            D::Trino,
+            D::Snowflake,
+            D::Postgres,
+            D::Redshift,
+            D::SqlServer,
+        ]
+        .into_iter()
+        .map(|dialect| Some(dialect).into())
+        .collect();
+        targets.push(OperandTarget::Unconfigured);
+        targets.push(clickhouse.clone());
+        for (select, time_column, keys) in [
+            ("*", "sk", &["sk"][..]),
+            ("id, sk AS \"SK\"", "SK", &["SK"][..]),
+            ("id, sk AS \"sk\"", "sk", &["sk"][..]),
+            ("id, sk", "sk", &["sk"][..]),
             // The second key repeats the first, not a selected column.
-            ("id", &["sk", "sk"][..]),
+            ("id", "sk", &["sk", "sk"][..]),
+            // The key and the time column differ by case.
+            ("*", "sk", &["SK"][..]),
+            ("id, sk AS \"SK\"", "SK", &["sk"][..]),
+            ("id, sk AS \"sk\"", "sk", &["SK"][..]),
+            ("id, sk", "sk", &["SK"][..]),
         ] {
-            let sql = format!("SELECT {select} {where_clause}");
-            for target in targets {
+            let sql = format!("SELECT {select} FROM up WHERE sk >= @start_date AND sk < @end_date");
+            for target in &targets {
                 let result = keyed_compile_on(
-                    target,
+                    target.clone(),
                     &sql,
                     keys,
                     StrategyConfig::TimeInterval {
-                        time_column: keys[0].to_string(),
+                        time_column: time_column.to_string(),
                         granularity: TimeGrain::Day,
                         lookback: 0,
                         batch_size: NonZeroU32::new(1).unwrap(),
@@ -17651,17 +17673,48 @@ mod tests {
                     },
                 );
                 // `E075` against a column replaces `E020`; otherwise `E020`.
+                // On ClickHouse a key in another case is another column.
                 let against_column = e075(&result)
                     .iter()
                     .any(|message| message.contains("the selected column"));
+                let two_columns = *target == clickhouse && keys[0] != time_column;
                 assert_eq!(
                     has_code(&result, "E020"),
-                    !against_column,
-                    "{target:?} {sql} {keys:?}: {:?}",
+                    !against_column && !two_columns,
+                    "{target:?} {sql} {time_column} {keys:?}: {:?}",
                     result.diagnostics
                 );
+                assert!(!(two_columns && against_column), "{sql} {keys:?}");
             }
         }
+    }
+
+    /// The `E020` advice names the key block as its sidecar spells it, not as
+    /// the `time_column` does.
+    #[test]
+    fn the_e020_for_a_key_in_another_case_names_the_key_block() {
+        let result = keyed_compile_on(
+            Some(crate::operand_check::OperandDialect::Postgres).into(),
+            "SELECT id, sk AS \"SK\" FROM up WHERE sk >= @start_date AND sk < @end_date",
+            &["sk"],
+            StrategyConfig::TimeInterval {
+                time_column: "SK".to_string(),
+                granularity: TimeGrain::Day,
+                lookback: 0,
+                batch_size: NonZeroU32::new(1).unwrap(),
+                first_partition: None,
+            },
+        );
+        let e020 = result
+            .diagnostics
+            .iter()
+            .find(|d| &*d.code == "E020")
+            .expect("E020");
+        assert!(e020.message.contains("time_column 'SK'"), "{e020:?}");
+        assert!(
+            e020.suggestion.as_deref().unwrap().contains("block 'sk'"),
+            "{e020:?}"
+        );
     }
 
     /// Why `E022` is withheld for a cast over an unknown input: the cast gives

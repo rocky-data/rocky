@@ -350,7 +350,8 @@ pub const E074: &str = "E074";
 ///
 /// The run adds the key as `SELECT *, <hash> AS <name>`, so the output would
 /// hold the name twice. DuckDB renames the hash column, and other warehouses
-/// refuse the statement. Names match as the target warehouse compares them.
+/// refuse the statement. Names match as the target warehouse compares them:
+/// ClickHouse keeps names that differ by case apart.
 /// Not reported for an `ephemeral` model, which gets no key column.
 pub const E075: &str = "E075";
 /// The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different
