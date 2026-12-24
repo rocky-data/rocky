@@ -28,6 +28,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use rocky_compiler::compile::{self, CompilerConfig};
+use rocky_compiler::model_targets::ModelTargets;
 use rocky_ir::ProjectIr;
 
 use rocky_core::imports::{ExportedModelGovernance, SnapshotGovernance, WithheldModel};
@@ -35,6 +36,8 @@ use rocky_core::model_governance::ModelAccess;
 
 use super::ci_diff::project_ir_from_compile;
 use super::compile::load_source_schemas_from_seed;
+use super::intent_check::{SurrogateKeys, add_surrogate_keys};
+use super::plan::{dialect_for_adapter, preview_dialect};
 
 /// Names of models in `ir` whose `typed_columns` are empty.
 ///
@@ -121,6 +124,40 @@ fn governed_export(
     Ok((ir, governance))
 }
 
+/// Add each model's `[[surrogate_key]]` columns to its exported SQL, as
+/// `rocky run` does (#3260). Without them a change to the inputs of a key left
+/// the snapshot's recipe hash, and so a consumer's `pin`, unchanged.
+///
+/// A model is rendered for the warehouse its pipeline targets. A model that
+/// several warehouses load is rendered for the first, by pipeline name.
+fn add_exported_surrogate_keys(
+    ir: &mut ProjectIr,
+    keys: &SurrogateKeys,
+    config: Option<&rocky_core::config::RockyConfig>,
+    config_path: &Path,
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let targets = config.map(|c| ModelTargets::resolve(c, config_path));
+    for model in &mut ir.models {
+        if !keys.contains_key(model.name.as_ref()) {
+            continue;
+        }
+        let dialect = match targets
+            .as_ref()
+            .and_then(|t| t.for_model(&model.name).first().copied())
+        {
+            Some(adapter) => dialect_for_adapter(adapter),
+            None => preview_dialect(Some(config_path))?,
+        };
+        add_surrogate_keys(model, keys, dialect.as_ref()).map_err(|e| {
+            anyhow::anyhow!("cannot publish IR: surrogate key of '{}': {e}", model.name)
+        })?;
+    }
+    Ok(())
+}
+
 /// Execute `rocky publish-ir`.
 ///
 /// Compiles the producer project at `models_dir` (optionally seeding source
@@ -189,7 +226,14 @@ pub fn run_publish_ir(
         );
     }
 
-    let (project_ir, governance) = governed_export(&result, project_ir_from_compile(&result))?;
+    let (mut project_ir, governance) = governed_export(&result, project_ir_from_compile(&result))?;
+    let surrogate_keys: SurrogateKeys = result.surrogate_keys.clone().into_iter().collect();
+    add_exported_surrogate_keys(
+        &mut project_ir,
+        &surrogate_keys,
+        project_config.as_ref(),
+        config_path,
+    )?;
 
     // Guard the silent-no-op footgun. A snapshot whose models carry no
     // `typed_columns` looks enforced to a consumer but can never detect a
@@ -327,5 +371,73 @@ mod tests {
         let degenerate = degenerate_models(&ir);
         assert_eq!(degenerate.len(), 2);
         assert_eq!(degenerate.len(), ir.models.len());
+    }
+
+    /// Publish a one-model project whose sidecar declares a surrogate key over
+    /// `columns`, and load the snapshot back.
+    fn publish_keyed(columns: &str, adapter: Option<&str>) -> ProjectIr {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("orders.sql"), "SELECT a, b FROM raw.orders").unwrap();
+        std::fs::write(
+            models.join("orders.toml"),
+            format!(
+                "[target]\ncatalog = \"c\"\nschema = \"s\"\n\n\
+                 [[surrogate_key]]\nname = \"row_key\"\ncolumns = {columns}\n"
+            ),
+        )
+        .unwrap();
+        let config = dir.path().join("rocky.toml");
+        if let Some(adapter) = adapter {
+            std::fs::write(
+                &config,
+                format!(
+                    "[adapter]\ntype = \"{adapter}\"\n\n\
+                     [pipeline.t]\ntype = \"transformation\"\nmodels = \"models/**\"\n\
+                     [pipeline.t.target]\n"
+                ),
+            )
+            .unwrap();
+        }
+        let out = dir.path().join("ir.json");
+        run_publish_ir(&config, &models, None, &out, false).unwrap();
+        rocky_core::imports::load_snapshot(dir.path(), "ir.json").unwrap()
+    }
+
+    #[test]
+    fn surrogate_key_inputs_change_the_published_recipe_hash() {
+        let one = publish_keyed("[\"a\"]", None);
+        let two = publish_keyed("[\"a\", \"b\"]", None);
+        let again = publish_keyed("[\"a\"]", None);
+
+        assert_ne!(one.recipe_hash(), two.recipe_hash());
+        assert_eq!(one.recipe_hash(), again.recipe_hash());
+        assert!(
+            one.models[0].sql.contains("AS row_key"),
+            "{}",
+            one.models[0].sql
+        );
+    }
+
+    /// The exported SQL is what `rocky run` builds on the model's warehouse.
+    #[test]
+    fn published_surrogate_key_uses_the_model_warehouse_dialect() {
+        for adapter in ["duckdb", "bigquery"] {
+            let ir = publish_keyed("[\"a\", \"b\"]", Some(adapter));
+            let mut expected = model("c", "orders", &[]);
+            expected.name = "orders".into();
+            expected.sql = "SELECT a, b FROM raw.orders".to_string();
+            rocky_core::models::apply_surrogate_keys(
+                &mut expected,
+                &[rocky_core::models::SurrogateKeySpec {
+                    name: "row_key".to_string(),
+                    columns: vec!["a".to_string(), "b".to_string()],
+                }],
+                super::super::plan::dialect_for_adapter_type(adapter).as_ref(),
+            )
+            .unwrap();
+            assert_eq!(ir.models[0].sql, expected.sql, "{adapter}");
+        }
     }
 }

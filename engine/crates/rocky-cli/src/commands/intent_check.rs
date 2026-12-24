@@ -111,7 +111,7 @@ pub(crate) fn read_surrogate_keys(compiled: &CompileResult) -> SurrogateKeys {
 /// Add the model's key columns to `ir.sql`, as `rocky run` does.
 ///
 /// An ephemeral model is inlined without its key.
-fn add_surrogate_keys(
+pub(crate) fn add_surrogate_keys(
     ir: &mut ModelIr,
     keys: &SurrogateKeys,
     dialect: &dyn SqlDialect,
