@@ -40576,6 +40576,13 @@ backend = "local"
             ),
         )
         .unwrap();
+        // A reader of the key: the compiler must know the column too.
+        std::fs::write(models.join("reader.sql"), "SELECT sk FROM daily").unwrap();
+        std::fs::write(
+            models.join("reader.toml"),
+            "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"\"\nschema = \"main\"\n",
+        )
+        .unwrap();
         let db_path = dir.path().join("t.duckdb");
         rocky_duckdb::DuckDbConnector::open(&db_path)
             .expect("open db")
@@ -40594,6 +40601,10 @@ backend = "local"
         assert_eq!(r.rows.len(), 1);
         let sk = r.rows[0][0].as_str().unwrap_or_default();
         assert_eq!(sk.len(), 32, "md5 hex should be 32 chars, got {sk:?}");
+        let r = conn
+            .execute_sql("SELECT sk FROM main.reader")
+            .expect("query the reader");
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Write a `[strategy] time_interval` model whose `time_column` is
