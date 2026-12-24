@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **plan:** `rocky plan --intent refactor` now compares each model with its `[[surrogate_key]]` columns (#3253). A change to the inputs of a key was not reported, although it changes the built table. A key that cannot be read or added now makes the model `unverified`.
 - **run:** `rocky run --retry-failed` now compares a model's SQL with its `[[surrogate_key]]` columns, as `rocky run` records it (#3251). Before, an unchanged model with a key was always rebuilt. A model that gained a key after its last successful build was skipped, so the key column was missing.
 - **branch:** `rocky branch promote` now keeps a view model's `[[surrogate_key]]` columns (#3250). It rebuilt the production view from the model SQL alone, so the promoted view lacked the key columns that `rocky run` adds. A malformed key block now refuses the promote. A promote plan made by an older binary still holds the old statement, so make a new plan.
 - **estimate:** `rocky estimate` now adds a model's `[[surrogate_key]]` columns to the statement it explains (#3227). Before, it added them only for a MERGE that had to list its columns. Any other model was explained without the key column, so a PostgreSQL `MERGE` keyed on that column named a column its source did not have. A key that cannot be applied skips the model with that reason.
