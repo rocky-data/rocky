@@ -19,7 +19,7 @@ use std::path::Path;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::operand_check::{
-    OperandDialect, TargetDialects, check_operand_types_per_model,
+    OperandDialect, OperandTarget, TargetDialects, check_operand_types_per_model,
 };
 use rocky_compiler::types::{RockyType, TypedColumn};
 use rocky_sql::lineage::LineageGap;
@@ -832,6 +832,51 @@ fn an_exact_spelling_warehouse_reports_a_missing_column_only_over_an_exact_read(
     assert!(!codes(&result, "folded").contains(&"E039"));
     assert!(!codes(&result, "both").contains(&"E039"));
     assert!(codes(&result, "both_star").contains(&"W002"));
+}
+
+/// #3230: a reader of both `orders` and `Orders` has a lineage edge from the
+/// model for the first read only, with or without a known default database.
+#[test]
+fn an_exact_spelling_warehouse_keeps_two_spellings_apart_in_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "orders", "orders", "SELECT 1 AS id", "");
+    write_model(
+        dir.path(),
+        "both",
+        "both",
+        "SELECT a.id AS lower_id, b.id AS upper_id FROM orders AS a CROSS JOIN Orders AS b",
+        "",
+    );
+    // A qualifier in another case than the table it names.
+    write_model(
+        dir.path(),
+        "upper",
+        "upper",
+        "SELECT orders.id AS upper_id FROM Orders",
+        "",
+    );
+    let clickhouse = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        target_dialects: TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        }),
+        ..Default::default()
+    })
+    .expect("compile");
+    for result in [compile_exact(dir.path()), clickhouse] {
+        let graph = &result.semantic_graph;
+        assert_eq!(graph.read_model("both", "orders"), Some("orders"));
+        assert_eq!(graph.read_model("both", "Orders"), None);
+        let source = |model: &str, column: &str| {
+            let edge = graph.producing_edge(model, column).expect("edge");
+            graph.edge_source_model(edge).map(str::to_string)
+        };
+        assert_eq!(source("both", "lower_id").as_deref(), Some("orders"));
+        assert_eq!(source("both", "upper_id"), None);
+        assert_eq!(source("upper", "upper_id"), None);
+        assert!(!graph.may_read_model("upper", "orders"));
+    }
 }
 
 /// #3059: a star takes a model's columns only from a bare read spelled as its

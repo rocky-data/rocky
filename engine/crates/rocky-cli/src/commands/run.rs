@@ -2169,17 +2169,7 @@ fn deferred_externalized_edges_for(
             _ => None,
         })
         .collect();
-    let producers = super::containment::ProducerIndex::build(
-        compile_result.project.models.iter().map(|model| {
-            (
-                model.config.name.as_str(),
-                model.config.target.catalog.as_str(),
-                model.config.target.schema.as_str(),
-                model.config.target.table.as_str(),
-            )
-        }),
-        reading,
-    );
+    let producers = super::containment::ProducerIndex::of_project(&compile_result.project, reading);
     let mut externalized = BTreeSet::new();
     for dependency in node
         .depends_on
@@ -2197,7 +2187,7 @@ fn deferred_externalized_edges_for(
             .iter()
             .filter(|relation| !is_rewritten(relation))
             .any(|relation| {
-                let resolution = producers.resolve(&relation.to_string());
+                let resolution = producers.resolve(selected, &relation.to_string());
                 resolution.is_ambiguous()
                     || resolution
                         .candidates()
@@ -2277,6 +2267,80 @@ fn drop_reads_of_models_that_do_not_run(dag_nodes: &mut [DagNode], not_run: &BTr
             node.depends_on.clear();
         }
     }
+}
+
+/// Register every model of `project` with its containment upstreams, for a run
+/// with `[resilience] contain_failures`. No model is poisoned yet.
+///
+/// `externalized_defer_edges` are the edges `--defer` reads from another place.
+fn containment_ledger(
+    project: &rocky_compiler::project::Project,
+    reading: &super::containment::TwoPartReading,
+    compile_failed_models: &BTreeSet<String>,
+    externalized_defer_edges: &BTreeMap<String, BTreeSet<String>>,
+) -> super::containment::ContainmentLedger {
+    let mut containment = super::containment::ContainmentLedger::new();
+    let producers = super::containment::ProducerIndex::of_project(project, reading);
+    let dep_by_model: std::collections::HashMap<&str, &[String]> = project
+        .dag_nodes
+        .iter()
+        .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
+        .collect();
+    for model in &project.models {
+        let name = model.config.name.as_str();
+        // #1630: a compile-failed model does not run, so its own reads
+        // order nothing, as in `augment_physical_read_edges`. Kept, they
+        // can close a cycle that drops a TRUE read of its target from the
+        // ordering. It stays a producer, so its readers are withheld.
+        if compile_failed_models.contains(name) {
+            containment.add_model(name, &[], &[], true, &producers);
+            continue;
+        }
+        let declared_ref_deps = dep_by_model.get(name).copied().unwrap_or(&[]);
+        let externalized = externalized_defer_edges.get(name);
+        let filtered_ref_deps: Vec<String>;
+        let ref_deps = if let Some(externalized) = externalized {
+            filtered_ref_deps = declared_ref_deps
+                .iter()
+                .filter(|dependency| !externalized.contains(*dependency))
+                .cloned()
+                .collect();
+            filtered_ref_deps.as_slice()
+        } else {
+            declared_ref_deps
+        };
+        // Enumerate physical reads only when the whole read set can be
+        // listed, CTE bodies, sub-queries and set-operation branches
+        // included (#2737); otherwise the model fails closed
+        // (`reads_complete = false`), so it is withheld once a failure has
+        // occurred.
+        let (reads, unsure_reads, reads_complete): (Vec<String>, Vec<String>, bool) =
+            match rocky_sql::lineage_complete::containment_read_set(
+                &model.sql,
+                project.target_dialects.parse_dialect(&model.config.name),
+            ) {
+                Some(reads) => {
+                    let in_run = |read: &String| {
+                        !externalized.is_some_and(|externalized| {
+                            let resolution = producers.resolve(name, read);
+                            let models = resolution.candidates();
+                            !resolution.is_ambiguous()
+                                && !models.is_empty()
+                                && models.into_iter().all(|m| externalized.contains(m))
+                        })
+                    };
+                    (
+                        reads.tables.into_iter().filter(&in_run).collect(),
+                        reads.unsure.into_iter().filter(&in_run).collect(),
+                        true,
+                    )
+                }
+                None => (Vec::new(), Vec::new(), false),
+            };
+        containment.add_model(name, ref_deps, &reads, reads_complete, &producers);
+        containment.add_unsure_reads(name, &unsure_reads, &producers);
+    }
+    containment
 }
 
 fn compile_error_descendant_blocks(
@@ -15617,80 +15681,12 @@ async fn execute_models_phase(
         .cloned()
         .collect();
     if resilience.contain_failures {
-        let producers = super::containment::ProducerIndex::build(
-            compile_result.project.models.iter().map(|m| {
-                (
-                    m.config.name.as_str(),
-                    m.config.target.catalog.as_str(),
-                    m.config.target.schema.as_str(),
-                    m.config.target.table.as_str(),
-                )
-            }),
+        containment = containment_ledger(
+            &compile_result.project,
             &super::containment::TwoPartReading::of(warehouse),
+            &compile_failed_models,
+            &externalized_defer_edges,
         );
-        let dep_by_model: std::collections::HashMap<&str, &[String]> = compile_result
-            .project
-            .dag_nodes
-            .iter()
-            .map(|n| (n.name.as_str(), n.depends_on.as_slice()))
-            .collect();
-        for model in &compile_result.project.models {
-            let name = model.config.name.as_str();
-            // #1630: a compile-failed model does not run, so its own reads
-            // order nothing, as in `augment_physical_read_edges`. Kept, they
-            // can close a cycle that drops a TRUE read of its target from the
-            // ordering. It stays a producer, so its readers are withheld.
-            if compile_failed_models.contains(name) {
-                containment.add_model(name, &[], &[], true, &producers);
-                continue;
-            }
-            let declared_ref_deps = dep_by_model.get(name).copied().unwrap_or(&[]);
-            let externalized = externalized_defer_edges.get(name);
-            let filtered_ref_deps: Vec<String>;
-            let ref_deps = if let Some(externalized) = externalized {
-                filtered_ref_deps = declared_ref_deps
-                    .iter()
-                    .filter(|dependency| !externalized.contains(*dependency))
-                    .cloned()
-                    .collect();
-                filtered_ref_deps.as_slice()
-            } else {
-                declared_ref_deps
-            };
-            // Enumerate physical reads only when the whole read set can be
-            // listed, CTE bodies, sub-queries and set-operation branches
-            // included (#2737); otherwise the model fails closed
-            // (`reads_complete = false`), so it is withheld once a failure has
-            // occurred.
-            let (reads, unsure_reads, reads_complete): (Vec<String>, Vec<String>, bool) =
-                match rocky_sql::lineage_complete::containment_read_set(
-                    &model.sql,
-                    compile_result
-                        .project
-                        .target_dialects
-                        .parse_dialect(&model.config.name),
-                ) {
-                    Some(reads) => {
-                        let in_run = |read: &String| {
-                            !externalized.is_some_and(|externalized| {
-                                let resolution = producers.resolve(read);
-                                let models = resolution.candidates();
-                                !resolution.is_ambiguous()
-                                    && !models.is_empty()
-                                    && models.into_iter().all(|m| externalized.contains(m))
-                            })
-                        };
-                        (
-                            reads.tables.into_iter().filter(&in_run).collect(),
-                            reads.unsure.into_iter().filter(&in_run).collect(),
-                            true,
-                        )
-                    }
-                    None => (Vec::new(), Vec::new(), false),
-                };
-            containment.add_model(name, ref_deps, &reads, reads_complete, &producers);
-            containment.add_unsure_reads(name, &unsure_reads, &producers);
-        }
         // A compile-blocked model is excluded from the layer loop before
         // `evaluate` runs, so it is never poisoned there. Seed it here, so a
         // model that reads its target by name is withheld, as fail-fast does.
@@ -45091,6 +45087,138 @@ auto_create_schemas = true
             "producer layers strictly before its physical reader"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Compile the models in `models_dir` for a project that runs only on
+    /// ClickHouse, or on DuckDB.
+    fn compile_for(
+        models_dir: &std::path::Path,
+        clickhouse: bool,
+    ) -> rocky_compiler::compile::CompileResult {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+        let target = if clickhouse {
+            OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string()],
+            }
+        } else {
+            Some(OperandDialect::DuckDb).into()
+        };
+        rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: models_dir.to_path_buf(),
+            target_dialects: TargetDialects::uniform(target),
+            ..Default::default()
+        })
+        .expect("compile models")
+    }
+
+    /// #3230: `Orders` and `orders` are two tables on ClickHouse, so a read in
+    /// another case is not ordered after the model that writes `orders`.
+    #[test]
+    fn a_physical_read_in_another_case_orders_nothing_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        write_model_with_target(tmp.path(), "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            tmp.path(),
+            "reader",
+            "SELECT id FROM main.Orders",
+            "main",
+            "reader",
+        );
+        for (clickhouse, layers) in [(true, 1), (false, 2)] {
+            let mut compiled = compile_for(tmp.path(), clickhouse);
+            super::augment_physical_read_edges(
+                &mut compiled,
+                false,
+                None,
+                false,
+                &BTreeSet::new(),
+                &mut Vec::new(),
+            )
+            .expect("augmentation");
+            assert_eq!(
+                compiled.project.layers.len(),
+                layers,
+                "clickhouse={clickhouse}: {:?}",
+                compiled.project.layers
+            );
+        }
+    }
+
+    /// #3230: the same rule for the order and the withholding of a run with
+    /// `[resilience] contain_failures`, the default. `a` and `b` read each
+    /// other's names in another case, which is no cycle on ClickHouse.
+    #[test]
+    fn containment_ignores_a_read_in_another_case_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        for (name, sql) in [
+            ("orders", "SELECT 1 AS id"),
+            ("bare", "SELECT id FROM Orders"),
+            ("qualified", "SELECT id FROM main.Orders"),
+            ("spelled", "SELECT id FROM main.orders"),
+            ("a", "SELECT id FROM main.B"),
+            ("b", "SELECT id FROM main.A"),
+        ] {
+            write_model_with_target(tmp.path(), name, sql, "main", name);
+        }
+        for clickhouse in [true, false] {
+            let compiled = compile_for(tmp.path(), clickhouse);
+            let mut ledger = super::containment_ledger(
+                &compiled.project,
+                &super::super::containment::TwoPartReading::SchemaTable,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+            );
+            let plan = ledger.augmented_layers();
+            assert_eq!(
+                plan.cyclic.is_empty(),
+                clickhouse,
+                "clickhouse={clickhouse}: {:?}",
+                plan.cyclic
+            );
+            let layer_of = |name: &str| {
+                plan.layers
+                    .iter()
+                    .position(|layer| layer.iter().any(|m| m == name))
+                    .unwrap_or_else(|| panic!("{name}: {:?}", plan.layers))
+            };
+            assert_eq!(layer_of("spelled"), 1);
+            ledger.poison("orders");
+            assert!(ledger.evaluate("spelled").is_some());
+            for reader in ["bare", "qualified"] {
+                assert_eq!(
+                    (layer_of(reader), ledger.evaluate(reader).is_none()),
+                    if clickhouse { (0, true) } else { (1, false) },
+                    "{reader}, clickhouse={clickhouse}"
+                );
+            }
+        }
+    }
+
+    /// #3230: `--defer` reads `orders` from elsewhere although the reader also
+    /// names `main.Orders`, which is another table on ClickHouse.
+    #[test]
+    fn a_read_in_another_case_does_not_keep_a_deferred_edge_local_on_clickhouse() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        write_model_with_target(tmp.path(), "orders", "SELECT 1 AS id", "main", "orders");
+        write_model_with_target(
+            tmp.path(),
+            "reader",
+            "SELECT a.id FROM orders AS a JOIN main.Orders AS b ON a.id = b.id",
+            "main",
+            "reader",
+        );
+        let selected = BTreeSet::from(["reader".to_string()]);
+        for clickhouse in [true, false] {
+            let compiled = compile_for(tmp.path(), clickhouse);
+            let edges = super::deferred_externalized_edges_for(
+                &compiled,
+                "reader",
+                &selected,
+                &super::super::containment::TwoPartReading::SchemaTable,
+            );
+            assert_eq!(edges.contains_key("reader"), clickhouse, "{edges:?}");
+        }
     }
 
     /// A derived physical-read edge orders the run; it is not part of a

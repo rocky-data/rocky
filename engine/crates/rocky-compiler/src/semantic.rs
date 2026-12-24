@@ -4,7 +4,7 @@
 //! semantic graph tracking which source columns flow through which models to
 //! which final outputs.
 
-use rocky_core::physical_edges::{fold_identifier, same_identifier};
+use rocky_core::physical_edges::{fold_identifier, same_identifier, unquote_identifier};
 use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -127,8 +127,9 @@ pub struct ModelSchema {
     /// Natural language intent (from model config).
     pub intent: Option<String>,
     /// What each bare table read in this model's SQL reaches when it runs
-    /// (#2674), keyed by the read folded with
-    /// [`rocky_core::physical_edges::fold_identifier`], with the rule
+    /// (#2674), keyed by [`read_key`]: the read folded, or as spelled where
+    /// [`Self::exact_names`] is set. Look a read up with
+    /// [`Self::read_target`]. The rule is the one
     /// `resolve.rs` derives the DAG edge with (#1354). A `WITH` name the
     /// query reads is listed too, as [`ReadTarget::Local`], unless a table of
     /// that name is also read. Which of the two a read is follows the model's
@@ -146,6 +147,18 @@ pub struct ModelSchema {
     /// upstream models write. Not serialized.
     #[serde(skip)]
     pub possible_reads: HashSet<String>,
+}
+
+/// The key of a read in [`ModelSchema::reads`]: without its quotes, and
+/// lower-cased unless the reader's warehouse matches names by exact spelling
+/// (`exact`), where `Orders` and `orders` are two tables (#3230).
+#[must_use]
+pub fn read_key(read: &str, exact: bool) -> String {
+    if exact {
+        unquote_identifier(read)
+    } else {
+        fold_identifier(read)
+    }
 }
 
 /// What a bare name read in a model's SQL reaches when it runs (#2674).
@@ -221,19 +234,43 @@ impl ModelSchema {
         (!self.has_star || self.star_columns_complete) && self.unresolved_projections == 0
     }
 
-    /// Whether this model's lineage may be missing edges: a known gap, or
-    /// gaps that were never computed (`None`). Only `Some(vec![])` is
-    /// complete.
+    /// What the read spelled `read` reaches ([`Self::reads`]). `None` when it
+    /// is not listed, or the bindings were not computed.
+    ///
+    /// Where names match by exact spelling, a name listed only in another case
+    /// reaches no model: it is a `WITH` name if one of its spellings is, else
+    /// a table (#3230).
+    #[must_use]
+    pub fn read_target(&self, read: &str) -> Option<&ReadTarget> {
+        let reads = self.reads.as_ref()?;
+        let listed = reads.get(&read_key(read, self.exact_names));
+        if listed.is_some() || !self.exact_names {
+            return listed;
+        }
+        let folded = fold_identifier(read);
+        let mut in_another_case = reads
+            .iter()
+            .filter(|(key, _)| fold_identifier(key) == folded)
+            .map(|(_, target)| target)
+            .peekable();
+        in_another_case.peek()?;
+        if in_another_case.any(|target| *target == ReadTarget::Local) {
+            Some(&ReadTarget::Local)
+        } else {
+            Some(&ReadTarget::Table)
+        }
+    }
+
     /// What this model's bare read of `name`, a model's exact name, reaches
     /// when the SQL runs (#2674). A bare read is resolved by the table a
     /// model WRITES, not by its name (#1354), and `depends_on` orders a run
     /// without rewriting a read, so the name alone never says.
     #[must_use]
     pub fn named_read(&self, name: &str) -> NamedRead {
-        let Some(reads) = &self.reads else {
+        if self.reads.is_none() {
             return NamedRead::NotComputed;
-        };
-        match reads.get(&rocky_core::physical_edges::fold_identifier(name)) {
+        }
+        match self.read_target(name) {
             Some(ReadTarget::Model(model)) if model == name => NamedRead::ThatModel,
             Some(ReadTarget::Model(_)) => NamedRead::OtherModel,
             Some(ReadTarget::Table | ReadTarget::OwnTable) => NamedRead::Source,
@@ -244,7 +281,7 @@ impl ModelSchema {
 
     /// The model `name`'s bare read is bound to, of any name.
     pub(crate) fn bound_model(&self, name: &str) -> Option<&str> {
-        match self.reads.as_ref()?.get(&fold_identifier(name))? {
+        match self.read_target(name)? {
             ReadTarget::Model(model) => Some(model),
             ReadTarget::Table | ReadTarget::OwnTable | ReadTarget::Local => None,
         }
@@ -254,9 +291,7 @@ impl ModelSchema {
     /// bound to, the reader's own table included.
     pub(crate) fn reads_table(&self, name: &str) -> bool {
         matches!(
-            self.reads
-                .as_ref()
-                .and_then(|reads| reads.get(&fold_identifier(name))),
+            self.read_target(name),
             Some(ReadTarget::Table | ReadTarget::OwnTable)
         )
     }
@@ -272,6 +307,9 @@ impl ModelSchema {
         })
     }
 
+    /// Whether this model's lineage may be missing edges: a known gap, or
+    /// gaps that were never computed (`None`). Only `Some(vec![])` is
+    /// complete.
     #[must_use]
     pub fn lineage_is_incomplete(&self) -> bool {
         self.lineage_gaps
@@ -530,10 +568,10 @@ impl SemanticGraph {
         if read.contains('.') {
             return by_name();
         }
-        let Some(reads) = self.models.get(reader).and_then(|s| s.reads.as_ref()) else {
+        let Some(schema) = self.models.get(reader) else {
             return by_name();
         };
-        match reads.get(&rocky_core::physical_edges::fold_identifier(read)) {
+        match schema.read_target(read) {
             Some(ReadTarget::Model(model)) => self
                 .models
                 .get_key_value(model.as_str())
@@ -575,7 +613,7 @@ impl SemanticGraph {
                 .any(|target| matches!(target, ReadTarget::Model(m) if m == model)))
             || schema.possible_reads.contains(model)
             || (schema.lineage_is_incomplete()
-                && !reads.contains_key(&rocky_core::physical_edges::fold_identifier(model)))
+                && !reads.contains_key(&read_key(model, schema.exact_names)))
     }
 
     /// The upstream models of `reader` whose output it may read
@@ -630,11 +668,7 @@ impl SemanticGraph {
     /// Whether `read` is `reader`'s own name and the table `reader` writes.
     fn reads_own_table(&self, reader: &str, read: &str) -> bool {
         read == reader
-            && self
-                .models
-                .get(reader)
-                .and_then(|s| s.reads.as_ref())
-                .and_then(|r| r.get(&rocky_core::physical_edges::fold_identifier(read)))
+            && self.models.get(reader).and_then(|s| s.read_target(read))
                 == Some(&ReadTarget::OwnTable)
     }
 
@@ -1135,8 +1169,8 @@ pub fn build_semantic_graph(
                         .insert(m.clone());
                 }
                 // Exact binding leaves `Orders` unbound beside an upstream
-                // `orders`, and the two reads share the folded key below, so
-                // the reader is not judged against that upstream.
+                // `orders`. The column checks look a relation up ignoring
+                // case, so the reader is not judged against that upstream.
                 if default_schema.is_some()
                     && exact_names
                     && matches!(binding, crate::resolve::BareBinding::External)
@@ -1177,10 +1211,9 @@ pub fn build_semantic_graph(
                     | crate::resolve::BareBinding::External
                     | crate::resolve::BareBinding::Ambiguous(_) => ReadTarget::Table,
                 };
-                (rocky_core::physical_edges::fold_identifier(name), target)
+                (read_key(name, exact_names), target)
             });
-        // Two spellings of one name fold to one key, and they reach one
-        // table. `bind` matches an ephemeral model's name exactly, so a
+        // Two spellings with one key reach one table. `bind` matches an ephemeral model's name exactly, so a
         // binding to a model wins over a spelling that missed it, one that
         // reads as the model's own table included.
         for (key, target) in bound {
@@ -1225,7 +1258,7 @@ pub fn build_semantic_graph(
                     .or_default()
                     .insert(m.to_string());
                 reads
-                    .entry(rocky_core::physical_edges::fold_identifier(name))
+                    .entry(read_key(name, exact_names))
                     .or_insert_with(|| ReadTarget::Model(m.to_string()));
             } else {
                 possible_reads.extend(
@@ -1254,7 +1287,7 @@ pub fn build_semantic_graph(
             .filter(|t| t.binding != lineage::TableBinding::Physical)
         {
             reads
-                .entry(rocky_core::physical_edges::fold_identifier(&cte.name))
+                .entry(read_key(&cte.name, exact_names))
                 .or_insert(ReadTarget::Local);
         }
         // Whether this model's read of `name`, a model's name, binds to another
@@ -1264,14 +1297,13 @@ pub fn build_semantic_graph(
         let star_reads_other_model = |name: &str| {
             model_names.contains(name)
                 && matches!(
-                    reads.get(&rocky_core::physical_edges::fold_identifier(name)),
+                    reads.get(&read_key(name, exact_names)),
                     Some(ReadTarget::Model(m)) if m != name
                 )
         };
         // Whether this model's star over `name` reads the model of that name.
         let star_reads_model = |name: &str| {
-            reads.get(&rocky_core::physical_edges::fold_identifier(name))
-                == Some(&ReadTarget::Model(name.to_string()))
+            reads.get(&read_key(name, exact_names)) == Some(&ReadTarget::Model(name.to_string()))
         };
 
         // The model whose columns a star over `name` takes: the model of that
@@ -1289,7 +1321,7 @@ pub fn build_semantic_graph(
                 return spelled(name).then(|| name.to_string());
             }
             let default = default_schema.as_ref()?;
-            match reads.get(&fold_identifier(name))? {
+            match reads.get(&read_key(name, exact_names))? {
                 ReadTarget::Model(m)
                     if default.writers.contains(m) && models.contains_key(m) && spelled(m) =>
                 {
@@ -1308,7 +1340,7 @@ pub fn build_semantic_graph(
             }
             source_schemas.get(name).or_else(|| {
                 let [qualified, bare] = default_schema.as_ref()?.cache_keys(name)?;
-                let key = fold_identifier(name);
+                let key = read_key(name, exact_names);
                 if !matches!(
                     reads.get(&key),
                     Some(ReadTarget::Table | ReadTarget::OwnTable)
