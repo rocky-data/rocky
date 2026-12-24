@@ -1225,10 +1225,13 @@ mod tests {
                 unresolved_projections: 0,
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["upstream".into()],
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         models.insert(
@@ -1239,10 +1242,13 @@ mod tests {
                 unresolved_projections: 0,
                 star_columns_complete: false,
                 lineage_gaps: Some(Vec::new()),
+                surrogate_key_repeats: Vec::new(),
+                name_quoting: Default::default(),
                 upstream: vec!["upstream".into()],
                 downstream: vec![],
                 intent: None,
                 reads: None,
+                possible_reads: Default::default(),
             },
         );
         let graph = SemanticGraph::new(models, Vec::new());

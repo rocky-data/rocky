@@ -322,8 +322,11 @@ fn stored_name(name: &str) -> &str {
 /// The column stored exactly as `name` wins, so `"Name"` and `"NAME"` stay
 /// two columns. Otherwise `None` while the lower-cased name is a column, and
 /// else the only column that differs from `name` in case. A stored spelling
-/// is quoted unless it is already lower case, so a MERGE that works today
-/// renders unchanged.
+/// is quoted unless it is already lower case. So a name renders unchanged
+/// unless the target stores a column in mixed case.
+///
+/// Two names can reach one column. The runner refuses that before it renders,
+/// because [`merge_columns`] lists a column once.
 fn stored_column_spelling(name: &str, stored: &[&str]) -> Option<String> {
     let folded = name.to_ascii_lowercase();
     let hit = if stored.contains(&name) {

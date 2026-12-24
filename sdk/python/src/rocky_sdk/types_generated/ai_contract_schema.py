@@ -19,7 +19,7 @@ class AiContractColumnProfile(BaseModel):
     nulls: conint(ge=0)
     observed_values: list[str]
     """
-    Observed low-cardinality domain. Empty above the cardinality cap. This is reported as evidence; it is not encoded into the contract file.
+    Observed low-cardinality domain. Empty above the cardinality cap. It is not encoded into the contract file. A drafted `accepted_values` check may hold it.
     """
     rows: conint(ge=0)
     type: str
@@ -39,7 +39,21 @@ class AiContractOutput(BaseModel):
     """
     Number of LLM attempts taken to reach a compile-verified contract.
     """
+    check_notes: list[str] | None = None
+    """
+    What to know when you review the checks, one message each: no unique key was found, a check already exists, or a check could not be drafted or saved.
+    """
+    checks_toml: str | None = None
+    """
+    The drafted data checks, as `[[tests]]` blocks for the model's sidecar.
+
+    They come from the same profile as the contract, so the two cannot disagree. Left out when the profile supports no check; `check_notes` then says why.
+    """
     command: str
+    contract_notes: list[str] | None = None
+    """
+    What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.
+    """
     contract_toml: str
     """
     The drafted contract serialized as `.contract.toml`.
@@ -52,9 +66,15 @@ class AiContractOutput(BaseModel):
     """
     The observed per-column profile that grounded the draft.
     """
+    saved_checks_path: str | None = None
+    """
+    Path of the sidecar the checks were added to, when `--save` was passed.
+
+    Left out when there was no check to add, or the model has no sidecar.
+    """
     saved_path: str | None = None
     """
-    Path the contract was written to, when `--save` was passed.
+    Path the contract was written to, beside the model file, when `--save` was passed.
     """
     unmatched_columns: list[str] | None = None
     """

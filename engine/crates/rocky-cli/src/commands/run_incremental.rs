@@ -208,9 +208,18 @@ pub(super) struct MergeColumns {
     /// empty. A dialect without `UPDATE SET *` then refuses, and the run names
     /// this column.
     pub unlisted: Option<String>,
-    /// The MERGE renders `UPDATE SET *`, which can skip a model column the target
-    /// lacks. [`refuse_unstored_merge_columns`] then checks for one.
-    pub update_star: bool,
+}
+
+/// Whether `dialect` has `UPDATE SET *` (Databricks, Spark). Rendering a MERGE
+/// is how a dialect says so. Such a dialect also writes new rows with
+/// `INSERT *`, also when `update_columns` is explicit.
+pub(super) fn renders_update_star(
+    dialect: &dyn SqlDialect,
+    unique_key: &[std::sync::Arc<str>],
+) -> bool {
+    dialect
+        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
+        .is_ok()
 }
 
 /// The `unique_key` of a model whose MERGE updates every column: a `merge`
@@ -226,14 +235,6 @@ fn merge_all_unique_key(model_ir: &ModelIr) -> Option<&[std::sync::Arc<str>]> {
         }
         _ => None,
     }
-}
-
-/// Whether the dialect renders `UPDATE SET *`. Rendering a MERGE is how a
-/// dialect says so.
-fn renders_update_star(dialect: &dyn SqlDialect, unique_key: &[std::sync::Arc<str>]) -> bool {
-    dialect
-        .merge_into("t", "SELECT 1", unique_key, &ColumnSelection::All)
-        .is_ok()
 }
 
 /// Whether the MERGE for `model_ir` updates every column and has to name each
@@ -264,10 +265,16 @@ fn with_column_names(model_ir: &ModelIr, names: Vec<String>) -> ModelIr {
     ir
 }
 
-/// Whether the offline SQL for `model_ir` is a MERGE with `UPDATE SET *`,
-/// which `rocky run` renders only after a check the printed statement lacks.
+/// Whether the offline SQL for `model_ir` is a MERGE with `INSERT *`, which
+/// `rocky run` renders only after a check the printed statement lacks. That is
+/// every `merge` model, and a keyed `incremental`, on a dialect with
+/// `UPDATE SET *`.
 pub(super) fn offline_update_star(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> bool {
-    merge_all_unique_key(model_ir).is_some_and(|key| renders_update_star(dialect, key))
+    let unique_key = match &model_ir.materialization {
+        MaterializationStrategy::Merge { unique_key, .. } => Some(unique_key.as_ref()),
+        _ => merge_all_unique_key(model_ir),
+    };
+    unique_key.is_some_and(|key| renders_update_star(dialect, key))
 }
 
 /// Every output column of the model, or `None` when the compiler cannot prove
@@ -375,9 +382,8 @@ pub(super) fn offline_column_ir<'a>(
 /// A dialect that renders `UPDATE SET *` (Databricks, Spark) keeps it and is
 /// not queried. The returned IR then has no `typed_columns`, so a partial list
 /// cannot replace the `*`. `*` can also skip a source column that the target
-/// lacks, where an explicit list makes the warehouse reject the MERGE. For a
-/// column the compiler typed, [`refuse_unstored_merge_columns`] keeps that
-/// failure.
+/// lacks, where an explicit list makes the warehouse reject the MERGE.
+/// [`refuse_unstored_merge_columns`] keeps that failure.
 ///
 /// Otherwise the returned IR carries those names in `typed_columns`. It is for
 /// SQL generation only: the recipe identity keeps the compiler's IR. When the
@@ -413,7 +419,6 @@ pub(super) async fn merge_columns_ir(
     Ok(Some(MergeColumns {
         ir: with_column_names(model_ir, names),
         unlisted,
-        update_star,
     }))
 }
 
@@ -443,9 +448,15 @@ pub(super) fn needs_stored_spelling(model_ir: &ModelIr, dialect: &dyn SqlDialect
 /// the model's SELECT and then merges into it, so the model's output columns,
 /// read with a zero-row query, are the spellings it will store.
 ///
+/// With explicit `update_columns` the model's output columns are not known here.
+/// They are read only when a configured name is not a stored column's exact
+/// spelling: an exact name reads the output column of that same name, or the
+/// server refuses the MERGE.
+///
 /// # Errors
 ///
-/// A retryable describe failure, or a failed zero-row query of the model.
+/// A retryable describe failure, a failed zero-row query of the model, or two
+/// output columns that reach one target column ([`refuse_shared_column`]).
 pub(super) async fn spell_for_target(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
@@ -468,7 +479,164 @@ pub(super) async fn spell_for_target(
     if stored.is_empty() {
         stored = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
     }
+    let named = merge_names(model_ir);
+    let outputs = if merge_all_unique_key(model_ir).is_some() {
+        model_ir
+            .typed_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    } else if named
+        .iter()
+        .any(|name| merge_name(name, &stored, dialect) != quoted(name))
+    {
+        probe_output_columns(model_ir, warehouse, dialect, target_ref).await?
+    } else {
+        Vec::new()
+    };
+    refuse_shared_column(model_ir, &outputs, &stored, dialect, target_ref)?;
     Ok(with_stored_spelling(model_ir, &stored, dialect))
+}
+
+/// The column names a MERGE for `model_ir` takes from its configuration: the
+/// keys, and `update_columns` when it is explicit.
+fn merge_names(model_ir: &ModelIr) -> Vec<&str> {
+    let (keys, columns): (&[std::sync::Arc<str>], &[std::sync::Arc<str>]) =
+        match &model_ir.materialization {
+            MaterializationStrategy::Merge {
+                unique_key,
+                update_columns: ColumnSelection::Explicit(columns),
+            } => (unique_key, columns),
+            MaterializationStrategy::Merge {
+                unique_key,
+                update_columns: ColumnSelection::All,
+            }
+            | MaterializationStrategy::Incremental { unique_key, .. } => (unique_key, &[]),
+            MaterializationStrategy::FullRefresh
+            | MaterializationStrategy::View
+            | MaterializationStrategy::MaterializedView
+            | MaterializationStrategy::DynamicTable { .. }
+            | MaterializationStrategy::TimeInterval { .. }
+            | MaterializationStrategy::Ephemeral
+            | MaterializationStrategy::DeleteInsert { .. }
+            | MaterializationStrategy::Microbatch { .. }
+            | MaterializationStrategy::ContentAddressed { .. }
+            | MaterializationStrategy::Snapshot(..) => (&[], &[]),
+        };
+    keys.iter().chain(columns).map(AsRef::as_ref).collect()
+}
+
+/// `name` in double quotes, unless it already is.
+fn quoted(name: &str) -> String {
+    if name.len() > 1 && name.starts_with('"') && name.ends_with('"') {
+        name.to_string()
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
+/// The quoted column that `name` becomes in the MERGE, for a dialect with
+/// [`SqlDialect::needs_stored_column_spelling`]: the stored spelling, or the
+/// lower-cased name.
+fn merge_name(name: &str, stored: &[String], dialect: &dyn SqlDialect) -> String {
+    let stored: Vec<&str> = stored.iter().map(String::as_str).collect();
+    match dialect.stored_column_spelling(name, &stored) {
+        Some(spelling) => quoted(&spelling),
+        None if quoted(name) == name => name.to_string(),
+        None => quoted(&name.to_ascii_lowercase()),
+    }
+}
+
+/// The columns in `outputs` that a configured `name` can mean: the one spelled
+/// exactly so, else the lower-cased one, else every one that differs in case.
+fn outputs_meant_by<'a>(name: &str, outputs: &'a [String]) -> Vec<&'a str> {
+    let exact = quoted(name);
+    let folded = name.to_ascii_lowercase();
+    if let Some(hit) = outputs
+        .iter()
+        .find(|o| quoted(o) == exact)
+        .or_else(|| outputs.iter().find(|o| **o == folded))
+    {
+        return vec![hit];
+    }
+    outputs
+        .iter()
+        .filter(|o| o.eq_ignore_ascii_case(name))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Refuses a MERGE that would write two of the source's columns to one target
+/// column (#3201).
+///
+/// The target can hold `"Name"` and lack `"NAME"`. Both names then reach
+/// `"Name"`, the MERGE lists it once, and the other column is never stored
+/// while the run succeeds. `outputs` is the source's column names; empty when
+/// they are not known. With explicit `update_columns`, only the columns the
+/// configuration names count: leaving one out is the user's choice.
+///
+/// # Errors
+///
+/// Two of `outputs` reach one target column, and the MERGE uses the one that
+/// is not stored under its own name.
+fn refuse_shared_column(
+    model_ir: &ModelIr,
+    outputs: &[String],
+    stored: &[String],
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<()> {
+    let used: Vec<&str> = if merge_all_unique_key(model_ir).is_some() {
+        outputs.iter().map(String::as_str).collect()
+    } else {
+        merge_names(model_ir)
+            .into_iter()
+            .flat_map(|name| outputs_meant_by(name, outputs))
+            .collect()
+    };
+    for lost in used {
+        let reached = merge_name(lost, stored, dialect);
+        if reached == quoted(lost) {
+            continue;
+        }
+        if let Some(other) = outputs
+            .iter()
+            .find(|o| *o != lost && merge_name(o, stored, dialect) == reached)
+        {
+            anyhow::bail!(
+                "columns \"{other}\" and \"{lost}\" would both be written to column {reached} of \
+                 {target_ref}, so one of them would be lost. The target has no column stored as \
+                 \"{lost}\". Add it to the table in the warehouse (ALTER TABLE {target_ref} ADD \
+                 COLUMN \"{lost}\" <type>), or output only one of the two"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// [`with_stored_spelling`] for a replication `merge`, whose explicit
+/// `update_columns` are every column the copy selects.
+///
+/// # Errors
+///
+/// Two of those columns reach one target column ([`refuse_shared_column`]).
+pub(super) fn spell_replication_merge(
+    model_ir: &ModelIr,
+    stored: &[String],
+    dialect: &dyn SqlDialect,
+    target_ref: &str,
+) -> Result<ModelIr> {
+    let outputs: Vec<String> = match &model_ir.materialization {
+        MaterializationStrategy::Merge {
+            update_columns: ColumnSelection::Explicit(columns),
+            ..
+        } => columns.iter().map(ToString::to_string).collect(),
+        // The source could not be described: PostgreSQL and Redshift refuse a
+        // MERGE with no column list.
+        _ => Vec::new(),
+    };
+    refuse_shared_column(model_ir, &outputs, stored, dialect, target_ref)?;
+    Ok(with_stored_spelling(model_ir, stored, dialect))
 }
 
 /// `model_ir` with each MERGE column name (keys, `update_columns`, and the
@@ -476,7 +644,7 @@ pub(super) async fn spell_for_target(
 /// to reach the column among `stored`, the target's column names.
 ///
 /// For SQL generation only: the recipe identity keeps the compiler's IR.
-pub(super) fn with_stored_spelling(
+fn with_stored_spelling(
     model_ir: &ModelIr,
     stored: &[String],
     dialect: &dyn SqlDialect,
@@ -520,56 +688,61 @@ pub(super) fn with_stored_spelling(
     spelled
 }
 
-/// Refuses a `merge` that renders `UPDATE SET *` when the existing target
-/// lacks a column the compiler typed for the model.
+/// Refuses a `merge` that renders `INSERT *` when the existing target lacks a
+/// column the model outputs, with or without `update_columns` (#3191, #3203).
 ///
-/// `UPDATE SET *` with `INSERT *` can skip such a column: the MERGE succeeds
-/// and the column is never stored (per the Databricks docs; not run live). An
+/// `UPDATE SET *` and `INSERT *` can skip such a column: the MERGE succeeds and
+/// the column is never stored (per the Databricks docs; not run live). An
 /// explicit column list makes the warehouse reject the MERGE instead, so this
 /// check keeps that failure.
 ///
-/// `target_columns` is the existence probe's describe of the target, so a
-/// target that holds every typed column costs no query. The compiler can name
-/// an unaliased expression differently from the warehouse, so a zero-row query
-/// of the model confirms a missing column before the run is refused. A column
-/// the compiler did not type (a star over a source it has not described) is
-/// not checked.
+/// `model_columns` is the zero-row query of the model, and `target_columns` the
+/// existence probe's describe of the target. The compiler's typed list is not
+/// enough: it can miss a column under a star, and can name an unaliased
+/// expression differently from the warehouse. It is used only when the query
+/// reports no column names, and then a passing check returns a warning.
+///
+/// Nested fields of a struct column are not compared.
 ///
 /// # Errors
 ///
-/// The target lacks a typed column that the model outputs, or the zero-row
-/// query failed.
-pub(super) async fn refuse_unstored_merge_columns(
+/// The target lacks a column the model outputs.
+pub(super) fn refuse_unstored_merge_columns(
     model_ir: &ModelIr,
+    model_columns: &[String],
     target_columns: &[ColumnInfo],
-    warehouse: &dyn WarehouseAdapter,
-    dialect: &dyn SqlDialect,
     target_ref: &str,
-) -> Result<()> {
-    let typed: Vec<String> = model_ir
-        .typed_columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
-    let mut missing = ColumnDiff::new(&typed, target_columns).added;
-    if missing.is_empty() {
-        return Ok(());
+) -> Result<Option<String>> {
+    let typed: Vec<String>;
+    let outputs = if model_columns.is_empty() {
+        typed = model_ir
+            .typed_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        &typed
+    } else {
+        model_columns
+    };
+    let missing = ColumnDiff::new(outputs, target_columns).added;
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "model '{}': the model outputs column(s) {} that the target {target_ref} lacks. \
+             The MERGE can skip them, so their values are not stored. Add them to the table in \
+             the warehouse (ALTER TABLE ... ADD COLUMN), also when automatic schema evolution \
+             is on; `--full-refresh` does not rebuild a merge model",
+            model_ir.name,
+            missing.join(", ")
+        )
     }
-    let model_columns = probe_output_columns(model_ir, warehouse, dialect, target_ref).await?;
-    // No reported names confirm nothing: keep the compiler's answer.
-    if !model_columns.is_empty() {
-        missing.retain(|name| model_columns.iter().any(|m| m.eq_ignore_ascii_case(name)));
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "model '{}': the model outputs column(s) {} that the target {target_ref} lacks. The \
-         MERGE can skip them, so their values are not stored. Add them to the table in the \
-         warehouse (ALTER TABLE ... ADD COLUMN); `--full-refresh` does not rebuild a merge model",
-        model_ir.name,
-        missing.join(", ")
-    )
+    Ok(model_columns.is_empty().then(|| {
+        format!(
+            "model '{}': the warehouse reported no column names for the model, so Rocky could \
+             not check that the target {target_ref} holds every column. A MERGE can skip a \
+             column the target lacks",
+            model_ir.name
+        )
+    }))
 }
 
 /// A warning for a `merge` model whose existing target still has columns the
@@ -587,13 +760,15 @@ pub(super) async fn refuse_unstored_merge_columns(
 /// candidates: a zero-row probe of the model confirms them before the
 /// warning names any column, because the typed list can be incomplete (an
 /// unknown star, a surrogate key). Any probe failure gives no warning; this
-/// check never fails the run.
+/// check never fails the run. `probed` is the answer of that query when the
+/// caller already ran it.
 pub(super) async fn merge_stale_columns_note(
     model_ir: &ModelIr,
     target_columns: &[ColumnInfo],
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
     target_ref: &str,
+    probed: Option<Vec<String>>,
 ) -> Option<String> {
     let typed: Vec<String> = model_ir
         .typed_columns
@@ -603,7 +778,11 @@ pub(super) async fn merge_stale_columns_note(
     if ColumnDiff::new(&typed, target_columns).removed.is_empty() {
         return None;
     }
-    let model_columns = match probe_output_columns(model_ir, warehouse, dialect, target_ref).await {
+    let answer = match probed {
+        Some(columns) => Ok(columns),
+        None => probe_output_columns(model_ir, warehouse, dialect, target_ref).await,
+    };
+    let model_columns = match answer {
         Ok(columns) => columns,
         Err(e) => {
             tracing::debug!(
@@ -667,9 +846,9 @@ pub(super) async fn query_max(
 
 /// The model's output column names, in order, from a zero-row query.
 ///
-/// Empty when the adapter reports no columns for an empty result; the caller
-/// then skips the comparison rather than guessing.
-async fn probe_output_columns(
+/// Empty when the adapter reports no columns for an empty result. A caller must
+/// not read that as a model with no columns.
+pub(super) async fn probe_output_columns(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
@@ -828,6 +1007,106 @@ mod tests {
             columns.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
             ["\"Name\"", "ts"]
         );
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    /// [`refuse_shared_column`] for a `merge` on `key`; empty `update` means no
+    /// `update_columns`.
+    fn shared(key: &str, update: &[&str], outputs: &[&str], stored: &[&str]) -> Option<String> {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let update_columns = if update.is_empty() {
+            ColumnSelection::All
+        } else {
+            ColumnSelection::Explicit(update.iter().map(|c| (*c).into()).collect())
+        };
+        let ir = ModelIr::transformation(
+            TargetRef {
+                catalog: String::new(),
+                schema: "out".into(),
+                table: "m".into(),
+            },
+            MaterializationStrategy::Merge {
+                unique_key: vec![key.into()],
+                update_columns,
+            },
+            vec![],
+            "SELECT 1".into(),
+            GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+            None,
+            None,
+        );
+        let dialect = rocky_postgres::dialect::PostgresDialect::new();
+        refuse_shared_column(&ir, &names(outputs), &names(stored), &dialect, "out.m")
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    /// Two output columns that reach one stored column are refused, and both
+    /// are named (#3201).
+    #[test]
+    fn two_columns_that_reach_one_stored_column_are_refused() {
+        let cases: &[(&str, &[&str], &[&str], &[&str])] = &[
+            // The target stores one of the two, mixed case or lower case.
+            ("id", &[], &["id", "Name", "NAME"], &["id", "Name"]),
+            ("id", &[], &["id", "Name", "NAME"], &["id", "NAME"]),
+            ("id", &[], &["id", "name", "Name"], &["id", "name"]),
+            // The same with both, or only the lost one, in `update_columns`.
+            (
+                "id",
+                &["Name", "NAME"],
+                &["id", "Name", "NAME"],
+                &["id", "Name"],
+            ),
+            ("id", &["NAME"], &["id", "Name", "NAME"], &["id", "Name"]),
+            // A name that no output has exactly, and that could be either.
+            ("id", &["nAME"], &["id", "Name", "NAME"], &["id", "Name"]),
+            // The key names the lost column.
+            ("ID", &["v"], &["id", "ID", "v"], &["id", "v"]),
+        ];
+        for (key, update, outputs, stored) in cases {
+            let error = shared(key, update, outputs, stored)
+                .unwrap_or_else(|| panic!("accepted {key} {update:?} {outputs:?} {stored:?}"));
+            let twins = outputs
+                .iter()
+                .filter(|o| outputs.iter().any(|p| p != *o && p.eq_ignore_ascii_case(o)));
+            for twin in twins {
+                assert!(error.contains(&format!("\"{twin}\"")), "{twin}: {error}");
+            }
+        }
+    }
+
+    /// What must keep working: only a lost column is refused.
+    #[test]
+    fn columns_that_reach_their_own_stored_column_are_accepted() {
+        let cases: &[(&str, &[&str], &[&str], &[&str])] = &[
+            // Both are stored.
+            ("id", &[], &["id", "Name", "NAME"], &["id", "Name", "NAME"]),
+            // A key or column typed in another case than the only output.
+            ("ID", &[], &["id", "name"], &["id", "name"]),
+            ("ID", &["name", "NAME"], &["id", "name"], &["id", "name"]),
+            ("id", &["name"], &["Id", "Name"], &["Id", "Name"]),
+            // The unstored column is not in `update_columns`.
+            ("id", &["Name"], &["id", "Name", "NAME"], &["id", "Name"]),
+            // A bare name means the lower-cased output, as in SQL.
+            ("id", &["NAME"], &["id", "name", "Name"], &["id", "name"]),
+            // A name in quotes means exactly that column.
+            ("\"Id\"", &["\"Name\""], &["Id", "Name"], &["Id", "Name"]),
+        ];
+        for (key, update, outputs, stored) in cases {
+            assert_eq!(
+                shared(key, update, outputs, stored),
+                None,
+                "{key} {update:?} {outputs:?} {stored:?}"
+            );
+        }
     }
 
     /// Databricks and Spark keep `UPDATE SET *` and are not queried: the

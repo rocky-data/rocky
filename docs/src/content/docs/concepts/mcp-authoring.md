@@ -54,7 +54,7 @@ Generators never write to disk and never apply. They read only the aggregate dat
 
 | Tool | What it drafts |
 |---|---|
-| `ai_contract` | A `.contract.toml` from the aggregate per-column profile of the target table. |
+| `ai_contract` | A `.contract.toml`, and matching `[[tests]]` checks for `draft_check`, from the aggregate per-column profile of the target table. |
 | `ai_test` | SQL assertions (not-null, grain uniqueness, ranges, referential integrity). |
 | `explain_model` | An intent description from the model's SQL and schema. |
 | `suggest_freshness_block` | A `[freshness]` block for a model with temporal columns. |

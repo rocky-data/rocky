@@ -1643,10 +1643,12 @@ pub trait SqlDialect: Send + Sync {
     /// existing target stores in another case than `merge_into` would reach.
     ///
     /// `stored` is the target's column names as the warehouse reports them.
-    /// `None` keeps `name` as it is. The returned string is only meaningful to
-    /// this dialect's `merge_into`. Default `None`: the warehouse matches the
-    /// column names of a MERGE without regard to case, or the dialect writes
-    /// them as given.
+    /// `None` keeps `name` as it is; a dialect that overrides this then writes
+    /// it in lower case. The returned string, the stored name in double quotes,
+    /// is only meaningful to this dialect's `merge_into`. Two names can reach
+    /// one column, so the caller checks for that. Default `None`: the warehouse
+    /// matches the column names of a MERGE without regard to case, or the
+    /// dialect writes them as given.
     fn stored_column_spelling(&self, _name: &str, _stored: &[&str]) -> Option<String> {
         None
     }
