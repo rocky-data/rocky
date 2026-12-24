@@ -2432,12 +2432,16 @@ pub fn load_column_docs_from_dir(
 /// `deny_unknown_fields` so a typo in a `[[surrogate_key]]` block (e.g.
 /// `colums = [...]`) fails the load loudly rather than silently dropping the
 /// columns and computing the hash over nothing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurrogateKeySpec {
     pub name: String,
     pub columns: Vec<String>,
 }
+
+/// The `[[surrogate_key]]` specs of each model that declares one, by model
+/// name. `Err` says why a model's keys could not be read.
+pub type SurrogateKeys = std::collections::BTreeMap<String, Result<Vec<SurrogateKeySpec>, String>>;
 
 /// Minimal sidecar view capturing the model `name` and its `[[surrogate_key]]`
 /// blocks, ignoring all other config keys.

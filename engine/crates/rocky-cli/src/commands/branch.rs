@@ -2521,7 +2521,15 @@ fn evaluate_breaking_change_gate(
         Some(compile) => compile_result_to_project_ir(compile),
         None => empty_project_ir(),
     };
-    Ok(Some(breaking_change::diff_project_ir(&base_ir, &head_ir)))
+    let no_keys = Default::default();
+    Ok(Some(breaking_change::diff_project_ir_with_keys(
+        &base_ir,
+        &base_compile.surrogate_keys,
+        &head_ir,
+        head_compile
+            .as_ref()
+            .map_or(&no_keys, |c| &c.surrogate_keys),
+    )))
 }
 
 /// The project IR of a HEAD that holds no models. Diffed against a base that
