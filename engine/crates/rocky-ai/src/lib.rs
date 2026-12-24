@@ -4,6 +4,7 @@
 //! Intent as metadata: explain, sync, and test generation.
 //! The compiler is the safety net — LLM output gets type-checked before execution.
 
+pub mod checks;
 pub mod client;
 pub mod contract;
 pub mod explain;

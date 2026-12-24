@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rocky_core::config::{AdapterConfig, AdapterKind, RockyConfig, TransformationPipelineConfig};
+use rocky_core::env_string::ExposeOpt;
 use rocky_core::schema::{PatternComponent, SchemaPattern};
 
 use crate::models_loader;
@@ -119,27 +120,41 @@ impl<'c> ModelTargets<'c> {
         for model in self.by_model.keys() {
             out.set(model.clone(), adapter_target(&self.for_model(model)));
         }
-        if self.runs_on_one_plain_duckdb() {
-            out.set_default_schema(DUCKDB_DEFAULT_SCHEMA);
+        if let Some(adapter) = self.only_adapter() {
+            match adapter.adapter_type.as_str() {
+                // With an attached catalog the schema cache, keyed without
+                // the catalog, can hold a same-named table of another
+                // database.
+                "duckdb" if adapter.attach.is_empty() => {
+                    out.set_default_schema(DUCKDB_DEFAULT_SCHEMA);
+                }
+                "clickhouse" => {
+                    let database = rocky_core::config::clickhouse_default_database(
+                        adapter.database.expose_opt(),
+                    );
+                    if rocky_sql::validation::validate_identifier(database).is_ok() {
+                        out.set_exact_default_schema(database);
+                    }
+                }
+                _ => {}
+            }
         }
         out
     }
 
-    /// Whether every model runs on the same one DuckDB adapter, with no
-    /// attached catalog. Then a bare table name is read from
-    /// [`DUCKDB_DEFAULT_SCHEMA`] of one database. With a second warehouse or
-    /// an attached catalog the schema cache, keyed without the catalog, can
-    /// hold a same-named table of another database.
-    fn runs_on_one_plain_duckdb(&self) -> bool {
+    /// The one adapter block every model runs on, if there is one. With a
+    /// second warehouse Rocky cannot say where a bare table name is read.
+    fn only_adapter(&self) -> Option<&'c AdapterConfig> {
         let unlisted = self.for_unlisted_model();
         let [adapter] = unlisted.as_slice() else {
-            return false;
+            return None;
         };
-        adapter.adapter_type == "duckdb"
-            && adapter.attach.is_empty()
-            && self.by_model.keys().all(|model| {
+        self.by_model
+            .keys()
+            .all(|model| {
                 matches!(self.for_model(model).as_slice(), [a] if std::ptr::eq(*a, *adapter))
             })
+            .then_some(*adapter)
     }
 
     fn with_everywhere(&self, mut out: Vec<&'c AdapterConfig>) -> Vec<&'c AdapterConfig> {
@@ -1025,9 +1040,9 @@ mod tests {
     }
 
     /// #3059: a bare name's schema is known only when every model runs on one
-    /// DuckDB adapter with no attached catalog.
+    /// DuckDB adapter with no attached catalog, or on one ClickHouse adapter.
     #[test]
-    fn the_default_schema_is_known_for_one_plain_duckdb_only() {
+    fn the_default_schema_is_known_for_one_duckdb_or_clickhouse_only() {
         let schema = |adapters: &str, pipelines: &str| {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("rocky.toml");
@@ -1054,5 +1069,15 @@ mod tests {
         let pg = "[adapter.a]\ntype = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\n\
                   username = \"u\"\npassword = \"p\"\n";
         assert_eq!(schema(pg, &pipeline("p", "a")), None);
+        // ClickHouse reads from the configured database, or `default`.
+        let ch = "[adapter.a]\ntype = \"clickhouse\"\nhost = \"h\"\n";
+        assert_eq!(schema(ch, &pipeline("p", "a")).as_deref(), Some("default"));
+        let named = format!("{ch}database = \"analytics\"\n");
+        assert_eq!(
+            schema(&named, &pipeline("p", "a")).as_deref(),
+            Some("analytics")
+        );
+        let two = format!("{ch}[adapter.b]\ntype = \"clickhouse\"\nhost = \"h2\"\n");
+        assert_eq!(schema(&two, &both), None);
     }
 }

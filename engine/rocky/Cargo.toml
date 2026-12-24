@@ -42,6 +42,8 @@ libc = "0.2"
 # fixture before spawning the binary. `duckdb` is already in the build
 # graph via `rocky-duckdb` so this is a no-op for compile time.
 [dev-dependencies]
+# `ai_contract_checks` serves a fixed LLM reply to the real binary.
+wiremock = { workspace = true }
 duckdb = { workspace = true }
 tempfile = "3"
 base64 = { workspace = true }
