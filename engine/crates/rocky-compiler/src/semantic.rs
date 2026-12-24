@@ -104,6 +104,11 @@ pub struct ModelSchema {
     /// as fully understood). Read it through [`Self::lineage_is_incomplete`].
     #[serde(default)]
     pub lineage_gaps: Option<Vec<LineageGap>>,
+    /// Output columns that a `[[surrogate_key]]` name repeats, ignoring ASCII
+    /// case (#3259). The run would add the key beside the column, so no key is
+    /// listed in [`Self::columns`] for it. Read by `E075`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_key_repeats: Vec<String>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -1575,8 +1580,7 @@ pub fn build_semantic_graph(
         // A `[[surrogate_key]]` column: `rocky run` wraps the model's SELECT
         // as `SELECT *, <hash> AS <name> FROM (...)`, so the table holds it
         // (#2705). Not where the run adds no key: an ephemeral model (readers
-        // inline it unwrapped), and `time_interval` / `microbatch`, which
-        // build from the bare model SQL. Only on a schema that is complete
+        // inline it unwrapped). Only on a schema that is complete
         // without the key: on a partial list the key would be the one typed
         // column, and a `merge` would update only the key. A key name that
         // repeats an output column, or keys Rocky cannot read, leave the
@@ -1588,10 +1592,10 @@ pub fn build_semantic_graph(
         let run_adds_key = !matches!(
             model.config.strategy,
             rocky_core::models::StrategyConfig::Ephemeral
-                | rocky_core::models::StrategyConfig::TimeInterval { .. }
-                | rocky_core::models::StrategyConfig::Microbatch { .. }
         );
+        let mut surrogate_key_repeats = Vec::new();
         if run_adds_key && complete_without_key {
+            let selected = output_columns.len();
             match rocky_core::models::surrogate_keys_for_model_file(&model.file_path) {
                 Ok(Some((_, specs))) => {
                     for spec in specs {
@@ -1599,6 +1603,12 @@ pub fn build_semantic_graph(
                             .iter()
                             .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
                         if repeats {
+                            surrogate_key_repeats.extend(
+                                output_columns[..selected]
+                                    .iter()
+                                    .filter(|c| c.name.eq_ignore_ascii_case(&spec.name))
+                                    .map(|c| c.name.clone()),
+                            );
                             unresolved_projections += 1;
                         } else {
                             output_names.insert(spec.name.clone());
@@ -1626,6 +1636,7 @@ pub fn build_semantic_graph(
                 unresolved_projections,
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
+                surrogate_key_repeats,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())
@@ -1933,17 +1944,11 @@ mod tests {
         assert!(schema.schema_is_complete());
     }
 
-    /// No key column where the run adds none, and no completeness claim where
-    /// the keys cannot be read or repeat a column.
+    /// `rocky run` adds the key to a `time_interval` and a `microbatch` table
+    /// too (#3257).
     #[test]
-    fn a_surrogate_key_the_run_may_not_add_is_not_claimed() {
+    fn a_partitioned_models_surrogate_key_is_in_the_schema() {
         let dir = tempfile::tempdir().unwrap();
-        // Ephemeral: inlined into readers without the key wrap.
-        let mut model = keyed_model(dir.path(), KEY);
-        model.config.strategy = StrategyConfig::Ephemeral;
-        let schema = star_schema(vec![model], "up");
-        assert!(!schema.columns.iter().any(|c| c.name == "sk"));
-        // `time_interval` and `microbatch` build from the bare SQL.
         for strategy in [
             StrategyConfig::TimeInterval {
                 time_column: "id".into(),
@@ -1960,8 +1965,21 @@ mod tests {
             let mut model = keyed_model(dir.path(), KEY);
             model.config.strategy = strategy;
             let schema = star_schema(vec![model], "up");
-            assert!(!schema.columns.iter().any(|c| c.name == "sk"));
+            let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "name", "sk"]);
         }
+    }
+
+    /// No key column where the run adds none, and no completeness claim where
+    /// the keys cannot be read or repeat a column.
+    #[test]
+    fn a_surrogate_key_the_run_may_not_add_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Ephemeral: inlined into readers without the key wrap.
+        let mut model = keyed_model(dir.path(), KEY);
+        model.config.strategy = StrategyConfig::Ephemeral;
+        let schema = star_schema(vec![model], "up");
+        assert!(!schema.columns.iter().any(|c| c.name == "sk"));
         // A star Rocky cannot expand: the key would be the only known
         // column, and a `merge` would update only it.
         let mut model = keyed_model(dir.path(), KEY);

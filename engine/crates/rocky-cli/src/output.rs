@@ -1995,8 +1995,8 @@ pub struct RecipeIdentityInternal {
 /// the triple is derived later, in [`RunOutput::to_run_record`], from the
 /// observed upstream signatures — see [`derive_input_identity`].
 ///
-/// For a `time_interval` model, pass the **static** IR (`window = None`, e.g.
-/// `model.to_model_ir()`) so the recipe hash is partition-invariant.
+/// For a `time_interval` model, pass the **static** IR (`window = None`) so the
+/// recipe hash is partition-invariant. It holds the model's surrogate keys.
 pub(crate) fn recipe_identity_internal(
     model_ir: &rocky_ir::ModelIr,
     adapter_name: &str,

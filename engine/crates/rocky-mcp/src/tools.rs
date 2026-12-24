@@ -2718,7 +2718,12 @@ impl RockyMcpServer {
 
         let base_ir = commands::project_ir_from_compile(&base_compile);
         let head_ir = commands::project_ir_from_compile(&head_compile);
-        let findings = rocky_core::breaking_change::diff_project_ir(&base_ir, &head_ir);
+        let findings = rocky_core::breaking_change::diff_project_ir_with_keys(
+            &base_ir,
+            &base_compile.surrogate_keys,
+            &head_ir,
+            &head_compile.surrogate_keys,
+        );
 
         let breaking_count = findings.iter().filter(|f| f.is_breaking()).count();
         let lite = findings.iter().map(breaking_finding_lite).collect();
