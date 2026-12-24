@@ -387,10 +387,10 @@ fn repeated_output_names(
         let earlier = repeated.len();
         for (name, count) in repeated_under(&names, *fold) {
             let seen = &repeated[..earlier];
-            let at = seen.iter().position(|(s, _)| *s == name).or_else(|| {
-                seen.iter()
-                    .position(|(s, _)| s.eq_ignore_ascii_case(&name))
-            });
+            let at = seen
+                .iter()
+                .position(|(s, _)| *s == name)
+                .or_else(|| seen.iter().position(|(s, _)| s.eq_ignore_ascii_case(&name)));
             match at.map(|at| &mut repeated[at]) {
                 Some(entry) => entry.1 = entry.1.max(count),
                 None => repeated.push((name, count)),

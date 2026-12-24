@@ -634,11 +634,7 @@ async fn typed_added_columns(
             described
                 .iter()
                 .find(|c| c.name == *name)
-                .or_else(|| {
-                    described
-                        .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(name))
-                })
+                .or_else(|| described.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!("the schema probe {probe_ref} has no column '{name}'")
