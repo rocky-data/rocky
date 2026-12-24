@@ -104,6 +104,11 @@ pub struct ModelSchema {
     /// as fully understood). Read it through [`Self::lineage_is_incomplete`].
     #[serde(default)]
     pub lineage_gaps: Option<Vec<LineageGap>>,
+    /// Output columns that a `[[surrogate_key]]` name repeats, ignoring ASCII
+    /// case (#3259). The run would add the key beside the column, so no key is
+    /// listed in [`Self::columns`] for it. Read by `E075`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_key_repeats: Vec<String>,
     /// Models this model depends on.
     pub upstream: Vec<String>,
     /// Models that depend on this model.
@@ -1775,7 +1780,9 @@ pub fn build_semantic_graph(
             model.config.strategy,
             rocky_core::models::StrategyConfig::Ephemeral
         );
+        let mut surrogate_key_repeats = Vec::new();
         if run_adds_key && complete_without_key {
+            let selected = output_columns.len();
             match rocky_core::models::surrogate_keys_for_model_file(&model.file_path) {
                 Ok(Some((_, specs))) => {
                     for spec in specs {
@@ -1783,6 +1790,12 @@ pub fn build_semantic_graph(
                             .iter()
                             .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
                         if repeats {
+                            surrogate_key_repeats.extend(
+                                output_columns[..selected]
+                                    .iter()
+                                    .filter(|c| c.name.eq_ignore_ascii_case(&spec.name))
+                                    .map(|c| c.name.clone()),
+                            );
                             unresolved_projections += 1;
                         } else {
                             output_names.insert(spec.name.clone());
@@ -1810,6 +1823,7 @@ pub fn build_semantic_graph(
                 unresolved_projections,
                 star_columns_complete: star_complete && !star_unresolved,
                 lineage_gaps,
+                surrogate_key_repeats,
                 upstream: upstream_map
                     .get(model_name.as_str())
                     .map(|deps| deps.iter().map(std::string::ToString::to_string).collect())
