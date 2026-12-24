@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **branch:** `rocky branch promote` now keeps a view model's `[[surrogate_key]]` columns (#3250). It rebuilt the production view from the model SQL alone, so the promoted view lacked the key columns that `rocky run` adds. A malformed key block now refuses the promote. A promote plan made by an older binary still holds the old statement, so make a new plan.
 - **estimate:** `rocky estimate` now adds a model's `[[surrogate_key]]` columns to the statement it explains (#3227). Before, it added them only for a MERGE that had to list its columns. Any other model was explained without the key column, so a PostgreSQL `MERGE` keyed on that column named a column its source did not have. A key that cannot be applied skips the model with that reason.
 - On ClickHouse, the missing-column check (E039) runs again for a read of a model whose table name has an upper-case letter. A bare read is compared with the table name as written, or with the model name for an ephemeral model (#3221).
 - **estimate, plan:** on PostgreSQL, a model whose `EXPLAIN` plan starts with a write, such as a `merge`, no longer reports `estimated_rows: 0`. PostgreSQL prints 0 for that node however many rows it reads, so no row figure is reported. `plan --cost-estimate adapter` then uses its heuristic for the model.
