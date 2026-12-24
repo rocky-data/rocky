@@ -345,6 +345,14 @@ pub const E073: &str = "E073";
 /// Every command that runs or plans models (`rocky run`, `rocky plan`, the
 /// policy plane) still refuses the whole project instead.
 pub const E074: &str = "E074";
+/// A `[[surrogate_key]]` name matches a column the model already selects, or
+/// another key of the model (#3259).
+///
+/// The run adds the key as `SELECT *, <hash> AS <name>`, so the output would
+/// hold the name twice. DuckDB renames the hash column, and other warehouses
+/// refuse the statement. Names match as the target warehouse compares them.
+/// Not reported for an `ephemeral` model, which gets no key column.
+pub const E075: &str = "E075";
 /// The branches of a `UNION`, `INTERSECT` or `EXCEPT` return different
 /// numbers of columns (#2661). SQL requires the same number in every branch,
 /// so it is checked whatever the warehouse. Emitted by
