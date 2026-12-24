@@ -229,6 +229,10 @@ pub struct CompileResult {
     /// [`CompilerConfig::source_provenance`], for the gates that run after
     /// the compile (E069 and E070 read it).
     pub source_provenance: crate::source_refs::SourceProvenance,
+    /// Each model's `[[surrogate_key]]` specs, read while its files existed.
+    /// The model SQL does not hold the key columns, so a diff of two
+    /// compiles reads them here (#3254).
+    pub surrogate_keys: rocky_core::models::SurrogateKeys,
 }
 
 /// Compile error.
@@ -912,7 +916,10 @@ pub fn compile_project(
         .iter()
         .any(super::diagnostic::Diagnostic::is_error);
 
+    let surrogate_keys = read_surrogate_keys(&project);
+
     Ok(CompileResult {
+        surrogate_keys,
         project,
         semantic_graph,
         type_check,
@@ -926,6 +933,23 @@ pub fn compile_project(
         seed_function_names: std::collections::HashSet::new(),
         source_provenance: config.source_provenance.clone(),
     })
+}
+
+/// Read every model's keys from its own file, so a bad key on one model does
+/// not hide the others.
+fn read_surrogate_keys(project: &Project) -> rocky_core::models::SurrogateKeys {
+    project
+        .models
+        .iter()
+        .filter_map(|m| {
+            let keys = match rocky_core::models::surrogate_keys_for_model_file(&m.file_path) {
+                Ok(Some((_, specs))) => Ok(specs),
+                Ok(None) => return None,
+                Err(e) => Err(e.to_string()),
+            };
+            Some((m.config.name.clone(), keys))
+        })
+        .collect()
 }
 
 /// The `_defaults.toml` whose `[strategy]` and `[target]` a model's config
@@ -1310,7 +1334,10 @@ pub fn compile_incremental(
         "incremental compile finished"
     );
 
+    let surrogate_keys = read_surrogate_keys(&project);
+
     Ok(CompileResult {
+        surrogate_keys,
         project,
         semantic_graph,
         type_check,
