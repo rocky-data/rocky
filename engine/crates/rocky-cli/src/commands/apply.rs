@@ -1326,6 +1326,8 @@ async fn evaluate_run_plan_gate(
     let marker_freezes = marker_freezes_before_gate(cfg, &touched).await?;
     let no_compiled_models = BTreeSet::new();
     let mut worst = None;
+    // Two groups can judge one name, so the rows wait for every verdict.
+    let staged = std::cell::RefCell::new(Vec::new());
     for group in &groups {
         if let Some(gate) = unknown_writers_gate(&group.unknown_writers) {
             if worst
@@ -1349,7 +1351,7 @@ async fn evaluate_run_plan_gate(
             (Some(_), true, None) => GateSubjects::Resolved(&no_compiled_models),
             (Some(_), false, None) => GateSubjects::DagModels(&group.external_dependencies),
         };
-        let gate = evaluate_apply_policy_with_policy_matching(
+        let gate = evaluate_apply_policy_with_policy_matching_dual(
             cfg.policy.as_ref(),
             plan_id,
             principal,
@@ -1360,8 +1362,9 @@ async fn evaluate_run_plan_gate(
             group.models_dir.as_deref().unwrap_or(Path::new("")),
             group.models_glob.as_deref(),
             target_dialects,
-            state_path,
+            GateLedger::Staged(state_path, &staged),
             &marker_freezes,
+            None,
             subjects,
         );
         if worst
@@ -1371,8 +1374,16 @@ async fn evaluate_run_plan_gate(
             worst = Some(gate);
         }
     }
+    let gate = record_staged_rows(
+        worst.unwrap_or(PolicyGate::NotConfigured),
+        staged.into_inner(),
+        cfg.policy.as_ref(),
+        principal,
+        &touched,
+        state_path,
+    );
     Ok(RunPlanGate {
-        gate: worst.unwrap_or(PolicyGate::NotConfigured),
+        gate,
         touched,
         modelless,
         groups,
@@ -1404,51 +1415,55 @@ fn run_plan_verify_after(
     groups: &[GateGroup],
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> Vec<String> {
-    let checks: BTreeSet<String> = groups
-        .iter()
-        .flat_map(|group| {
-            let over = |touched: &BTreeMap<String, PolicyCapability>, models_dir: Option<&Path>| {
-                required_verify_after(
-                    policy,
-                    principal,
-                    touched,
-                    models_dir,
-                    group.models_glob.as_deref(),
-                    target_dialects,
-                    &group.external_dependencies,
-                )
-            };
-            let Some(held) = &group.dag_tables else {
-                return over(&group.touched, group.models_dir.as_deref());
-            };
-            // The same names and views the gate judges. A directory that does
-            // not compile counts only when a rule reads attributes.
-            let attrs = group.models_dir.as_deref().and_then(|dir| {
-                model_attributes(dir, None, target_dialects, &group.external_dependencies).ok()
-            });
-            let select = |keep: &dyn Fn(&str) -> bool| -> BTreeMap<String, PolicyCapability> {
-                group
-                    .touched
-                    .iter()
-                    .filter(|(name, _)| keep(name))
-                    .map(|(name, capability)| (name.clone(), *capability))
-                    .collect()
-            };
-            let mut checks = over(&select(&|name| !held.contains(name)), None);
-            let judged = select(&|name| {
-                !held.contains(name) || attrs.as_ref().is_none_or(|attrs| attrs.contains_key(name))
-            });
-            let reads_attributes = policy.is_some_and(|policy| {
-                judged.iter().any(|(name, capability)| {
-                    policy::needs_model_attributes(policy, principal, *capability, name, &[], &[])
-                })
-            });
-            if attrs.is_some() || reads_attributes {
-                checks.extend(over(&judged, group.models_dir.as_deref()));
+    let mut checks = BTreeSet::new();
+    for group in groups {
+        let (Some(policy), Some(held), Some(dir)) = (policy, &group.dag_tables, &group.models_dir)
+        else {
+            checks.extend(required_verify_after(
+                policy,
+                principal,
+                &group.touched,
+                group.models_dir.as_deref(),
+                group.models_glob.as_deref(),
+                target_dialects,
+                &group.external_dependencies,
+            ));
+            continue;
+        };
+        // The same names and views the gate judges.
+        let select = |keep: &dyn Fn(&str) -> bool| -> BTreeMap<String, PolicyCapability> {
+            group
+                .touched
+                .iter()
+                .filter(|(name, _)| keep(name))
+                .map(|(name, capability)| (name.clone(), *capability))
+                .collect()
+        };
+        let by_name = select(&|name| !held.contains(name));
+        checks.extend(verify_after_over(
+            policy,
+            principal,
+            &by_name,
+            &BTreeMap::new(),
+        ));
+        match model_attributes(dir, None, target_dialects, &group.external_dependencies) {
+            Ok(attrs) => {
+                let judged = select(&|name| !held.contains(name) || attrs.contains_key(name));
+                checks.extend(verify_after_over(policy, principal, &judged, &attrs));
             }
-            checks
-        })
-        .collect();
+            // A directory that does not compile counts only when a rule reads
+            // attributes. Then every table is verified, as in
+            // [`required_verify_after`].
+            Err(_) => {
+                let reads_attributes = group.touched.iter().any(|(name, capability)| {
+                    policy::needs_model_attributes(policy, principal, *capability, name, &[], &[])
+                });
+                if reads_attributes {
+                    checks.extend(group.touched.keys().cloned());
+                }
+            }
+        }
+    }
     checks.into_iter().collect()
 }
 
@@ -3326,6 +3341,137 @@ enum GateLedger<'a> {
     /// [`rocky_core::state_sync::LedgerSeamSession`] attempt holds (#1242).
     /// redb forbids a second handle on the same file within a process.
     Store(&'a StateStore),
+    /// Read the snapshot at this path and hand the rows to the caller, who
+    /// records them with [`record_staged_rows`] once every group of the plan
+    /// is evaluated.
+    Staged(&'a Path, &'a std::cell::RefCell<Vec<PolicyDecisionRecord>>),
+}
+
+/// The rows of one plan's gate groups, reduced to one per name: the stricter
+/// verdict, and on a tie the first. The review queue keeps the newest row per
+/// `(plan, name)`, so a second row for a name would hide the first (#3213).
+///
+/// A row keeps the compiled models any group recorded for its name. An
+/// operational deny (`fail_closed`) stays apart from the policy verdict: it
+/// must not supersede a `require_review` (see
+/// [`crate::commands::review::select_outstanding`]).
+fn one_row_per_name(rows: Vec<PolicyDecisionRecord>) -> Vec<PolicyDecisionRecord> {
+    let mut models: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut kept: BTreeMap<(String, bool), PolicyDecisionRecord> = BTreeMap::new();
+    for row in rows {
+        if !row.models.is_empty() {
+            models
+                .entry(row.model.clone())
+                .or_insert_with(|| row.models.clone());
+        }
+        match kept.entry((row.model.clone(), row.fail_closed)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if policy::effect_rank(row.effect) > policy::effect_rank(slot.get().effect) {
+                    slot.insert(row);
+                }
+            }
+        }
+    }
+    kept.into_values()
+        .map(|mut row| {
+            if let Some(models) = models.get(&row.model) {
+                row.models.clone_from(models);
+            }
+            row
+        })
+        .collect()
+}
+
+/// Record the rows a plan's gate groups staged, one per name, and refuse
+/// `gate` when a row it needs is lost, as a gate that records its own rows
+/// does.
+fn record_staged_rows(
+    gate: PolicyGate,
+    rows: Vec<PolicyDecisionRecord>,
+    policy: Option<&rocky_core::config::PolicyConfig>,
+    principal: PolicyPrincipal,
+    touched: &BTreeMap<String, PolicyCapability>,
+    state_path: &Path,
+) -> PolicyGate {
+    let (Some(policy), false) = (policy, rows.is_empty()) else {
+        return gate;
+    };
+    let ledger = open_ledger_for_gate(state_path, principal).ok();
+    let failures = RowWriteFailures::default();
+    for row in one_row_per_name(rows) {
+        failures.record(ledger.as_ref(), policy, &row);
+    }
+    failures.refuse(gate, principal, touched)
+}
+
+/// The decision rows a gate could not record.
+#[derive(Default)]
+struct RowWriteFailures {
+    /// Any row. A governed mutation must not proceed without its audit row.
+    any: std::cell::Cell<bool>,
+    /// A row whose winning rule has an autonomy budget or `verify_after`: it
+    /// pairs with a later custody row to burn the budget.
+    budget: std::cell::Cell<bool>,
+}
+
+impl RowWriteFailures {
+    /// Write `record`. `ledger` is `None` when no write handle could be
+    /// opened, so the row cannot be recorded at all.
+    fn record(
+        &self,
+        ledger: Option<&StateStore>,
+        policy: &rocky_core::config::PolicyConfig,
+        record: &PolicyDecisionRecord,
+    ) {
+        // Durability is critical only when THIS record's WINNING rule uses an
+        // autonomy budget or `verify_after`. A rule that did not win for any
+        // touched target produces no record here, so an unrelated budget rule
+        // never forces fail-closed handling (fixes the round-6 false-deny).
+        let budget_relevant = record
+            .rule_id
+            .and_then(|idx| policy.rules.get(idx))
+            .is_some_and(|r| r.autonomy_budget.is_some() || !r.verify_after.is_empty());
+        let failed = match ledger {
+            Some(store) => match store.record_policy_decision(record) {
+                Ok(()) => false,
+                Err(e) => {
+                    warn!(
+                        target: "rocky::policy",
+                        error = %e,
+                        budget_relevant,
+                        "fail-closed: could not record a policy decision to the ledger"
+                    );
+                    true
+                }
+            },
+            None => true,
+        };
+        if failed {
+            self.any.set(true);
+            if budget_relevant {
+                self.budget.set(true);
+            }
+        }
+    }
+
+    /// `gate`, or the refusal the lost rows call for.
+    fn refuse(
+        &self,
+        gate: PolicyGate,
+        principal: PolicyPrincipal,
+        touched: &BTreeMap<String, PolicyCapability>,
+    ) -> PolicyGate {
+        if self.budget.get() {
+            return fail_closed_budget_gate(
+                touched,
+                "a budget-relevant decision row could not be persisted",
+            );
+        }
+        refuse_unrecorded_gate(gate, self.any.get(), principal, touched)
+    }
 }
 
 /// The shared body behind [`evaluate_apply_policy_with_policy_matching`] and
@@ -3401,22 +3547,6 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         widen_downstream_counts(&mut attrs_map, models_dir, glob, target_dialects, external);
     }
 
-    // A `--dag` table whose name a graph model holds, and no model of this
-    // directory does, is that model: its own group judged it. Unknown
-    // attributes keep it here, for the refusal below.
-    let dag_judged: BTreeMap<String, PolicyCapability>;
-    let touched = match subjects {
-        GateSubjects::DagTables { held, .. } if attributes_unknown.is_none() => {
-            dag_judged = touched
-                .iter()
-                .filter(|(name, _)| !held.contains(*name) || attrs_map.contains_key(*name))
-                .map(|(name, capability)| (name.clone(), *capability))
-                .collect();
-            &dag_judged
-        }
-        _ => touched,
-    };
-
     // The pre-image attribute set: the post-image attributes with each listed
     // model's classifications replaced by the set its prior sidecar carried.
     // A model the compile did not resolve still gets an entry, so a rule
@@ -3449,6 +3579,10 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     // downloaded store — so the snapshot and the record sink both go through
     // it.
     let owned_ledger: Option<StateStore>;
+    let staged = match ledger {
+        GateLedger::Staged(_, rows) => Some(rows),
+        GateLedger::Path(_) | GateLedger::Store(_) => None,
+    };
     let (prior_snapshot, ledger): (Option<Vec<PolicyDecisionRecord>>, Option<&StateStore>) =
         match ledger {
             GateLedger::Path(state_path) => {
@@ -3478,6 +3612,19 @@ fn evaluate_apply_policy_with_policy_matching_dual(
                 (prior_snapshot, owned_ledger.as_ref())
             }
             GateLedger::Store(store) => (store.list_policy_decisions().ok(), Some(store)),
+            // As for `Path`, but the write handle is dropped again: the caller
+            // opens its own to record the rows.
+            GateLedger::Staged(state_path, _) => {
+                let prior_snapshot = StateStore::open_read_only(state_path)
+                    .ok()
+                    .and_then(|reader| reader.list_policy_decisions().ok())
+                    .or_else(|| {
+                        open_ledger_for_gate(state_path, principal)
+                            .ok()
+                            .and_then(|store| store.list_policy_decisions().ok())
+                    });
+                (prior_snapshot, None)
+            }
         };
 
     let snapshot_unreadable = prior_snapshot.is_none();
@@ -3512,50 +3659,67 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         );
     }
 
+    // A `--dag` table whose name a graph model holds, and no known model of
+    // this directory does, is that model: its own group judged it, so its bare
+    // name is not judged here. A directory that does not compile knows no
+    // model; the refusal above has already met the names it could decide.
+    let dag_judged: BTreeMap<String, PolicyCapability>;
+    let touched = match subjects {
+        GateSubjects::DagTables { held, .. } => {
+            dag_judged = touched
+                .iter()
+                .filter(|(name, _)| !held.contains(*name) || attrs_map.contains_key(*name))
+                .map(|(name, capability)| (name.clone(), *capability))
+                .collect();
+            &dag_judged
+        }
+        _ => touched,
+    };
+
     // Dual evaluation (FF-WP1 fix round 2, item 1): probe BOTH candidate
     // attribute sets purely (no rows written) and let the more restrictive
     // verdict pick the set the recording evaluation below runs over. Ties —
     // including the common case where the redraft changed no classification —
     // keep the post-image, so behavior without a strictly-tighter pre-image
     // is byte-identical to a plain evaluation.
-    // The `--dag` apply's tables: the second set is by name alone. A name a
-    // graph model holds keeps its attributes there, so it is never judged by
-    // its bare name.
-    let by_name: Option<BTreeMap<String, ModelAttributes>> = match subjects {
-        GateSubjects::DagTables {
-            or_by_name: true,
-            held,
-            ..
-        } => Some(
-            attrs_map
-                .iter()
-                .filter(|(name, _)| held.contains(*name))
-                .map(|(name, attrs)| (name.clone(), attrs.clone()))
-                .collect(),
-        ),
-        _ => None,
+    let probe = |touched: &BTreeMap<String, PolicyCapability>,
+                 attrs: &BTreeMap<String, ModelAttributes>| {
+        evaluate_apply_policy_core(
+            &policy,
+            plan_id,
+            principal,
+            actor,
+            touched,
+            attrs,
+            subjects,
+            &prior_decisions,
+            marker_freezes,
+            snapshot_unreadable,
+            |_| {},
+        )
     };
-    let other_attrs_map = pre_attrs_map.as_ref().or(by_name.as_ref());
-    let (eval_attrs, other_won) = match other_attrs_map {
+    // The `--dag` apply's tables are also judged by name alone. The view is
+    // picked per name, so each row records that table's own stricter verdict.
+    // A name a graph model holds is never judged by its bare name.
+    if let GateSubjects::DagTables {
+        or_by_name: true,
+        held,
+        ..
+    } = subjects
+    {
+        let no_attrs = BTreeMap::new();
+        for (name, capability) in touched.iter().filter(|(name, _)| !held.contains(*name)) {
+            let one = BTreeMap::from([(name.clone(), *capability)]);
+            if gate_rank(&probe(&one, &no_attrs)) > gate_rank(&probe(&one, &attrs_map)) {
+                attrs_map.remove(name);
+            }
+        }
+    }
+    let (eval_attrs, pre_image_won) = match &pre_attrs_map {
         None => (&attrs_map, false),
         Some(pre_attrs) => {
-            let probe = |attrs: &BTreeMap<String, ModelAttributes>| {
-                evaluate_apply_policy_core(
-                    &policy,
-                    plan_id,
-                    principal,
-                    actor,
-                    touched,
-                    attrs,
-                    subjects,
-                    &prior_decisions,
-                    marker_freezes,
-                    snapshot_unreadable,
-                    |_| {},
-                )
-            };
-            let post_gate = probe(&attrs_map);
-            let pre_gate = probe(pre_attrs);
+            let post_gate = probe(touched, &attrs_map);
+            let pre_gate = probe(touched, pre_attrs);
             if gate_rank(&pre_gate) > gate_rank(&post_gate) {
                 (pre_attrs, true)
             } else {
@@ -3564,13 +3728,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         }
     };
 
-    // Tracks a failed budget-relevant decision-row write so we can fail closed
-    // after the evaluation loop (the record sink returns `()`).
-    let budget_write_failed = std::cell::Cell::new(false);
-    // Tracks ANY failed decision-row write. A governed mutation must not
-    // proceed without its audit row, so this also fails closed below.
-    let audit_write_failed = std::cell::Cell::new(false);
-
+    let failures = RowWriteFailures::default();
     let gate = evaluate_apply_policy_core(
         &policy,
         plan_id,
@@ -3582,51 +3740,13 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         &prior_decisions,
         marker_freezes,
         snapshot_unreadable,
-        |record| {
-            // Durability is critical only when THIS record's WINNING rule uses an
-            // autonomy budget or `verify_after` — its decision row pairs with a
-            // later custody row to burn the budget. A rule that did not win for any
-            // touched target produces no record here, so an unrelated budget rule
-            // never forces fail-closed handling (fixes the round-6 false-deny).
-            let rec_budget_relevant = record
-                .rule_id
-                .and_then(|idx| policy.rules.get(idx))
-                .map(|r| r.autonomy_budget.is_some() || !r.verify_after.is_empty())
-                .unwrap_or(false);
-            match ledger {
-                Some(store) => {
-                    if let Err(e) = store.record_policy_decision(record) {
-                        audit_write_failed.set(true);
-                        if rec_budget_relevant {
-                            budget_write_failed.set(true);
-                        }
-                        warn!(
-                            target: "rocky::policy",
-                            error = %e,
-                            budget_relevant = rec_budget_relevant,
-                            "fail-closed: could not record a policy decision to the ledger"
-                        );
-                    }
-                }
-                // No write handle: the row cannot be recorded at all.
-                None => {
-                    audit_write_failed.set(true);
-                    if rec_budget_relevant {
-                        budget_write_failed.set(true);
-                    }
-                }
-            }
+        |record| match staged {
+            Some(rows) => rows.borrow_mut().push(record.clone()),
+            None => failures.record(ledger, &policy, record),
         },
     );
-
-    if budget_write_failed.get() {
-        return fail_closed_budget_gate(
-            touched,
-            "a budget-relevant decision row could not be persisted",
-        );
-    }
-    let gate = refuse_unrecorded_gate(gate, audit_write_failed.get(), principal, touched);
-    if !other_won || pre_attrs_map.is_none() {
+    let gate = failures.refuse(gate, principal, touched);
+    if !pre_image_won {
         return gate;
     }
     // The pre-image evaluation was strictly more restrictive — say so, so the
@@ -5736,13 +5856,24 @@ fn required_verify_after(
         Some(dir) => model_attributes(dir, models_glob, target_dialects, external_dependencies),
         None => Ok(BTreeMap::new()),
     };
-    let attrs_map = match attrs {
-        Ok(attrs) => attrs,
+    match attrs {
+        Ok(attrs) => verify_after_over(policy, principal, touched, &attrs)
+            .into_iter()
+            .collect(),
         // Fail SAFE for verification selection: if attributes cannot be
         // established, verify every touched model rather than silently
         // verifying only the default-attribute matches.
-        Err(_) => return touched.keys().cloned().collect(),
-    };
+        Err(_) => touched.keys().cloned().collect(),
+    }
+}
+
+/// The checks [`required_verify_after`] collects, over known attributes.
+fn verify_after_over(
+    policy: &rocky_core::config::PolicyConfig,
+    principal: PolicyPrincipal,
+    touched: &BTreeMap<String, PolicyCapability>,
+    attrs_map: &BTreeMap<String, ModelAttributes>,
+) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
     for (model, capability) in touched {
         let owned;
@@ -5766,7 +5897,7 @@ fn required_verify_after(
             names.extend(rule.verify_after.iter().map(|v| v.expose().to_string()));
         }
     }
-    names.into_iter().collect()
+    names
 }
 
 /// Run the `verify_after` post-apply gate: confirm every named check ran and
@@ -13423,6 +13554,18 @@ mode = "tag"
                     "verify_after = [\"row_count\"]\n",
                     false,
                 ),
+                // The bare name has no known blast radius, so this `allow`
+                // tells whether the bare name was judged.
+                (
+                    if silver_model {
+                        "models = [\"countries\"], max_downstreams = 5"
+                    } else {
+                        "models = [\"no_such_model\"], max_downstreams = 5"
+                    },
+                    "allow",
+                    "",
+                    false,
+                ),
             ] {
                 let dir = tempfile::tempdir()?;
                 let root = dir.path();
@@ -13519,6 +13662,181 @@ mode = "tag"
             }
         }
         Ok(())
+    }
+
+    /// #3213: a table and a model of one name leave one decision row, so the
+    /// review queue lists the plan whichever of the two needs the review, with
+    /// the model the row stands for.
+    #[tokio::test]
+    async fn dag_apply_queues_a_review_for_a_name_a_table_and_a_model_share() -> anyhow::Result<()>
+    {
+        // (table, layer of its model in `silver/`, layer of its model in `gold/`)
+        for (table, silver, gold) in [
+            // The model the graph runs needs the review, the table does not.
+            ("orders", Some("reviewed"), Some("other")),
+            // The table does, the model does not.
+            ("orders", Some("other"), Some("reviewed")),
+            // One model, which the table names.
+            ("totals", None, Some("reviewed")),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            if table == "orders" {
+                for ext in ["sql", "toml"] {
+                    std::fs::copy(
+                        root.join(format!("silver/orders.{ext}")),
+                        root.join(format!("gold/orders.{ext}")),
+                    )?;
+                }
+            }
+            for (pipeline, layer) in [("silver", silver), ("gold", gold)] {
+                let Some(layer) = layer else { continue };
+                let sidecar = root.join(pipeline).join(format!("{table}.toml"));
+                let toml = std::fs::read_to_string(&sidecar)?;
+                std::fs::write(&sidecar, format!("{toml}\n[tags]\nlayer = \"{layer}\"\n"))?;
+            }
+            let mut toml = std::fs::read_to_string(&config)?
+                .replace("models = \"gold/**\"", "models = \"gold/totals*\"");
+            toml.push_str(&format!(
+                "[pipeline.dq]\ntype = \"quality\"\ndepends_on = [\"silver\", \"gold\"]\n\
+                 tables = [{{ catalog = \"proj\", schema = \"marts\", table = \"{table}\" }}]\n\n\
+                 [pipeline.dq.target]\nadapter = \"local\"\n\n\
+                 [pipeline.dq.checks.quarantine]\nenabled = true\nmode = \"tag\"\n"
+            ));
+            std::fs::write(&config, toml)?;
+            human_rule(&config, "layer = \"reviewed\"", "require_review", "")?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+
+            let case = format!("{table} silver={silver:?} gold={gold:?}");
+            let err = apply_dag_plan_as_human(root, &config, &plan_id)
+                .await
+                .expect_err(&case);
+            assert!(format!("{err:#}").contains("review"), "{case}: {err:#}");
+
+            let state = root.join(".rocky-state.redb");
+            let rows = rocky_core::state::StateStore::open(&state)?.list_policy_decisions()?;
+            assert_eq!(
+                rows.iter().filter(|row| row.model == table).count(),
+                1,
+                "{case}: {rows:?}"
+            );
+            let queue = crate::commands::review::compute_review_queue(
+                root,
+                &config,
+                &state,
+                &root.join("gold"),
+            )?;
+            assert_eq!(queue.total, 1, "{case}: {rows:?}");
+            let entry = &queue.pending[0];
+            assert_eq!(entry.plan_id, plan_id, "{case}");
+            assert_eq!(entry.models, [table], "{case}");
+            assert_eq!(entry.blast_radius, Some(0), "{case}");
+        }
+        Ok(())
+    }
+
+    /// #3213: each table's row holds its own stricter verdict. A table denied
+    /// by its bare name does not hide the review another table's attributes
+    /// call for.
+    #[tokio::test]
+    async fn dag_apply_records_the_stricter_verdict_of_each_table() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let config = seed_collision_project(root, false)?;
+        {
+            let name = "regions";
+            std::fs::write(root.join(format!("seeds/{name}.csv")), "code\nEU\n")?;
+            for (from, to) in [("seeds/countries", "seeds"), ("gold/countries", "gold")] {
+                let toml = std::fs::read_to_string(root.join(format!("{from}.toml")))?
+                    .replace("countries", name);
+                std::fs::write(root.join(to).join(format!("{name}.toml")), toml)?;
+            }
+            std::fs::copy(
+                root.join("gold/countries.sql"),
+                root.join(format!("gold/{name}.sql")),
+            )?;
+        }
+        human_rule(
+            &config,
+            "models = [\"countries\"], exclude_classifications = [\"pii\"]",
+            "deny",
+            "\n[[policy.rules]]\nprincipal = \"human\"\ncapability = \"apply\"\n\
+             scope = { models = [\"regions\"], layer = \"gold\" }\neffect = \"require_review\"\n",
+        )?;
+        let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+        let err = apply_dag_plan_as_human(root, &config, &plan_id)
+            .await
+            .expect_err("the bare name is denied");
+        assert!(format!("{err:#}").contains("policy DENIES"), "{err:#}");
+
+        let rows = rocky_core::state::StateStore::open(&root.join(".rocky-state.redb"))?
+            .list_policy_decisions()?;
+        let effect = |name: &str| {
+            let effects: Vec<_> = rows
+                .iter()
+                .filter(|row| row.model == name)
+                .map(|row| row.effect)
+                .collect();
+            assert_eq!(effects.len(), 1, "{name}: {rows:?}");
+            effects[0]
+        };
+        assert_eq!(effect("countries"), PolicyEffect::Deny);
+        assert_eq!(effect("regions"), PolicyEffect::RequireReview);
+        Ok(())
+    }
+
+    /// #3213: one row per name, the stricter, with the compiled models any of
+    /// them named. An operational deny does not replace the policy verdict.
+    #[test]
+    fn staged_rows_keep_the_stricter_verdict_per_name() {
+        let row = |effect, models: &[&str], fail_closed| PolicyDecisionRecord {
+            approval: None,
+            seq: 0,
+            keys_recorded: true,
+            fail_closed,
+            models: models.iter().map(|m| m.to_string()).collect(),
+            timestamp: chrono::Utc::now(),
+            plan_id: "p".to_string(),
+            principal: PolicyPrincipal::Human,
+            capability: PolicyCapability::Apply,
+            model: "orders".to_string(),
+            effect,
+            rule_id: None,
+            reason: String::new(),
+            verify_after: Vec::new(),
+            auto_apply: None,
+            principal_ref: None,
+        };
+        use PolicyEffect::{Allow, Deny, RequireReview};
+        let kept = |rows| -> Vec<(PolicyEffect, Vec<String>, bool)> {
+            super::one_row_per_name(rows)
+                .into_iter()
+                .map(|row| (row.effect, row.models, row.fail_closed))
+                .collect()
+        };
+        let orders = vec!["orders".to_string()];
+        assert_eq!(
+            kept(vec![
+                row(RequireReview, &["orders"], false),
+                row(Allow, &[], false)
+            ]),
+            [(RequireReview, orders.clone(), false)]
+        );
+        assert_eq!(
+            kept(vec![
+                row(Allow, &["orders"], false),
+                row(RequireReview, &[], false)
+            ]),
+            [(RequireReview, orders.clone(), false)]
+        );
+        assert_eq!(
+            kept(vec![
+                row(RequireReview, &["orders"], false),
+                row(Deny, &[], true)
+            ]),
+            [(RequireReview, orders.clone(), false), (Deny, orders, true)]
+        );
     }
 
     /// #3139: every group is evaluated before the verdict is enforced, so a

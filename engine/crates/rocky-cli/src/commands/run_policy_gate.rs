@@ -1400,6 +1400,53 @@ mod loaded_files_tests {
         }
     }
 
+    /// #3213: with that directory broken, a table whose name a graph model
+    /// holds is still not judged by its bare name, which has no known blast
+    /// radius and would turn this `allow` into a review.
+    #[tokio::test]
+    async fn a_broken_models_directory_does_not_judge_a_graph_model_by_its_bare_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let mut pipelines = String::new();
+        for (pipeline, name, glob) in [
+            ("first", "alpha", "first/alpha*"),
+            ("second", "beta", "second/**"),
+        ] {
+            write(&format!("{pipeline}/{name}.sql"), "SELECT 1 AS v\n");
+            write(
+                &format!("{pipeline}/{name}.toml"),
+                &format!("[target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"{name}\"\n"),
+            );
+            pipelines.push_str(&format!(
+                "[pipeline.{pipeline}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\n\
+                 [pipeline.{pipeline}.target]\nadapter = \"default\"\n\n"
+            ));
+        }
+        write("first/wip.sql", "SELECT 1\n");
+        write("first/wip.toml", "not toml [");
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{pipelines}\
+                 [pipeline.dq]\ntype = \"quality\"\n\
+                 tables = [{{ catalog = \"proj\", schema = \"marts\", table = \"beta\" }}]\n\n\
+                 [pipeline.dq.target]\nadapter = \"default\"\n\n\
+                 [pipeline.dq.checks.quarantine]\nenabled = true\nmode = \"tag\"\n\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n\n\
+                 [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = {{ models = [\"beta\"], max_downstreams = 5 }}\neffect = \"allow\"\n",
+                dir.path().join("proj.duckdb").display(),
+            ),
+        );
+        gate_the_dag(&dir.path().join("rocky.toml"))
+            .await
+            .expect("beta's own group judged it");
+    }
+
     /// A replication pipeline and a seed, on a DuckDB file that holds the
     /// source table. With `transform`, a model that depends on the seed too.
     #[cfg(feature = "duckdb")]
