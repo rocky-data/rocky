@@ -125,7 +125,7 @@ pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> 
         }
     };
 
-    let index = BareReadIndex::new(models);
+    let index = BareReadIndex::new(models, &compile_result.project.target_dialects);
     // Where each model that writes a table lands, by name.
     let location_of: HashMap<&str, Location> = models
         .iter()

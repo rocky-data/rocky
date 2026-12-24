@@ -1560,9 +1560,9 @@ struct ContractScope<'a> {
 /// is typed Unknown: the binding ignores the schema, so the run reaches the
 /// writer's table or the source table, and the compiler cannot tell which.
 fn ambiguous_model_reads(graph: &SemanticGraph, model_name: &str) -> Vec<(String, String)> {
-    let Some(reads) = graph
+    let Some((schema, reads)) = graph
         .model_schema(model_name)
-        .and_then(|schema| schema.reads.as_ref())
+        .and_then(|schema| Some((schema, schema.reads.as_ref()?)))
     else {
         return Vec::new();
     };
@@ -1576,7 +1576,7 @@ fn ambiguous_model_reads(graph: &SemanticGraph, model_name: &str) -> Vec<(String
                 .models
                 .keys()
                 .find(|name| {
-                    *name != writer && rocky_core::physical_edges::fold_identifier(name) == *key
+                    *name != writer && crate::semantic::read_key(name, schema.exact_names) == *key
                 })
                 .map(|name| (name.clone(), writer.clone()))
         })

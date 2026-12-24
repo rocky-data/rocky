@@ -867,14 +867,29 @@ pub struct TableReads {
 /// [`referenced_tables_with`], and the reads it leaves out because they may
 /// be a `WITH` name (#2696).
 pub fn table_reads_with(sql: &str, dialect: ParseDialect) -> Result<TableReads, String> {
+    let mut reads = table_reads_spelled(sql, dialect)?;
+    for name in &mut reads.tables {
+        *name = name.to_lowercase();
+    }
+    reads.tables.sort();
+    reads.tables.dedup();
+    Ok(reads)
+}
+
+/// [`table_reads_with`], keeping each table name as the SQL spells it.
+///
+/// For a caller that compares names on a warehouse where `Orders` and
+/// `orders` are two tables (#3230). `unsure` stays lower-cased: a name is
+/// only unsure where the warehouses disagree, and such a reader folds case.
+pub fn table_reads_spelled(sql: &str, dialect: ParseDialect) -> Result<TableReads, String> {
     let result = extract_lineage_with(sql, dialect)?;
     let mut names: Vec<String> = result
         .source_tables
         .iter()
         .filter(|t| t.binding == TableBinding::Physical)
-        .map(|t| t.name.to_lowercase())
-        .filter(|n| n != "(subquery)")
-        .chain(result.nested_sources.iter().map(|n| n.to_lowercase()))
+        .map(|t| t.name.clone())
+        .filter(|n| !n.eq_ignore_ascii_case("(subquery)"))
+        .chain(result.nested_sources.iter().cloned())
         .collect();
     names.sort();
     names.dedup();
