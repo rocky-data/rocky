@@ -13795,7 +13795,7 @@ mode = "tag"
             seq: 0,
             keys_recorded: true,
             fail_closed,
-            models: models.iter().map(|m| m.to_string()).collect(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
             timestamp: chrono::Utc::now(),
             plan_id: "p".to_string(),
             principal: PolicyPrincipal::Human,
