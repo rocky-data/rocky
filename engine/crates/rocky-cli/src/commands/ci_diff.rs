@@ -2077,7 +2077,12 @@ fn semantic_findings(
         (Some(b), Some(h)) => {
             let old = project_ir_from_compile(b);
             let new = project_ir_from_compile(h);
-            rocky_core::breaking_change::diff_project_ir(&old, &new)
+            rocky_core::breaking_change::diff_project_ir_with_keys(
+                &old,
+                &b.surrogate_keys,
+                &new,
+                &h.surrogate_keys,
+            )
         }
         _ => Vec::new(),
     }
@@ -4030,6 +4035,43 @@ mod tests {
         run_git(dir, &["add", "."]);
         run_git(dir, &["commit", "-q", "-m", "base"]);
         models_dir
+    }
+
+    /// #3254: a change to the inputs of a surrogate key alone is a finding.
+    /// The base files are gone by the time the diff runs, so this also covers
+    /// the compile carrying the base side's keys.
+    #[test]
+    fn e2e_semantic_reports_a_changed_surrogate_key_input() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let keyed = |columns: &str| {
+            format!(
+                "{}\n[[surrogate_key]]\nname = \"sk\"\ncolumns = {columns}\n",
+                inferred_sidecar("marts")
+            )
+        };
+        let models_dir = init_repo(
+            dir,
+            &[
+                ("a.sql", "SELECT 1 AS id, 2 AS n\n"),
+                ("a.toml", &keyed("[\"id\"]")),
+            ],
+        );
+        fs::write(models_dir.join("a.toml"), keyed("[\"id\", \"n\"]")).unwrap();
+        run_git(dir, &["commit", "-q", "-am", "change key inputs"]);
+
+        let data = compute_in(dir, &models_dir);
+        let findings = semantic_findings(data.base_compile.as_ref(), data.head_compile.as_ref());
+        assert!(
+            matches!(
+                findings.as_slice(),
+                [rocky_core::breaking_change::BreakingFinding {
+                    change: rocky_core::breaking_change::BreakingChange::SqlBodyChanged { .. },
+                    ..
+                }]
+            ),
+            "{findings:?}"
+        );
     }
 
     fn inferred_sidecar(schema: &str) -> String {

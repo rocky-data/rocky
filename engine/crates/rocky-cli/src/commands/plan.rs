@@ -2784,7 +2784,12 @@ fn capabilities_and_fill_previews(
 
         let base_ir = super::ci_diff::project_ir_from_compile(&base);
         let head_ir = super::ci_diff::project_ir_from_compile(head);
-        let findings = rocky_core::breaking_change::diff_project_ir(&base_ir, &head_ir);
+        let findings = rocky_core::breaking_change::diff_project_ir_with_keys(
+            &base_ir,
+            &base.surrogate_keys,
+            &head_ir,
+            &head.surrogate_keys,
+        );
         let by_target = rocky_core::policy::classify_findings_by_model(&findings);
 
         // Findings key on `target.full_name()`; remap to the logical model name
@@ -3892,7 +3897,12 @@ fn compute_semantic_verdict(
 
     let base_ir = super::ci_diff::project_ir_from_compile(&base_compile);
     let head_ir = super::ci_diff::project_ir_from_compile(&head_compile);
-    let findings = rocky_core::breaking_change::diff_project_ir(&base_ir, &head_ir);
+    let findings = rocky_core::breaking_change::diff_project_ir_with_keys(
+        &base_ir,
+        &base_compile.surrogate_keys,
+        &head_ir,
+        &head_compile.surrogate_keys,
+    );
 
     Some(SemanticPlanVerdict {
         caveat: SEMANTIC_VERDICT_CAVEAT.to_string(),
