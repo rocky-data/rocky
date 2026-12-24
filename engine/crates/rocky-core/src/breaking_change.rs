@@ -1165,11 +1165,11 @@ mod tests {
     /// The findings for one unchanged model with `old` keys, then `new` keys.
     fn key_findings(
         model: &ModelIr,
-        old: SurrogateKeys,
-        new: SurrogateKeys,
+        old: &SurrogateKeys,
+        new: &SurrogateKeys,
     ) -> Vec<BreakingChange> {
         let ir = project(vec![model.clone()]);
-        diff_project_ir_with_keys(&ir, &old, &ir, &new)
+        diff_project_ir_with_keys(&ir, old, &ir, new)
             .into_iter()
             .map(|f| f.change)
             .collect()
@@ -1185,15 +1185,19 @@ mod tests {
         let m = base_model();
         let old = keys_of(&m, &[("sk", &["id"])]);
         let new = keys_of(&m, &[("sk", &["id", "amount"])]);
-        assert!(is_body_change(&key_findings(&m, old.clone(), new)));
-        assert!(key_findings(&m, old.clone(), old).is_empty());
+        assert!(is_body_change(&key_findings(&m, &old, &new)));
+        assert!(key_findings(&m, &old, &old).is_empty());
     }
 
     #[test]
     fn a_key_the_columns_do_not_show_is_a_body_change() {
         let m = base_model();
         let key = keys_of(&m, &[("sk", &["id"])]);
-        assert!(is_body_change(&key_findings(&m, SurrogateKeys::new(), key)));
+        assert!(is_body_change(&key_findings(
+            &m,
+            &SurrogateKeys::new(),
+            &key
+        )));
     }
 
     #[test]
@@ -1226,7 +1230,7 @@ mod tests {
     fn an_unreadable_key_is_a_body_change() {
         let m = base_model();
         let bad = SurrogateKeys::from([(m.name.to_string(), Err("bad".to_string()))]);
-        assert!(is_body_change(&key_findings(&m, bad.clone(), bad)));
+        assert!(is_body_change(&key_findings(&m, &bad, &bad)));
     }
 
     #[test]
@@ -1235,7 +1239,7 @@ mod tests {
         m.materialization = MaterializationStrategy::Ephemeral;
         let old = keys_of(&m, &[("sk", &["id"])]);
         let new = keys_of(&m, &[("sk", &["amount"])]);
-        assert!(key_findings(&m, old, new).is_empty());
+        assert!(key_findings(&m, &old, &new).is_empty());
     }
 
     #[test]
