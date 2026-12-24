@@ -7,6 +7,7 @@
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use rocky_sql::lineage::calls_expanding_function;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -903,18 +904,46 @@ fn compute_model_typecheck(
                     })
         });
     let needs_inference = needs_inference || sum_only_inference;
-    let inference = model_by_name
+    // Lineage reads a real `n_1` by its name. In a relation with two columns
+    // named `n`, DuckDB may give that name to the later `n` (#3247). Only
+    // inference sees that, so it runs for a model that has such a name.
+    let real_rename = Cell::new(false);
+    let mut inference = model_by_name
         .get(model_name)
-        .filter(|_| needs_inference)
+        .filter(|model| {
+            needs_inference
+                || mentions_rename_suffix(&model.sql)
+                || typed_cols
+                    .iter()
+                    .any(|col| mentions_rename_suffix(&col.name))
+        })
         .map(|model| {
-            infer_select_types_with_lookup(
+            infer_select_types_noting_renames(
                 &model.sql,
                 &|name| relations.get(model_name, name),
                 target,
+                &real_rename,
             )
             .ok()
-        })
-        .filter(|answer| answer.is_some() || !sum_only_inference);
+        });
+    // The model's own table can have such a name too. Which output it is on is
+    // not known, so no output gives it a type.
+    let mut output_names = WrittenNames::default();
+    if let Some(Some(inferred)) = &mut inference {
+        output_names.add_relation(&inferred.columns);
+        for col in &mut inferred.columns {
+            if output_names.is_rename(&col.name) {
+                col.data_type = RockyType::Unknown;
+                col.nullable = true;
+            }
+        }
+    }
+    let real_rename = real_rename.get() || output_names.has_real_rename();
+    let inference = inference.filter(|answer| {
+        real_rename || (needs_inference && (answer.is_some() || !sum_only_inference))
+    });
+    // Lineage may have typed a column from another one.
+    let lineage_is_unsure = renames_columns || real_rename;
     // Inference was needed and could not answer (a query form it does not
     // read, mismatched set-operation branches). Lineage then holds only a
     // guess, so claim nothing it cannot back: every column is nullable, and a
@@ -929,7 +958,7 @@ fn compute_model_typecheck(
             // the first branch's type, so it is `Unknown` too (#2304).
             // A renamed column's lineage type may be the wrong column's
             // (#2572).
-            if !direct || mentions_set_operation || renames_columns {
+            if !direct || mentions_set_operation || lineage_is_unsure {
                 col.data_type = RockyType::Unknown;
             }
         }
@@ -986,7 +1015,7 @@ fn compute_model_typecheck(
                 // join, a subtotal row), so it is not kept as non-null. In
                 // a model that renames columns its type is unchecked too.
                 col.nullable = true;
-                if renames_columns {
+                if lineage_is_unsure {
                     col.data_type = RockyType::Unknown;
                 }
                 continue;
@@ -1058,7 +1087,7 @@ fn compute_model_typecheck(
                             &col.data_type,
                             inferred_col,
                             exact_type,
-                            renames_columns,
+                            lineage_is_unsure,
                         );
                     }
                 }
@@ -1093,7 +1122,7 @@ fn compute_model_typecheck(
                             &col.data_type,
                             inferred_col,
                             exact_type,
-                            renames_columns,
+                            lineage_is_unsure,
                         );
                     } else if col.data_type == RockyType::Unknown
                         && exact_type
@@ -4945,16 +4974,17 @@ fn infer_aggregation_type(
 /// the rename. When inference knows a different type, it wins if it reads
 /// it straight from the SQL, else neither is claimed.
 ///
-/// In a model that renames columns, lineage's type is kept only when
-/// inference agrees: an `Unknown` there does not confirm it.
+/// In a model that renames columns, or where DuckDB may rename a repeated one
+/// (#3247), `lineage_is_unsure`: lineage's type is kept only when inference
+/// agrees, and an `Unknown` there does not confirm it.
 fn reconcile_lineage_type(
     lineage: &RockyType,
     inferred: &TypedColumn,
     inferred_exact: bool,
-    renames_columns: bool,
+    lineage_is_unsure: bool,
 ) -> RockyType {
     if inferred.data_type == *lineage
-        || (inferred.data_type == RockyType::Unknown && !renames_columns)
+        || (inferred.data_type == RockyType::Unknown && !lineage_is_unsure)
     {
         lineage.clone()
     } else if inferred_exact {
@@ -6816,12 +6846,26 @@ impl<'a> From<&'a [TypedColumn]> for RelationRef<'a> {
 pub(crate) struct InferEnv<'e, 'a> {
     pub(crate) lookup: &'e dyn Fn(&str) -> Option<RelationRef<'a>>,
     pub(crate) target: &'e OperandTarget,
+    /// Set when some relation or join repeats a name and has a real column
+    /// DuckDB may rename a later one to ([`WrittenNames::has_real_rename`]).
+    pub(crate) real_rename: Option<&'e Cell<bool>>,
 }
 
 fn infer_select_types_with_lookup<'a>(
     sql: &str,
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
+) -> Result<SelectInference, String> {
+    infer_select_types_noting_renames(sql, lookup, target, &Cell::new(false))
+}
+
+/// [`infer_select_types_with_lookup`], which also sets `real_rename` (see
+/// [`InferEnv::real_rename`]), whether or not it can answer.
+fn infer_select_types_noting_renames<'a>(
+    sql: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
+    target: &OperandTarget,
+    real_rename: &Cell<bool>,
 ) -> Result<SelectInference, String> {
     let stmts = target
         .parse_dialect()
@@ -6836,6 +6880,7 @@ fn infer_select_types_with_lookup<'a>(
         InferEnv {
             lookup: &relation,
             target,
+            real_rename: Some(real_rename),
         },
     )
 }
@@ -6859,7 +6904,7 @@ pub(crate) fn infer_query_types(
                     &cte.query,
                     InferEnv {
                         lookup: &lookup,
-                        target: env.target,
+                        ..env
                     },
                 )?
             };
@@ -6873,7 +6918,7 @@ pub(crate) fn infer_query_types(
         query.body.as_ref(),
         InferEnv {
             lookup: &lookup,
-            target: env.target,
+            ..env
         },
     )
 }
@@ -7049,6 +7094,7 @@ fn check_set_branch_types<'a>(
     let env = InferEnv {
         lookup: &relation,
         target,
+        real_rename: None,
     };
     let mut walk = SetBranchWalk {
         model_name,
@@ -7090,7 +7136,7 @@ impl SetBranchWalk<'_> {
                     let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
                     let inner = InferEnv {
                         lookup: &lookup,
-                        target: env.target,
+                        ..env
                     };
                     let place = format!("in CTE `{}`", cte.alias.name.value);
                     self.query(&cte.query, inner, Some(&place), true);
@@ -7107,7 +7153,7 @@ impl SetBranchWalk<'_> {
         let lookup = |name: &str| relation_in_scope(&ctes, env.lookup, name);
         let env = InferEnv {
             lookup: &lookup,
-            target: env.target,
+            ..env
         };
         self.body(&query.body, env, place, report);
         if let Some(order_by) = &query.order_by {
@@ -7300,6 +7346,10 @@ struct StarOptions<'q> {
 /// them can be missing, so no later position is known (#3244).
 const STAR_OVER_UNKNOWN_COLUMNS: &str = "star over a relation whose columns are not known";
 
+/// The error for `EXCLUDE` or `REPLACE` on a name whose column Rocky cannot
+/// tell.
+const REPEATED_NAME_IN_STAR_OPTION: &str = "star option on a repeated column name not modelled";
+
 impl<'q> StarOptions<'q> {
     /// The star's options, or an error for one inference does not read
     /// (`ILIKE`, `RENAME`, a star alias, a qualified `EXCLUDE` name). The
@@ -7346,66 +7396,66 @@ impl<'q> StarOptions<'q> {
             .flat_map(|replace| replace.items.iter())
             .map(|element| (element.column_name.value.as_str(), &element.expr))
             .collect();
-        let dialects = target.known_dialects();
         Ok(Self {
             excluded,
             replaced,
             replaced_names: HashSet::new(),
-            duckdb: every_target_is_duckdb(dialects),
+            duckdb: every_target_is_duckdb(target),
         })
     }
 
-    /// Push `col` as this star outputs it. `repeated` says an earlier column
-    /// of the same relation has this name.
+    /// Refuse an option that names a repeated column of the star's relations.
     ///
-    /// DuckDB applies `EXCLUDE` and `REPLACE` to the first column of the name
-    /// in each relation, and keeps the later ones as they are. `REPLACE` puts
-    /// one new column where the first relation had it, and drops the first
-    /// column of that name in every other relation (#3244). Another warehouse
-    /// may not read these shapes the same way, so they are an error there.
+    /// DuckDB applies `EXCLUDE (n)` and `REPLACE (... AS n)` to the first `n`
+    /// of a relation and keeps the later ones. Another warehouse may not. A
+    /// name such as `n_1` may be the one DuckDB gives a later `n`, so it is
+    /// refused on every target (#3244, #3247).
+    fn check_names(&self, names: &WrittenNames) -> Result<(), String> {
+        let replaced = self.replaced.iter().map(|(name, _)| name);
+        for name in self.excluded.iter().chain(replaced) {
+            if names.is_rename(name) || (names.is_repeated(name) && !self.duckdb) {
+                return Err(REPEATED_NAME_IN_STAR_OPTION.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Push `col` as this star outputs it.
+    ///
+    /// DuckDB's `REPLACE` puts one new column where the first relation had
+    /// the name, and drops the column of that name in every other relation
+    /// (#3244). Another warehouse may not, so that shape is an error there.
     fn push(
         &mut self,
         inferred: &mut SelectInference,
         col: &TypedColumn,
-        repeated: bool,
         inexact: bool,
         scope: &TypeScope,
     ) -> Result<(), String> {
-        let excluded = self
+        if self
             .excluded
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&col.name));
-        let replacement = self
+            .any(|name| name.eq_ignore_ascii_case(&col.name))
+        {
+            return Ok(());
+        }
+        if let Some((_, expr)) = self
             .replaced
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
-            .map(|(_, expr)| *expr);
-        if excluded || replacement.is_some() {
-            if repeated {
-                self.require_duckdb()?;
-            } else if excluded {
-                return Ok(());
-            } else if let Some(expr) = replacement {
-                if self.replaced_names.insert(CiKey::owned(col.name.clone())) {
-                    inferred.push_expression(col.name.clone(), expr, scope);
-                    return Ok(());
-                }
-                return self.require_duckdb();
+        {
+            if self.replaced_names.insert(CiKey::owned(col.name.clone())) {
+                inferred.push_expression(col.name.clone(), expr, scope);
+            } else if !self.duckdb {
+                return Err(REPEATED_NAME_IN_STAR_OPTION.to_string());
             }
+            return Ok(());
         }
         if inexact {
             inferred.relation_inexact.insert(inferred.columns.len());
         }
         inferred.columns.push(col.clone());
         Ok(())
-    }
-
-    fn require_duckdb(&self) -> Result<(), String> {
-        if self.duckdb {
-            Ok(())
-        } else {
-            Err("star option on a repeated column name not modelled".to_string())
-        }
     }
 }
 
@@ -7448,9 +7498,10 @@ fn infer_select_types_in_scope(
                 if from_scope.unknown_columns {
                     return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
                 }
-                for (col, &repeated) in from_scope.columns.iter().zip(&from_scope.repeated) {
+                star.check_names(&from_scope.written)?;
+                for col in &from_scope.columns {
                     let inexact = from_scope.inexact.contains(CiStr::new(&col.name));
-                    star.push(&mut inferred, col, repeated, inexact, &type_scope)?;
+                    star.push(&mut inferred, col, inexact, &type_scope)?;
                 }
             }
             SelectItem::QualifiedWildcard(
@@ -7466,10 +7517,10 @@ fn infer_select_types_in_scope(
                         if relation.unknown_columns {
                             return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
                         }
-                        let repeated = repeated_names(&relation.columns);
-                        for (col, repeated) in relation.columns.iter().zip(repeated) {
+                        star.check_names(&relation.written)?;
+                        for col in &relation.columns {
                             let inexact = relation.inexact.contains(CiStr::new(&col.name));
-                            star.push(&mut inferred, col, repeated, inexact, &type_scope)?;
+                            star.push(&mut inferred, col, inexact, &type_scope)?;
                         }
                     }
                 }
@@ -7720,10 +7771,11 @@ pub(crate) fn select_type_scope(
         let joined = infer_join_relations(from, env);
         from_scope.relations.extend(joined.relations);
         from_scope.columns.extend(joined.columns);
-        from_scope.repeated.extend(joined.repeated);
+        from_scope.written.extend(joined.written);
         from_scope.inexact.extend(joined.inexact);
         from_scope.unknown_columns |= joined.unknown_columns;
     }
+    from_scope.written.note_real_rename(env);
     let mut type_scope = TypeScope::with_target(env.target.clone());
     type_scope.plain_group_by = has_plain_group_by(select);
     type_scope.inexact.clone_from(&from_scope.inexact);
@@ -7743,16 +7795,21 @@ pub(crate) fn select_type_scope(
             .and_modify(|ty| *ty = (RockyType::Unknown, true))
             .or_insert_with(|| (col.data_type.clone(), col.nullable));
     }
+    for (name, ty) in &mut type_scope.columns {
+        if from_scope.written.is_unclear(name.as_str()) {
+            *ty = (RockyType::Unknown, true);
+        }
+    }
     for relation in &from_scope.relations {
         // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
         // ambiguous too: the warehouse does not read the later column by it
-        // (#3229).
-        let mut seen = HashSet::new();
+        // (#3229). Nor is `ts_1` clear there: DuckDB may give that name to
+        // the later `ts` (#3247).
         for col in &relation.columns {
-            let ty = if seen.insert(CiStr::new(&col.name)) {
-                (col.data_type.clone(), col.nullable)
-            } else {
+            let ty = if relation.written.is_unclear(&col.name) {
                 (RockyType::Unknown, true)
+            } else {
+                (col.data_type.clone(), col.nullable)
             };
             type_scope
                 .qualified
@@ -7769,8 +7826,105 @@ pub(crate) struct RelationColumns {
     columns: Vec<TypedColumn>,
     /// Names in `columns` whose type is a guess (see [`RelationRef`]).
     inexact: HashSet<CiKey<'static>>,
+    written: WrittenNames,
     /// Rocky does not know all of `columns`: a `*` over them is an error.
     unknown_columns: bool,
+}
+
+/// The column names of one or more relations as the SQL writes them, before
+/// [`rename_repeated_columns`].
+///
+/// DuckDB gives a later column of a repeated name `n` the first free name of
+/// `n_1`, `n_2` and so on. A real column can already have such a name. Rocky
+/// then claims nothing by that name (#3247).
+#[derive(Clone, Default)]
+struct WrittenNames {
+    all: HashSet<CiKey<'static>>,
+    /// The names one relation has more than once.
+    repeated: HashSet<CiKey<'static>>,
+}
+
+impl WrittenNames {
+    fn add_relation(&mut self, columns: &[TypedColumn]) {
+        let mut seen = HashSet::new();
+        for col in columns {
+            let name = CiKey::owned(col.name.clone());
+            if !seen.insert(name.clone()) {
+                self.repeated.insert(name.clone());
+            }
+            self.all.insert(name);
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.all.extend(other.all);
+        self.repeated.extend(other.repeated);
+    }
+
+    fn is_repeated(&self, name: &str) -> bool {
+        self.repeated.contains(CiStr::new(name))
+    }
+
+    /// Whether `name` is a repeated name plus one or more `_<digits>`, so
+    /// DuckDB may have given it to a later column.
+    fn is_rename(&self, name: &str) -> bool {
+        let mut base = name;
+        while let Some((shorter, digits)) = base.rsplit_once('_') {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if self.is_repeated(shorter) {
+                return true;
+            }
+            base = shorter;
+        }
+        false
+    }
+
+    /// Whether Rocky cannot tell which column `name` reads.
+    fn is_unclear(&self, name: &str) -> bool {
+        self.is_repeated(name) || self.is_rename(name)
+    }
+
+    /// Whether a column the SQL itself names has a name DuckDB may give to a
+    /// later column of a repeated name.
+    fn has_real_rename(&self) -> bool {
+        !self.repeated.is_empty() && self.all.iter().any(|name| self.is_rename(name.as_str()))
+    }
+
+    /// [`Self::has_real_rename`], noted in `env` when so.
+    fn note_real_rename(&self, env: InferEnv<'_, '_>) -> bool {
+        let found = self.has_real_rename();
+        if found && let Some(noted) = env.real_rename {
+            noted.set(true);
+        }
+        found
+    }
+}
+
+/// Whether `text` holds a `_` and a digit, as every name DuckDB gives a
+/// repeated column does.
+fn mentions_rename_suffix(text: &str) -> bool {
+    text.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'_' && pair[1].is_ascii_digit())
+}
+
+/// Name the later columns of a repeated name as DuckDB does: the first free
+/// name of `n_1`, `n_2` and so on. Each column of a relation then has its own
+/// name, so `USING`, `NATURAL`, `EXCLUDE` and `REPLACE` act on the column
+/// DuckDB acts on (#3244).
+fn rename_repeated_columns(columns: &mut [TypedColumn]) {
+    let mut taken: HashSet<CiKey<'static>> = HashSet::new();
+    for col in columns {
+        let mut name = col.name.clone();
+        let mut index = 0;
+        while !taken.insert(CiKey::owned(name.clone())) {
+            index += 1;
+            name = format!("{}_{index}", col.name);
+        }
+        col.name = name;
+    }
 }
 
 #[derive(Default)]
@@ -7779,9 +7933,7 @@ pub(crate) struct JoinScope {
     // merge only in the unqualified output used by SELECT * and bare names.
     relations: Vec<RelationColumns>,
     columns: Vec<TypedColumn>,
-    /// For each of `columns`, whether an earlier column of the same relation
-    /// has its name.
-    repeated: Vec<bool>,
+    written: WrittenNames,
     /// Names in `columns` whose type is a guess. A name that is a guess in
     /// any relation counts, which also covers a merged USING key.
     inexact: HashSet<CiKey<'static>>,
@@ -7805,28 +7957,46 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
         previous = &join.relation;
         left.inexact.extend(std::mem::take(&mut right.inexact));
         left.unknown_columns |= right.unknown_columns;
-        let merged = merged_join_columns(&left.columns, &right.columns, &join.join_operator);
-        let natural = is_natural_join(&join.join_operator);
-        // How many columns of each merged key's name a side has.
-        let count = |columns: &[TypedColumn]| {
-            let mut counts: HashMap<CiKey<'static>, usize> = HashMap::new();
-            for col in columns {
-                if merged.contains_key(CiStr::new(&col.name)) {
-                    *counts.entry(CiKey::owned(col.name.clone())).or_default() += 1;
+        left.written.extend(std::mem::take(&mut right.written));
+        let mut merged = merged_join_columns(&left.columns, &right.columns, &join.join_operator);
+        if let Some(constraint) = merging_constraint(&join.join_operator) {
+            // A bare name can read a column Rocky does not know of on the
+            // other side, so its type is not known either.
+            if left.unknown_columns {
+                let keys: Vec<&str> = using_names(constraint).collect();
+                let natural = matches!(constraint, ast::JoinConstraint::Natural);
+                for col in left.columns.iter_mut().chain(&mut right.columns) {
+                    if natural || keys.iter().any(|key| key.eq_ignore_ascii_case(&col.name)) {
+                        col.data_type = RockyType::Unknown;
+                        col.nullable = true;
+                    }
                 }
             }
-            counts
-        };
-        let (left_counts, right_counts) = (count(&left.columns), count(&right.columns));
-        // Another warehouse may merge a repeated key in another way, so which
-        // columns the join outputs is not known there (#3244).
-        if left_counts
-            .values()
-            .chain(right_counts.values())
-            .any(|&n| n > 1)
-            && !every_target_is_duckdb(env.target.known_dialects())
-        {
-            left.unknown_columns = true;
+            // Which columns merge, and so which ones the join outputs, is not
+            // known when a real column or a key has a name DuckDB may give to
+            // a repeated column (#3247). Nor is it for a repeated key on
+            // another warehouse (#3244).
+            let written = &left.written;
+            let repeats = |columns: &[TypedColumn]| {
+                let mut seen = HashSet::new();
+                columns.iter().any(|col| {
+                    let name = CiStr::new(&col.name);
+                    merged.contains_key(name) && !seen.insert(name)
+                })
+            };
+            if written.note_real_rename(env)
+                || using_names(constraint).any(|name| written.is_rename(name))
+                || (!every_target_is_duckdb(env.target)
+                    && (repeats(&left.columns) || repeats(&right.columns)))
+            {
+                left.unknown_columns = true;
+            }
+            for (name, key) in &mut merged {
+                if written.is_unclear(name.as_str()) {
+                    key.data_type = RockyType::Unknown;
+                    key.nullable = true;
+                }
+            }
         }
         if matches!(
             join.join_operator,
@@ -7846,73 +8016,58 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
         ) {
             null_extend_scope(&mut right);
         }
-        // The first column of a key's name on the left is the merged key.
-        // `NATURAL` also pairs the k-th left column with the k-th right one,
-        // so a later paired column is a merged key too: an outer join can
-        // read it from the right. `USING` merges the first pair only (#3244).
-        let mut seen: HashMap<CiKey<'static>, usize> = HashMap::new();
-        for (col, &repeated) in left.columns.iter_mut().zip(&left.repeated) {
-            let Some(key) = merged.get(CiStr::new(&col.name)) else {
-                continue;
-            };
-            let at = seen.entry(CiKey::owned(col.name.clone())).or_default();
-            let paired = natural
-                && right_counts
-                    .get(CiStr::new(&col.name))
-                    .is_some_and(|&n| *at < n);
-            *at += 1;
-            if !repeated {
+        for col in &mut left.columns {
+            if let Some(key) = merged.get(CiStr::new(&col.name)) {
                 *col = key.clone();
-            } else if paired {
-                col.data_type = RockyType::Unknown;
-                col.nullable = true;
             }
         }
-        // The right side loses one column of a key's name for each pair.
-        let mut seen: HashMap<CiKey<'static>, usize> = HashMap::new();
-        let (columns, repeated): (Vec<_>, Vec<_>) = right
-            .columns
-            .into_iter()
-            .zip(right.repeated)
-            .filter(|(col, _)| {
-                let name = CiStr::new(&col.name);
-                if !merged.contains_key(name) {
-                    return true;
-                }
-                let at = seen.entry(CiKey::owned(col.name.clone())).or_default();
-                let pairs = if natural {
-                    left_counts.get(name).copied().unwrap_or_default()
-                } else {
-                    1
-                };
-                *at += 1;
-                *at > pairs
-            })
-            .unzip();
-        left.columns.extend(columns);
-        left.repeated.extend(repeated);
+        left.columns.extend(
+            right
+                .columns
+                .into_iter()
+                .filter(|col| !merged.contains_key(CiStr::new(&col.name))),
+        );
         left.relations.extend(right.relations);
     }
     left
 }
 
-fn every_target_is_duckdb(dialects: &[OperandDialect]) -> bool {
+fn every_target_is_duckdb(target: &OperandTarget) -> bool {
+    let dialects = target.known_dialects();
     !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb)
 }
 
-/// Whether `join` is a `NATURAL` join that merges its keys.
-fn is_natural_join(join: &ast::JoinOperator) -> bool {
-    use ast::{JoinConstraint::Natural, JoinOperator};
+/// The `USING` or `NATURAL` constraint of a join that merges its keys.
+fn merging_constraint(operator: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
+    use ast::{JoinConstraint, JoinOperator};
+
+    let constraint = match operator {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c) => c,
+        _ => return None,
+    };
     matches!(
-        join,
-        JoinOperator::Join(Natural)
-            | JoinOperator::Inner(Natural)
-            | JoinOperator::Left(Natural)
-            | JoinOperator::LeftOuter(Natural)
-            | JoinOperator::Right(Natural)
-            | JoinOperator::RightOuter(Natural)
-            | JoinOperator::FullOuter(Natural)
+        constraint,
+        JoinConstraint::Using(_) | JoinConstraint::UsingAlias(..) | JoinConstraint::Natural
     )
+    .then_some(constraint)
+}
+
+/// The key names a `USING` lists. Empty for `NATURAL`.
+fn using_names(constraint: &ast::JoinConstraint) -> impl Iterator<Item = &str> {
+    let names: &[ast::ObjectName] = match constraint {
+        ast::JoinConstraint::Using(names) | ast::JoinConstraint::UsingAlias(names, _) => names,
+        _ => &[],
+    };
+    names
+        .iter()
+        .filter_map(|name| name.0.last().and_then(ast::ObjectNamePart::as_ident))
+        .map(|name| name.value.as_str())
 }
 
 /// Whether `join`, after the relation `previous`, is how DuckDB's
@@ -7994,24 +8149,11 @@ fn merged_join_columns(
 ) -> HashMap<CiKey<'static>, TypedColumn> {
     use ast::{JoinConstraint, JoinOperator};
 
-    let constraint = match operator {
-        JoinOperator::Join(c)
-        | JoinOperator::Inner(c)
-        | JoinOperator::Left(c)
-        | JoinOperator::LeftOuter(c)
-        | JoinOperator::Right(c)
-        | JoinOperator::RightOuter(c)
-        | JoinOperator::FullOuter(c) => c,
-        _ => return HashMap::new(),
-    };
-    if !matches!(
-        constraint,
-        JoinConstraint::Using(_) | JoinConstraint::UsingAlias(..) | JoinConstraint::Natural
-    ) {
+    let Some(constraint) = merging_constraint(operator) else {
         return HashMap::new();
-    }
-    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) is given no
-    // type: which column the warehouse joins on differs by join (#3229).
+    };
+    // A key one side exposes twice (`up AS k(ts)` over `id, ts`) has no one
+    // type: the warehouse does not join on the later column (#3229).
     let repeated: HashSet<CiKey<'static>> = [left, right]
         .into_iter()
         .flat_map(|side| {
@@ -8026,12 +8168,10 @@ fn merged_join_columns(
         .map(|col| (CiKey::owned(col.name.clone()), col))
         .collect();
     let using: HashSet<_> = match constraint {
-        JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _) => names
-            .iter()
-            .filter_map(|name| name.0.last().and_then(ast::ObjectNamePart::as_ident))
-            .map(|name| CiKey::owned(name.value.clone()))
+        JoinConstraint::Natural => right.keys().cloned().collect(),
+        _ => using_names(constraint)
+            .map(|name| CiKey::owned(name.to_string()))
             .collect(),
-        _ => right.keys().cloned().collect(),
     };
     left.iter()
         .filter_map(|left| {
@@ -8086,13 +8226,24 @@ fn null_extend_scope(scope: &mut JoinScope) {
 
 fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinScope {
     // `inexact` holds positions, so it survives the alias renaming below.
+    let duckdb = every_target_is_duckdb(env.target);
     let mut unknown_columns = false;
+    let mut written = WrittenNames::default();
+    // The columns of a table before `rename_repeated_columns`.
+    let mut table_columns = None;
     let (qualifier, mut columns, inexact, alias) = match factor {
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
             let short = name.rsplit('.').next().unwrap_or(&name);
             let relation = (env.lookup)(&name);
-            let columns = relation.map(|r| r.columns).unwrap_or_default().to_vec();
+            let mut columns = relation.map(|r| r.columns).unwrap_or_default().to_vec();
+            // DuckDB names the columns of a table, view or CTE before the
+            // alias below renames them. A derived table's it names after.
+            written.add_relation(&columns);
+            if duckdb {
+                table_columns = Some(columns.clone());
+                rename_repeated_columns(&mut columns);
+            }
             let inexact = relation
                 .and_then(|r| r.inexact)
                 .cloned()
@@ -8120,9 +8271,13 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
             table_with_joins,
             alias,
         } => {
-            let scope = infer_join_relations(table_with_joins, env);
+            let mut scope = infer_join_relations(table_with_joins, env);
             if alias.is_none() {
                 return scope;
+            }
+            // The alias renames by position, and no position is known.
+            if scope.unknown_columns {
+                scope.columns.clear();
             }
             let inexact = scope
                 .columns
@@ -8142,6 +8297,18 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     } else {
         qualifier
     };
+    if let Some(mut as_written) = table_columns {
+        if let Some(alias) = alias {
+            rename_relation_columns(&mut as_written, alias);
+        }
+        written.add_relation(&as_written);
+    } else {
+        written.add_relation(&columns);
+    }
+    unknown_columns |= written.note_real_rename(env);
+    if duckdb {
+        rename_repeated_columns(&mut columns);
+    }
     let inexact: HashSet<CiKey<'static>> = inexact
         .iter()
         .filter_map(|&index| columns.get(index))
@@ -8152,22 +8319,14 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
             qualifier,
             columns: columns.clone(),
             inexact: inexact.clone(),
+            written: written.clone(),
             unknown_columns,
         }],
-        repeated: repeated_names(&columns),
+        written,
         columns,
         inexact,
         unknown_columns,
     }
-}
-
-/// For each of `columns`, whether an earlier one has the same name.
-fn repeated_names(columns: &[TypedColumn]) -> Vec<bool> {
-    let mut seen = HashSet::new();
-    columns
-        .iter()
-        .map(|col| !seen.insert(CiStr::new(&col.name)))
-        .collect()
 }
 
 pub(crate) fn rename_relation_columns(columns: &mut [TypedColumn], alias: &ast::TableAlias) {
