@@ -168,6 +168,17 @@ pub(crate) async fn compute_estimate_as(
         let mut model_ir = model.to_model_ir();
         let dialect = warehouse_adapter.dialect();
 
+        // `rocky run` adds the `[[surrogate_key]]` columns to the model's
+        // SELECT, and a strategy may name one, so the estimate adds them too.
+        if let Err(reason) = add_surrogate_keys(&mut model_ir, model, dialect) {
+            debug!(model = %model.config.name, "skipping estimate: {reason}");
+            skipped.push(EstimateGap {
+                model_name: model.config.name.clone(),
+                reason,
+            });
+            continue;
+        }
+
         // A MERGE that updates every column has to list them. `rocky run` reads
         // the list from the warehouse; an estimate runs no model SQL, so it
         // takes the compiler's list, as `rocky emit-sql` does.
@@ -194,7 +205,7 @@ pub(crate) async fn compute_estimate_as(
             }
             let compiled = compiled
                 .get_or_insert_with(|| compile_for_columns(&rocky_cfg, config_path, models_dir));
-            match with_listed_columns(compiled, models_dir, model_ir, &model.config.name, dialect) {
+            match with_listed_columns(compiled, &model_ir, &model.config.name, dialect) {
                 Ok(ir) => model_ir = ir,
                 Err(reason) => {
                     debug!(model = %model.config.name, "skipping estimate: {reason}");
@@ -451,31 +462,38 @@ fn compile_for_columns(
     }
 }
 
+/// Wrap the model's SELECT with its `[[surrogate_key]]` columns, or say why
+/// it cannot be. Fixed text: a read route returns skip reasons.
+fn add_surrogate_keys(
+    model_ir: &mut rocky_ir::ModelIr,
+    model: &models::Model,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<(), String> {
+    let refused = |error: models::ModelError| {
+        debug!(model = %model.config.name, "surrogate key: {error}");
+        "not estimated: the model's `[[surrogate_key]]` cannot be applied; run `rocky compile`"
+            .to_string()
+    };
+    // Read from this model's own file, so a bad key on another model does
+    // not skip this one.
+    if let Some((_, specs)) =
+        models::surrogate_keys_for_model_file(&model.file_path).map_err(refused)?
+    {
+        models::apply_surrogate_keys(model_ir, &specs, dialect).map_err(refused)?;
+    }
+    Ok(())
+}
+
 /// `model_ir` with the columns its MERGE lists, or why they are unknown.
 fn with_listed_columns(
     compiled: &std::result::Result<CompileResult, String>,
-    models_dir: &Path,
-    mut model_ir: rocky_ir::ModelIr,
+    model_ir: &rocky_ir::ModelIr,
     model_name: &str,
     dialect: &dyn SqlDialect,
 ) -> std::result::Result<rocky_ir::ModelIr, String> {
     let result = compiled.as_ref().map_err(String::clone)?;
-    let surrogate_refused = |error: models::ModelError| {
-        debug!(model = model_name, "surrogate key: {error}");
-        "not estimated: the model's `[[surrogate_key]]` cannot be applied; run `rocky compile`"
-            .to_string()
-    };
-    // The column list includes the surrogate keys, so the SELECT must too.
-    let file = result.project.model(model_name).map(|m| &m.file_path);
-    let keys = models::load_surrogate_keys_from_tree_filtered(models_dir, |path| {
-        file.is_some_and(|file| Path::new(file) == path)
-    })
-    .map_err(surrogate_refused)?;
-    if let Some(specs) = keys.get(model_name) {
-        models::apply_surrogate_keys(&mut model_ir, specs, dialect).map_err(surrogate_refused)?;
-    }
     super::run_incremental::offline_column_ir(
-        &model_ir,
+        model_ir,
         &result.project,
         &result.semantic_graph,
         model_name,
@@ -1276,6 +1294,49 @@ type = "some-future-warehouse"
                 "{strategy}: the estimate changed a file"
             );
         }
+    }
+
+    /// #3227: a model that lists no MERGE columns is explained with its
+    /// surrogate key column too. DuckDB plans the model's input query, so the
+    /// plan text is where the key column `k` shows.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_model_that_lists_no_columns_is_estimated_with_its_surrogate_key() {
+        for strategy in [
+            "type = \"merge\"\nunique_key = [\"k\"]\nupdate_columns = [\"a\"]",
+            "type = \"full_refresh\"",
+        ] {
+            let project = OneModel::new(
+                "SELECT a FROM warehouse.main.incoming",
+                &format!("{strategy}\n\n[[surrogate_key]]\nname = \"k\"\ncolumns = [\"a\"]"),
+            )
+            .await;
+            let report = project.estimate().await;
+            assert!(report.output.skipped.is_empty(), "{strategy}: {report:?}");
+            assert!(report.output.explain_failed.is_empty(), "{report:?}");
+            let plan = &report.output.estimates[0].raw_explain;
+            assert!(plan.contains("a, k"), "{strategy}: {plan}");
+        }
+    }
+
+    /// A key that cannot be read skips the model with fixed text: the model is
+    /// not explained without it.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_model_with_a_bad_surrogate_key_is_skipped() {
+        let project = OneModel::new(
+            "SELECT a FROM warehouse.main.incoming",
+            "type = \"full_refresh\"\n\n[[surrogate_key]]\nname = \"k\"\ncolumns = []",
+        )
+        .await;
+        let report = project.estimate().await;
+        assert!(report.output.estimates.is_empty(), "{report:?}");
+        let reason = &report.output.skipped[0].reason;
+        assert!(reason.contains("`[[surrogate_key]]`"), "{reason}");
+        assert!(
+            !reason.contains(&*project.dir.path().to_string_lossy()),
+            "{reason}"
+        );
     }
 
     /// The compiler cannot list a star over a source it has not described, so

@@ -15,7 +15,21 @@ export interface AiContractOutput {
    * Number of LLM attempts taken to reach a compile-verified contract.
    */
   attempts: number;
+  /**
+   * What to know when you review the checks, one message each: no unique key was found, a check already exists, or a check could not be drafted or saved.
+   */
+  check_notes?: string[];
+  /**
+   * The drafted data checks, as `[[tests]]` blocks for the model's sidecar.
+   *
+   * They come from the same profile as the contract, so the two cannot disagree. Left out when the profile supports no check; `check_notes` then says why.
+   */
+  checks_toml?: string | null;
   command: string;
+  /**
+   * What to know about the contract, one message each: a file in the project's `contracts/` directory wins over the one beside the model, or the draft belongs to one version of a versioned model.
+   */
+  contract_notes?: string[];
   /**
    * The drafted contract serialized as `.contract.toml`.
    */
@@ -29,7 +43,13 @@ export interface AiContractOutput {
    */
   profile: AiContractColumnProfile[];
   /**
-   * Path the contract was written to, when `--save` was passed.
+   * Path of the sidecar the checks were added to, when `--save` was passed.
+   *
+   * Left out when there was no check to add, or the model has no sidecar.
+   */
+  saved_checks_path?: string | null;
+  /**
+   * Path the contract was written to, beside the model file, when `--save` was passed.
    */
   saved_path?: string | null;
   /**
@@ -70,7 +90,7 @@ export interface AiContractColumnProfile {
   null_rate: number;
   nulls: number;
   /**
-   * Observed low-cardinality domain. Empty above the cardinality cap. This is reported as evidence; it is not encoded into the contract file.
+   * Observed low-cardinality domain. Empty above the cardinality cap. It is not encoded into the contract file. A drafted `accepted_values` check may hold it.
    */
   observed_values: string[];
   rows: number;

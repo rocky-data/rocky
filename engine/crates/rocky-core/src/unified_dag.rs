@@ -972,9 +972,16 @@ fn add_transformation_nodes(
             }
         }
 
-        // Declarative tests become downstream Test nodes.
+        // Declarative tests become downstream Test nodes. Two tests of one
+        // type may share a column, for example with and without a `filter`, so
+        // a label already in use gets the test's index: a node id must be
+        // unique, or `execution_phases` reports a cycle that is not there.
+        let mut used_labels: HashSet<String> = HashSet::new();
         for (idx, test) in model.config.tests.iter().enumerate() {
-            let test_label = format_test_label(model_name, test, idx);
+            let mut test_label = format_test_label(model_name, test, idx);
+            while !used_labels.insert(test_label.clone()) {
+                test_label = format!("{test_label}_{idx}");
+            }
             let test_id = NodeId::new("test", &test_label);
 
             nodes.push(UnifiedNode {
@@ -3454,6 +3461,45 @@ mod tests {
         assert_eq!(phases.len(), 2);
         assert_eq!(phases[0][0].kind, NodeKind::Transformation);
         assert_eq!(phases[1][0].kind, NodeKind::Test);
+    }
+
+    /// Two tests of one type on one column are two nodes. The last column is
+    /// named like the label the second test gets.
+    #[test]
+    fn tests_that_share_a_type_and_a_column_get_their_own_nodes() {
+        let config = config_with_pipelines(vec![("silver", transform_pipeline(vec![]))]);
+        let not_null = |column: &str, filter: Option<&str>| TestDecl {
+            test_type: TestType::NotNull,
+            column: Some(column.into()),
+            severity: TestSeverity::Error,
+            filter: filter.map(Into::into),
+        };
+        let test_decls = vec![
+            not_null("id", Some("id > 5")),
+            not_null("id", None),
+            not_null("id_1", None),
+        ];
+
+        let models = vec![model("stg_orders", vec![], test_decls)];
+        let dag = build_unified_dag(&config, &owned_by_sole_transformation(&config, models), &[])
+            .unwrap();
+        let labels: Vec<&str> = dag
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Test)
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "stg_orders::not_null_id",
+                "stg_orders::not_null_id_1",
+                "stg_orders::not_null_id_1_2",
+            ]
+        );
+        assert!(validate(&dag).is_empty(), "{:?}", validate(&dag));
+        let phases = execution_phases(&dag).unwrap();
+        assert_eq!(phases[1].len(), 3);
     }
 
     #[test]
