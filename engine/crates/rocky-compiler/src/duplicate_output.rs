@@ -205,18 +205,21 @@ pub fn check_duplicate_output_names(model: &Model, target: &OperandTarget) -> Ve
 /// expands to, and it does not know the column's quoting, so it is read only
 /// where every warehouse in `target` ignores case. Keys that cannot be read
 /// are not reported here.
+///
+/// Also returns the key names reported against a selected column. A repeat of
+/// an earlier key is not among them.
 pub(crate) fn check_surrogate_key_names(
     model: &Model,
     target: &OperandTarget,
     star_repeats: &[String],
-) -> Vec<Diagnostic> {
+) -> (Vec<Diagnostic>, Vec<String>) {
     // An ephemeral model is inlined into its readers without the key wrap.
     if matches!(model.config.strategy, StrategyConfig::Ephemeral) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(Some((_, specs))) = rocky_core::models::surrogate_keys_for_model_file(&model.file_path)
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let folds = NameFold::for_target(target);
     let statements = target.parse_dialect().parse(&model.sql).unwrap_or_default();
@@ -231,8 +234,10 @@ pub(crate) fn check_surrogate_key_names(
     let keys: Vec<Ident> = specs.iter().map(|spec| Ident::new(&spec.name)).collect();
     let same = |a: &Ident, b: &Ident| folds.iter().any(|fold| fold.key(a) == fold.key(b));
     let model_name = model.config.name.as_str();
+    let mut column_clashes = Vec::new();
 
-    keys.iter()
+    let diagnostics = keys
+        .iter()
         .enumerate()
         .filter_map(|(index, key)| {
             let name = key.value.as_str();
@@ -247,6 +252,7 @@ pub(crate) fn check_surrogate_key_names(
                         .map(String::as_str)
                 });
             let (other, drop_one) = if let Some(column) = column {
+                column_clashes.push(key.value.clone());
                 (
                     format!("the selected column '{column}'"),
                     format!(
@@ -273,7 +279,8 @@ pub(crate) fn check_surrogate_key_names(
                 .with_suggestion(drop_one),
             )
         })
-        .collect()
+        .collect();
+    (diagnostics, column_clashes)
 }
 
 /// Whether `model`'s outermost projection names `column`, ignoring ASCII case.
@@ -603,7 +610,9 @@ mod tests {
             contract_path: None,
         };
         let repeats: Vec<String> = star_repeats.iter().map(ToString::to_string).collect();
-        check_surrogate_key_names(&model, &Some(dialect).into(), &repeats).len()
+        check_surrogate_key_names(&model, &Some(dialect).into(), &repeats)
+            .0
+            .len()
     }
 
     #[test]
