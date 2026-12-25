@@ -379,7 +379,7 @@ pub(crate) async fn gate_subjects(
     touched: &BTreeMap<String, PolicyCapability>,
     empty_touched: EmptyTouched,
     attributes: (&Path, Option<&str>),
-    keys: RunKeys,
+    keys: RunKeys<'_>,
     external_dependencies: &BTreeSet<String>,
     branch: bool,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
@@ -562,10 +562,18 @@ pub(crate) async fn gate_dag<'a>(
     let nodes: Vec<_> = nodes.into_iter().collect();
     let external = super::run_dag_exec::dag_external_names(nodes.iter().copied());
     let mut groups = dag_subjects(cfg, nodes.iter().copied());
-    // As in the apply gate, a name a transformation group holds is evaluated
-    // there, with that model's attributes.
-    let mut tables = groups.remove(&None).unwrap_or_default();
-    tables.retain(|name, _| !groups.values().any(|models| models.contains_key(name)));
+    // A table named like a model of the config's models directory is a write of
+    // its own, gated even when a transformation group holds the name (#3213):
+    // that group may run a different model. An unknown write's label is never
+    // taken for a model.
+    let tables = groups.remove(&None).unwrap_or_default();
+    let unknown = dag_writes(cfg, nodes.iter().copied()).unknown;
+    let held: BTreeSet<String> = groups
+        .values()
+        .flat_map(|models| models.keys())
+        .filter(|name| !unknown.contains(*name))
+        .cloned()
+        .collect();
     let dialects = super::compile::target_dialects(Some(cfg), config_path);
     for (pipeline, touched) in &groups {
         // The directory and file glob the pipeline's nodes are loaded from.
@@ -619,7 +627,10 @@ pub(crate) async fn gate_dag<'a>(
                 &resolve_confined_config_models_dir(config_path, Some(cfg))?,
                 None,
             ),
-            RunKeys::DagTables { must_compile },
+            RunKeys::DagTables {
+                must_compile,
+                held: &held,
+            },
             &external,
             false,
             &dialects,
@@ -1235,6 +1246,116 @@ mod loaded_files_tests {
         }
     }
 
+    /// #3213: a table that shares its name with two models takes the
+    /// attributes of the one the graph runs and of the one in the config's
+    /// models directory.
+    #[tokio::test]
+    async fn a_dag_table_shared_by_two_models_takes_both_sets_of_attributes() {
+        for tagged in ["first", "second"] {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |rel: &str, body: &str| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            };
+            // `first` is the config's models directory, and runs `orders` only.
+            // `second` runs a `customers` of its own.
+            for (dir_name, name) in [
+                ("first", "orders"),
+                ("first", "customers"),
+                ("second", "customers"),
+            ] {
+                let gold = if dir_name == tagged && name == "customers" {
+                    "\n[tags]\nlayer = \"gold\"\n"
+                } else {
+                    ""
+                };
+                write(&format!("{dir_name}/{name}.sql"), "SELECT 1 AS v\n");
+                write(
+                    &format!("{dir_name}/{name}.toml"),
+                    &format!(
+                        "[target]\ncatalog = \"proj\"\nschema = \"{dir_name}\"\n\
+                         table = \"{name}\"\n{gold}"
+                    ),
+                );
+            }
+            let pipeline = |name: &str, glob: &str| {
+                format!(
+                    "[pipeline.{name}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\n\
+                     [pipeline.{name}.target]\nadapter = \"default\"\n\n"
+                )
+            };
+            write(
+                "rocky.toml",
+                &format!(
+                    "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{}{}\
+                     [pipeline.snap]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+                     updated_at = \"updated_at\"\n\n\
+                     [pipeline.snap.source]\ncatalog = \"proj\"\nschema = \"raw\"\n\
+                     table = \"customers\"\n\n\
+                     [pipeline.snap.target]\ncatalog = \"proj\"\nschema = \"history\"\n\
+                     table = \"customers\"\n\n\
+                     [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+                    dir.path().join("proj.duckdb").display(),
+                    pipeline("first", "first/orders*"),
+                    pipeline("second", "second/**"),
+                    deny("models = [\"customers\"], layer = \"gold\""),
+                ),
+            );
+            let err = gate_the_dag(&dir.path().join("rocky.toml"))
+                .await
+                .expect_err(tagged);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("'customers'"), "{tagged}: {msg}");
+        }
+    }
+
+    /// #3213: a table that shares its name with a model the graph runs takes
+    /// that model's attributes, also when the model is outside the config's
+    /// models directory (`first/`).
+    #[tokio::test]
+    async fn a_dag_table_of_a_graph_model_is_not_judged_by_its_bare_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let mut pipelines = String::new();
+        for (pipeline, name) in [("first", "alpha"), ("second", "beta")] {
+            write(&format!("{pipeline}/{name}.sql"), "SELECT 1 AS v\n");
+            write(
+                &format!("{pipeline}/{name}.toml"),
+                &format!(
+                    "[target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"{name}\"\n\n\
+                     [tags]\nlayer = \"silver\"\n"
+                ),
+            );
+            pipelines.push_str(&format!(
+                "[pipeline.{pipeline}]\ntype = \"transformation\"\nmodels = \"{pipeline}/**\"\n\n\
+                 [pipeline.{pipeline}.target]\nadapter = \"default\"\n\n"
+            ));
+        }
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{pipelines}\
+                 [pipeline.dq]\ntype = \"quality\"\n\
+                 tables = [{{ catalog = \"proj\", schema = \"marts\", table = \"alpha\" }}, \
+                 {{ catalog = \"proj\", schema = \"marts\", table = \"beta\" }}]\n\n\
+                 [pipeline.dq.target]\nadapter = \"default\"\n\n\
+                 [pipeline.dq.checks.quarantine]\nenabled = true\nmode = \"tag\"\n\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"require_review\"\n\n\
+                 [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = {{ layer = \"silver\" }}\neffect = \"allow\"\n",
+                dir.path().join("proj.duckdb").display(),
+            ),
+        );
+        gate_the_dag(&dir.path().join("rocky.toml"))
+            .await
+            .expect("both tables take their model's layer");
+    }
+
     /// When that directory does not compile, the gate refuses if a rule or a
     /// freeze reads attributes, and only then.
     #[tokio::test]
@@ -1277,6 +1398,53 @@ mod loaded_files_tests {
                 }
             }
         }
+    }
+
+    /// #3213: with that directory broken, a table whose name a graph model
+    /// holds is still not judged by its bare name, which has no known blast
+    /// radius and would turn this `allow` into a review.
+    #[tokio::test]
+    async fn a_broken_models_directory_does_not_judge_a_graph_model_by_its_bare_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let mut pipelines = String::new();
+        for (pipeline, name, glob) in [
+            ("first", "alpha", "first/alpha*"),
+            ("second", "beta", "second/**"),
+        ] {
+            write(&format!("{pipeline}/{name}.sql"), "SELECT 1 AS v\n");
+            write(
+                &format!("{pipeline}/{name}.toml"),
+                &format!("[target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"{name}\"\n"),
+            );
+            pipelines.push_str(&format!(
+                "[pipeline.{pipeline}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\n\
+                 [pipeline.{pipeline}.target]\nadapter = \"default\"\n\n"
+            ));
+        }
+        write("first/wip.sql", "SELECT 1\n");
+        write("first/wip.toml", "not toml [");
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\npath = '{}'\n\n{pipelines}\
+                 [pipeline.dq]\ntype = \"quality\"\n\
+                 tables = [{{ catalog = \"proj\", schema = \"marts\", table = \"beta\" }}]\n\n\
+                 [pipeline.dq.target]\nadapter = \"default\"\n\n\
+                 [pipeline.dq.checks.quarantine]\nenabled = true\nmode = \"tag\"\n\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n\n\
+                 [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = {{ models = [\"beta\"], max_downstreams = 5 }}\neffect = \"allow\"\n",
+                dir.path().join("proj.duckdb").display(),
+            ),
+        );
+        gate_the_dag(&dir.path().join("rocky.toml"))
+            .await
+            .expect("beta's own group judged it");
     }
 
     /// A replication pipeline and a seed, on a DuckDB file that holds the
