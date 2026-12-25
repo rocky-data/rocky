@@ -11,6 +11,7 @@
 //! (intent, freshness, classification, retention, budget, …) are out of
 //! scope for the first cut and inherit defaults from the Rocky loader.
 
+use rocky_core::staged_file::StagedFile;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -307,14 +308,16 @@ pub fn write_model_files(
 
     let sidecar_toml = render_sidecar_toml(name, materialization, target)?;
 
-    std::fs::write(&body_path, body).map_err(|e| SidecarError::Io {
-        path: body_path.display().to_string(),
-        source: e,
-    })?;
-    std::fs::write(&sidecar_path, &sidecar_toml).map_err(|e| SidecarError::Io {
-        path: sidecar_path.display().to_string(),
-        source: e,
-    })?;
+    // Stage both before publishing either, so a full disk changes neither.
+    let io_error = |path: &Path| {
+        let path = path.display().to_string();
+        move |source| SidecarError::Io { path, source }
+    };
+    let staged_body = StagedFile::new(&body_path, body.as_bytes()).map_err(io_error(&body_path))?;
+    let staged_sidecar =
+        StagedFile::new(&sidecar_path, sidecar_toml.as_bytes()).map_err(io_error(&sidecar_path))?;
+    staged_body.publish().map_err(io_error(&body_path))?;
+    staged_sidecar.publish().map_err(io_error(&sidecar_path))?;
 
     Ok(WrittenFiles {
         body_path,
@@ -561,5 +564,42 @@ mod rendered_debug_1919 {
         let debug = format!("{err:?}");
         assert!(!debug.contains(SECRET), "Debug leaks: {debug}");
         assert!(debug.contains("${RV_SIDECAR_ERR_DBG}"), "{debug}");
+    }
+
+    /// #3234: both files are staged before either is replaced. A sidecar that
+    /// cannot be written leaves the body as it was.
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_changes_neither_file_when_the_sidecar_cannot_be_staged() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("m.sql");
+        let sidecar = dir.path().join("m.toml");
+        std::fs::write(&body, "old body").unwrap();
+        std::fs::write(&sidecar, "old sidecar").unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root opens a read-only file anyway.
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sidecar)
+            .is_ok()
+        {
+            return;
+        }
+
+        write_model_files(
+            dir.path(),
+            "m",
+            "sql",
+            "SELECT 1",
+            &SidecarMaterialization::FullRefresh,
+            &SidecarTarget::default_for("m"),
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(std::fs::read_to_string(&body).unwrap(), "old body");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "old sidecar");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

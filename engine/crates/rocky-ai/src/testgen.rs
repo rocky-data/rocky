@@ -167,7 +167,7 @@ pub fn save_tests(
             assertion.name, assertion.description, assertion.sql
         );
 
-        std::fs::write(path, content)?;
+        rocky_core::staged_file::replace_file(&path, content.as_bytes())?;
     }
 
     Ok(())
