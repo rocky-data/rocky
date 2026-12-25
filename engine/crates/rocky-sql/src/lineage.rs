@@ -1241,10 +1241,15 @@ impl CteBody {
     /// position with no entry, such as an unnamed `a + b`, gets the listed
     /// name and no origin.
     ///
+    /// Where the positions are known (see [`positions`]), names past the
+    /// output are no columns: DuckDB takes such a list on a `WITH` body, and
+    /// other lists longer than the output are refused.
+    ///
     /// Over a plain `*` of one table, the list is carried to the consumer
     /// that knows that table's columns (#3197). Where the positions are not
-    /// known (see [`positions`]), or the list is longer than the output, the
-    /// listed names are added and no name of [`Self::narrowed`] is dropped.
+    /// known, the listed names are added and no name of [`Self::narrowed`] is
+    /// dropped. A listed name the body already has keeps no origin, as the
+    /// list may have put another column under it.
     ///
     /// A body with no known column gets the listed names, which the query
     /// returns whatever it reads (#3208). The names may be only a part of the
@@ -1255,21 +1260,13 @@ impl CteBody {
         if list.is_empty() {
             return None;
         }
-        let unknown = self.columns.is_empty() && self.star_sources.is_empty();
-        // DuckDB takes a list longer than the output of a `WITH` body, and
-        // the extra names are no columns.
-        let most = match &self.slots {
-            Some(slots) if unknown => slots.len(),
-            _ => list.len(),
-        };
+        let most = self.slots.as_ref().map_or(list.len(), Vec::len);
         let listed: Vec<String> = list
             .iter()
             .take(most)
             .map(|column| column.name.value.clone())
             .collect();
-        if let Some(slots) = self.slots.as_ref()
-            && listed.len() <= slots.len()
-        {
+        if let Some(slots) = self.slots.as_ref() {
             return Some(self.renamed_by_position(slots, &listed));
         }
         if self.in_order
@@ -1298,7 +1295,14 @@ impl CteBody {
         };
         let add = !kept.columns.is_empty() || kept.star_sources.is_empty();
         for name in &listed {
-            if add && !body.has_column(name) {
+            let mut present = false;
+            for (column, origins) in &mut body.columns {
+                if column.eq_ignore_ascii_case(name) {
+                    origins.clear();
+                    present = true;
+                }
+            }
+            if add && !present {
                 body.columns.push((name.clone(), Vec::new()));
             }
             if !body.star_list.contains(name) {
@@ -3526,26 +3530,21 @@ mod tests {
         );
     }
 
-    /// Where the positions are unknown, or the list is longer than the
-    /// output, the listed names are added and no body name is dropped.
+    /// Where the positions are unknown, the listed names are added and no body
+    /// name is dropped.
     #[test]
     fn test_column_list_over_unknown_positions_adds_the_listed_names() {
-        for (sql, expected) in [
-            (
-                "WITH i(z, w) AS (SELECT p FROM u) SELECT * FROM i",
-                &["p", "z", "w"][..],
-            ),
-            (
-                "WITH i(z) AS (SELECT COLUMNS(['p']) AS x, q FROM u) SELECT * FROM i",
-                &["x", "q", "z"],
-            ),
-        ] {
-            let names: Vec<String> = read_columns(sql)
+        let names = |sql: &str| -> Vec<String> {
+            read_columns(sql)
                 .into_iter()
                 .map(|(name, ..)| name)
-                .collect();
-            assert_eq!(names, expected, "{sql}");
-        }
+                .collect()
+        };
+        let sql = "WITH i(z) AS (SELECT COLUMNS(['p']) AS x, q FROM u) SELECT * FROM i";
+        assert_eq!(names(sql), ["x", "q", "z"]);
+        // A known output takes no extra name, and keeps none it replaced.
+        let sql = "WITH i(z, w) AS (SELECT p FROM u) SELECT * FROM i";
+        assert_eq!(names(sql), ["z"]);
         // With no known column the listed names are still returned (#3208).
         let result = extract_lineage("SELECT * FROM (SELECT COLUMNS(['p']) FROM u) AS d(z)");
         let read = &result.unwrap().source_tables[0];
