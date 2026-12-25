@@ -173,16 +173,12 @@ pub(super) async fn prepare(
         // After any ALTER the target's order is its old columns plus the
         // added ones at the end. A positional INSERT is only safe when that
         // matches the model's order exactly.
-        let target_order: Vec<String> = target_columns
+        let target_order: Vec<&str> = target_columns
             .iter()
-            .map(|c| c.name.to_ascii_lowercase())
-            .chain(diff.added.iter().map(|c| c.to_ascii_lowercase()))
+            .map(|c| c.name.as_str())
+            .chain(diff.added.iter().map(String::as_str))
             .collect();
-        let model_order: Vec<String> = model_columns
-            .iter()
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if unique_key.is_empty() && target_order != model_order {
+        if unique_key.is_empty() && !same_column_order(&target_order, &model_columns) {
             insert_columns = Some(model_columns.clone());
         }
     }
@@ -917,9 +913,12 @@ async fn typed_added_columns(
     added
         .iter()
         .map(|name| {
+            // The one spelled the same first: ClickHouse can hold `id` and
+            // `ID` side by side.
             described
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
+                .find(|c| c.name == *name)
+                .or_else(|| described.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!("the schema probe {probe_ref} has no column '{name}'")
@@ -928,7 +927,7 @@ async fn typed_added_columns(
         .collect()
 }
 
-/// Case-insensitive difference between model output and target columns.
+/// The difference between model output and target columns, by name.
 struct ColumnDiff {
     /// In the model, not in the target. Model order.
     added: Vec<String>,
@@ -937,19 +936,60 @@ struct ColumnDiff {
 }
 
 impl ColumnDiff {
+    /// Each target column pairs with one model column: first the one spelled
+    /// the same, then one that differs only by ASCII case. So ClickHouse's
+    /// `id` and `ID` count as two columns (#3264).
     fn new(model: &[String], target: &[ColumnInfo]) -> Self {
-        let added = model
-            .iter()
-            .filter(|m| !target.iter().any(|t| t.name.eq_ignore_ascii_case(m)))
-            .cloned()
-            .collect();
-        let removed = target
-            .iter()
-            .filter(|t| !model.iter().any(|m| m.eq_ignore_ascii_case(&t.name)))
-            .map(|t| t.name.clone())
-            .collect();
-        Self { added, removed }
+        let mut model_paired = vec![false; model.len()];
+        let mut target_paired = vec![false; target.len()];
+        for same in [str::eq as fn(&str, &str) -> bool, str::eq_ignore_ascii_case] {
+            for (t, column) in target.iter().enumerate() {
+                if target_paired[t] {
+                    continue;
+                }
+                if let Some(m) =
+                    (0..model.len()).find(|&m| !model_paired[m] && same(&model[m], &column.name))
+                {
+                    model_paired[m] = true;
+                    target_paired[t] = true;
+                }
+            }
+        }
+        Self {
+            added: model
+                .iter()
+                .enumerate()
+                // A name the model repeats is one column to add, at most.
+                .filter(|&(m, name)| !model_paired[m] && !model[..m].contains(name))
+                .map(|(_, name)| name.clone())
+                .collect(),
+            removed: target
+                .iter()
+                .zip(target_paired)
+                .filter(|(_, paired)| !paired)
+                .map(|(t, _)| t.name.clone())
+                .collect(),
+        }
     }
+}
+
+/// Whether a positional `INSERT` writes each model column into the target
+/// column of its name. Names compare ignoring ASCII case, but as spelled when
+/// two model columns differ only by case: swapping those would swap their data.
+fn same_column_order(target: &[&str], model: &[String]) -> bool {
+    let has_case_twins = model.iter().enumerate().any(|(i, a)| {
+        model[..i]
+            .iter()
+            .any(|b| a != b && a.eq_ignore_ascii_case(b))
+    });
+    target.len() == model.len()
+        && target.iter().zip(model).all(|(t, m)| {
+            if has_case_twins {
+                t == m
+            } else {
+                t.eq_ignore_ascii_case(m)
+            }
+        })
 }
 
 #[cfg(test)]
@@ -962,6 +1002,27 @@ mod tests {
             data_type: "INTEGER".into(),
             nullable: true,
         }
+    }
+
+    /// ClickHouse keeps `id` and `ID` apart (#3264).
+    #[test]
+    fn columns_that_differ_only_by_case_are_two_columns() {
+        let model =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+        let diff = ColumnDiff::new(&model(&["id", "ID"]), &[col("id")]);
+        assert_eq!((diff.added, diff.removed), (model(&["ID"]), model(&[])));
+        let diff = ColumnDiff::new(&model(&["ID"]), &[col("id"), col("ID")]);
+        assert_eq!((diff.added, diff.removed), (model(&[]), model(&["id"])));
+        let diff = ColumnDiff::new(&model(&["id", "id"]), &[col("id")]);
+        assert_eq!((diff.added, diff.removed), (model(&[]), model(&[])));
+        // A warehouse that folds the case of what it describes.
+        let diff = ColumnDiff::new(&model(&["Id"]), &[col("ID")]);
+        assert_eq!((diff.added, diff.removed), (model(&[]), model(&[])));
+
+        assert!(same_column_order(&["id", "ID"], &model(&["id", "ID"])));
+        assert!(!same_column_order(&["id", "ID"], &model(&["ID", "id"])));
+        assert!(same_column_order(&["ID", "SK"], &model(&["id", "sk"])));
+        assert!(!same_column_order(&["id"], &model(&["id", "ID"])));
     }
 
     /// The first run merges into the table it creates from the model, so the
@@ -1181,6 +1242,110 @@ mod tests {
                 assert!(sql.contains("UPDATE SET *"), "{}: {sql}", dialect.name());
             }
         }
+    }
+
+    /// A ClickHouse target that holds `id` and `updated_at`, for a model that
+    /// outputs `id`, `ID` and `updated_at`.
+    #[derive(Default)]
+    struct CaseTwinWarehouse {
+        dialect: rocky_clickhouse::dialect::ClickHouseDialect,
+        statements: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for CaseTwinWarehouse {
+        fn dialect(&self) -> &dyn SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            Ok(rocky_core::traits::QueryResult {
+                columns: ["id", "ID", "updated_at"].map(String::from).to_vec(),
+                rows: Vec::new(),
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            let text = |name: &str| ColumnInfo {
+                data_type: "String".into(),
+                ..col(name)
+            };
+            Ok(if table.table.contains("__rocky_probe_") {
+                vec![col("id"), text("ID"), col("updated_at")]
+            } else {
+                vec![col("id"), col("updated_at")]
+            })
+        }
+    }
+
+    /// `append_new_columns` adds the new twin, not the column the target
+    /// already holds (#3264).
+    #[tokio::test]
+    async fn append_new_columns_adds_the_new_case_twin() {
+        use rocky_ir::{GovernanceConfig, TargetRef};
+
+        let strategy = MaterializationStrategy::Incremental {
+            timestamp_column: "updated_at".into(),
+            unique_key: vec![],
+            lookback: None,
+            filter_column: None,
+        };
+        let sql = "SELECT id, sk AS ID, updated_at FROM m.src WHERE @incremental_filter";
+        let model = rocky_core::models::Model {
+            config: toml::from_str(
+                "name = \"fct\"\n\
+                 [target]\ncatalog = \"c\"\nschema = \"m\"\ntable = \"fct\"\n\
+                 [strategy]\ntype = \"incremental\"\ntimestamp_column = \"updated_at\"\n\
+                 on_schema_change = \"append_new_columns\"\n",
+            )
+            .unwrap(),
+            drop_existing_kind: None,
+            sql: sql.into(),
+            file_path: "fct.sql".into(),
+            contract_path: None,
+        };
+        let ir = ModelIr::transformation(
+            TargetRef {
+                catalog: String::new(),
+                schema: "m".into(),
+                table: "fct".into(),
+            },
+            strategy,
+            vec![],
+            sql.into(),
+            GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+            None,
+            None,
+        );
+        let warehouse = CaseTwinWarehouse::default();
+        prepare(&model, &ir, &warehouse, &warehouse.dialect)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let statements = warehouse.statements.lock().unwrap();
+        let alters: Vec<&String> = statements
+            .iter()
+            .filter(|s| s.starts_with("ALTER TABLE"))
+            .collect();
+        assert_eq!(alters.len(), 1, "{statements:?}");
+        assert!(alters[0].contains("ID"), "{alters:?}");
+        assert!(alters[0].contains("String"), "{alters:?}");
     }
 
     #[test]
