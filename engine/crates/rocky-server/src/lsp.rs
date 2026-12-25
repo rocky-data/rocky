@@ -14,7 +14,7 @@
 //! - **Semantic Tokens** — syntax highlighting for models, columns, functions
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1552,6 +1552,9 @@ impl RockyLsp {
             client.publish_diagnostics(uri, diags, None).await;
         }
         *store.write().await = Some(result);
+        published
+            .behind_failure
+            .store(after_failure, Ordering::SeqCst);
         published.stores.fetch_add(1, Ordering::SeqCst);
         // A failure recorded since the last store kept its files, and this
         // result may not have them: it is older than the failure, or it took
@@ -1653,14 +1656,46 @@ impl RockyLsp {
     /// Matched by path: a client can encode a URI another way than
     /// [`Url::from_file_path`] does, such as `%40` for `@`.
     async fn open_document(&self, file: &Path) -> Option<(Url, String)> {
-        let canonical = std::fs::canonicalize(file).ok();
         self.documents.read().await.iter().find_map(|(key, text)| {
             let uri = Url::parse(key).ok()?;
             let path = uri.to_file_path().ok()?;
-            let same = path == file
-                || (canonical.is_some() && std::fs::canonicalize(&path).ok() == canonical);
-            same.then(|| (uri, text.clone()))
+            same_file(&path, file).then(|| (uri, text.clone()))
         })
+    }
+
+    /// An open `.sql` or `.rocky` file whose unsaved text names `name`.
+    ///
+    /// The compiler reads saved files, so a mention typed since the last save
+    /// has no reference in `result`. An unsaved change that leaves the
+    /// compiled SQL as it is does not count.
+    async fn unsaved_mention(&self, result: &CompileResult, name: &str) -> Option<PathBuf> {
+        let open: Vec<(PathBuf, String)> = self
+            .documents
+            .read()
+            .await
+            .iter()
+            .filter(|(_, text)| {
+                text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word.eq_ignore_ascii_case(name))
+            })
+            .filter_map(|(key, text)| {
+                let path = Url::parse(key).ok()?.to_file_path().ok()?;
+                let is_model_file = path.extension().is_some_and(|e| e == "sql" || e == "rocky");
+                is_model_file.then(|| (path, text.clone()))
+            })
+            .collect();
+        for (path, text) in open {
+            let saved = tokio::fs::read_to_string(&path).await.ok();
+            let compiled = || {
+                result.project.models.iter().any(|m| {
+                    authored_sql_start(&text, &m.sql).is_some() && same_file(&m.file_path, &path)
+                })
+            };
+            if saved.as_ref() != Some(&text) && !compiled() {
+                return Some(path);
+            }
+        }
+        None
     }
 
     /// Where the reference `r` to `name` is in the file that holds it.
@@ -2685,6 +2720,15 @@ impl LanguageServer for RockyLsp {
             .and_then(|t| Self::word_at_position(t, pos.line, pos.character));
         let Some(word) = word else { return Ok(None) };
 
+        // The result does not hold the whole project: a reader it lacks would
+        // keep the old name, and a model it lacks would pass for a column.
+        if refused_a_model(result) || self.published_files.behind_failure() {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: the project does not compile, so some references are \
+                 not known. Fix the reported errors, then rename again"
+            )));
+        }
+
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
         // A column can share the model's name, so a model rename edits only the
@@ -2705,6 +2749,14 @@ impl LanguageServer for RockyLsp {
                 .flat_map(|(_, refs)| refs)
                 .collect()
         };
+
+        if is_model && let Some(file) = self.unsaved_mention(result, &word).await {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: {} has unsaved changes and names it. Save the file, \
+                 then rename again",
+                file.display()
+            )));
+        }
 
         // The compiler does not record every place that names a model.
         if let Some(file) = untracked_mention(result, &word) {
@@ -4160,6 +4212,11 @@ fn top_level_select(statement: &Statement) -> Option<&ast::Select> {
         SetExpr::Select(select) => Some(select),
         _ => None,
     }
+}
+
+/// Whether two paths name one file, also through a symbolic link.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// The byte offset in `document` where the compiled `sql` begins, when the
@@ -5877,6 +5934,10 @@ struct PublishedDiagnostics {
     stores: std::sync::atomic::AtomicU64,
     /// Held across a whole publication. Only publishers take it.
     state: Mutex<PublishedState>,
+    /// A compile newer than the stored result failed, so that result can be
+    /// older than the files. Written under `state`; an atomic because a
+    /// client handler must not wait for that lock.
+    behind_failure: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -5929,7 +5990,15 @@ impl PublishedDiagnostics {
         let mut last = self.state.lock().await;
         last.failed = last.failed.max(generation);
         last.failed_since_store = true;
+        if last.failed > last.generation {
+            self.behind_failure.store(true, Ordering::SeqCst);
+        }
         self.stores.load(Ordering::SeqCst) != stores_at_start
+    }
+
+    /// Whether a compile newer than the stored result failed.
+    fn behind_failure(&self) -> bool {
+        self.behind_failure.load(Ordering::SeqCst)
     }
 }
 
@@ -8538,6 +8607,16 @@ mod tests {
         }
     }
 
+    /// The compile the server runs: a model whose SQL does not parse is
+    /// refused alone, not the project.
+    fn compile_as_the_lsp_does(models_dir: &Path) -> CompileResult {
+        rocky_compiler::compile::compile_refusing_unparseable_models(&CompilerConfig {
+            models_dir: models_dir.to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
     /// Compile `files` as a models directory and serve the result.
     async fn serve_project(files: &[(&str, &str)]) -> (tempfile::TempDir, LspService<RockyLsp>) {
         use futures::StreamExt;
@@ -8546,11 +8625,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(tmp.path().join(name), text).unwrap();
         }
-        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
-            models_dir: tmp.path().to_path_buf(),
-            ..Default::default()
-        })
-        .unwrap();
+        let result = compile_as_the_lsp_does(tmp.path());
 
         let (service, mut socket) = LspService::new(test_lsp);
         tokio::spawn(async move { while socket.next().await.is_some() {} });
@@ -8671,6 +8746,120 @@ mod tests {
         let (edit, references) = rename_at(server, reader, "SELECT id FROM orders_v1\n").await;
         assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 2);
         assert_eq!(references.len(), 2, "{references:?}");
+    }
+
+    /// A refused model is not in the compile result, and neither is a model
+    /// that reads it. A rename would leave the old name in those files.
+    #[tokio::test]
+    async fn rename_is_refused_while_a_reader_is_refused() {
+        for (broken, mid) in [
+            // A valid reader of the refused model names the renamed one.
+            (
+                "SELECT id FROM (\n",
+                "SELECT b.id FROM broken AS b JOIN orders_v1 AS o ON b.id = o.id\n",
+            ),
+            // The refused model itself names it.
+            ("SELECT id FROM orders_v1 WHERE (\n", "SELECT 1 AS id\n"),
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.extend([
+                ("broken.sql", broken),
+                ("broken.toml", ""),
+                ("mid.sql", mid),
+                ("mid.toml", ""),
+            ]);
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let error = edit.expect_err(broken);
+            assert!(error.message.contains("does not compile"), "{error:?}");
+        }
+    }
+
+    /// The renamed model is refused, so its name is not a model's in the
+    /// compile result. The column of that name in `other.sql` is not edited.
+    #[tokio::test]
+    async fn rename_is_refused_while_the_renamed_model_is_refused() {
+        let (_tmp, edit, _) = rename_in_project(&[
+            VERSIONED_PROJECT[0],
+            ("orders_v1.sql", "SELECT id FROM (\n"),
+            ("orders_v1.toml", ""),
+            ("reader.sql", "SELECT id FROM orders_v1\n"),
+            ("reader.toml", ""),
+            ("other.sql", "SELECT orders_v1 FROM raw.t\n"),
+            ("other.toml", ""),
+        ])
+        .await;
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("does not compile"), "{error:?}");
+    }
+
+    /// A compile that fails as a whole, such as on a `.rocky` syntax error,
+    /// leaves the older result stored. It can lack a reference added since.
+    /// The next stored result allows the rename again.
+    #[tokio::test]
+    async fn rename_is_refused_after_a_failed_compile() {
+        let text = "SELECT id FROM orders_v1\n";
+        let (tmp, service) = serve_project(&VERSIONED_PROJECT).await;
+        let server = service.inner();
+        *server.models_dir.write().await = Some(tmp.path().display().to_string());
+        let reader = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+
+        let broken = tmp.path().join("broken.rocky");
+        std::fs::write(&broken, "from orders_v1\nselect {\n").unwrap();
+        server.recompile().await;
+        let (edit, _) = rename_at(server, reader.clone(), text).await;
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("does not compile"), "{error:?}");
+
+        std::fs::remove_file(&broken).unwrap();
+        server.recompile().await;
+        let (edit, _) = rename_at(server, reader, text).await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
+    /// A mention typed in another open file and not saved is in no compile
+    /// result, so the rename would miss it.
+    #[tokio::test]
+    async fn rename_is_refused_when_unsaved_text_names_the_model() {
+        let text = "SELECT id FROM orders_v1\n";
+        let saved = "SELECT id FROM raw.t\n";
+        for (file, unsaved, refused) in [
+            ("other.sql", text, true),
+            ("other.sql", "SELECT id FROM ORDERS_V1\n", true),
+            // A file that is not on disk yet.
+            ("new.sql", text, true),
+            ("new.rocky", "from orders_v1\nselect { id }\n", true),
+            ("other.sql", saved, false),
+            (
+                "other.sql",
+                "SELECT id, 1 AS orders_v10 FROM raw.t\n",
+                false,
+            ),
+            // Not a model's text.
+            ("notes.md", text, false),
+            // The compiled SQL is the same, so its references hold.
+            ("reader.sql", "SELECT id FROM orders_v1\n\n", false),
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", saved));
+            files.push(("other.toml", ""));
+            let (tmp, service) = serve_project(&files).await;
+            let server = service.inner();
+            let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+            server
+                .documents
+                .write()
+                .await
+                .insert(uri(file).to_string(), unsaved.to_string());
+            let reader_text = if file == "reader.sql" { unsaved } else { text };
+            let (edit, _) = rename_at(server, uri("reader.sql"), reader_text).await;
+            if refused {
+                let error = edit.expect_err(unsaved);
+                assert!(error.message.contains("unsaved"), "{file}: {error:?}");
+                assert!(error.message.contains(file), "{file}: {error:?}");
+            } else {
+                assert_eq!(edit.expect(file).unwrap().changes.unwrap().len(), 1);
+            }
+        }
     }
 
     /// The compiler records no reference for these, so editing the rest would

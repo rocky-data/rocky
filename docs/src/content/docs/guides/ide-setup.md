@@ -91,7 +91,7 @@ Open a Rocky project (a directory containing `rocky.toml` or `models/`), then op
 | Autocompletion | **Ctrl+Space** | Column names (SELECT, WHERE, GROUP BY), model names (FROM, `depends_on`), SQL function parameter hints, SQL and DSL keywords. |
 | Go to Definition | **Cmd+Click** or **F12** | On a model name, opens the model. On a column, traces lineage to the upstream model where it originates. |
 | Find All References | **Shift+F12** on a model name | Models that depend on it and SQL files that reference it. |
-| Rename Symbol | **F2** on a model name | Renames each SQL reference to the model. It does not change the model's file name, its TOML `name` or any `depends_on`: update those yourself. The rename is refused when it cannot edit every reference. |
+| Rename Symbol | **F2** on a model name | Renames each SQL reference to the model. It does not change the model's file name, its TOML `name` or any `depends_on`: update those yourself. The rename is refused when it cannot edit every reference, and while a model does not compile. |
 | Diagnostics | Automatic, after a 300ms pause | Type errors, unresolved references and warnings, grouped by file in the Problems panel. |
 | Document Symbols | **View** > **Outline** | Model name, intent, columns with types, CTEs. |
 | Signature Help | Type a function name and `(` | Parameter hints such as `SUBSTRING(string, start, length)`. |
