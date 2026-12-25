@@ -2687,20 +2687,31 @@ impl LanguageServer for RockyLsp {
 
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
-        // The references to a model and to a column of that name.
-        let model_refs = ref_map.model_refs.get(&word).into_iter().flatten();
-        let column_refs = ref_map
-            .column_refs
-            .iter()
-            .filter(|((_, col_name), _)| col_name == &word)
-            .flat_map(|(_, refs)| refs);
-        let refs: Vec<&RefLocation> = model_refs.chain(column_refs).collect();
+        // A column can share the model's name, so a model rename edits only the
+        // references to the model.
+        let is_model = result.project.models.iter().any(|m| m.config.name == word);
+        let refs: Vec<&RefLocation> = if is_model {
+            ref_map
+                .model_refs
+                .get(&word)
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            ref_map
+                .column_refs
+                .iter()
+                .filter(|((_, col_name), _)| col_name == &word)
+                .flat_map(|(_, refs)| refs)
+                .collect()
+        };
 
         // The compiler does not record every place that names a model.
-        if let Some(file) = untracked_mention(result, &word, &refs) {
+        if let Some(file) = untracked_mention(result, &word) {
             return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
                 "cannot rename `{word}`: {} names it in a place the rename cannot edit (a \
-                 quoted name, a subquery, a `UNION` branch, a CTE or a table qualifier)",
+                 quoted name, a subquery, a `UNION` branch, a CTE, a table qualifier, or a \
+                 column or alias with the model's name)",
                 file.display()
             )));
         }
@@ -2720,6 +2731,19 @@ impl LanguageServer for RockyLsp {
                 range: location.range,
                 new_text: new_name.clone(),
             });
+        }
+
+        // The cursor can be on a column with the model's name.
+        let on_reference = changes.get(uri).is_some_and(|edits| {
+            edits
+                .iter()
+                .any(|e| e.range.start <= pos && pos <= e.range.end)
+        });
+        if is_model && !on_reference {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}` from here: it is the name of a model, and the cursor is \
+                 not on a SQL reference to that model"
+            )));
         }
 
         if changes.is_empty() {
@@ -4181,21 +4205,28 @@ fn ref_range(document: &str, sql: &str, r: &RefLocation, name: &str) -> Option<R
     ))
 }
 
-/// The first authored model whose SQL names the model `name` in a place that
-/// `refs` does not hold. `None` when `name` is not a model.
+/// The first authored model whose SQL can name the model `name` in a place
+/// with no recorded reference to it. `None` when `name` is not a model.
 ///
 /// Read from the tokens, so no SQL shape is left out. A name after `AS` is an
-/// alias, and one qualified by another schema is another table.
-fn untracked_mention<'a>(
-    result: &'a CompileResult,
-    name: &str,
-    refs: &[&RefLocation],
-) -> Option<&'a Path> {
+/// alias, and one qualified by another schema is another table. A recorded
+/// column of that name is a column where the SQL does not read the model.
+/// Where it does, the name can be the whole row of the model.
+fn untracked_mention<'a>(result: &'a CompileResult, name: &str) -> Option<&'a Path> {
     let models = &result.project.models;
     let target = models.iter().find(|m| m.config.name == name)?;
     let schema = &target.config.target.schema;
-    let known: HashSet<(&Path, usize, usize)> = refs
+    let ref_map = &result.type_check.reference_map;
+    let model_refs = || ref_map.model_refs.get(name).into_iter().flatten();
+    let readers: HashSet<&Path> = model_refs().map(|r| r.file.as_path()).collect();
+    let columns = ref_map
+        .column_refs
         .iter()
+        .filter(|((_, column), _)| column.eq_ignore_ascii_case(name))
+        .flat_map(|(_, refs)| refs)
+        .filter(|r| !readers.contains(r.file.as_path()));
+    let known: HashSet<(&Path, usize, usize)> = model_refs()
+        .chain(columns)
         .map(|r| (r.file.as_path(), r.line, r.col))
         .collect();
 
@@ -4224,21 +4255,33 @@ fn untracked_mention<'a>(
             let Token::Word(word) = &token.token else {
                 continue;
             };
-            if !word.value.eq_ignore_ascii_case(name) {
+            // BigQuery can quote a dotted name as one word: `schema.table`.
+            let (inner_qualifier, last) = match word.value.rsplit_once('.') {
+                Some((qualifier, last)) => (Some(qualifier), last),
+                None => (None, word.value.as_str()),
+            };
+            if !last.eq_ignore_ascii_case(name) {
                 continue;
             }
-            match i.checked_sub(1).map(|p| &tokens[p].token) {
-                Some(Token::Word(before)) if before.keyword == Keyword::AS => continue,
-                Some(Token::Period) => {
-                    let qualifier = i.checked_sub(2).map(|p| &tokens[p].token);
-                    if !matches!(
-                        qualifier,
-                        Some(Token::Word(q)) if q.value.eq_ignore_ascii_case(schema)
-                    ) {
-                        continue;
-                    }
+            let before = i.checked_sub(1).map(|p| &tokens[p].token);
+            if matches!(before, Some(Token::Word(w)) if w.keyword == Keyword::AS) {
+                continue;
+            }
+            let qualifier = match (inner_qualifier, before) {
+                (Some(qualifier), _) => Some(qualifier),
+                (None, Some(Token::Period)) => {
+                    Some(match i.checked_sub(2).map(|p| &tokens[p].token) {
+                        Some(Token::Word(q)) => q.value.as_str(),
+                        _ => "",
+                    })
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(qualifier) = qualifier {
+                let last = qualifier.rsplit('.').next().unwrap_or(qualifier);
+                if !last.eq_ignore_ascii_case(schema) {
+                    continue;
+                }
             }
             let start = token.span.start;
             if !known.contains(&(file, start.line as usize, start.column as usize)) {
@@ -8640,6 +8683,11 @@ mod tests {
             "SELECT id FROM (SELECT id FROM orders_v1) t\n",
             "SELECT orders_v1.id FROM orders_v1\n",
             "SELECT id FROM main.orders_v1\n",
+            "SELECT id FROM \"main.orders_v1\"\n",
+            "SELECT id FROM \"warehouse.main\".orders_v1\n",
+            // The whole row of the model in some dialects.
+            "SELECT orders_v1 FROM orders_v1\n",
+            "SELECT id AS orders_v1 FROM orders_v1 ORDER BY orders_v1\n",
         ] {
             let mut files = VERSIONED_PROJECT.to_vec();
             files.push(("other.sql", sql));
@@ -8661,6 +8709,76 @@ mod tests {
         files.push(("other.toml", ""));
         let (_tmp, edit, _) = rename_in_project(&files).await;
         assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
+    /// A column with the model's name is not a reference to the model.
+    #[tokio::test]
+    async fn rename_of_a_model_leaves_a_column_of_that_name_alone() {
+        for sql in [
+            "SELECT orders_v1 FROM raw.t\n",
+            "SELECT Orders_V1 FROM raw.t\n",
+            "SELECT t.orders_v1 FROM raw.t AS t\n",
+            "SELECT t.orders_v1 FROM orders_v1 AS t\n",
+            "SELECT 1 AS orders_v1, id FROM raw.t ORDER BY orders_v1\n",
+            "SELECT id FROM \"raw.orders_v1\"\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let changes = edit.expect(sql).unwrap().changes.unwrap();
+            let mut edited: Vec<(String, Position)> = changes
+                .iter()
+                .flat_map(|(uri, edits)| edits.iter().map(move |e| (uri, e)))
+                .map(|(uri, e)| {
+                    let name = uri.path_segments().unwrap().next_back().unwrap();
+                    (name.to_string(), e.range.start)
+                })
+                .collect();
+            edited.sort();
+            let mut expected = vec![("reader.sql".to_string(), Position::new(0, 15))];
+            if let Some(at) = sql.find("FROM orders_v1") {
+                expected.insert(
+                    0,
+                    ("other.sql".to_string(), Position::new(0, at as u32 + 5)),
+                );
+            }
+            assert_eq!(edited, expected, "{sql}");
+        }
+    }
+
+    /// The cursor is on a column, so the model of that name is not renamed.
+    #[tokio::test]
+    async fn rename_is_refused_on_a_column_with_a_models_name() {
+        for sql in [
+            "SELECT orders_v1 FROM raw.t\n",
+            "SELECT 1 AS orders_v1, id FROM raw.t\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (tmp, service) = serve_project(&files).await;
+            let uri = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+            let (edit, _) = rename_at(service.inner(), uri, sql).await;
+            let error = edit.expect_err(sql);
+            assert!(error.message.contains("the cursor is not on"), "{error:?}");
+        }
+    }
+
+    /// A column whose name is not a model's is renamed as before.
+    #[tokio::test]
+    async fn rename_of_a_column_edits_its_recorded_uses() {
+        let sql = "SELECT orders_v1 FROM raw.t WHERE orders_v1 > 1\n";
+        let (tmp, service) = serve_project(&[
+            ("_defaults.toml", VERSIONED_PROJECT[0].1),
+            ("other.sql", sql),
+            ("other.toml", ""),
+        ])
+        .await;
+        let uri = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+        let (edit, _) = rename_at(service.inner(), uri.clone(), sql).await;
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        assert_eq!(changes[&uri].len(), 2);
     }
 
     const VERSIONED_PROJECT: [(&str, &str); 6] = [
