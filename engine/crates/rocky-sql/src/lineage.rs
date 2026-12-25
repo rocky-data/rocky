@@ -1152,6 +1152,12 @@ struct CteBody {
     /// from several columns (`a.x * b.y`) has several; one with none known has
     /// an empty list.
     columns: Vec<(String, Vec<ColumnOrigin>)>,
+    /// How many of the first [`Self::columns`] the body's own items name. The
+    /// rest come through its star.
+    own_items: usize,
+    /// Body names a column list may have replaced where the positions are not
+    /// known. A read of one traces to no source and is a lineage gap (#3197).
+    replaced_names: Vec<String>,
     /// Physical tables an unresolved `SELECT *` in the body reads. Empty when
     /// the body has no star, or when its star cannot be represented
     /// ([`StarModifiers::unmodelled`]).
@@ -1249,7 +1255,9 @@ impl CteBody {
     /// that knows that table's columns (#3197). Where the positions are not
     /// known, the listed names are added and no name of [`Self::narrowed`] is
     /// dropped. A listed name the body already has keeps no origin, as the
-    /// list may have put another column under it.
+    /// list may have put another column under it. A list of `n` names may
+    /// also have replaced any of the first `n` items, and the first `n`
+    /// columns a star passes on, so those keep no origin either.
     ///
     /// A body with no known column gets the listed names, which the query
     /// returns whatever it reads (#3208). The names may be only a part of the
@@ -1294,6 +1302,16 @@ impl CteBody {
             ..kept.clone()
         };
         let add = !kept.columns.is_empty() || kept.star_sources.is_empty();
+        let own_items = body.own_items.min(body.columns.len());
+        let (own, passed) = body.columns.split_at_mut(own_items);
+        for (column, origins) in own
+            .iter_mut()
+            .take(listed.len())
+            .chain(passed.iter_mut().take(listed.len()))
+        {
+            origins.clear();
+            body.replaced_names.push(column.clone());
+        }
         for name in &listed {
             let mut present = false;
             for (column, origins) in &mut body.columns {
@@ -1383,6 +1401,7 @@ impl CteBody {
                     .push((col.target_column.clone(), origin.into_iter().collect()));
             }
         }
+        body.own_items = body.columns.len();
         let own = &result.star_modifiers;
         if result.has_star && reads_unsure_relation(result) {
             body.star_modifiers.unmodelled = true;
@@ -1415,6 +1434,10 @@ impl CteBody {
                 body.star_reads_with_name |= t.star_reads_with_name;
                 match t.binding {
                     TableBinding::Cte => {
+                        if let Some(read) = &t.body {
+                            body.replaced_names
+                                .extend(read.replaced_names.iter().cloned());
+                        }
                         // One entry per origin of a column: the ones after
                         // the first have `extra_source` set.
                         for column in t.cte_columns.chunk_by(|_, next| next.extra_source) {
@@ -1503,10 +1526,12 @@ impl CteBody {
             .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
-    /// Whether a column list over the body's star gave the name `column`.
+    /// Whether a column list gave the name `column` over the body's star, or
+    /// may have replaced it.
     fn lists(&self, column: &str) -> bool {
         self.star_list
             .iter()
+            .chain(&self.replaced_names)
             .any(|listed| listed.eq_ignore_ascii_case(column))
     }
 

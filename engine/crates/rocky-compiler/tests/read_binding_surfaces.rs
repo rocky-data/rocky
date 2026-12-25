@@ -1395,6 +1395,32 @@ fn a_listed_name_that_repeats_a_body_name_keeps_no_old_source() {
     }
 }
 
+/// A list may have replaced a body name it does not repeat: `id` is the star's
+/// column here, not `upper(s)`, so the read traces nothing (#3197).
+#[test]
+fn a_body_name_that_a_list_may_replace_keeps_no_old_source() {
+    for reader in [
+        "WITH i(x) AS (SELECT upper(s) AS id, * FROM up) SELECT id FROM i",
+        "WITH b AS (SELECT upper(s) AS id, * FROM up), i(x) AS (SELECT * FROM b) \
+         SELECT id FROM i",
+        "WITH i(x) AS (SELECT upper(s) AS id, * FROM up), c AS (SELECT * FROM i) \
+         SELECT id FROM c",
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, [], "{reader}");
+        assert!(!gaps.is_empty(), "{reader}");
+    }
+}
+
+/// An item past the length of the list keeps its source (#3197).
+#[test]
+fn a_body_item_past_the_column_list_keeps_its_source() {
+    let reader = "WITH i(x) AS (SELECT id, upper(s) AS u, * FROM up) SELECT u FROM i";
+    let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+    assert_eq!(edges, [("u".to_string(), "s".to_string())]);
+    assert_eq!(gaps, []);
+}
+
 /// A list longer than a known output renames what there is. The extra names
 /// are no columns, and the replaced names are not listed (#3197).
 #[test]
