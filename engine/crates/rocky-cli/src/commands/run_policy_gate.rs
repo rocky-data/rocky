@@ -33,15 +33,15 @@ use anyhow::{Result, bail};
 use rocky_core::config::{
     PolicyCapability, PolicyEffect, PolicyPrincipal, PrincipalRef, RockyConfig,
 };
-use rocky_core::policy::scope_matches_every_model;
+use rocky_core::policy::{any_scope_reads_model_attributes, scope_matches_every_model};
 use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
     EmptyTouched, GateSubjects, PolicyGate, RunKeys, evaluate_apply_policy_durable_over,
     evaluate_apply_policy_with_store, is_replication_only, marker_freezes_before_gate,
-    modelless_pipeline_writes, pipeline_is_replication, resolve_config_models_glob,
-    resolve_confined_config_models_dir, run_model_selection,
+    model_attributes, modelless_pipeline_writes, pipeline_is_replication,
+    resolve_config_models_glob, resolve_confined_config_models_dir, run_model_selection,
 };
 use crate::output::RunPlan;
 
@@ -602,6 +602,21 @@ pub(crate) async fn gate_dag<'a>(
         )
         .await?;
     }
+    // A replication sub-run also reads the whole models directory, for targets
+    // the `models` glob does not select (#3237), and earlier nodes have written
+    // by then. A broken file must therefore refuse here.
+    let replication = nodes.iter().find_map(|(kind, label, pipeline)| {
+        (*kind == rocky_core::unified_dag::NodeKind::Load
+            && pipeline_is_replication(cfg, *pipeline))
+        .then_some(*label)
+    });
+    if let (Some(label), Some(_)) = (
+        replication,
+        resolve_config_models_glob(config_path, Some(cfg)),
+    ) {
+        refuse_unreadable_models(gate, cfg, config_path, state_path, dag_id, label, &external)
+            .await?;
+    }
     // The names left are tables. One named like a model of the config's models
     // directory takes that model's attributes, also when no pipeline here runs
     // that model, so the whole directory is read, not only the glob's files.
@@ -610,12 +625,8 @@ pub(crate) async fn gate_dag<'a>(
         // same directory, and earlier nodes have written by then. A broken
         // file must therefore refuse here. A transformation pipeline's glob
         // narrows what that gate reads, and its group above compiled it.
-        let replicates = nodes.iter().any(|(kind, _, pipeline)| {
-            *kind == rocky_core::unified_dag::NodeKind::Load
-                && pipeline_is_replication(cfg, *pipeline)
-        });
         let must_compile =
-            replicates && resolve_config_models_glob(config_path, Some(cfg)).is_none();
+            replication.is_some() && resolve_config_models_glob(config_path, Some(cfg)).is_none();
         gate_subjects(
             gate,
             cfg,
@@ -636,6 +647,50 @@ pub(crate) async fn gate_dag<'a>(
             &dialects,
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Refuse a `--dag` run whose replication gate could not judge its targets:
+/// a rule or freeze reads model attributes and the config's models directory
+/// does not compile.
+async fn refuse_unreadable_models(
+    gate: &DirectRunGate,
+    cfg: &RockyConfig,
+    config_path: &Path,
+    state_path: &Path,
+    dag_id: &str,
+    label: &str,
+    external: &BTreeSet<String>,
+) -> Result<()> {
+    let Some(policy) = cfg.policy.as_ref() else {
+        return Ok(());
+    };
+    let dialects = super::compile::target_dialects(Some(cfg), config_path);
+    let models_dir = resolve_confined_config_models_dir(config_path, Some(cfg))?;
+    let Err(reason) = model_attributes(&models_dir, None, &dialects, external) else {
+        return Ok(());
+    };
+    let touched = run_subjects([label.to_string()]);
+    let marker_freezes = marker_freezes_before_gate(cfg, &touched).await?;
+    // An unreadable ledger is read as no freeze here: the replication gate
+    // itself denies an agent on one.
+    let decisions = StateStore::open_read_only(state_path)
+        .ok()
+        .and_then(|store| store.list_policy_decisions().ok())
+        .unwrap_or_default();
+    if any_scope_reads_model_attributes(
+        policy,
+        gate.principal,
+        PolicyCapability::Run,
+        &decisions,
+        &marker_freezes,
+    ) {
+        bail!(
+            "policy DENIES agent `rocky run` ({}): a rule or freeze is scoped by model \
+             attributes, and {reason}",
+            ledger_id(dag_id)
+        );
     }
     Ok(())
 }
@@ -1503,6 +1558,88 @@ mod loaded_files_tests {
             ),
         );
         root.join("rocky.toml")
+    }
+
+    /// Narrow the transformation pipeline's glob to `marts/`, and add `extra`
+    /// files and a `run` deny on layer gold (#3237).
+    #[cfg(feature = "duckdb")]
+    async fn narrowed_replication_project(
+        root: &Path,
+        gold_rule: bool,
+        extra: &[(&str, &str)],
+    ) -> PathBuf {
+        let config = replication_project(root, true).await;
+        std::fs::create_dir_all(root.join("models/marts")).unwrap();
+        for file in ["orders.sql", "orders.toml"] {
+            std::fs::rename(
+                root.join("models").join(file),
+                root.join("models/marts").join(file),
+            )
+            .unwrap();
+        }
+        for (rel, body) in extra {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let mut text = std::fs::read_to_string(&config).unwrap().replace(
+            "type = \"transformation\"\n",
+            "type = \"transformation\"\nmodels = \"models/mart*/**\"\n",
+        );
+        if gold_rule {
+            text.push_str(
+                "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                 scope = { layer = \"gold\" }\neffect = \"deny\"\n",
+            );
+        }
+        std::fs::write(&config, text).unwrap();
+        config
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_replication_gate_reads_a_model_the_glob_does_not_select() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = narrowed_replication_project(
+            dir.path(),
+            true,
+            &[
+                ("models/raw/t00.sql", "SELECT 1 AS id\n"),
+                (
+                    "models/raw/t00.toml",
+                    "[strategy]\ntype = \"full_refresh\"\n\n[target]\ncatalog = \"warehouse\"\n\
+                     schema = \"raw\"\ntable = \"t00\"\n\n[tags]\nlayer = \"gold\"\n",
+                ),
+            ],
+        )
+        .await;
+        run_dag_as_agent(&config).await.expect_err("must refuse");
+        let written = tables_written(dir.path()).await;
+        assert!(!written.contains(&"t00".to_string()), "{written:?}");
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_broken_file_outside_the_glob_refuses_before_any_write() {
+        let broken = [
+            ("models/raw/wip.sql", "SELECT 1\n"),
+            ("models/raw/wip.toml", "not toml ["),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let config = narrowed_replication_project(dir.path(), true, &broken).await;
+        let err = run_dag_as_agent(&config).await.expect_err("must refuse");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("model attributes"), "{msg}");
+        assert_eq!(tables_written(dir.path()).await, Vec::<String>::new());
+
+        // With no rule that reads attributes, the run goes ahead.
+        let dir = tempfile::tempdir().unwrap();
+        let config = narrowed_replication_project(dir.path(), false, &broken).await;
+        run_dag_as_agent(&config).await.expect("run --dag");
+        assert_eq!(
+            tables_written(dir.path()).await,
+            ["countries", "orders", "t00"]
+        );
     }
 
     #[cfg(feature = "duckdb")]

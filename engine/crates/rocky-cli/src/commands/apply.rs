@@ -1994,7 +1994,7 @@ thread_local! {
 /// distinct column-classification set, `layer` is the `layer` tag, and
 /// `contracted` is whether the compile read a contract for the model (a
 /// sibling `.contract.toml` or a file in the project `contracts/` directory).
-fn model_attributes(
+pub(crate) fn model_attributes(
     models_dir: &Path,
     models_glob: Option<&str>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
@@ -3970,7 +3970,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
     // Finding 1: takes the SAME `[policy]` snapshot `run` already holds (its L1212
     // `rocky_cfg`), not a reload — the in-run replication gate must evaluate the
     // config `run` executed against, not one a mid-run `rocky.toml` swap points at.
-    let (policy, attrs_map) = match resolve_policy_and_attrs(
+    let (policy, mut attrs_map) = match resolve_policy_and_attrs(
         policy,
         touched,
         empty_touched,
@@ -3988,6 +3988,78 @@ pub(crate) fn evaluate_apply_policy_with_store(
     let prior = ledger.list_policy_decisions();
     let snapshot_unreadable = prior.is_err();
     let prior_decisions = prior.unwrap_or_default();
+
+    // A replication target can be named like a model the `models` glob does
+    // not select (#3237).
+    if let (GateSubjects::ReplicationTargets(external), Some(_)) = (subjects, models_glob) {
+        let unselected: BTreeMap<String, PolicyCapability> = touched
+            .iter()
+            .filter(|(name, _)| !attrs_map.contains_key(*name))
+            .map(|(name, capability)| (name.clone(), *capability))
+            .collect();
+        if !unselected.is_empty() {
+            match model_attributes(models_dir, None, target_dialects, external) {
+                Ok(mut all) => {
+                    // Judge each name both ways and keep the stricter verdict,
+                    // so a model's attributes only add to the gate.
+                    for (name, capability) in &unselected {
+                        let Some(found) = all.remove(name) else {
+                            continue;
+                        };
+                        let one = BTreeMap::from([(name.clone(), *capability)]);
+                        let rank = |attrs: &BTreeMap<String, ModelAttributes>| {
+                            gate_rank(&evaluate_apply_policy_core(
+                                &policy,
+                                plan_id,
+                                principal,
+                                actor,
+                                &one,
+                                attrs,
+                                subjects,
+                                &prior_decisions,
+                                marker_freezes,
+                                snapshot_unreadable,
+                                |_| {},
+                            ))
+                        };
+                        let with_model = BTreeMap::from([(name.clone(), found)]);
+                        if rank(&with_model) >= rank(&BTreeMap::new()) {
+                            attrs_map.extend(with_model);
+                        }
+                    }
+                }
+                // Fail closed only where an attribute could decide.
+                Err(reason) => {
+                    let undecidable = unselected.iter().find(|(name, capability)| {
+                        policy::needs_model_attributes(
+                            &policy,
+                            principal,
+                            **capability,
+                            name,
+                            &prior_decisions,
+                            marker_freezes,
+                        )
+                    });
+                    if let Some((name, _)) = undecidable {
+                        return PolicyGate::Deny {
+                            model: name.clone(),
+                            rule_id: None,
+                            reason: format!(
+                                "fail-closed: a rule or freeze is scoped by model attributes, \
+                                 and {reason}"
+                            ),
+                        };
+                    }
+                    warn!(
+                        target: "rocky::policy",
+                        %reason,
+                        "no rule or freeze reads model attributes, so the targets the models \
+                         glob does not select are gated by name only"
+                    );
+                }
+            }
+        }
+    }
 
     let write_failed = std::cell::Cell::new(false);
     let gate = evaluate_apply_policy_core(
@@ -5267,7 +5339,7 @@ impl GovernedRunContext<'_> {
         // forced run id, and the outer frame consumes this set through
         // `run_verify_after`. Absent/failed checks therefore halt fail-closed
         // after the mutation, matching the transformation contract.
-        let required = required_verify_after(
+        let mut required = required_verify_after(
             cfg.policy.as_ref(),
             self.principal,
             &touched,
@@ -5276,6 +5348,16 @@ impl GovernedRunContext<'_> {
             target_dialects,
             &Default::default(),
         );
+        if let (Some(policy), Some(glob)) = (cfg.policy.as_ref(), models_glob.as_deref()) {
+            required.extend(unselected_verify_after(
+                policy,
+                self.principal,
+                &touched,
+                &models_dir,
+                glob,
+                target_dialects,
+            ));
+        }
         self.replication_verify_after
             .lock()
             .map_err(|_| {
@@ -5865,6 +5947,32 @@ fn required_verify_after(
         // verifying only the default-attribute matches.
         Err(_) => touched.keys().cloned().collect(),
     }
+}
+
+/// The checks a replication target owes for being named like a model `glob`
+/// does not select (#3237), on top of those its name alone owes. Empty when
+/// the whole directory does not compile: the gate has then refused every
+/// target whose checks an attribute could decide.
+fn unselected_verify_after(
+    policy: &rocky_core::config::PolicyConfig,
+    principal: PolicyPrincipal,
+    touched: &BTreeMap<String, PolicyCapability>,
+    models_dir: &Path,
+    glob: &str,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+) -> BTreeSet<String> {
+    let none = BTreeSet::new();
+    let Ok(all) = model_attributes(models_dir, None, target_dialects, &none) else {
+        return BTreeSet::new();
+    };
+    let selected =
+        model_attributes(models_dir, Some(glob), target_dialects, &none).unwrap_or_default();
+    let unselected: BTreeMap<String, PolicyCapability> = touched
+        .iter()
+        .filter(|(name, _)| all.contains_key(*name) && !selected.contains_key(*name))
+        .map(|(name, capability)| (name.clone(), *capability))
+        .collect();
+    verify_after_over(policy, principal, &unselected, &all)
 }
 
 /// The checks [`required_verify_after`] collects, over known attributes.
@@ -12604,6 +12712,120 @@ effect = "allow"
             "the re-open path spuriously denies under a held handle (the reentrancy bug the \
              held-handle variant avoids), got {reopen_gate:?}"
         );
+        Ok(())
+    }
+
+    /// A project whose `models` glob selects `marts/` only, with `orders`
+    /// (layer gold) in `models/raw/`, outside it (#3237).
+    fn unselected_model_project(root: &Path, rules: &str) -> anyhow::Result<std::path::PathBuf> {
+        let model = |dir: &str, name: &str, tags: &str| -> anyhow::Result<()> {
+            let dir = root.join("models").join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(format!("{name}.sql")), "SELECT 1 AS id\n")?;
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n{tags}"
+                ),
+            )?;
+            Ok(())
+        };
+        model("marts", "report", "")?;
+        model("raw", "orders", "[tags]\nlayer = \"gold\"\n")?;
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[adapter]\ntype = \"duckdb\"\n\n\
+                 [pipeline.silver]\ntype = \"transformation\"\nmodels = \"models/mart*/**\"\n\
+                 [pipeline.silver.target]\nadapter = \"default\"\n\n\
+                 [policy]\nversion = 1\n{rules}"
+            ),
+        )?;
+        Ok(config)
+    }
+
+    #[test]
+    fn replication_gate_reads_models_the_glob_does_not_select() -> anyhow::Result<()> {
+        let rule = |scope: &str, effect: &str, extra: &str| {
+            format!(
+                "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+                 scope = {scope}\neffect = \"{effect}\"\n{extra}"
+            )
+        };
+        let gold = "{ layer = \"gold\" }";
+        let allow_all = rule("{ any = true }", "allow", "");
+        // (rules, broken file outside the glob, allowed, verify_after)
+        let cases: [(String, bool, bool, &[&str]); 6] = [
+            // The unselected model's layer matches the deny.
+            (
+                allow_all.clone() + &rule(gold, "deny", ""),
+                false,
+                false,
+                &[],
+            ),
+            // Its attributes never loosen the verdict by name alone.
+            (
+                "default_agent_effect = \"deny\"\n".to_string() + &rule(gold, "allow", ""),
+                false,
+                false,
+                &[],
+            ),
+            // The checks of both views are owed.
+            (
+                rule(
+                    "{ any = true }",
+                    "allow",
+                    "verify_after = [\"row_count\"]\n",
+                ) + &rule(gold, "allow", "verify_after = [\"freshness\"]\n"),
+                false,
+                true,
+                &["freshness", "row_count"],
+            ),
+            // A broken file refuses when a rule reads attributes.
+            (
+                allow_all.clone() + &rule(gold, "deny", ""),
+                true,
+                false,
+                &[],
+            ),
+            // And not otherwise.
+            (allow_all.clone(), true, true, &[]),
+            (allow_all.clone(), false, true, &[]),
+        ];
+        for (index, (rules, broken, allowed, checks)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir()?;
+            let config = unselected_model_project(dir.path(), &rules)?;
+            if broken {
+                std::fs::write(dir.path().join("models/raw/wip.sql"), "SELECT 1\n")?;
+                std::fs::write(dir.path().join("models/raw/wip.toml"), "not toml [")?;
+            }
+            let loaded_cfg = rocky_core::config::load_rocky_config(&config)?;
+            let ledger = StateStore::open(&dir.path().join("state.redb"))?;
+            let ctx = super::GovernedRunContext {
+                reviewed_first_run_fills: Default::default(),
+                principal: PolicyPrincipal::Agent,
+                actor: rocky_core::config::PrincipalRef::unnamed(),
+                plan_id: "plan_x",
+                root: dir.path(),
+                config_path: &config,
+                expected_ir_fingerprint: None,
+                expected_config_identity: None,
+                require_fingerprint: false,
+                described_source_schemas: Default::default(),
+                reviewed_source_schemas: None,
+                expects_models: true,
+                replication_verify_after: Mutex::new(BTreeSet::new()),
+            };
+            let targets = BTreeSet::from(["orders".to_string()]);
+            let verdict =
+                ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut Vec::new());
+            assert_eq!(verdict.is_ok(), allowed, "case {index}: {verdict:?}");
+            if allowed {
+                assert_eq!(ctx.replication_verify_after()?, checks, "case {index}");
+            }
+        }
         Ok(())
     }
 
