@@ -242,6 +242,11 @@ impl<V> WithNames<V> {
         self.entries.push((name, value));
     }
 
+    /// The rules names are compared by.
+    pub(crate) fn rules(&self) -> NameRules {
+        self.rules
+    }
+
     /// How many names are in scope.
     pub fn len(&self) -> usize {
         self.entries.len()
