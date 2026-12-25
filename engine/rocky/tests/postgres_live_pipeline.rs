@@ -274,3 +274,79 @@ async fn transformation_pipeline_runs_every_materialization() {
         .await
         .unwrap();
 }
+
+/// `estimate` explains a `merge` whose columns are stored in mixed case
+/// (#3227). Rendered in lower case, `EXPLAIN` fails on the unknown column.
+#[tokio::test]
+async fn estimate_explains_a_merge_with_mixed_case_columns() {
+    let Some(l) = live() else {
+        return;
+    };
+    let a = adapter(&l);
+    a.execute_statement(
+        "DROP SCHEMA IF EXISTS rocky_e2e_estimate CASCADE; \
+         CREATE SCHEMA rocky_e2e_estimate; \
+         CREATE TABLE rocky_e2e_estimate.raw (\"Id\" BIGINT, \"Name\" VARCHAR); \
+         INSERT INTO rocky_e2e_estimate.raw VALUES (1,'ann')",
+    )
+    .await
+    .expect("seed");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let models = project.join("models");
+    fs::create_dir(&models).unwrap();
+    fs::write(
+        project.join("rocky.toml"),
+        format!(
+            "[adapter]\ntype = \"postgres\"\nhost = \"{}\"\ndatabase = \"{}\"\nusername = \"{}\"\n\
+             password = \"${{ROCKY_E2E_PG_PASSWORD}}\"\n\n\
+             [pipeline.pg]\ntype = \"transformation\"\nmodels = \"models/**\"\n\n\
+             [pipeline.pg.target.governance]\nauto_create_schemas = true\n",
+            l.host, l.db, l.user
+        ),
+    )
+    .unwrap();
+    fs::write(
+        models.join("_defaults.toml"),
+        format!(
+            "[target]\ncatalog = \"{}\"\nschema = \"rocky_e2e_estimate\"\n",
+            l.db
+        ),
+    )
+    .unwrap();
+    let sql = "SELECT \"Id\", \"Name\" FROM rocky_e2e_estimate.raw";
+    model(
+        &models,
+        "all_columns",
+        sql,
+        "[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\n",
+    );
+    model(
+        &models,
+        "named_columns",
+        sql,
+        "[strategy]\ntype = \"merge\"\nunique_key = [\"id\"]\nupdate_columns = [\"name\"]\n",
+    );
+
+    let (ok, out) = rocky(project, &l, &["run", "--output", "json"]);
+    assert!(ok, "run failed:\n{out}");
+
+    let (ok, out) = rocky(project, &l, &["estimate", "--output", "json"]);
+    assert!(ok, "estimate failed:\n{out}");
+    let json: serde_json::Value =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let failed = json["explain_failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(failed.is_empty(), "{out}");
+    let mut estimated: Vec<&str> = json["estimates"]
+        .as_array()
+        .expect("estimates")
+        .iter()
+        .filter_map(|e| e["model_name"].as_str())
+        .collect();
+    estimated.sort_unstable();
+    assert_eq!(estimated, ["all_columns", "named_columns"], "{out}");
+}
