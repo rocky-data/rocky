@@ -9,7 +9,6 @@
 //! (Snowflake, BigQuery, Databricks) that costs money on a large table.
 //! `--sample` is DuckDB-only: it orders by DuckDB's `hash()`.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -88,23 +87,34 @@ fn sample_unavailable(dialect_name: &str, sample: u32) -> Option<String> {
     })
 }
 
-/// Observed warehouse types for a table, keyed by lowercased column name. Profile reports these instead of the
+/// Observed warehouse types for a table, by column name. Profile reports these instead of the
 /// compiler's inferred types, which come back `Unknown` for raw-SQL models
 /// whose source schemas weren't resolved at compile time — the warehouse is
 /// the authoritative source for a *profile* of what's actually there. Returns
-/// an empty map on any describe error (profile then falls back to the inferred
+/// an empty list on any describe error (profile then falls back to the inferred
 /// type), so a describe failure never aborts the profile.
 async fn observed_column_types(
     adapter: &dyn WarehouseAdapter,
     table: &rocky_ir::TableRef,
-) -> HashMap<String, String> {
+) -> Vec<(String, String)> {
     match adapter.describe_table(table).await {
-        Ok(cols) => cols
-            .into_iter()
-            .map(|c| (c.name.to_lowercase(), c.data_type))
-            .collect(),
-        Err(_) => HashMap::new(),
+        Ok(cols) => cols.into_iter().map(|c| (c.name, c.data_type)).collect(),
+        Err(_) => Vec::new(),
     }
+}
+
+/// The observed type of `name`: the column spelled the same first, since
+/// ClickHouse can hold `id` and `ID` side by side (#3264), then ignoring case.
+fn observed_type(observed: &[(String, String)], name: &str) -> Option<String> {
+    observed
+        .iter()
+        .find(|(column, _)| column == name)
+        .or_else(|| {
+            observed
+                .iter()
+                .find(|(column, _)| column.to_lowercase() == name.to_lowercase())
+        })
+        .map(|(_, data_type)| data_type.clone())
 }
 
 /// Build the profile payload for `model_name`, optionally narrowed to one
@@ -225,10 +235,7 @@ pub async fn build_profile_output(
                 // Prefer the observed warehouse type; fall back to the
                 // compiler's inferred name when the column isn't in the
                 // describe (or describe failed).
-                type_name: observed_types
-                    .get(&p.name.to_lowercase())
-                    .cloned()
-                    .unwrap_or(p.type_name),
+                type_name: observed_type(&observed_types, &p.name).unwrap_or(p.type_name),
                 name: p.name,
                 rows: p.rows,
                 nulls: p.nulls,
@@ -308,6 +315,18 @@ pub async fn run_profile(
 mod tests {
     use super::*;
     use rocky_compiler::types::{RockyType, TypedColumn};
+
+    /// ClickHouse can hold `id` and `ID` side by side (#3264).
+    #[test]
+    fn the_observed_type_is_the_one_of_the_same_spelling() {
+        let observed = [("id", "UInt64"), ("ID", "String"), ("TS", "DateTime")]
+            .map(|(name, ty)| (name.to_string(), ty.to_string()));
+        let of = |name| observed_type(&observed, name);
+        assert_eq!(of("id").as_deref(), Some("UInt64"));
+        assert_eq!(of("ID").as_deref(), Some("String"));
+        assert_eq!(of("ts").as_deref(), Some("DateTime"));
+        assert_eq!(of("n"), None);
+    }
 
     /// Live DuckDB profiling of a seeded table column — exercises the profiling
     /// primitive `rocky profile` reuses (the aggregate query + low-cardinality
