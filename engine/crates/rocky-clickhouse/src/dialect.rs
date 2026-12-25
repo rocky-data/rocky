@@ -686,6 +686,16 @@ mod tests {
         assert!(d().watermark_where("ts; DROP", None).is_err());
     }
 
+    /// #3202: an explicit select list quotes its names, so `order` works.
+    #[test]
+    fn select_clause_quotes_explicit_columns() {
+        let cols = ColumnSelection::Explicit(vec!["id".into(), "order".into()]);
+        assert_eq!(
+            d().select_clause(&cols, &[]).unwrap(),
+            r#"SELECT "id", "order""#
+        );
+    }
+
     #[test]
     fn select_clause_validates_metadata() {
         let meta = [MetadataColumn::new_unchecked(

@@ -1231,8 +1231,6 @@ mod tests {
         assert!(index.starts_with("t__rocky_mk_"), "{index}");
     }
 
-    /// #3194: MERGE columns are quoted, so a reserved word works. They are
-    /// lower-cased first, so `ID` still finds the column a bare `ID` did.
     /// #3202: the explicit select list and the preview name quote the
     /// lower-cased name, as the MERGE does.
     #[test]
@@ -1249,6 +1247,8 @@ mod tests {
         }
     }
 
+    /// #3194: MERGE columns are quoted, so a reserved word works. They are
+    /// lower-cased first, so `ID` still finds the column a bare `ID` did.
     #[test]
     fn merge_quotes_columns_in_their_folded_form() {
         let dialects: [Box<dyn SqlDialect>; 3] = [
