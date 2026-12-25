@@ -21,6 +21,7 @@ use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::redacted::RedactedString;
+use rocky_core::staged_file::StagedFile;
 use rocky_core::traits::WarehouseAdapter;
 
 use crate::output::{AiContractColumnProfile, AiContractOutput, print_json};
@@ -1196,64 +1197,12 @@ fn save_drafts(
     Ok(out)
 }
 
-/// The full new content of a file, under a temporary name beside it. Dropping
-/// it removes the temporary file and leaves the destination alone.
-struct StagedFile {
-    temp: tempfile::NamedTempFile,
-    dest: PathBuf,
-}
-
-impl StagedFile {
-    /// Write `bytes` for `path`. A link is followed, and a file that exists
-    /// keeps its permissions and must be writable: replacing a file needs only
-    /// a writable directory, so a read-only file would otherwise be replaced.
-    fn new(path: &Path, bytes: &[u8]) -> std::io::Result<Self> {
-        use std::io::Write as _;
-
-        let mut builder = tempfile::Builder::new();
-        // The mode of a plain new file. The umask still applies.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let (dest, permissions) = if rocky_core::path_presence::entry_is_present(path) {
-            let dest = std::fs::canonicalize(path)?;
-            let file = std::fs::OpenOptions::new().write(true).open(&dest)?;
-            (dest, Some(file.metadata()?.permissions()))
-        } else {
-            (path.to_path_buf(), None)
-        };
-        let dir = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let name = dest.file_name().unwrap_or_default().to_string_lossy();
-        let mut temp = builder
-            .prefix(&format!(".{name}."))
-            .suffix(".tmp")
-            .tempfile_in(dir)?;
-        temp.write_all(bytes)?;
-        if let Some(permissions) = permissions {
-            temp.as_file().set_permissions(permissions)?;
-        }
-        temp.as_file().sync_all()?;
-        Ok(Self { temp, dest })
-    }
-
-    /// Rename the staged content over its destination.
-    fn publish(self) -> std::io::Result<()> {
-        self.temp.persist(&self.dest).map_err(|e| e.error)?;
-        Ok(())
-    }
-}
-
 /// Publish the contract, then the sidecar. When the second rename fails, the
 /// contract is put back from a copy staged before the first one, so putting it
 /// back needs no disk space.
 fn publish_both(contract: StagedFile, sidecar: StagedFile) -> Result<()> {
-    let contract_path = contract.dest.clone();
-    let sidecar_path = sidecar.dest.clone();
+    let contract_path = contract.dest().to_path_buf();
+    let sidecar_path = sidecar.dest().to_path_buf();
     let prior = match std::fs::read(&contract_path) {
         Ok(bytes) => Some(StagedFile::new(&contract_path, &bytes).with_context(|| {
             format!(
@@ -1372,43 +1321,6 @@ mod tests {
                 None => &["m.toml"],
             };
             assert_eq!(names_in(tmp.path()), expected);
-        }
-    }
-
-    /// Replacing a file by rename must not change what the file is: its mode,
-    /// a link to it, or that it is read-only.
-    #[cfg(unix)]
-    #[test]
-    fn a_staged_file_keeps_the_mode_and_the_link_and_respects_read_only() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let tmp = tempfile::tempdir().unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let set = |p: &Path, m| {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
-        };
-
-        let real = tmp.path().join("real.toml");
-        std::fs::write(&real, "old").unwrap();
-        set(&real, 0o640);
-        let link = tmp.path().join("m.toml");
-        std::os::unix::fs::symlink("real.toml", &link).unwrap();
-        StagedFile::new(&link, b"new").unwrap().publish().unwrap();
-        assert!(link.symlink_metadata().unwrap().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
-        assert_eq!(mode(&real), 0o640);
-
-        // A new file gets the mode a plain write gives.
-        let plain = tmp.path().join("plain");
-        std::fs::write(&plain, "x").unwrap();
-        let fresh = tmp.path().join("fresh");
-        StagedFile::new(&fresh, b"x").unwrap().publish().unwrap();
-        assert_eq!(mode(&fresh), mode(&plain));
-
-        set(&real, 0o440);
-        // Root may write a read-only file.
-        if std::fs::OpenOptions::new().write(true).open(&real).is_err() {
-            assert!(StagedFile::new(&link, b"newer").is_err());
-            assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
         }
     }
 

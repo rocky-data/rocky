@@ -672,7 +672,8 @@ fn apply_ai_sync_proposals(
             } else {
                 proposal.proposed_source.clone()
             };
-            std::fs::write(&model.file_path, source)?;
+            rocky_core::staged_file::replace_file(&model.file_path, source.as_bytes())
+                .with_context(|| format!("failed to write {}", model.file_path.display()))?;
             if print {
                 println!("Updated: {}", model.file_path.display());
             }
@@ -1589,6 +1590,41 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(models.join("report.sql")).unwrap(),
             format!("{frontmatter}SELECT id, name FROM stg\n")
+        );
+    }
+
+    /// #3234: the model is replaced by a rename, never truncated in place. A
+    /// second name for the old file still holds the old bytes.
+    #[test]
+    fn apply_ai_sync_proposals_replaces_the_model_file_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let old = tmp.path().join("old.sql");
+        std::fs::hard_link(models.join("report.sql"), &old).unwrap();
+        let result = ai_sync_compile(tmp.path());
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[],
+            &mut AiSyncSnapshot::default(),
+            &ai_sync_snapshot_path(&tmp.path().join("state.redb")),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "SELECT id FROM stg");
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            "SELECT id, name FROM stg"
         );
     }
 
