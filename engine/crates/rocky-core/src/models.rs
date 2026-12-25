@@ -2702,6 +2702,19 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     Some((frontmatter.trim(), sql.trim()))
 }
 
+/// `content` with its SQL body replaced by `sql`. The `---toml` frontmatter
+/// and the blank space around the body are kept byte for byte. `None` when
+/// `content` has no frontmatter.
+#[must_use]
+pub fn replace_inline_body(content: &str, sql: &str) -> Option<String> {
+    let (_, body) = split_frontmatter(content)?;
+    // `body` is a slice of `content`, so its address gives its offset.
+    let start = body.as_ptr() as usize - content.as_ptr() as usize;
+    let (before, rest) = content.split_at(start);
+    let newline = if before.ends_with('\n') { "" } else { "\n" };
+    Some(format!("{before}{newline}{sql}{}", &rest[body.len()..]))
+}
+
 /// Whether the model at `model_path` keeps its settings in `---toml`
 /// frontmatter: it is a `.sql` file that opens a frontmatter block, and it has
 /// no `<stem>.toml` sidecar.
@@ -2731,6 +2744,33 @@ pub fn settings_are_inline(model_path: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_inline_body_keeps_everything_around_the_body() {
+        let cases = [
+            (
+                "---toml\nname = \"m\"\n---\n\nSELECT 1\n",
+                "---toml\nname = \"m\"\n---\n\nSELECT 2\n",
+            ),
+            (
+                "\n---toml\r\nname = \"m\"\r\n---\r\nSELECT 1\r\n",
+                "\n---toml\r\nname = \"m\"\r\n---\r\nSELECT 2\r\n",
+            ),
+            // An empty body: the new SQL starts its own line.
+            (
+                "---toml\nname = \"m\"\n---",
+                "---toml\nname = \"m\"\n---\nSELECT 2",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                replace_inline_body(content, "SELECT 2").as_deref(),
+                Some(expected),
+                "{content:?}"
+            );
+        }
+        assert_eq!(replace_inline_body("SELECT 1\n", "SELECT 2"), None);
+    }
 
     #[test]
     fn settings_are_inline_only_without_a_sidecar() {
