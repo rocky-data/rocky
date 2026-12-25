@@ -1039,7 +1039,7 @@ mod tests {
         let sql = generate_freshness_sql(&table(), "_fivetran_synced", &dialect()).unwrap();
         assert_eq!(
             sql,
-            "SELECT MAX(_fivetran_synced) AS max_ts FROM cat.sch.tbl"
+            "SELECT MAX(\"_fivetran_synced\") AS max_ts FROM cat.sch.tbl"
         );
     }
 

@@ -468,12 +468,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250' OR `_loaded_at` IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -648,7 +648,7 @@ mod tests {
                 &[MetadataColumn::new("_loaded_by", "STRING", "NULL").unwrap()],
             )
             .unwrap();
-        assert_eq!(sql, "SELECT *, CAST(NULL AS STRING) AS _loaded_by");
+        assert_eq!(sql, "SELECT *, CAST(NULL AS STRING) AS `_loaded_by`");
     }
 
     #[test]
@@ -657,7 +657,7 @@ mod tests {
         let sql = d.watermark_where("_fivetran_synced", None).unwrap();
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '1970-01-01 00:00:00'"
         );
     }
 
@@ -670,7 +670,7 @@ mod tests {
         // Source-side semantics: no correlated subquery against target.
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '2026-04-17 09:30:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '2026-04-17 09:30:00'"
         );
     }
 
@@ -685,7 +685,7 @@ mod tests {
         // the row it was read from re-passes the next run's `>` filter.
         assert_eq!(
             sql,
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE `_loaded_at` > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
     }
 
@@ -954,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             stmts[1],
-            "ALTER TABLE acme.raw.orders ALTER COLUMN amount TYPE BIGINT"
+            "ALTER TABLE acme.raw.orders ALTER COLUMN `amount` TYPE BIGINT"
         );
     }
 

@@ -294,12 +294,12 @@ pub fn predicate_summary(
 ) -> Result<PredicateSummary, SqlGenError> {
     let wm = watermark_of(model_ir)?;
     let compared = if has_placeholder(&model_ir.sql) {
-        wm.filter
+        quote_column_part(wm.filter, dialect)
     } else {
-        wm.column
+        dialect.bare_column_identifier(wm.column)
     };
     Ok(PredicateSummary {
-        compared: compared.to_string(),
+        compared,
         bound: bound_expr(&wm, dialect),
     })
 }
@@ -534,7 +534,7 @@ mod tests {
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert_eq!(
             sql,
-            "SELECT * FROM raw.orders WHERE (updated_at > (SELECT MAX(updated_at) FROM \
+            "SELECT * FROM raw.orders WHERE (\"updated_at\" > (SELECT MAX(\"updated_at\") FROM \
              main.fct) OR NOT EXISTS (SELECT 1 FROM main.fct))"
         );
     }
@@ -551,7 +551,7 @@ mod tests {
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
             sql.ends_with(
-                "WHERE (o._synced_at > (SELECT MAX(updated_at) FROM main.fct) \
+                "WHERE (o.\"_synced_at\" > (SELECT MAX(\"updated_at\") FROM main.fct) \
                  OR NOT EXISTS (SELECT 1 FROM main.fct))"
             ),
             "{sql}"
@@ -581,7 +581,7 @@ mod tests {
         let sql =
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
-            sql.contains("(SELECT MAX(updated_at) - INTERVAL '3' DAY FROM main.fct)"),
+            sql.contains("(SELECT MAX(\"updated_at\") - INTERVAL '3' DAY FROM main.fct)"),
             "{sql}"
         );
         // The empty-target arm does not depend on the watermark at all.
@@ -605,8 +605,8 @@ mod tests {
             Some("o.loaded_at"),
         );
         let p = predicate_summary(&m, &Ansi).unwrap();
-        assert_eq!(p.compared, "o.loaded_at");
-        assert_eq!(p.bound, "MAX(updated_at) - INTERVAL '3' DAY");
+        assert_eq!(p.compared, "o.\"loaded_at\"");
+        assert_eq!(p.bound, "MAX(\"updated_at\") - INTERVAL '3' DAY");
         let sql =
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
@@ -621,7 +621,7 @@ mod tests {
         let p = predicate_summary(&wrapped, &Ansi).unwrap();
         assert_eq!(
             (p.compared.as_str(), p.bound.as_str()),
-            ("updated_at", "MAX(updated_at)")
+            ("\"updated_at\"", "MAX(\"updated_at\")")
         );
     }
 
@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT * FROM (\nSELECT id, updated_at FROM raw.orders\n) AS _rocky_incremental\n\
-             WHERE (_rocky_incremental.updated_at > (SELECT MAX(updated_at) FROM main.fct) \
+             WHERE (_rocky_incremental.\"updated_at\" > (SELECT MAX(\"updated_at\") FROM main.fct) \
              OR NOT EXISTS (SELECT 1 FROM main.fct))"
         );
         let first = incremental_select(&m, &Ansi, FilterMode::Unfiltered).unwrap();

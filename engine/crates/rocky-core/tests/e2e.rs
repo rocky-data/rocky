@@ -692,7 +692,7 @@ fn test_transformation_incremental() {
         sql[0]
     );
     assert!(
-        sql[0].contains("(SELECT MAX(updated_at) FROM cat.silver.fct_events)"),
+        sql[0].contains("(SELECT MAX(\"updated_at\") FROM cat.silver.fct_events)"),
         "{}",
         sql[0]
     );

@@ -539,12 +539,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(`_loaded_at` < TIMESTAMP '2026-09-15 10:00:00.250' OR `_loaded_at` IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -738,7 +738,7 @@ mod tests {
         let d = BigQueryDialect;
         let meta = vec![MetadataColumn::new("_loaded_by", "STRING", "NULL").unwrap()];
         let sql = d.select_clause(&ColumnSelection::All, &meta).unwrap();
-        assert!(sql.contains("CAST(NULL AS STRING) AS _loaded_by"));
+        assert!(sql.contains("CAST(NULL AS STRING) AS `_loaded_by`"));
     }
 
     #[test]
@@ -747,7 +747,7 @@ mod tests {
         let sql = d.watermark_where("_fivetran_synced", None).unwrap();
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '1970-01-01 00:00:00'"
         );
     }
 
@@ -760,7 +760,7 @@ mod tests {
         // Source-side semantics: literal substitution, no MAX subquery.
         assert_eq!(
             sql,
-            "WHERE _fivetran_synced > TIMESTAMP '2026-04-17 09:30:00'"
+            "WHERE `_fivetran_synced` > TIMESTAMP '2026-04-17 09:30:00'"
         );
     }
 
@@ -775,7 +775,7 @@ mod tests {
         // the row it was read from re-passes the next run's `>` filter.
         assert_eq!(
             sql,
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE `_loaded_at` > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
     }
 
@@ -916,7 +916,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sql,
-            "ALTER TABLE `p`.`d`.`t` ALTER COLUMN score SET DATA TYPE NUMERIC"
+            "ALTER TABLE `p`.`d`.`t` ALTER COLUMN `score` SET DATA TYPE NUMERIC"
         );
     }
 

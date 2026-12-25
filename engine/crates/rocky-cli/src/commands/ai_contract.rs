@@ -1509,8 +1509,8 @@ adapter = "warehouse"
 
     /// A `WarehouseAdapter` that records every SQL string passed to
     /// `execute_query` and replies with a fixed three-column count row. Only
-    /// `execute_query` is exercised by `profile_column`; the other trait
-    /// methods are never called on this path and panic if they are.
+    /// `execute_query` and `dialect` are used by `profile_column`; the other
+    /// trait methods are never called on this path and panic if they are.
     struct RecordingAdapter {
         queries: Mutex<Vec<String>>,
     }
@@ -1529,7 +1529,7 @@ adapter = "warehouse"
     #[async_trait::async_trait]
     impl WarehouseAdapter for RecordingAdapter {
         fn dialect(&self) -> &dyn SqlDialect {
-            unimplemented!("profile_column never calls dialect()")
+            &rocky_databricks::dialect::DatabricksSqlDialect
         }
         async fn execute_statement(&self, _sql: &str) -> AdapterResult<()> {
             unimplemented!("profile_column never calls execute_statement()")

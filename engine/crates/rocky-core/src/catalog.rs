@@ -446,7 +446,7 @@ mod tests {
             .expect("non-empty tags yield a statement");
         assert_eq!(
             sql,
-            "ALTER TABLE warehouse.raw.users ALTER COLUMN email SET TAGS ('classification' = 'pii')"
+            "ALTER TABLE warehouse.raw.users ALTER COLUMN `email` SET TAGS ('classification' = 'pii')"
         );
     }
 

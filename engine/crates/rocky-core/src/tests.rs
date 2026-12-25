@@ -2204,7 +2204,7 @@ value = "0"
                 .unwrap();
         assert_eq!(
             standard,
-            r"SELECT DISTINCT status FROM orders WHERE status NOT IN ('pending', 'trailing\', 'it''s')"
+            r#"SELECT DISTINCT "status" FROM orders WHERE "status" NOT IN ('pending', 'trailing\', 'it''s')"#
         );
 
         let backslash =
@@ -2212,7 +2212,7 @@ value = "0"
                 .unwrap();
         assert_eq!(
             backslash,
-            r"SELECT DISTINCT status FROM orders WHERE status NOT IN ('pending', 'trailing\\', 'it\'s')"
+            r#"SELECT DISTINCT "status" FROM orders WHERE "status" NOT IN ('pending', 'trailing\\', 'it\'s')"#
         );
     }
 
@@ -2225,8 +2225,12 @@ value = "0"
 
         let decl = accepted(&["pending", "shipped"]);
         let expected =
-            "SELECT DISTINCT status FROM orders WHERE status NOT IN ('pending', 'shipped')";
-        assert_eq!(generate_test_sql(&decl, "orders").unwrap(), expected);
+            "SELECT DISTINCT \"status\" FROM orders WHERE \"status\" NOT IN ('pending', 'shipped')";
+        // Without a dialect there is no warehouse to quote for.
+        assert_eq!(
+            generate_test_sql(&decl, "orders").unwrap(),
+            "SELECT DISTINCT status FROM orders WHERE status NOT IN ('pending', 'shipped')"
+        );
         assert_eq!(
             generate_test_sql_with_dialect(&decl, "orders", &StubDialect(LiteralEscape::Standard))
                 .unwrap(),

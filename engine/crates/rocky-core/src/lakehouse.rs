@@ -550,7 +550,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("PARTITIONED BY (year, month)"));
+        assert!(stmts[0].contains("PARTITIONED BY (\"year\", \"month\")"));
     }
 
     #[test]
@@ -568,7 +568,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("CLUSTER BY (region, customer_id)"));
+        assert!(stmts[0].contains("CLUSTER BY (\"region\", \"customer_id\")"));
     }
 
     #[test]
@@ -633,8 +633,8 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING DELTA"));
-        assert!(sql.contains("PARTITIONED BY (year)"));
-        assert!(sql.contains("CLUSTER BY (region)"));
+        assert!(sql.contains("PARTITIONED BY (\"year\")"));
+        assert!(sql.contains("CLUSTER BY (\"region\")"));
         assert!(sql.contains("COMMENT 'Full options test'"));
         assert!(sql.contains("TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"));
     }
@@ -678,7 +678,7 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING ICEBERG"));
-        assert!(sql.contains("PARTITIONED BY (event_date)"));
+        assert!(sql.contains("PARTITIONED BY (\"event_date\")"));
         assert!(!sql.contains("CLUSTER BY"));
     }
 
@@ -699,7 +699,7 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING ICEBERG"));
-        assert!(sql.contains("CLUSTER BY (user_id)"));
+        assert!(sql.contains("CLUSTER BY (\"user_id\")"));
         assert!(!sql.contains("PARTITIONED BY"));
     }
 
@@ -798,8 +798,8 @@ mod tests {
         )
         .expect("Delta partition + cluster must still compile");
         let sql = &stmts[0];
-        assert!(sql.contains("PARTITIONED BY (region)"));
-        assert!(sql.contains("CLUSTER BY (id)"));
+        assert!(sql.contains("PARTITIONED BY (\"region\")"));
+        assert!(sql.contains("CLUSTER BY (\"id\")"));
     }
 
     // -----------------------------------------------------------------------
@@ -889,8 +889,8 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("STREAMING TABLE"));
-        assert!(sql.contains("PARTITIONED BY (event_date)"));
-        assert!(sql.contains("CLUSTER BY (user_id)"));
+        assert!(sql.contains("PARTITIONED BY (\"event_date\")"));
+        assert!(sql.contains("CLUSTER BY (\"user_id\")"));
         assert!(sql.contains("COMMENT 'Raw clickstream'"));
         assert!(sql.contains("TBLPROPERTIES"));
     }
@@ -932,7 +932,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("CLUSTER BY (order_date)"));
+        assert!(stmts[0].contains("CLUSTER BY (\"order_date\")"));
     }
 
     // -----------------------------------------------------------------------

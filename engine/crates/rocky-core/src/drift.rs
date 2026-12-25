@@ -617,7 +617,7 @@ pub(crate) mod tests {
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
-            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ADD COLUMN region STRING"
+            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ADD COLUMN \"region\" STRING"
         );
     }
 
@@ -770,7 +770,7 @@ pub(crate) mod tests {
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
-            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ALTER COLUMN id TYPE BIGINT"
+            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ALTER COLUMN \"id\" TYPE BIGINT"
         );
     }
 

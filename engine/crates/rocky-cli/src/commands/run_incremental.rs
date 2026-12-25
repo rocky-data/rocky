@@ -1426,21 +1426,24 @@ mod tests {
             })
             .collect();
 
-        let cases: Vec<(Box<dyn SqlDialect>, &str)> = vec![
+        let cases: Vec<(Box<dyn SqlDialect>, &str, &str)> = vec![
             (
                 Box::new(rocky_databricks::dialect::DatabricksSqlDialect),
                 "INTERVAL '3' DAY",
+                "`updated_at`",
             ),
             (
                 Box::new(rocky_snowflake::dialect::SnowflakeSqlDialect),
                 "INTERVAL '3 DAY'",
+                "\"UPDATED_AT\"",
             ),
             (
                 Box::new(rocky_bigquery::dialect::BigQueryDialect),
                 "INTERVAL 3 DAY",
+                "`updated_at`",
             ),
         ];
-        for (dialect, interval) in cases {
+        for (dialect, interval, column) in cases {
             let name = dialect.name();
             let target = dialect
                 .format_table_ref("project123", "silver", "fct")
@@ -1455,7 +1458,7 @@ mod tests {
             );
             assert!(
                 sql.contains(&format!(
-                    "(updated_at > (SELECT MAX(updated_at) - {interval} FROM {target}) \
+                    "({column} > (SELECT MAX({column}) - {interval} FROM {target}) \
                      OR NOT EXISTS (SELECT 1 FROM {target}))"
                 )),
                 "{name}: {sql}"

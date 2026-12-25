@@ -1073,12 +1073,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -1098,12 +1098,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -1539,7 +1539,7 @@ mod tests {
         let ok = vec![MetadataColumn::new("_loaded_by", "VARCHAR", "NULL").unwrap()];
         assert_eq!(
             pg.select_clause(&explicit(&["id"]), &ok).unwrap(),
-            r#"SELECT "id", CAST(NULL AS VARCHAR) AS _loaded_by"#
+            r#"SELECT "id", CAST(NULL AS VARCHAR) AS "_loaded_by""#
         );
         let hostile = vec![MetadataColumn::new_unchecked(
             "_loaded_by",
@@ -1564,12 +1564,21 @@ mod tests {
             PostgresDialect::new()
                 .watermark_where("_loaded_at", Some(&prior))
                 .unwrap(),
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE \"_loaded_at\" > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             RedshiftDialect::new().watermark_where("ts", None).unwrap(),
-            "WHERE ts > TIMESTAMP '1970-01-01 00:00:00'"
+            "WHERE \"ts\" > TIMESTAMP '1970-01-01 00:00:00'"
         );
+    }
+
+    /// #3202: the quoted filter column is lower-cased, as the bare name folds.
+    #[test]
+    fn watermark_where_lower_cases_the_quoted_column() {
+        let sql = PostgresDialect::new()
+            .watermark_where("Loaded_At", None)
+            .unwrap();
+        assert_eq!(sql, "WHERE \"loaded_at\" > TIMESTAMP '1970-01-01 00:00:00'");
     }
 
     #[test]

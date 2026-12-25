@@ -529,12 +529,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC')"
+            "\"_loaded_at\" < toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC')"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC') OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC') OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("ts; DROP", &held, NullTimestamps::Exclude)
@@ -684,7 +684,7 @@ mod tests {
             .with_timezone(&chrono::Utc);
         assert_eq!(
             d().watermark_where("ts", Some(&t)).unwrap(),
-            "WHERE ts > toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC')"
+            "WHERE \"ts\" > toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC')"
         );
         assert!(d().watermark_where("ts; DROP", None).is_err());
     }
@@ -710,7 +710,7 @@ mod tests {
         let ok = [MetadataColumn::new_unchecked("_src", "TEXT", "'a'")];
         assert_eq!(
             d().select_clause(&ColumnSelection::All, &ok).unwrap(),
-            "SELECT *, CAST('a' AS TEXT) AS _src"
+            "SELECT *, CAST('a' AS TEXT) AS \"_src\""
         );
     }
 
@@ -742,7 +742,7 @@ mod tests {
         );
         assert_eq!(
             d().alter_column_type_sql("m.t", "c", "BIGINT").unwrap(),
-            "ALTER TABLE m.t MODIFY COLUMN c BIGINT"
+            "ALTER TABLE m.t MODIFY COLUMN \"c\" BIGINT"
         );
     }
 
@@ -766,23 +766,26 @@ mod tests {
                 .unwrap()
                 .remove(0)
         };
-        assert_eq!(sql("TEXT"), "ALTER TABLE m.t ADD COLUMN c Nullable(TEXT)");
+        assert_eq!(
+            sql("TEXT"),
+            "ALTER TABLE m.t ADD COLUMN \"c\" Nullable(TEXT)"
+        );
         assert_eq!(
             sql("DECIMAL(18,2)"),
-            "ALTER TABLE m.t ADD COLUMN c Nullable(DECIMAL(18,2))"
+            "ALTER TABLE m.t ADD COLUMN \"c\" Nullable(DECIMAL(18,2))"
         );
         assert_eq!(
             sql("DateTime64(3)"),
-            "ALTER TABLE m.t ADD COLUMN c Nullable(DateTime64(3))"
+            "ALTER TABLE m.t ADD COLUMN \"c\" Nullable(DateTime64(3))"
         );
         // ClickHouse refuses these inside `Nullable(…)`.
         assert_eq!(
             sql("Array(Int32)"),
-            "ALTER TABLE m.t ADD COLUMN c Array(Int32)"
+            "ALTER TABLE m.t ADD COLUMN \"c\" Array(Int32)"
         );
         assert_eq!(
             sql("Nullable(Int64)"),
-            "ALTER TABLE m.t ADD COLUMN c Nullable(Int64)"
+            "ALTER TABLE m.t ADD COLUMN \"c\" Nullable(Int64)"
         );
     }
 
@@ -801,7 +804,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "SELECT COUNT(*) AS row_count, maxOrNull(loaded_at) AS max_loaded_at FROM raw.events \
+            "SELECT COUNT(*) AS row_count, maxOrNull(\"loaded_at\") AS max_loaded_at FROM raw.events \
              WHERE (region = 'eu')"
         );
         let table = rocky_ir::TableRef {
@@ -811,7 +814,7 @@ mod tests {
         };
         assert_eq!(
             rocky_core::checks::generate_freshness_sql(&table, "ts", &d()).unwrap(),
-            "SELECT maxOrNull(ts) AS max_ts FROM raw.events"
+            "SELECT maxOrNull(\"ts\") AS max_ts FROM raw.events"
         );
     }
 

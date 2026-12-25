@@ -273,7 +273,7 @@ mod tests {
             .expect("Hash has SQL");
         assert_eq!(
             sql,
-            "ALTER TABLE cat.sch.users ALTER COLUMN email SET MASK cat.sch.rocky_mask_hash_prod"
+            "ALTER TABLE cat.sch.users ALTER COLUMN `email` SET MASK cat.sch.rocky_mask_hash_prod"
         );
     }
 
@@ -293,7 +293,7 @@ mod tests {
         let sql = generate_drop_mask_sql("cat", "sch", "users", "email").unwrap();
         assert_eq!(
             sql,
-            "ALTER TABLE cat.sch.users ALTER COLUMN email DROP MASK"
+            "ALTER TABLE cat.sch.users ALTER COLUMN `email` DROP MASK"
         );
     }
 

@@ -23993,7 +23993,7 @@ mod tests {
         let summary =
             rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect).unwrap();
         assert!(
-            note.contains(&format!("rows with o.loaded_at > {}", summary.bound)),
+            note.contains(&format!("rows with o.\"loaded_at\" > {}", summary.bound)),
             "{note}"
         );
         assert!(
@@ -24001,7 +24001,7 @@ mod tests {
             "lookback in the bound: {}",
             summary.bound
         );
-        assert!(!note.contains("rows with updated_at > 2026"), "{note}");
+        assert!(!note.contains("rows with \"updated_at\" > 2026"), "{note}");
         assert!(note.contains("2026-01-05 00:00:00"), "{note}");
         // The note's comparison is the one the SQL applies.
         let sql = rocky_core::incremental_filter::incremental_select(
@@ -24012,7 +24012,7 @@ mod tests {
         .unwrap();
         assert!(
             sql.contains(&format!(
-                "o.loaded_at > (SELECT {} FROM main.fct)",
+                "o.\"loaded_at\" > (SELECT {} FROM main.fct)",
                 summary.bound
             )),
             "{sql}"
@@ -37616,7 +37616,7 @@ timestamp_column = "ts"
         Mock::given(method("POST"))
             .and(path("/bigquery/v2/projects/test-project/queries"))
             .and(body_partial_json(serde_json::json!({
-                "query": "SELECT MAX(ts) FROM `test-project`.`dataset`.`events`",
+                "query": "SELECT MAX(`ts`) FROM `test-project`.`dataset`.`events`",
                 "formatOptions": {"useInt64Timestamp": true}
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -37681,7 +37681,7 @@ timestamp_column = "ts"
         assert_eq!(persisted, expected);
         assert_eq!(
             dialect.watermark_where("ts", Some(&persisted)).unwrap(),
-            "WHERE ts > TIMESTAMP '3000-01-01 00:00:00.000002'"
+            "WHERE `ts` > TIMESTAMP '3000-01-01 00:00:00.000002'"
         );
         server.verify().await;
     }

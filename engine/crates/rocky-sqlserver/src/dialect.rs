@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(
             d().insert_into_columns(
                 "[m].[t]",
-                &["b".to_string(), "a".to_string()],
+                &["[b]".to_string(), "[a]".to_string()],
                 "SELECT a, b FROM s"
             ),
             "INSERT INTO [m].[t] ([b], [a])\nSELECT [b], [a] FROM (\nSELECT a, b FROM s\n) AS _rocky_incoming"
@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(Default_.true_predicate(), "TRUE");
         assert_eq!(
             Default_.add_column_sql("t", "c", "INT"),
-            "ALTER TABLE t ADD COLUMN c INT"
+            "ALTER TABLE t ADD COLUMN \"c\" INT"
         );
         assert_eq!(
             Default_.subtract_interval_expr("MAX(ts)", 2, "HOUR"),

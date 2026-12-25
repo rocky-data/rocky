@@ -1610,12 +1610,12 @@ mod unit_tests {
                 // A plain CREATE TABLE: it fails rather than replace a table
                 // that already has this name.
                 "CREATE TABLE poc.staging__orders._quarantine_labels_t0k3n AS\n\
-                 SELECT *, CASE WHEN NOT (customer_id IS NOT NULL) \
+                 SELECT *, CASE WHEN NOT (\"customer_id\" IS NOT NULL) \
                  THEN '_error_not_null_customer_id' END AS _ql0_t0k3n \
                  FROM poc.staging__orders.orders",
                 "CREATE OR REPLACE TABLE poc.staging__orders.orders__quarantine AS\n\
                  SELECT * EXCLUDE (_ql0_t0k3n), \
-                 _ql0_t0k3n AS _error_not_null_customer_id \
+                 _ql0_t0k3n AS \"_error_not_null_customer_id\" \
                  FROM poc.staging__orders._quarantine_labels_t0k3n \
                  WHERE _ql0_t0k3n IS NOT NULL",
                 "CREATE OR REPLACE TABLE poc.staging__orders.orders__valid AS\n\
@@ -1695,13 +1695,13 @@ mod unit_tests {
         // first assertion is named so its label, which the split's WHERE
         // clauses repeat, does not contain `customer_id IS NOT NULL`.
         let fragments = [
-            "customer_id IS NOT NULL",
-            "status IN ('pending')",
+            "\"customer_id\" IS NOT NULL",
+            "\"status\" IN ('pending')",
             "amount >= 0",
-            "qty < 0",
-            "regexp_matches(code",
-            "created_at <=",
-            "updated_at <=",
+            "\"qty\" < 0",
+            "regexp_matches(\"code\"",
+            "\"created_at\" <=",
+            "\"updated_at\" <=",
             "region = 'US'",
         ];
         for mode in [
@@ -1992,7 +1992,7 @@ mod unit_tests {
         assert!(
             plan.statements[0]
                 .sql
-                .contains("(status IS NULL OR status IN ('pending', 'shipped'))")
+                .contains("(\"status\" IS NULL OR \"status\" IN ('pending', 'shipped'))")
         );
     }
 
@@ -2086,8 +2086,8 @@ mod unit_tests {
         assert!(
             quarantine_sql.contains(&format!(
                 "SELECT * EXCLUDE ({working}), \
-                 _ql0_t0k3n AS _error_not_null_customer_id, \
-                 _ql1_t0k3n AS _error_accepted_values_status "
+                 _ql0_t0k3n AS \"_error_not_null_customer_id\", \
+                 _ql1_t0k3n AS \"_error_accepted_values_status\" "
             )),
             "{quarantine_sql}"
         );
@@ -2121,8 +2121,8 @@ mod unit_tests {
         .unwrap()
         .unwrap();
         let valid_sql = &plan.statements[0].sql;
-        assert!(valid_sql.contains("customer_id IS NOT NULL AND"));
-        assert!(valid_sql.contains("status IS NULL OR status IN ('pending')"));
+        assert!(valid_sql.contains("\"customer_id\" IS NOT NULL AND"));
+        assert!(valid_sql.contains("\"status\" IS NULL OR \"status\" IN ('pending')"));
     }
 
     /// A clock is accepted in every mode, `split` included: in the
@@ -2243,7 +2243,7 @@ mod unit_tests {
         assert_eq!(
             plan.statements[0].sql,
             "CREATE OR REPLACE TABLE poc.staging__orders.orders__valid AS\n\
-             SELECT * FROM poc.staging__orders.orders WHERE customer_id IS NOT NULL"
+             SELECT * FROM poc.staging__orders.orders WHERE \"customer_id\" IS NOT NULL"
         );
         assert!(plan.quarantine_table.is_empty());
     }
@@ -2343,8 +2343,11 @@ mod unit_tests {
         .unwrap();
         // The quarantine table is where the labels carry their own names.
         let sql = &plan.statements[1].sql;
-        assert!(sql.contains("AS _error_not_null_customer_id,"), "{sql}");
-        assert!(sql.contains("AS _error_not_null_customer_id_2 "), "{sql}");
+        assert!(sql.contains("AS \"_error_not_null_customer_id\","), "{sql}");
+        assert!(
+            sql.contains("AS \"_error_not_null_customer_id_2\" "),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -2462,7 +2465,7 @@ mod unit_tests {
         assert!(
             plan.statements[0]
                 .sql
-                .contains("(amount IS NULL OR NOT (amount < 0 OR amount > 1000))")
+                .contains("(\"amount\" IS NULL OR NOT (\"amount\" < 0 OR \"amount\" > 1000))")
         );
     }
 
@@ -2491,7 +2494,7 @@ mod unit_tests {
         assert!(
             plan.statements[0]
                 .sql
-                .contains("(email IS NULL OR regexp_matches(email, '^[a-z]+$'))")
+                .contains("(\"email\" IS NULL OR regexp_matches(\"email\", '^[a-z]+$'))")
         );
     }
 
@@ -2514,12 +2517,10 @@ mod unit_tests {
         .unwrap()
         .unwrap();
         // Out-of-scope rows (filter false/null) pass unconditionally:
-        // (CASE WHEN (region = 'US') THEN (customer_id IS NOT NULL) ELSE TRUE END)
-        assert!(
-            plan.statements[0]
-                .sql
-                .contains("CASE WHEN (region = 'US') THEN (customer_id IS NOT NULL) ELSE TRUE END")
-        );
+        // (CASE WHEN (region = 'US') THEN (\"customer_id\" IS NOT NULL) ELSE TRUE END)
+        assert!(plan.statements[0].sql.contains(
+            "CASE WHEN (region = 'US') THEN (\"customer_id\" IS NOT NULL) ELSE TRUE END"
+        ));
     }
 
     #[test]
@@ -2636,7 +2637,7 @@ mod unit_tests {
         .unwrap();
         let sql = &standard.statements[0].sql;
         assert!(
-            sql.contains(r"(status IS NULL OR status IN ('ok', 'trailing\', 'it''s'))"),
+            sql.contains(r#"("status" IS NULL OR "status" IN ('ok', 'trailing\', 'it''s'))"#),
             "{sql}"
         );
 
@@ -2652,7 +2653,7 @@ mod unit_tests {
         .unwrap();
         let sql = &backslash.statements[0].sql;
         assert!(
-            sql.contains(r"(status IS NULL OR status IN ('ok', 'trailing\\', 'it\'s'))"),
+            sql.contains(r#"("status" IS NULL OR "status" IN ('ok', 'trailing\\', 'it\'s'))"#),
             "{sql}"
         );
     }
@@ -3192,7 +3193,7 @@ mod unit_tests {
         .unwrap();
         let sql = &plan.statements[0].sql;
         assert!(
-            sql.contains("SELECT * EXCLUDE (_error_not_null_name), CASE WHEN NOT"),
+            sql.contains("SELECT * EXCLUDE (\"_error_not_null_name\"), CASE WHEN NOT"),
             "{sql}"
         );
         // This run's label, plus the earlier label the table still carries;
