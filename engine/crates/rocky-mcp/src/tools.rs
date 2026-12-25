@@ -7744,6 +7744,9 @@ struct DraftPaths {
 /// — instead of receiving the prior bytes at its target.
 fn restore_or_remove(path: &Path, prior: Option<&[u8]>) -> std::io::Result<()> {
     match prior {
+        // A write that failed left the file as it was (#3234). Writing the
+        // same bytes again would need disk space the failure may not have.
+        Some(bytes) if read_no_follow_bytes(path).is_ok_and(|now| now == bytes) => Ok(()),
         Some(bytes) => write_no_follow(path, bytes),
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -9221,6 +9224,23 @@ database = ":memory:"
 
     /// A plain (non-panic) drop without `defuse` — the shape every `?` /
     /// early-`return Err` path takes — restores exactly like the panic path.
+    /// #3234: a draft write that failed left the file as it was, so restoring
+    /// it writes nothing. A full disk must not turn that into a failed
+    /// rollback. A read-only file stands in for the full disk.
+    #[cfg(unix)]
+    #[test]
+    fn draft_rollback_writes_nothing_when_the_file_still_holds_its_prior() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("m.toml");
+        std::fs::write(&sidecar, "name = \"m\"").unwrap();
+        let guard = DraftRollback::snapshot([&sidecar]).expect("snapshot");
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(guard.rollback().is_empty());
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "name = \"m\"");
+    }
+
     #[test]
     fn draft_rollback_restores_on_err_return_drop() {
         let dir = tempfile::tempdir().unwrap();
@@ -9480,7 +9500,7 @@ database = ":memory:"
         assert_eq!(
             std::fs::read_to_string(&sidecar).unwrap(),
             "marker = \"OUTSIDE-SECRET\"\n",
-            "and so is the in-project name — the refusal came before the truncate"
+            "and so is the in-project name — the refusal came before the write"
         );
     }
 
