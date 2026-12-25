@@ -45,6 +45,42 @@ pub(crate) fn rules_of_unruled(adapter_type: &str) -> NameRules {
     }
 }
 
+/// How the checks of this crate compare two column names of one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnNames {
+    /// Ignoring case.
+    Folded,
+    /// As spelled: every target of the model does (ClickHouse, #3271). A
+    /// model that can also run elsewhere stays [`Self::Folded`].
+    AsSpelled,
+}
+
+impl ColumnNames {
+    pub(crate) fn of(rules: NameRules) -> Self {
+        if rules == NameRules::only(NameRule::AsSpelled) {
+            Self::AsSpelled
+        } else {
+            Self::Folded
+        }
+    }
+
+    /// The form of `name` that is equal for two spellings of one column.
+    pub(crate) fn key(self, name: &str) -> String {
+        match self {
+            Self::Folded => name.to_lowercase(),
+            Self::AsSpelled => name.to_string(),
+        }
+    }
+
+    /// Whether `a` and `b` name one column.
+    pub(crate) fn same(self, a: &str, b: &str) -> bool {
+        match self {
+            Self::Folded => a.eq_ignore_ascii_case(b),
+            Self::AsSpelled => a == b,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::operand_check::OperandDialect as D;
@@ -60,6 +96,19 @@ mod tests {
             dialects: dialects.to_vec(),
             unruled: unruled.iter().map(ToString::to_string).collect(),
         }
+    }
+
+    /// #3271: only a model whose every target is ClickHouse compares column
+    /// names as spelled.
+    #[test]
+    fn column_names_count_case_only_where_every_target_is_clickhouse() {
+        use super::ColumnNames::{self, AsSpelled, Folded};
+        let of = |target| ColumnNames::of(rules(&target));
+        assert_eq!(of(on(&[], &["clickhouse"])), AsSpelled);
+        assert_eq!(of(on(&[D::DuckDb], &["clickhouse"])), Folded);
+        assert_eq!(of(on(&[], &["clickhouse", "spark"])), Folded);
+        assert_eq!(of(on(&[], &["custom"])), Folded);
+        assert_eq!(of(OperandTarget::Unconfigured), Folded);
     }
 
     fn rules(target: &OperandTarget) -> NameRules {

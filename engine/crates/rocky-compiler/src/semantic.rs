@@ -9,6 +9,7 @@ use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::with_names::ColumnNames;
 use indexmap::IndexMap;
 use rocky_ir::ColumnInfo;
 pub use rocky_sql::lineage::LineageGap;
@@ -1485,9 +1486,11 @@ pub fn build_semantic_graph(
                 &model.sql,
                 project.target_dialects.parse_dialect(model_name),
             );
-        // Output names so far, lower-cased, to spot a name the star repeats.
+        let column_names =
+            ColumnNames::of(project.target_dialects.parse_dialect(model_name).with_names);
+        // Output names so far, as compared, to spot a name the star repeats.
         let mut star_names: std::collections::HashSet<String> = if star_complete {
-            output_names.iter().map(|n| n.to_lowercase()).collect()
+            output_names.iter().map(|n| column_names.key(n)).collect()
         } else {
             std::collections::HashSet::new()
         };
@@ -1695,7 +1698,7 @@ pub fn build_semantic_graph(
                             continue;
                         }
                         star_unresolved |= source.is_none();
-                        if star_complete && !star_names.insert(name.to_lowercase()) {
+                        if star_complete && !star_names.insert(column_names.key(name)) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
@@ -1860,12 +1863,12 @@ pub fn build_semantic_graph(
                     for spec in specs {
                         let repeats = output_columns
                             .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
+                            .any(|c| column_names.same(&c.name, &spec.name));
                         if repeats {
                             surrogate_key_repeats.extend(
                                 output_columns[..selected]
                                     .iter()
-                                    .filter(|c| c.name.eq_ignore_ascii_case(&spec.name))
+                                    .filter(|c| column_names.same(&c.name, &spec.name))
                                     .map(|c| c.name.clone()),
                             );
                             unresolved_projections += 1;

@@ -14,7 +14,7 @@ use sqlparser::ast::{
 };
 
 use crate::dialect::ParseDialect;
-use crate::with_names::{NameRules, WithNames, WithRead, same_name as same_ident};
+use crate::with_names::{NameRule, NameRules, WithNames, WithRead, same_name as same_ident};
 
 /// How a column value is transformed from source to target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,7 +248,8 @@ pub struct RowSelectionLineage {
 /// A consumer that expands a star from the columns of the relations it reads
 /// must apply these, or it claims a column the query drops, or the source
 /// column's type for a column the query recomputes. Names compare ignoring
-/// ASCII case, as the rest of the extractor does.
+/// ASCII case, as the rest of the extractor does, unless every target compares
+/// them as spelled ([`Self::as_spelled`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StarModifiers {
     /// Names a star removes (`EXCEPT` / `EXCLUDE`), as spelled.
@@ -271,6 +272,9 @@ pub struct StarModifiers {
     /// these to theirs. Read them with [`Self::for_relation`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_relation: Vec<RelationStarModifiers>,
+    /// Every target compares column names as spelled (ClickHouse, #3271).
+    #[serde(skip)]
+    pub as_spelled: bool,
 }
 
 /// The modifiers of one relation's star, see [`StarModifiers::by_relation`].
@@ -318,6 +322,7 @@ impl StarModifiers {
             replaced: self.replaced.clone(),
             unmodelled: self.unmodelled,
             by_relation: Vec::new(),
+            as_spelled: self.as_spelled,
         };
         for own in &self.by_relation {
             if names.iter().any(|n| n.eq_ignore_ascii_case(&own.relation)) {
@@ -333,9 +338,16 @@ impl StarModifiers {
     /// [`Self::for_relation`] first. Meaningless when [`Self::unmodelled`] is
     /// set; the caller checks that first.
     pub fn column(&self, name: &str) -> StarColumn {
-        if self.excluded.iter().any(|e| e.eq_ignore_ascii_case(name)) {
+        let same = |other: &String| {
+            if self.as_spelled {
+                other == name
+            } else {
+                other.eq_ignore_ascii_case(name)
+            }
+        };
+        if self.excluded.iter().any(same) {
             StarColumn::Excluded
-        } else if self.replaced.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+        } else if self.replaced.iter().any(same) {
             StarColumn::Replaced
         } else {
             StarColumn::Kept
@@ -349,6 +361,7 @@ impl StarModifiers {
         combined.excluded.extend(self.excluded.iter().cloned());
         combined.replaced.extend(self.replaced.iter().cloned());
         combined.unmodelled |= self.unmodelled;
+        combined.as_spelled |= self.as_spelled;
         if !self.by_relation.is_empty() {
             if combined.by_relation.is_empty() {
                 combined.by_relation = self.by_relation.clone();
@@ -374,6 +387,7 @@ impl StarModifiers {
             replaced: self.replaced.clone(),
             unmodelled: self.unmodelled,
             by_relation: Vec::new(),
+            as_spelled: self.as_spelled,
         };
         for t in sources {
             let own = self.for_relation(&relation_names(t));
@@ -2603,7 +2617,10 @@ fn extract_set_expr_lineage(
                 source_tables,
                 columns,
                 has_star,
-                star_modifiers: StarModifiers::of_projection(&select.projection),
+                star_modifiers: StarModifiers {
+                    as_spelled: ctes.rules() == NameRules::only(NameRule::AsSpelled),
+                    ..StarModifiers::of_projection(&select.projection)
+                },
                 unresolved_projections,
                 nested_sources: Vec::new(),
                 unsure_sources: Vec::new(),
