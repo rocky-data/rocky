@@ -14,6 +14,7 @@
 //! - **Semantic Tokens** — syntax highlighting for models, columns, functions
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1647,6 +1648,21 @@ impl RockyLsp {
         }
     }
 
+    /// The open buffer for `file`, under the URI the client opened it with.
+    ///
+    /// Matched by path: a client can encode a URI another way than
+    /// [`Url::from_file_path`] does, such as `%40` for `@`.
+    async fn open_document(&self, file: &Path) -> Option<(Url, String)> {
+        let canonical = std::fs::canonicalize(file).ok();
+        self.documents.read().await.iter().find_map(|(key, text)| {
+            let uri = Url::parse(key).ok()?;
+            let path = uri.to_file_path().ok()?;
+            let same = path == file
+                || (canonical.is_some() && std::fs::canonicalize(&path).ok() == canonical);
+            same.then(|| (uri, text.clone()))
+        })
+    }
+
     /// Where the reference `r` to `name` is in the file that holds it.
     ///
     /// `r` is a position in the compiled SQL, which is not always the text of
@@ -1657,16 +1673,17 @@ impl RockyLsp {
         r: &RefLocation,
         name: &str,
     ) -> Option<Location> {
-        let uri = Url::from_file_path(&r.file).ok()?;
         let model = result
             .project
             .models
             .iter()
             .find(|m| m.file_path == r.file)?;
-        let open = self.documents.read().await.get(&uri.to_string()).cloned();
-        let document = match open {
-            Some(text) => text,
-            None => tokio::fs::read_to_string(&r.file).await.ok()?,
+        let (uri, document) = match self.open_document(&r.file).await {
+            Some(open) => open,
+            None => (
+                Url::from_file_path(&r.file).ok()?,
+                tokio::fs::read_to_string(&r.file).await.ok()?,
+            ),
         };
         let range = ref_range(&document, &model.sql, r, name)?;
         Some(Location { uri, range })
@@ -2033,12 +2050,18 @@ impl LanguageServer for RockyLsp {
         }
     }
 
-    async fn did_close(&self, _params: DidCloseTextDocumentParams) {
-        // Intentionally do NOT evict the salsa `SourceFile` or the
-        // `self.documents` cache. Re-opening the same file is the
-        // common case for a re-launched editor session, and keeping
-        // the entry means `parse_file` stays warm across the close /
-        // re-open round-trip. The salsa storage cost is one
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        // The buffer is gone, and the file can now change on disk without
+        // a `didChange`, so later reads of it go to disk.
+        self.documents
+            .write()
+            .await
+            .remove(&params.text_document.uri.to_string());
+
+        // Intentionally do NOT evict the salsa `SourceFile`. Re-opening
+        // the same file is the common case for a re-launched editor
+        // session, and keeping the entry means `parse_file` stays warm
+        // across the close / re-open round-trip. The salsa storage cost is one
         // memoized `Arc<RockyFile>` per file — bounded by the
         // workspace size, not by editing churn.
     }
@@ -2671,7 +2694,18 @@ impl LanguageServer for RockyLsp {
             .iter()
             .filter(|((_, col_name), _)| col_name == &word)
             .flat_map(|(_, refs)| refs);
-        for r in model_refs.chain(column_refs) {
+        let refs: Vec<&RefLocation> = model_refs.chain(column_refs).collect();
+
+        // The compiler does not record every place that names a model.
+        if let Some(file) = untracked_mention(result, &word, &refs) {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "cannot rename `{word}`: {} names it in a place the rename cannot edit (a \
+                 quoted name, a subquery, a `UNION` branch, a CTE or a table qualifier)",
+                file.display()
+            )));
+        }
+
+        for r in refs {
             // A rename that skips a reference leaves the project broken, so
             // one unplaced reference refuses the whole rename.
             let Some(location) = self.locate_ref(result, r, &word).await else {
@@ -4145,6 +4179,74 @@ fn ref_range(document: &str, sql: &str, r: &RefLocation, name: &str) -> Option<R
         position_at(document, start)?,
         position_at(document, end)?,
     ))
+}
+
+/// The first authored model whose SQL names the model `name` in a place that
+/// `refs` does not hold. `None` when `name` is not a model.
+///
+/// Read from the tokens, so no SQL shape is left out. A name after `AS` is an
+/// alias, and one qualified by another schema is another table.
+fn untracked_mention<'a>(
+    result: &'a CompileResult,
+    name: &str,
+    refs: &[&RefLocation],
+) -> Option<&'a Path> {
+    let models = &result.project.models;
+    let target = models.iter().find(|m| m.config.name == name)?;
+    let schema = &target.config.target.schema;
+    let known: HashSet<(&Path, usize, usize)> = refs
+        .iter()
+        .map(|r| (r.file.as_path(), r.line, r.col))
+        .collect();
+
+    let authored = models.iter().filter(|m| {
+        // The generated latest-version view has no text to edit (#3275).
+        !m.config
+            .governance
+            .version
+            .as_ref()
+            .is_some_and(rocky_core::model_governance::ModelVersionInfo::is_latest_alias)
+    });
+    for model in authored {
+        let dialect = result
+            .project
+            .target_dialects
+            .parse_dialect(&model.config.name);
+        let file = model.file_path.as_path();
+        let Ok(tokens) = dialect.tokenize(&model.sql) else {
+            return Some(file);
+        };
+        let tokens: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let Token::Word(word) = &token.token else {
+                continue;
+            };
+            if !word.value.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match i.checked_sub(1).map(|p| &tokens[p].token) {
+                Some(Token::Word(before)) if before.keyword == Keyword::AS => continue,
+                Some(Token::Period) => {
+                    let qualifier = i.checked_sub(2).map(|p| &tokens[p].token);
+                    if !matches!(
+                        qualifier,
+                        Some(Token::Word(q)) if q.value.eq_ignore_ascii_case(schema)
+                    ) {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let start = token.span.start;
+            if !known.contains(&(file, start.line as usize, start.column as usize)) {
+                return Some(file);
+            }
+        }
+    }
+    None
 }
 
 /// The LSP position of byte `offset` in `text`.
@@ -8393,15 +8495,8 @@ mod tests {
         }
     }
 
-    /// Compile `files` as a models directory, then ask for a rename and the
-    /// references of the model name the cursor is on in `reader.sql`.
-    async fn rename_in_project(
-        files: &[(&str, &str)],
-    ) -> (
-        tempfile::TempDir,
-        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
-        Vec<Location>,
-    ) {
+    /// Compile `files` as a models directory and serve the result.
+    async fn serve_project(files: &[(&str, &str)]) -> (tempfile::TempDir, LspService<RockyLsp>) {
         use futures::StreamExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8419,16 +8514,29 @@ mod tests {
         let server = service.inner();
         *server.compile_result.write().await = Some(result);
         server.init_done.store(true, Ordering::SeqCst);
+        (tmp, service)
+    }
 
-        let reader = tmp.path().join("reader.sql");
-        let uri = Url::from_file_path(&reader).unwrap();
-        let text = std::fs::read_to_string(&reader).unwrap();
+    /// Ask for a rename and the references of the model name the cursor is on
+    /// in the open buffer `text` of `uri`.
+    async fn rename_at(
+        server: &RockyLsp,
+        uri: Url,
+        text: &str,
+    ) -> (
+        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
+        Vec<Location>,
+    ) {
         let (line, column) = text
             .lines()
             .enumerate()
             .find_map(|(i, l)| Some((i, l.find("orders_v1")?)))
             .unwrap();
-        server.documents.write().await.insert(uri.to_string(), text);
+        server
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), text.to_string());
         let at = TextDocumentPositionParams {
             text_document: TextDocumentIdentifier { uri },
             position: Position::new(line as u32, column as u32),
@@ -8452,7 +8560,107 @@ mod tests {
             .await
             .unwrap()
             .unwrap_or_default();
+        (edit, references)
+    }
+
+    /// [`rename_at`] on `reader.sql` as it is on disk.
+    async fn rename_in_project(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
+        Vec<Location>,
+    ) {
+        let (tmp, service) = serve_project(files).await;
+        let reader = tmp.path().join("reader.sql");
+        let uri = Url::from_file_path(&reader).unwrap();
+        let text = std::fs::read_to_string(&reader).unwrap();
+        let (edit, references) = rename_at(service.inner(), uri, &text).await;
         (tmp, edit, references)
+    }
+
+    /// A buffer is found when the client encodes its URI another way, so
+    /// unsaved text refuses the rename and an edit keeps the client's URI.
+    #[tokio::test]
+    async fn rename_reads_the_open_buffer_under_the_clients_uri() {
+        let (tmp, service) = serve_project(&VERSIONED_PROJECT).await;
+        let plain = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+        let encoded = Url::parse(&plain.as_str().replace("reader.sql", "%72eader.sql")).unwrap();
+        assert_ne!(plain, encoded);
+
+        let saved = "SELECT id FROM orders_v1\n";
+        let (edit, _) = rename_at(service.inner(), encoded.clone(), saved).await;
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        assert_eq!(changes.keys().collect::<Vec<_>>(), [&encoded]);
+
+        let unsaved = "SELECT id, id AS unsaved FROM orders_v1\n";
+        let (edit, references) = rename_at(service.inner(), encoded, unsaved).await;
+        assert!(edit.is_err(), "{edit:?}");
+        assert!(references.is_empty(), "{references:?}");
+    }
+
+    /// A closed file is read from disk, not from its last buffer.
+    #[tokio::test]
+    async fn rename_reads_a_closed_file_from_disk() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.sql", "SELECT id FROM orders_v1\n"));
+        files.push(("other.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        let other = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: other.clone(),
+                    language_id: "sql".to_string(),
+                    version: 1,
+                    text: "SELECT 0 AS stale\n".to_string(),
+                },
+            })
+            .await;
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: other },
+            })
+            .await;
+
+        let reader = Url::from_file_path(tmp.path().join("reader.sql")).unwrap();
+        let (edit, references) = rename_at(server, reader, "SELECT id FROM orders_v1\n").await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 2);
+        assert_eq!(references.len(), 2, "{references:?}");
+    }
+
+    /// The compiler records no reference for these, so editing the rest would
+    /// break the project.
+    #[tokio::test]
+    async fn rename_is_refused_when_a_mention_is_not_recorded() {
+        for sql in [
+            "SELECT id FROM \"orders_v1\"\n",
+            "SELECT 1 AS id UNION ALL SELECT id FROM orders_v1\n",
+            "SELECT id FROM (SELECT id FROM orders_v1) t\n",
+            "SELECT orders_v1.id FROM orders_v1\n",
+            "SELECT id FROM main.orders_v1\n",
+        ] {
+            let mut files = VERSIONED_PROJECT.to_vec();
+            files.push(("other.sql", sql));
+            files.push(("other.toml", ""));
+            let (_tmp, edit, _) = rename_in_project(&files).await;
+            let error = edit.expect_err(sql);
+            assert!(error.message.contains("other.sql"), "{sql}: {error:?}");
+        }
+    }
+
+    /// An alias and a table of another schema are not mentions of the model.
+    #[tokio::test]
+    async fn rename_ignores_an_alias_and_another_schemas_table() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push((
+            "other.sql",
+            "SELECT 1 AS orders_v1, id FROM raw.orders_v1\n",
+        ));
+        files.push(("other.toml", ""));
+        let (_tmp, edit, _) = rename_in_project(&files).await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
     }
 
     const VERSIONED_PROJECT: [(&str, &str); 6] = [
