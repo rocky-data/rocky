@@ -1630,14 +1630,21 @@ fn exact_relation(
     if answering.len() < 2 || answering.iter().all(|(_, t)| t.alias.is_none()) {
         return None;
     }
-    let mut exact = answering.into_iter().filter(|(_, t)| {
+    let mut exact = answering.iter().filter(|(_, t)| {
         t.binding_name()
             .is_some_and(|binding| same_ident(rules, &binding, qualifier) == Some(true))
     });
-    match (exact.next(), exact.next()) {
-        (Some((index, _)), None) => Some(index),
-        _ => None,
-    }
+    let (Some(&(index, _)), None) = (exact.next(), exact.next()) else {
+        return None;
+    };
+    // Type inference still merges the two relations (#3196). The nullable bit
+    // of a sub-query or `WITH` name can be a guess, and an edge to the named
+    // table would then prove it: `E022` would refuse a valid model. Keep the
+    // old answer then.
+    let other_can_guess = answering.iter().any(|&(other, t)| {
+        other != index && (t.name == "(subquery)" || t.binding != TableBinding::Physical)
+    });
+    (!other_can_guess).then_some(index)
 }
 
 /// Whether two relations of one `FROM` answer to one name ignoring case.
@@ -6247,6 +6254,24 @@ mod shared_name_tests {
             let sql = format!("WITH c AS (SELECT a FROM t2) SELECT o.a FROM {from} WHERE o.a = 1");
             check(&sql, POSTGRES, &["t2"], &["t2"]);
         }
+    }
+
+    /// A sub-query or `WITH` name under the other alias keeps the old answer
+    /// (#3196).
+    #[test]
+    fn a_shared_name_with_a_sub_query_or_with_name_reads_as_before() {
+        check(
+            "SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN (SELECT a FROM t2) AS o",
+            POSTGRES,
+            &["(subquery)"],
+            &[],
+        );
+        check(
+            "WITH c AS (SELECT a FROM t2) SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN c AS o",
+            POSTGRES,
+            &["t2"],
+            &[],
+        );
     }
 
     #[test]
