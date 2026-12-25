@@ -868,16 +868,56 @@ pub fn needs_model_attributes(
     decisions: &[PolicyDecisionRecord],
     marker_freezes: &[crate::freeze_marker::ActiveMarkerFreeze],
 ) -> bool {
+    reads_model_attributes(
+        policy,
+        principal,
+        capability,
+        Some(name),
+        decisions,
+        marker_freezes,
+    )
+}
+
+/// [`needs_model_attributes`] for a gate that does not know the names yet:
+/// whether any rule or active freeze is scoped by model attributes.
+#[must_use]
+pub fn any_scope_reads_model_attributes(
+    policy: &PolicyConfig,
+    principal: PolicyPrincipal,
+    capability: PolicyCapability,
+    decisions: &[PolicyDecisionRecord],
+    marker_freezes: &[crate::freeze_marker::ActiveMarkerFreeze],
+) -> bool {
+    reads_model_attributes(
+        policy,
+        principal,
+        capability,
+        None,
+        decisions,
+        marker_freezes,
+    )
+}
+
+fn reads_model_attributes(
+    policy: &PolicyConfig,
+    principal: PolicyPrincipal,
+    capability: PolicyCapability,
+    name: Option<&str>,
+    decisions: &[PolicyDecisionRecord],
+    marker_freezes: &[crate::freeze_marker::ActiveMarkerFreeze],
+) -> bool {
     let by_rule = policy.rules.iter().any(|rule| {
         let scope = &rule.scope;
         rule.principal == principal
             && rule.capability.matches_input(capability)
             && !scope.any
-            && (scope.models.is_empty()
-                || scope
-                    .models
-                    .iter()
-                    .any(|pat| glob_match(pat.expose(), name)))
+            && name.is_none_or(|name| {
+                scope.models.is_empty()
+                    || scope
+                        .models
+                        .iter()
+                        .any(|pat| glob_match(pat.expose(), name))
+            })
             && (!scope.tags.is_empty()
                 || !scope.classifications.is_empty()
                 || !scope.exclude_classifications.is_empty()
