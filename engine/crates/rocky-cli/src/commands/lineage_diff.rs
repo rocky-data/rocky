@@ -269,17 +269,24 @@ fn unattributed_mention(
     // A reference qualified by a top-level alias that resolves to some
     // *other* physical relation is provably not the removed column. Anything
     // else with the column's name is a mention lineage did not attribute.
+    let answers = |t: &rocky_sql::lineage::TableReference, qualifier: &str| {
+        t.alias
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
+            || (t.alias.is_none() && t.name.eq_ignore_ascii_case(qualifier))
+    };
+    // The qualifier has lost its quotes, so in `t1 AS "O" JOIN upstream AS o`
+    // it may name either relation (#3183). Neither is then proven.
     let other_relation = |qualifier: &str| {
         lineage.source_tables.iter().any(|t| {
             t.binding == rocky_sql::lineage::TableBinding::Physical
                 && t.name != "(subquery)"
                 && !names_upstream(&t.name)
-                && (t
-                    .alias
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
-                    || (t.alias.is_none() && t.name.eq_ignore_ascii_case(qualifier)))
-        })
+                && answers(t, qualifier)
+        }) && !lineage
+            .source_tables
+            .iter()
+            .any(|t| names_upstream(&t.name) && answers(t, qualifier))
     };
     let ambiguous = refs.iter().find(|r| {
         r.column.eq_ignore_ascii_case(column) && !r.qualifier.as_deref().is_some_and(other_relation)
@@ -792,6 +799,32 @@ mod tests {
     /// orders` after `WITH "Orders"`, may be the table or the `WITH` name. It has no compile edge and no column edge,
     /// so a consumer whose only read is that one must be `unknown`, not left
     /// out. On DuckDB it is the `WITH` name: not a consumer.
+    /// #3183: `o.status` in a sub-query has no lineage edge. The qualifier
+    /// has lost its quotes, so it may name `other` (`AS "O"`) or the upstream
+    /// (`AS o`): neither is proven, and the consumer stays listed.
+    #[test]
+    fn a_mention_through_a_shared_name_is_an_unknown_consumer() {
+        use rocky_compiler::operand_check::OperandDialect;
+        let orders = "SELECT 1 AS id, 'x' AS status";
+        let before = "SELECT o.status AS s FROM orders AS o";
+        let after = "SELECT o.id AS s FROM other AS \"O\" JOIN orders AS o ON TRUE \
+                     WHERE EXISTS (SELECT 1 WHERE o.status = 'x')";
+        let tmp = TempDir::new().unwrap();
+        let compile = |side: &str, mart: &str, orders: &str| {
+            compile_on(
+                &tmp.path().join(side),
+                &[("orders", orders), ("other", orders), ("mart", mart)],
+                OperandDialect::Postgres,
+            )
+        };
+        let base = compile("base", before, orders);
+        let head = compile("head", after, "SELECT 1 AS id");
+        let impacts =
+            classify_removed_column_consumers("orders", "status", Some(&base), Some(&head));
+        assert_eq!(impacts.len(), 1, "{impacts:?}");
+        assert_eq!(impacts[0].status, ConsumerImpactStatus::Unknown);
+    }
+
     #[test]
     fn a_read_that_may_be_a_with_name_is_an_unknown_consumer() {
         use rocky_compiler::operand_check::OperandDialect;

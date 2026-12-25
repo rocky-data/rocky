@@ -6,15 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
     Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions, WindowSpec,
-    WindowType,
+    TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 
 use crate::dialect::ParseDialect;
-use crate::with_names::{WithNames, WithRead};
+use crate::with_names::{NameRules, WithNames, WithRead, same_name as same_ident};
 
 /// How a column value is transformed from source to target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -683,6 +683,10 @@ pub struct TableReference {
     pub name: String,
     /// Alias if any.
     pub alias: Option<String>,
+    /// Whether [`Self::alias`] was written in quotes (#3183). Read during
+    /// extraction only; not serialized.
+    #[serde(skip)]
+    alias_quoted: bool,
     /// Whether this name is a real relation or a `WITH`-bound CTE (#1892).
     ///
     /// `#[serde(default)]` so a `LineageResult` cached by an older build
@@ -785,6 +789,25 @@ pub struct TableReference {
 }
 
 impl TableReference {
+    /// The name a column qualifies this relation by: its alias, else the
+    /// last part of its name, with whether it was quoted.
+    fn binding_name(&self) -> Option<Ident> {
+        let (value, quoted) = match &self.alias {
+            Some(alias) => (alias.clone(), self.alias_quoted),
+            None => {
+                let last = self.name.rsplit('.').next()?;
+                let value = crate::with_names::unquoted(last)?;
+                let quoted = value != last;
+                (value, quoted)
+            }
+        };
+        Some(if quoted {
+            Ident::with_quote('"', value)
+        } else {
+            Ident::new(value)
+        })
+    }
+
     /// Whether the qualifier `name` of a star is certain to be this relation.
     fn is_qualified_by(&self, name: &str) -> bool {
         let same = |own: &str| {
@@ -1575,11 +1598,108 @@ fn compose_multi_origin_transform(outer: &TransformKind) -> TransformKind {
     }
 }
 
+/// Starts the qualifier [`mark_qualifiers`] writes. SQL cannot spell it.
+const MARK: char = '\u{1}';
+
+/// The relation a marked qualifier stands for.
+fn marked_relation<'a>(
+    qualifier: &str,
+    source_tables: &'a [TableReference],
+) -> Option<&'a TableReference> {
+    source_tables.get(qualifier.strip_prefix(MARK)?.parse::<usize>().ok()?)
+}
+
+/// The one relation `qualifier` names by the warehouse's case and quote
+/// rules, when several answer to it ignoring case (#3183): in
+/// `t1 AS "O" JOIN t2 AS o`, PostgreSQL reads `o.id` from `t2`. `None` when
+/// fewer than two answer, none of them by an alias (#3196), or the rules do
+/// not single one out.
+fn exact_relation(
+    qualifier: &Ident,
+    source_tables: &[TableReference],
+    rules: NameRules,
+) -> Option<usize> {
+    let answering: Vec<(usize, &TableReference)> = source_tables
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| match &t.alias {
+            Some(alias) => alias.eq_ignore_ascii_case(&qualifier.value),
+            None => t.may_be_named(&qualifier.value),
+        })
+        .collect();
+    if answering.len() < 2 || answering.iter().all(|(_, t)| t.alias.is_none()) {
+        return None;
+    }
+    let mut exact = answering.into_iter().filter(|(_, t)| {
+        t.binding_name()
+            .is_some_and(|binding| same_ident(rules, &binding, qualifier) == Some(true))
+    });
+    match (exact.next(), exact.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
+
+/// Whether two relations of one `FROM` answer to one name ignoring case.
+fn has_shared_name(source_tables: &[TableReference]) -> bool {
+    let names: Vec<String> = source_tables
+        .iter()
+        .filter_map(|t| t.binding_name())
+        .map(|name| name.value.to_ascii_lowercase())
+        .collect();
+    names.iter().collect::<HashSet<_>>().len() < names.len()
+}
+
+/// Rewrite each column qualifier of `node`, outside nested queries, that
+/// [`exact_relation`] settles. The column is then read from that relation,
+/// not from the first one that answers ignoring case.
+fn mark_qualifiers<V: VisitMut>(node: &mut V, source_tables: &[TableReference], rules: NameRules) {
+    struct Marker<'a> {
+        query_depth: usize,
+        source_tables: &'a [TableReference],
+        rules: NameRules,
+    }
+    impl VisitorMut for Marker<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.query_depth == 0
+                && let Expr::CompoundIdentifier(parts) = expr
+                && parts.len() >= 2
+            {
+                let at = parts.len() - 2;
+                if let Some(index) = exact_relation(&parts[at], self.source_tables, self.rules) {
+                    parts[at] = Ident::new(format!("{MARK}{index}"));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = node.visit(&mut Marker {
+        query_depth: 0,
+        source_tables,
+        rules,
+    });
+}
+
 /// The relation a column reference names: by alias first, then by name.
 fn find_relation<'a>(
     table: &str,
     source_tables: &'a [TableReference],
 ) -> Option<&'a TableReference> {
+    if let Some(relation) = marked_relation(table, source_tables) {
+        return Some(relation);
+    }
     source_tables
         .iter()
         .find(|t| {
@@ -1611,10 +1731,12 @@ enum CteRead {
 fn read_through_cte(table: &str, column: &str, source_tables: &[TableReference]) -> CteRead {
     // An aliased relation is named by its alias only: in `orders AS o`, the
     // qualifier `orders` cannot name it.
-    let by_alias = source_tables.iter().find(|t| {
-        t.alias
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(table))
+    let by_alias = marked_relation(table, source_tables).or_else(|| {
+        source_tables.iter().find(|t| {
+            t.alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(table))
+        })
     });
     let relation = match by_alias {
         Some(relation) => relation,
@@ -2206,7 +2328,16 @@ fn extract_query_lineage(query: &Query, outer_ctes: &CteScope) -> Result<Lineage
         result.add_nested(found);
     }
     if let SetExpr::Select(select) = query.body.as_ref() {
-        let edges = extract_order_limit(query, select, &result.source_tables);
+        let marked = has_shared_name(&result.source_tables).then(|| {
+            let mut marked = (query.clone(), select.clone());
+            mark_qualifiers(&mut marked.0.order_by, &result.source_tables, ctes.rules());
+            mark_qualifiers(marked.1.as_mut(), &result.source_tables, ctes.rules());
+            marked
+        });
+        let (ordered, traced) = marked
+            .as_ref()
+            .map_or((query, select.as_ref()), |(q, s)| (q, s.as_ref()));
+        let edges = extract_order_limit(ordered, traced, &result.source_tables);
         for edge in edges {
             for edge in resolve_row_selection(edge, &result.source_tables) {
                 if !result.row_selection.contains(&edge) {
@@ -2301,9 +2432,16 @@ fn extract_set_expr_lineage(
                 nested.push(&t.name, t.binding);
             }
             let alias_map = early_alias_map(&source_tables);
+            let marked = has_shared_name(&source_tables).then(|| {
+                let mut marked = select.clone();
+                mark_qualifiers(marked.as_mut(), &source_tables, ctes.rules());
+                marked
+            });
+            let traced = marked.as_deref().unwrap_or(select);
             let (columns, has_star, unresolved_projections) =
-                extract_select_columns(&select.projection, &alias_map, &source_tables);
-            let row_selection = extract_row_selection(select, &alias_map, &source_tables);
+                extract_select_columns(&traced.projection, &alias_map, &source_tables);
+            let row_selection =
+                extract_row_selection(traced, &alias_map, &source_tables, ctes.rules());
 
             let mut result = LineageResult {
                 source_tables,
@@ -2474,6 +2612,7 @@ fn table_read(
         name: name.to_string(),
         column_list,
         alias: alias.map(|a| a.name.value.clone()),
+        alias_quoted: alias.is_some_and(|a| a.name.quote_style.is_some()),
         binding,
         derived_columns: None,
         derived_sources,
@@ -2560,6 +2699,7 @@ fn derived_read(
         TableReference {
             name: "(subquery)".to_string(),
             alias: Some(alias.name.value.clone()),
+            alias_quoted: alias.name.quote_style.is_some(),
             binding: TableBinding::Physical,
             derived_columns,
             derived_sources,
@@ -2686,6 +2826,9 @@ fn early_alias_map(tables: &[TableReference]) -> HashMap<String, String> {
 /// A qualifier that [`early_alias_map`] kept as an alias, rewritten to its
 /// relation's name, as the alias map would have done.
 fn renamed_qualifier(table: String, source_tables: &[TableReference]) -> String {
+    if let Some(relation) = marked_relation(&table, source_tables) {
+        return relation.name.clone();
+    }
     if source_tables.len() <= 1 {
         return table;
     }
@@ -2977,10 +3120,12 @@ fn dedup_relation_key(
     source_tables: &[TableReference],
 ) -> (String, Option<TableBinding>) {
     if source_tables.len() > 1 {
-        let by_alias = source_tables.iter().find(|t| {
-            t.alias
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
+        let by_alias = marked_relation(qualifier, source_tables).or_else(|| {
+            source_tables.iter().find(|t| {
+                t.alias
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(qualifier))
+            })
         });
         let relation = by_alias.or_else(|| {
             let mut named = source_tables
@@ -3284,6 +3429,19 @@ fn relation_name(factor: &TableFactor) -> Option<String> {
     }
 }
 
+/// [`relation_name`] as the identifier written: the alias, else the last
+/// part of the table's name.
+fn relation_ident(factor: &TableFactor) -> Option<Ident> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => alias
+            .as_ref()
+            .map(|a| a.name.clone())
+            .or_else(|| name.0.last().and_then(|part| part.as_ident()).cloned()),
+        TableFactor::Derived { alias: Some(a), .. } => Some(a.name.clone()),
+        _ => None,
+    }
+}
+
 /// The constraint and optional ASOF match condition of a join operator.
 fn join_parts(op: &JoinOperator) -> (Option<&JoinConstraint>, Option<&Expr>) {
     match op {
@@ -3339,6 +3497,7 @@ fn extract_row_selection(
     select: &Select,
     alias_map: &HashMap<String, String>,
     source_tables: &[TableReference],
+    rules: NameRules,
 ) -> Vec<RowSelectionLineage> {
     let mut out: Vec<RowSelectionLineage> = Vec::new();
     let mut push = |refs: Vec<ColumnRef>, kind: RowSelectionKind, target: Option<&str>| {
@@ -3358,9 +3517,19 @@ fn extract_row_selection(
 
     // JOIN keys.
     for twj in &select.from {
-        let mut preceding: Vec<Option<String>> = vec![relation_name(&twj.relation)];
+        // The name a `USING` column is read from on each side, marked like a
+        // written qualifier when another relation shares it.
+        let side_of = |factor: &TableFactor| {
+            let exact = relation_ident(factor)
+                .and_then(|ident| exact_relation(&ident, source_tables, rules));
+            match exact {
+                Some(index) => Some(format!("{MARK}{index}")),
+                None => relation_name(factor),
+            }
+        };
+        let mut preceding: Vec<Option<String>> = vec![side_of(&twj.relation)];
         for join in &twj.joins {
-            let right = relation_name(&join.relation);
+            let right = side_of(&join.relation);
             let (constraint, match_condition) = join_parts(&join.join_operator);
             if let Some(cond) = match_condition {
                 push(column_refs(cond), RowSelectionKind::JoinKey, None);
@@ -5977,5 +6146,154 @@ mod tests {
             "{:?}",
             r.row_selection
         );
+    }
+}
+
+/// #3183: a column qualifier that two relations answer to ignoring case.
+#[cfg(test)]
+mod shared_name_tests {
+    use super::*;
+    use crate::with_names::NameRule;
+
+    const POSTGRES: NameRules = NameRules::only(NameRule::UnquotedLower);
+    const SNOWFLAKE: NameRules = NameRules::IGNORE_CASE.with(NameRule::UnquotedUpper);
+    const REDSHIFT: NameRules = NameRules::IGNORE_CASE.with(NameRule::UnquotedLower);
+
+    /// The tables the value edges, then the row-selection edges, name.
+    fn tables(sql: &str, rules: NameRules) -> (Vec<String>, Vec<String>) {
+        let dialect = ParseDialect {
+            with_names: rules,
+            ..ParseDialect::UNTARGETED
+        };
+        let result = extract_lineage_with(sql, dialect).unwrap();
+        let name = |t: &Option<String>| t.clone().unwrap_or_default();
+        (
+            result
+                .columns
+                .iter()
+                .map(|c| name(&c.source_table))
+                .collect(),
+            result
+                .row_selection
+                .iter()
+                .map(|r| name(&r.source_table))
+                .collect(),
+        )
+    }
+
+    fn check(sql: &str, rules: NameRules, value: &[&str], rows: &[&str]) {
+        let (got_value, got_rows) = tables(sql, rules);
+        assert_eq!(got_value, value, "value edges of {sql} under {rules:?}");
+        assert_eq!(got_rows, rows, "row edges of {sql} under {rules:?}");
+    }
+
+    #[test]
+    fn a_qualifier_reads_the_alias_the_warehouse_names() {
+        // Either order of the two relations, and both spellings of the read.
+        for from in [
+            "t1 AS \"O\" CROSS JOIN t2 AS o",
+            "t2 AS o CROSS JOIN t1 AS \"O\"",
+        ] {
+            for rules in [POSTGRES, REDSHIFT] {
+                let sql = format!("SELECT o.a FROM {from} WHERE O.b = 1");
+                check(&sql, rules, &["t2"], &["t2"]);
+            }
+            let sql = format!("SELECT \"O\".a FROM {from} WHERE \"O\".b = 1");
+            check(&sql, POSTGRES, &["t1"], &["t1"]);
+        }
+        // Snowflake folds an unquoted name to upper case.
+        for from in [
+            "t1 AS \"o\" CROSS JOIN t2 AS o",
+            "t2 AS o CROSS JOIN t1 AS \"o\"",
+        ] {
+            let sql = format!("SELECT o.a, \"o\".c FROM {from}");
+            check(&sql, SNOWFLAKE, &["t2", "t1"], &[]);
+        }
+    }
+
+    #[test]
+    fn a_quoted_qualifier_reads_the_table_past_an_alias_of_another_case() {
+        for from in [
+            "raw.\"O\" CROSS JOIN raw.t2 AS o",
+            "raw.t2 AS o CROSS JOIN raw.\"O\"",
+        ] {
+            let sql = format!("SELECT \"O\".a, o.b FROM {from}");
+            check(&sql, POSTGRES, &["raw.\"O\"", "raw.t2"], &[]);
+        }
+    }
+
+    #[test]
+    fn a_using_column_and_an_order_key_read_the_named_alias() {
+        check(
+            "SELECT 1 AS x FROM t1 AS \"O\" JOIN t2 AS o USING (k)",
+            POSTGRES,
+            &[""],
+            &["t2", "t1"],
+        );
+        check(
+            "SELECT 1 AS x FROM t2 AS o CROSS JOIN t1 AS \"O\" ORDER BY \"O\".k LIMIT 1",
+            POSTGRES,
+            &[""],
+            &["t1"],
+        );
+    }
+
+    #[test]
+    fn a_column_read_through_a_with_name_keeps_the_named_alias() {
+        for from in [
+            "t1 AS \"O\" CROSS JOIN c AS o",
+            "c AS o CROSS JOIN t1 AS \"O\"",
+        ] {
+            let sql = format!("WITH c AS (SELECT a FROM t2) SELECT o.a FROM {from} WHERE o.a = 1");
+            check(&sql, POSTGRES, &["t2"], &["t2"]);
+        }
+    }
+
+    #[test]
+    fn two_aliases_of_one_column_are_two_reads() {
+        check(
+            "SELECT o.a + \"O\".a AS s FROM t1 AS \"O\" CROSS JOIN t2 AS o",
+            POSTGRES,
+            &["t2", "t1"],
+            &[],
+        );
+    }
+
+    /// Where the rules do not tell the two names apart, the query is not
+    /// valid SQL there, and the answer stays what it was: the last alias.
+    #[test]
+    fn a_name_the_rules_do_not_settle_reads_as_before() {
+        for rules in [
+            NameRules::IGNORE_CASE,
+            NameRules::only(NameRule::IgnoreAsciiCase),
+        ] {
+            check(
+                "SELECT o.a FROM t1 AS \"O\" CROSS JOIN t2 AS o",
+                rules,
+                &["t2"],
+                &[],
+            );
+        }
+        check(
+            "SELECT o.a FROM t1 AS \"O\" CROSS JOIN t2 AS o",
+            SNOWFLAKE,
+            &["t2"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_marked_qualifier_never_leaves_the_extractor() {
+        let result = extract_lineage_with(
+            "WITH c AS (SELECT * FROM u) SELECT o.a, \"O\".b FROM t1 AS \"O\" \
+             CROSS JOIN c AS o GROUP BY o.a, \"O\".b",
+            ParseDialect {
+                with_names: POSTGRES,
+                ..ParseDialect::UNTARGETED
+            },
+        )
+        .unwrap();
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("\\u0001"), "{json}");
     }
 }
