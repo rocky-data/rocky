@@ -8862,6 +8862,26 @@ mod tests {
         }
     }
 
+    /// A saved `.rocky` file never holds its compiled SQL, so open and saved is
+    /// not unsaved. Its column of the model's name does not stop the rename.
+    #[tokio::test]
+    async fn rename_ignores_a_saved_open_file_with_a_column_of_that_name() {
+        let saved = "from raw_t\nselect { orders_v1 }\n";
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.rocky", saved));
+        files.push(("other.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        let uri = |name: &str| Url::from_file_path(tmp.path().join(name)).unwrap();
+        server
+            .documents
+            .write()
+            .await
+            .insert(uri("other.rocky").to_string(), saved.to_string());
+        let (edit, _) = rename_at(server, uri("reader.sql"), "SELECT id FROM orders_v1\n").await;
+        assert_eq!(edit.unwrap().unwrap().changes.unwrap().len(), 1);
+    }
+
     /// The compiler records no reference for these, so editing the rest would
     /// break the project.
     #[tokio::test]
