@@ -134,7 +134,10 @@ impl SqlDialect for DatabricksSqlDialect {
 
         let on_clause = keys
             .iter()
-            .map(|k| format!("t.{k} = s.{k}"))
+            .map(|k| {
+                let q = self.quote_identifier(k);
+                format!("t.{q} = s.{q}")
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
 
@@ -145,7 +148,8 @@ impl SqlDialect for DatabricksSqlDialect {
                     .iter()
                     .map(|c| {
                         validation::validate_identifier(c).map_err(AdapterError::new)?;
-                        Ok(format!("t.{c} = s.{c}"))
+                        let q = self.quote_identifier(c);
+                        Ok(format!("t.{q} = s.{q}"))
                     })
                     .collect::<AdapterResult<Vec<_>>>()?;
                 format!("UPDATE SET {}", sets.join(", "))
@@ -176,7 +180,7 @@ impl SqlDialect for DatabricksSqlDialect {
                     if i > 0 {
                         sql.push_str(", ");
                     }
-                    sql.push_str(col);
+                    sql.push_str(&self.quote_identifier(col));
                 }
             }
         }
@@ -548,7 +552,7 @@ mod tests {
             )
             .unwrap();
         assert!(sql.contains("MERGE INTO cat.sch.tbl AS t"));
-        assert!(sql.contains("ON t.id = s.id"));
+        assert!(sql.contains("ON t.`id` = s.`id`"));
         assert!(sql.contains("WHEN MATCHED THEN UPDATE SET *"));
         assert!(sql.contains("WHEN NOT MATCHED THEN INSERT *"));
     }
@@ -564,8 +568,29 @@ mod tests {
                 &ColumnSelection::Explicit(vec!["status".into(), "amount".into()]),
             )
             .unwrap();
-        assert!(sql.contains("ON t.id = s.id AND t.date = s.date"));
-        assert!(sql.contains("UPDATE SET t.status = s.status, t.amount = s.amount"));
+        assert!(sql.contains("ON t.`id` = s.`id` AND t.`date` = s.`date`"));
+        assert!(sql.contains("UPDATE SET t.`status` = s.`status`, t.`amount` = s.`amount`"));
+    }
+
+    /// #3202: a reserved word stays usable as a merge or select column.
+    #[test]
+    fn merge_and_select_quote_reserved_columns() {
+        let d = dialect();
+        let sql = d
+            .merge_into(
+                "cat.sch.tbl",
+                "SELECT * FROM src",
+                &["order".into()],
+                &ColumnSelection::Explicit(vec!["select".into()]),
+            )
+            .unwrap();
+        assert!(sql.contains("ON t.`order` = s.`order`"), "{sql}");
+        assert!(sql.contains("SET t.`select` = s.`select`"), "{sql}");
+        let cols = ColumnSelection::Explicit(vec!["order".into(), "select".into()]);
+        assert_eq!(
+            d.select_clause(&cols, &[]).unwrap(),
+            "SELECT `order`, `select`"
+        );
     }
 
     #[test]

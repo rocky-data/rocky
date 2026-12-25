@@ -240,7 +240,8 @@ impl SqlDialect for ClickHouseDialect {
                 for col in cols {
                     check_identifier(col)?;
                 }
-                format!("SELECT {}", cols.join(", "))
+                let quoted: Vec<String> = cols.iter().map(|c| self.quote_identifier(c)).collect();
+                format!("SELECT {}", quoted.join(", "))
             }
         };
         if metadata.is_empty() {

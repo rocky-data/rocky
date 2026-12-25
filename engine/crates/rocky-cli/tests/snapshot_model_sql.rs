@@ -188,6 +188,36 @@ fn duckdb_statement_shapes_match_the_e2e_path() {
     assert_eq!(kinds, vec!["MERGE", "INSERT", "INSERT", "UPDATE"]);
 }
 
+/// #3202: the first-load SELECT quotes its key and `updated_at` references in
+/// the form the bare name would resolve to.
+#[test]
+fn bootstrap_quotes_reserved_key_columns() {
+    let mut s = spec(
+        SnapshotChangeStrategy::Timestamp {
+            updated_at: "Modified".into(),
+        },
+        SnapshotHardDeletes::Ignore,
+    );
+    s.unique_key = vec!["order".into()];
+    let now = Utc.with_ymd_and_hms(2026, 10, 4, 12, 0, 0).unwrap();
+    let cases: [(&dyn SqlDialect, &str, &str); 3] = [
+        (&DatabricksSqlDialect, "`order`", "`Modified`"),
+        (&SnowflakeSqlDialect, "\"ORDER\"", "\"MODIFIED\""),
+        (&DuckDbSqlDialect::plain(), "\"order\"", "\"Modified\""),
+    ];
+    for (dialect, key, updated_at) in cases {
+        let sql = generate_snapshot_bootstrap_select(&s, "SELECT 1 AS x", dialect, now).unwrap();
+        assert!(
+            sql.contains(&format!("WHERE source.{key} IS NOT NULL")),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!("CAST(source.{updated_at} AS TIMESTAMP)")),
+            "{sql}"
+        );
+    }
+}
+
 /// Postgres under `merge_mode = "on_conflict"` and Redshift cannot run the
 /// SCD2 MERGE. Every snapshot-model entry point refuses before it emits any
 /// statement: the bootstrap CTAS, the `is_deleted` ALTER, the steady-state
