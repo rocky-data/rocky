@@ -9,7 +9,7 @@ Each rule here comes from a mistake made more than once in this repository. In e
 
 ## When you correct a claim
 
-- **Search for the phrase, not the places you remember.** Comments, docs and tests copy each other's reasons. Search the whole repository: `git grep -n "<distinctive phrase>"`. Then search for the other half of the claim, in other words.
+- **Search for the phrase, not the places you remember.** Comments, docs and tests copy each other's reasons. Search the whole repository: `git grep -n "<distinctive phrase>"`. Then search again for the same claim in different words.
 - **"Safe because it goes through helper H" is a claim about the callers of H.** Reading H proves nothing. List every path that reaches the same result, and check that each one calls H.
 
 ## When a check comes back clean
@@ -29,7 +29,7 @@ Each rule here comes from a mistake made more than once in this repository. In e
 
 ## When you write a test
 
-- **Break the code and watch the test fail.** `scripts/mutation-check.sh` does this and restores the file. Commit first: it refuses a dirty worktree. Do not undo a trial edit with `git restore`, because that also deletes your uncommitted work in the file.
+- **Break the code and watch the test fail.** `scripts/mutation-check.sh` does this and restores the file. Exit 0 means the test failed on the broken code, which is what you want. Exit 1 means it still passed. Commit first: it refuses a dirty worktree. Do not undo a trial edit with `git restore`, because that also deletes your uncommitted work in the file.
 - **Break the place where the code is used, not a constant.** A test that reads the same constant changes with it, and still passes.
 - **If the test passes with the fix removed, look for a second guard.** Another check on the same condition can hide the missing one. Or the test never built the state it names.
 - **Test what a guard accepts, not only what it refuses.** A guard that refuses everything passes every refusal test.
@@ -39,7 +39,7 @@ Each rule here comes from a mistake made more than once in this repository. In e
 ## When you add a guard or a helper
 
 - **Put the guard where the work runs.** `rocky apply` can run a saved plan that an older version wrote. A guard that exists only where the plan is built does not see it. `run_promote_apply` in `rocky-cli/src/commands/branch.rs` checks again at apply time.
-- **Prove that production code calls it.** `git grep -n "<fn name>" -- engine/crates` must show a caller outside the tests. Add a test that goes through the real command and fails when that call is removed.
+- **Prove that production code calls it.** `git grep -n "<fn name>" -- engine` must show a caller outside the tests. Add a test that goes through the real command and fails when that call is removed.
 - **Before you make a shared function stricter, read its tolerant callers.** Look for `if let Ok(..)`, `.ok()`, `let Ok(..) = .. else` and `unwrap_or_default()`. A caller that used a partial result now gets nothing, and may skip a safety check.
 
 ## Related

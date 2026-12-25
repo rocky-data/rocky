@@ -115,7 +115,7 @@ Symptoms and causes:
 | Fixture differs wildly between runs | Playground POC has non-deterministic seed data (rare) or a new timestamp field — extend `WALL_CLOCK_FIELDS` |
 | `capture` prints `==> <name>` but the file is empty | Command exited non-zero AND wrote to stderr, not stdout — check the command manually |
 | `rocky binary not found at engine/target/release/rocky` | Missing release build — run `cd engine && cargo build --release --bin rocky` or `just codegen` |
-| Your change does not show in the fixtures, but CI reports drift | The script used another build. With a shared `CARGO_TARGET_DIR`, or an old `engine/target/debug/rocky`, set `ROCKY_BIN` to the binary you just built |
+| Your change does not show in the fixtures, but CI reports drift | The script used an old `engine/target/debug/rocky`, which it prefers over a release build. Set `ROCKY_BIN` to the binary you just built |
 | A plan ID or a hash changed and you did not mean to change it | Do not commit it. Find the cause first: often a new optional field without `skip_serializing_if` (see `rocky-codegen`) |
 | Partition fixtures missing but main ones present | `02-performance/03-partition-checksum` POC missing or broken — check `ls examples/playground/pocs/02-performance/03-partition-checksum/` |
 

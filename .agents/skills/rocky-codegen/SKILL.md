@@ -96,7 +96,7 @@ Prerequisite: a `rocky` binary. `scripts/regen_fixtures.sh` uses `$ROCKY_BIN`, t
 - **Editing only a comment**: a `///` comment on any type that derives `JsonSchema`, in any crate, becomes a `description` in the schema and in the bindings. Run `just codegen` for comment changes too.
 - **Forgetting the two hand-kept export lists**: codegen writes the module for a new `*Output` type, but not its entry in `sdk/python/src/rocky_sdk/types_generated/__init__.py` or `editors/vscode/src/types/generated/index.ts`. Add both by hand. `test_barrel_completeness.py` and `generatedBarrelCompleteness.test.ts` fail if one is missing.
 - **Adding a value to an output enum**: the generated Python enums refuse an unknown value. A released `rocky-sdk` then raises on the new engine's output. Name the enum in the changelog, and plan an SDK release with the engine release.
-- **Adding an optional field to a config struct**: a run or replication plan records a digest of the config, and the plan ID is a hash of the plan. An unset field that serializes as `null` changes them for every project. Add `skip_serializing_if = "Option::is_none"`, as the fields around it do.
+- **Adding an optional field to a config struct**: a replication plan stores a snapshot of the config and a digest of each section, and the plan ID is a hash of the plan. An unset field that serializes as `null` changes them for every project that uses that struct. Add `skip_serializing_if = "Option::is_none"`, as the fields around it do.
 - **CI drift failure on a PR that did NOT touch output.rs** — usually means someone bumped `datamodel-code-generator` or `json2ts`; re-run `just codegen` locally and commit the deterministic diff.
 
 ## Local belt-and-braces: the pre-commit hook
