@@ -655,7 +655,25 @@ fn apply_ai_sync_proposals(
                     diagnostics
                 );
             }
-            std::fs::write(&model.file_path, &proposal.proposed_source)?;
+            // The proposal is built from the SQL body alone, so it goes
+            // back under the frontmatter that holds the model's settings
+            // (#3270).
+            let source = if rocky_core::models::settings_are_inline(&model.file_path)? {
+                let original = std::fs::read_to_string(&model.file_path)?;
+                rocky_core::models::replace_inline_body(&original, &proposal.proposed_source)
+                    .with_context(|| {
+                        format!(
+                            "refusing to apply proposal for model '{}': cannot read the \
+                             frontmatter of {}",
+                            proposal.model,
+                            model.file_path.display()
+                        )
+                    })?
+            } else {
+                proposal.proposed_source.clone()
+            };
+            rocky_core::staged_file::replace_file(&model.file_path, source.as_bytes())
+                .with_context(|| format!("failed to write {}", model.file_path.display()))?;
             if print {
                 println!("Updated: {}", model.file_path.display());
             }
@@ -1530,6 +1548,83 @@ mod tests {
             saved.models["report"].contains_key("stg"),
             "{:?}",
             saved.models
+        );
+    }
+
+    /// #3270: the proposal holds only the SQL body, so the write must keep
+    /// the frontmatter of an inline model.
+    #[test]
+    fn apply_ai_sync_proposals_keeps_inline_frontmatter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let frontmatter = "---toml\nname = \"report\"\nintent = \"one row per id\"\n\
+                           depends_on = [\"stg\"]\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                           [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"report\"\n---\n\n";
+        std::fs::remove_file(models.join("report.toml")).unwrap();
+        std::fs::write(
+            models.join("report.sql"),
+            format!("{frontmatter}SELECT id FROM stg\n"),
+        )
+        .unwrap();
+        let result = ai_sync_compile(tmp.path());
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        let applied = apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[],
+            &mut AiSyncSnapshot::default(),
+            &ai_sync_snapshot_path(&tmp.path().join("state.redb")),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(applied, vec!["report".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            format!("{frontmatter}SELECT id, name FROM stg\n")
+        );
+    }
+
+    /// #3234: the model is replaced by a rename, never truncated in place. A
+    /// second name for the old file still holds the old bytes.
+    #[test]
+    fn apply_ai_sync_proposals_replaces_the_model_file_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = ai_sync_project(tmp.path(), "SELECT 1 AS id, 'a' AS name");
+        let old = tmp.path().join("old.sql");
+        std::fs::hard_link(models.join("report.sql"), &old).unwrap();
+        let result = ai_sync_compile(tmp.path());
+        let proposal = rocky_ai::sync::SyncProposal {
+            model: "report".into(),
+            intent: "one row per id".into(),
+            current_source: "SELECT id FROM stg".into(),
+            proposed_source: "SELECT id, name FROM stg".into(),
+            upstream_changes: vec![],
+            diff: String::new(),
+        };
+
+        apply_ai_sync_proposals(
+            &[proposal],
+            &result,
+            &[],
+            &mut AiSyncSnapshot::default(),
+            &ai_sync_snapshot_path(&tmp.path().join("state.redb")),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "SELECT id FROM stg");
+        assert_eq!(
+            std::fs::read_to_string(models.join("report.sql")).unwrap(),
+            "SELECT id, name FROM stg"
         );
     }
 
