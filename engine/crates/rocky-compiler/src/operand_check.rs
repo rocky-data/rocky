@@ -602,6 +602,22 @@ impl TargetDialects {
         self.default_schema_is_exact
     }
 
+    /// Whether the SQL of `model` runs only on a warehouse that matches names
+    /// by exact spelling (ClickHouse), so a read reaches a model only when it
+    /// is spelled as the model's target (#3230). A model that can also run on
+    /// a warehouse that ignores case keeps the folded match.
+    #[must_use]
+    pub fn matches_names_exactly(&self, model: &str) -> bool {
+        self.default_schema_is_exact
+            || matches!(
+                self.for_model(model),
+                OperandTarget::Targets { dialects, unruled }
+                    if dialects.is_empty()
+                        && !unruled.is_empty()
+                        && unruled.iter().all(|t| t.eq_ignore_ascii_case("clickhouse"))
+            )
+    }
+
     /// The schema a bare table name is read from, or `None` when Rocky cannot
     /// know it.
     pub fn default_schema(&self) -> Option<&str> {

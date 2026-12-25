@@ -192,7 +192,9 @@ impl<'a> Relations<'a> {
         if read.contains('.') {
             let model = reader_schema
                 .zip(self.model_by_name)
-                .and_then(|(s, by_name)| qualified_upstream_model(read, &s.upstream, by_name));
+                .and_then(|(s, by_name)| {
+                    qualified_upstream_model(read, &s.upstream, by_name, s.exact_names)
+                });
             return Reach::Typed(model.unwrap_or(read).to_string());
         }
         let named = reader_schema.map_or(NamedRead::NotComputed, |s| s.named_read(read));
@@ -1562,10 +1564,11 @@ pub(crate) fn qualified_upstream_model<'m>(
     name: &str,
     upstream: &[String],
     model_by_name: &HashMap<&str, &'m rocky_core::models::Model>,
+    exact_names: bool,
 ) -> Option<&'m str> {
-    use rocky_core::physical_edges::fold_identifier;
-    let parts: Vec<String> = name.split('.').map(fold_identifier).collect();
-    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(String::is_empty) {
+    use rocky_core::physical_edges::{fold_identifier, same_identifier};
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| fold_identifier(p).is_empty()) {
         return None;
     }
     let mut matches = upstream.iter().filter_map(|up| {
@@ -1577,9 +1580,10 @@ pub(crate) fn qualified_upstream_model<'m>(
             return None;
         }
         let target = &model.config.target;
-        let table_matches = fold_identifier(&target.schema) == parts[parts.len() - 2]
-            && fold_identifier(&target.table) == parts[parts.len() - 1];
-        let catalog_matches = parts.len() == 2 || fold_identifier(&target.catalog) == parts[0];
+        let table_matches = same_identifier(&target.schema, parts[parts.len() - 2], exact_names)
+            && same_identifier(&target.table, parts[parts.len() - 1], exact_names);
+        let catalog_matches =
+            parts.len() == 2 || same_identifier(&target.catalog, parts[0], exact_names);
         (table_matches && catalog_matches).then_some(model.config.name.as_str())
     });
     let first = matches.next()?;
@@ -19129,5 +19133,32 @@ mod tests {
             &GenericDialect {},
             "select n from t group by n, upper(n), 1"
         ));
+    }
+
+    /// #3230: a qualified read takes a model's columns only when spelled as
+    /// the model's target, where names match by exact spelling.
+    #[test]
+    fn a_qualified_read_in_another_case_names_no_model_where_names_match_exactly() {
+        let mut orders = make_model("orders", "SELECT 1 AS id");
+        orders.config.target.schema = "main".to_string();
+        orders.config.target.table = "orders".to_string();
+        let by_name = HashMap::from([("orders", &orders)]);
+        let upstream = ["orders".to_string()];
+        for read in ["main.Orders", "Main.orders"] {
+            assert_eq!(
+                qualified_upstream_model(read, &upstream, &by_name, true),
+                None,
+                "{read}"
+            );
+            assert_eq!(
+                qualified_upstream_model(read, &upstream, &by_name, false),
+                Some("orders"),
+                "{read}"
+            );
+        }
+        assert_eq!(
+            qualified_upstream_model("main.orders", &upstream, &by_name, true),
+            Some("orders")
+        );
     }
 }

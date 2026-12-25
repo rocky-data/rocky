@@ -166,8 +166,8 @@ pub struct ContainmentReads {
 /// statement: the `FROM` and every `JOIN`, `WITH` bodies, derived tables,
 /// parenthesised joins, both branches of every set operation, and every
 /// expression sub-query. Each bare table (`TableFactor::Table` with no
-/// arguments) is a read, lowercased as the containment caller reads
-/// `source_tables`.
+/// arguments) is a read, listed as the SQL spells it: the caller knows whether
+/// the warehouse matches names by exact spelling (#3230).
 ///
 /// A one-part name that reads a `WITH` name in scope, on every warehouse
 /// `dialect` stands for ([`ParseDialect::with_names`], #2696), is a reference
@@ -327,7 +327,7 @@ impl Visitor for ReadSetVisitor {
                     _ => Some(&mut self.reads.tables),
                 };
                 if let Some(list) = read {
-                    list.push(written.to_lowercase());
+                    list.push(written);
                 }
                 ControlFlow::Continue(())
             }
@@ -562,8 +562,8 @@ mod tests {
         assert_eq!(reads("SELECT 1"), list(&[]));
         assert_eq!(
             reads("SELECT id FROM Main.SRC"),
-            list(&["main.src"]),
-            "lowercased, as the containment caller reads `source_tables`"
+            list(&["Main.SRC"]),
+            "as the SQL spells it (#3230)"
         );
     }
 
@@ -721,7 +721,7 @@ mod tests {
                 NameRules::ANY,
                 "WITH orders AS (SELECT 1 AS id) SELECT id FROM ORDERS"
             ),
-            list(&["orders"])
+            list(&["ORDERS"])
         );
     }
 

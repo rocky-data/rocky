@@ -1184,7 +1184,10 @@ pub fn build_runtime_dag_with_model_edges(
                 let input = PhysicalEdgeModel::from_model(m)
                     .with_parse_dialect(parse_dialect_of(&m.config.name))
                     .with_effective_catalog(catalog)
-                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"));
+                    .with_two_part_reads_catalog_table(adapter_type == Some("duckdb"))
+                    .with_exact_names(
+                        adapter_type.is_some_and(|t| t.eq_ignore_ascii_case("clickhouse")),
+                    );
                 let input = match adapter {
                     Some(adapter) => input.with_adapter(adapter),
                     None => input,
@@ -4739,6 +4742,55 @@ mod tests {
             phase_index(&runtime.dag, "transformation:a_reader")
                 < phase_index(&runtime.dag, "transformation:z_writer")
         );
+    }
+
+    /// #3230: `rocky run --dag` on ClickHouse derives no edge from a read in
+    /// another case than the target, as `rocky run` does.
+    #[test]
+    fn a_read_in_another_case_orders_nothing_on_clickhouse() {
+        for (adapter_type, ordered) in [("clickhouse", false), ("duckdb", true)] {
+            let mut config = config_with_pipelines(vec![("t", transform_pipeline_on("wh"))]);
+            config.adapters.insert(
+                "wh".into(),
+                serde_json::from_value(serde_json::json!({ "type": adapter_type }))
+                    .expect("adapter fixture"),
+            );
+            let by_pipeline = owned_by_sole_transformation(
+                &config,
+                vec![
+                    model_reading("orders", ("", "main", "orders"), "SELECT 1 AS id"),
+                    model_reading(
+                        "reader",
+                        ("", "main", "reader"),
+                        "SELECT id FROM main.Orders",
+                    ),
+                    model_reading(
+                        "spelled",
+                        ("", "main", "spelled"),
+                        "SELECT id FROM main.orders",
+                    ),
+                ],
+            );
+            let runtime = build_runtime_dag_with_model_edges(
+                &config,
+                &by_pipeline,
+                &[],
+                None,
+                &no_catalog,
+                &[],
+                &|_| rocky_sql::dialect::ParseDialect::UNTARGETED,
+            )
+            .expect("dag");
+            let after_orders = |reader: &str| {
+                has_edge(
+                    &runtime.dag,
+                    "transformation:orders",
+                    &format!("transformation:{reader}"),
+                )
+            };
+            assert_eq!(after_orders("reader"), ordered, "{adapter_type}");
+            assert!(after_orders("spelled"), "{adapter_type}");
+        }
     }
 
     /// The repro shape from #1629's body. `customers` reads
