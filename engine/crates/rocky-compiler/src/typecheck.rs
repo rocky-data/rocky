@@ -779,7 +779,16 @@ fn compute_model_typecheck(
     );
 
     // Extract references from this model's SQL if available.
-    let ref_map = if let Some(model) = model_by_name.get(model_name) {
+    // The `<name>` view over the latest version is skipped: its SQL is
+    // generated, and `file_path` is the version declaration (#3275).
+    let authored = model_by_name.get(model_name).filter(|m| {
+        !m.config
+            .governance
+            .version
+            .as_ref()
+            .is_some_and(rocky_core::model_governance::ModelVersionInfo::is_latest_alias)
+    });
+    let ref_map = if let Some(model) = authored {
         collect_references(
             &model.sql,
             &model.file_path.display().to_string(),

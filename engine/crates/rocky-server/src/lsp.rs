@@ -1647,17 +1647,29 @@ impl RockyLsp {
         }
     }
 
-    /// Convert a RefLocation to an LSP Location.
-    fn ref_to_location(r: &RefLocation) -> Option<Location> {
+    /// Where the reference `r` to `name` is in the file that holds it.
+    ///
+    /// `r` is a position in the compiled SQL, which is not always the text of
+    /// the file (#3275). `None` when `name` has no known place in the file.
+    async fn locate_ref(
+        &self,
+        result: &CompileResult,
+        r: &RefLocation,
+        name: &str,
+    ) -> Option<Location> {
         let uri = Url::from_file_path(&r.file).ok()?;
-        let line = r.line.saturating_sub(1) as u32;
-        Some(Location {
-            uri,
-            range: Range::new(
-                Position::new(line, r.col as u32),
-                Position::new(line, r.end_col as u32),
-            ),
-        })
+        let model = result
+            .project
+            .models
+            .iter()
+            .find(|m| m.file_path == r.file)?;
+        let open = self.documents.read().await.get(&uri.to_string()).cloned();
+        let document = match open {
+            Some(text) => text,
+            None => tokio::fs::read_to_string(&r.file).await.ok()?,
+        };
+        let range = ref_range(&document, &model.sql, r, name)?;
+        Some(Location { uri, range })
     }
 
     /// Compute pre-delta semantic tokens for a model, using the cache
@@ -2567,7 +2579,10 @@ impl LanguageServer for RockyLsp {
 
         // Check if it's a model name
         if let Some(refs) = ref_map.model_refs.get(&word) {
-            let locations: Vec<Location> = refs.iter().filter_map(Self::ref_to_location).collect();
+            let mut locations = Vec::new();
+            for r in refs {
+                locations.extend(self.locate_ref(result, r, &word).await);
+            }
             if !locations.is_empty() {
                 return Ok(Some(locations));
             }
@@ -2577,7 +2592,9 @@ impl LanguageServer for RockyLsp {
         let mut locations = Vec::new();
         for ((_, col_name), refs) in &ref_map.column_refs {
             if col_name == &word {
-                locations.extend(refs.iter().filter_map(Self::ref_to_location));
+                for r in refs {
+                    locations.extend(self.locate_ref(result, r, &word).await);
+                }
             }
         }
         if !locations.is_empty() {
@@ -2647,38 +2664,28 @@ impl LanguageServer for RockyLsp {
 
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
-        // Check if renaming a model
-        if let Some(refs) = ref_map.model_refs.get(&word) {
-            for r in refs {
-                if let Ok(file_uri) = Url::from_file_path(&r.file) {
-                    let line = r.line.saturating_sub(1) as u32;
-                    changes.entry(file_uri).or_default().push(TextEdit {
-                        range: Range::new(
-                            Position::new(line, r.col as u32),
-                            Position::new(line, r.end_col as u32),
-                        ),
-                        new_text: new_name.clone(),
-                    });
-                }
-            }
-        }
-
-        // Also rename column references
-        for ((_, col_name), refs) in &ref_map.column_refs {
-            if col_name == &word {
-                for r in refs {
-                    if let Ok(file_uri) = Url::from_file_path(&r.file) {
-                        let line = r.line.saturating_sub(1) as u32;
-                        changes.entry(file_uri).or_default().push(TextEdit {
-                            range: Range::new(
-                                Position::new(line, r.col as u32),
-                                Position::new(line, r.end_col as u32),
-                            ),
-                            new_text: new_name.clone(),
-                        });
-                    }
-                }
-            }
+        // The references to a model and to a column of that name.
+        let model_refs = ref_map.model_refs.get(&word).into_iter().flatten();
+        let column_refs = ref_map
+            .column_refs
+            .iter()
+            .filter(|((_, col_name), _)| col_name == &word)
+            .flat_map(|(_, refs)| refs);
+        for r in model_refs.chain(column_refs) {
+            // A rename that skips a reference leaves the project broken, so
+            // one unplaced reference refuses the whole rename.
+            let Some(location) = self.locate_ref(result, r, &word).await else {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                    "cannot rename `{word}`: a reference in {} has no known place in the file \
+                     (a `.rocky` model, a macro or variable, a quoted name, or a change not yet \
+                     compiled)",
+                    r.file.display()
+                )));
+            };
+            changes.entry(location.uri).or_default().push(TextEdit {
+                range: location.range,
+                new_text: new_name.clone(),
+            });
         }
 
         if changes.is_empty() {
@@ -4113,6 +4120,31 @@ fn authored_sql_start(document: &str, sql: &str) -> Option<usize> {
     };
     // `body` is a slice of `document`.
     (body == sql).then(|| body.as_ptr() as usize - document.as_ptr() as usize)
+}
+
+/// The range of `name` in `document`, for a reference `r` into the compiled
+/// `sql`. `r` counts lines and characters from 1, as `sqlparser` does.
+///
+/// `None` when `document` does not hold `sql` verbatim, or does not hold
+/// `name` at that place.
+fn ref_range(document: &str, sql: &str, r: &RefLocation, name: &str) -> Option<Range> {
+    let sql_start = authored_sql_start(document, sql)?;
+    let mut lines = sql.split_inclusive('\n');
+    let before: usize = lines
+        .by_ref()
+        .take(r.line.checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let (column, _) = lines.next()?.char_indices().nth(r.col.checked_sub(1)?)?;
+    let start = sql_start + before + column;
+    let end = start + name.len();
+    if document.get(start..end)? != name {
+        return None;
+    }
+    Some(Range::new(
+        position_at(document, start)?,
+        position_at(document, end)?,
+    ))
 }
 
 /// The LSP position of byte `offset` in `text`.
@@ -8359,6 +8391,129 @@ mod tests {
             cast_targets: Arc::default(),
             watch_registration: Arc::default(),
         }
+    }
+
+    /// Compile `files` as a models directory, then ask for a rename and the
+    /// references of the model name the cursor is on in `reader.sql`.
+    async fn rename_in_project(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        tower_lsp::jsonrpc::Result<Option<WorkspaceEdit>>,
+        Vec<Location>,
+    ) {
+        use futures::StreamExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (name, text) in files {
+            std::fs::write(tmp.path().join(name), text).unwrap();
+        }
+        let result = rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+            models_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (service, mut socket) = LspService::new(test_lsp);
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        *server.compile_result.write().await = Some(result);
+        server.init_done.store(true, Ordering::SeqCst);
+
+        let reader = tmp.path().join("reader.sql");
+        let uri = Url::from_file_path(&reader).unwrap();
+        let text = std::fs::read_to_string(&reader).unwrap();
+        let (line, column) = text
+            .lines()
+            .enumerate()
+            .find_map(|(i, l)| Some((i, l.find("orders_v1")?)))
+            .unwrap();
+        server.documents.write().await.insert(uri.to_string(), text);
+        let at = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri },
+            position: Position::new(line as u32, column as u32),
+        };
+        let edit = server
+            .rename(RenameParams {
+                text_document_position: at.clone(),
+                new_name: "sales".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .await;
+        let references = server
+            .references(ReferenceParams {
+                text_document_position: at,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: ReferenceContext {
+                    include_declaration: false,
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        (tmp, edit, references)
+    }
+
+    const VERSIONED_PROJECT: [(&str, &str); 6] = [
+        (
+            "_defaults.toml",
+            "[target]\ncatalog = \"warehouse\"\nschema = \"main\"\n",
+        ),
+        ("orders.toml", "latest_version = 1\n\n[[versions]]\nv = 1\n"),
+        ("orders_v1.sql", "SELECT 1 AS id\n"),
+        ("orders_v1.toml", ""),
+        ("reader.sql", "SELECT id FROM orders_v1\n"),
+        ("reader.toml", ""),
+    ];
+
+    /// #3275: the `orders` view is generated from `orders.toml`, so a rename
+    /// has nothing to edit there. Every other edit covers the name exactly,
+    /// under frontmatter, a leading blank line and a multi-byte character.
+    #[tokio::test]
+    async fn rename_of_a_versioned_model_leaves_the_declaration_alone() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push((
+            "other.sql",
+            "---toml\nname = \"other\"\n---\n\nSELECT 'é😀' AS x, id\nFROM orders_v1\n",
+        ));
+        let (tmp, edit, references) = rename_in_project(&files).await;
+
+        let changes = edit.unwrap().unwrap().changes.unwrap();
+        let mut edited: Vec<String> = Vec::new();
+        for (uri, edits) in &changes {
+            let path = uri.to_file_path().unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(edits.len(), 1, "{name}: {edits:?}");
+            let expected = text.replace("orders_v1", "sales");
+            let Range { start, end } = edits[0].range;
+            assert_eq!(start.line, end.line, "{name}");
+            let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+            let line = &mut lines[start.line as usize];
+            let from = utf16_to_byte_offset(line, start.character as usize);
+            let to = utf16_to_byte_offset(line, end.character as usize);
+            line.replace_range(from..to, &edits[0].new_text);
+            assert_eq!(lines.join("\n"), expected, "{name}");
+            edited.push(name);
+        }
+        edited.sort();
+        assert_eq!(edited, ["other.sql", "reader.sql"]);
+        assert_eq!(references.len(), 2, "{references:?}");
+        drop(tmp);
+    }
+
+    /// A rename that could edit only some references is refused.
+    #[tokio::test]
+    async fn rename_is_refused_when_a_reference_has_no_place_in_its_file() {
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("other.rocky", "from orders_v1\nselect { id }\n"));
+        files.push(("other.toml", ""));
+        let (_tmp, edit, references) = rename_in_project(&files).await;
+
+        let error = edit.unwrap_err();
+        assert!(error.message.contains("other.rocky"), "{error:?}");
+        assert_eq!(references.len(), 1, "{references:?}");
     }
 
     /// Under `[state] namespacing = "pipeline"` the CLI reads, and `rocky
