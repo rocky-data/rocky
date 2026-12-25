@@ -218,6 +218,18 @@ pub(crate) async fn compute_estimate_as(
             }
         }
 
+        // PostgreSQL and Redshift reach a mixed-case column only by its stored
+        // spelling, which `rocky run` reads from the target.
+        if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
+            access.check_deadline()?;
+            model_ir = super::run_incremental::spell_for_existing_target(
+                &model_ir,
+                warehouse_adapter.as_ref(),
+                dialect,
+            )
+            .await;
+        }
+
         // A DuckDB database is open read-only, and DuckDB refuses to plan a
         // write there, so the model's input query is what gets explained.
         // DuckDB's partition replacement is several statements by design;

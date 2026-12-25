@@ -494,6 +494,33 @@ pub(super) async fn spell_for_target(
     Ok(with_stored_spelling(model_ir, &stored, dialect))
 }
 
+/// [`with_stored_spelling`] for a read-only caller (`rocky estimate`), which
+/// runs no model SQL: it describes the target and nothing else.
+///
+/// A target that cannot be described keeps the IR's own names. The `EXPLAIN`
+/// that follows reports why, so the describe error is not returned. A run that
+/// would refuse two columns reaching one ([`refuse_shared_column`]) is not
+/// refused here.
+pub(super) async fn spell_for_existing_target(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+) -> ModelIr {
+    let table = TableRef {
+        catalog: model_ir.target.catalog.clone(),
+        schema: model_ir.target.schema.clone(),
+        table: model_ir.target.table.clone(),
+    };
+    let stored: Vec<String> = match warehouse.describe_table(&table).await {
+        Ok(columns) => columns.into_iter().map(|c| c.name).collect(),
+        Err(error) => {
+            tracing::debug!("describing the target failed: {error}");
+            Vec::new()
+        }
+    };
+    with_stored_spelling(model_ir, &stored, dialect)
+}
+
 /// The column names a MERGE for `model_ir` takes from its configuration: the
 /// keys, and `update_columns` when it is explicit.
 fn merge_names(model_ir: &ModelIr) -> Vec<&str> {
