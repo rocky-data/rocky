@@ -9,8 +9,8 @@ use sqlparser::ast::{
     CastKind, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
     Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, WindowSpec, WindowType,
+    TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, WildcardAdditionalOptions,
+    WindowSpec, WindowType, visit_expressions_mut,
 };
 
 use crate::dialect::ParseDialect;
@@ -1651,51 +1651,27 @@ fn exact_relation(
 fn has_shared_name(source_tables: &[TableReference]) -> bool {
     let names: Vec<String> = source_tables
         .iter()
-        .filter_map(|t| t.binding_name())
+        .filter_map(TableReference::binding_name)
         .map(|name| name.value.to_ascii_lowercase())
         .collect();
     names.iter().collect::<HashSet<_>>().len() < names.len()
 }
 
-/// Rewrite each column qualifier of `node`, outside nested queries, that
-/// [`exact_relation`] settles. The column is then read from that relation,
-/// not from the first one that answers ignoring case.
+/// Rewrite each column qualifier of `node` that [`exact_relation`] settles.
+/// The column is then read from that relation, not from the first one that
+/// answers ignoring case. A nested query has its own `FROM`, and no reader of
+/// the rewritten node looks inside one.
 fn mark_qualifiers<V: VisitMut>(node: &mut V, source_tables: &[TableReference], rules: NameRules) {
-    struct Marker<'a> {
-        query_depth: usize,
-        source_tables: &'a [TableReference],
-        rules: NameRules,
-    }
-    impl VisitorMut for Marker<'_> {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-            self.query_depth += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-            self.query_depth -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-            if self.query_depth == 0
-                && let Expr::CompoundIdentifier(parts) = expr
-                && parts.len() >= 2
-            {
-                let at = parts.len() - 2;
-                if let Some(index) = exact_relation(&parts[at], self.source_tables, self.rules) {
-                    parts[at] = Ident::new(format!("{MARK}{index}"));
-                }
+    let _ = visit_expressions_mut(node, |expr| {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && parts.len() >= 2
+        {
+            let at = parts.len() - 2;
+            if let Some(index) = exact_relation(&parts[at], source_tables, rules) {
+                parts[at] = Ident::new(format!("{MARK}{index}"));
             }
-            ControlFlow::Continue(())
         }
-    }
-    let _ = node.visit(&mut Marker {
-        query_depth: 0,
-        source_tables,
-        rules,
+        ControlFlow::<()>::Continue(())
     });
 }
 
@@ -6238,7 +6214,7 @@ mod shared_name_tests {
             &["t2", "t1"],
         );
         check(
-            "SELECT 1 AS x FROM t2 AS o CROSS JOIN t1 AS \"O\" ORDER BY \"O\".k LIMIT 1",
+            "SELECT 1 AS x FROM t1 AS \"O\" CROSS JOIN t2 AS o ORDER BY \"O\".k LIMIT 1",
             POSTGRES,
             &[""],
             &["t1"],
@@ -6266,10 +6242,11 @@ mod shared_name_tests {
             &["(subquery)"],
             &[],
         );
+        // The old answer names the `WITH` name itself.
         check(
             "WITH c AS (SELECT a FROM t2) SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN c AS o",
             POSTGRES,
-            &["t2"],
+            &["c"],
             &[],
         );
     }
@@ -6282,6 +6259,29 @@ mod shared_name_tests {
             &["t2", "t1"],
             &[],
         );
+    }
+
+    #[test]
+    fn two_aliases_of_one_table_stay_one_read() {
+        check(
+            "SELECT o.a + \"O\".a AS s FROM t1 AS \"O\" CROSS JOIN t1 AS o",
+            POSTGRES,
+            &["t1"],
+            &[],
+        );
+    }
+
+    /// A named sub-query read inside a `WITH` body traces to no table, as it
+    /// does under a name of its own.
+    #[test]
+    fn a_sub_query_read_in_a_with_body_traces_to_no_table() {
+        for alias in ["o", "p"] {
+            let sql = format!(
+                "WITH w AS (SELECT {alias}.a FROM (SELECT a FROM t2) AS {alias} \
+                 CROSS JOIN t1 AS \"O\") SELECT a FROM w"
+            );
+            check(&sql, POSTGRES, &[""], &[]);
+        }
     }
 
     /// Where the rules do not tell the two names apart, the query is not
