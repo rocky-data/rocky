@@ -2604,12 +2604,7 @@ pub fn surrogate_key_metadata_columns(
         .iter()
         .map(|spec| {
             validate_surrogate_key_spec(spec, model)?;
-            let quoted: Vec<String> = spec
-                .columns
-                .iter()
-                .map(|c| dialect.bare_column_identifier(c))
-                .collect();
-            let cols: Vec<&str> = quoted.iter().map(String::as_str).collect();
+            let cols: Vec<&str> = spec.columns.iter().map(String::as_str).collect();
             rocky_ir::MetadataColumn::new(
                 spec.name.clone(),
                 dialect.string_type_name(),

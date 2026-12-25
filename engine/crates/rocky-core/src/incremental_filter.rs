@@ -240,6 +240,15 @@ pub(crate) fn no_watermark_refused(model_ir: &ModelIr) -> SqlGenError {
     ))
 }
 
+/// `column` or `alias.column` with the column quoted. The alias stays as
+/// written, because the model's own SQL declares it.
+fn quote_column_part(filter: &str, dialect: &dyn SqlDialect) -> String {
+    match filter.rsplit_once('.') {
+        Some((alias, column)) => format!("{alias}.{}", dialect.bare_column_identifier(column)),
+        None => dialect.bare_column_identifier(filter),
+    }
+}
+
 /// `<lhs> > (SELECT MAX(<wm>) [- <lookback>] FROM <target>) OR NOT EXISTS
 /// (SELECT 1 FROM <target>)`, parenthesised so it composes with any
 /// surrounding `AND` / `OR`.
@@ -250,7 +259,7 @@ fn predicate(lhs: &str, wm: &Watermark<'_>, target: &str, dialect: &dyn SqlDiale
 
 /// `MAX(<wm>)`, minus the lookback interval when there is one.
 fn bound_expr(wm: &Watermark<'_>, dialect: &dyn SqlDialect) -> String {
-    let column = wm.column;
+    let column = dialect.bare_column_identifier(wm.column);
     match wm.lookback {
         Some(lb) if lb.amount > 0 => dialect.subtract_interval_expr(
             &format!("MAX({column})"),
@@ -317,14 +326,15 @@ pub fn incremental_select(
         return Ok(match mode {
             FilterMode::Unfiltered => replace_placeholders(sql, dialect.true_predicate()),
             FilterMode::SinceTarget { target } => {
-                replace_placeholders(sql, &predicate(wm.filter, &wm, target, dialect))
+                let filter = quote_column_part(wm.filter, dialect);
+                replace_placeholders(sql, &predicate(&filter, &wm, target, dialect))
             }
         });
     }
     Ok(match mode {
         FilterMode::Unfiltered => sql.to_string(),
         FilterMode::SinceTarget { target } => {
-            let lhs = format!("{WRAP_ALIAS}.{}", wm.column);
+            let lhs = format!("{WRAP_ALIAS}.{}", dialect.bare_column_identifier(wm.column));
             format!(
                 "SELECT * FROM (\n{sql}\n) AS {WRAP_ALIAS}\nWHERE {}",
                 predicate(&lhs, &wm, target, dialect)

@@ -290,7 +290,7 @@ pub fn generate_batch_freshness_sql(
 
         let _ = write!(
             sql,
-            "SELECT '{catalog}' AS c, '{schema}' AS s, '{table}' AS t, COUNT(*) AS n, CAST(MAX({ts}) AS STRING) AS max_ts FROM {catalog}.{schema}.{table}",
+            "SELECT '{catalog}' AS c, '{schema}' AS s, '{table}' AS t, COUNT(*) AS n, CAST(MAX(`{ts}`) AS STRING) AS max_ts FROM {catalog}.{schema}.{table}",
             catalog = table.catalog,
             schema = table.schema,
             table = table.table,
