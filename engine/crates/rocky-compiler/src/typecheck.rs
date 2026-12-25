@@ -1962,9 +1962,9 @@ fn check_time_interval_strategy(
 ///
 /// | Adapter    | `merge_into` renders the key as | Case behaviour |
 /// |------------|---------------------------------|----------------|
-/// | Databricks | `t.{key} = s.{key}` — bare      | resolves case-insensitively |
-/// | DuckDB     | `t.{key} = s.{key}` — bare      | resolves case-insensitively |
-/// | `BigQuery` | `target.{key} = source.{key}` — bare | resolves case-insensitively |
+/// | Databricks | `t.{key} = s.{key}` — backticks | resolves case-insensitively |
+/// | DuckDB     | `t.{key} = s.{key}` — double-quoted | resolves case-insensitively |
+/// | `BigQuery` | `target.{key} = source.{key}` — backticks | resolves case-insensitively |
 /// | Snowflake  | `t.{q} = s.{q}` — **double-quoted** via `quote_identifier` | case-**sensitive** |
 /// | Trino      | n/a — returns `not_supported`; `merge` is rejected at validate time | n/a |
 ///
