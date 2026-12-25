@@ -173,7 +173,7 @@ pub fn generate_insert_sql(
 ///
 /// A metadata column in the list is spelled as the dialect's SELECT names it
 /// ([`SqlDialect::metadata_column_ref`]). Every other column must be a plain
-/// identifier and stays bare, as `SELECT *` returns it.
+/// identifier, quoted so that it resolves as `SELECT *` returns it.
 fn replication_insert(
     model_ir: &ModelIr,
     dialect: &dyn SqlDialect,
@@ -194,7 +194,7 @@ fn replication_insert(
             Some(m) => rendered.push(dialect.metadata_column_ref(m.name())),
             None => {
                 validation::validate_identifier(column)?;
-                rendered.push(column.clone());
+                rendered.push(dialect.bare_column_identifier(column));
             }
         }
     }
@@ -1315,10 +1315,12 @@ pub fn generate_incremental_transformation_sql(
     match insert_columns {
         None => Ok(vec![dialect.insert_into(&target, &body)]),
         Some(columns) => {
+            let mut rendered = Vec::with_capacity(columns.len());
             for column in columns {
                 validation::validate_identifier(column)?;
+                rendered.push(dialect.bare_column_identifier(column));
             }
-            Ok(vec![dialect.insert_into_columns(&target, columns, &body)])
+            Ok(vec![dialect.insert_into_columns(&target, &rendered, &body)])
         }
     }
 }
@@ -1590,7 +1592,12 @@ pub fn compact_from_ir(
             validation::validate_identifier(col)?;
         }
         optimize_sql.push_str("\n  ZORDER BY (");
-        optimize_sql.push_str(&ir.zorder_columns.join(", "));
+        let quoted: Vec<String> = ir
+            .zorder_columns
+            .iter()
+            .map(|c| dialect.bare_column_identifier(c))
+            .collect();
+        optimize_sql.push_str(&quoted.join(", "));
         optimize_sql.push(')');
     }
     statements.push(("compact small files".to_string(), optimize_sql));

@@ -261,7 +261,11 @@ impl SqlDialect for {name_pascal}SqlDialect {{
                 for col in cols.iter() {{
                     rocky_sql::validation::validate_identifier(col).map_err(AdapterError::new)?;
                 }}
-                sql.push_str(&cols.join(", "));
+                let quoted: Vec<String> = cols
+                    .iter()
+                    .map(|c| self.bare_column_identifier(c))
+                    .collect();
+                sql.push_str(&quoted.join(", "));
             }}
         }}
         // All three fields are spliced raw into the CAST, so all three are

@@ -113,7 +113,7 @@ pub fn generate_set_mask_sql(
 
     let fn_name = masking_function_name(strategy, env);
     Ok(Some(format!(
-        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN {column} SET MASK {catalog}.{schema}.{fn_name}"
+        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN `{column}` SET MASK {catalog}.{schema}.{fn_name}"
     )))
 }
 
@@ -132,7 +132,7 @@ pub fn generate_drop_mask_sql(
     validation::validate_identifier(table)?;
     validation::validate_identifier(column)?;
     Ok(format!(
-        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN {column} DROP MASK"
+        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN `{column}` DROP MASK"
     ))
 }
 

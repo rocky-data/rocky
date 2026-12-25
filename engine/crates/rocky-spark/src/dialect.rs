@@ -236,8 +236,12 @@ impl SqlDialect for SparkDialect {
         partition_cols: &[std::sync::Arc<str>],
         source_sql: &str,
     ) -> String {
-        let cols = partition_cols.join(", ");
-        let on = partition_cols
+        let quoted: Vec<String> = partition_cols
+            .iter()
+            .map(|c| self.bare_column_identifier(c))
+            .collect();
+        let cols = quoted.join(", ");
+        let on = quoted
             .iter()
             .map(|c| format!("t.{c} = s.{c}"))
             .collect::<Vec<_>>()

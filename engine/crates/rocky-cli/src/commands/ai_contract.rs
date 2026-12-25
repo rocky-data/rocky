@@ -697,6 +697,7 @@ pub async fn profile_column(
     let with_data = values == CellValues::Included;
     let col = rocky_sql::validation::validate_identifier(&typed_col.name)
         .map_err(|e| anyhow::anyhow!("invalid column identifier: {e}"))?;
+    let col = adapter.dialect().bare_column_identifier(col);
 
     // Aggregate STATISTICS only — counts, not row values. These are computed
     // on every path. MIN/MAX (which are real cell values) are only selected

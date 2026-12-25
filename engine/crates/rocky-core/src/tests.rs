@@ -220,7 +220,11 @@ pub enum AggregateOp {
 }
 
 impl AggregateOp {
-    fn sql(&self, column: Option<&str>) -> Result<String, TestGenError> {
+    fn sql(
+        &self,
+        column: Option<&str>,
+        dialect: Option<&dyn crate::traits::SqlDialect>,
+    ) -> Result<String, TestGenError> {
         match self {
             AggregateOp::Count => Ok("COUNT(*)".to_string()),
             other => {
@@ -228,6 +232,7 @@ impl AggregateOp {
                     op: format!("{other:?}").to_lowercase(),
                 })?;
                 validation::validate_identifier(col)?;
+                let col = column_sql(dialect, col);
                 let name = match other {
                     AggregateOp::Sum => "SUM",
                     AggregateOp::Avg => "AVG",
@@ -436,10 +441,12 @@ pub fn generate_test_sql_for_table_ref(
 pub fn generate_batched_not_null_sql(
     columns: &[&str],
     table_ref: &str,
+    dialect: &dyn crate::traits::SqlDialect,
 ) -> Result<String, TestGenError> {
     let mut items = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
         validation::validate_identifier(col)?;
+        let col = dialect.bare_column_identifier(col);
         items.push(format!(
             "COUNT(CASE WHEN {col} IS NULL THEN 1 END) AS rocky_n{i}"
         ));
@@ -461,10 +468,12 @@ pub fn generate_batched_not_null_sql(
 pub fn generate_batched_unique_sql(
     columns: &[&str],
     table_ref: &str,
+    dialect: &dyn crate::traits::SqlDialect,
 ) -> Result<String, TestGenError> {
     let mut arms = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
         validation::validate_identifier(col)?;
+        let col = dialect.bare_column_identifier(col);
         arms.push(format!(
             "SELECT {i} AS rocky_index, COUNT(*) AS rocky_failing FROM \
              (SELECT {col} FROM {table_ref} GROUP BY {col} HAVING COUNT(*) > 1) AS rocky_d{i}"
@@ -485,6 +494,16 @@ fn generate_test_sql_inner(
         validation::validate_identifier(part)?;
     }
     generate_test_sql_unchecked_table(test, table, dialect)
+}
+
+/// A validated column name as the statement writes it: quoted, so that a
+/// reserved word (`order`) stays usable, and resolving as the bare name would.
+/// Without a dialect (no warehouse to quote for) it stays bare.
+fn column_sql(dialect: Option<&dyn crate::traits::SqlDialect>, column: &str) -> String {
+    match dialect {
+        Some(dialect) => dialect.bare_column_identifier(column),
+        None => column.to_string(),
+    }
 }
 
 /// The generator body. `table` is trusted: the caller validated it (see
@@ -532,6 +551,7 @@ fn generate_test_sql_unchecked_table(
         TestType::NotNull => {
             let col = require_column(test, "not_null")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             Ok(format!(
                 "SELECT COUNT(*) FROM {table} WHERE {}{col} IS NULL",
                 filter_and(filter),
@@ -540,6 +560,7 @@ fn generate_test_sql_unchecked_table(
         TestType::Unique => {
             let col = require_column(test, "unique")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             let where_clause = filter.map(|f| format!(" WHERE ({f})")).unwrap_or_default();
             Ok(format!(
                 "SELECT {col}, COUNT(*) FROM {table}{where_clause} GROUP BY {col} HAVING COUNT(*) > 1"
@@ -548,6 +569,7 @@ fn generate_test_sql_unchecked_table(
         TestType::AcceptedValues { values } => {
             let col = require_column(test, "accepted_values")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             validate_accepted_values(values)?;
             let in_list = values
                 .iter()
@@ -565,9 +587,11 @@ fn generate_test_sql_unchecked_table(
         } => {
             let col = require_column(test, "relationships")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             // to_table may be fully-qualified (catalog.schema.table) so we
             // validate each dot-separated component individually.
             validate_relationship_target(to_table, to_column)?;
+            let to_column = column_sql(dialect, to_column);
             let filter_clause = filter.map(|f| format!("({f}) AND ")).unwrap_or_default();
             Ok(format!(
                 "SELECT t.{col} FROM {table} t \
@@ -624,6 +648,7 @@ fn generate_test_sql_unchecked_table(
         TestType::InRange { min, max } => {
             let col = require_column(test, "in_range")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             let predicate = in_range_fail_predicate(col, min.as_deref(), max.as_deref())?;
             Ok(format!(
                 "SELECT COUNT(*) FROM {table} WHERE {}({predicate})",
@@ -633,6 +658,7 @@ fn generate_test_sql_unchecked_table(
         TestType::RegexMatch { pattern } => {
             let col = require_column(test, "regex_match")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             validate_regex_pattern(pattern)?;
             let dialect = dialect.ok_or_else(|| {
                 TestGenError::RegexNotSupported(
@@ -654,7 +680,7 @@ fn generate_test_sql_unchecked_table(
                 .map_err(|_| TestGenError::InvalidAggregateValue {
                     value: value.clone(),
                 })?;
-            let op_sql = op.sql(test.column.as_deref())?;
+            let op_sql = op.sql(test.column.as_deref(), dialect)?;
             let cmp_sql = cmp.sql();
             let lit = format_numeric(n);
             let where_clause = filter.map(|f| format!(" WHERE ({f})")).unwrap_or_default();
@@ -666,7 +692,11 @@ fn generate_test_sql_unchecked_table(
         }
         TestType::Composite { kind, columns } => {
             validate_composite_columns(columns)?;
-            let cols = columns.join(", ");
+            let cols = columns
+                .iter()
+                .map(|c| column_sql(dialect, c))
+                .collect::<Vec<_>>()
+                .join(", ");
             let where_clause = filter.map(|f| format!(" WHERE ({f})")).unwrap_or_default();
             match kind {
                 CompositeKind::Unique => Ok(format!(
@@ -713,6 +743,7 @@ fn generate_test_sql_unchecked_table(
         TestType::NotInFuture => {
             let col = require_column(test, "not_in_future")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             let dialect = dialect.ok_or_else(|| {
                 TestGenError::TimeWindowNotSupported(
                     "use generate_test_sql_with_dialect for not_in_future".into(),
@@ -731,6 +762,7 @@ fn generate_test_sql_unchecked_table(
             }
             let col = require_column(test, "older_than_n_days")?;
             validation::validate_identifier(col)?;
+            let col = &column_sql(dialect, col);
             let dialect = dialect.ok_or_else(|| {
                 TestGenError::TimeWindowNotSupported(
                     "use generate_test_sql_with_dialect for older_than_n_days".into(),
@@ -896,22 +928,23 @@ fn require_column<'a>(test: &'a TestDecl, test_type: &str) -> Result<&'a str, Te
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use crate::drift::tests::TestDialect;
 
     // ----- batched SQL (#2756) -----
 
     #[test]
     fn batched_sql_has_one_count_per_column_in_order() {
         assert_eq!(
-            generate_batched_not_null_sql(&["a", "b"], "main.t").unwrap(),
-            "SELECT COUNT(CASE WHEN a IS NULL THEN 1 END) AS rocky_n0, \
-             COUNT(CASE WHEN b IS NULL THEN 1 END) AS rocky_n1 FROM main.t"
+            generate_batched_not_null_sql(&["a", "b"], "main.t", &TestDialect).unwrap(),
+            "SELECT COUNT(CASE WHEN \"a\" IS NULL THEN 1 END) AS rocky_n0, \
+             COUNT(CASE WHEN \"b\" IS NULL THEN 1 END) AS rocky_n1 FROM main.t"
         );
         assert_eq!(
-            generate_batched_unique_sql(&["a", "b"], "main.t").unwrap(),
+            generate_batched_unique_sql(&["a", "b"], "main.t", &TestDialect).unwrap(),
             "SELECT 0 AS rocky_index, COUNT(*) AS rocky_failing FROM \
-             (SELECT a FROM main.t GROUP BY a HAVING COUNT(*) > 1) AS rocky_d0 UNION ALL \
+             (SELECT \"a\" FROM main.t GROUP BY \"a\" HAVING COUNT(*) > 1) AS rocky_d0 UNION ALL \
              SELECT 1 AS rocky_index, COUNT(*) AS rocky_failing FROM \
-             (SELECT b FROM main.t GROUP BY b HAVING COUNT(*) > 1) AS rocky_d1"
+             (SELECT \"b\" FROM main.t GROUP BY \"b\" HAVING COUNT(*) > 1) AS rocky_d1"
         );
     }
 
@@ -919,11 +952,11 @@ mod unit_tests {
     fn batched_sql_refuses_an_unvalidated_column() {
         for bad in ["a; DROP TABLE t", "a b", "a)--"] {
             assert!(matches!(
-                generate_batched_not_null_sql(&["ok", bad], "main.t"),
+                generate_batched_not_null_sql(&["ok", bad], "main.t", &TestDialect),
                 Err(TestGenError::Validation(_))
             ));
             assert!(matches!(
-                generate_batched_unique_sql(&["ok", bad], "main.t"),
+                generate_batched_unique_sql(&["ok", bad], "main.t", &TestDialect),
                 Err(TestGenError::Validation(_))
             ));
         }

@@ -155,7 +155,7 @@ impl SqlDialect for TrinoDialect {
                 "CAST({} AS {}) AS {}",
                 m.value(),
                 m.data_type(),
-                m.name()
+                self.metadata_column_ref(m.name())
             ));
         }
         Ok(format!("{base}, {}", meta_cols.join(", ")))
@@ -169,7 +169,7 @@ impl SqlDialect for TrinoDialect {
         // Trino accepts ANSI `TIMESTAMP '...'` literals with sub-second
         // precision. The 1970-01-01 sentinel keeps the WHERE permissive
         // on first runs and after `delete_watermark`.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -183,7 +183,7 @@ impl SqlDialect for TrinoDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -306,6 +306,7 @@ impl SqlDialect for TrinoDialect {
         // `ALTER COLUMN … TYPE …` is a syntax error in Trino.
         validation::validate_identifier(column).map_err(AdapterError::new)?;
         rocky_core::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} SET DATA TYPE {new_type}"
         ))

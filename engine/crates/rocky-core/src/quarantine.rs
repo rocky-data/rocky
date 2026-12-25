@@ -575,20 +575,29 @@ fn compile_with_token(
             let star = if replaced.is_empty() {
                 "*".to_string()
             } else {
-                let replaced: Vec<&str> = replaced.iter().map(String::as_str).collect();
+                let quoted: Vec<String> = replaced
+                    .iter()
+                    .map(|c| dialect.bare_column_identifier(c))
+                    .collect();
+                let replaced: Vec<&str> = quoted.iter().map(String::as_str).collect();
                 dialect
                     .star_excluding(&replaced)
                     .ok_or(QuarantineError::TagNeedsStarExclusion {
                         dialect: dialect.name(),
                     })?
             };
+            let quoted: Vec<String> = labels
+                .iter()
+                .map(|label| dialect.bare_column_identifier(label))
+                .collect();
+            let columns: Vec<&str> = quoted.iter().map(String::as_str).collect();
             statements.push(build_label_ctas(
                 StatementRole::Tag,
                 &source_table,
                 &source_table,
                 &star,
                 &labeled,
-                &labels,
+                &columns,
                 dialect,
             ));
             ownership_after = Some(ownership_after_tag(&labels, &replaced, source));
@@ -880,11 +889,13 @@ fn lower_valid_predicate(
         TestType::NotNull => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             Ok(format!("{col} IS NOT NULL"))
         }
         TestType::AcceptedValues { values } => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             if values.is_empty() {
                 return Err(QuarantineError::EmptyAcceptedValues {
                     name: label.to_string(),
@@ -938,6 +949,7 @@ fn lower_valid_predicate(
         TestType::InRange { min, max } => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             let fail_pred =
                 crate::tests::in_range_fail_predicate_public(col, min.as_deref(), max.as_deref())
                     .map_err(|e| match e {
@@ -955,6 +967,7 @@ fn lower_valid_predicate(
         TestType::RegexMatch { pattern } => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             crate::tests::validate_regex_pattern(pattern).map_err(|_| {
                 QuarantineError::UnsafeRegexPattern {
                     name: label.to_string(),
@@ -969,6 +982,7 @@ fn lower_valid_predicate(
         TestType::NotInFuture => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             let now = dialect.current_timestamp_expr();
             // NULL-permissive: (col IS NULL OR col <= <now>)
             Ok(format!("({col} IS NULL OR {col} <= {now})"))
@@ -976,6 +990,7 @@ fn lower_valid_predicate(
         TestType::OlderThanNDays { days } => {
             let col = required_column(column, label)?;
             validation::validate_identifier(col)?;
+            let col = &dialect.bare_column_identifier(col);
             if *days == 0 {
                 return Err(QuarantineError::InvalidInRangeBound { value: "0".into() });
             }
@@ -1109,7 +1124,7 @@ fn build_split_quarantine_ctas(
     let renamed = labeled
         .iter()
         .zip(working)
-        .map(|(p, w)| format!("{w} AS {}", p.label))
+        .map(|(p, w)| format!("{w} AS {}", dialect.bare_column_identifier(&p.label)))
         .collect::<Vec<_>>()
         .join(", ");
     let any_failed = working

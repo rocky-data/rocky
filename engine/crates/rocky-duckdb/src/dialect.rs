@@ -367,7 +367,7 @@ impl SqlDialect for DuckDbSqlDialect {
                 ", CAST({} AS {}) AS {}",
                 mc.value(),
                 mc.data_type(),
-                mc.name()
+                self.metadata_column_ref(mc.name())
             )
             .unwrap();
         }
@@ -382,7 +382,7 @@ impl SqlDialect for DuckDbSqlDialect {
     ) -> AdapterResult<String> {
         // See `watermark_literal` for why the literal is an untyped string.
         // The 1970-01-01 sentinel keeps the WHERE permissive on first runs.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -396,7 +396,7 @@ impl SqlDialect for DuckDbSqlDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))

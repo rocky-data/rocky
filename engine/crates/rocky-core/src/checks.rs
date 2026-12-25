@@ -201,6 +201,7 @@ pub fn generate_null_rate_sql(
     let mut sql = String::new();
     for (i, col) in columns.iter().enumerate() {
         rocky_sql::validation::validate_identifier(col)?;
+        let quoted = dialect.bare_column_identifier(col);
         if i > 0 {
             let _ = write!(sql, "\nUNION ALL\n");
         }
@@ -209,7 +210,7 @@ pub fn generate_null_rate_sql(
             let _ = write!(
                 sql,
                 "SELECT '{col}' AS col, \
-                 SUM(CASE WHEN {col} IS NULL THEN 1 ELSE 0 END) AS nulls, \
+                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS nulls, \
                  COUNT(*) AS sampled \
                  FROM {ref_str}"
             );
@@ -217,9 +218,9 @@ pub fn generate_null_rate_sql(
             let _ = write!(
                 sql,
                 "SELECT '{col}' AS col, \
-                 SUM(CASE WHEN {col} IS NULL THEN 1 ELSE 0 END) AS nulls, \
+                 SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) AS nulls, \
                  COUNT(*) AS sampled \
-                 FROM (SELECT {col} FROM {ref_str} {sample_clause}) t"
+                 FROM (SELECT {quoted} FROM {ref_str} {sample_clause}) t"
             );
         }
     }

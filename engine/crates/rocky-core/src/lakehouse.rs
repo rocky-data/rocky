@@ -103,6 +103,20 @@ fn generate_lakehouse_ddl_with_mode(
         return Err(LakehouseError::ManagedIcebergUnsupported(violation.message));
     }
 
+    // The partition and cluster lists hold column names, so quote them.
+    let quote = |columns: &[String]| -> Vec<String> {
+        columns
+            .iter()
+            .map(|c| dialect.bare_column_identifier(c))
+            .collect()
+    };
+    let quoted = LakehouseOptions {
+        partition_by: quote(&options.partition_by),
+        cluster_by: quote(&options.cluster_by),
+        ..options.clone()
+    };
+    let options = &quoted;
+
     match format {
         LakehouseFormat::DeltaTable => generate_delta_ddl(target, select_sql, options, replace),
         LakehouseFormat::IcebergTable => generate_iceberg_ddl(target, select_sql, options, replace),

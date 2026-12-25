@@ -260,7 +260,7 @@ impl SqlDialect for ClickHouseDialect {
                 "CAST({} AS {}) AS {}",
                 m.value(),
                 m.data_type(),
-                m.name()
+                self.metadata_column_ref(m.name())
             ));
         }
         Ok(format!("{base}, {}", meta_cols.join(", ")))
@@ -276,8 +276,9 @@ impl SqlDialect for ClickHouseDialect {
         last_watermark: Option<&chrono::DateTime<chrono::Utc>>,
     ) -> AdapterResult<String> {
         check_identifier(timestamp_col)?;
+        let column = self.bare_column_identifier(timestamp_col);
         Ok(format!(
-            "WHERE {timestamp_col} > {}",
+            "WHERE {column} > {}",
             watermark_literal(last_watermark)
         ))
     }
@@ -293,7 +294,7 @@ impl SqlDialect for ClickHouseDialect {
     ) -> AdapterResult<String> {
         check_identifier(timestamp_col)?;
         Ok(hold_back_predicate(
-            timestamp_col,
+            &self.bare_column_identifier(timestamp_col),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -444,7 +445,7 @@ impl SqlDialect for ClickHouseDialect {
     /// fresh-in-1970 and record a 1970 watermark. The `-OrNull` combinator
     /// returns `NULL` instead (clickhouse.com/docs/sql-reference/aggregate-functions/combinators#-ornull).
     fn max_aggregate(&self, column: &str) -> String {
-        format!("maxOrNull({column})")
+        format!("maxOrNull({})", self.bare_column_identifier(column))
     }
 
     /// `ALTER TABLE t ADD COLUMN c Nullable(T)`.
@@ -458,6 +459,7 @@ impl SqlDialect for ClickHouseDialect {
     /// (`Array`, `Map`, `Variant`, …, or an already-wrapped type) are kept
     /// as written; they hold an empty value, not `NULL`, by design.
     fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.bare_column_identifier(column);
         format!(
             "ALTER TABLE {table_ref} ADD COLUMN {column} {}",
             nullable_type(data_type)
@@ -475,6 +477,7 @@ impl SqlDialect for ClickHouseDialect {
     ) -> AdapterResult<String> {
         check_identifier(column)?;
         rocky_core::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} MODIFY COLUMN {column} {new_type}"
         ))

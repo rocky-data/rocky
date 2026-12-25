@@ -204,7 +204,7 @@ impl SqlDialect for DatabricksSqlDialect {
                 ", CAST({} AS {}) AS {}",
                 mc.value(),
                 mc.data_type(),
-                mc.name()
+                self.metadata_column_ref(mc.name())
             )
             .unwrap();
         }
@@ -220,7 +220,7 @@ impl SqlDialect for DatabricksSqlDialect {
         // Databricks accepts the ANSI `TIMESTAMP '...'` literal with
         // sub-second precision. The 1970-01-01 sentinel covers the
         // no-prior-watermark case so first runs still scan everything.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -234,7 +234,7 @@ impl SqlDialect for DatabricksSqlDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))

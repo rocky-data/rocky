@@ -128,7 +128,7 @@ pub fn generate_set_column_tags_sql(
     }
     let tags_clause = format_tags(tags)?;
     Ok(Some(format!(
-        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN {column} SET TAGS ({tags_clause})"
+        "ALTER TABLE {catalog}.{schema}.{table} ALTER COLUMN `{column}` SET TAGS ({tags_clause})"
     )))
 }
 

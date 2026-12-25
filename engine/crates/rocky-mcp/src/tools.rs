@@ -4342,6 +4342,8 @@ impl RockyMcpServer {
             )
         })?;
 
+        let col = prepared.adapter.dialect().bare_column_identifier(col);
+
         // Cast to the dialect's string type — `VARCHAR` everywhere except
         // BigQuery, where it is `STRING` (BigQuery rejects `CAST(... AS VARCHAR)`).
         let string_type = prepared.adapter.dialect().string_type_name();

@@ -185,7 +185,7 @@ impl SqlDialect for BigQueryDialect {
                 "CAST({} AS {}) AS {}",
                 m.value(),
                 m.data_type(),
-                m.name()
+                self.metadata_column_ref(m.name())
             ));
         }
 
@@ -200,7 +200,7 @@ impl SqlDialect for BigQueryDialect {
         // BigQuery's `TIMESTAMP '...'` literal accepts the ISO 8601 form
         // with microsecond precision. The 1970-01-01 sentinel covers the
         // first-run case so the WHERE clause stays permissive.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -214,7 +214,7 @@ impl SqlDialect for BigQueryDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -501,6 +501,7 @@ impl SqlDialect for BigQueryDialect {
     ) -> AdapterResult<String> {
         validation::validate_identifier(column).map_err(AdapterError::new)?;
         rocky_core::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} SET DATA TYPE {new_type}"
         ))

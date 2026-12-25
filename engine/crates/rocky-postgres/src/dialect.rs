@@ -207,7 +207,7 @@ fn select_clause(
             "CAST({} AS {}) AS {}",
             m.value(),
             m.data_type(),
-            m.name()
+            merge_column(m.name())
         ));
     }
     Ok(format!("{base}, {}", meta_cols.join(", ")))
@@ -218,8 +218,9 @@ fn watermark_where(
     last_watermark: Option<&chrono::DateTime<chrono::Utc>>,
 ) -> AdapterResult<String> {
     validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
+    let column = merge_column(timestamp_col);
     Ok(format!(
-        "WHERE {timestamp_col} > {}",
+        "WHERE {column} > {}",
         watermark_literal(last_watermark)
     ))
 }
@@ -233,7 +234,7 @@ fn watermark_hold_back(
 ) -> AdapterResult<String> {
     validation::validate_identifier(timestamp_col).map_err(AdapterError::new)?;
     Ok(hold_back_predicate(
-        timestamp_col,
+        &merge_column(timestamp_col),
         &watermark_literal(Some(held_max)),
         nulls,
     ))

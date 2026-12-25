@@ -288,13 +288,13 @@ impl SqlDialect for SqlServerDialect {
         self.insert_statement(target, select_sql)
     }
 
+    fn metadata_column_ref(&self, name: &str) -> String {
+        quote_ident(name)
+    }
+
     fn insert_into_columns(&self, target: &str, columns: &[String], select_sql: &str) -> String {
         let h = hoist(select_sql);
-        let list = columns
-            .iter()
-            .map(|c| quote_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let list = columns.join(", ");
         format!(
             "{}INSERT INTO {target} ({list})\nSELECT {list} FROM (\n{}\n) AS _rocky_incoming",
             h.prefix(),
