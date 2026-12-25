@@ -10,7 +10,7 @@ use sqlparser::ast::{
     JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query,
     Select, SelectItem, SetExpr, SetQuantifier, Statement, TableAlias, TableAliasColumnDef,
     TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, WildcardAdditionalOptions,
-    WindowSpec, WindowType, visit_expressions_mut,
+    WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
 };
 
 use crate::dialect::ParseDialect;
@@ -789,6 +789,16 @@ pub struct TableReference {
 }
 
 impl TableReference {
+    /// Whether `qualifier`, without its quotes, may name this relation: its
+    /// alias, or its own name when it has none. It ignores case, so two
+    /// relations of one `FROM` can both say yes.
+    pub fn answers_to(&self, qualifier: &str) -> bool {
+        match &self.alias {
+            Some(alias) => alias.eq_ignore_ascii_case(qualifier),
+            None => self.may_be_named(qualifier),
+        }
+    }
+
     /// The name a column qualifies this relation by: its alias, else the
     /// last part of its name, with whether it was quoted.
     fn binding_name(&self) -> Option<Ident> {
@@ -1602,8 +1612,9 @@ fn compose_multi_origin_transform(outer: &TransformKind) -> TransformKind {
     }
 }
 
-/// Starts the qualifier [`mark_qualifiers`] writes. SQL cannot spell it.
-const MARK: char = '\u{1}';
+/// Starts the qualifier [`mark_qualifiers`] writes. A name in SQL cannot hold
+/// it: PostgreSQL refuses a zero character even in quotes.
+const MARK: char = '\0';
 
 /// The relation a marked qualifier stands for.
 fn marked_relation<'a>(
@@ -1611,6 +1622,16 @@ fn marked_relation<'a>(
     source_tables: &'a [TableReference],
 ) -> Option<&'a TableReference> {
     source_tables.get(qualifier.strip_prefix(MARK)?.parse::<usize>().ok()?)
+}
+
+/// The positions of the relations that answer to `qualifier` ignoring case.
+fn answering(qualifier: &str, source_tables: &[TableReference]) -> Vec<usize> {
+    source_tables
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.answers_to(qualifier))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// The one relation `qualifier` names by the warehouse's case and quote
@@ -1623,32 +1644,23 @@ fn exact_relation(
     source_tables: &[TableReference],
     rules: NameRules,
 ) -> Option<usize> {
-    let answering: Vec<(usize, &TableReference)> = source_tables
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| match &t.alias {
-            Some(alias) => alias.eq_ignore_ascii_case(&qualifier.value),
-            None => t.may_be_named(&qualifier.value),
-        })
-        .collect();
-    if answering.len() < 2 || answering.iter().all(|(_, t)| t.alias.is_none()) {
+    let answering = answering(&qualifier.value, source_tables);
+    if answering.len() < 2
+        || answering
+            .iter()
+            .all(|&index| source_tables[index].alias.is_none())
+    {
         return None;
     }
-    let mut exact = answering.iter().filter(|(_, t)| {
-        t.binding_name()
+    let mut exact = answering.into_iter().filter(|&index| {
+        source_tables[index]
+            .binding_name()
             .is_some_and(|binding| same_ident(rules, &binding, qualifier) == Some(true))
     });
-    let (Some(&(index, _)), None) = (exact.next(), exact.next()) else {
-        return None;
-    };
-    // Type inference still merges the two relations (#3196). The nullable bit
-    // of a sub-query or `WITH` name can be a guess, and an edge to the named
-    // table would then prove it: `E022` would refuse a valid model. Keep the
-    // old answer then.
-    let other_can_guess = answering.iter().any(|&(other, t)| {
-        other != index && (t.name == "(subquery)" || t.binding != TableBinding::Physical)
-    });
-    (!other_can_guess).then_some(index)
+    match (exact.next(), exact.next()) {
+        (Some(index), None) => Some(index),
+        _ => None,
+    }
 }
 
 /// Whether two relations of one `FROM` answer to one name ignoring case.
@@ -1677,6 +1689,65 @@ fn mark_qualifiers<V: VisitMut>(node: &mut V, source_tables: &[TableReference], 
         }
         ControlFlow::<()>::Continue(())
     });
+}
+
+/// `projection` with the qualifiers of its value edges marked, item by item.
+///
+/// A value edge must name the relation type inference reads the column from.
+/// Inference merges relations that share a name ignoring case, and the last
+/// one wins (#3196). An edge to an earlier one would prove a nullable bit that
+/// inference took from the last, and `E022` would refuse a valid model. So an
+/// item is marked only when each shared name in it means the last relation.
+/// When the last is a table Rocky has no schema for, inference reads an
+/// earlier one, whose type is a guess for a sub-query or a `WITH` name: the
+/// earlier ones must be tables. Any other item keeps the answer it had.
+fn mark_projection(
+    select: &Select,
+    source_tables: &[TableReference],
+    rules: NameRules,
+) -> Vec<SelectItem> {
+    // Inference also reads the relations of a parenthesised join and the
+    // like, which `source_tables` does not list: the last one is not known.
+    let all_listed = select.from.iter().all(|from| {
+        std::iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .all(|f| matches!(f, TableFactor::Table { .. } | TableFactor::Derived { .. }))
+    });
+    let reads_the_last = |qualifier: &Ident| {
+        let answering = answering(&qualifier.value, source_tables);
+        let (last, earlier) = match answering.as_slice() {
+            [] | [_] => return true,
+            [earlier @ .., last] => (*last, earlier),
+        };
+        // Inference keeps the quotes of a table with no alias, so `"O"` does
+        // not share a name with `o` there.
+        exact_relation(qualifier, source_tables, rules) == Some(last)
+            && earlier.iter().all(|&index| {
+                let t = &source_tables[index];
+                t.binding == TableBinding::Physical && t.name != "(subquery)"
+            })
+            && (source_tables[last].alias.is_some()
+                || source_tables[last]
+                    .binding_name()
+                    .is_some_and(|name| name.quote_style.is_none()))
+    };
+    let mut projection = select.projection.clone();
+    if all_listed {
+        for item in &mut projection {
+            let earlier = visit_expressions(item, |expr| match expr {
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() >= 2 && !reads_the_last(&parts[parts.len() - 2]) =>
+                {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            });
+            if earlier.is_continue() {
+                mark_qualifiers(item, source_tables, rules);
+            }
+        }
+    }
+    projection
 }
 
 /// The relation a column reference names: by alias first, then by name.
@@ -2422,11 +2493,16 @@ fn extract_set_expr_lineage(
             let marked = has_shared_name(&source_tables).then(|| {
                 let mut marked = select.clone();
                 mark_qualifiers(marked.as_mut(), &source_tables, ctes.rules());
-                marked
+                let projection = mark_projection(select, &source_tables, ctes.rules());
+                (marked, projection)
             });
-            let traced = marked.as_deref().unwrap_or(select);
+            let (traced, projection) = marked
+                .as_ref()
+                .map_or((select.as_ref(), &select.projection), |(s, p)| {
+                    (s.as_ref(), p)
+                });
             let (columns, has_star, unresolved_projections) =
-                extract_select_columns(&traced.projection, &alias_map, &source_tables);
+                extract_select_columns(projection, &alias_map, &source_tables);
             let row_selection =
                 extract_row_selection(traced, &alias_map, &source_tables, ctes.rules());
 
@@ -6169,38 +6245,51 @@ mod shared_name_tests {
         assert_eq!(got_rows, rows, "row edges of {sql} under {rules:?}");
     }
 
+    /// Every row-selection edge names the relation the warehouse reads, in
+    /// either order and for each kind of relation: what two distinct aliases
+    /// give.
     #[test]
-    fn a_qualifier_reads_the_alias_the_warehouse_names() {
-        // Either order of the two relations, and both spellings of the read.
+    fn a_row_selection_edge_reads_the_alias_the_warehouse_names() {
+        const WITH: &str = "WITH c AS (SELECT a, b, k FROM t3) ";
+        const RELATIONS: [&str; 3] = ["t1", "c", "(SELECT a, b, k FROM t4)"];
+        // The spelling of the two aliases, per rules.
+        for (rules, quoted, plain) in [
+            (POSTGRES, "\"O\"", "o"),
+            (REDSHIFT, "\"O\"", "o"),
+            (SNOWFLAKE, "\"o\"", "o"),
+        ] {
+            for left in RELATIONS {
+                for right in RELATIONS {
+                    let sql = |l: &str, r: &str| {
+                        format!(
+                            "{WITH}SELECT 1 AS x FROM {left} AS {l} JOIN {right} AS {r} \
+                             ON {l}.k = {r}.a WHERE {l}.a = 1 GROUP BY {r}.b, {l}.b \
+                             ORDER BY {r}.k LIMIT 1"
+                        )
+                    };
+                    // Redshift may keep or drop the case of a quoted name.
+                    let names: &[(&str, &str)] = if rules == REDSHIFT {
+                        &[]
+                    } else {
+                        &[(quoted, plain), (plain, quoted)]
+                    };
+                    for (l, r) in names {
+                        assert_eq!(
+                            tables(&sql(l, r), rules).1,
+                            tables(&sql("p", "q"), rules).1,
+                            "{} under {rules:?}",
+                            sql(l, r)
+                        );
+                    }
+                }
+            }
+        }
         for from in [
             "t1 AS \"O\" CROSS JOIN t2 AS o",
             "t2 AS o CROSS JOIN t1 AS \"O\"",
         ] {
-            for rules in [POSTGRES, REDSHIFT] {
-                let sql = format!("SELECT o.a FROM {from} WHERE O.b = 1");
-                check(&sql, rules, &["t2"], &["t2"]);
-            }
-            let sql = format!("SELECT \"O\".a FROM {from} WHERE \"O\".b = 1");
-            check(&sql, POSTGRES, &["t1"], &["t1"]);
-        }
-        // Snowflake folds an unquoted name to upper case.
-        for from in [
-            "t1 AS \"o\" CROSS JOIN t2 AS o",
-            "t2 AS o CROSS JOIN t1 AS \"o\"",
-        ] {
-            let sql = format!("SELECT o.a, \"o\".c FROM {from}");
-            check(&sql, SNOWFLAKE, &["t2", "t1"], &[]);
-        }
-    }
-
-    #[test]
-    fn a_quoted_qualifier_reads_the_table_past_an_alias_of_another_case() {
-        for from in [
-            "raw.\"O\" CROSS JOIN raw.t2 AS o",
-            "raw.t2 AS o CROSS JOIN raw.\"O\"",
-        ] {
-            let sql = format!("SELECT \"O\".a, o.b FROM {from}");
-            check(&sql, POSTGRES, &["raw.\"O\"", "raw.t2"], &[]);
+            let sql = format!("SELECT 1 AS x FROM {from} WHERE O.b = 1");
+            check(&sql, REDSHIFT, &[""], &["t2"]);
         }
     }
 
@@ -6220,44 +6309,58 @@ mod shared_name_tests {
         );
     }
 
+    /// A value edge moves only to the last relation of the name, the one
+    /// type inference reads.
     #[test]
-    fn a_column_read_through_a_with_name_keeps_the_named_alias() {
-        for from in [
-            "t1 AS \"O\" CROSS JOIN c AS o",
-            "c AS o CROSS JOIN t1 AS \"O\"",
+    fn a_value_edge_reads_the_named_relation_when_it_is_the_last() {
+        const WITH: &str = "WITH c AS (SELECT a FROM t2) ";
+        for (sql, value) in [
+            (
+                format!("{WITH}SELECT o.a FROM t1 AS \"O\" CROSS JOIN c AS o"),
+                "t2",
+            ),
+            ("SELECT O.a FROM t1 AS \"O\" CROSS JOIN o".to_string(), "o"),
         ] {
-            let sql = format!("WITH c AS (SELECT a FROM t2) SELECT o.a FROM {from} WHERE o.a = 1");
-            check(&sql, POSTGRES, &["t2"], &["t2"]);
+            check(&sql, POSTGRES, &[value], &[]);
         }
     }
 
-    /// A sub-query or `WITH` name under the other alias keeps the old answer
-    /// (#3196).
+    /// Any other value edge is what it was. Type inference reads the last
+    /// relation, so an edge to an earlier one would prove a guessed nullable
+    /// bit (#3196).
     #[test]
-    fn a_shared_name_with_a_sub_query_or_with_name_reads_as_before() {
-        check(
-            "SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN (SELECT a FROM t2) AS o",
-            POSTGRES,
-            &["(subquery)"],
-            &[],
-        );
-        // The old answer names the `WITH` name itself.
-        check(
-            "WITH c AS (SELECT a FROM t2) SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN c AS o",
-            POSTGRES,
-            &["c"],
-            &[],
-        );
-    }
-
-    #[test]
-    fn two_aliases_of_one_column_are_two_reads() {
-        check(
-            "SELECT o.a + \"O\".a AS s FROM t1 AS \"O\" CROSS JOIN t2 AS o",
-            POSTGRES,
-            &["t2", "t1"],
-            &[],
-        );
+    fn any_other_value_edge_reads_as_before() {
+        for (sql, value) in [
+            ("SELECT o.a FROM t2 AS o CROSS JOIN t1 AS \"O\"", "t1"),
+            ("SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN t2 AS o", "t2"),
+            (
+                "SELECT \"O\".a FROM t1 AS \"O\" CROSS JOIN (SELECT a FROM t2) AS o",
+                "(subquery)",
+            ),
+            // The last relation is named, but the earlier one may be a guess.
+            (
+                "WITH c AS (SELECT a FROM t2) SELECT o.a FROM c AS \"O\" CROSS JOIN t1 AS o",
+                "t2",
+            ),
+            // One read of the item is of the earlier relation.
+            (
+                "SELECT o.a + \"O\".a AS s FROM t1 AS \"O\" CROSS JOIN t2 AS o",
+                "t2",
+            ),
+            // Inference does not merge a quoted table name with an alias.
+            (
+                "SELECT \"O\".a FROM raw.t2 AS o CROSS JOIN raw.\"O\"",
+                "raw.t2",
+            ),
+            // Inference reads the relations of the parenthesised join last.
+            (
+                "WITH c AS (SELECT a FROM t2) SELECT ab.a FROM t1 AS \"AB\" CROSS JOIN c AS ab \
+                 CROSS JOIN (t3 AS \"Ab\" CROSS JOIN t4)",
+                "c",
+            ),
+        ] {
+            check(sql, POSTGRES, &[value], &[]);
+        }
     }
 
     #[test]
@@ -6341,6 +6444,6 @@ mod shared_name_tests {
         )
         .unwrap();
         let json = serde_json::to_string(&result).unwrap();
-        assert!(!json.contains("\\u0001"), "{json}");
+        assert!(!json.contains("\\u0000"), "{json}");
     }
 }
