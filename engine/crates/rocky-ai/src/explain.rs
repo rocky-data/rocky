@@ -104,6 +104,14 @@ pub fn save_intent_to_config(model: &Model, intent: &str) -> Result<(), std::io:
 
     let path = toml_path.as_path();
 
+    if rocky_core::models::settings_are_inline(&model.file_path)? {
+        return Err(std::io::Error::other(format!(
+            "refusing to create {}: the model keeps its settings in `---toml` frontmatter, \
+             and a new sidecar would replace them",
+            path.display()
+        )));
+    }
+
     // Read existing config or start fresh. Refuse to clobber a sidecar
     // that exists but doesn't parse — overwriting it would delete the
     // user's in-flight edits.
@@ -272,6 +280,18 @@ mod save_intent_tests {
 
         let content = std::fs::read_to_string(dir.path().join("flow.toml")).unwrap();
         assert!(content.contains("bare intent"), "{content}");
+    }
+
+    #[test]
+    fn save_intent_refuses_to_replace_inline_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("model.sql");
+        std::fs::write(&sql, "---toml\nname = \"test_model\"\n---\nSELECT 1\n").unwrap();
+
+        let err = save_intent_to_config(&make_model(&sql), "x").unwrap_err();
+
+        assert!(err.to_string().contains("frontmatter"), "{err}");
+        assert!(!dir.path().join("model.toml").exists());
     }
 
     #[test]

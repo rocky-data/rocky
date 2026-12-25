@@ -227,9 +227,10 @@ pub fn check_duplicate_output_names(model: &Model, target: &OperandTarget) -> Ve
 ///
 /// `star_repeats` are the columns the semantic graph found a key to repeat,
 /// ignoring ASCII case. It is the only source for a column a `SELECT *`
-/// expands to, and it does not know the column's quoting, so it is read only
-/// where every ruled warehouse in `target` ignores case. Keys that cannot be read
-/// are not reported here.
+/// expands to. Where `quoting` ([`written_quoting`]) records how the column
+/// was written, it matches like a selected one. Where it does not, it is read
+/// only if every ruled warehouse in `target` ignores case. Keys that cannot be
+/// read are not reported here.
 ///
 /// Also returns the key names reported against a selected column. A repeat of
 /// an earlier key is not among them.
@@ -237,6 +238,7 @@ pub(crate) fn check_surrogate_key_names(
     model: &Model,
     target: &OperandTarget,
     star_repeats: &[String],
+    quoting: &HashMap<String, bool>,
 ) -> (Vec<Diagnostic>, Vec<String>) {
     // An ephemeral model is inlined into its readers without the key wrap.
     if matches!(model.config.strategy, StrategyConfig::Ephemeral) {
@@ -292,7 +294,10 @@ pub(crate) fn check_surrogate_key_names(
                 .or_else(|| {
                     star_repeats
                         .iter()
-                        .find(|column| ignores_case && column.eq_ignore_ascii_case(name))
+                        .find(|column| match quoting.get(column.as_str()) {
+                            Some(quoted) => same(&written_ident(column, *quoted), key),
+                            None => ignores_case && column.eq_ignore_ascii_case(name),
+                        })
                         .map(String::as_str)
                 });
             let (other, drop_one) = if let Some(column) = column {
@@ -325,6 +330,47 @@ pub(crate) fn check_surrogate_key_names(
         })
         .collect();
     (diagnostics, column_clashes)
+}
+
+/// Each provable output name of `sql`'s outermost projection, with whether it
+/// was written quoted. A name written both ways is left out, and unparsable SQL
+/// records nothing.
+pub(crate) fn written_quoting(sql: &str, dialect: ParseDialect) -> HashMap<String, bool> {
+    let Ok(statements) = dialect.parse(sql) else {
+        return HashMap::new();
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return HashMap::new();
+    };
+    let mut quoting: HashMap<String, Option<bool>> = HashMap::new();
+    for ident in output_projection(query)
+        .into_iter()
+        .flatten()
+        .flat_map(provable_names)
+    {
+        let quoted = ident.quote_style.is_some();
+        quoting
+            .entry(ident.value.clone())
+            .and_modify(|seen| {
+                if *seen != Some(quoted) {
+                    *seen = None;
+                }
+            })
+            .or_insert(Some(quoted));
+    }
+    quoting
+        .into_iter()
+        .filter_map(|(name, quoted)| Some((name, quoted?)))
+        .collect()
+}
+
+/// An identifier as written: quoted or not.
+fn written_ident(name: &str, quoted: bool) -> Ident {
+    if quoted {
+        Ident::with_quote('"', name)
+    } else {
+        Ident::new(name)
+    }
 }
 
 /// Whether a warehouse `dialect` stands for can read `a` and `b`, both written
@@ -778,7 +824,9 @@ mod tests {
             contract_path: None,
         };
         let repeats: Vec<String> = star_repeats.iter().map(ToString::to_string).collect();
-        check_surrogate_key_names(&model, target, &repeats).0.len()
+        check_surrogate_key_names(&model, target, &repeats, &HashMap::new())
+            .0
+            .len()
     }
 
     #[test]
@@ -790,10 +838,28 @@ mod tests {
         assert_eq!(key_diagnostics(Postgres, r#"SELECT "sk" FROM t"#, &[]), 1);
         assert_eq!(key_diagnostics(Postgres, r#"SELECT "SK" FROM t"#, &[]), 0);
         assert_eq!(key_diagnostics(DuckDb, r#"SELECT "Sk" FROM t"#, &[]), 1);
-        // A star's column has no known quoting, so only a warehouse that
-        // ignores case is certain.
+        // With no recorded quoting, only a warehouse that ignores case is
+        // certain.
         assert_eq!(key_diagnostics(DuckDb, "SELECT * FROM up", &["sk"]), 1);
         assert_eq!(key_diagnostics(Snowflake, "SELECT * FROM up", &["sk"]), 0);
+    }
+
+    /// A name written both ways, or not provable, has no recorded quoting.
+    #[test]
+    fn written_quoting_records_only_certain_names() {
+        let quoting = written_quoting(
+            r#"SELECT a, "B", t."c" AS d, e AS "F", upper(g), x, "x" FROM t"#,
+            ParseDialect::UNTARGETED,
+        );
+        let mut found: Vec<(&str, bool)> = quoting
+            .iter()
+            .map(|(name, quoted)| (name.as_str(), *quoted))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [("B", true), ("F", true), ("a", false), ("d", false)]
+        );
     }
 
     /// ClickHouse compares names as spelled, quoted or not, so it builds a
