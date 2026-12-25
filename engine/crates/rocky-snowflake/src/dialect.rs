@@ -357,6 +357,10 @@ impl SqlDialect for SnowflakeSqlDialect {
         true
     }
 
+    fn bare_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(&name.to_ascii_uppercase())
+    }
+
     fn quote_identifier(&self, name: &str) -> String {
         // Snowflake folds *unquoted* identifiers to UPPER (`id` becomes
         // `ID`); double-quoted identifiers are taken verbatim and

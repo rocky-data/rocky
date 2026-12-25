@@ -343,7 +343,7 @@ impl SqlDialect for DuckDbSqlDialect {
                     if i > 0 {
                         sql.push_str(", ");
                     }
-                    sql.push_str(col);
+                    sql.push_str(&self.quote_identifier(col));
                 }
             }
         }
@@ -1172,6 +1172,21 @@ mod tests {
                 vec![Some("2"), Some("20"), Some("added")],
             ]
         );
+    }
+
+    /// #3202: an explicit select list with reserved words executes.
+    #[test]
+    fn select_clause_with_reserved_columns_executes() {
+        use crate::DuckDbConnector;
+        let conn = DuckDbConnector::in_memory().expect("in-memory DuckDB");
+        conn.execute_sql("CREATE TABLE src AS SELECT 1 AS \"order\", 2 AS \"select\";")
+            .expect("seed source");
+        let cols = ColumnSelection::Explicit(vec!["order".into(), "SELECT".into()]);
+        let select = dialect().select_clause(&cols, &[]).expect("select clause");
+        let rows = conn
+            .execute_sql(&format!("{select} FROM src"))
+            .expect("SELECT must execute");
+        assert_eq!(rows.rows.len(), 1);
     }
 
     #[test]

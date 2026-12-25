@@ -428,7 +428,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sql,
-            "MERGE INTO c.s.t AS t\nUSING (\nSELECT * FROM src\n) AS s\nON t.id = s.id\n\
+            "MERGE INTO c.s.t AS t\nUSING (\nSELECT * FROM src\n) AS s\nON t.`id` = s.`id`\n\
              WHEN MATCHED THEN UPDATE SET *\nWHEN NOT MATCHED THEN INSERT *"
         );
         let explicit = d()
@@ -440,11 +440,11 @@ mod tests {
             )
             .unwrap();
         assert!(
-            explicit.contains("ON t.id = s.id AND t.day = s.day"),
+            explicit.contains("ON t.`id` = s.`id` AND t.`day` = s.`day`"),
             "{explicit}"
         );
         assert!(
-            explicit.contains("UPDATE SET t.amount = s.amount"),
+            explicit.contains("UPDATE SET t.`amount` = s.`amount`"),
             "{explicit}"
         );
         assert!(
@@ -577,7 +577,7 @@ mod tests {
         assert_eq!(
             d().select_clause(&ColumnSelection::Explicit(vec!["a".into()]), &[])
                 .unwrap(),
-            "SELECT a"
+            "SELECT `a`"
         );
     }
 
