@@ -3358,6 +3358,86 @@ mod tests {
         );
     }
 
+    /// #3271: what type inference claims beside case twins of one source on
+    /// ClickHouse. `E022` reads the nullable bit of the column as spelled, and
+    /// a star keeps the types of the columns it keeps.
+    #[test]
+    fn type_inference_beside_case_twins_on_clickhouse() {
+        let run = |source: &[(&str, RockyType, bool)], sidecar: &str, sql: &str| {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let models_dir = tmp.path().join("models");
+            std::fs::create_dir_all(&models_dir).expect("models dir");
+            write_flat_models(&models_dir, 0);
+            std::fs::write(
+                models_dir.join("m.toml"),
+                format!("name = \"m\"\n{sidecar}"),
+            )
+            .expect("sidecar");
+            std::fs::write(models_dir.join("m.sql"), sql).expect("sql");
+            let source = source
+                .iter()
+                .map(|(name, data_type, nullable)| TypedColumn {
+                    name: (*name).to_string(),
+                    data_type: data_type.clone(),
+                    nullable: *nullable,
+                })
+                .collect();
+            compile(&CompilerConfig {
+                models_dir,
+                source_schemas: HashMap::from([("raw.u".to_string(), source)]),
+                target_dialects: TargetDialects::uniform(
+                    crate::operand_check::OperandTarget::Targets {
+                        dialects: Vec::new(),
+                        unruled: vec!["clickhouse".to_string()],
+                    },
+                ),
+                ..Default::default()
+            })
+            .expect("compile")
+        };
+        let interval = "[strategy]\ntype = \"time_interval\"\n\
+                        time_column = \"day\"\ngranularity = \"day\"\n";
+        let e022 = |day_nullable: bool, sql: &str| {
+            let source = [
+                ("day", RockyType::Date, day_nullable),
+                ("DAY", RockyType::Date, !day_nullable),
+                ("k", RockyType::Int64, false),
+            ];
+            codes_for(&run(&source, interval, sql), "m")
+                .iter()
+                .any(|c| c == "E022")
+        };
+        for sql in [
+            "SELECT day, k FROM raw.u WHERE DAY >= @start_date AND DAY < @end_date",
+            "SELECT u.day, u.k FROM raw.u AS u \
+             WHERE u.DAY >= @start_date AND u.DAY < @end_date",
+        ] {
+            assert!(!e022(false, sql), "NOT NULL day: {sql}");
+            assert!(e022(true, sql), "nullable day: {sql}");
+        }
+        // A subtotal row has a NULL key, whatever the column's own bit is.
+        let sql = "SELECT day, COUNT(*) AS n FROM raw.u \
+                   WHERE DAY >= @start_date AND DAY < @end_date GROUP BY ROLLUP(day)";
+        assert!(e022(false, sql), "ROLLUP");
+
+        // `* EXCEPT (id)` keeps `ID` and `k`, with their types.
+        let source = [
+            ("id", RockyType::Int64, false),
+            ("ID", RockyType::String, false),
+            ("k", RockyType::Int64, false),
+        ];
+        let result = run(&source, "", "SELECT * EXCEPT (id) FROM raw.u");
+        let types: Vec<_> = result.type_check.typed_models["m"]
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.clone()))
+            .collect();
+        assert_eq!(
+            types,
+            [("ID", RockyType::String), ("k", RockyType::Int64)],
+            "EXCEPT types"
+        );
+    }
+
     /// #2620: `E064` reads every model's name, so adding a model changes the
     /// answer for a file nobody edited. Incremental must equal from-scratch.
     #[test]

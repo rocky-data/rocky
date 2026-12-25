@@ -325,6 +325,13 @@ pub(crate) struct TypeScope {
     inexact: HashSet<CiKey<'static>>,
     /// table → columns whose type is a guess, for qualified references.
     qualified_inexact: HashMap<CiKey<'static>, HashSet<CiKey<'static>>>,
+    /// Nullable bits of bare case twins (`day` beside `DAY`), by spelling.
+    /// Filled only where case counts ([`ColumnNames::AsSpelled`]). The maps
+    /// above fold the two into one unknown, nullable entry, which would call
+    /// a `NOT NULL` column nullable (#3271).
+    twins: HashMap<String, bool>,
+    /// [`Self::twins`], per table.
+    qualified_twins: HashMap<CiKey<'static>, HashMap<String, bool>>,
     /// The warehouses the SQL runs on. A `CAST` target whose width differs
     /// between warehouses is typed from them (#2333).
     target: OperandTarget,
@@ -346,6 +353,8 @@ impl TypeScope {
             qualified: HashMap::new(),
             inexact: HashSet::new(),
             qualified_inexact: HashMap::new(),
+            twins: HashMap::new(),
+            qualified_twins: HashMap::new(),
             target,
             plain_group_by: false,
         }
@@ -382,6 +391,9 @@ impl TypeScope {
     }
 
     fn lookup(&self, name: &str) -> (RockyType, bool) {
+        if let Some(&nullable) = self.twins.get(name) {
+            return (RockyType::Unknown, nullable);
+        }
         self.columns
             .get(CiStr::new(name))
             .cloned()
@@ -389,6 +401,10 @@ impl TypeScope {
     }
 
     fn lookup_qualified(&self, table: &str, col: &str) -> (RockyType, bool) {
+        let twins = self.qualified_twins.get(CiStr::new(table));
+        if let Some(&nullable) = twins.and_then(|t| t.get(col)) {
+            return (RockyType::Unknown, nullable);
+        }
         self.qualified
             .get(CiStr::new(table))
             .and_then(|m| m.get(CiStr::new(col)).cloned())
@@ -7688,6 +7704,16 @@ impl SubtotalKeys {
             return rolled;
         };
         for key in keys {
+            let twins = rolled
+                .qualified_twins
+                .values_mut()
+                .chain(std::iter::once(&mut rolled.twins));
+            for (_, nullable) in twins
+                .flat_map(|t| t.iter_mut())
+                .filter(|(name, _)| name.eq_ignore_ascii_case(&key.name))
+            {
+                *nullable = true;
+            }
             if let Some(value) = rolled.columns.get_mut(CiStr::new(&key.name)) {
                 value.1 = true;
             }
@@ -7846,7 +7872,43 @@ pub(crate) fn select_type_scope(
                 .insert(CiKey::owned(col.name.clone()), ty);
         }
     }
+    if ColumnNames::of(env.target.parse_dialect().with_names) == ColumnNames::AsSpelled {
+        type_scope.twins = twin_nullability(&from_scope.columns);
+        for relation in &from_scope.relations {
+            type_scope
+                .qualified_twins
+                .entry(CiKey::owned(relation.qualifier.clone()))
+                .or_default()
+                .extend(twin_nullability(&relation.columns));
+        }
+    }
     (from_scope, type_scope)
+}
+
+/// The nullable bit of each column that another one differs from only by case,
+/// by spelling. A spelling `columns` has twice names no one column, so it
+/// stays nullable.
+fn twin_nullability(columns: &[TypedColumn]) -> HashMap<String, bool> {
+    let mut first: HashMap<CiKey<'static>, &str> = HashMap::new();
+    let mut folded: HashSet<CiKey<'static>> = HashSet::new();
+    for col in columns {
+        let spelling = first
+            .entry(CiKey::owned(col.name.clone()))
+            .or_insert(col.name.as_str());
+        if *spelling != col.name {
+            folded.insert(CiKey::owned(col.name.clone()));
+        }
+    }
+    let mut twins = HashMap::new();
+    for col in columns {
+        if folded.contains(CiStr::new(&col.name)) {
+            twins
+                .entry(col.name.clone())
+                .and_modify(|nullable| *nullable = true)
+                .or_insert(col.nullable);
+        }
+    }
+    twins
 }
 
 pub(crate) struct RelationColumns {
