@@ -3702,7 +3702,8 @@ enum NullFilter {
 ///
 /// Holds only for the narrow shape where that is certain: one SELECT (no set
 /// operation), whose projection carries `column` as a bare column reference
-/// of the same name (so the WHERE reads the same value the output carries),
+/// of the same name, or one renamed only by case (so the WHERE reads the same
+/// value the output carries),
 /// and whose WHERE has a top-level `AND` conjunct `column <op> <expr>` or
 /// `<expr> <op> column` with `<op>` one of `=`, `<>`, `<`, `<=`, `>`, `>=`.
 /// Under SQL three-valued logic such a comparison is NULL, never TRUE, when
@@ -3742,37 +3743,50 @@ fn where_rejects_null_column(
     if adds_subtotal_rows {
         return false;
     }
-    // A column reference as its compared name parts, when its last part is
-    // `column`. The WHERE side must spell the same reference as the
-    // projection, so `SELECT p.d ... WHERE o.d > x` does not count.
+    // A column reference as its compared name parts. The WHERE side must
+    // spell the same reference as the projection, so
+    // `SELECT p.d ... WHERE o.d > x` does not count.
     let names = ColumnNames::of(dialect.with_names);
     let column_ref = |expr: &Expr| -> Option<Vec<String>> {
-        let parts: Vec<String> = match expr {
-            Expr::Identifier(ident) => vec![names.key(&ident.value)],
+        match expr {
+            Expr::Identifier(ident) => Some(vec![names.key(&ident.value)]),
             Expr::CompoundIdentifier(idents) => {
-                idents.iter().map(|i| names.key(&i.value)).collect()
+                Some(idents.iter().map(|i| names.key(&i.value)).collect())
             }
-            _ => return None,
-        };
-        parts
-            .last()
-            .is_some_and(|last| names.same(last, column))
-            .then_some(parts)
+            _ => None,
+        }
     };
-    let projected: Vec<Vec<String>> = select
-        .projection
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => column_ref(expr),
-            SelectItem::ExprWithAlias { expr, alias } => names
-                .same(&alias.value, column)
-                .then(|| column_ref(expr))
-                .flatten(),
-            SelectItem::ExprWithAliases { .. }
+    let mut projected: Vec<Vec<String>> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) => projected.extend(
+                column_ref(expr)
+                    .filter(|parts| parts.last().is_some_and(|last| names.same(last, column))),
+            ),
+            // `DAY AS day` renames by case only, so `column` holds the value
+            // of `DAY`, and a filter on `DAY` counts.
+            SelectItem::ExprWithAlias { expr, alias } if names.same(&alias.value, column) => {
+                let Some(parts) = column_ref(expr).filter(|parts| {
+                    parts
+                        .last()
+                        .is_some_and(|last| last.eq_ignore_ascii_case(column))
+                }) else {
+                    continue;
+                };
+                // A bare `day` in the WHERE counts too: ClickHouse reads it
+                // as the alias, also beside a source column `day`
+                // (`prefer_column_name_to_alias` is off by default).
+                if parts.len() == 1 {
+                    projected.push(vec![names.key(column)]);
+                }
+                projected.push(parts);
+            }
+            SelectItem::ExprWithAlias { .. }
+            | SelectItem::ExprWithAliases { .. }
             | SelectItem::QualifiedWildcard(..)
-            | SelectItem::Wildcard(..) => None,
-        })
-        .collect();
+            | SelectItem::Wildcard(..) => {}
+        }
+    }
     if projected.is_empty() {
         return false;
     }
@@ -7375,7 +7389,7 @@ struct StarOptions<'q> {
     excluded: Vec<&'q str>,
     replaced: Vec<(&'q str, &'q Expr)>,
     /// Names `REPLACE` has already recomputed in this star.
-    replaced_names: HashSet<CiKey<'static>>,
+    replaced_names: Vec<String>,
     /// Every target is DuckDB, whose reading of a repeated name is known.
     duckdb: bool,
     names: ColumnNames,
@@ -7438,7 +7452,7 @@ impl<'q> StarOptions<'q> {
         Ok(Self {
             excluded,
             replaced,
-            replaced_names: HashSet::new(),
+            replaced_names: Vec::new(),
             duckdb: every_target_is_duckdb(target),
             names: ColumnNames::of(target.parse_dialect().with_names),
         })
@@ -7488,7 +7502,12 @@ impl<'q> StarOptions<'q> {
             .iter()
             .find(|(name, _)| self.names.same(name, &col.name))
         {
-            if self.replaced_names.insert(CiKey::owned(col.name.clone())) {
+            let again = self
+                .replaced_names
+                .iter()
+                .any(|name| self.names.same(name, &col.name));
+            if !again {
+                self.replaced_names.push(col.name.clone());
                 inferred.push_expression(col.name.clone(), expr, scope);
             } else if !self.duckdb {
                 return Err(REPEATED_NAME_IN_STAR_OPTION.to_string());

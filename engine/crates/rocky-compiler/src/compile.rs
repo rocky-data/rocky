@@ -3415,6 +3415,25 @@ mod tests {
             assert!(!e022(false, sql), "NOT NULL day: {sql}");
             assert!(e022(true, sql), "nullable day: {sql}");
         }
+        // `DAY AS day` renames by case only. The filter rejects a NULL `DAY`,
+        // whether it names the column or the alias.
+        let renamed = |day_nullable: bool, select: &str, filter: &str| {
+            let sql = format!(
+                "SELECT {select}, u.k FROM raw.u AS u \
+                 WHERE {filter} >= @start_date AND {filter} < @end_date"
+            );
+            e022(day_nullable, &sql)
+        };
+        assert!(!renamed(false, "DAY AS day", "DAY"), "rename, column");
+        assert!(
+            !renamed(false, "u.DAY AS day", "u.DAY"),
+            "rename, qualified"
+        );
+        assert!(!renamed(false, "DAY AS day", "day"), "rename, alias");
+        // `u.day` is never the alias: it is the other column.
+        assert!(renamed(false, "u.DAY AS day", "u.day"), "rename, twin");
+        // A bare name does not match a qualified projection.
+        assert!(renamed(false, "u.DAY AS day", "day"), "rename, bare filter");
         // A subtotal row has a NULL key, whatever the column's own bit is.
         let sql = "SELECT day, COUNT(*) AS n FROM raw.u \
                    WHERE DAY >= @start_date AND DAY < @end_date GROUP BY ROLLUP(day)";
@@ -3426,15 +3445,38 @@ mod tests {
             ("ID", RockyType::String, false),
             ("k", RockyType::Int64, false),
         ];
-        let result = run(&source, "", "SELECT * EXCEPT (id) FROM raw.u");
-        let types: Vec<_> = result.type_check.typed_models["m"]
-            .iter()
-            .map(|c| (c.name.as_str(), c.data_type.clone()))
-            .collect();
+        // Each column as `name type`, with `?` for a nullable one.
+        let types = |sql: &str| -> Vec<String> {
+            run(&source, "", sql).type_check.typed_models["m"]
+                .iter()
+                .map(|c| {
+                    let null = if c.nullable { "?" } else { "" };
+                    format!("{} {:?}{null}", c.name, c.data_type)
+                })
+                .collect()
+        };
         assert_eq!(
-            types,
-            [("ID", RockyType::String), ("k", RockyType::Int64)],
+            types("SELECT * EXCEPT (id) FROM raw.u"),
+            ["ID String", "k Int64"],
             "EXCEPT types"
+        );
+        // An outer star keeps what the inner star kept.
+        assert_eq!(
+            types("WITH c AS (SELECT * EXCEPT (id) FROM raw.u) SELECT * FROM c"),
+            ["ID String", "k Int64"],
+            "stacked stars"
+        );
+        // `REPLACE` recomputes the column as spelled, and can name both. A
+        // recomputed column has no known type.
+        assert_eq!(
+            types("SELECT * REPLACE (TRUE AS id) FROM raw.u"),
+            ["id Unknown?", "ID String", "k Int64"],
+            "REPLACE one"
+        );
+        assert_eq!(
+            types("SELECT * REPLACE (TRUE AS id, 1 AS ID) FROM raw.u"),
+            ["id Unknown?", "ID Unknown?", "k Int64"],
+            "REPLACE both"
         );
     }
 
