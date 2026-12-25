@@ -717,13 +717,15 @@ fn a_derived_star_that_returns_one_side_keeps_the_contract_errors() {
             "{WITH}, x AS ({inner}), y AS (SELECT * FROM x) SELECT * FROM (SELECT * FROM y) d"
         ));
     }
-    // The same join over plain tables, under two derived tables.
+    // The same join over plain tables, in a `WITH` body or under derived tables.
     for inner in [
         "SELECT * FROM t SEMI JOIN up ON t.id = up.id",
         "SELECT * FROM t ANTI JOIN up ON t.id = up.id",
         "SELECT t.* FROM t JOIN up ON t.id = up.id",
     ] {
         for reader in [
+            format!("WITH x AS ({inner}) SELECT * FROM x"),
+            format!("SELECT * FROM ({inner}) d"),
             format!("SELECT * FROM (SELECT * FROM ({inner}) x) d"),
             format!("SELECT * FROM (SELECT x.* FROM ({inner}) x) d"),
             format!("SELECT * FROM (SELECT * FROM (SELECT * FROM ({inner}) x) y) d"),
@@ -1392,6 +1394,28 @@ fn a_listed_name_that_repeats_a_body_name_keeps_no_old_source() {
         let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
         assert_eq!(edges, [], "{reader}");
         assert!(!gaps.is_empty(), "{reader}");
+    }
+}
+
+/// A read through a `WITH` body whose star may leave out a relation is not
+/// traced to the relation next to it, and sets the gap (#3242).
+#[test]
+fn a_column_the_filtering_side_may_give_is_a_gap() {
+    for join in [
+        "SELECT * FROM up LEFT SEMI JOIN raw.cust c ON up.id = c.id",
+        "SELECT * FROM up LEFT ANTI JOIN raw.cust c ON up.id = c.id",
+        "SELECT up.*, COLUMNS(c.*) FROM up JOIN raw.cust c ON up.id = c.id",
+    ] {
+        for body in [
+            join.to_string(),
+            format!("SELECT * FROM ({join}) d"),
+            format!("SELECT * FROM (SELECT d.* FROM ({join}) d) e"),
+        ] {
+            let reader = format!("WITH x AS ({body}) SELECT email FROM x");
+            let (edges, _, gaps) = reader_lineage(KNOWN_UP, &reader);
+            assert_eq!(edges, [], "{reader}");
+            assert!(!gaps.is_empty(), "{reader}");
+        }
     }
 }
 

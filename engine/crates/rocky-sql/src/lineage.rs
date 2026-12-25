@@ -746,8 +746,8 @@ pub struct TableReference {
     /// are listed, but it can have more (#3187, #3208), so a read of a column
     /// that is not listed is not traced to a listed table. Also set when a
     /// relation that star reads is left out (see [`Self::derived_sources`]),
-    /// and when the `*` of a `WITH` body is over a `SEMI` or `ANTI` join,
-    /// where ClickHouse returns both sides (#3242).
+    /// and when the `*` of a `WITH` body or of a derived table is over a
+    /// `SEMI` or `ANTI` join, where ClickHouse returns both sides (#3242).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub star_reads_with_name: bool,
     /// The `WITH` body this relation reads, its columns renamed by a table
@@ -805,19 +805,21 @@ impl TableReference {
         }
     }
 
-    /// Whether the dotted qualifier `name` is the end of this unaliased
-    /// relation's longer path: `s.t` for `c.s.t`.
+    /// Whether the qualifier `name` is this unaliased table's path or the end
+    /// of it: `s.t` for `c.s.t`. BigQuery also takes a path inside one pair of
+    /// backticks, so `t` is the end of `` `p.d.t` `` too.
     fn is_path_suffix(&self, name: &str) -> bool {
         let part = |p: &str| {
             crate::with_names::unquoted(p)
                 .unwrap_or_else(|| p.to_string())
                 .to_ascii_lowercase()
         };
-        let own: Vec<&str> = self.name.split('.').collect();
+        let path = self.name.replace('`', "");
+        let own: Vec<&str> = path.split('.').collect();
         let wanted: Vec<&str> = name.split('.').collect();
-        self.alias.is_none()
-            && wanted.len() > 1
-            && own.len() > wanted.len()
+        self.binding == TableBinding::Physical
+            && self.alias.is_none()
+            && own.len() >= wanted.len()
             && own
                 .iter()
                 .rev()
@@ -1960,8 +1962,9 @@ fn is_plain_star_of_one(query: &Query) -> bool {
 struct StarRelations {
     /// One item per table read: whether its columns are listed.
     returned: Vec<bool>,
-    /// A bare `*` over a `SEMI` or `ANTI` join: the warehouse may return more
-    /// columns than the listed relations have.
+    /// The query may return more columns than the listed relations have: a
+    /// bare `*` is over a `SEMI` or `ANTI` join, or a relation is not listed
+    /// and `COLUMNS(j.*)` or a `UNION BY NAME` branch may add its columns.
     may_return_more: bool,
 }
 
@@ -1982,7 +1985,21 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<StarRela
     let select = match query {
         SetExpr::Select(select) => select,
         SetExpr::Query(inner) => return star_relations(&inner.body, tables),
-        SetExpr::SetOperation { left, .. } => return star_relations(left, tables),
+        SetExpr::SetOperation {
+            left,
+            set_quantifier,
+            ..
+        } => {
+            let mut star = star_relations(left, tables)?;
+            star.may_return_more |= star.returned.contains(&false)
+                && matches!(
+                    set_quantifier,
+                    SetQuantifier::ByName
+                        | SetQuantifier::AllByName
+                        | SetQuantifier::DistinctByName
+                );
+            return Some(star);
+        }
         _ => return None,
     };
     // The factors `extract_table_factor` lists, in the order it lists them.
@@ -2022,6 +2039,7 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<StarRela
     }
     let mut returned = vec![false; tables.len()];
     let mut may_return_more = false;
+    let mut expands = false;
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
@@ -2044,11 +2062,13 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<StarRela
                 }
             }
             SelectItem::QualifiedWildcard(..) => return None,
-            SelectItem::UnnamedExpr(_)
-            | SelectItem::ExprWithAlias { .. }
-            | SelectItem::ExprWithAliases { .. } => {}
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                expands |= calls_expanding_function(expr);
+            }
+            SelectItem::ExprWithAliases { .. } => {}
         }
     }
+    may_return_more |= expands && returned.contains(&false);
     Some(StarRelations {
         returned,
         may_return_more,
@@ -2691,8 +2711,10 @@ fn derived_read(
         }
         // A column of a `WITH` name is listed, but a read of one that is not
         // listed must not be traced to a table (#3187). Nor must one that a
-        // derived table left out here may give.
-        let star_reads_with_name = inner.is_some_and(|inner| {
+        // derived table left out here may give, nor one the filtering side of
+        // a `SEMI` or `ANTI` join may give (#3242).
+        let may_return_more = body.is_some_and(|body| body.star_reads_with_name);
+        let reads_with_name = inner.is_some_and(|inner| {
             has_star
                 && inner.source_tables.iter().any(|t| {
                     t.star_reads_with_name
@@ -2715,7 +2737,7 @@ fn derived_read(
             star_modifiers: star
                 .map_or_else(StarModifiers::default, |star| star.star_modifiers.clone()),
             some_cte: false,
-            star_reads_with_name,
+            star_reads_with_name: may_return_more || reads_with_name,
             column_list: Vec::new(),
             derived_column_list: body
                 .filter(|_| keeps_list)
@@ -3896,6 +3918,17 @@ mod tests {
             ("SELECT * FROM (j JOIN u ON true) SEMI JOIN i ON true", true),
             ("SELECT i.* FROM i SEMI JOIN j ON true", false),
             ("SELECT * FROM i JOIN j ON true", false),
+            // Another item or branch may add columns of `j`.
+            ("SELECT i.*, COLUMNS(j.*) FROM i JOIN j ON true", true),
+            (
+                "SELECT i.* FROM i JOIN j ON true UNION BY NAME SELECT b FROM j",
+                true,
+            ),
+            (
+                "SELECT i.* FROM i JOIN j ON true UNION SELECT b FROM j",
+                false,
+            ),
+            ("SELECT i.*, upper(b) FROM i JOIN j ON true", false),
         ] {
             for sql in [
                 format!("{WITH}, x AS ({body}) SELECT * FROM x"),
@@ -3931,25 +3964,49 @@ mod tests {
         let listed = "WITH i AS (SELECT a FROM u), j AS (SELECT b FROM v), \
                       x AS (SELECT * FROM i SEMI JOIN j ON true) SELECT a FROM x";
         assert_eq!(origins(listed), edge("u", "a"));
-        // `email` may be a column of the filtering side on ClickHouse.
-        for join in ["SEMI JOIN", "ANTI JOIN"] {
-            let sql = format!(
-                "WITH x AS (SELECT * FROM orders {join} customers ON true) SELECT email FROM x"
-            );
-            assert!(
-                origins(&sql).iter().all(|(table, _)| table != "orders"),
-                "{sql}"
-            );
+        // `email` may be a column of the filtering side on ClickHouse, also
+        // when the join is inside derived tables.
+        for join in ["SEMI JOIN", "LEFT SEMI JOIN", "ANTI JOIN", "LEFT ANTI JOIN"] {
+            let inner = format!("SELECT * FROM orders {join} customers ON true");
+            for body in [
+                inner.clone(),
+                format!("SELECT * FROM ({inner}) d"),
+                format!("SELECT d.* FROM ({inner}) d"),
+                format!("SELECT d.* FROM ({inner}) d JOIN t ON true"),
+                format!("SELECT * FROM ({inner}) d(z)"),
+                format!("SELECT * FROM (SELECT * FROM ({inner}) e) d"),
+                format!("SELECT * FROM (WITH y AS ({inner}) SELECT * FROM y) d"),
+            ] {
+                let sql = format!("WITH x AS ({body}) SELECT email FROM x");
+                assert_eq!(origins(&sql), [], "{sql}");
+                let sql = format!("WITH x AS ({body}) SELECT * FROM x");
+                let result = extract_lineage(&sql).expect(&sql);
+                assert!(result.source_tables[0].star_reads_with_name, "{sql}");
+            }
+        }
+        // `email` may be a column of `customers` here, on DuckDB.
+        for body in [
+            "SELECT o.*, COLUMNS(c.*) FROM orders o JOIN customers c ON true",
+            "SELECT o.* FROM orders o JOIN customers c ON true \
+             UNION ALL BY NAME SELECT email FROM customers",
+        ] {
+            let sql = format!("WITH x AS ({body}) SELECT email FROM x");
+            assert_eq!(origins(&sql), [], "{sql}");
         }
     }
 
-    /// #3242: `s.t.*` names the one relation whose path ends in `s.t`.
+    /// #3242: `s.t.*` names the one relation whose path ends in `s.t`, also
+    /// when backticks hold the whole path.
     #[test]
     fn test_with_body_star_qualified_by_a_path_suffix() {
         for body in [
             "SELECT s.t.* FROM c.s.t",
             "SELECT s.t.* FROM c.s.t JOIN customers ON true",
             "SELECT S.T.* FROM c.\"s\".t",
+            "SELECT t.* FROM `c.s.t`",
+            "SELECT `t`.* FROM `c.s.t` JOIN customers ON true",
+            "SELECT t.* FROM `my-project`.`s.t`",
+            "SELECT c.s.t.* FROM `c.s.t`",
         ] {
             let sql = format!("WITH x AS ({body}) SELECT * FROM x");
             let result = extract_lineage(&sql).expect(&sql);
@@ -3999,6 +4056,9 @@ mod tests {
             "SELECT t.* FROM a.t, b.t",
             // Two relations end in `s.t`.
             "SELECT s.t.* FROM a.s.t, b.s.t",
+            "SELECT t.* FROM `a.s.t`, `b.s.t`",
+            // An alias replaces the path.
+            "SELECT t.* FROM `a.s.t` AS k",
         ] {
             let sql = format!("WITH x AS ({body}) SELECT * FROM x");
             let result = extract_lineage(&sql).expect(&sql);
