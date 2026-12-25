@@ -104,7 +104,7 @@ By default `strategy = "merge"` renders standard `MERGE INTO <t> AS t USING (<mo
 
 Snapshots use `MERGE`, so `merge_mode = "on_conflict"` refuses snapshot pipelines.
 
-`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case.
+`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case. `rocky estimate` reads the target, so its `EXPLAIN` uses the stored spelling.
 
 ## Schema drift
 
