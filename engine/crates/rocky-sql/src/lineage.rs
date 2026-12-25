@@ -745,7 +745,9 @@ pub struct TableReference {
     /// The star inside a derived table reads a `WITH` name. Its known columns
     /// are listed, but it can have more (#3187, #3208), so a read of a column
     /// that is not listed is not traced to a listed table. Also set when a
-    /// relation that star reads is left out (see [`Self::derived_sources`]).
+    /// relation that star reads is left out (see [`Self::derived_sources`]),
+    /// and when the `*` of a `WITH` body is over a `SEMI` or `ANTI` join,
+    /// where ClickHouse returns both sides (#3242).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub star_reads_with_name: bool,
     /// The `WITH` body this relation reads, its columns renamed by a table
@@ -801,6 +803,26 @@ impl TableReference {
             Some(alias) => same(alias),
             None => same(&self.name) || self.name.rsplit('.').next().is_some_and(same),
         }
+    }
+
+    /// Whether the dotted qualifier `name` is the end of this unaliased
+    /// relation's longer path: `s.t` for `c.s.t`.
+    fn is_path_suffix(&self, name: &str) -> bool {
+        let part = |p: &str| {
+            crate::with_names::unquoted(p)
+                .unwrap_or_else(|| p.to_string())
+                .to_ascii_lowercase()
+        };
+        let own: Vec<&str> = self.name.split('.').collect();
+        let wanted: Vec<&str> = name.split('.').collect();
+        self.alias.is_none()
+            && wanted.len() > 1
+            && own.len() > wanted.len()
+            && own
+                .iter()
+                .rev()
+                .zip(wanted.iter().rev())
+                .all(|(own, wanted)| part(own) == part(wanted))
     }
 
     /// Whether this is a read of a `WITH` name (or may be one) that a column
@@ -1199,8 +1221,11 @@ impl CteBody {
     /// list `list` applied.
     fn of_query(query: &Query, result: &LineageResult, list: &[TableAliasColumnDef]) -> CteBody {
         let build = |result: &LineageResult| {
-            let returned = star_relations(&query.body, &result.source_tables);
-            let mut body = CteBody::from_result(result, returned.as_deref());
+            let star = star_relations(&query.body, &result.source_tables);
+            let returned = star.as_ref().map(|star| star.returned.as_slice());
+            let mut body = CteBody::from_result(result, returned);
+            body.star_reads_with_name |=
+                result.has_star && star.as_ref().is_some_and(|star| star.may_return_more);
             body.settle_star(query, result);
             body.slots = positions(&query.body, result)
                 .or_else(|| star_positions(&query.body, result, &body));
@@ -1931,14 +1956,29 @@ fn is_plain_star_of_one(query: &Query) -> bool {
         && select.exclude.is_none()
 }
 
+/// What the stars of one `SELECT` take, from [`star_relations`].
+struct StarRelations {
+    /// One item per table read: whether its columns are listed.
+    returned: Vec<bool>,
+    /// A bare `*` over a `SEMI` or `ANTI` join: the warehouse may return more
+    /// columns than the listed relations have.
+    may_return_more: bool,
+}
+
 /// Which of `tables`, those `query` reads, give their columns to the stars of
-/// `query`, one item per table: a bare `*` takes every relation a `SEMI` or
-/// `ANTI` join does not filter with, and `i.*` takes `i` only (#3242).
+/// `query`: a bare `*` takes every relation a `SEMI` or `ANTI` join does not
+/// filter with, and `i.*` takes `i` only (#3242).
+///
+/// Lineage is not told which warehouse reads the SQL, and ClickHouse by
+/// default returns the columns of both sides of these joins. So a bare `*`
+/// over one is marked [`StarRelations::may_return_more`]. `RIGHT SEMI` and
+/// `RIGHT ANTI` parse on no other supported warehouse, so both of their sides
+/// are listed.
 ///
 /// `None` when a star cannot be placed: `i.*` names no relation listed here
 /// (a struct column, or a relation inside a parenthesised join), names more
 /// than one, or names one a join filters with.
-fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool>> {
+fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<StarRelations> {
     let select = match query {
         SetExpr::Select(select) => select,
         SetExpr::Query(inner) => return star_relations(&inner.body, tables),
@@ -1954,8 +1994,8 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool
     };
     // Whether each listed relation's columns are in the join's output.
     let mut visible = Vec::with_capacity(tables.len());
+    let mut filtering_join = false;
     for from in &select.from {
-        let start = visible.len();
         if listed(&from.relation) {
             visible.push(true);
         }
@@ -1965,10 +2005,11 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool
                 JoinOperator::Semi(_)
                 | JoinOperator::LeftSemi(_)
                 | JoinOperator::Anti(_)
-                | JoinOperator::LeftAnti(_) => right = false,
-                JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => {
-                    visible[start..].fill(false);
+                | JoinOperator::LeftAnti(_) => {
+                    right = false;
+                    filtering_join = true;
                 }
+                JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => filtering_join = true,
                 _ => {}
             }
             if listed(&join.relation) {
@@ -1980,9 +2021,11 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool
         return None;
     }
     let mut returned = vec![false; tables.len()];
+    let mut may_return_more = false;
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
+                may_return_more |= filtering_join;
                 for (is_returned, &is_visible) in returned.iter_mut().zip(&visible) {
                     *is_returned |= is_visible;
                 }
@@ -1992,7 +2035,9 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool
                 _,
             ) => {
                 let name = name.to_string();
-                let mut named = (0..tables.len()).filter(|&i| tables[i].is_qualified_by(&name));
+                let mut named = (0..tables.len()).filter(|&i| {
+                    tables[i].is_qualified_by(&name) || tables[i].is_path_suffix(&name)
+                });
                 match (named.next(), named.next()) {
                     (Some(only), None) if visible[only] => returned[only] = true,
                     _ => return None,
@@ -2004,7 +2049,10 @@ fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool
             | SelectItem::ExprWithAliases { .. } => {}
         }
     }
-    Some(returned)
+    Some(StarRelations {
+        returned,
+        may_return_more,
+    })
 }
 
 /// Whether every relation in `tables`, those `query` reads, is known to give
@@ -3805,8 +3853,12 @@ mod tests {
             ("SELECT * FROM i ANTI JOIN j ON true", &["a"]),
             ("SELECT * FROM i LEFT SEMI JOIN j ON true", &["a"]),
             ("SELECT * FROM i LEFT ANTI JOIN j ON true", &["a"]),
-            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &["b"]),
-            ("SELECT * FROM i RIGHT ANTI JOIN j ON true", &["b"]),
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &["a", "b"]),
+            ("SELECT * FROM i RIGHT ANTI JOIN j ON true", &["a", "b"]),
+            (
+                "SELECT * FROM i RIGHT SEMI JOIN (j JOIN u ON true) ON true",
+                &["a"],
+            ),
             ("SELECT i.*, 1 AS c FROM i JOIN j ON true", &["c", "a"]),
         ] {
             for sql in [
@@ -3822,6 +3874,88 @@ mod tests {
                     .collect();
                 assert_eq!(listed, columns, "{sql}");
             }
+        }
+    }
+
+    /// #3242: ClickHouse returns both sides of a `SEMI` or `ANTI` join, so a
+    /// bare `*` over one is never reported as complete.
+    #[test]
+    fn test_with_body_star_over_a_filtering_join_is_partial() {
+        const WITH: &str = "WITH i AS (SELECT a FROM u), j AS (SELECT b FROM u)";
+        for (body, partial) in [
+            ("SELECT * FROM i SEMI JOIN j ON true", true),
+            ("SELECT * FROM i ANTI JOIN j ON true", true),
+            ("SELECT * FROM i LEFT SEMI JOIN j ON true", true),
+            ("SELECT * FROM i LEFT ANTI JOIN j ON true", true),
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", true),
+            ("SELECT * FROM i RIGHT ANTI JOIN j ON true", true),
+            (
+                "SELECT * FROM i RIGHT SEMI JOIN (j JOIN u ON true) ON true",
+                true,
+            ),
+            ("SELECT * FROM (j JOIN u ON true) SEMI JOIN i ON true", true),
+            ("SELECT i.* FROM i SEMI JOIN j ON true", false),
+            ("SELECT * FROM i JOIN j ON true", false),
+        ] {
+            for sql in [
+                format!("{WITH}, x AS ({body}) SELECT * FROM x"),
+                format!("{WITH}, x AS ({body}), y AS (SELECT * FROM x) SELECT * FROM y"),
+            ] {
+                let result = extract_lineage(&sql).expect(&sql);
+                let read = &result.source_tables[0];
+                assert_eq!(read.star_reads_with_name, partial, "{sql}");
+            }
+        }
+    }
+
+    /// #3242: what a read through the body traces to.
+    #[test]
+    fn test_read_through_a_with_body_star_traces_to_what_it_returns() {
+        let origins = |sql: &str| -> Vec<(String, String)> {
+            let result = extract_lineage(sql).expect(sql);
+            result
+                .columns
+                .iter()
+                .filter_map(|c| Some((c.source_table.clone()?, c.source_column.clone())))
+                .collect()
+        };
+        let edge = |table: &str, column: &str| vec![(table.to_string(), column.to_string())];
+        for join in ["JOIN", "SEMI JOIN"] {
+            let sql = format!(
+                "WITH x AS (SELECT o.* FROM orders o {join} customers c ON true) \
+                 SELECT email FROM x"
+            );
+            assert_eq!(origins(&sql), edge("orders", "email"), "{sql}");
+        }
+        // A column the body lists is traced, on every join.
+        let listed = "WITH i AS (SELECT a FROM u), j AS (SELECT b FROM v), \
+                      x AS (SELECT * FROM i SEMI JOIN j ON true) SELECT a FROM x";
+        assert_eq!(origins(listed), edge("u", "a"));
+        // `email` may be a column of the filtering side on ClickHouse.
+        for join in ["SEMI JOIN", "ANTI JOIN"] {
+            let sql = format!(
+                "WITH x AS (SELECT * FROM orders {join} customers ON true) SELECT email FROM x"
+            );
+            assert!(
+                origins(&sql).iter().all(|(table, _)| table != "orders"),
+                "{sql}"
+            );
+        }
+    }
+
+    /// #3242: `s.t.*` names the one relation whose path ends in `s.t`.
+    #[test]
+    fn test_with_body_star_qualified_by_a_path_suffix() {
+        for body in [
+            "SELECT s.t.* FROM c.s.t",
+            "SELECT s.t.* FROM c.s.t JOIN customers ON true",
+            "SELECT S.T.* FROM c.\"s\".t",
+        ] {
+            let sql = format!("WITH x AS ({body}) SELECT * FROM x");
+            let result = extract_lineage(&sql).expect(&sql);
+            let read = &result.source_tables[0];
+            assert!(!read.star_modifiers.unmodelled, "{sql}");
+            assert_eq!(read.derived_sources.len(), 1, "{sql}");
         }
     }
 
@@ -3863,6 +3997,8 @@ mod tests {
             "SELECT v.* FROM orders, (v CROSS JOIN w)",
             // Two relations answer to `t`.
             "SELECT t.* FROM a.t, b.t",
+            // Two relations end in `s.t`.
+            "SELECT s.t.* FROM a.s.t, b.s.t",
         ] {
             let sql = format!("WITH x AS ({body}) SELECT * FROM x");
             let result = extract_lineage(&sql).expect(&sql);
