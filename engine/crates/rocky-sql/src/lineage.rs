@@ -6271,6 +6271,29 @@ mod shared_name_tests {
         );
     }
 
+    /// A function over both aliases of one table reads one column, as it
+    /// does under two distinct aliases.
+    #[test]
+    fn a_function_over_two_aliases_of_one_table_reads_one_column() {
+        let transforms = |first: &str, second: &str| {
+            let sql = format!(
+                "SELECT coalesce({first}.a, {second}.a) AS s \
+                 FROM t1 AS {first} CROSS JOIN t1 AS {second}"
+            );
+            let dialect = ParseDialect {
+                with_names: POSTGRES,
+                ..ParseDialect::UNTARGETED
+            };
+            let result = extract_lineage_with(&sql, dialect).unwrap();
+            result
+                .columns
+                .into_iter()
+                .map(|c| c.transform)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(transforms("o", "\"O\""), transforms("p", "q"));
+    }
+
     /// A named sub-query read inside a `WITH` body traces to no table, as it
     /// does under a name of its own.
     #[test]
