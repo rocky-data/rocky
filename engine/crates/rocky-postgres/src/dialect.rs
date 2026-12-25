@@ -184,7 +184,8 @@ fn select_clause(
             for col in cols {
                 check_identifier(col, max_bytes, dialect)?;
             }
-            format!("SELECT {}", cols.join(", "))
+            let quoted: Vec<String> = cols.iter().map(|c| merge_column(c)).collect();
+            format!("SELECT {}", quoted.join(", "))
         }
     };
     if metadata.is_empty() {
@@ -487,6 +488,10 @@ impl SqlDialect for PostgresDialect {
 
     fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
         stored_column_spelling(name, stored)
+    }
+
+    fn merge_column_identifier(&self, name: &str) -> String {
+        merge_column(name)
     }
 
     fn needs_stored_column_spelling(&self) -> bool {
@@ -808,6 +813,10 @@ impl SqlDialect for RedshiftDialect {
 
     fn stored_column_spelling(&self, name: &str, stored: &[&str]) -> Option<String> {
         stored_column_spelling(name, stored)
+    }
+
+    fn merge_column_identifier(&self, name: &str) -> String {
+        merge_column(name)
     }
 
     fn needs_stored_column_spelling(&self) -> bool {
@@ -1222,6 +1231,22 @@ mod tests {
         assert!(index.starts_with("t__rocky_mk_"), "{index}");
     }
 
+    /// #3202: the explicit select list and the preview name quote the
+    /// lower-cased name, as the MERGE does.
+    #[test]
+    fn select_clause_quotes_columns_in_their_folded_form() {
+        let dialects: [Box<dyn SqlDialect>; 2] = [
+            Box::new(PostgresDialect::new()),
+            Box::new(RedshiftDialect::new()),
+        ];
+        for d in dialects {
+            let sql = d.select_clause(&explicit(&["ID", "Order"]), &[]).unwrap();
+            assert_eq!(sql, r#"SELECT "id", "order""#);
+            assert_eq!(d.merge_column_identifier("Order"), r#""order""#);
+            assert_eq!(d.bare_column_identifier("Order"), r#""order""#);
+        }
+    }
+
     /// #3194: MERGE columns are quoted, so a reserved word works. They are
     /// lower-cased first, so `ID` still finds the column a bare `ID` did.
     #[test]
@@ -1513,7 +1538,7 @@ mod tests {
         let ok = vec![MetadataColumn::new("_loaded_by", "VARCHAR", "NULL").unwrap()];
         assert_eq!(
             pg.select_clause(&explicit(&["id"]), &ok).unwrap(),
-            "SELECT id, CAST(NULL AS VARCHAR) AS _loaded_by"
+            r#"SELECT "id", CAST(NULL AS VARCHAR) AS _loaded_by"#
         );
         let hostile = vec![MetadataColumn::new_unchecked(
             "_loaded_by",

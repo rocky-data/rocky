@@ -131,7 +131,8 @@ impl SqlDialect for TrinoDialect {
                 for col in cols {
                     validation::validate_identifier(col).map_err(AdapterError::new)?;
                 }
-                format!("SELECT {}", cols.join(", "))
+                let quoted: Vec<String> = cols.iter().map(|c| self.quote_identifier(c)).collect();
+                format!("SELECT {}", quoted.join(", "))
             }
         };
         if metadata.is_empty() {
@@ -614,7 +615,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert_eq!(sql, "SELECT id, name");
+        assert_eq!(sql, r#"SELECT "id", "name""#);
     }
 
     #[test]

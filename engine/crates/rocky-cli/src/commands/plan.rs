@@ -1343,7 +1343,10 @@ fn preview_merge_shape(model_ir: &ModelIr, dialect: &dyn SqlDialect) -> Result<S
     let (target, body) = replication_target_and_body(model_ir, dialect)?;
     let on = unique_key
         .iter()
-        .map(|k| format!("t.{k} = s.{k}"))
+        .map(|k| {
+            let q = dialect.merge_column_identifier(k);
+            format!("t.{q} = s.{q}")
+        })
         .collect::<Vec<_>>()
         .join(" AND ");
     Ok(format!(
@@ -5767,6 +5770,10 @@ email = "pii"
         let preview = replication_copy_sql(&ir, dialect.as_ref())
             .expect("degrade path must not error the whole plan");
         assert!(preview.contains("MERGE INTO"), "got:\n{preview}");
+        assert!(
+            preview.contains("ON t.\"order_id\" = s.\"order_id\""),
+            "the preview quotes its keys, got:\n{preview}"
+        );
         assert!(
             preview.contains("-- preview:"),
             "the degrade path must carry the run-time-resolution note, got:\n{preview}"
