@@ -192,6 +192,9 @@ pub(crate) struct SkipGate<'a> {
     /// when every model carrying its identity is a dependency edge of the
     /// reader; any other read is a raw source (→ freshness probe).
     model_identities: HashMap<String, std::collections::HashSet<String>>,
+    /// [`Self::model_identities`] in the case each is written in, for a
+    /// reader whose warehouse matches names exactly (#3230).
+    exact_identities: HashMap<String, std::collections::HashSet<String>>,
     /// `model name` → resolved upstream **model** names (the DAG edges). The
     /// authoritative recursion signal — a name here is always a project model.
     depends_on: HashMap<String, Vec<String>>,
@@ -216,6 +219,8 @@ impl<'a> SkipGate<'a> {
     ) -> Self {
         let mut model_identities: HashMap<String, std::collections::HashSet<String>> =
             HashMap::new();
+        let mut exact_identities: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
         let mut depends_on = HashMap::with_capacity(project.models.len());
         for model in &project.models {
             let t = &model.config.target;
@@ -227,6 +232,10 @@ impl<'a> SkipGate<'a> {
                 format!("{}.{}.{}", t.catalog, t.schema, t.table),
                 format!("{}.{}", t.schema, t.table),
             ] {
+                exact_identities
+                    .entry(identity.clone())
+                    .or_default()
+                    .insert(model.config.name.clone());
                 model_identities
                     .entry(identity.to_lowercase())
                     .or_default()
@@ -239,6 +248,7 @@ impl<'a> SkipGate<'a> {
         Self {
             cfg,
             model_identities,
+            exact_identities,
             depends_on,
             verdict_map: HashMap::new(),
             function_callers: std::collections::HashSet::new(),
@@ -638,15 +648,32 @@ impl<'a> SkipGate<'a> {
         false
     }
 
-    /// Whether the read `lname` resolves to a dependency edge of `reader`.
-    fn reads_a_dependency(&self, reader: &str, lname: &str) -> bool {
-        let (Some(producers), Some(deps)) = (
-            self.model_identities.get(lname),
-            self.depends_on.get(reader),
-        ) else {
+    /// Whether the read `key` (see [`Self::read_key`]) resolves to a
+    /// dependency edge of `reader`.
+    fn reads_a_dependency(&self, reader: &str, key: &str) -> bool {
+        let identities = if self.target_dialects.matches_names_exactly(reader) {
+            &self.exact_identities
+        } else {
+            &self.model_identities
+        };
+        let (Some(producers), Some(deps)) = (identities.get(key), self.depends_on.get(reader))
+        else {
             return false;
         };
         producers.iter().all(|p| deps.contains(p))
+    }
+
+    /// The name a read of `reader` is matched and recorded by: lower-cased,
+    /// or unquoted in its own case where `Orders` and `orders` are two tables.
+    fn read_key(&self, reader: &str, name: &str) -> String {
+        if self.target_dialects.matches_names_exactly(reader) {
+            name.split('.')
+                .map(rocky_core::physical_edges::unquote_identifier)
+                .collect::<Vec<_>>()
+                .join(".")
+        } else {
+            name.to_lowercase()
+        }
     }
 
     /// Compute the current freshness signature for every **raw-source**
@@ -714,12 +741,12 @@ impl<'a> SkipGate<'a> {
             if name == "(subquery)" {
                 return None;
             }
-            let lname = name.to_lowercase();
+            let key = self.read_key(&model.config.name, name);
             // A dependency edge ⇒ governed by the recursion verdict, not a
             // freshness probe. Match by model name or target identity. A name
             // match alone proves nothing: a model never depends on itself, and
             // a bare read of its own name reads some other table.
-            if self.reads_a_dependency(&model.config.name, &lname) {
+            if self.reads_a_dependency(&model.config.name, &key) {
                 continue;
             }
 
@@ -743,7 +770,7 @@ impl<'a> SkipGate<'a> {
             };
 
             sigs.push(UpstreamSig {
-                upstream_key: lname,
+                upstream_key: key,
                 max_ts,
                 row_count,
                 change_marker,
@@ -1131,6 +1158,62 @@ mod tests {
         let plain = compiled.project.model("plain").unwrap();
         assert!(!gate.upstream_unchanged(stg, &prior, &[]));
         assert!(gate.upstream_unchanged(plain, &prior, &[]));
+    }
+
+    /// #3230: where `Orders` and `orders` are two tables, a read of `Orders`
+    /// is not covered by a dependency on the model that writes `orders`, so it
+    /// is probed.
+    #[test]
+    fn an_exact_reader_is_covered_only_by_a_read_spelled_as_the_dependency() {
+        use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sql, dep) in [
+            ("orders", "SELECT 1 AS id", ""),
+            (
+                "reader",
+                "SELECT id FROM s.Orders",
+                "depends_on = [\"orders\"]\n",
+            ),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.sql")), sql).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n{dep}\n[target]\ncatalog = \"c\"\n\
+                     schema = \"s\"\ntable = \"{name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let folded = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+        let mut exact = folded.clone();
+        exact.set_exact_default_schema("s");
+        for (dialects, covered) in [(folded, true), (exact, false)] {
+            let compiled =
+                rocky_compiler::compile::compile(&rocky_compiler::compile::CompilerConfig {
+                    models_dir: dir.path().to_path_buf(),
+                    target_dialects: dialects,
+                    ..Default::default()
+                })
+                .expect("compile");
+            let gate = SkipGate::new(
+                super::super::run::SkipGateConfig {
+                    feature_enabled: true,
+                    force_rebuild: false,
+                    rowcount_fallback: false,
+                    lag_tolerance_seconds: 0,
+                    shadow_or_branch: false,
+                    full_refresh: false,
+                    tests_on_run: Default::default(),
+                    test_batching: Default::default(),
+                },
+                &compiled.project,
+            );
+            let key = gate.read_key("reader", "s.Orders");
+            assert_eq!(gate.reads_a_dependency("reader", &key), covered, "{key}");
+            let key = gate.read_key("reader", "s.orders");
+            assert!(gate.reads_a_dependency("reader", &key), "{key}");
+        }
     }
 
     /// Every `GateReason` carries a stable, distinct log token and a

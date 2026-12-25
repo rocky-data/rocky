@@ -94,6 +94,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rocky_core::physical_edges::unquote_identifier;
 use rocky_core::traits::WarehouseAdapter;
 
 /// How the run's warehouse can bind a two-part name `x.table`.
@@ -156,12 +157,18 @@ impl TwoPartReading {
 ///   bare read literally matches a failed producer's output table — the
 ///   acceptable direction; a bare read matching no producer table is external.
 ///
-/// All keys are lowercased. A model appears once per lookup.
+/// All keys are lowercased. A model appears once per lookup. A reader whose
+/// warehouse matches names by exact spelling (`exact_readers`) then drops the
+/// producers its read does not spell (#3230).
 pub(crate) struct ProducerIndex {
     by_full: HashMap<(String, String, String), Vec<String>>,
     by_schema_table: HashMap<(String, String), Vec<String>>,
     by_catalog_table: HashMap<(String, String), Vec<String>>,
     by_table: HashMap<String, Vec<String>>,
+    /// `model name → its target as configured`, `[catalog, schema, table]`.
+    targets: HashMap<String, [String; 3]>,
+    /// Readers for which `Orders` and `orders` are two tables.
+    exact_readers: HashSet<String>,
 }
 
 /// How a single physical read resolves against the produced targets.
@@ -219,6 +226,33 @@ impl ReadResolution {
 }
 
 impl ProducerIndex {
+    /// The index of every model of `project`, for the reads of its models.
+    /// Each reader matches names as its own warehouse does.
+    pub(crate) fn of_project(
+        project: &rocky_compiler::project::Project,
+        reading: &TwoPartReading,
+    ) -> Self {
+        let mut index = Self::build(
+            project.models.iter().map(|m| {
+                (
+                    m.config.name.as_str(),
+                    m.config.target.catalog.as_str(),
+                    m.config.target.schema.as_str(),
+                    m.config.target.table.as_str(),
+                )
+            }),
+            reading,
+        );
+        index.exact_readers = project
+            .models
+            .iter()
+            .map(|m| &m.config.name)
+            .filter(|name| project.target_dialects.matches_names_exactly(name))
+            .cloned()
+            .collect();
+        index
+    }
+
     /// Build from `(model_name, catalog, schema, table)` tuples. `reading`
     /// says whether a 2-part read can also name a `catalog.table`.
     pub(crate) fn build<'a, I>(models: I, reading: &TwoPartReading) -> Self
@@ -229,6 +263,7 @@ impl ProducerIndex {
         let mut by_schema_table: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut by_catalog_table: HashMap<(String, String), Vec<String>> = HashMap::new();
         let mut by_table: HashMap<String, Vec<String>> = HashMap::new();
+        let mut targets: HashMap<String, [String; 3]> = HashMap::new();
         // `None`: no `catalog.table` reading at all.
         let default_catalog = match reading {
             TwoPartReading::SchemaTable => None,
@@ -240,6 +275,10 @@ impl ProducerIndex {
             ),
         };
         for (name, catalog, schema, table) in models {
+            targets.insert(
+                name.to_string(),
+                [catalog, schema, table].map(unquote_identifier),
+            );
             let (c, s, t) = (
                 catalog.to_lowercase(),
                 schema.to_lowercase(),
@@ -269,12 +308,25 @@ impl ProducerIndex {
             by_schema_table,
             by_catalog_table,
             by_table,
+            targets,
+            exact_readers: HashSet::new(),
         }
     }
 
-    /// Resolve one physical read identity to a produced target.
+    /// `read` as a read of `reader` is compared and reported: as written where
+    /// names match by exact spelling, else lowercased.
+    fn read_as(&self, reader: &str, read: &str) -> String {
+        if self.exact_readers.contains(reader) {
+            read.to_string()
+        } else {
+            read.to_lowercase()
+        }
+    }
+
+    /// Resolve one physical read identity of the model `reader` to a produced
+    /// target.
     ///
-    /// The identity is first canonicalized ([`canonicalize_identifier`]) so a
+    /// The identity is first canonicalized ([`identifier_parts`]) so a
     /// quoted read (`"main"."orders_current"`, `` `main`.`orders_current` ``,
     /// mixed) matches the clean producer keys — the producer side is built from
     /// structured `config.target` parts and carries no quotes. A read that
@@ -291,52 +343,78 @@ impl ProducerIndex {
     /// that a 2-part read matching a producer as `catalog.table` is
     /// [`ReadResolution::CatalogTable`]; a read
     /// with more than three parts is out of range → [`ReadResolution::External`].
-    pub(crate) fn resolve(&self, read: &str) -> ReadResolution {
-        let Some(parts) = canonicalize_identifier(read) else {
+    pub(crate) fn resolve(&self, reader: &str, read: &str) -> ReadResolution {
+        let Some(written) = identifier_parts(read) else {
             // Un-canonicalizable — cannot attribute the read; fail closed.
             return ReadResolution::Ambiguous;
+        };
+        let parts: Vec<String> = written.iter().map(|p| p.to_lowercase()).collect();
+        let exact = self.exact_readers.contains(reader);
+        // The lookups are keyed folded. On a warehouse that matches names by
+        // exact spelling, keep only the producers whose target the read spells
+        // (table last). This runs before the ambiguity test: `Orders` and
+        // `orders` are then two tables, not two candidates.
+        let spelled = |found: Option<&Vec<String>>| -> Vec<String> {
+            found
+                .into_iter()
+                .flatten()
+                .filter(|model| {
+                    !exact
+                        || self.targets.get(*model).is_some_and(|target| {
+                            written
+                                .iter()
+                                .rev()
+                                .zip(target.iter().rev())
+                                .all(|(r, t)| r == t)
+                        })
+                })
+                .cloned()
+                .collect()
         };
         match parts.as_slice() {
             // Qualified reads must resolve to exactly one producer; a collision
             // (duplicate exact target, or multi-catalog `schema.table`) can't be
             // attributed, so it fails closed.
-            [catalog, schema, table] => Self::qualified(self.by_full.get(&(
+            [catalog, schema, table] => Self::qualified(spelled(self.by_full.get(&(
                 catalog.clone(),
                 schema.clone(),
                 table.clone(),
-            ))),
-            [qualifier, table] => self.two_part(qualifier, table),
+            )))),
+            [qualifier, table] => {
+                let key = (qualifier.clone(), table.clone());
+                // Only DuckDB reads `catalog.table`, and it ignores case.
+                self.two_part(&key, spelled(self.by_schema_table.get(&key)))
+            }
             // Bare read: every producer whose target table matches is a
             // candidate — contain iff at least one is poisoned. No match ⇒
             // genuinely external ⇒ build (no over-containment).
-            [table] => match self.by_table.get(table) {
-                None => ReadResolution::External,
-                Some(candidates) => ReadResolution::Edges(candidates.clone()),
+            [table] => match spelled(self.by_table.get(table)) {
+                none if none.is_empty() => ReadResolution::External,
+                candidates => ReadResolution::Edges(candidates),
             },
             _ => ReadResolution::External,
         }
     }
 
     /// Resolve a 2-part read, which is `schema.table` or `catalog.table`
-    /// (#2824). Without a `catalog.table` match it is a plain qualified read.
-    fn two_part(&self, qualifier: &str, table: &str) -> ReadResolution {
-        let key = (qualifier.to_string(), table.to_string());
-        let by_schema = self.by_schema_table.get(&key);
+    /// (#2824). `by_schema` are its `schema.table` producers. Without a
+    /// `catalog.table` match it is a plain qualified read.
+    fn two_part(&self, key: &(String, String), by_schema: Vec<String>) -> ReadResolution {
         let mut other_edges: Vec<String> = self
             .by_catalog_table
-            .get(&key)
+            .get(key)
             .into_iter()
             .flatten()
-            .filter(|model| !by_schema.is_some_and(|s| s.contains(model)))
+            .filter(|model| !by_schema.contains(model))
             .cloned()
             .collect();
         if other_edges.is_empty() {
             return Self::qualified(by_schema);
         }
-        let schema_edge = match by_schema.map(Vec::as_slice) {
-            Some([one]) => Some(one.clone()),
+        let schema_edge = match by_schema.as_slice() {
+            [one] => Some(one.clone()),
             several => {
-                other_edges.extend(several.into_iter().flatten().cloned());
+                other_edges.extend(several.iter().cloned());
                 None
             }
         };
@@ -348,17 +426,17 @@ impl ProducerIndex {
 
     /// Resolve a qualified (2/3-part) read: exactly one producer ⇒ an edge; a
     /// collision ⇒ ambiguous (fail closed); none ⇒ external.
-    fn qualified(candidates: Option<&Vec<String>>) -> ReadResolution {
-        match candidates.map(Vec::as_slice) {
-            None | Some([]) => ReadResolution::External,
-            Some([one]) => ReadResolution::Edges(vec![one.clone()]),
-            Some(_) => ReadResolution::Ambiguous,
+    fn qualified(candidates: Vec<String>) -> ReadResolution {
+        match candidates.len() {
+            0 => ReadResolution::External,
+            1 => ReadResolution::Edges(candidates),
+            _ => ReadResolution::Ambiguous,
         }
     }
 }
 
-/// Split a possibly-quoted SQL table identifier into its lowercased, unquoted
-/// parts, or `None` when it can't be cleanly canonicalized.
+/// Split a possibly-quoted SQL table identifier into its unquoted parts, in
+/// the case each is written in, or `None` when it can't be cleanly canonicalized.
 ///
 /// The read identity arrives from the SQL lineage walk, where sqlparser renders
 /// an `ObjectName` back to a string **with** its original quote characters
@@ -376,7 +454,7 @@ impl ProducerIndex {
 /// still contains a `.` (a quoted identifier with an embedded dot). Doing string
 /// surgery here rather than a naive `replace('"', "")` is deliberate — the naive
 /// form would mis-split a quoted identifier that legitimately contains a dot.
-fn canonicalize_identifier(read: &str) -> Option<Vec<String>> {
+fn identifier_parts(read: &str) -> Option<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = read.chars().peekable();
@@ -412,7 +490,7 @@ fn canonicalize_identifier(read: &str) -> Option<Vec<String>> {
     if parts.iter().any(|p| p.is_empty() || p.contains('.')) {
         return None;
     }
-    Some(parts.into_iter().map(|p| p.to_lowercase()).collect())
+    Some(parts)
 }
 
 /// Conservative, fail-closed downstream-closure tracker for one run.
@@ -524,20 +602,21 @@ impl ContainmentLedger {
         let mut uncertain = !reads_complete;
         let mut ambiguous: BTreeSet<String> = BTreeSet::new();
         for read in reads {
+            let read = &producers.read_as(name, read);
             // A bare read is "already covered" only when the resolver made the
             // SAME call — ref-edge derivation is case-sensitive on the
             // as-written identifier, so the test must be exact membership in
             // `ref_deps`, not membership in the model-name set: a
             // case-differing bare read (`FROM ORDERS` for model `orders`) has
             // NO ref edge, and skipping it here dropped the dependency
-            // entirely (unquoted identifiers are case-insensitive in every
-            // supported warehouse, so it IS a real data dependency). Anything
+            // entirely (where the warehouse ignores case, it IS a real data
+            // dependency). Anything
             // not exactly covered falls through to producer resolution, which
             // is set-deduped and fail-closed.
             if ref_deps.iter().any(|d| d == read) {
                 continue;
             }
-            let resolution = producers.resolve(read);
+            let resolution = producers.resolve(name, read);
             if resolution.is_ambiguous() {
                 uncertain = true;
                 ambiguous.insert(read.clone());
@@ -547,7 +626,7 @@ impl ContainmentLedger {
                 // candidate edge (self-reads excluded); the model is blocked iff
                 // at least one candidate is poisoned.
                 ReadResolution::Edges(producers) => {
-                    let is_bare = canonicalize_identifier(read).is_some_and(|p| p.len() == 1);
+                    let is_bare = identifier_parts(read).is_some_and(|p| p.len() == 1);
                     for producer in producers {
                         if producer != name {
                             if is_bare {
@@ -613,7 +692,8 @@ impl ContainmentLedger {
         let ups = self.upstreams.entry(name.to_string()).or_default();
         let mut unsure: BTreeSet<String> = BTreeSet::new();
         for read in reads {
-            let resolution = producers.resolve(read);
+            let read = &producers.read_as(name, read);
+            let resolution = producers.resolve(name, read);
             if resolution.is_ambiguous() {
                 self.uncertain.insert(name.to_string());
                 self.ambiguous_reads
@@ -1163,37 +1243,30 @@ mod tests {
     /// Canonicalization unit cases: quote styles, mixed, escapes, and the
     /// fail-closed (`None`) cases.
     #[test]
-    fn canonicalize_identifier_cases() {
+    fn identifier_parts_cases() {
         let parts = |v: &[&str]| Some(v.iter().copied().map(String::from).collect::<Vec<_>>());
+        assert_eq!(identifier_parts("main.orders"), parts(&["main", "orders"]));
         assert_eq!(
-            canonicalize_identifier("main.orders"),
-            parts(&["main", "orders"])
+            identifier_parts("\"MAIN\".\"Orders\""),
+            parts(&["MAIN", "Orders"]),
+            "quotes stripped, case kept"
         );
         assert_eq!(
-            canonicalize_identifier("\"MAIN\".\"Orders\""),
-            parts(&["main", "orders"]),
-            "quotes stripped and lowercased"
-        );
-        assert_eq!(
-            canonicalize_identifier("`cat`.`marts`.`t`"),
+            identifier_parts("`cat`.`marts`.`t`"),
             parts(&["cat", "marts", "t"])
         );
         assert_eq!(
-            canonicalize_identifier("main.\"orders\""),
+            identifier_parts("main.\"orders\""),
             parts(&["main", "orders"]),
             "mixed quoting"
         );
         // Doubled quote = escaped literal quote within the segment.
-        assert_eq!(canonicalize_identifier("\"a\"\"b\""), parts(&["a\"b"]));
+        assert_eq!(identifier_parts("\"a\"\"b\""), parts(&["a\"b"]));
         // Fail-closed cases.
-        assert_eq!(
-            canonicalize_identifier("\"main\".\"orders"),
-            None,
-            "unbalanced"
-        );
-        assert_eq!(canonicalize_identifier("\"we.ird\""), None, "embedded dot");
-        assert_eq!(canonicalize_identifier("a..b"), None, "empty segment");
-        assert_eq!(canonicalize_identifier(".orders"), None, "leading dot");
+        assert_eq!(identifier_parts("\"main\".\"orders"), None, "unbalanced");
+        assert_eq!(identifier_parts("\"we.ird\""), None, "embedded dot");
+        assert_eq!(identifier_parts("a..b"), None, "empty segment");
+        assert_eq!(identifier_parts(".orders"), None, "leading dot");
     }
 
     /// (c) Fail-closed belt: an unenumerable read set (not provably complete) is
@@ -1335,12 +1408,53 @@ mod tests {
     fn default_catalog_table_matches_a_catalogless_target() {
         let producers = [("bad", "", "main", "bad")];
         let with = ProducerIndex::build(producers, &duckdb(Some("Warehouse")));
-        assert_eq!(with.resolve("warehouse.bad").candidates(), ["bad"]);
+        assert_eq!(
+            with.resolve("reader", "warehouse.bad").candidates(),
+            ["bad"]
+        );
         let without = ProducerIndex::build(producers, &duckdb(None));
         assert!(matches!(
-            without.resolve("warehouse.bad"),
+            without.resolve("reader", "warehouse.bad"),
             ReadResolution::External
         ));
+    }
+
+    /// #3230: on a warehouse that matches names by exact spelling, a read
+    /// reaches only the producer it spells, and two targets that differ by
+    /// case are not two candidates. Any other reader ignores case.
+    #[test]
+    fn an_exact_reader_resolves_only_the_target_it_spells() {
+        let producers = [
+            ("lower", "db", "main", "orders"),
+            ("upper", "db", "main", "Orders"),
+        ];
+        let mut index = ProducerIndex::build(producers, &TwoPartReading::SchemaTable);
+        index.exact_readers = HashSet::from(["exact".to_string()]);
+        for (read, want) in [
+            ("orders", "lower"),
+            ("Orders", "upper"),
+            ("main.orders", "lower"),
+            ("main.`Orders`", "upper"),
+            ("db.main.Orders", "upper"),
+        ] {
+            let resolution = index.resolve("exact", read);
+            assert!(
+                matches!(&resolution, ReadResolution::Edges(m) if m == &[want]),
+                "{read}: {resolution:?}"
+            );
+            assert_eq!(
+                index.resolve("folded", read).is_ambiguous(),
+                read.contains('.'),
+                "{read}"
+            );
+        }
+        for read in ["ORDERS", "Main.orders", "main.ORDERS", "DB.main.orders"] {
+            let resolution = index.resolve("exact", read);
+            assert!(
+                matches!(resolution, ReadResolution::External),
+                "{read}: {resolution:?}"
+            );
+        }
     }
 
     /// #2824: only DuckDB binds `x.table` as `catalog.table`. Elsewhere a read
@@ -1366,14 +1480,14 @@ mod tests {
         ] {
             let reading = TwoPartReading::for_dialect(dialect, Some("analytics".to_string()));
             let index = ProducerIndex::build(producers, &reading);
-            let resolution = index.resolve("analytics.orders");
+            let resolution = index.resolve("reader", "analytics.orders");
             assert!(
                 matches!(&resolution, ReadResolution::Edges(m) if m == &["orders"]),
                 "{dialect}: {resolution:?}"
             );
         }
         let index = ProducerIndex::build(producers, &duckdb(Some("analytics")));
-        assert!(index.resolve("analytics.orders").is_ambiguous());
+        assert!(index.resolve("reader", "analytics.orders").is_ambiguous());
     }
 
     /// #2824: the `catalog.table` reading never turns a runnable project into
