@@ -1155,6 +1155,10 @@ struct CteBody {
     /// How many of the first [`Self::columns`] the body's own items name. The
     /// rest come through its star.
     own_items: usize,
+    /// The first output position, from 0, that each of the body's own columns
+    /// can sit at (see [`lowest_positions`]). Empty when not known: a column's
+    /// index is then used, which is never past its position.
+    own_positions: Vec<usize>,
     /// Body names a column list may have replaced where the positions are not
     /// known. A read of one traces to no source and is a lineage gap (#3197).
     replaced_names: Vec<String>,
@@ -1256,8 +1260,9 @@ impl CteBody {
     /// known, the listed names are added and no name of [`Self::narrowed`] is
     /// dropped. A listed name the body already has keeps no origin, as the
     /// list may have put another column under it. A list of `n` names may
-    /// also have replaced any of the first `n` items, and the first `n`
-    /// columns a star passes on, so those keep no origin either.
+    /// also have replaced any item that can sit in the first `n` positions,
+    /// each `*` before it taking at least one, and the first `n` columns a
+    /// star passes on, so those keep no origin either.
     ///
     /// A body with no known column gets the listed names, which the query
     /// returns whatever it reads (#3208). The names may be only a part of the
@@ -1306,7 +1311,9 @@ impl CteBody {
         let (own, passed) = body.columns.split_at_mut(own_items);
         for (column, origins) in own
             .iter_mut()
-            .take(listed.len())
+            .enumerate()
+            .filter(|(i, _)| body.own_positions.get(*i).unwrap_or(i) < &listed.len())
+            .map(|(_, entry)| entry)
             .chain(passed.iter_mut().take(listed.len()))
         {
             origins.clear();
@@ -1360,6 +1367,12 @@ impl CteBody {
     /// column list a relation carries keeps its positions only through a
     /// plain `*`, and a new one is placed only over a body that is in order.
     fn settle_star(&mut self, query: &Query, result: &LineageResult) {
+        if query.pipe_operators.is_empty()
+            && let Some(positions) = lowest_positions(&query.body, result)
+            && positions.len() == self.own_items
+        {
+            self.own_positions = positions;
+        }
         let plain = is_plain_star_of_one(query);
         self.list_unplaced |= !self.star_list.is_empty() && !plain;
         self.over_lists = lists_guessed_name(&query.body, result)
@@ -1911,6 +1924,61 @@ fn positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<bool>> {
         ) =>
         {
             positions(left, result)
+        }
+        _ => None,
+    }
+}
+
+/// The first output position, from 0, that each column group [`positions`]
+/// would give an item of `body` can sit at. A `*` takes at least one position,
+/// or none when it can leave columns out. `None` where the items do not name
+/// the outputs by position.
+fn lowest_positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<usize>> {
+    match body {
+        SetExpr::Select(select)
+            if select.value_table_mode.is_none() && select.exclude.is_none() =>
+        {
+            let alias_map = early_alias_map(&result.source_tables);
+            let mut lowest = Vec::new();
+            let mut position = 0;
+            for item in &select.projection {
+                match item {
+                    SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                        let may_be_empty = options.opt_ilike.is_some()
+                            || options.opt_exclude.is_some()
+                            || options.opt_except.is_some();
+                        position += usize::from(!may_be_empty);
+                        continue;
+                    }
+                    SelectItem::ExprWithAlias { .. } => lowest.push(position),
+                    SelectItem::UnnamedExpr(expr) => {
+                        if unnamed_entry(expr, &alias_map, &result.source_tables).is_some() {
+                            lowest.push(position);
+                        }
+                    }
+                    SelectItem::ExprWithAliases { aliases, .. } => {
+                        lowest.extend((position..).take(aliases.len()));
+                        position += aliases.len();
+                        continue;
+                    }
+                }
+                position += 1;
+            }
+            Some(lowest)
+        }
+        SetExpr::Query(inner) if inner.pipe_operators.is_empty() => {
+            lowest_positions(&inner.body, result)
+        }
+        SetExpr::SetOperation {
+            left,
+            set_quantifier,
+            ..
+        } if !matches!(
+            set_quantifier,
+            SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName
+        ) =>
+        {
+            lowest_positions(left, result)
         }
         _ => None,
     }

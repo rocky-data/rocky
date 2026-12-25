@@ -1421,6 +1421,75 @@ fn a_body_item_past_the_column_list_keeps_its_source() {
     assert_eq!(gaps, []);
 }
 
+/// An item after a `*` is past position 1, so a one-name list cannot have
+/// replaced it and it keeps its source (#3197).
+#[test]
+fn a_body_item_after_a_star_keeps_its_source_under_a_short_list() {
+    for (reader, source) in [
+        (
+            "WITH i(x) AS (SELECT *, id AS k FROM up) SELECT k FROM i",
+            "id",
+        ),
+        (
+            "WITH i(x) AS (SELECT *, upper(s) AS k FROM up) SELECT k FROM i",
+            "s",
+        ),
+        (
+            "WITH i(x) AS (SELECT *, id AS k FROM raw.events) SELECT k FROM i",
+            "id",
+        ),
+        (
+            "WITH b AS (SELECT id, ts FROM up), i(x) AS (SELECT *, id AS k FROM b) \
+             SELECT k FROM i",
+            "id",
+        ),
+        (
+            "WITH i AS (SELECT *, id AS k FROM up) SELECT k FROM i AS z(x)",
+            "id",
+        ),
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, [("k".to_string(), source.to_string())], "{reader}");
+        assert_eq!(gaps, [], "{reader}");
+
+        if source != "id" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_model(dir.path(), "up", "up", KNOWN_UP, "");
+        write_model(dir.path(), "reader", "reader", reader, "");
+        std::fs::write(
+            dir.path().join("reader.contract.toml"),
+            "[[columns]]\nname = \"k\"\ntype = \"Int64\"\nnullable = false\n",
+        )
+        .unwrap();
+        let result = compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            source_schemas: HashMap::from([(
+                "raw.events".to_string(),
+                vec![
+                    column("id", RockyType::Int64),
+                    column("ts", RockyType::Date),
+                ],
+            )]),
+            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+            ..Default::default()
+        })
+        .expect("compile");
+        let errors = codes(&result, "reader");
+        assert!(!errors.contains(&"E012"), "{reader}: {errors:?}");
+    }
+}
+
+/// A `*` that can leave every column out takes no position (#3197).
+#[test]
+fn a_body_item_after_a_star_that_leaves_columns_out_keeps_no_source() {
+    let reader = "WITH i(x) AS (SELECT * EXCLUDE (ts), id AS k FROM up) SELECT k FROM i";
+    let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+    assert_eq!(edges, []);
+    assert!(!gaps.is_empty());
+}
+
 /// A list longer than a known output renames what there is. The extra names
 /// are no columns, and the replaced names are not listed (#3197).
 #[test]
