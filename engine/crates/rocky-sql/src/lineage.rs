@@ -1199,7 +1199,8 @@ impl CteBody {
     /// list `list` applied.
     fn of_query(query: &Query, result: &LineageResult, list: &[TableAliasColumnDef]) -> CteBody {
         let build = |result: &LineageResult| {
-            let mut body = CteBody::from_result(result);
+            let returned = star_relations(&query.body, &result.source_tables);
+            let mut body = CteBody::from_result(result, returned.as_deref());
             body.settle_star(query, result);
             body.slots = positions(&query.body, result)
                 .or_else(|| star_positions(&query.body, result, &body));
@@ -1361,7 +1362,11 @@ impl CteBody {
     /// Reads each relation as `result` resolved it, never by name again: the
     /// body may have a `WITH` clause of its own, which the scope around the
     /// body does not hold (#3038).
-    fn from_result(result: &LineageResult) -> Self {
+    ///
+    /// `returned` is [`star_relations`] for the body: only those relations
+    /// give their columns to its stars (#3242). With `None` the star is
+    /// unresolved.
+    fn from_result(result: &LineageResult, returned: Option<&[bool]>) -> Self {
         let mut body = CteBody {
             reads_listed_name: result.reads_listed_name,
             ..CteBody::default()
@@ -1380,7 +1385,7 @@ impl CteBody {
             }
         }
         let own = &result.star_modifiers;
-        if result.has_star && reads_unsure_relation(result) {
+        if result.has_star && (returned.is_none() || reads_unsure_relation(result)) {
             body.star_modifiers.unmodelled = true;
         } else if result.has_star && !own.unmodelled {
             // A column a listed relation passes through the star: dropped by
@@ -1398,7 +1403,14 @@ impl CteBody {
                 };
             let mut carried: Vec<StarModifiers> = Vec::new();
             let mut lists: Vec<(&[String], bool, StarModifiers)> = Vec::new();
-            for t in &result.source_tables {
+            let sources: Vec<TableReference> = result
+                .source_tables
+                .iter()
+                .zip(returned.into_iter().flatten())
+                .filter(|&(_, &is_returned)| is_returned)
+                .map(|(t, _)| t.clone())
+                .collect();
+            for t in &sources {
                 let list = if t.column_list.is_empty() {
                     &t.derived_column_list
                 } else {
@@ -1444,7 +1456,7 @@ impl CteBody {
             // it replaced is unknown.
             match lists.as_slice() {
                 [] => {}
-                [(list, unplaced, _)] if result.source_tables.len() == 1 && own.is_empty() => {
+                [(list, unplaced, _)] if sources.len() == 1 && own.is_empty() => {
                     body.star_list = list.to_vec();
                     body.list_unplaced = *unplaced;
                 }
@@ -1464,7 +1476,7 @@ impl CteBody {
             }
             let inherited = match carried.as_slice() {
                 [] => StarModifiers::default(),
-                [only] if result.source_tables.len() == 1 => only.clone(),
+                [only] if sources.len() == 1 => only.clone(),
                 // One relation's star changed its columns and another's did
                 // not: one set of modifiers cannot say which is which.
                 _ => StarModifiers {
@@ -1472,7 +1484,7 @@ impl CteBody {
                     ..StarModifiers::default()
                 },
             };
-            body.star_modifiers = match own.keyed_by_source(&result.source_tables) {
+            body.star_modifiers = match own.keyed_by_source(&sources) {
                 // Per-relation modifiers over a relation that is itself a
                 // `WITH` name or a derived table are not carried further.
                 Some(keyed) if keyed.by_relation.is_empty() || inherited.is_empty() => {
@@ -1913,6 +1925,82 @@ fn is_plain_star_of_one(query: &Query) -> bool {
         && select.lateral_views.is_empty()
         && select.value_table_mode.is_none()
         && select.exclude.is_none()
+}
+
+/// Which of `tables`, those `query` reads, give their columns to the stars of
+/// `query`, one item per table: a bare `*` takes every relation a `SEMI` or
+/// `ANTI` join does not filter with, and `i.*` takes `i` only (#3242).
+///
+/// `None` when a star cannot be placed: `i.*` names no relation listed here
+/// (a struct column, or a relation inside a parenthesised join), names more
+/// than one, or names one a join filters with.
+fn star_relations(query: &SetExpr, tables: &[TableReference]) -> Option<Vec<bool>> {
+    let select = match query {
+        SetExpr::Select(select) => select,
+        SetExpr::Query(inner) => return star_relations(&inner.body, tables),
+        SetExpr::SetOperation { left, .. } => return star_relations(left, tables),
+        _ => return None,
+    };
+    // The factors `extract_table_factor` lists, in the order it lists them.
+    let listed = |factor: &TableFactor| {
+        matches!(
+            factor,
+            TableFactor::Table { .. } | TableFactor::Derived { alias: Some(_), .. }
+        )
+    };
+    // Whether each listed relation's columns are in the join's output.
+    let mut visible = Vec::with_capacity(tables.len());
+    for from in &select.from {
+        let start = visible.len();
+        if listed(&from.relation) {
+            visible.push(true);
+        }
+        for join in &from.joins {
+            let mut right = true;
+            match join.join_operator {
+                JoinOperator::Semi(_)
+                | JoinOperator::LeftSemi(_)
+                | JoinOperator::Anti(_)
+                | JoinOperator::LeftAnti(_) => right = false,
+                JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => {
+                    visible[start..].fill(false);
+                }
+                _ => {}
+            }
+            if listed(&join.relation) {
+                visible.push(right);
+            }
+        }
+    }
+    if visible.len() != tables.len() {
+        return None;
+    }
+    let mut returned = vec![false; tables.len()];
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for (is_returned, &is_visible) in returned.iter_mut().zip(&visible) {
+                    *is_returned |= is_visible;
+                }
+            }
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => {
+                let name = name.to_string();
+                let mut named = (0..tables.len()).filter(|&i| tables[i].is_qualified_by(&name));
+                match (named.next(), named.next()) {
+                    (Some(only), None) if visible[only] => returned[only] = true,
+                    _ => return None,
+                }
+            }
+            SelectItem::QualifiedWildcard(..) => return None,
+            SelectItem::UnnamedExpr(_)
+            | SelectItem::ExprWithAlias { .. }
+            | SelectItem::ExprWithAliases { .. } => {}
+        }
+    }
+    Some(returned)
 }
 
 /// Whether every relation in `tables`, those `query` reads, is known to give
@@ -2522,10 +2610,15 @@ fn derived_read(
             positions(&subquery.body, inner).is_none_or(|slots| alias.columns.len() < slots.len())
         })
         .map(|inner| {
-            CteBody::from_result(&LineageResult {
-                has_star: true,
-                ..inner.clone()
-            })
+            // No star picks here: every relation may give the column.
+            let every = vec![true; inner.source_tables.len()];
+            CteBody::from_result(
+                &LineageResult {
+                    has_star: true,
+                    ..inner.clone()
+                },
+                Some(&every),
+            )
         });
     let read = |narrow: bool| {
         let body = body
@@ -3695,6 +3788,90 @@ mod tests {
             result.source_tables[0].derived_columns,
             Some(vec!["z".to_string()])
         );
+    }
+
+    /// #3242: a `WITH` body lists what its stars return, never a column of
+    /// the other relations in `FROM`.
+    #[test]
+    fn test_with_body_star_passes_only_the_relations_it_returns() {
+        const WITH: &str = "WITH i AS (SELECT a FROM u), j AS (SELECT b FROM u)";
+        for (body, columns) in [
+            ("SELECT i.* FROM i JOIN j ON true", &["a"][..]),
+            ("SELECT j.* FROM i JOIN j ON true", &["b"]),
+            ("SELECT i.*, j.* FROM i JOIN j ON true", &["a", "b"]),
+            ("SELECT k.* FROM i AS k JOIN j ON true", &["a"]),
+            ("SELECT \"I\".* FROM i, j", &["a"]),
+            ("SELECT * FROM i JOIN j ON true", &["a", "b"]),
+            ("SELECT * FROM i SEMI JOIN j ON true", &["a"]),
+            ("SELECT * FROM i ANTI JOIN j ON true", &["a"]),
+            ("SELECT * FROM i LEFT SEMI JOIN j ON true", &["a"]),
+            ("SELECT * FROM i LEFT ANTI JOIN j ON true", &["a"]),
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &["b"]),
+            ("SELECT * FROM i RIGHT ANTI JOIN j ON true", &["b"]),
+            ("SELECT i.*, 1 AS c FROM i JOIN j ON true", &["c", "a"]),
+        ] {
+            for sql in [
+                format!("{WITH}, x AS ({body}) SELECT * FROM x"),
+                format!("{WITH}, x AS ({body}), y AS (SELECT * FROM x) SELECT * FROM y"),
+            ] {
+                let result = extract_lineage(&sql).expect(&sql);
+                let read = &result.source_tables[0];
+                let listed: Vec<&str> = read
+                    .cte_columns
+                    .iter()
+                    .map(|c| c.target_column.as_str())
+                    .collect();
+                assert_eq!(listed, columns, "{sql}");
+            }
+        }
+    }
+
+    /// #3242: the same choice over the tables a star passes through.
+    #[test]
+    fn test_with_body_star_passes_only_the_tables_it_returns() {
+        for (body, sources) in [
+            (
+                "SELECT o.* FROM orders o JOIN customers c ON true",
+                &["orders"][..],
+            ),
+            (
+                "SELECT c.* FROM orders o JOIN customers c ON true",
+                &["customers"],
+            ),
+            (
+                "SELECT * FROM orders SEMI JOIN customers ON true",
+                &["orders"],
+            ),
+            (
+                "SELECT o.* EXCLUDE (id) FROM orders o JOIN customers c ON true",
+                &["orders"],
+            ),
+        ] {
+            let sql = format!("WITH x AS ({body}) SELECT * FROM x");
+            let result = extract_lineage(&sql).expect(&sql);
+            assert_eq!(result.source_tables[0].derived_sources, sources, "{sql}");
+        }
+    }
+
+    /// #3242: a star that cannot be placed leaves the body unresolved, never
+    /// complete and never every relation's columns.
+    #[test]
+    fn test_with_body_star_that_cannot_be_placed_is_unresolved() {
+        for body in [
+            // A struct column.
+            "SELECT s.* FROM orders JOIN customers ON true",
+            // A relation inside a parenthesised join is not listed.
+            "SELECT v.* FROM orders, (v CROSS JOIN w)",
+            // Two relations answer to `t`.
+            "SELECT t.* FROM a.t, b.t",
+        ] {
+            let sql = format!("WITH x AS ({body}) SELECT * FROM x");
+            let result = extract_lineage(&sql).expect(&sql);
+            let read = &result.source_tables[0];
+            assert!(read.star_modifiers.unmodelled, "{sql}");
+            assert!(read.derived_sources.is_empty(), "{sql}");
+            assert!(read.cte_columns.is_empty(), "{sql}");
+        }
     }
 
     /// #3208: a derived table's star over a `WITH` name lists the columns of
