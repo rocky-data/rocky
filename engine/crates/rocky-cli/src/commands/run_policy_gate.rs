@@ -1644,6 +1644,38 @@ mod loaded_files_tests {
         );
     }
 
+    /// The early check itself: a graph with a seed also meets the older table
+    /// gate, which would hide this one.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn an_unreadable_directory_refuses_a_freeze_scoped_by_attributes() {
+        for (scope, refused) in [("layer=gold", true), ("model=t00", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = narrowed_replication_project(
+                dir.path(),
+                false,
+                &[
+                    ("models/raw/wip.sql", "SELECT 1\n"),
+                    ("models/raw/wip.toml", "not toml ["),
+                ],
+            )
+            .await;
+            let state = dir.path().join("state.redb");
+            freeze(&state, scope);
+            let outcome = super::refuse_unreadable_models(
+                &agent(),
+                &rocky_core::config::load_rocky_config(&config).unwrap(),
+                &config,
+                &state,
+                "dag-test",
+                "rep",
+                &Default::default(),
+            )
+            .await;
+            assert_eq!(outcome.is_err(), refused, "{scope}: {outcome:?}");
+        }
+    }
+
     #[cfg(feature = "duckdb")]
     async fn run_dag_as_agent(config: &Path) -> anyhow::Result<()> {
         crate::commands::run_dag_exec::run_with_dag_and_contracts(

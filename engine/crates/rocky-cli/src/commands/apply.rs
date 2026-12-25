@@ -3991,6 +3991,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
 
     // A replication target can be named like a model the `models` glob does
     // not select (#3237).
+    let mut looser_views: Vec<PolicyDecisionRecord> = Vec::new();
     if let (GateSubjects::ReplicationTargets(external), Some(_)) = (subjects, models_glob) {
         let unselected: BTreeMap<String, PolicyCapability> = touched
             .iter()
@@ -4007,8 +4008,9 @@ pub(crate) fn evaluate_apply_policy_with_store(
                             continue;
                         };
                         let one = BTreeMap::from([(name.clone(), *capability)]);
-                        let rank = |attrs: &BTreeMap<String, ModelAttributes>| {
-                            gate_rank(&evaluate_apply_policy_core(
+                        let judge = |attrs: &BTreeMap<String, ModelAttributes>| {
+                            let mut row = None;
+                            evaluate_apply_policy_core(
                                 &policy,
                                 plan_id,
                                 principal,
@@ -4019,12 +4021,32 @@ pub(crate) fn evaluate_apply_policy_with_store(
                                 &prior_decisions,
                                 marker_freezes,
                                 snapshot_unreadable,
-                                |_| {},
-                            ))
+                                |record| row = Some(record.clone()),
+                            );
+                            row
                         };
                         let with_model = BTreeMap::from([(name.clone(), found)]);
-                        if rank(&with_model) >= rank(&BTreeMap::new()) {
+                        let (Some(by_model), Some(by_name)) =
+                            (judge(&with_model), judge(&BTreeMap::new()))
+                        else {
+                            continue;
+                        };
+                        let model_wins = policy::effect_rank(by_model.effect)
+                            >= policy::effect_rank(by_name.effect);
+                        let (kept, other) = if model_wins {
                             attrs_map.extend(with_model);
+                            (by_model, by_name)
+                        } else {
+                            (by_name, by_model)
+                        };
+                        // The table owes the checks of both rules, and a failed
+                        // check burns only the budgets of rules with a row.
+                        // After a deny nothing runs, so no check can fail.
+                        if kept.effect != PolicyEffect::Deny
+                            && other.rule_id.is_some()
+                            && other.rule_id != kept.rule_id
+                        {
+                            looser_views.push(other);
                         }
                     }
                 }
@@ -4062,6 +4084,28 @@ pub(crate) fn evaluate_apply_policy_with_store(
     }
 
     let write_failed = std::cell::Cell::new(false);
+    let mut record = |record: &PolicyDecisionRecord| match ledger.record_policy_decision(record) {
+        Ok(()) => recorded.push(record.clone()),
+        Err(e) => {
+            write_failed.set(true);
+            warn!(
+                target: "rocky::policy",
+                error = %e,
+                "fail-closed: could not record a policy decision to the ledger"
+            );
+        }
+    };
+    // Before the kept verdicts: the review queue reads the newest row of a
+    // name. The ledger key holds the timestamp, plan and name, so the earlier
+    // time also stops the kept row from replacing this one.
+    for mut row in looser_views {
+        row.timestamp -= chrono::TimeDelta::microseconds(1);
+        row.reason.push_str(
+            "; second verdict for a table named like a model outside the models glob, recorded \
+             so that a failed check also counts against this rule's budget",
+        );
+        record(&row);
+    }
     let gate = evaluate_apply_policy_core(
         &policy,
         plan_id,
@@ -4073,17 +4117,7 @@ pub(crate) fn evaluate_apply_policy_with_store(
         &prior_decisions,
         marker_freezes,
         snapshot_unreadable,
-        |record| match ledger.record_policy_decision(record) {
-            Ok(()) => recorded.push(record.clone()),
-            Err(e) => {
-                write_failed.set(true);
-                warn!(
-                    target: "rocky::policy",
-                    error = %e,
-                    "fail-closed: could not record a policy decision to the ledger"
-                );
-            }
-        },
+        &mut record,
     );
     refuse_unrecorded_gate(gate, write_failed.get(), principal, touched)
 }
@@ -5329,35 +5363,24 @@ impl GovernedRunContext<'_> {
         // Every verdict hands its rows back (#2833): an allowed run that fails
         // early owes the ledger them as much as a refused one.
         let verdict = apply_policy_gate(self.root, self.plan_id, gate);
+        let required = cfg
+            .policy
+            .as_ref()
+            .map(|policy| recorded_verify_after(policy, &recorded))
+            .unwrap_or_default();
         gate_rows.append(&mut recorded);
         verdict?;
 
         // Replication targets are discovered too late for the outer apply gate
         // to resolve their winning rules. Capture their verify-after names here,
-        // before any replication SQL executes. `run` already emits replication
-        // checks into `RunOutput`, persists their outcomes under the apply's
-        // forced run id, and the outer frame consumes this set through
-        // `run_verify_after`. Absent/failed checks therefore halt fail-closed
-        // after the mutation, matching the transformation contract.
-        let mut required = required_verify_after(
-            cfg.policy.as_ref(),
-            self.principal,
-            &touched,
-            Some(&models_dir),
-            models_glob.as_deref(),
-            target_dialects,
-            &Default::default(),
-        );
-        if let (Some(policy), Some(glob)) = (cfg.policy.as_ref(), models_glob.as_deref()) {
-            required.extend(unselected_verify_after(
-                policy,
-                self.principal,
-                &touched,
-                &models_dir,
-                glob,
-                target_dialects,
-            ));
-        }
+        // before any replication SQL executes. They come from the rows the gate
+        // recorded, so each rule whose checks are owed also has the row that
+        // burns its budget, and no file edited since the gate changes the set.
+        // `run` already emits replication checks into `RunOutput`, persists
+        // their outcomes under the apply's forced run id, and the outer frame
+        // consumes this set through `run_verify_after`. Absent/failed checks
+        // therefore halt fail-closed after the mutation, matching the
+        // transformation contract.
         self.replication_verify_after
             .lock()
             .map_err(|_| {
@@ -5949,30 +5972,18 @@ fn required_verify_after(
     }
 }
 
-/// The checks a replication target owes for being named like a model `glob`
-/// does not select (#3237), on top of those its name alone owes. Empty when
-/// the whole directory does not compile: the gate has then refused every
-/// target whose checks an attribute could decide.
-fn unselected_verify_after(
+/// The `verify_after` checks owed by the winning rules of the rows a gate
+/// recorded. A plan with a `deny` row does not proceed, so it owes none that
+/// matter.
+fn recorded_verify_after(
     policy: &rocky_core::config::PolicyConfig,
-    principal: PolicyPrincipal,
-    touched: &BTreeMap<String, PolicyCapability>,
-    models_dir: &Path,
-    glob: &str,
-    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    rows: &[PolicyDecisionRecord],
 ) -> BTreeSet<String> {
-    let none = BTreeSet::new();
-    let Ok(all) = model_attributes(models_dir, None, target_dialects, &none) else {
-        return BTreeSet::new();
-    };
-    let selected =
-        model_attributes(models_dir, Some(glob), target_dialects, &none).unwrap_or_default();
-    let unselected: BTreeMap<String, PolicyCapability> = touched
-        .iter()
-        .filter(|(name, _)| all.contains_key(*name) && !selected.contains_key(*name))
-        .map(|(name, capability)| (name.clone(), *capability))
-        .collect();
-    verify_after_over(policy, principal, &unselected, &all)
+    rows.iter()
+        .filter_map(|row| policy.rules.get(row.rule_id?))
+        .flat_map(|rule| rule.verify_after.iter())
+        .map(|check| check.expose().to_string())
+        .collect()
 }
 
 /// The checks [`required_verify_after`] collects, over known attributes.
@@ -12803,27 +12814,183 @@ effect = "allow"
             }
             let loaded_cfg = rocky_core::config::load_rocky_config(&config)?;
             let ledger = StateStore::open(&dir.path().join("state.redb"))?;
-            let ctx = super::GovernedRunContext {
-                reviewed_first_run_fills: Default::default(),
-                principal: PolicyPrincipal::Agent,
-                actor: rocky_core::config::PrincipalRef::unnamed(),
-                plan_id: "plan_x",
-                root: dir.path(),
-                config_path: &config,
-                expected_ir_fingerprint: None,
-                expected_config_identity: None,
-                require_fingerprint: false,
-                described_source_schemas: Default::default(),
-                reviewed_source_schemas: None,
-                expects_models: true,
-                replication_verify_after: Mutex::new(BTreeSet::new()),
-            };
+            let ctx = agent_run_context(dir.path(), &config, "plan_x");
             let targets = BTreeSet::from(["orders".to_string()]);
             let verdict =
                 ctx.gate_replication_targets(&targets, &ledger, &loaded_cfg, &[], &mut Vec::new());
             assert_eq!(verdict.is_ok(), allowed, "case {index}: {verdict:?}");
             if allowed {
                 assert_eq!(ctx.replication_verify_after()?, checks, "case {index}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A governed context for `plan_id` over the project at `root`.
+    fn agent_run_context<'a>(
+        root: &'a Path,
+        config: &'a Path,
+        plan_id: &'a str,
+    ) -> super::GovernedRunContext<'a> {
+        super::GovernedRunContext {
+            reviewed_first_run_fills: Default::default(),
+            principal: PolicyPrincipal::Agent,
+            actor: rocky_core::config::PrincipalRef::unnamed(),
+            plan_id,
+            root,
+            config_path: config,
+            expected_ir_fingerprint: None,
+            expected_config_identity: None,
+            require_fingerprint: false,
+            described_source_schemas: Default::default(),
+            reviewed_source_schemas: None,
+            expects_models: true,
+            replication_verify_after: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// A target judged by name and by an unselected model's attributes owes the
+    /// checks of both rules, so a failed check burns the budgets of both. That
+    /// holds on a tie and when a person approved the stricter verdict (#3237).
+    #[tokio::test]
+    async fn a_failed_check_burns_the_budget_of_both_views_of_a_target() -> anyhow::Result<()> {
+        for gold_effect in ["allow", "require_review"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = unselected_model_project(
+                root,
+                &format!(
+                    "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+                     scope = {{ any = true }}\neffect = \"allow\"\n\
+                     verify_after = [\"row_count\"]\n\
+                     autonomy_budget = {{ failures = 1, window = \"7d\" }}\n\
+                     [[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+                     scope = {{ layer = \"gold\" }}\neffect = \"{gold_effect}\"\n\
+                     autonomy_budget = {{ failures = 1, window = \"7d\" }}\n"
+                ),
+            )?;
+            let cfg = rocky_core::config::load_rocky_config(&config)?;
+            let state = root.join("state.redb");
+            crate::commands::review::write_test_review_marker(root, "plan_1");
+
+            let ctx = agent_run_context(root, &config, "plan_1");
+            let mut rows = Vec::new();
+            ctx.gate_replication_targets(
+                &BTreeSet::from(["orders".to_string()]),
+                &StateStore::open(&state)?,
+                &cfg,
+                &[],
+                &mut rows,
+            )?;
+            // The stricter verdict is the newest row: the review queue reads it.
+            let stored = StateStore::open(&state)?.list_policy_decisions()?;
+            for rows in [&rows, &stored] {
+                let rules: Vec<_> = rows.iter().map(|row| row.rule_id).collect();
+                assert_eq!(rules, [Some(0), Some(1)], "{gold_effect}");
+            }
+            assert!(stored[0].seq < stored[1].seq, "{gold_effect}");
+
+            record_run_with_checks_id(&state, "run-1", chrono::Utc::now(), &[("row_count", false)]);
+            super::finish_apply_verify_after(
+                "plan_1",
+                PolicyPrincipal::Agent,
+                &rocky_core::config::PrincipalRef::unnamed(),
+                Vec::new(),
+                "run-1",
+                &state,
+                &cfg,
+                Some(&ctx),
+            )
+            .await
+            .expect_err("row_count failed");
+
+            let store = StateStore::open(&state)?;
+            let decisions = store.list_policy_decisions()?;
+            for (index, rule) in cfg.policy.as_ref().unwrap().rules.iter().enumerate() {
+                assert!(
+                    rocky_core::policy::budget_is_exhausted(
+                        rule.autonomy_budget.as_ref().unwrap(),
+                        &decisions,
+                        index,
+                        chrono::Utc::now(),
+                    ),
+                    "{gold_effect}: rule {index}"
+                );
+            }
+            // `other` is no model, so only the broad rule covers it.
+            for target in ["orders", "other"] {
+                let err = agent_run_context(root, &config, "plan_2")
+                    .gate_replication_targets(
+                        &BTreeSet::from([target.to_string()]),
+                        &store,
+                        &cfg,
+                        &[],
+                        &mut Vec::new(),
+                    )
+                    .expect_err("the budget is spent");
+                assert!(
+                    err.to_string().contains("requires human review"),
+                    "{gold_effect}: {target}: {err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A freeze scoped by an unselected model's attribute refuses the target,
+    /// also when the models directory does not compile. A freeze that names no
+    /// attribute decides by name (#3237).
+    #[test]
+    fn replication_gate_meets_a_freeze_on_an_unselected_model() -> anyhow::Result<()> {
+        let rules = "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+                     scope = { any = true }\neffect = \"allow\"\n";
+        // (freeze scope, broken file outside the glob, allowed)
+        for (scope, broken, allowed) in [
+            ("layer=gold", false, false),
+            ("layer=silver", false, true),
+            ("layer=gold", true, false),
+            // Nothing can say which layer the model has.
+            ("layer=silver", true, false),
+            ("model=orders", true, false),
+            ("model=other", true, true),
+        ] {
+            for marker in [false, true] {
+                let case = format!("{scope}, broken {broken}, marker {marker}");
+                let dir = tempfile::tempdir()?;
+                let config = unselected_model_project(dir.path(), rules)?;
+                if broken {
+                    std::fs::write(dir.path().join("models/raw/wip.sql"), "SELECT 1\n")?;
+                    std::fs::write(dir.path().join("models/raw/wip.toml"), "not toml [")?;
+                }
+                let state = dir.path().join("state.redb");
+                let mut markers = Vec::new();
+                if marker {
+                    markers.push(rocky_core::freeze_marker::ActiveMarkerFreeze {
+                        freeze_id: "f1".to_string(),
+                        principal: Some(PolicyPrincipal::Agent),
+                        scope: scope.to_string(),
+                        reason: "incident".to_string(),
+                        created_at: None,
+                    });
+                } else {
+                    seed_agent_freeze(&state, scope)?;
+                }
+                let mut rows = Vec::new();
+                let verdict = agent_run_context(dir.path(), &config, "plan_x")
+                    .gate_replication_targets(
+                        &BTreeSet::from(["orders".to_string()]),
+                        &StateStore::open(&state)?,
+                        &rocky_core::config::load_rocky_config(&config)?,
+                        &markers,
+                        &mut rows,
+                    );
+                assert_eq!(verdict.is_ok(), allowed, "{case}: {verdict:?}");
+                // No `allow` row beside a freeze: it would supersede an older
+                // `require_review` in the review queue.
+                assert!(
+                    allowed || rows.iter().all(|row| row.effect == PolicyEffect::Deny),
+                    "{case}: {rows:?}"
+                );
             }
         }
         Ok(())
