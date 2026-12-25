@@ -2188,6 +2188,26 @@ pub trait SqlDialect: Send + Sync {
         format!("\"{name}\"")
     }
 
+    /// The quoted form [`SqlDialect::merge_into`] writes for a configured
+    /// column name. `name` is a validated plain identifier.
+    ///
+    /// The default is [`SqlDialect::quote_identifier`], which keeps the name
+    /// as written. A dialect that folds bare names, and whose MERGE quotes the
+    /// folded form, overrides this.
+    fn merge_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    /// A quoted form of `name` that resolves as the bare name would, so a
+    /// reserved word (`order`) stays usable. `name` is a validated plain
+    /// identifier.
+    ///
+    /// Snowflake overrides this: it folds a bare name to upper case, though
+    /// its MERGE quotes the name as written.
+    fn bare_column_identifier(&self, name: &str) -> String {
+        self.merge_column_identifier(name)
+    }
+
     /// Whether this warehouse's `clone_table_for_branch` writes to
     /// `{source.catalog}.{branch_schema}.{table}`.
     ///

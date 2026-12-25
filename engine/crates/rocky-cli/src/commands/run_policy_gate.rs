@@ -1561,7 +1561,9 @@ mod loaded_files_tests {
     }
 
     /// Narrow the transformation pipeline's glob to `marts/`, and add `extra`
-    /// files and a `run` deny on layer gold (#3237).
+    /// files and a `run` deny on layer gold for table `t00` (#3237). The deny
+    /// names `t00` so it covers no seed: a seed the older gate refuses would
+    /// hide the check under test.
     #[cfg(feature = "duckdb")]
     async fn narrowed_replication_project(
         root: &Path,
@@ -1589,7 +1591,7 @@ mod loaded_files_tests {
         if gold_rule {
             text.push_str(
                 "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
-                 scope = { layer = \"gold\" }\neffect = \"deny\"\n",
+                 scope = { models = [\"t00\"], layer = \"gold\" }\neffect = \"deny\"\n",
             );
         }
         std::fs::write(&config, text).unwrap();
