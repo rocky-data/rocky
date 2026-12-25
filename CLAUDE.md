@@ -10,7 +10,7 @@ Claude Code discovers skills in `.claude/skills/`, a byte-identical copy of `.ag
 
 | Directory | Skills |
 |---|---|
-| `.claude/skills/` | `rocky-dev`, `rocky-codegen`, `rocky-config`, `rocky-new-cli-command`, `rocky-new-adapter`, `rocky-dsl-change`, `rocky-test-fixtures`, `rocky-ai-workflow`, `rocky-poc`, `rocky-release` |
+| `.claude/skills/` | `rocky-dev`, `rocky-codegen`, `rocky-config`, `rocky-new-cli-command`, `rocky-new-adapter`, `rocky-dsl-change`, `rocky-test-fixtures`, `rocky-prove-change`, `rocky-ai-workflow`, `rocky-poc`, `rocky-release` |
 | `engine/.claude/skills/` | `rocky` (CLI cheat sheet), `databricks`, `fivetran`, `rust-style`, `rust-error-handling`, `rust-doc`, `rust-unsafe`, `rust-clippy-triage`, `rust-bench-criterion`, `rust-dep-hygiene`, `rust-async-tokio`, `rust-analyzer-ssr` |
 | `editors/vscode/.claude/skills/` | `tailwind-plus-elements` |
 
