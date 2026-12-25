@@ -159,7 +159,8 @@ impl SqlDialect for BigQueryDialect {
                 for col in cols {
                     validation::validate_identifier(col).map_err(AdapterError::new)?;
                 }
-                format!("SELECT {}", cols.join(", "))
+                let quoted: Vec<String> = cols.iter().map(|c| self.quote_identifier(c)).collect();
+                format!("SELECT {}", quoted.join(", "))
             }
         };
 

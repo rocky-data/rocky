@@ -240,7 +240,8 @@ impl SqlDialect for ClickHouseDialect {
                 for col in cols {
                     check_identifier(col)?;
                 }
-                format!("SELECT {}", cols.join(", "))
+                let quoted: Vec<String> = cols.iter().map(|c| self.quote_identifier(c)).collect();
+                format!("SELECT {}", quoted.join(", "))
             }
         };
         if metadata.is_empty() {
@@ -683,6 +684,16 @@ mod tests {
             "WHERE ts > toDateTime64('2026-09-15 10:00:00.250000', 6, 'UTC')"
         );
         assert!(d().watermark_where("ts; DROP", None).is_err());
+    }
+
+    /// #3202: an explicit select list quotes its names, so `order` works.
+    #[test]
+    fn select_clause_quotes_explicit_columns() {
+        let cols = ColumnSelection::Explicit(vec!["id".into(), "order".into()]);
+        assert_eq!(
+            d().select_clause(&cols, &[]).unwrap(),
+            r#"SELECT "id", "order""#
+        );
     }
 
     #[test]
