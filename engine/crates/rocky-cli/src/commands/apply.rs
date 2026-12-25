@@ -12942,8 +12942,11 @@ effect = "allow"
     /// attribute decides by name (#3237).
     #[test]
     fn replication_gate_meets_a_freeze_on_an_unselected_model() -> anyhow::Result<()> {
-        let rules = "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+        let allow_all = "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
                      scope = { any = true }\neffect = \"allow\"\n";
+        // With a rule of its own, the model's view and the name alone match two
+        // different rules. A broken file refuses on such a rule by itself.
+        let allow_gold = allow_all.replace("any = true", "layer = \"gold\"");
         // (freeze scope, broken file outside the glob, allowed)
         for (scope, broken, allowed) in [
             ("layer=gold", false, false),
@@ -12957,7 +12960,11 @@ effect = "allow"
             for marker in [false, true] {
                 let case = format!("{scope}, broken {broken}, marker {marker}");
                 let dir = tempfile::tempdir()?;
-                let config = unselected_model_project(dir.path(), rules)?;
+                let mut rules = allow_all.to_string();
+                if !broken {
+                    rules.push_str(&allow_gold);
+                }
+                let config = unselected_model_project(dir.path(), &rules)?;
                 if broken {
                     std::fs::write(dir.path().join("models/raw/wip.sql"), "SELECT 1\n")?;
                     std::fs::write(dir.path().join("models/raw/wip.toml"), "not toml [")?;
