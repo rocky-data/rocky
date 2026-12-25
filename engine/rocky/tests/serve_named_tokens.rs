@@ -480,7 +480,9 @@ fn a_run_names_the_person_and_its_hook_does_not_inherit_them() {
         "[[hook.on_pipeline_start]]\ncommand = \"sh {}\"\ntimeout_ms = 40000\n",
         script.display()
     ));
-    let server = project.serve(&[("ROCKY_PRINCIPAL_ID", "operator")]);
+    // Not a plain word: the hook also sees CI's own variables, and a branch
+    // name in `GITHUB_HEAD_REF` must not match.
+    let server = project.serve(&[("ROCKY_PRINCIPAL_ID", "ambient-principal-sentinel")]);
     let job = server.settled(&server.submit(ALICE, "run", "{}"));
     assert_eq!(job["state"], "succeeded", "{job}");
     drop(server);
@@ -495,7 +497,7 @@ fn a_run_names_the_person_and_its_hook_does_not_inherit_them() {
     let seen = std::fs::read_to_string(&seen).expect("the hook ran");
     assert!(seen.contains("freeze 0"), "{seen}");
     assert!(!seen.contains("alice"), "{seen}");
-    assert!(!seen.contains("operator"), "{seen}");
+    assert!(!seen.contains("ambient-principal-sentinel"), "{seen}");
     let rows = rocky_core::state::StateStore::open(&hook_state)
         .unwrap()
         .list_policy_decisions()
