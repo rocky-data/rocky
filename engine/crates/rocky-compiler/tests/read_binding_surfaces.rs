@@ -1381,6 +1381,43 @@ fn compile_reader_on(
     .expect("compile")
 }
 
+/// A listed name that repeats a name in the body keeps no old source, and a
+/// read of it sets the gap: `a` is the second column here, not `ts` (#3197).
+#[test]
+fn a_listed_name_that_repeats_a_body_name_keeps_no_old_source() {
+    for reader in [
+        "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT a FROM i",
+        "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT * FROM i",
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, [], "{reader}");
+        assert!(!gaps.is_empty(), "{reader}");
+    }
+}
+
+/// A list longer than a known output renames what there is. The extra names
+/// are no columns, and the replaced names are not listed (#3197).
+#[test]
+fn a_column_list_longer_than_a_known_output_names_only_the_output() {
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let reader = "WITH i(a, b, c) AS (SELECT ts, id FROM up) SELECT * FROM i";
+    let (edges, names, gaps) = reader_lineage(KNOWN_UP, reader);
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(edges, [pair("a", "ts"), pair("b", "id")]);
+    assert_eq!(gaps, []);
+}
+
+/// Neither rule above refuses a valid `time_interval` model on `ts` (#3197).
+#[test]
+fn a_repeated_or_extra_listed_name_keeps_the_time_column() {
+    for sql in [
+        "WITH i(b, ts) AS (SELECT id AS ts, * FROM up) SELECT * FROM i",
+        "WITH i(ts, b, c, d, e) AS (SELECT ts, id, s FROM up) SELECT * FROM i",
+    ] {
+        assert!(!column_list_model(sql).1, "{sql}");
+    }
+}
+
 /// A `*` over two relations is not the `WITH` name's positions, also when
 /// only one of them is a table (#3197).
 #[test]
@@ -1592,7 +1629,6 @@ fn a_column_list_over_unknown_positions_of_a_star_drops_no_name() {
         "WITH i AS (SELECT *, 1 AS v FROM up AS k(a)) SELECT * FROM i",
         "SELECT * FROM (SELECT * FROM up AS k(a) JOIN raw.other AS o ON o.id = k.ts) AS d",
         "SELECT * FROM (SELECT * FROM up, (SELECT 1 AS w)) AS d(a)",
-        "SELECT * FROM (SELECT id, ts FROM up) AS d(a, b, c)",
         // The `*` under the plain `*` is not plain itself.
         "WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY s), * FROM up), \
          y(rn, a) AS (SELECT * FROM x) SELECT * FROM y",
