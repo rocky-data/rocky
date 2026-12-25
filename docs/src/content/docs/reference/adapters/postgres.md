@@ -66,6 +66,13 @@ Rocky refuses a name longer than 63 bytes. PostgreSQL would cut it short without
 
 A name that is also a reserved word, such as `order`, fails at the server. The column names a `merge` writes are the exception: Rocky quotes them, in lower case.
 
+A `merge`, or an `incremental` model with a `unique_key`, can also write a column stored in mixed case, such as `"Name"`. Rocky reads the target's columns and writes the stored spelling:
+
+- The model must output the column in that same spelling.
+- If the run writes two columns that differ only in case, the target must store both. Otherwise both would go to one column, so the run fails and names them.
+- The `timestamp_column` of an `incremental` model must be stored in lower case. Otherwise the first run works and later runs fail.
+- Rocky adds a new column to the target in lower case. If the model outputs a new `"Name"`, add it to the target yourself.
+
 ## How each strategy runs
 
 Rocky sends a write that needs more than one statement as one string, which PostgreSQL runs as one transaction. The write commits fully or not at all, even on a pooled connection.
@@ -97,7 +104,7 @@ By default `strategy = "merge"` renders standard `MERGE INTO <t> AS t USING (<mo
 
 Snapshots use `MERGE`, so `merge_mode = "on_conflict"` refuses snapshot pipelines.
 
-`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview matches what `rocky run` executes.
+`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case.
 
 ## Schema drift
 

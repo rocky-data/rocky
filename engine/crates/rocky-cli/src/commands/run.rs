@@ -18847,6 +18847,18 @@ async fn execute_one_plain_model(
             .await
             .with_context(|| format!("model '{model_name}' failed"))?;
     let sql_ir = merge_ir.as_ref().map_or(&model_ir, |columns| &columns.ir);
+    // PostgreSQL and Redshift reach a column stored in mixed case only by its
+    // stored spelling (#3201).
+    let spelled_ir;
+    let sql_ir = if super::run_incremental::needs_stored_spelling(sql_ir, dialect) {
+        spelled_ir =
+            super::run_incremental::spell_for_target(sql_ir, warehouse, dialect, &target_ref)
+                .await
+                .with_context(|| format!("model '{model_name}' failed"))?;
+        &spelled_ir
+    } else {
+        sql_ir
+    };
     let mut exec_stmts = rocky_core::sql_gen::generate_transformation_sql_with_warehouse(
         sql_ir,
         dialect,
@@ -22282,7 +22294,25 @@ async fn process_table(
             }
             MaterializationStrategy::Merge { .. } => {
                 strategy_name = "merge";
-                sql_gen::generate_merge_sql(&model_ir, dialect)?
+                // PostgreSQL and Redshift reach a column stored in mixed case
+                // only by its stored spelling (#3201). A copy for the SQL: the
+                // recorded recipe must not change with the target's columns.
+                if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
+                    let stored: Vec<String> = target_cols.iter().map(|c| c.name.clone()).collect();
+                    let sql_ir = super::run_incremental::spell_replication_merge(
+                        &model_ir,
+                        &stored,
+                        dialect,
+                        &dialect.format_table_ref(
+                            &target_table.catalog,
+                            &target_table.schema,
+                            &target_table.table,
+                        )?,
+                    )?;
+                    sql_gen::generate_merge_sql(&sql_ir, dialect)?
+                } else {
+                    sql_gen::generate_merge_sql(&model_ir, dialect)?
+                }
             }
             MaterializationStrategy::View => {
                 // Views on a replication table create a thin DDL pointing
@@ -33556,6 +33586,230 @@ timestamp_column = "ts"
             exec_ctx,
         )
         .await
+    }
+
+    /// A PostgreSQL-like warehouse. Its source tables and queries have the
+    /// `outputs` columns, its target tables the `stored` ones. It keeps the
+    /// statements it is given instead of running them.
+    #[cfg(feature = "duckdb")]
+    struct MixedCaseWarehouse {
+        dialect: rocky_postgres::dialect::PostgresDialect,
+        statements: std::sync::Mutex<Vec<String>>,
+        outputs: &'static [&'static str],
+        stored: &'static [&'static str],
+    }
+
+    #[cfg(feature = "duckdb")]
+    impl MixedCaseWarehouse {
+        fn new(outputs: &'static [&'static str], stored: &'static [&'static str]) -> Self {
+            Self {
+                dialect: rocky_postgres::dialect::PostgresDialect::new(),
+                statements: std::sync::Mutex::default(),
+                outputs,
+                stored,
+            }
+        }
+
+        /// The run was refused, named both columns and wrote nothing.
+        fn assert_refused<T>(&self, result: anyhow::Result<T>) {
+            let error = format!("{:#}", result.err().expect("the run is refused"));
+            assert!(
+                error.contains("columns \"Name\" and \"NAME\" would both be written"),
+                "{error}"
+            );
+            let statements = self.statements.lock().unwrap();
+            assert!(statements.is_empty(), "{statements:?}");
+        }
+
+        fn the_merge(&self) -> String {
+            let statements = self.statements.lock().unwrap();
+            statements
+                .iter()
+                .find(|s| s.contains("MERGE INTO"))
+                .unwrap_or_else(|| panic!("no MERGE in {statements:?}"))
+                .clone()
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for MixedCaseWarehouse {
+        fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            Ok(rocky_core::traits::QueryResult {
+                columns: self.outputs.iter().map(ToString::to_string).collect(),
+                rows: vec![],
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            let names = if table.schema == "src" {
+                self.outputs
+            } else {
+                self.stored
+            };
+            Ok(cols(names))
+        }
+    }
+
+    /// #3201: a `merge` model writes the stored spelling of the target's
+    /// columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_model_writes_the_stored_column_spelling() {
+        let warehouse = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &["Id", "Name", "ts"]);
+        try_run_merge_model_on(
+            &warehouse,
+            &warehouse.dialect,
+            "",
+            "SELECT \"Id\", \"Name\", ts FROM src.events",
+            &["Id", "Name", "ts"],
+            &[],
+        )
+        .await
+        .expect("the merge run succeeds");
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+    }
+
+    /// #3201: the target holds `"Name"` but not `"NAME"`. The MERGE would drop
+    /// one of the two and succeed, so the run is refused.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_model_refuses_two_columns_for_one_stored_column() {
+        for update_columns in [&[][..], &["Name", "NAME"], &["NAME"]] {
+            let warehouse = MixedCaseWarehouse::new(&["id", "Name", "NAME"], &["id", "Name"]);
+            let result = try_run_merge_model_on(
+                &warehouse,
+                &warehouse.dialect,
+                "",
+                "SELECT * FROM src.events",
+                &["id"],
+                update_columns,
+            )
+            .await;
+            warehouse.assert_refused(result);
+        }
+    }
+
+    /// #3201: so is a keyed `incremental` model, but not its `--full-refresh`,
+    /// which rebuilds the table with both columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_keyed_incremental_refuses_two_columns_for_one_stored_column() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n\
+             timestamp_column = \"ts\"\nunique_key = [\"id\"]\n\n\
+             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("inc.sql"),
+            "SELECT * FROM src.events WHERE @incremental_filter",
+        )
+        .unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let typed_models = indexmap::IndexMap::new();
+        let model_timings = std::collections::HashMap::new();
+        let surrogate_keys = std::collections::HashMap::new();
+        for full_refresh in [false, true] {
+            let warehouse =
+                MixedCaseWarehouse::new(&["id", "Name", "NAME", "ts"], &["id", "Name", "ts"]);
+            let result = super::execute_one_plain_model(
+                &model,
+                &warehouse,
+                &warehouse.dialect,
+                "inc",
+                std::time::Instant::now(),
+                super::ExecutionContext {
+                    record_upstream_reads: false,
+                    product_volumes: None,
+                    reviewed_first_run_fills: None,
+                    typed_models: &typed_models,
+                    model_timings: &model_timings,
+                    surrogate_keys: &surrogate_keys,
+                    full_refresh,
+                },
+            )
+            .await;
+            if full_refresh {
+                result.expect("the rebuild succeeds");
+            } else {
+                warehouse.assert_refused(result);
+            }
+        }
+    }
+
+    /// Runs the replication `merge` of `src.events` on `warehouse`.
+    #[cfg(feature = "duckdb")]
+    async fn replicate_by_merge(warehouse: &MixedCaseWarehouse) -> anyhow::Result<TableOutcome> {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            Arc::new(rocky_core::state::StateStore::open(&dir.path().join("state.redb")).unwrap());
+        let pipeline = parse_pipeline(
+            r#"strategy = "merge"
+merge_keys = ["id"]
+timestamp_column = "ts"
+"#,
+        );
+        let task = column_match_task(vec![], vec![]);
+        process_table(warehouse, &state, &pipeline, &task, false).await
+    }
+
+    /// #3201: a replication `merge` table writes the stored spelling too. Its
+    /// recorded recipe is the one of the first run, which had no target columns.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_writes_the_stored_column_spelling() {
+        let recipe = |outcome: TableOutcome| match outcome {
+            TableOutcome::Materialized(result) => {
+                result
+                    .materialization
+                    .recipe_identity
+                    .expect("a recipe is recorded")
+                    .recipe_hash
+            }
+            _ => panic!("the table is copied"),
+        };
+        let first = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &[]);
+        let first_recipe = recipe(replicate_by_merge(&first).await.unwrap());
+
+        let second = MixedCaseWarehouse::new(&["Id", "Name", "ts"], &["Id", "Name", "ts"]);
+        let second_recipe = recipe(replicate_by_merge(&second).await.unwrap());
+        let merge = second.the_merge();
+        assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
+        assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
+        assert_eq!(first_recipe, second_recipe);
+    }
+
+    /// #3201: replication refuses two source columns for one stored column.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_refuses_two_columns_for_one_stored_column() {
+        let warehouse = MixedCaseWarehouse::new(&["id", "Name", "NAME"], &["id", "Name"]);
+        warehouse.assert_refused(replicate_by_merge(&warehouse).await);
     }
 
     #[cfg(feature = "duckdb")]
