@@ -1927,7 +1927,8 @@ mod tests {
         ];
         for (stored, missing, filter_column, max, compared) in rows {
             let warehouse = StoredCaseWarehouse {
-                outputs: &["id", "ts"],
+                // The model outputs what the target holds, so nothing drifts.
+                outputs: stored,
                 stored,
                 missing,
                 ..Default::default()
