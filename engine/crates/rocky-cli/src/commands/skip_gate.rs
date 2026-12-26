@@ -339,7 +339,7 @@ impl<'a> SkipGate<'a> {
         // skipping on it would leave the production table stale. A run
         // recorded before runs carried a scope is not trusted either — where
         // it wrote is unknown, and a build is always safe.
-        let prior = match store.get_model_history_matching(&model.config.name, 1, |run| {
+        let prior = match store.get_rocky_model_history_matching(&model.config.name, 1, |run| {
             run.counts_as_production(rocky_core::state::UnrecordedScope::Exclude)
         }) {
             Ok(mut history) => history.pop(),
@@ -441,7 +441,7 @@ impl<'a> SkipGate<'a> {
         self.depends_on.get(&model.config.name).is_some_and(|deps| {
             deps.iter().any(|dep| {
                 let latest = store
-                    .get_model_history_matching(dep, 1, |run| {
+                    .get_rocky_model_history_matching(dep, 1, |run| {
                         run.counts_as_production(rocky_core::state::UnrecordedScope::Count)
                     })
                     .ok()

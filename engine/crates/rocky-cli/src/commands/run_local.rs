@@ -2886,6 +2886,46 @@ auto_create_schemas = true
         );
     }
 
+    /// #3290: run history records the table name, so a model whose
+    /// `[target] table` differs from its name must be looked up by model name,
+    /// both as the gated model and as an upstream. Before the fix, `stg` never
+    /// skipped.
+    #[tokio::test]
+    async fn skip_unchanged_finds_history_of_a_model_with_another_table_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let models_dir = dir.join("models");
+        std::fs::create_dir(&models_dir).unwrap();
+        let db = dir.join("t.duckdb");
+        let state_path = dir.join(".rocky-state.redb");
+
+        seed_src(&db, 3).await;
+        write_model_targeting(&models_dir, "stg", "SELECT id FROM main.src", "stg_v2");
+        write_model(&models_dir, "mart", "SELECT id FROM main.stg_v2", &["stg"]);
+        write_config(dir, &db, SKIP_ENABLED);
+        let config_path = dir.join("rocky.toml");
+
+        run_full_dag(&config_path, &state_path, true, None, None).await;
+        insert_sentinel(&db, "stg_v2", 999).await;
+        insert_sentinel(&db, "mart", 999).await;
+
+        run_full_dag(&config_path, &state_path, true, None, None).await;
+        assert_eq!(count_rows(&db, "stg_v2").await, 4, "stg must be skipped");
+        assert_eq!(count_rows(&db, "mart").await, 4, "mart must be skipped");
+
+        // Rebuild only the upstream, then run everything: `stg` is skipped on
+        // its new baseline, and `mart` must see that it was rebuilt.
+        seed_src(&db, 5).await;
+        run_full_dag(&config_path, &state_path, true, None, Some("stg")).await;
+        assert_eq!(count_rows(&db, "stg_v2").await, 5, "--model rebuilds stg");
+        assert_eq!(count_rows(&db, "mart").await, 4, "--model leaves mart");
+        insert_sentinel(&db, "stg_v2", 999).await;
+
+        run_full_dag(&config_path, &state_path, true, None, None).await;
+        assert_eq!(count_rows(&db, "stg_v2").await, 6, "stg must be skipped");
+        assert_eq!(count_rows(&db, "mart").await, 6, "mart must be rebuilt");
+    }
+
     /// Drive `run()` end-to-end over the full-DAG transformation path WITH an
     /// `--idempotency-key`, then assert the persisted `RunRecord` carries that
     /// key in its audit.
