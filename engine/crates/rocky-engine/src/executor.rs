@@ -37,6 +37,7 @@ use rocky_compiler::resolve::{BareBinding, BareReadIndex};
 use rocky_core::models::{Model, StrategyConfig};
 use rocky_core::physical_edges::fold_identifier;
 use rocky_duckdb::DuckDbConnector;
+use rocky_duckdb::dialect::DuckDbSqlDialect;
 use rocky_ir::dag::DagNode;
 use rocky_sql::validation::validate_identifier;
 use tracing::{info, warn};
@@ -77,17 +78,8 @@ type Location = (String, String);
 /// edges a run derives (a model reading another model's target by its
 /// qualified name). See the module docs for where each model lands.
 ///
-/// # Divergence: surrogate keys are not applied here
-///
-/// Unlike `rocky run` and `rocky emit-sql` — which call
-/// [`rocky_core::models::apply_surrogate_keys`] — this path materializes each
-/// model from its compiled SQL alone. A model that declares a `[[surrogate_key]]`
-/// block is built here *without* the surrogate column. This backs `rocky test`'s
-/// model-execution check ([`crate::test_runner::run_tests_with`]), so a test that
-/// depends on a surrogate column (e.g. a `unique` assertion on it) would behave
-/// differently from a real run. Aligning the two would change existing
-/// `rocky test` outcomes, so it is left as a known divergence pending a decision
-/// on whether `rocky test` should mirror run-time surrogate keys.
+/// Each model is built from [`local_model_sql`], so it carries the same
+/// `[[surrogate_key]]` columns `rocky run` adds.
 pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> ExecutionResult {
     let mut result = ExecutionResult {
         succeeded: Vec::new(),
@@ -213,6 +205,7 @@ pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> 
                 quote(&schema)
             ))
             .map_err(|e| e.to_string())?;
+            let build_sql = local_model_sql(compile_result, model)?;
             let sql = rocky_core::sql_gen::local_test_sql(model);
             set_search_path(
                 model,
@@ -225,9 +218,9 @@ pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> 
                 db,
             )?;
             // Every component was validated above and is quoted here;
-            // `sql` is compiler-emitted.
+            // `build_sql` is compiler-emitted, plus the validated key columns.
             db.execute_statement(&format!(
-                "CREATE OR REPLACE TABLE {}.{}.{} AS\n{sql}",
+                "CREATE OR REPLACE TABLE {}.{}.{} AS\n{build_sql}",
                 quote(&catalog),
                 quote(&schema),
                 quote(&t.table)
@@ -665,6 +658,31 @@ pub fn create_local_functions(
         }
     }
     failed
+}
+
+/// The SQL a local run builds for `model`:
+/// [`local_test_sql`](rocky_core::sql_gen::local_test_sql), plus the model's
+/// `[[surrogate_key]]` columns, added as `rocky run` adds them. An ephemeral
+/// model is inlined without its key.
+///
+/// # Errors
+///
+/// The model's keys cannot be read or do not validate.
+pub(crate) fn local_model_sql(
+    compile_result: &CompileResult,
+    model: &Model,
+) -> Result<String, String> {
+    let sql = rocky_core::sql_gen::local_test_sql(model);
+    let specs = match compile_result.surrogate_keys.get(&model.config.name) {
+        Some(Ok(specs)) if !is_ephemeral(model) => specs,
+        Some(Err(e)) if !is_ephemeral(model) => return Err(e.clone()),
+        _ => return Ok(sql.into_owned()),
+    };
+    let mut ir = model.to_model_ir();
+    ir.sql = sql.into_owned();
+    rocky_core::models::apply_surrogate_keys(&mut ir, specs, &DuckDbSqlDialect::plain())
+        .map_err(|e| e.to_string())?;
+    Ok(ir.sql)
 }
 
 /// Compile and execute a project locally.
