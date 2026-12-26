@@ -709,6 +709,7 @@ pub async fn profile_column(
     let with_data = values == CellValues::Included;
     let col = rocky_sql::validation::validate_identifier(&typed_col.name)
         .map_err(|e| anyhow::anyhow!("invalid column identifier: {e}"))?;
+    let col = adapter.dialect().bare_column_identifier(col);
 
     // Aggregate STATISTICS only — counts, not row values. These are computed
     // on every path. MIN/MAX (which are real cell values) are only selected
@@ -1565,8 +1566,8 @@ adapter = "warehouse"
 
     /// A `WarehouseAdapter` that records every SQL string passed to
     /// `execute_query` and replies with a fixed three-column count row. Only
-    /// `execute_query` is exercised by `profile_column`; the other trait
-    /// methods are never called on this path and panic if they are.
+    /// `execute_query` and `dialect` are used by `profile_column`; the other
+    /// trait methods are never called on this path and panic if they are.
     struct RecordingAdapter {
         queries: Mutex<Vec<String>>,
     }
@@ -1585,7 +1586,7 @@ adapter = "warehouse"
     #[async_trait::async_trait]
     impl WarehouseAdapter for RecordingAdapter {
         fn dialect(&self) -> &dyn SqlDialect {
-            unimplemented!("profile_column never calls dialect()")
+            &rocky_databricks::dialect::DatabricksSqlDialect
         }
         async fn execute_statement(&self, _sql: &str) -> AdapterResult<()> {
             unimplemented!("profile_column never calls execute_statement()")

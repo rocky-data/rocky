@@ -1798,7 +1798,7 @@ async fn test_apply_masking_policy_happy_path_hash_plus_redact() {
     // strategy function.
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/statements"))
-        .and(body_string_contains("ALTER COLUMN email"))
+        .and(body_string_contains("ALTER COLUMN `email`"))
         .and(body_string_contains("SET MASK"))
         .and(body_string_contains("rocky_mask_hash_prod"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1812,7 +1812,7 @@ async fn test_apply_masking_policy_happy_path_hash_plus_redact() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/statements"))
-        .and(body_string_contains("ALTER COLUMN phone"))
+        .and(body_string_contains("ALTER COLUMN `phone`"))
         .and(body_string_contains("SET MASK"))
         .and(body_string_contains("rocky_mask_redact_prod"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1888,7 +1888,7 @@ async fn test_apply_masking_policy_none_emits_drop_mask_to_clear_prior_state() {
     // Pass 2a: DROP MASK for the None column.
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/statements"))
-        .and(body_string_contains("ALTER COLUMN cleared"))
+        .and(body_string_contains("ALTER COLUMN `cleared`"))
         .and(body_string_contains("DROP MASK"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "statement_id": "stmt-drop-cleared",
@@ -1903,7 +1903,7 @@ async fn test_apply_masking_policy_none_emits_drop_mask_to_clear_prior_state() {
     // Pass 2b: SET MASK for the Hash column.
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/statements"))
-        .and(body_string_contains("ALTER COLUMN secret"))
+        .and(body_string_contains("ALTER COLUMN `secret`"))
         .and(body_string_contains("SET MASK"))
         .and(body_string_contains("rocky_mask_hash_prod"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({

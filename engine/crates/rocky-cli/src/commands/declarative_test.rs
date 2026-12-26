@@ -176,8 +176,8 @@ async fn run_batch(
         return (None, false);
     };
     let generated = match kind {
-        BatchKind::NotNull => generate_batched_not_null_sql(&columns, table_ref),
-        BatchKind::Unique => generate_batched_unique_sql(&columns, table_ref),
+        BatchKind::NotNull => generate_batched_not_null_sql(&columns, table_ref, adapter.dialect()),
+        BatchKind::Unique => generate_batched_unique_sql(&columns, table_ref, adapter.dialect()),
     };
     let Ok(sql) = generated else {
         return (None, false);

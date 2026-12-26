@@ -367,7 +367,7 @@ impl SqlDialect for DuckDbSqlDialect {
                 ", CAST({} AS {}) AS {}",
                 mc.value(),
                 mc.data_type(),
-                mc.name()
+                self.metadata_column_ref(mc.name())
             )
             .unwrap();
         }
@@ -382,7 +382,7 @@ impl SqlDialect for DuckDbSqlDialect {
     ) -> AdapterResult<String> {
         // See `watermark_literal` for why the literal is an untyped string.
         // The 1970-01-01 sentinel keeps the WHERE permissive on first runs.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -396,7 +396,7 @@ impl SqlDialect for DuckDbSqlDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -710,12 +710,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < '2026-09-15 10:00:00.250+00:00'"
+            "\"_loaded_at\" < '2026-09-15 10:00:00.250+00:00'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < '2026-09-15 10:00:00.250+00:00' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < '2026-09-15 10:00:00.250+00:00' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -770,7 +770,7 @@ mod tests {
         let d = dialect();
         let meta = vec![MetadataColumn::new("_loaded_by", "VARCHAR", "NULL").unwrap()];
         let sql = d.select_clause(&ColumnSelection::All, &meta).unwrap();
-        assert_eq!(sql, "SELECT *, CAST(NULL AS VARCHAR) AS _loaded_by");
+        assert_eq!(sql, "SELECT *, CAST(NULL AS VARCHAR) AS \"_loaded_by\"");
     }
 
     /// #1594: `value` is spliced raw into the CAST alongside `name` and
@@ -941,7 +941,10 @@ mod tests {
     fn test_watermark_where_no_prior_uses_sentinel() {
         let d = dialect();
         let sql = d.watermark_where("_fivetran_synced", None).unwrap();
-        assert_eq!(sql, "WHERE _fivetran_synced > '1970-01-01 00:00:00+00:00'");
+        assert_eq!(
+            sql,
+            "WHERE \"_fivetran_synced\" > '1970-01-01 00:00:00+00:00'"
+        );
     }
 
     #[test]
@@ -951,7 +954,10 @@ mod tests {
         let prior = chrono::Utc.with_ymd_and_hms(2026, 4, 17, 9, 30, 0).unwrap();
         let sql = d.watermark_where("_fivetran_synced", Some(&prior)).unwrap();
         // Source-side semantics: literal substitution, no correlated subquery.
-        assert_eq!(sql, "WHERE _fivetran_synced > '2026-04-17 09:30:00+00:00'");
+        assert_eq!(
+            sql,
+            "WHERE \"_fivetran_synced\" > '2026-04-17 09:30:00+00:00'"
+        );
     }
 
     #[test]
@@ -963,7 +969,10 @@ mod tests {
         let sql = d.watermark_where("_loaded_at", Some(&prior)).unwrap();
         // #2004: a fractional-second watermark must render its fraction, or
         // the row it was read from re-passes the next run's `>` filter.
-        assert_eq!(sql, "WHERE _loaded_at > '2026-09-15 10:00:00.250+00:00'");
+        assert_eq!(
+            sql,
+            "WHERE \"_loaded_at\" > '2026-09-15 10:00:00.250+00:00'"
+        );
     }
 
     #[test]
@@ -1187,6 +1196,116 @@ mod tests {
             .execute_sql(&format!("{select} FROM src"))
             .expect("SELECT must execute");
         assert_eq!(rows.rows.len(), 1);
+    }
+
+    /// #3202: a column named `order` survives drift, the watermark filter, the
+    /// null-rate check, a named insert and the declarative tests.
+    #[test]
+    fn generated_sql_with_a_column_named_order_executes() {
+        use crate::DuckDbConnector;
+        use rocky_core::tests::{
+            TestDecl, TestSeverity, TestType, generate_batched_not_null_sql,
+            generate_batched_unique_sql, generate_test_sql_with_dialect,
+        };
+        use rocky_core::{checks, drift, sql_gen};
+        use rocky_ir::{
+            ColumnInfo, GovernanceConfig, MaterializationStrategy, ModelIr, SourceRef, TableRef,
+            TargetRef,
+        };
+
+        let conn = DuckDbConnector::in_memory().expect("in-memory DuckDB");
+        let d = dialect();
+        conn.execute_sql(
+            "CREATE TABLE src (id INTEGER, \"order\" TIMESTAMP);\n\
+             INSERT INTO src VALUES (1, TIMESTAMP '2026-01-02 00:00:00');\n\
+             CREATE TABLE tgt (id INTEGER);",
+        )
+        .expect("seed");
+        let table = TableRef {
+            catalog: "memory".into(),
+            schema: "main".into(),
+            table: "tgt".into(),
+        };
+
+        // Drift ADD COLUMN.
+        let added = vec![ColumnInfo {
+            name: "order".into(),
+            data_type: "TIMESTAMP".into(),
+            nullable: true,
+        }];
+        for stmt in drift::generate_add_column_sql(&table, &added, &d).unwrap() {
+            conn.execute_sql(&stmt).expect("add column");
+        }
+
+        // Watermark filter.
+        let filter = d.watermark_where("order", None).unwrap();
+        let rows = conn
+            .execute_sql(&format!("SELECT id FROM src {filter}"))
+            .expect("watermark_where");
+        assert_eq!(rows.rows.len(), 1);
+
+        // `time_interval` partition filter.
+        let window = rocky_ir::PartitionWindow {
+            key: "all".into(),
+            start: chrono::DateTime::UNIX_EPOCH,
+            end: chrono::Utc::now() + chrono::Duration::days(36_500),
+        };
+        let filter = sql_gen::time_interval_partition_filter("order", &window, &d).unwrap();
+        conn.execute_sql(&format!("SELECT id FROM src WHERE {filter}"))
+            .expect("partition filter");
+
+        // Named-column insert.
+        let ir = ModelIr::replication(
+            TargetRef {
+                catalog: "memory".into(),
+                schema: "main".into(),
+                table: "tgt".into(),
+            },
+            MaterializationStrategy::Incremental {
+                timestamp_column: "order".into(),
+                unique_key: Vec::new(),
+                lookback: None,
+                filter_column: None,
+            },
+            SourceRef {
+                catalog: "memory".into(),
+                schema: "main".into(),
+                table: "src".into(),
+            },
+            ColumnSelection::All,
+            Vec::new(),
+            GovernanceConfig {
+                permissions_file: None,
+                auto_create_catalogs: false,
+                auto_create_schemas: false,
+            },
+        );
+        let columns = vec!["id".to_string(), "order".to_string()];
+        let insert = sql_gen::generate_insert_sql(&ir, &d, None, Some(&columns)).unwrap();
+        conn.execute_sql(&insert).expect("named insert");
+
+        // Null-rate check.
+        let sql = checks::generate_null_rate_sql(&table, &["order".to_string()], 100, &d).unwrap();
+        let rows = conn.execute_sql(&sql).expect("null rate");
+        assert_eq!(rows.rows.len(), 1);
+
+        // Declarative tests, single and batched.
+        for test_type in [TestType::NotNull, TestType::Unique] {
+            let decl = TestDecl {
+                test_type,
+                column: Some("order".into()),
+                severity: TestSeverity::Error,
+                filter: None,
+            };
+            let sql = generate_test_sql_with_dialect(&decl, "memory.main.tgt", &d).unwrap();
+            conn.execute_sql(&sql).expect("declarative test");
+        }
+        for sql in [
+            generate_batched_not_null_sql(&["order"], "memory.main.tgt", &d).unwrap(),
+            generate_batched_unique_sql(&["order"], "memory.main.tgt", &d).unwrap(),
+        ] {
+            conn.execute_sql(&sql).expect("batched test");
+        }
     }
 
     #[test]
@@ -1678,7 +1797,10 @@ mod tests {
             "_loaded_by".to_string(),
         ];
         let sql = sql_gen::generate_insert_sql(&ir, &d, Some(&watermark), Some(&columns)).unwrap();
-        assert!(sql.contains("(id, ts, region, _loaded_by)"), "{sql}");
+        assert!(
+            sql.contains("(\"id\", \"ts\", \"region\", \"_loaded_by\")"),
+            "{sql}"
+        );
         conn.execute_sql(&sql).expect("named insert");
         assert_eq!(row_two(&conn), (Some("eu".to_string()), None));
     }
