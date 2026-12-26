@@ -530,6 +530,123 @@ pub fn relation_names(t: &TableReference) -> Vec<&str> {
     names
 }
 
+/// The relations of `tables` that no star of the query's own `SELECT` returns
+/// (#3286), by index. `tables` is [`LineageResult::source_tables`] of `sql`.
+///
+/// `i.*` returns `i` alone. With `drops_filtering_side`, a bare `*` also leaves
+/// out the right side of a `SEMI` or `ANTI` join. Set it only for a warehouse
+/// that has the join and does not return that side. ClickHouse returns it, and
+/// PostgreSQL reads `i semi JOIN j` as `i` under the alias `semi`.
+///
+/// Empty, so every relation counts, whenever the shape is not certain: a set
+/// operation, a star that does not name exactly one relation (a struct column,
+/// a relation in a parenthesised join), or an unnamed item such as `(j.a)`,
+/// whose output a skipped relation's star might otherwise have listed.
+pub fn relations_no_star_returns(
+    sql: &str,
+    dialect: ParseDialect,
+    tables: &[TableReference],
+    drops_filtering_side: bool,
+) -> BTreeSet<usize> {
+    let none = BTreeSet::new();
+    let Ok(statements) = dialect.parse(sql) else {
+        return none;
+    };
+    let Some(Statement::Query(query)) = statements.first() else {
+        return none;
+    };
+    let mut query = query.as_ref();
+    let select = loop {
+        if !query.pipe_operators.is_empty() {
+            return none;
+        }
+        match query.body.as_ref() {
+            SetExpr::Select(select) => break select,
+            SetExpr::Query(inner) => query = inner,
+            _ => return none,
+        }
+    };
+    let mut bare_star = false;
+    let mut named = BTreeSet::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(_) => bare_star = true,
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => {
+                let Some(last) = name.0.last().and_then(|part| part.as_ident()) else {
+                    return none;
+                };
+                let name = name.to_string();
+                let mut matching: Vec<usize> = (0..tables.len())
+                    .filter(|&i| tables[i].is_qualified_by(&name))
+                    .collect();
+                if matching.len() > 1 {
+                    // Names that differ only in case or quotes: the warehouse's
+                    // rules may still name one (#3196).
+                    matching.retain(|&i| {
+                        tables[i].binding_name().is_some_and(|binding| {
+                            same_ident(dialect.with_names, &binding, last) == Some(true)
+                        })
+                    });
+                }
+                match matching.as_slice() {
+                    [only] => named.insert(*only),
+                    _ => return none,
+                };
+            }
+            SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            | SelectItem::ExprWithAlias { .. }
+            | SelectItem::ExprWithAliases { .. } => {}
+            SelectItem::QualifiedWildcard(..) | SelectItem::UnnamedExpr(_) => return none,
+        }
+    }
+    if !bare_star {
+        return (0..tables.len()).filter(|i| !named.contains(i)).collect();
+    }
+    if !drops_filtering_side {
+        return none;
+    }
+    // `tables` lists each `FROM` relation in order, but only when every factor
+    // is a table or an aliased derived table.
+    let listed = |factor: &TableFactor| {
+        matches!(
+            factor,
+            TableFactor::Table { .. } | TableFactor::Derived { alias: Some(_), .. }
+        )
+    };
+    let mut filtering = BTreeSet::new();
+    let mut next = 0;
+    for from in &select.from {
+        if !listed(&from.relation) {
+            return none;
+        }
+        next += 1;
+        for join in &from.joins {
+            if !listed(&join.relation) {
+                return none;
+            }
+            match join.join_operator {
+                JoinOperator::Semi(_)
+                | JoinOperator::LeftSemi(_)
+                | JoinOperator::Anti(_)
+                | JoinOperator::LeftAnti(_) => {
+                    filtering.insert(next);
+                }
+                JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => return none,
+                _ => {}
+            }
+            next += 1;
+        }
+    }
+    if next == tables.len() {
+        filtering
+    } else {
+        none
+    }
+}
+
 /// Whether a star of `result` expands a relation Rocky cannot name (#2696):
 /// a table or a `WITH` name, or one of several `WITH` names (#3038). Its
 /// columns are then unknown, never those of one candidate.
