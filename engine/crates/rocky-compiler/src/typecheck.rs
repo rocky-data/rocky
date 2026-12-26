@@ -7,7 +7,7 @@
 
 use rocky_sql::dialect::{ParseDialect, is_as_written_literal};
 use rocky_sql::lineage::calls_expanding_function;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,6 +255,47 @@ impl<'a> Relations<'a> {
             Reach::Source => self.source(read),
             Reach::Unknown => None,
         }
+    }
+
+    /// The type of `column` when the relation `reader` reaches has several
+    /// columns that differ from it only in case (`N` and `n`) and they do not
+    /// agree. Which one the warehouse reads is not settled by the spelling:
+    /// DuckDB reads the first and stores the later one as `n_1` (#3278).
+    /// The answer keeps a type only when all of them have it, and is nullable
+    /// when any is. `None`: there is nothing to settle, as on a warehouse
+    /// that matches names as spelled.
+    pub(crate) fn case_twins(
+        &self,
+        reader: &str,
+        read: &str,
+        column: &str,
+        names: ColumnNames,
+    ) -> Option<(RockyType, bool)> {
+        if names == ColumnNames::AsSpelled {
+            return None;
+        }
+        let mut twins = self
+            .get(reader, read)?
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(column));
+        let first = twins.next()?;
+        let mut same_type = true;
+        let mut nullable = first.nullable;
+        let mut found = false;
+        for twin in twins {
+            found = true;
+            same_type &= twin.data_type == first.data_type;
+            nullable |= twin.nullable;
+        }
+        if !found || (same_type && nullable == first.nullable) {
+            return None;
+        }
+        let data_type = if same_type {
+            first.data_type.clone()
+        } else {
+            RockyType::Unknown
+        };
+        Some((data_type, nullable))
     }
 
     /// The column `column` of what `reader`'s read spelled `read` reaches.
@@ -805,6 +846,7 @@ fn compute_model_typecheck(
 ) -> ModelTypecheckOutput {
     let target = dialects.for_model(model_name);
     let dialect = target.parse_dialect();
+    let names = ColumnNames::of(dialect.with_names);
     let model_start = Instant::now();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     // User-defined functions: installed for this model's inference only.
@@ -855,8 +897,9 @@ fn compute_model_typecheck(
                     ArgResolution::Unresolved
                 }
             };
-            let upstream_type = upstream_col
-                .map(|c| (c.data_type.clone(), c.nullable))
+            let upstream_type = relations
+                .case_twins(model_name, &edge.source.model, &edge.source.column, names)
+                .or_else(|| upstream_col.map(|c| (c.data_type.clone(), c.nullable)))
                 .unwrap_or((RockyType::Unknown, true));
 
             match &edge.transform {
@@ -945,22 +988,24 @@ fn compute_model_typecheck(
     // Lineage reads a real `n_1` by its name. In a relation with two columns
     // named `n`, DuckDB may give that name to the later `n` (#3247). Only
     // inference sees that, so it runs for a model that has such a name.
-    let real_rename = Cell::new(false);
+    let notes = InferNotes::default();
     let mut inference = model_by_name
         .get(model_name)
         .filter(|model| {
             needs_inference
+                // Only inference sees a `USING` key with no one type (#3278).
+                || sql_mentions_merging_join(&model.sql)
                 || mentions_rename_suffix(&model.sql)
                 || typed_cols
                     .iter()
                     .any(|col| mentions_rename_suffix(&col.name))
         })
         .map(|model| {
-            infer_select_types_noting_renames(
+            infer_select_types_noting(
                 &model.sql,
                 &|name| relations.get(model_name, name),
                 target,
-                &real_rename,
+                &notes,
             )
             .ok()
         });
@@ -976,9 +1021,12 @@ fn compute_model_typecheck(
             }
         }
     }
-    let real_rename = real_rename.get() || output_names.has_real_rename();
+    let real_rename = notes.real_rename.get() || output_names.has_real_rename();
+    let untyped_keys = notes.untyped_keys.into_inner();
     let inference = inference.filter(|answer| {
-        real_rename || (needs_inference && (answer.is_some() || !sum_only_inference))
+        real_rename
+            || !untyped_keys.is_empty()
+            || (needs_inference && (answer.is_some() || !sum_only_inference))
     });
     // Lineage may have typed a column from another one.
     let lineage_is_unsure = renames_columns || real_rename;
@@ -1058,6 +1106,15 @@ fn compute_model_typecheck(
                 }
                 continue;
             };
+            // A `*` gives a `USING` key once. Lineage typed it from one
+            // side; the warehouse may give it the other side's type (#3278).
+            if inferred_col.data_type == RockyType::Unknown
+                && untyped_keys.contains(CiStr::new(&col.name))
+            {
+                col.data_type = RockyType::Unknown;
+                col.nullable |= inferred_col.nullable;
+                continue;
+            }
             // A `COALESCE` is NULL only when every argument is. Inference
             // reads each argument in the SQL relation scope (outer-join side
             // included), so its non-null answer holds whatever the result
@@ -1412,7 +1469,7 @@ fn compute_model_typecheck(
         // unknown input. That guess must not refuse the model.
         if let rocky_core::models::StrategyConfig::TimeInterval { time_column, .. } =
             &model.config.strategy
-            && !nullability_is_proven(graph, relations, model_name, time_column)
+            && !nullability_is_proven(graph, relations, model_name, time_column, names)
         {
             time_interval_diagnostics.retain(|d| &*d.code != E022);
         }
@@ -1426,7 +1483,7 @@ fn compute_model_typecheck(
         diagnostics.extend(check_merge_key_nullability(
             model,
             &typed_cols,
-            |column| nullability_is_proven(graph, relations, model_name, column),
+            |column| nullability_is_proven(graph, relations, model_name, column, names),
             dialect,
         ));
         diagnostics.extend(crate::snapshot::check_snapshot_strategy(
@@ -5094,6 +5151,7 @@ fn nullability_is_proven(
     relations: Relations<'_>,
     model: &str,
     column: &str,
+    names: ColumnNames,
 ) -> bool {
     let edges = graph.trace_column(model, column);
     if edges.is_empty() {
@@ -5113,9 +5171,18 @@ fn nullability_is_proven(
                 .is_none()
     });
     !reaches_edgeless_column
-        && edges
-            .into_iter()
-            .all(|edge| edge_input_is_known(edge, relations))
+        && edges.into_iter().all(|edge| {
+            // Case twins that disagree prove nothing about either (#3278).
+            relations
+                .case_twins(
+                    &edge.target.model,
+                    &edge.source.model,
+                    &edge.source.column,
+                    names,
+                )
+                .is_none()
+                && edge_input_is_known(edge, relations)
+        })
 }
 
 /// Refine explicit casts by parsing their target types from the model SQL.
@@ -6109,6 +6176,13 @@ fn sql_mentions_set_operation(sql: &str) -> bool {
         })
 }
 
+/// Whether `sql` contains a `USING` or `NATURAL` keyword as a whole word, in
+/// any case. Over-approximates, as [`sql_mentions_set_operation`] does.
+fn sql_mentions_merging_join(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.eq_ignore_ascii_case("using") || w.eq_ignore_ascii_case("natural"))
+}
+
 /// Whether a plain `CAST(x AS target)` can return NULL (or fail) for a
 /// non-null `x` of type `source`.
 ///
@@ -6923,9 +6997,18 @@ impl<'a> From<&'a [TypedColumn]> for RelationRef<'a> {
 pub(crate) struct InferEnv<'e, 'a> {
     pub(crate) lookup: &'e dyn Fn(&str) -> Option<RelationRef<'a>>,
     pub(crate) target: &'e OperandTarget,
+    /// What inference met on the way, whether or not it can answer.
+    pub(crate) notes: Option<&'e InferNotes>,
+}
+
+/// What inference tells its caller beside the columns ([`InferEnv::notes`]).
+#[derive(Default)]
+pub(crate) struct InferNotes {
     /// Set when some relation or join repeats a name and has a real column
     /// DuckDB may rename a later one to ([`WrittenNames::has_real_rename`]).
-    pub(crate) real_rename: Option<&'e Cell<bool>>,
+    real_rename: Cell<bool>,
+    /// The `USING` and `NATURAL` keys that have no one type (#3278).
+    untyped_keys: RefCell<HashSet<CiKey<'static>>>,
 }
 
 fn infer_select_types_with_lookup<'a>(
@@ -6933,16 +7016,16 @@ fn infer_select_types_with_lookup<'a>(
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
 ) -> Result<SelectInference, String> {
-    infer_select_types_noting_renames(sql, lookup, target, &Cell::new(false))
+    infer_select_types_noting(sql, lookup, target, &InferNotes::default())
 }
 
-/// [`infer_select_types_with_lookup`], which also sets `real_rename` (see
-/// [`InferEnv::real_rename`]), whether or not it can answer.
-fn infer_select_types_noting_renames<'a>(
+/// [`infer_select_types_with_lookup`], which also fills `notes` (see
+/// [`InferEnv::notes`]), whether or not it can answer.
+fn infer_select_types_noting<'a>(
     sql: &str,
     lookup: &dyn Fn(&str) -> Option<&'a [TypedColumn]>,
     target: &OperandTarget,
-    real_rename: &Cell<bool>,
+    notes: &InferNotes,
 ) -> Result<SelectInference, String> {
     let stmts = target
         .parse_dialect()
@@ -6957,7 +7040,7 @@ fn infer_select_types_noting_renames<'a>(
         InferEnv {
             lookup: &relation,
             target,
-            real_rename: Some(real_rename),
+            notes: Some(notes),
         },
     )
 }
@@ -7171,7 +7254,7 @@ fn check_set_branch_types<'a>(
     let env = InferEnv {
         lookup: &relation,
         target,
-        real_rename: None,
+        notes: None,
     };
     let mut walk = SetBranchWalk {
         model_name,
@@ -8104,8 +8187,8 @@ impl WrittenNames {
     /// [`Self::has_real_rename`], noted in `env` when so.
     fn note_real_rename(&self, env: InferEnv<'_, '_>) -> bool {
         let found = self.has_real_rename();
-        if found && let Some(noted) = env.real_rename {
-            noted.set(true);
+        if found && let Some(notes) = env.notes {
+            notes.real_rename.set(true);
         }
         found
     }
@@ -8216,6 +8299,11 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
                 if written.is_unclear(name.as_str()) {
                     key.data_type = RockyType::Unknown;
                     key.nullable = true;
+                }
+                if key.data_type == RockyType::Unknown
+                    && let Some(notes) = env.notes
+                {
+                    notes.untyped_keys.borrow_mut().insert(name.clone());
                 }
             }
         }

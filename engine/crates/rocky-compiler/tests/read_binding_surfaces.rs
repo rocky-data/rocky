@@ -2383,3 +2383,112 @@ fn a_star_option_on_a_repeated_name_is_unresolved_off_duckdb() {
         assert!(unresolved, "{sql}");
     }
 }
+
+/// The typed columns of model `reader` over model `up`, which outputs `N`
+/// (BIGINT) and `n` (VARCHAR), and the source tables `raw.a (n BIGINT)` and
+/// `raw.b (n VARCHAR)`.
+fn twin_and_key_types(sql: &str, target: OperandTarget) -> Vec<(String, RockyType)> {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "up",
+        "up",
+        "SELECT CAST(x AS BIGINT) AS N, CAST(x AS VARCHAR) AS n FROM raw.e",
+        "",
+    );
+    write_model(dir.path(), "reader", "reader", sql, "");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.e".to_string(), vec![column("x", RockyType::Int64)]),
+            ("raw.a".to_string(), vec![column("n", RockyType::Int64)]),
+            ("raw.b".to_string(), vec![column("n", RockyType::String)]),
+        ]),
+        target_dialects: TargetDialects::uniform(target),
+        ..Default::default()
+    })
+    .expect("compile");
+    result.type_check.typed_models["reader"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone()))
+        .collect()
+}
+
+/// DuckDB reads the first of `N` and `n` by either spelling, so no read of
+/// them takes the type of the one that is spelled alike (#3278). Checked on
+/// DuckDB 2.0.1.
+#[test]
+fn a_read_of_case_twins_takes_no_type_from_the_spelling() {
+    for sql in [
+        "SELECT up.n FROM up",
+        "SELECT n FROM up",
+        "SELECT n AS m FROM up",
+        "SELECT MAX(n) AS m FROM up",
+        "WITH w AS (SELECT n FROM up) SELECT n FROM w",
+        "SELECT * FROM up",
+    ] {
+        for (name, ty) in twin_and_key_types(sql, Some(OperandDialect::DuckDb).into()) {
+            assert_eq!(ty, RockyType::Unknown, "{sql}: {name}");
+        }
+    }
+    // A cast states its type whatever it reads.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT CAST(n AS VARCHAR) AS m FROM up",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("m".to_string(), RockyType::String)]
+    );
+}
+
+/// ClickHouse matches column names as spelled, so `n` is one column there.
+#[test]
+fn a_read_of_case_twins_keeps_its_type_on_clickhouse() {
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT up.n FROM up",
+            OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string()],
+            }
+        ),
+        [("n".to_string(), RockyType::String)]
+    );
+}
+
+/// A `USING` key whose sides differ in type has the type of the side the
+/// warehouse takes it from, which is the right one after a `RIGHT JOIN`. A
+/// `*` over such a join claims neither (#3278).
+#[test]
+fn a_star_over_a_using_key_of_two_types_claims_none() {
+    for sql in [
+        "SELECT * FROM raw.a AS a JOIN raw.b AS b USING (n)",
+        "SELECT * FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)",
+        "SELECT * FROM raw.a AS a NATURAL RIGHT JOIN raw.b AS b",
+        "WITH w AS (SELECT * FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)) SELECT * FROM w",
+    ] {
+        for dialect in [OperandDialect::DuckDb, OperandDialect::Snowflake] {
+            assert_eq!(
+                twin_and_key_types(sql, Some(dialect).into()),
+                [("n".to_string(), RockyType::Unknown)],
+                "{sql}"
+            );
+        }
+    }
+    // A qualified read names one side.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT a.n FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("n".to_string(), RockyType::Int64)]
+    );
+    // Sides that agree keep the type.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT * FROM raw.a AS a JOIN raw.a AS b USING (n)",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("n".to_string(), RockyType::Int64)]
+    );
+}
