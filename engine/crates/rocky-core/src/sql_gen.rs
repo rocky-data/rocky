@@ -3887,6 +3887,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
     fn sample_snapshot_ir() -> ModelIr {
         use std::sync::Arc;
         ModelIr {
+            skip_sql: None,
             name: Arc::from("dim_users_history"),
             sql: String::new(),
             typed_columns: vec![],

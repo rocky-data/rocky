@@ -693,6 +693,10 @@ pub struct ModelIr {
     /// recipe-hash input: text changes (even comments) hash to a different
     /// value.
     pub sql: String,
+    /// What [`Self::skip_hash`] reads instead of [`Self::sql`], set with
+    /// [`Self::set_skip_sql`]. Never serialized, so it is in no recipe hash.
+    #[serde(skip)]
+    pub skip_sql: Option<SkipSql>,
     /// Inferred output columns. May be empty when typecheck partial-failed
     /// or the model uses `SELECT *` against an upstream that hasn't been
     /// typechecked yet.
@@ -814,7 +818,26 @@ impl std::fmt::Display for ModelIrVariant {
     }
 }
 
+/// A second spelling of a model's SQL, for [`ModelIr::skip_hash`] only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipSql {
+    /// The [`ModelIr::sql`] it stands in for.
+    for_sql: String,
+    hashed: String,
+}
+
 impl ModelIr {
+    /// Make [`Self::skip_hash`] read `hashed` in place of the current SQL.
+    ///
+    /// For a rewrite that changes how the SQL is spelled and not what it
+    /// reads or returns. A later change to [`Self::sql`] drops the stand-in.
+    pub fn set_skip_sql(&mut self, hashed: String) {
+        self.skip_sql = Some(SkipSql {
+            for_sql: self.sql.clone(),
+            hashed,
+        });
+    }
+
     /// Construct a replication-shaped [`ModelIr`] directly.
     ///
     /// Variant inference (see [`Self::variant`]) returns
@@ -836,6 +859,7 @@ impl ModelIr {
         governance: GovernanceConfig,
     ) -> Self {
         Self {
+            skip_sql: None,
             name: Arc::from(target.table.as_str()),
             sql: String::new(),
             typed_columns: Vec::new(),
@@ -880,6 +904,7 @@ impl ModelIr {
         format_options: Option<LakehouseOptions>,
     ) -> Self {
         Self {
+            skip_sql: None,
             name: Arc::from(target.table.as_str()),
             sql,
             typed_columns: Vec::new(),
@@ -921,6 +946,7 @@ impl ModelIr {
         governance: GovernanceConfig,
     ) -> Self {
         Self {
+            skip_sql: None,
             name: Arc::from(target.table.as_str()),
             sql: String::new(),
             typed_columns: Vec::new(),
@@ -1030,7 +1056,11 @@ impl ModelIr {
         if self.typed_columns.is_empty() {
             return None;
         }
-        let normalized_sql = rocky_sql::normalize::normalize(&self.sql)?;
+        let sql = match &self.skip_sql {
+            Some(skip) if skip.for_sql == self.sql => &skip.hashed,
+            _ => &self.sql,
+        };
+        let normalized_sql = rocky_sql::normalize::normalize(sql)?;
         let projection = SkipHashProjection {
             normalizer_version: NORMALIZER_VERSION,
             normalized_sql,
@@ -1486,6 +1516,7 @@ mod tests {
 
     fn sample_replication_model() -> ModelIr {
         ModelIr {
+            skip_sql: None,
             name: Arc::from("orders"),
             sql: "SELECT * FROM source_catalog.src__acme.shopify.orders".into(),
             typed_columns: vec![TypedColumn {
@@ -1530,6 +1561,7 @@ mod tests {
 
     fn sample_transformation_model() -> ModelIr {
         ModelIr {
+            skip_sql: None,
             name: Arc::from("dim_customers"),
             sql: "SELECT customer_id, email FROM stg_customers".into(),
             typed_columns: vec![
@@ -1592,6 +1624,7 @@ mod tests {
 
     fn sample_snapshot_model() -> ModelIr {
         ModelIr {
+            skip_sql: None,
             name: Arc::from("dim_users_history"),
             sql: String::new(),
             typed_columns: vec![],

@@ -1930,6 +1930,7 @@ impl Model {
         });
 
         ModelIr {
+            skip_sql: None,
             name: std::sync::Arc::from(self.config.name.as_str()),
             sql: self.sql.clone(),
             typed_columns: Vec::new(),
@@ -2679,30 +2680,39 @@ pub fn apply_surrogate_keys(
     }
     // Validates every spec and scans the unquoted expression.
     let columns = surrogate_key_metadata_columns(specs, dialect, &model_ir.name)?;
+    let inner = model_ir.sql.trim().trim_end_matches(';').to_string();
+    let wrap = |ident: &dyn Fn(&str) -> String| {
+        let additions = specs
+            .iter()
+            .zip(&columns)
+            .map(|(spec, m)| {
+                let inputs: Vec<String> = spec.columns.iter().map(|c| ident(c)).collect();
+                let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+                format!(
+                    "CAST({} AS {}) AS {}",
+                    dialect.surrogate_key_expr(&inputs),
+                    m.data_type(),
+                    ident(m.name())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("SELECT *, {additions}\nFROM (\n{inner}\n) AS __rocky_keyed")
+    };
     // The SQL quotes the input and output names, so a reserved word such as
     // `order` stays usable. `MetadataColumn` refuses a backtick, so the quoted
     // text is rendered here, from the names validated above.
-    let additions = specs
-        .iter()
-        .zip(&columns)
-        .map(|(spec, m)| {
-            let inputs: Vec<String> = spec
-                .columns
-                .iter()
-                .map(|c| dialect.bare_column_identifier(c))
-                .collect();
-            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-            format!(
-                "CAST({} AS {}) AS {}",
-                dialect.surrogate_key_expr(&inputs),
-                m.data_type(),
-                dialect.bare_column_identifier(m.name())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let inner = model_ir.sql.trim().trim_end_matches(';');
-    model_ir.sql = format!("SELECT *, {additions}\nFROM (\n{inner}\n) AS __rocky_keyed");
+    let executed = wrap(&|name| dialect.bare_column_identifier(name));
+    // The skip key reads the bare names. Each quoted name resolves as the bare
+    // one does, a key recorded from bare SQL stays valid, and the grammar it is
+    // parsed with does not read `[name]`. A name it cannot read bare is
+    // double-quoted there instead.
+    let mut hashed = wrap(&|name| name.to_string());
+    if rocky_sql::normalize::normalize(&hashed).is_none() {
+        hashed = wrap(&|name| format!("\"{name}\""));
+    }
+    model_ir.sql = executed;
+    model_ir.set_skip_sql(hashed);
     Ok(())
 }
 
