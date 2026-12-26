@@ -80,12 +80,14 @@ fn update_one_import(
             } else if check {
                 BaselineState::WouldAdvance
             } else {
-                std::fs::copy(&snapshot_path, &baseline_path).with_context(|| {
-                    format!(
-                        "import '{name}': failed to advance baseline {}",
-                        baseline_path.display()
-                    )
-                })?;
+                std::fs::read(&snapshot_path)
+                    .and_then(|snap| rocky_core::staged_file::replace_file(&baseline_path, &snap))
+                    .with_context(|| {
+                        format!(
+                            "import '{name}': failed to advance baseline {}",
+                            baseline_path.display()
+                        )
+                    })?;
                 BaselineState::Advanced
             }
         }
