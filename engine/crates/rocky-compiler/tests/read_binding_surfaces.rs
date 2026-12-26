@@ -2253,6 +2253,42 @@ fn a_real_column_named_like_a_rename_takes_no_type_from_lineage() {
     }
 }
 
+/// Inference that fails before it reads the repeated name cannot rule the
+/// rename out, so a real `n_1` takes no type from lineage (#3277).
+#[test]
+fn a_failed_inference_leaves_a_real_column_named_like_a_rename_unknown() {
+    const BAD: &str = "bad AS (SELECT * EXCLUDE (n_1) \
+                       FROM (SELECT id AS n, id AS n FROM raw.events) AS q)";
+    const O: &str = "o AS (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other)";
+    for reader in [
+        format!("WITH {BAD}, {O} SELECT MAX(r.n_1) AS a FROM o AS r"),
+        format!("WITH {BAD}, {O} SELECT r.n_1 AS a FROM o AS r"),
+        format!(
+            "WITH {O} SELECT r.n_1 AS a FROM o AS r UNION BY NAME SELECT ts AS a FROM raw.other"
+        ),
+        format!("WITH {BAD} SELECT id AS n, id AS n, ts AS n_1 FROM raw.other"),
+        format!("SELECT MAX(r.n_1) AS a FROM (WITH {BAD}, {O} SELECT * FROM o) AS r"),
+        format!("SELECT MAX(r.n_1) AS a FROM (WITH {BAD}, {O} SELECT n_1 FROM o) AS r"),
+        format!("SELECT r.n_1 AS a FROM (WITH {BAD}, {O} SELECT n_1 FROM o) AS r"),
+        format!("SELECT r.n_1 AS a FROM (WITH {BAD}, {O} SELECT * FROM o) AS r"),
+        format!(
+            "WITH w AS (SELECT * FROM (WITH {BAD}, {O} SELECT * FROM o) AS q) SELECT MAX(r.n_1) AS a FROM w AS r"
+        ),
+    ] {
+        let result = compile_reader(UP_WITH_TWO_N, &reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        let column = columns
+            .iter()
+            .find(|c| c.name == "a" || c.name == "n_1")
+            .expect("output");
+        assert_eq!(
+            column.data_type,
+            RockyType::Unknown,
+            "{reader}: {columns:?}"
+        );
+    }
+}
+
 /// A bare name after a `NATURAL` or `USING` join can read a side Rocky cannot
 /// read, so it does not take the type of the other side (#3247).
 #[test]
