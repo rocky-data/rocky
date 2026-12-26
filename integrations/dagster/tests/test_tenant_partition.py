@@ -415,7 +415,8 @@ def test_run_filters_issues_one_rocky_run_per_id_filter():
     rocky = MagicMock()
     rocky.run.side_effect = lambda *, filter: _empty_run_result(filter)
     filters = ["id=widgets__connector_a", "id=widgets__connector_b"]
-    results, cooldown = _run_filters(_FakeCtx("widgets"), rocky, filters, streaming=False)
+    results, cooldown, error = _run_filters(_FakeCtx("widgets"), rocky, filters, streaming=False)
+    assert error is None
     assert [call.kwargs["filter"] for call in rocky.run.call_args_list] == filters
     assert rocky.run.call_count == 2
     assert cooldown is None

@@ -2877,28 +2877,41 @@ def _make_rocky_asset(
         }
 
         if execution_mode == "pipes":
-            yield from _run_filters_pipes(
-                context=context,
-                rocky=rocky,
-                filters=filters,
-                group=group,
-                selected_keys=selected_keys,
-                declared_check_pairs=declared_check_pairs,
-                check_specs=check_specs,
-                pre_yielded_checks=compliance_yielded | contract_yielded,
-                instance=context.instance,
-            )
+            finished_filters: list[str] = []
+            try:
+                yield from _run_filters_pipes(
+                    context=context,
+                    rocky=rocky,
+                    filters=filters,
+                    group=group,
+                    selected_keys=selected_keys,
+                    declared_check_pairs=declared_check_pairs,
+                    check_specs=check_specs,
+                    pre_yielded_checks=compliance_yielded | contract_yielded,
+                    instance=context.instance,
+                    finished_filters=finished_filters,
+                )
+            except Exception:
+                # A later filter failed after others finished: still report
+                # the results this component holds, then fail with that error.
+                if finished_filters:
+                    yield from governance_events
+                    yield from contract_results
+                raise
             # In pipes mode, the placeholder pass inside ``_emit_results``
             # doesn't run — but we still need to yield the collected
             # governance events so the surfaces are wired in both modes.
             yield from governance_events
             yield from contract_results
         else:
-            results, quota_breach_cooldown = _run_filters(context, rocky, filters)
+            results, quota_breach_cooldown, run_error = _run_filters(context, rocky, filters)
+            # Nothing finished, so there is nothing to report before failing.
+            if run_error is not None and not results:
+                raise run_error
 
-            if len(filters) > 1:
+            if len(results) > 1:
                 context.log.info(
-                    f"Total across {len(filters)} sources: "
+                    f"Total across {len(results)} sources: "
                     f"{sum(r.tables_copied for r in results)} tables in "
                     f"{sum(r.duration_ms for r in results)}ms"
                 )
@@ -2918,8 +2931,14 @@ def _make_rocky_asset(
                 satisfy_empty_outputs=satisfy_empty_outputs,
                 instance=context.instance,
                 log=context.log,
+                run_incomplete=run_error is not None or quota_breach_cooldown is not None,
             )
             yield from contract_results
+
+            # A later filter raised: the finished filters are reported above,
+            # so the step now fails with the original error.
+            if run_error is not None:
+                raise run_error
 
             # If a filter surfaced the Fivetran-storm signal, raise the
             # retriable failure AFTER yielding materializations from
@@ -2943,6 +2962,7 @@ def _run_filters_pipes(
     check_specs: Sequence[dg.AssetCheckSpec] = (),
     pre_yielded_checks: AbstractSet[tuple[dg.AssetKey, str]] = frozenset(),
     instance: dg.DagsterInstance | None = None,
+    finished_filters: list[str] | None = None,
 ) -> Iterator[object]:
     """Execute ``rocky run`` for each filter over the Dagster Pipes protocol.
 
@@ -3000,6 +3020,10 @@ def _run_filters_pipes(
     engine that predates #2160) gets a ``passed=False`` WARN result naming
     that gap. Fail-closed: it reports no verdict rather than failing the whole
     step, and never stamps a pass.
+
+    If a filter raises, the remaining filters are skipped. The held rows from
+    the filters that finished are still yielded, then the error is re-raised.
+    Each finished filter is appended to ``finished_filters``.
     """
     rocky_key_to_dagster_key = group.rocky_key_to_dagster_key
     group_check_pairs = {
@@ -3062,77 +3086,88 @@ def _run_filters_pipes(
             )
         return None
 
+    run_error: Exception | None = None
     for f in filters:
         context.log.info(f"Executing (pipes): rocky run --filter {f}")
-        invocation = rocky.run_pipes(
-            context,
-            filter=f,
-            asset_key_fn=asset_key_fn,
-            include_keys=selected_keys,
-            declared_checks=declared_checks or None,
-        )
-        for result in invocation.get_results():
-            # Drift is never a declared check spec (see DRIFT_CHECK_NAME) —
-            # convert it to the same AssetObservation shape the streaming
-            # path's `drift_observations` yields, before the generic
-            # undeclared-check path below, whose "declared specs are stale"
-            # warning is the wrong diagnosis for a check that was never
-            # meant to be declared (#2073).
-            if (
-                isinstance(result, dg.AssetCheckResult)
-                and result.asset_key is not None
-                and result.check_name == DRIFT_CHECK_NAME
-            ):
-                yield _drift_pipes_result_to_observation(result)
-                continue
-            # The engine's explicit "not evaluated" answer to a declared check
-            # (#2160). Held until every filter has run, so a real result for
-            # the same pair — from another native table folding onto this
-            # asset — wins instead of colliding with it.
-            cause = _pipes_not_evaluated_cause(result)
-            if (
-                cause is not None
-                and isinstance(result, dg.AssetCheckResult)
-                and result.asset_key is not None
-                and result.check_name is not None
-                and (result.asset_key, result.check_name) in declared_check_pairs
-            ):
-                pair = (result.asset_key, result.check_name)
-                held = not_evaluated.get(pair)
-                if held is None or _not_evaluated_rank(cause) > _not_evaluated_rank(held[0]):
-                    not_evaluated[pair] = (cause, result)
-                continue
-            # Only ``AssetCheckResult`` is constrained by the declared specs.
-            # Pipes reports a check as a TOP-LEVEL result (see
-            # ``PipesMessageHandler._handle_report_asset_check``), never nested
-            # inside a ``MaterializeResult``, so there is no second place to
-            # look. A result with no ``asset_key``/``check_name`` cannot be
-            # paired against the declared set — Dagster resolves those itself
-            # when unambiguous — so it passes through unchanged.
-            if (
-                isinstance(result, dg.AssetCheckResult)
-                and result.asset_key is not None
-                and result.check_name is not None
-                and (result.asset_key, result.check_name) not in declared_check_pairs
-            ):
-                observation = _undeclared_check_observation(
-                    asset_key=result.asset_key,
-                    check_name=result.check_name,
-                    passed=result.passed,
-                    metadata=result.metadata,
-                    selected_keys=selected_keys,
-                    log=context.log,
-                )
-                if observation is not None:
-                    yield observation
-                continue
-            if (
-                isinstance(result, dg.AssetCheckResult)
-                and result.asset_key is not None
-                and result.check_name is not None
-            ):
-                yielded.add((result.asset_key, result.check_name))
-            yield result
+        try:
+            invocation = rocky.run_pipes(
+                context,
+                filter=f,
+                asset_key_fn=asset_key_fn,
+                include_keys=selected_keys,
+                declared_checks=declared_checks or None,
+            )
+            for result in invocation.get_results():
+                # Drift is never a declared check spec (see DRIFT_CHECK_NAME) —
+                # convert it to the same AssetObservation shape the streaming
+                # path's `drift_observations` yields, before the generic
+                # undeclared-check path below, whose "declared specs are stale"
+                # warning is the wrong diagnosis for a check that was never
+                # meant to be declared (#2073).
+                if (
+                    isinstance(result, dg.AssetCheckResult)
+                    and result.asset_key is not None
+                    and result.check_name == DRIFT_CHECK_NAME
+                ):
+                    yield _drift_pipes_result_to_observation(result)
+                    continue
+                # The engine's explicit "not evaluated" answer to a declared check
+                # (#2160). Held until every filter has run, so a real result for
+                # the same pair — from another native table folding onto this
+                # asset — wins instead of colliding with it.
+                cause = _pipes_not_evaluated_cause(result)
+                if (
+                    cause is not None
+                    and isinstance(result, dg.AssetCheckResult)
+                    and result.asset_key is not None
+                    and result.check_name is not None
+                    and (result.asset_key, result.check_name) in declared_check_pairs
+                ):
+                    pair = (result.asset_key, result.check_name)
+                    held = not_evaluated.get(pair)
+                    if held is None or _not_evaluated_rank(cause) > _not_evaluated_rank(held[0]):
+                        not_evaluated[pair] = (cause, result)
+                    continue
+                # Only ``AssetCheckResult`` is constrained by the declared specs.
+                # Pipes reports a check as a TOP-LEVEL result (see
+                # ``PipesMessageHandler._handle_report_asset_check``), never nested
+                # inside a ``MaterializeResult``, so there is no second place to
+                # look. A result with no ``asset_key``/``check_name`` cannot be
+                # paired against the declared set — Dagster resolves those itself
+                # when unambiguous — so it passes through unchanged.
+                if (
+                    isinstance(result, dg.AssetCheckResult)
+                    and result.asset_key is not None
+                    and result.check_name is not None
+                    and (result.asset_key, result.check_name) not in declared_check_pairs
+                ):
+                    observation = _undeclared_check_observation(
+                        asset_key=result.asset_key,
+                        check_name=result.check_name,
+                        passed=result.passed,
+                        metadata=result.metadata,
+                        selected_keys=selected_keys,
+                        log=context.log,
+                    )
+                    if observation is not None:
+                        yield observation
+                    continue
+                if (
+                    isinstance(result, dg.AssetCheckResult)
+                    and result.asset_key is not None
+                    and result.check_name is not None
+                ):
+                    yielded.add((result.asset_key, result.check_name))
+                yield result
+        except Exception as exc:
+            context.log.warning(
+                f"rocky run failed for filter '{f}'; skipping remaining filters and "
+                f"reporting the finished ones before failing the step."
+            )
+            run_error = exc
+            break
+        if finished_filters is not None:
+            finished_filters.append(f)
 
     for pair, (cause, result) in not_evaluated.items():
         if pair in yielded or pair in pre_yielded_checks:
@@ -3149,6 +3184,11 @@ def _run_filters_pipes(
             yield _pruned_check_placeholder(pair[0], pair[1], instance)
         else:
             yield result
+
+    # Do not fill in the unanswered pairs for a broken-off run: the step fails,
+    # and "the engine sent nothing" would be the wrong reason.
+    if run_error is not None:
+        raise run_error
 
     for asset_key, check_name in owed_pairs:
         if (asset_key, check_name) in yielded:
@@ -3432,7 +3472,7 @@ def _run_filters(
     filters: list[str],
     *,
     streaming: bool = True,
-) -> tuple[list[RunResult], int | None]:
+) -> tuple[list[RunResult], int | None, Exception | None]:
     """Execute ``rocky run`` for each filter and emit per-run log lines.
 
     By default uses :meth:`RockyResource.run_streaming` so the engine's
@@ -3442,7 +3482,10 @@ def _run_filters(
     fall back to the buffered :meth:`run` path (mostly useful for
     tests that don't want to mock ``subprocess.Popen``).
 
-    Returns ``(results, cooldown_seconds)``. ``cooldown_seconds`` is
+    Returns ``(results, cooldown_seconds, error)``. ``error`` is the exception
+    a filter raised, or ``None``. The loop stops there, and ``results`` holds
+    the filters that finished, so the caller can report them before re-raising.
+    ``cooldown_seconds`` is
     non-``None`` when at least one filter surfaced a ``quota-exceeded``
     ``TableError`` — the post-FR Fivetran shared-breaker storm signal.
     On the breach the loop stops after the offending filter, succeeded
@@ -3453,7 +3496,14 @@ def _run_filters(
     cooldown_seconds: int | None = None
     for f in filters:
         context.log.info(f"Executing: rocky run --filter {f}")
-        result = rocky.run_streaming(context, filter=f) if streaming else rocky.run(filter=f)
+        try:
+            result = rocky.run_streaming(context, filter=f) if streaming else rocky.run(filter=f)
+        except Exception as exc:
+            context.log.warning(
+                f"rocky run failed for filter '{f}'; skipping remaining filters and "
+                f"reporting the {len(results)} finished before failing the step."
+            )
+            return results, cooldown_seconds, exc
         context.log.info(
             f"Rocky completed: {result.tables_copied} copied, "
             f"{result.tables_failed} failed in {result.duration_ms}ms"
@@ -3469,7 +3519,7 @@ def _run_filters(
                 f"and surfacing a retriable failure with retry_after_seconds={cooldown_seconds}."
             )
             break
-    return results, cooldown_seconds
+    return results, cooldown_seconds, None
 
 
 def _quota_breach_cooldown(result: RunResult) -> int | None:
@@ -3674,6 +3724,7 @@ def _emit_results(
     satisfy_empty_outputs: bool = False,
     instance: dg.DagsterInstance | None = None,
     log: logging.Logger | dg.DagsterLogManager | None = None,
+    run_incomplete: bool = False,
 ) -> Iterator[dg.MaterializeResult | dg.AssetCheckResult | dg.AssetObservation]:
     """Yield Dagster events for every materialization, check, drift event and anomaly.
 
@@ -3724,6 +3775,12 @@ def _emit_results(
     keys are excluded so a failed copy keeps its downstream skipped — a
     failure must stay visible, not be masked by a fake-green zero. See
     :attr:`RockyComponent.satisfy_empty_outputs`.
+
+    ``run_incomplete`` means a filter raised, or a quota breach stopped the
+    run, so ``results`` does not cover every selected key. The caller fails the
+    step after this returns. An absent key may then be a table no run reached,
+    so only keys the engine reported as pruned get a zero-row result, and the
+    check-gate backstop stays quiet so it does not replace the caller's error.
     """
 
     def remap(raw_key: list[str]) -> dg.AssetKey:
@@ -3993,7 +4050,13 @@ def _emit_results(
         if et.reason == "unchanged_since_last_copy"
     } & selected_keys
 
-    if satisfy_empty_outputs:
+    if satisfy_empty_outputs and run_incomplete:
+        errored_keys = {remap(err.asset_key) for r in results for err in r.errors}
+        yield from _empty_output_results(
+            pruned_keys - materialized_keys - errored_keys - set(contained_by_key),
+            pruned_keys,
+        )
+    elif satisfy_empty_outputs:
         unattributable = any(r.tables_failed > len(r.errors) for r in results)
         if unattributable:
             _log.warning(
@@ -4054,7 +4117,7 @@ def _emit_results(
     # declared, or a resume that inherited a standing gate with clean
     # check_results of its own (#1720).
     gated = [r for r in results if r.check_gate_failed]
-    if gated and not failing_checks_yielded:
+    if gated and not failing_checks_yielded and not run_incomplete:
         detail = (
             "\n\nFailing checks this step could not report as asset checks:\n  "
             + "\n  ".join(unreported_failures)
