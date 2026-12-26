@@ -241,7 +241,7 @@ fn lint_paths_displayed(
                 if was_parsable && !still_parsable {
                     eprintln!("skipped fix: {display} would stop parsing");
                 } else {
-                    std::fs::write(file, &fixed_sql)
+                    rocky_core::staged_file::replace_file(file, fixed_sql.as_bytes())
                         .with_context(|| format!("writing {display}"))?;
                     fixed += n;
                     files_fixed.push(display.clone());
@@ -368,6 +368,31 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// A rewrite that cannot complete leaves the file whole (#3282). A
+    /// read-only directory stands in for the full disk: an in-place write
+    /// would succeed there, a staged one cannot.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_fix_leaves_the_file_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.sql");
+        std::fs::write(&file, "SELECT 1 AS id  \n").unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        // Root writes into a read-only directory anyway.
+        let root = std::fs::File::create(dir.path().join("probe")).is_ok();
+        let result = lint_paths(std::slice::from_ref(&file), true, &defaults());
+        mode(0o755).unwrap();
+        if !root {
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "SELECT 1 AS id  \n"
+            );
+        }
     }
 
     #[test]
