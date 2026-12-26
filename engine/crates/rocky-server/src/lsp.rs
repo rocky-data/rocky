@@ -31,6 +31,7 @@ use tracing::info;
 
 use rocky_compiler::compile::{CompileResult, CompilerConfig};
 use rocky_compiler::typecheck::RefLocation;
+use rocky_core::physical_edges::same_identifier;
 use rocky_lang::incremental::{RockyDatabase, SourceFile, read_source};
 
 use crate::schema_cache_throttle::SchemaCacheThrottle;
@@ -2732,8 +2733,13 @@ impl LanguageServer for RockyLsp {
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
         // A column can share the model's name, so a model rename edits only the
-        // references to the model.
-        let is_model = result.project.models.iter().any(|m| m.config.name == word);
+        // references to the model. The compiler can bind a reference that is
+        // written in another letter case, so this ignores case as it does.
+        let is_model = result
+            .project
+            .models
+            .iter()
+            .any(|m| same_identifier(&m.config.name, &word, false));
         let refs: Vec<&RefLocation> = if is_model {
             ref_map
                 .model_refs
@@ -8970,6 +8976,42 @@ mod tests {
             let uri = Url::from_file_path(tmp.path().join("other.sql")).unwrap();
             let (edit, _) = rename_at(service.inner(), uri, sql).await;
             let error = edit.expect_err(sql);
+            assert!(error.message.contains("the cursor is not on"), "{error:?}");
+        }
+    }
+
+    /// `ORDERS_V1` reads the model `orders_v1`, so it is not renamed as a
+    /// column: that would edit `col.sql` and not the reference.
+    #[tokio::test]
+    async fn rename_is_refused_on_a_model_name_in_another_letter_case() {
+        let reader = "SELECT id FROM ORDERS_V1\n";
+        let column = "SELECT ORDERS_V1 FROM raw.t\n";
+        let mut files = VERSIONED_PROJECT.to_vec();
+        files.push(("cur.sql", reader));
+        files.push(("cur.toml", ""));
+        files.push(("col.sql", column));
+        files.push(("col.toml", ""));
+        let (tmp, service) = serve_project(&files).await;
+        let server = service.inner();
+        for (file, text) in [("cur.sql", reader), ("col.sql", column)] {
+            let uri = Url::from_file_path(tmp.path().join(file)).unwrap();
+            let at = text.find("ORDERS_V1").unwrap() as u32;
+            server
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), text.to_string());
+            let edit = server
+                .rename(RenameParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(0, at),
+                    },
+                    new_name: "sales".to_string(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            let error = edit.expect_err(file);
             assert!(error.message.contains("the cursor is not on"), "{error:?}");
         }
     }
