@@ -156,7 +156,7 @@ fn append_loads_only_rows_past_the_target_watermark() {
     // The note names the comparison the SQL applied, and the watermark it
     // started from.
     assert!(
-        notes.contains("rows with updated_at > MAX(updated_at)"),
+        notes.contains(r#"rows with \"updated_at\" > MAX(\"updated_at\")"#),
         "{notes}"
     );
     assert!(notes.contains("was 2026-01-03"), "{notes}");
@@ -249,7 +249,7 @@ fn lookback_with_unique_key_catches_late_rows() {
     // a bare `updated_at > <prior MAX>`.
     let notes = materialization(&second)["notes"].to_string();
     assert!(
-        notes.contains("rows with updated_at > MAX(updated_at) - INTERVAL"),
+        notes.contains(r#"rows with \"updated_at\" > MAX(\"updated_at\") - INTERVAL"#),
         "{notes}"
     );
     assert!(

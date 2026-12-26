@@ -290,7 +290,7 @@ pub fn generate_batch_freshness_sql(
 
         let _ = write!(
             sql,
-            "SELECT '{catalog}' AS c, '{schema}' AS s, '{table}' AS t, COUNT(*) AS n, CAST(MAX({ts}) AS STRING) AS max_ts FROM {catalog}.{schema}.{table}",
+            "SELECT '{catalog}' AS c, '{schema}' AS s, '{table}' AS t, COUNT(*) AS n, CAST(MAX(`{ts}`) AS STRING) AS max_ts FROM {catalog}.{schema}.{table}",
             catalog = table.catalog,
             schema = table.schema,
             table = table.table,
@@ -537,7 +537,7 @@ mod tests {
             table: "tbl".into(),
         }];
         let sql = generate_batch_freshness_sql(&tables, "_fivetran_synced").unwrap();
-        assert!(sql.contains("MAX(_fivetran_synced)"));
+        assert!(sql.contains("MAX(`_fivetran_synced`)"));
         assert!(sql.contains("CAST("));
         assert!(sql.contains("FROM cat.sch.tbl"));
         // The count sits between the three name columns and the maximum,
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT 'cat' AS c, 'sch' AS s, 'tbl' AS t, COUNT(*) AS n, \
-             CAST(MAX(_fivetran_synced) AS STRING) AS max_ts FROM cat.sch.tbl"
+             CAST(MAX(`_fivetran_synced`) AS STRING) AS max_ts FROM cat.sch.tbl"
         );
     }
 
