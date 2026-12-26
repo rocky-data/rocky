@@ -18019,11 +18019,12 @@ enum ColumnSkipOutcome {
 /// The newest recorded execution of `model_name`, paired with its owning
 /// run id.
 ///
-/// Same source data and ordering as [`StateStore::get_model_history`] —
+/// Same source data and ordering as
+/// [`StateStore::get_rocky_model_history_matching`] —
 /// re-derived here so the run id survives, because the column-skip liveness
 /// gate needs `(run_id, model)` to resolve the prior build's artifact rows.
 ///
-/// "Same as `get_model_history`" is load-bearing and was briefly false. Both
+/// "Same as the history read" is load-bearing and was briefly false. Both
 /// used to read a fixed 100-run window and filter it afterwards; when that
 /// method started filtering *inside* the scan (#1332), this did not, so a
 /// model last executed 101 runs ago became visible to history and metrics
@@ -18045,14 +18046,14 @@ fn latest_execution_with_run_id(
                 && run
                     .models_executed
                     .iter()
-                    .any(|m| m.model_name == model_name)
+                    .any(|m| m.rocky_model_name() == model_name)
         })
         .ok()?;
     runs.into_iter().find_map(|run| {
         let exec = run
             .models_executed
             .into_iter()
-            .find(|m| m.model_name == model_name)?;
+            .find(|m| m.rocky_model_name() == model_name)?;
         Some((run.run_id, exec))
     })
 }
@@ -53712,6 +53713,40 @@ auto_create_schemas = true
             ),
             "--force-rebuild must force a build even when every skip clause holds"
         );
+    }
+
+    /// #3290: the column-skip baseline is found by model name when the record
+    /// holds another table name.
+    #[test]
+    fn column_skip_baseline_is_found_by_model_name_not_table_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state")).unwrap();
+        let record: rocky_core::state::RunRecord = serde_json::from_value(serde_json::json!({
+            "run_id": "run-prior",
+            "started_at": "2026-12-01T00:00:00Z",
+            "finished_at": "2026-12-01T00:00:00Z",
+            "status": "Success",
+            "trigger": "Manual",
+            "config_hash": "cfg",
+            "run_scope": "Production",
+            "models_executed": [{
+                "model_name": "fct_v2",
+                "started_at": "2026-12-01T00:00:00Z",
+                "finished_at": "2026-12-01T00:00:00Z",
+                "duration_ms": 1,
+                "rows_affected": null,
+                "status": "success",
+                "sql_hash": "h",
+                "output_target": {
+                    "model": "fct", "catalog": "cat", "schema": "sch", "table": "fct_v2"
+                },
+            }],
+        }))
+        .unwrap();
+        store.record_run(&record).unwrap();
+
+        assert!(latest_execution_with_run_id(&store, "fct").is_some());
+        assert!(latest_execution_with_run_id(&store, "fct_v2").is_none());
     }
 
     /// #1332 wiring: the column-skip gate must find a prior build however far

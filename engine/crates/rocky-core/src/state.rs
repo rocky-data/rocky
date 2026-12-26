@@ -6098,6 +6098,31 @@ impl StateStore {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<ModelExecution>, StateError> {
+        self.model_history_where(limit, keep, |m| m.model_name == model_name)
+    }
+
+    /// [`Self::get_model_history_matching`], matched on the Rocky model that
+    /// built each execution ([`ModelExecution::rocky_model_name`]) instead of
+    /// the recorded `model_name`, which holds the table name.
+    ///
+    /// Callers that know a model, not a table, need this one: with
+    /// `[target] table` set the two differ, and two models can write tables of
+    /// the same name in different schemas (#3290).
+    pub fn get_rocky_model_history_matching(
+        &self,
+        model_name: &str,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Result<Vec<ModelExecution>, StateError> {
+        self.model_history_where(limit, keep, |m| m.rocky_model_name() == model_name)
+    }
+
+    fn model_history_where(
+        &self,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+        matches: impl Fn(&ModelExecution) -> bool,
+    ) -> Result<Vec<ModelExecution>, StateError> {
         let per_run = self.scan_runs_newest_first(limit, usize::MAX, |run| {
             if !keep(&run) {
                 return None;
@@ -6105,7 +6130,7 @@ impl StateStore {
             let execs: Vec<ModelExecution> = run
                 .models_executed
                 .into_iter()
-                .filter(|m| m.model_name == model_name)
+                .filter(|m| matches(m))
                 .collect();
             (!execs.is_empty()).then_some((execs.len(), execs))
         })?;
@@ -14468,6 +14493,41 @@ mod tests {
 
     /// #2201: the scoped model history skips executions from runs the
     /// predicate rejects, inside the scan rather than after the cap.
+    /// #3290: two models can write tables of the same name in different
+    /// schemas, and `model_name` holds the table name. The model lookup must
+    /// not hand either one the other's execution.
+    #[test]
+    fn rocky_model_history_never_crosses_models_that_share_a_table_name() {
+        let (store, _dir) = temp_store();
+        let exec = |table: &str, model: &str, schema: &str| ModelExecution {
+            sql_hash: model.to_string(),
+            output_target: Some(RecordedTarget {
+                model: model.to_string(),
+                catalog: String::new(),
+                schema: schema.to_string(),
+                table: table.to_string(),
+            }),
+            ..model_execution(table)
+        };
+        store
+            .record_run(&minimal_run_record(
+                "r1",
+                vec![
+                    exec("events", "events", "a"),
+                    exec("events", "clicks", "b"),
+                ],
+            ))
+            .unwrap();
+
+        for model in ["events", "clicks"] {
+            let history = store
+                .get_rocky_model_history_matching(model, 10, |_| true)
+                .unwrap();
+            let hashes: Vec<&str> = history.iter().map(|e| e.sql_hash.as_str()).collect();
+            assert_eq!(hashes, [model]);
+        }
+    }
+
     #[test]
     fn model_history_matching_filters_runs_before_the_cap() {
         let (store, _dir) = temp_store();
