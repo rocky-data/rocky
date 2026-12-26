@@ -33,7 +33,7 @@ use crate::types::{
 use crate::with_names::ColumnNames;
 use rocky_core::column_map::{CiKey, CiStr};
 use rocky_ir::dag::{self, DagNode};
-use rocky_sql::with_names::{NameRules, WithNames, WithRead};
+use rocky_sql::with_names::{NameRules, WithNames, WithRead, same_name};
 
 /// A reference location: which file and where in the source.
 #[derive(Debug, Clone)]
@@ -332,6 +332,11 @@ pub(crate) struct TypeScope {
     twins: HashMap<String, bool>,
     /// [`Self::twins`], per table.
     qualified_twins: HashMap<CiKey<'static>, HashMap<String, bool>>,
+    /// The relations whose names differ at most in case (`t1 AS "O" JOIN
+    /// t2 AS o`): how each binds, and the key of its own entry in the maps
+    /// above. The entry under the shared name merges them all, and is read
+    /// only when the warehouse's rules do not single one out (#3196).
+    shared: Vec<(ast::Ident, String)>,
     /// The warehouses the SQL runs on. A `CAST` target whose width differs
     /// between warehouses is typed from them (#2333).
     target: OperandTarget,
@@ -355,6 +360,7 @@ impl TypeScope {
             qualified_inexact: HashMap::new(),
             twins: HashMap::new(),
             qualified_twins: HashMap::new(),
+            shared: Vec::new(),
             target,
             plain_group_by: false,
         }
@@ -366,12 +372,24 @@ impl TypeScope {
         !self.inexact.contains(CiStr::new(name))
     }
 
+    /// The key of the relation `table` names in the per-table maps.
+    fn table_key<'a>(&'a self, table: &'a ast::Ident) -> &'a str {
+        if !self.shared.is_empty() {
+            let rules = self.target.parse_dialect().with_names;
+            let bindings = self.shared.iter().map(|(binding, _)| Some(binding));
+            if let Some(index) = one_named(rules, bindings, table) {
+                return &self.shared[index].1;
+            }
+        }
+        &table.value
+    }
+
     /// Whether the qualified column `table.col` has a type read from the
     /// SQL, not a guess.
-    fn is_exact_qualified(&self, table: &str, col: &str) -> bool {
+    fn is_exact_qualified(&self, table: &ast::Ident, col: &str) -> bool {
         !self
             .qualified_inexact
-            .get(CiStr::new(table))
+            .get(CiStr::new(self.table_key(table)))
             .is_some_and(|cols| cols.contains(CiStr::new(col)))
     }
 
@@ -383,7 +401,7 @@ impl TypeScope {
             Expr::Identifier(ident) => !self.columns.contains_key(CiStr::new(&ident.value)),
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => !self
                 .qualified
-                .get(CiStr::new(&parts[parts.len() - 2].value))
+                .get(CiStr::new(self.table_key(&parts[parts.len() - 2])))
                 .is_some_and(|cols| cols.contains_key(CiStr::new(&parts[parts.len() - 1].value))),
             Expr::Nested(inner) => self.is_unresolved_column(inner),
             _ => false,
@@ -400,7 +418,8 @@ impl TypeScope {
             .unwrap_or((RockyType::Unknown, true))
     }
 
-    fn lookup_qualified(&self, table: &str, col: &str) -> (RockyType, bool) {
+    fn lookup_qualified(&self, table: &ast::Ident, col: &str) -> (RockyType, bool) {
+        let table = self.table_key(table);
         let twins = self.qualified_twins.get(CiStr::new(table));
         if let Some(&nullable) = twins.and_then(|t| t.get(col)) {
             return (RockyType::Unknown, nullable);
@@ -5185,7 +5204,7 @@ pub(crate) fn infer_expr_type(expr: &Expr, scope: &TypeScope) -> (RockyType, boo
 
         // Qualified column: table.column
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            let table = &parts[parts.len() - 2].value;
+            let table = &parts[parts.len() - 2];
             let col = &parts[parts.len() - 1].value;
             scope.lookup_qualified(table, col)
         }
@@ -6691,7 +6710,7 @@ fn has_exact_type(expr: &Expr, scope: &TypeScope) -> bool {
         // expression that built it is (#2320).
         Expr::Identifier(ident) => scope.is_exact(&ident.value),
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            scope.is_exact_qualified(&parts[parts.len() - 2].value, &parts[parts.len() - 1].value)
+            scope.is_exact_qualified(&parts[parts.len() - 2], &parts[parts.len() - 1].value)
         }
         Expr::CompoundIdentifier(_) | Expr::Cast { .. } => true,
         Expr::Nested(inner) => has_exact_type(inner, scope),
@@ -7575,8 +7594,17 @@ fn infer_select_types_in_scope(
                 let Some(name) = name.0.last().and_then(ast::ObjectNamePart::as_ident) else {
                     continue;
                 };
-                for relation in &from_scope.relations {
-                    if relation.qualifier.eq_ignore_ascii_case(&name.value) {
+                // The one relation the warehouse's rules name, when several
+                // answer ignoring case (#3196). Else every one that answers.
+                let rules = env.target.parse_dialect().with_names;
+                let bindings = from_scope.relations.iter().map(|r| r.binding.as_ref());
+                let only = one_named(rules, bindings, name);
+                for (index, relation) in from_scope.relations.iter().enumerate() {
+                    let named = match only {
+                        Some(only) => only == index,
+                        None => relation.qualifier.eq_ignore_ascii_case(&name.value),
+                    };
+                    if named {
                         if relation.unknown_columns {
                             return Err(STAR_OVER_UNKNOWN_COLUMNS.to_string());
                         }
@@ -7640,7 +7668,7 @@ enum SubtotalKeys {
 
 /// A rolled-up key that is a column: `name`, or `qualifier.name`.
 struct ColumnKey {
-    qualifier: Option<String>,
+    qualifier: Option<ast::Ident>,
     name: String,
 }
 
@@ -7687,7 +7715,7 @@ impl SubtotalKeys {
                     name: ident.value.clone(),
                 },
                 Expr::CompoundIdentifier(idents) if idents.len() >= 2 => ColumnKey {
-                    qualifier: Some(idents[idents.len() - 2].value.clone()),
+                    qualifier: Some(idents[idents.len() - 2].clone()),
                     name: idents[idents.len() - 1].value.clone(),
                 },
                 _ => return Some(Self::Any),
@@ -7738,8 +7766,8 @@ impl SubtotalKeys {
             }
             let own_table = key
                 .qualifier
-                .as_deref()
-                .and_then(|q| rolled.qualified.get_mut(CiStr::new(q)));
+                .as_ref()
+                .and_then(|q| rolled.qualified.get_mut(CiStr::new(scope.table_key(q))));
             match own_table {
                 Some(table) => {
                     if let Some(value) = table.get_mut(CiStr::new(&key.name)) {
@@ -7852,13 +7880,39 @@ pub(crate) fn select_type_scope(
     let mut type_scope = TypeScope::with_target(env.target.clone());
     type_scope.plain_group_by = has_plain_group_by(select);
     type_scope.inexact.clone_from(&from_scope.inexact);
-    for relation in &from_scope.relations {
+    // Each relation is entered under its qualifier. One that shares a name
+    // is also entered alone, under a key no SQL name can spell (#3196).
+    let bound: Vec<Option<String>> = from_scope
+        .relations
+        .iter()
+        .map(|r| r.binding.as_ref().map(|b| b.value.to_ascii_lowercase()))
+        .collect();
+    let keys: Vec<Vec<String>> = from_scope
+        .relations
+        .iter()
+        .zip(&bound)
+        .enumerate()
+        .map(|(index, (relation, name))| {
+            let mut keys = vec![relation.qualifier.clone()];
+            if let Some(binding) = &relation.binding
+                && bound.iter().filter(|other| *other == name).count() > 1
+            {
+                let own = format!("\0{index}");
+                type_scope.shared.push((binding.clone(), own.clone()));
+                keys.push(own);
+            }
+            keys
+        })
+        .collect();
+    for (relation, keys) in from_scope.relations.iter().zip(&keys) {
         if !relation.inexact.is_empty() {
-            type_scope
-                .qualified_inexact
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .extend(relation.inexact.iter().cloned());
+            for key in keys {
+                type_scope
+                    .qualified_inexact
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .extend(relation.inexact.iter().cloned());
+            }
         }
     }
     for col in &from_scope.columns {
@@ -7873,7 +7927,7 @@ pub(crate) fn select_type_scope(
             *ty = (RockyType::Unknown, true);
         }
     }
-    for relation in &from_scope.relations {
+    for (relation, keys) in from_scope.relations.iter().zip(&keys) {
         // A name one relation exposes twice (`up AS k(ts)` over `id, ts`) is
         // ambiguous too: the warehouse does not read the later column by it
         // (#3229). Nor is `ts_1` clear there: DuckDB may give that name to
@@ -7884,24 +7938,54 @@ pub(crate) fn select_type_scope(
             } else {
                 (col.data_type.clone(), col.nullable)
             };
-            type_scope
-                .qualified
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .insert(CiKey::owned(col.name.clone()), ty);
+            for key in keys {
+                type_scope
+                    .qualified
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .insert(CiKey::owned(col.name.clone()), ty.clone());
+            }
         }
     }
     if ColumnNames::of(env.target.parse_dialect().with_names) == ColumnNames::AsSpelled {
         type_scope.twins = twin_nullability(&from_scope.columns);
-        for relation in &from_scope.relations {
-            type_scope
-                .qualified_twins
-                .entry(CiKey::owned(relation.qualifier.clone()))
-                .or_default()
-                .extend(twin_nullability(&relation.columns));
+        for (relation, keys) in from_scope.relations.iter().zip(&keys) {
+            for key in keys {
+                type_scope
+                    .qualified_twins
+                    .entry(CiKey::owned(key.clone()))
+                    .or_default()
+                    .extend(twin_nullability(&relation.columns));
+            }
         }
     }
     (from_scope, type_scope)
+}
+
+/// The one binding `reference` names by `rules`, among several that answer to
+/// it ignoring case: in `t1 AS "O" JOIN t2 AS o`, PostgreSQL reads `o` as the
+/// second. `None` when fewer than two answer or the rules do not single one
+/// out. Lineage picks the same way (`rocky_sql::lineage`).
+fn one_named<'a>(
+    rules: NameRules,
+    bindings: impl Iterator<Item = Option<&'a ast::Ident>>,
+    reference: &ast::Ident,
+) -> Option<usize> {
+    let answering: Vec<(usize, &ast::Ident)> = bindings
+        .enumerate()
+        .filter_map(|(index, binding)| Some((index, binding?)))
+        .filter(|(_, b)| b.value.eq_ignore_ascii_case(&reference.value))
+        .collect();
+    if answering.len() < 2 {
+        return None;
+    }
+    let mut exact = answering
+        .into_iter()
+        .filter(|(_, b)| same_name(rules, b, reference) == Some(true));
+    match (exact.next(), exact.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
 }
 
 /// The nullable bit of each column that another one differs from only by case,
@@ -7932,6 +8016,9 @@ fn twin_nullability(columns: &[TypedColumn]) -> HashMap<String, bool> {
 
 pub(crate) struct RelationColumns {
     qualifier: String,
+    /// The name a column qualifies this relation by, quoted or not: its
+    /// alias, else the last part of its table name.
+    binding: Option<ast::Ident>,
     columns: Vec<TypedColumn>,
     /// Names in `columns` whose type is a guess (see [`RelationRef`]).
     inexact: HashSet<CiKey<'static>>,
@@ -8347,6 +8434,15 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     let mut written = WrittenNames::default();
     // The columns of a table before `rename_repeated_columns`.
     let mut table_columns = None;
+    let binding = match (table_factor_alias(factor), factor) {
+        (Some(alias), _) => Some(alias.name.clone()),
+        (None, TableFactor::Table { name, .. }) => name
+            .0
+            .last()
+            .and_then(ast::ObjectNamePart::as_ident)
+            .cloned(),
+        _ => None,
+    };
     let (qualifier, mut columns, inexact, alias) = match factor {
         TableFactor::Table { name, alias, .. } => {
             let name = name.to_string();
@@ -8433,6 +8529,7 @@ fn infer_relation_columns(factor: &TableFactor, env: InferEnv<'_, '_>) -> JoinSc
     JoinScope {
         relations: vec![RelationColumns {
             qualifier,
+            binding,
             columns: columns.clone(),
             inexact: inexact.clone(),
             written: written.clone(),
