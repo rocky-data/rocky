@@ -2702,6 +2702,18 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     Some((frontmatter.trim(), sql.trim()))
 }
 
+/// The byte offset in `content` where the SQL after the `---toml` frontmatter
+/// starts: right after the closing `---`. `content[offset..]` keeps the blank
+/// space around the body, unlike [`split_frontmatter`]. `None` when `content`
+/// has no complete frontmatter.
+#[must_use]
+pub fn frontmatter_end(content: &str) -> Option<usize> {
+    let after_start = content.trim_start().strip_prefix("---toml")?;
+    let (_, rest) = after_start.split_once("\n---")?;
+    // `rest` runs to the end of `content`.
+    Some(content.len() - rest.len())
+}
+
 /// `content` with its SQL body replaced by `sql`. The `---toml` frontmatter
 /// and the blank space around the body are kept byte for byte. `None` when
 /// `content` has no frontmatter.
