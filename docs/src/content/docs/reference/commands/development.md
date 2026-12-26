@@ -50,7 +50,10 @@ rocky playground
     rocky test                              # run models on an in-memory DuckDB
     rocky run                               # materialize the model DAG
     rocky preview rows --model customer_orders  # peek at materialized rows
+    rocky serve --ui --open                 # open the project in your browser
 ```
+
+A binary built from source without the browser UI leaves out the last line.
 
 Pass a path, for example `rocky playground my-experiment`, to name the directory.
 
