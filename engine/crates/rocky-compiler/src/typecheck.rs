@@ -998,16 +998,19 @@ fn compute_model_typecheck(
     // named `n`, DuckDB may give that name to the later `n` (#3247). Only
     // inference sees that, so it runs for a model that has such a name.
     let notes = InferNotes::default();
+    let has_rename_name = model_by_name
+        .get(model_name)
+        .is_some_and(|m| mentions_rename_suffix(&m.sql))
+        || typed_cols
+            .iter()
+            .any(|col| mentions_rename_suffix(&col.name));
     let mut inference = model_by_name
         .get(model_name)
         .filter(|model| {
             needs_inference
                 // Only inference sees a `USING` key with no one type (#3278).
                 || sql_mentions_merging_join(&model.sql)
-                || mentions_rename_suffix(&model.sql)
-                || typed_cols
-                    .iter()
-                    .any(|col| mentions_rename_suffix(&col.name))
+                || has_rename_name
         })
         .map(|model| {
             infer_select_types_noting(
@@ -1030,7 +1033,10 @@ fn compute_model_typecheck(
             }
         }
     }
-    let real_rename = notes.real_rename.get() || output_names.has_real_rename();
+    // Inference stops at its first failure, so it may not have read the
+    // repeated name. A failed one cannot rule a rename out (#3277).
+    let unread_rename = has_rename_name && matches!(inference, Some(None));
+    let real_rename = unread_rename || notes.real_rename.get() || output_names.has_real_rename();
     let untyped_keys = notes.untyped_keys.into_inner();
     let inference = inference.filter(|answer| {
         real_rename
