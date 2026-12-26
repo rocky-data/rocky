@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 from pydantic import AwareDatetime, BaseModel, conint
 
 
@@ -87,20 +89,56 @@ class RollingStats(BaseModel):
     """
 
 
+class StoredBytesBasis3(StrEnum):
+    """
+    Exact: the summed size of the table's live Parquet data files, as Rocky wrote them. Excludes table-format metadata (the Delta log, Iceberg manifests).
+    """
+
+    data_files = "data_files"
+
+
+class StoredBytesBasis4(StrEnum):
+    """
+    Estimate: the number of storage blocks the table's column segments occupy, times the block size (DuckDB). It is file space allocated to the table, not payload bytes. It overstates a small table (a partly filled block counts in full), counts a block shared with another table once for each table, and leaves out table metadata blocks.
+    """
+
+    allocated_blocks = "allocated_blocks"
+
+
 class ModelExecutionRecord(BaseModel):
     """
     One model execution from the state store, mirroring `rocky_core::state::ModelExecution`.
     """
 
     duration_ms: conint(ge=0)
+    finished_at: AwareDatetime | None = None
+    """
+    When the execution finished. Always set by this version; optional for the same reason as `run_id`.
+    """
     recipe_identity: RecipeIdentityView | None = None
     """
     The recipe-identity triple recorded for this execution, when present. See [`RecipeIdentityView`].
     """
     rows_affected: conint(ge=0) | None = None
+    run_id: str | None = None
+    """
+    The run that recorded this execution. Always set by this version; optional so a client can still read the output of an older binary.
+    """
     sql_hash: str
     started_at: AwareDatetime
     status: str
+    stored_bytes: conint(ge=0) | None = None
+    """
+    The bytes the table stored right after this execution wrote it. Read `stored_bytes_basis` to tell an exact figure from an estimate. Absent when unknown, never `0` in its place.
+    """
+    stored_bytes_basis: StoredBytesBasis3 | StoredBytesBasis4 | None = None
+    """
+    How `stored_bytes` was measured: `data_files` (exact) or `allocated_blocks` (an estimate that overstates a small table). Present exactly when `stored_bytes` is.
+    """
+    target: str | None = None
+    """
+    The table this execution wrote, as `catalog.schema.table` (no catalog where the warehouse has none). Absent when it was not recorded: a failed execution, a replicated table, a snapshot pipeline, or a run recorded by an older version.
+    """
 
 
 class ModelHistoryOutput(BaseModel):

@@ -5,7 +5,9 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use rocky_core::state::{RunRecord, SessionSource, StateStore};
+use rocky_core::state::{RecordedTarget, RunRecord, SessionSource, StateStore, StoredBytesBasis};
+
+use super::run_stored_bytes::{STORED_BYTES_ESTIMATE_NOTE, stored_bytes_cell};
 
 use crate::output::{
     HistoryOutput, JobActor, ModelExecutionRecord, ModelHistoryOutput, RecipeExecutionRecord,
@@ -381,16 +383,17 @@ pub fn model_history_output(
     } else {
         50
     };
-    let executions = store.get_model_history(model_name, fetch_limit)?;
+    let executions = store.get_model_history_with_run_ids(model_name, fetch_limit)?;
 
     let filtered: Vec<_> = if let Some(ts) = since_ts {
         executions
             .into_iter()
-            .filter(|e| e.started_at >= ts)
+            .filter(|(_, e)| e.started_at >= ts)
             .collect()
     } else {
         executions
     };
+    let (run_ids, filtered): (Vec<_>, Vec<_>) = filtered.into_iter().unzip();
 
     let stats: Option<RollingStats> = if rolling_stats {
         Some(compute_rolling_stats(&filtered, window))
@@ -400,12 +403,18 @@ pub fn model_history_output(
 
     let executions: Vec<ModelExecutionRecord> = filtered
         .iter()
-        .map(|e| ModelExecutionRecord {
+        .zip(run_ids)
+        .map(|(e, run_id)| ModelExecutionRecord {
+            run_id: Some(run_id),
             started_at: e.started_at,
+            finished_at: Some(e.finished_at),
             duration_ms: e.duration_ms,
             rows_affected: e.rows_affected,
             status: format!("{:?}", e.status),
             sql_hash: e.sql_hash.clone(),
+            target: e.output_target.as_ref().map(RecordedTarget::full_name),
+            stored_bytes: e.stored_bytes.map(|s| s.bytes),
+            stored_bytes_basis: e.stored_bytes.map(|s| s.basis),
             recipe_identity: RecipeIdentityView::from_execution(e),
         })
         .collect();
@@ -495,6 +504,40 @@ fn recipe_history_from_store(
     })
 }
 
+/// The text form of `rocky history --model <name>`.
+fn render_model_history(output: &ModelHistoryOutput) -> String {
+    let mut lines = vec![
+        format!("History for model: {}", output.model),
+        format!(
+            "{:<24} {:<10} {:<12} {:<20} {:<14} {:<10}",
+            "STARTED", "DURATION", "ROWS", "STORED BYTES", "STATUS", "SQL HASH"
+        ),
+        "-".repeat(93),
+    ];
+    for exec in &output.executions {
+        lines.push(format!(
+            "{:<24} {:<10} {:<12} {:<20} {:<14} {:<10}",
+            exec.started_at.format("%Y-%m-%d %H:%M:%S"),
+            format!("{}ms", exec.duration_ms),
+            exec.rows_affected
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            stored_bytes_cell(exec.stored_bytes, exec.stored_bytes_basis),
+            exec.status,
+            prefix_on_char_boundary(&exec.sql_hash, 8),
+        ));
+    }
+    if output
+        .executions
+        .iter()
+        .any(|e| e.stored_bytes_basis == Some(StoredBytesBasis::AllocatedBlocks))
+    {
+        lines.push(STORED_BYTES_ESTIMATE_NOTE.to_string());
+    }
+    lines.push(format!("\nTotal executions: {}\n", output.executions.len()));
+    lines.join("\n")
+}
+
 /// Execute `rocky history`.
 ///
 /// When `audit` is true, both the JSON output (the eight new optional
@@ -571,26 +614,7 @@ pub fn run_history(
         if output_json {
             print_json(&output)?;
         } else {
-            println!("History for model: {model_name}");
-            println!(
-                "{:<24} {:<10} {:<12} {:<14} {:<10}",
-                "STARTED", "DURATION", "ROWS", "STATUS", "SQL HASH"
-            );
-            println!("{}", "-".repeat(72));
-
-            for exec in &output.executions {
-                println!(
-                    "{:<24} {:<10} {:<12} {:<14} {:<10}",
-                    exec.started_at.format("%Y-%m-%d %H:%M:%S"),
-                    format!("{}ms", exec.duration_ms),
-                    exec.rows_affected
-                        .map(|r| r.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                    exec.status,
-                    prefix_on_char_boundary(&exec.sql_hash, 8),
-                );
-            }
-            println!("\nTotal executions: {}", output.executions.len());
+            print!("{}", render_model_history(&output));
         }
     } else {
         let output = history_runs_output(state_path, since, audit)?;
@@ -1206,6 +1230,106 @@ mod tests {
 
         let unknown = recipe_history_output(&path, "no-such-hash", None).unwrap();
         assert_eq!(unknown.count, 0, "an unknown hash is empty, not an error");
+    }
+
+    /// Each entry carries its run, table and size. An unknown size is an
+    /// absent key and a `-` cell, never `0`.
+    #[test]
+    fn model_history_shows_stored_bytes_and_never_a_guess() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state.redb");
+        let store = StateStore::open(&path).unwrap();
+        let base = Utc::now();
+        let target = |catalog: &str| RecordedTarget {
+            model: "orders".to_string(),
+            catalog: catalog.to_string(),
+            schema: "sales".to_string(),
+            table: "orders".to_string(),
+        };
+        let size = |bytes, basis| Some(rocky_core::state::StoredBytes { bytes, basis });
+        for (i, (run_id, stored_bytes, output_target)) in [
+            // A view, or a record written before both fields existed.
+            ("unknown", None, None),
+            // A snapshot pipeline records a size and no target.
+            (
+                "snapshot",
+                size(262_144, StoredBytesBasis::AllocatedBlocks),
+                None,
+            ),
+            (
+                "exact",
+                size(10, StoredBytesBasis::DataFiles),
+                Some(target("acme")),
+            ),
+            // A measured empty table is a real 0.
+            (
+                "empty",
+                size(0, StoredBytesBasis::DataFiles),
+                Some(target("")),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut exec = make_exec(5, None, "success");
+            exec.finished_at = base + chrono::Duration::seconds(7);
+            exec.stored_bytes = stored_bytes;
+            exec.output_target = output_target;
+            let mut run = run_with(run_id, vec![exec]);
+            run.started_at = base - chrono::Duration::minutes(i as i64);
+            store.record_run(&run).unwrap();
+        }
+        drop(store);
+
+        let out = model_history_output(&path, "orders", None, false, 20).unwrap();
+        let json = serde_json::to_value(&out).unwrap();
+        let execs = json["executions"].as_array().unwrap();
+        let ids: Vec<_> = execs
+            .iter()
+            .map(|e| e["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["unknown", "snapshot", "exact", "empty"]);
+        assert_eq!(
+            out.executions[0].finished_at,
+            Some(base + chrono::Duration::seconds(7))
+        );
+        for key in ["target", "stored_bytes", "stored_bytes_basis"] {
+            assert!(execs[0].get(key).is_none(), "{key}: {}", execs[0]);
+        }
+        assert_eq!(execs[1]["stored_bytes"], 262_144);
+        assert_eq!(execs[1]["stored_bytes_basis"], "allocated_blocks");
+        assert!(execs[1].get("target").is_none());
+        assert_eq!(execs[2]["target"], "acme.sales.orders");
+        assert_eq!(execs[2]["stored_bytes_basis"], "data_files");
+        assert_eq!(execs[3]["target"], "sales.orders");
+        assert_eq!(execs[3]["stored_bytes"], 0);
+
+        let text = render_model_history(&out);
+        // The date and the time are two words, so the size is the fifth.
+        let cells: Vec<_> = text
+            .lines()
+            .skip(3)
+            .take(4)
+            .map(|line| line.split_whitespace().nth(4).unwrap())
+            .collect();
+        assert_eq!(cells, ["-", "262144", "10", "0"]);
+        assert_eq!(text.matches("262144 (est)").count(), 1, "{text}");
+        assert!(text.contains(STORED_BYTES_ESTIMATE_NOTE), "{text}");
+        assert!(text.ends_with("\n\nTotal executions: 4\n"), "{text}");
+    }
+
+    /// The estimate note prints only when a row is an estimate.
+    #[test]
+    fn model_history_text_has_no_estimate_note_without_an_estimate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state.redb");
+        let store = StateStore::open(&path).unwrap();
+        store
+            .record_run(&run_with("r", vec![make_exec(5, None, "success")]))
+            .unwrap();
+        drop(store);
+        let out = model_history_output(&path, "orders", None, false, 20).unwrap();
+        assert!(!render_model_history(&out).contains("(est)"));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

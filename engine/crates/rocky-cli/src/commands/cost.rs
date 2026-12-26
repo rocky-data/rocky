@@ -41,6 +41,7 @@ use rocky_core::state::{
     ModelExecution, RunRecord, RunStatus, RunTrigger, StateStore, StoredBytesBasis, UnrecordedScope,
 };
 
+use super::run_stored_bytes::{STORED_BYTES_ESTIMATE_NOTE, stored_bytes_cell};
 use crate::output::{
     AllocatedUpstreamCost, CostAmount, CostGroup, CostNotMeasured, CostOutput, CostUnit,
     MoneyFigure, MoneyPart, MoneyStatus, PerModelCostHistorical, ProductBudgetBreachEvent,
@@ -339,16 +340,6 @@ fn build_groups(per_model: &[PerModelCostHistorical], by: CostGroupBy) -> Vec<Co
         .collect()
 }
 
-/// One `stored_bytes` table cell: the bytes, marked `(est)` when the
-/// figure is an estimate, or `-` when unknown.
-fn stored_bytes_cell(bytes: Option<u64>, basis: Option<StoredBytesBasis>) -> String {
-    match (bytes, basis) {
-        (Some(b), Some(StoredBytesBasis::DataFiles)) => b.to_string(),
-        (Some(b), Some(StoredBytesBasis::AllocatedBlocks)) => format!("{b} (est)"),
-        (Some(_), None) | (None, _) => "-".to_string(),
-    }
-}
-
 fn print_table(output: &CostOutput) {
     println!("run: {}", output.run_id);
     println!("status: {}", output.status);
@@ -398,10 +389,7 @@ fn print_table(output: &CostOutput) {
         .iter()
         .any(|m| m.stored_bytes_basis == Some(StoredBytesBasis::AllocatedBlocks))
     {
-        println!(
-            "  (est) = estimate: storage blocks x block size; overstates a small table, \
-             because a partly filled block counts in full"
-        );
+        println!("  {STORED_BYTES_ESTIMATE_NOTE}");
     }
     println!();
     println!("total_duration_ms: {}", output.total_duration_ms);

@@ -8315,6 +8315,16 @@ mod tests {
         for exec in &mut run.models_executed {
             if exec.model_name == "revenue_daily" {
                 exec.recipe_hash = Some("recipe-abc".to_string());
+                exec.stored_bytes = Some(rocky_core::state::StoredBytes {
+                    bytes: 4096,
+                    basis: rocky_core::state::StoredBytesBasis::DataFiles,
+                });
+                exec.output_target = Some(rocky_core::state::RecordedTarget {
+                    model: "revenue_daily".to_string(),
+                    catalog: "acme".to_string(),
+                    schema: "sales".to_string(),
+                    table: "revenue_daily".to_string(),
+                });
             }
         }
         store.record_run(&run).unwrap();
@@ -8387,6 +8397,25 @@ mod tests {
         };
         assert_eq!(text, reference_bytes(&expected));
         assert_eq!(expected.count, 1);
+
+        let resp = reqwest::get(format!("{base}/api/v1/models/revenue_daily/history"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        let expected = {
+            let _gate = store_gate(&state).await;
+            model_history_output(&state_path, "revenue_daily", None, false, 20).unwrap()
+        };
+        assert_eq!(text, reference_bytes(&expected));
+        let history = serde_json::to_value(&expected).unwrap();
+        let entry = &history["executions"][0];
+        assert_eq!(entry["run_id"], "run-1");
+        assert!(entry["finished_at"].is_string(), "{entry}");
+        assert_eq!(entry["target"], "acme.sales.revenue_daily");
+        assert_eq!(entry["stored_bytes"], 4096);
+        assert_eq!(entry["stored_bytes_basis"], "data_files");
+
         let resp = reqwest::get(format!(
             "{base}/api/v1/recipes/unknown/history?since=2026-01-01"
         ))
