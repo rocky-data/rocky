@@ -90,6 +90,18 @@ code --install-extension rocky-*.vsix
 # Demo GIFs: `just record-demo <scenario>` from the monorepo root; output in recording/out/ (recording/README.md)
 ```
 
+## VS Code version: three places
+
+These three must agree. No pull request check runs `vsce package`, so a mismatch can fail only at release.
+
+| Where | Rule |
+|---|---|
+| `package.json`, `engines.vscode` | The oldest VS Code the extension supports |
+| `package.json`, `@types/vscode` | Never newer than `engines.vscode`, or `vsce package` refuses to build |
+| `src/test/runTest.ts`, default `VSCODE_TEST_VERSION` | Never older than `engines.vscode`, or the test host does not activate the extension |
+
+Dependabot ignores `@types/vscode` for this reason. Change the three by hand, together, then run `npm run package`.
+
 ## Extension Commands
 
 `package.json` (`contributes.commands`) is the only list of commands. It holds about 60. This file does not copy them. To see them all:
