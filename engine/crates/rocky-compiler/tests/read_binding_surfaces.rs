@@ -1385,109 +1385,293 @@ fn compile_reader_on(
 /// read of it sets the gap: `a` is the second column here, not `ts` (#3197).
 #[test]
 fn a_listed_name_that_repeats_a_body_name_keeps_no_old_source() {
-    for reader in [
-        "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT a FROM i",
-        "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT * FROM i",
-    ] {
-        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
-        assert_eq!(edges, [], "{reader}");
-        assert!(!gaps.is_empty(), "{reader}");
-    }
-}
-
-/// A list may have replaced a body name it does not repeat: `id` is the star's
-/// column here, not `upper(s)`, so the read traces nothing (#3197).
-#[test]
-fn a_body_name_that_a_list_may_replace_keeps_no_old_source() {
-    for reader in [
-        "WITH i(x) AS (SELECT upper(s) AS id, * FROM up) SELECT id FROM i",
-        "WITH b AS (SELECT upper(s) AS id, * FROM up), i(x) AS (SELECT * FROM b) \
-         SELECT id FROM i",
-        "WITH i(x) AS (SELECT upper(s) AS id, * FROM up), c AS (SELECT * FROM i) \
-         SELECT id FROM c",
-    ] {
-        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
-        assert_eq!(edges, [], "{reader}");
-        assert!(!gaps.is_empty(), "{reader}");
-    }
-}
-
-/// An item past the length of the list keeps its source (#3197).
-#[test]
-fn a_body_item_past_the_column_list_keeps_its_source() {
-    let reader = "WITH i(x) AS (SELECT id, upper(s) AS u, * FROM up) SELECT u FROM i";
-    let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
-    assert_eq!(edges, [("u".to_string(), "s".to_string())]);
-    assert_eq!(gaps, []);
-}
-
-/// An item after a `*` is past position 1, so a one-name list cannot have
-/// replaced it and it keeps its source (#3197).
-#[test]
-fn a_body_item_after_a_star_keeps_its_source_under_a_short_list() {
-    for (reader, source) in [
+    for (reader, traced) in [
         (
-            "WITH i(x) AS (SELECT *, id AS k FROM up) SELECT k FROM i",
-            "id",
+            "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT a FROM i",
+            vec![],
         ),
         (
-            "WITH i(x) AS (SELECT *, upper(s) AS k FROM up) SELECT k FROM i",
+            "WITH i(b, a) AS (SELECT ts AS a, * FROM up) SELECT * FROM i",
+            vec![("b", "ts")],
+        ),
+    ] {
+        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
+        assert_eq!(edges, pairs(&traced), "{reader}");
+        assert!(!gaps.is_empty(), "{reader}");
+    }
+}
+
+fn pairs(edges: &[(&str, &str)]) -> Vec<(String, String)> {
+    let pair = |(to, from): &(&str, &str)| (to.to_string(), from.to_string());
+    edges.iter().map(pair).collect()
+}
+
+/// The error codes of `reader` under a contract that says each of `columns`
+/// is an `Int64` that is never null.
+fn contract_errors(up: &str, reader: &str, columns: &[&str]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), "up", "up", up, "");
+    write_model(dir.path(), "reader", "reader", reader, "");
+    let contract: String = columns
+        .iter()
+        .map(|c| format!("[[columns]]\nname = \"{c}\"\ntype = \"Int64\"\nnullable = false\n"))
+        .collect();
+    std::fs::write(dir.path().join("reader.contract.toml"), contract).unwrap();
+    let int = |name: &str| column(name, RockyType::Int64);
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            (
+                "raw.events".to_string(),
+                vec![int("id"), int("ts"), int("s")],
+            ),
+            ("raw.other".to_string(), vec![int("id"), int("q")]),
+        ]),
+        target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let errors = codes(&result, "reader").into_iter();
+    errors
+        .filter(|code| code.starts_with('E'))
+        .map(String::from)
+        .collect()
+}
+
+/// A list names the items before the first `*` as an alias on each would: the
+/// name an item had is then the star's column (#3197).
+#[test]
+fn a_list_over_the_items_before_a_star_renames_them_by_position() {
+    const UP: &str = "SELECT id, ts, s FROM raw.events";
+    for (reader, traced, not_null) in [
+        // The reported query, and the same read through another name.
+        (
+            "WITH i(x) AS (SELECT upper(s) AS id, * FROM up) SELECT id FROM i",
+            vec![("id", "id")],
+            vec!["id"],
+        ),
+        (
+            "WITH i(x) AS (SELECT upper(s) AS id, * FROM up), c AS (SELECT * FROM i) \
+             SELECT id FROM c",
+            vec![("id", "id")],
+            vec!["id"],
+        ),
+        (
+            "WITH i(x) AS (SELECT s AS id, * FROM up) SELECT * FROM i",
+            vec![("id", "id"), ("s", "s"), ("ts", "ts"), ("x", "s")],
+            vec!["x", "id", "ts", "s"],
+        ),
+        (
+            "WITH i AS (SELECT s AS id, * FROM up) SELECT x, id FROM i AS k(x)",
+            vec![("id", "id"), ("x", "s")],
+            // A repeated name under a list on the read is not proven.
+            vec![],
+        ),
+        // A list on the read goes over the one on the name.
+        (
+            "WITH i(x, y) AS (SELECT s AS id, id AS ts, * FROM up) SELECT z, y, id FROM i AS k(z)",
+            vec![("id", "id"), ("y", "id"), ("z", "s")],
+            vec!["z", "y", "id"],
+        ),
+        // Items after the `*` keep their names and sources.
+        (
+            "WITH i(y) AS (SELECT s AS id, *, ts AS k FROM up) SELECT * FROM i",
+            vec![
+                ("id", "id"),
+                ("k", "ts"),
+                ("s", "s"),
+                ("ts", "ts"),
+                ("y", "s"),
+            ],
+            vec!["y", "id", "k"],
+        ),
+        // The star reads a `WITH` name.
+        (
+            "WITH b AS (SELECT id, ts FROM up), i(x) AS (SELECT 1 AS u, * FROM b) \
+             SELECT id FROM i",
+            vec![("id", "id")],
+            vec!["id"],
+        ),
+        (
+            "WITH b AS (SELECT id, ts FROM up), i(x) AS (SELECT ts AS id, * FROM b) \
+             SELECT id FROM i",
+            vec![("id", "id")],
+            vec!["id"],
+        ),
+        // The item is a column of the name it had, which the star returns too.
+        (
+            "WITH i(x) AS (SELECT up.id, * FROM up CROSS JOIN raw.other) SELECT id FROM i",
+            vec![("id", "id")],
+            // `raw.other` has an `id` too, so the read is not proven.
+            vec![],
+        ),
+        (
+            "WITH i(x, y) AS (SELECT ts, * FROM up) SELECT ts FROM i",
+            vec![("ts", "ts")],
+            vec!["ts"],
+        ),
+    ] {
+        let (edges, _, gaps) = reader_lineage(UP, reader);
+        assert_eq!(edges, pairs(&traced), "{reader}");
+        assert!(
+            reader.contains("CROSS JOIN") || gaps.is_empty(),
+            "{reader}: {gaps:?}"
+        );
+        assert_eq!(contract_errors(UP, reader, &not_null), [""; 0], "{reader}");
+    }
+}
+
+/// Where the star recomputes the name an item had, its source is that of the
+/// `REPLACE` expression (#3197).
+#[test]
+fn a_replaced_name_the_star_recomputes_has_the_sources_of_that_expression() {
+    const UP: &str = "SELECT id, ts, s FROM raw.events";
+    for (reader, traced) in [
+        (
+            "WITH r(raw_ts) AS (SELECT ts, * REPLACE (CAST(ts AS BIGINT) AS ts) FROM up) \
+             SELECT id, ts, s FROM r",
+            vec![("id", "id"), ("s", "s"), ("ts", "ts")],
+        ),
+        (
+            "WITH r(raw_ts) AS (SELECT ts, * REPLACE (s AS ts) FROM up) SELECT * FROM r",
+            vec![("id", "id"), ("raw_ts", "ts"), ("s", "s"), ("ts", "s")],
+        ),
+        (
+            "WITH b AS (SELECT * FROM up), \
+             r(raw_ts) AS (SELECT ts, * REPLACE (CAST(ts AS BIGINT) AS ts) FROM b) \
+             SELECT * FROM r",
+            vec![("id", "id"), ("raw_ts", "ts"), ("s", "s"), ("ts", "ts")],
+        ),
+    ] {
+        let (edges, _, gaps) = reader_lineage(UP, reader);
+        assert_eq!(edges, pairs(&traced), "{reader}");
+        assert_eq!(gaps, [], "{reader}");
+        assert_eq!(contract_errors(UP, reader, &["ts"]), [""; 0], "{reader}");
+    }
+    // The star comes before the later item of that name.
+    let reader = "WITH r(raw_ts) AS (SELECT ts, * REPLACE (s AS ts), id AS ts FROM up) \
+                  SELECT ts FROM r";
+    let (edges, ..) = reader_lineage(UP, reader);
+    assert_eq!(edges, pairs(&[("ts", "s")]));
+    // A `REPLACE` that can give null does not pass as the column it reads.
+    let reader = "WITH r(raw_ts) AS (SELECT ts, * REPLACE (nullif(ts, s) AS ts) FROM up) \
+                  SELECT ts FROM r";
+    assert_eq!(contract_errors(UP, reader, &["ts"]), ["E012"]);
+}
+
+/// A list replaces no name whose position is not known, so those keep their
+/// source, whatever their number (#3197).
+#[test]
+fn a_list_that_may_not_reach_an_item_leaves_its_source() {
+    const UP: &str = "SELECT id, ts, s FROM raw.events";
+    for (reader, name, source) in [
+        (
+            "WITH i(x) AS (SELECT id, upper(s) AS u, * FROM up) SELECT u FROM i",
+            "u",
             "s",
         ),
         (
-            "WITH i(x) AS (SELECT *, id AS k FROM raw.events) SELECT k FROM i",
+            "WITH i(x) AS (SELECT *, id AS k FROM up) SELECT k FROM i",
+            "k",
             "id",
         ),
         (
-            "WITH b AS (SELECT id, ts FROM up), i(x) AS (SELECT *, id AS k FROM b) \
-             SELECT k FROM i",
+            "WITH i(x, y) AS (SELECT *, id AS k FROM up) SELECT k FROM i",
+            "k",
+            "id",
+        ),
+        (
+            "WITH i(x) AS (SELECT *, id AS k FROM raw.events) SELECT k FROM i",
+            "k",
             "id",
         ),
         (
             "WITH i AS (SELECT *, id AS k FROM up) SELECT k FROM i AS z(x)",
+            "k",
+            "id",
+        ),
+        (
+            "WITH i(x) AS (SELECT * EXCLUDE (ts), id AS k FROM up) SELECT k FROM i",
+            "k",
+            "id",
+        ),
+        (
+            "WITH b AS (SELECT id, ts FROM up), i(x, y) AS (SELECT *, id AS k FROM b) \
+             SELECT k FROM i",
+            "k",
+            "id",
+        ),
+        (
+            "WITH b AS (SELECT id, ts, s FROM up), \
+             i(x, y, z) AS (SELECT upper(s) AS ts, * FROM b) SELECT s FROM i",
+            "s",
+            "s",
+        ),
+        (
+            "WITH b AS (SELECT id AS k FROM up), i(x) AS (SELECT * FROM up CROSS JOIN b) \
+             SELECT k FROM i",
+            "k",
+            "id",
+        ),
+        (
+            "WITH a AS (SELECT ts FROM up), b AS (SELECT s, id FROM up), \
+             i(x) AS (SELECT b.*, a.* FROM a CROSS JOIN b) SELECT id FROM i",
+            "id",
             "id",
         ),
     ] {
-        let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
-        assert_eq!(edges, [("k".to_string(), source.to_string())], "{reader}");
-        assert_eq!(gaps, [], "{reader}");
-
-        if source != "id" {
-            continue;
+        let (edges, ..) = reader_lineage(UP, reader);
+        assert_eq!(edges, pairs(&[(name, source)]), "{reader}");
+        if name != "u" {
+            assert_eq!(contract_errors(UP, reader, &[name]), [""; 0], "{reader}");
         }
-        let dir = tempfile::tempdir().unwrap();
-        write_model(dir.path(), "up", "up", KNOWN_UP, "");
-        write_model(dir.path(), "reader", "reader", reader, "");
-        std::fs::write(
-            dir.path().join("reader.contract.toml"),
-            "[[columns]]\nname = \"k\"\ntype = \"Int64\"\nnullable = false\n",
-        )
-        .unwrap();
-        let result = compile(&CompilerConfig {
-            models_dir: dir.path().to_path_buf(),
-            source_schemas: HashMap::from([(
-                "raw.events".to_string(),
-                vec![
-                    column("id", RockyType::Int64),
-                    column("ts", RockyType::Date),
-                ],
-            )]),
-            target_dialects: TargetDialects::uniform(Some(OperandDialect::DuckDb).into()),
-            ..Default::default()
-        })
-        .expect("compile");
-        let errors = codes(&result, "reader");
-        assert!(!errors.contains(&"E012"), "{reader}: {errors:?}");
     }
 }
 
-/// A `*` that can leave every column out takes no position (#3197).
+/// The name an item had is still listed where the star's table may have it
+/// and its columns are not known: a `time_interval` model can use it (#3197).
 #[test]
-fn a_body_item_after_a_star_that_leaves_columns_out_keeps_no_source() {
-    let reader = "WITH i(x) AS (SELECT * EXCLUDE (ts), id AS k FROM up) SELECT k FROM i";
-    let (edges, _, gaps) = reader_lineage(KNOWN_UP, reader);
-    assert_eq!(edges, []);
-    assert!(!gaps.is_empty());
+fn a_replaced_name_is_listed_over_a_table_of_unknown_columns() {
+    const TIME: &str = "[strategy]\ntype = \"time_interval\"\ntime_column = \"ts\"\n\
+                        granularity = \"day\"\n";
+    const FILTER: &str = "WHERE ts >= @start_date AND ts < @end_date";
+    for reader in [
+        "WITH i(z) AS (SELECT upper(k) AS ts, * FROM raw.unknown) SELECT * FROM i",
+        "WITH i(z) AS (SELECT upper(k) AS ts, * FROM raw.unknown), c AS (SELECT * FROM i) \
+         SELECT * FROM c",
+        "WITH i AS (SELECT upper(k) AS ts, * FROM raw.unknown) SELECT * FROM i AS j(z)",
+        "WITH i(z) AS (SELECT upper(k) AS ts, * FROM up) SELECT * FROM i",
+    ] {
+        let up = "SELECT * FROM raw.unknown";
+        let (edges, names, gaps) = reader_lineage(up, reader);
+        assert_eq!(edges, pairs(&[("z", "k")]), "{reader}");
+        assert_eq!(names, ["z", "ts"], "{reader}");
+        assert!(!gaps.is_empty(), "{reader}");
+        let result = compile_reader(up, &format!("{reader} {FILTER}"), TIME);
+        assert!(!codes(&result, "reader").contains(&"E020"), "{reader}");
+    }
+    // Not where the columns are known and the name is not one of them.
+    let reader = "WITH i(z) AS (SELECT id AS foo, * FROM up) SELECT * FROM i";
+    let (_, names, _) = reader_lineage(KNOWN_UP, reader);
+    assert_eq!(names, ["z", "id", "ts"]);
+}
+
+/// A chain of names that each read the one before twice with a list takes
+/// time linear in its length (#3197). Without the cached reads this chain
+/// takes hours.
+#[test]
+fn a_long_chain_of_reads_with_a_list_is_read_once_each() {
+    let mut names = vec!["c0 AS (SELECT upper(s) AS a, * FROM up)".to_string()];
+    for i in 1..32 {
+        let before = i - 1;
+        names.push(format!(
+            "c{i} AS (SELECT upper(p.s) AS a, p.* FROM c{before} AS p(x) \
+             CROSS JOIN c{before} AS q(y))"
+        ));
+    }
+    let reader = format!("WITH {} SELECT s FROM c31", names.join(", "));
+    let (edges, ..) = reader_lineage("SELECT id, ts, s FROM raw.events", &reader);
+    assert_eq!(edges, pairs(&[("s", "s")]));
 }
 
 /// A list longer than a known output renames what there is. The extra names

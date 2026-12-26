@@ -1556,6 +1556,11 @@ pub fn build_semantic_graph(
                             });
                         }
                     }
+                    // Whether a table the star passes through can have more
+                    // columns than are known.
+                    let mut more_columns = through.unmodelled
+                        || table_ref.star_reads_with_name
+                        || table_ref.derived_sources.is_empty();
                     for inner_name in &table_ref.derived_sources {
                         // Same rule as a direct star: a model's columns only
                         // when the read reaches that model (#1631, #2674).
@@ -1563,6 +1568,7 @@ pub fn build_semantic_graph(
                         let inner_columns: Vec<&str> = if let Some(upstream_schema) =
                             inner_model.as_ref().and_then(|m| models.get(m.as_str()))
                         {
+                            more_columns |= !upstream_schema.schema_is_complete();
                             upstream_schema
                                 .columns
                                 .iter()
@@ -1571,6 +1577,7 @@ pub fn build_semantic_graph(
                         } else if let Some(source_cols) = star_source(inner_name) {
                             source_cols.iter().map(|c| c.name.as_str()).collect()
                         } else {
+                            more_columns = true;
                             star_unresolved = true;
                             Vec::new()
                         };
@@ -1619,6 +1626,15 @@ pub fn build_semantic_graph(
                                     transform: TransformKind::Direct,
                                 });
                             }
+                        }
+                    }
+                    // The query has these names if such a table does (#3197).
+                    for name in table_ref.derived_star_names.iter().filter(|_| more_columns) {
+                        if rel.column(name) != StarColumn::Excluded
+                            && output_names.insert(name.clone())
+                        {
+                            star_unresolved = true;
+                            output_columns.push(ColumnDef { name: name.clone() });
                         }
                     }
                     continue;

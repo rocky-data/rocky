@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
@@ -800,6 +800,12 @@ pub struct TableReference {
     /// name and traces none through the star.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derived_list_unplaced: bool,
+    /// Names a `WITH` name has if a table of [`Self::derived_sources`] has
+    /// them (#3197): `id` in `WITH i(x) AS (SELECT upper(s) AS id, * FROM t)`.
+    /// A consumer that does not know that table's columns lists them, with no
+    /// source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_star_names: Vec<String>,
 }
 
 impl TableReference {
@@ -1199,16 +1205,6 @@ struct CteBody {
     /// from several columns (`a.x * b.y`) has several; one with none known has
     /// an empty list.
     columns: Vec<(String, Vec<ColumnOrigin>)>,
-    /// How many of the first [`Self::columns`] the body's own items name. The
-    /// rest come through its star.
-    own_items: usize,
-    /// The first output position, from 0, that each of the body's own columns
-    /// can sit at (see [`lowest_positions`]). Empty when not known: a column's
-    /// index is then used, which is never past its position.
-    own_positions: Vec<usize>,
-    /// Body names a column list may have replaced where the positions are not
-    /// known. A read of one traces to no source and is a lineage gap (#3197).
-    replaced_names: Vec<String>,
     /// Physical tables an unresolved `SELECT *` in the body reads. Empty when
     /// the body has no star, or when its star cannot be represented
     /// ([`StarModifiers::unmodelled`]).
@@ -1233,6 +1229,11 @@ struct CteBody {
     star_list: Vec<String>,
     /// See [`TableReference::derived_list_unplaced`].
     list_unplaced: bool,
+    /// See [`TableReference::derived_star_names`].
+    star_names: Vec<String>,
+    /// The query, where a later column list can name its first items (see
+    /// [`ListedQuery`]).
+    query: Option<Arc<ListedQuery>>,
     /// See [`LineageResult::reads_listed_name`].
     reads_listed_name: bool,
     /// [`Self::columns`] and [`Self::star_sources`] can hold more than the
@@ -1251,13 +1252,195 @@ struct CteBody {
     narrowed: Option<Arc<CteBody>>,
 }
 
+/// The query of a `WITH` body whose first items are followed by one that can
+/// return several columns, such as a `*`. The position of those first items is
+/// known, so a column list names them as an alias on each would (#3197).
+#[derive(Debug)]
+struct ListedQuery {
+    query: Query,
+    /// The `WITH` names the query sees.
+    scope: CteScope,
+    /// The column list on the `WITH` name.
+    list: Vec<TableAliasColumnDef>,
+    /// What [`CteBody::relisted`] gave for each list on a read. Without it, a
+    /// chain of names that each read the one before twice takes time
+    /// exponential in its length.
+    relisted: Mutex<Vec<RelistedBody>>,
+}
+
+/// A column list on a read, and the body it gives.
+type RelistedBody = (Vec<TableAliasColumnDef>, Option<CteBody>);
+
+impl ListedQuery {
+    /// `None` when no item comes first, or when every position is known.
+    fn new(query: &Query, scope: &CteScope, list: &[TableAliasColumnDef]) -> Option<ListedQuery> {
+        let items = leading_items(&mut query.clone())?.len();
+        (items > 0).then(|| ListedQuery {
+            query: query.clone(),
+            scope: scope.clone(),
+            list: list.to_vec(),
+            relisted: Mutex::default(),
+        })
+    }
+
+    /// The query's lineage and body with [`Self::list`] applied. `None` when
+    /// there is no list, or when it replaces no name.
+    fn body(self: &Arc<Self>) -> Option<(LineageResult, CteBody)> {
+        if self.list.is_empty() {
+            return None;
+        }
+        let mut query = self.query.clone();
+        let mut old_items = Vec::new();
+        for (item, column) in leading_items(&mut query)?.iter_mut().zip(&self.list) {
+            let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item
+            else {
+                return None;
+            };
+            let aliased = SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: column.name.clone(),
+            };
+            old_items.push(std::mem::replace(item, aliased));
+        }
+        let result = extract_query_lineage(&query, &self.scope).ok()?;
+        let old_names: Vec<Option<OldName>> = old_items
+            .iter()
+            .map(|item| {
+                let name = item_name(item, &result)?;
+                let replaced = self.replaced_origins(&name);
+                Some(OldName { name, replaced })
+            })
+            .collect();
+        if old_names.iter().all(Option::is_none) {
+            return None;
+        }
+        let rest = &self.list[old_items.len()..];
+        let mut body = CteBody::of_query(&query, &result, rest, &old_names);
+        body.query = Some(Arc::clone(self));
+        Some((result, body))
+    }
+
+    /// The origins of the column `name` where the first star computes it, as
+    /// `* REPLACE (CAST(name AS DATE) AS name)` does: those of that expression
+    /// as an item of the query.
+    fn replaced_origins(&self, name: &str) -> Option<Vec<ColumnOrigin>> {
+        let mut query = self.query.clone();
+        let (items, star) = first_items(&mut query)?;
+        let (SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)) = star
+        else {
+            return None;
+        };
+        let replace = options.opt_replace.as_ref()?;
+        let same = |ident: &Ident| ident.value.eq_ignore_ascii_case(name);
+        let element = replace.items.iter().find(|e| same(&e.column_name))?;
+        *items.first_mut()? = SelectItem::ExprWithAlias {
+            expr: element.expr.clone(),
+            alias: element.column_name.clone(),
+        };
+        let result = extract_query_lineage(&query, &self.scope).ok()?;
+        let first = CteBody::from_result(&result).columns.into_iter().next();
+        first.map(|(_, origins)| origins)
+    }
+}
+
+/// The name an item had before a column list renamed it.
+struct OldName {
+    name: String,
+    /// See [`ListedQuery::replaced_origins`].
+    replaced: Option<Vec<ColumnOrigin>>,
+}
+
+/// Whether the first `SELECT` of `body` reads nothing but tables and `WITH`
+/// names, so no derived table, `VALUES` or table function.
+fn reads_only_names(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => {
+            let relations = select.from.iter().flat_map(|from| {
+                std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+            });
+            select.lateral_views.is_empty()
+                && relations
+                    .into_iter()
+                    .all(|relation| matches!(relation, TableFactor::Table { args: None, .. }))
+        }
+        SetExpr::Query(inner) => reads_only_names(&inner.body),
+        SetExpr::SetOperation { left, .. } => reads_only_names(left),
+        _ => false,
+    }
+}
+
+/// The name `item` is listed under (see [`unnamed_entry`]), in a query whose
+/// lineage is `result`.
+fn item_name(item: &SelectItem, result: &LineageResult) -> Option<String> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+        SelectItem::UnnamedExpr(expr) => {
+            let alias_map = early_alias_map(&result.source_tables);
+            let entry = unnamed_entry(expr, &alias_map, &result.source_tables)?;
+            Some(entry.target_column)
+        }
+        _ => None,
+    }
+}
+
+/// The items of `query` before the first that can return several columns, and
+/// that one. `None` where no item can, or where the items do not name the
+/// outputs by position (see [`positions`]).
+fn first_items(query: &mut Query) -> Option<(&mut [SelectItem], &mut SelectItem)> {
+    fn of_body(body: &mut SetExpr) -> Option<(&mut [SelectItem], &mut SelectItem)> {
+        match body {
+            SetExpr::Select(select)
+                if select.value_table_mode.is_none() && select.exclude.is_none() =>
+            {
+                let items = select.projection.iter().position(|item| match item {
+                    SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
+                        calls_expanding_function(expr)
+                    }
+                    _ => true,
+                })?;
+                let (first, rest) = select.projection.split_at_mut(items);
+                Some((first, rest.first_mut()?))
+            }
+            SetExpr::Query(inner) => first_items(inner),
+            SetExpr::SetOperation {
+                left,
+                set_quantifier,
+                ..
+            } if !matches!(
+                set_quantifier,
+                SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName
+            ) =>
+            {
+                of_body(left)
+            }
+            _ => None,
+        }
+    }
+    if !query.pipe_operators.is_empty() {
+        return None;
+    }
+    of_body(&mut query.body)
+}
+
+/// The first part of [`first_items`].
+fn leading_items(query: &mut Query) -> Option<&mut [SelectItem]> {
+    first_items(query).map(|(items, _)| items)
+}
+
 impl CteBody {
     /// What `query`, whose lineage is `result`, produces, with the column
-    /// list `list` applied.
-    fn of_query(query: &Query, result: &LineageResult, list: &[TableAliasColumnDef]) -> CteBody {
+    /// list `list` applied. `old_names` are the names its first items had
+    /// before an earlier part of the list named them (see [`ListedQuery`]).
+    fn of_query(
+        query: &Query,
+        result: &LineageResult,
+        list: &[TableAliasColumnDef],
+        old_names: &[Option<OldName>],
+    ) -> CteBody {
         let build = |result: &LineageResult| {
             let mut body = CteBody::from_result(result);
             body.settle_star(query, result);
+            body.keep_star_names(query, result, old_names);
             body.slots = positions(&query.body, result)
                 .or_else(|| star_positions(&query.body, result, &body));
             body
@@ -1274,6 +1457,98 @@ impl CteBody {
         body
     }
 
+    /// Keeps `old_names`, which the body's first items had before a column
+    /// list renamed them, where the body's star may have a column of
+    /// that name (#3197).
+    fn keep_star_names(
+        &mut self,
+        query: &Query,
+        result: &LineageResult,
+        old_names: &[Option<OldName>],
+    ) {
+        if old_names.is_empty() {
+            return;
+        }
+        // The names that are gone are not listed, but a derived table over
+        // this body lists none of its columns, as for any list next to a `*`.
+        self.over_lists = true;
+        // The star reads `WITH` names only, and their columns are listed.
+        let star_is_listed = result.has_star
+            && reads_only_names(&query.body)
+            && self.star_sources.is_empty()
+            && !self.star_modifiers.unmodelled
+            && !self.star_reads_with_name;
+        let lead = leading_items(&mut query.clone()).map_or(0, |items| items.len());
+        let mut seen = Vec::new();
+        for (i, old) in old_names.iter().enumerate() {
+            let Some(OldName {
+                name: old,
+                replaced,
+            }) = old
+            else {
+                continue;
+            };
+            // Of two items with one name, a read gets the first.
+            if seen
+                .iter()
+                .any(|name: &String| name.eq_ignore_ascii_case(old))
+            {
+                continue;
+            }
+            seen.push(old.clone());
+            let listed = self
+                .columns
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case(old));
+            // An item before the star has the name, so a read gets that one.
+            if listed.is_some_and(|at| at < lead) {
+                continue;
+            }
+            // The first star returns it, before any later item of that name.
+            if let Some(origins) = replaced {
+                match listed {
+                    Some(at) => self.columns[at].1 = origins.clone(),
+                    None => self.columns.push((old.clone(), origins.clone())),
+                }
+                continue;
+            }
+            let star: Vec<StarColumn> = self
+                .star_sources
+                .iter()
+                .map(|table| {
+                    let modifiers = self.star_modifiers.for_relation(&[table.as_str()]);
+                    modifiers.column(old)
+                })
+                .collect();
+            // `SELECT u.id, * FROM u JOIN v`: the item is a column the star
+            // returns too, before any later item of that name.
+            let same_name = self.columns[i].1.first().filter(|(table, column, _)| {
+                star.iter().all(|column| *column == StarColumn::Kept)
+                    && column.eq_ignore_ascii_case(old)
+                    && self.columns[i]
+                        .1
+                        .iter()
+                        .all(|(t, c, _)| t == table && c == column)
+            });
+            let same_name = same_name
+                .map(|(table, column, _)| (table.clone(), column.clone(), TransformKind::Direct));
+            match listed {
+                Some(at) if same_name.is_some() => {
+                    self.columns[at].1 = same_name.into_iter().collect();
+                }
+                Some(_) => {}
+                None if star_is_listed => {}
+                None if !star.is_empty()
+                    && star.iter().all(|column| *column == StarColumn::Excluded) => {}
+                None if same_name.is_some() => {
+                    self.columns
+                        .push((old.clone(), same_name.into_iter().collect()));
+                }
+                None => self.star_names.push(old.clone()),
+            }
+        }
+    }
+
     /// [`Self::narrowed`] with the column list `list` applied, or `None` when
     /// that is this body with the list applied. A list over a body with no
     /// known column gives no name.
@@ -1285,6 +1560,41 @@ impl CteBody {
         }
         let renamed = own.renamed(list).filter(|_| known);
         Some(renamed.unwrap_or_else(|| own.clone()))
+    }
+
+    /// The body with a column list `list` on a read of it, `FROM i AS k(z)`,
+    /// where the list names the first items of its query. A shorter list
+    /// leaves the later names of the list on the `WITH` name.
+    fn relisted(&self, list: &[TableAliasColumnDef]) -> Option<CteBody> {
+        let own = self.query.as_ref().filter(|_| !list.is_empty())?;
+        let known = || own.relisted.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = known().iter().find(|(l, _)| l == list).cloned();
+        let body = match found {
+            Some((_, body)) => body,
+            None => {
+                let replaced = list.len().min(own.list.len());
+                let listed = Arc::new(ListedQuery {
+                    query: own.query.clone(),
+                    scope: own.scope.clone(),
+                    list: [list, &own.list[replaced..]].concat(),
+                    relisted: Mutex::default(),
+                });
+                let body = listed.body().map(|(_, body)| body);
+                known().push((list.to_vec(), body.clone()));
+                body
+            }
+        };
+        let mut body = body?;
+        body.hides_table = self.hides_table;
+        body.share_hides_table();
+        Some(body)
+    }
+
+    /// Sets [`Self::hides_table`] on [`Self::narrowed`] too.
+    fn share_hides_table(&mut self) {
+        if let Some(narrowed) = self.narrowed.as_mut() {
+            Arc::make_mut(narrowed).hides_table = self.hides_table;
+        }
     }
 
     /// See [`Self::narrowed`].
@@ -1306,10 +1616,7 @@ impl CteBody {
     /// that knows that table's columns (#3197). Where the positions are not
     /// known, the listed names are added and no name of [`Self::narrowed`] is
     /// dropped. A listed name the body already has keeps no origin, as the
-    /// list may have put another column under it. A list of `n` names may
-    /// also have replaced any item that can sit in the first `n` positions,
-    /// each `*` before it taking at least one, and the first `n` columns a
-    /// star passes on, so those keep no origin either.
+    /// list may have put another column under it.
     ///
     /// A body with no known column gets the listed names, which the query
     /// returns whatever it reads (#3208). The names may be only a part of the
@@ -1354,18 +1661,6 @@ impl CteBody {
             ..kept.clone()
         };
         let add = !kept.columns.is_empty() || kept.star_sources.is_empty();
-        let own_items = body.own_items.min(body.columns.len());
-        let (own, passed) = body.columns.split_at_mut(own_items);
-        for (column, origins) in own
-            .iter_mut()
-            .enumerate()
-            .filter(|(i, _)| body.own_positions.get(*i).unwrap_or(i) < &listed.len())
-            .map(|(_, entry)| entry)
-            .chain(passed.iter_mut().take(listed.len()))
-        {
-            origins.clear();
-            body.replaced_names.push(column.clone());
-        }
         for name in &listed {
             let mut present = false;
             for (column, origins) in &mut body.columns {
@@ -1414,12 +1709,6 @@ impl CteBody {
     /// column list a relation carries keeps its positions only through a
     /// plain `*`, and a new one is placed only over a body that is in order.
     fn settle_star(&mut self, query: &Query, result: &LineageResult) {
-        if query.pipe_operators.is_empty()
-            && let Some(positions) = lowest_positions(&query.body, result)
-            && positions.len() == self.own_items
-        {
-            self.own_positions = positions;
-        }
         let plain = is_plain_star_of_one(query);
         self.list_unplaced |= !self.star_list.is_empty() && !plain;
         self.over_lists = lists_guessed_name(&query.body, result)
@@ -1461,7 +1750,6 @@ impl CteBody {
                     .push((col.target_column.clone(), origin.into_iter().collect()));
             }
         }
-        body.own_items = body.columns.len();
         let own = &result.star_modifiers;
         if result.has_star && reads_unsure_relation(result) {
             body.star_modifiers.unmodelled = true;
@@ -1492,12 +1780,15 @@ impl CteBody {
                     lists.push((list, t.derived_list_unplaced, own_t.clone()));
                 }
                 body.star_reads_with_name |= t.star_reads_with_name;
+                for name in &t.derived_star_names {
+                    let listed = body.has_column(name)
+                        || body.star_names.iter().any(|n| n.eq_ignore_ascii_case(name));
+                    if own_t.column(name) != StarColumn::Excluded && !listed {
+                        body.star_names.push(name.clone());
+                    }
+                }
                 match t.binding {
                     TableBinding::Cte => {
-                        if let Some(read) = &t.body {
-                            body.replaced_names
-                                .extend(read.replaced_names.iter().cloned());
-                        }
                         // One entry per origin of a column: the ones after
                         // the first have `extra_source` set.
                         for column in t.cte_columns.chunk_by(|_, next| next.extra_source) {
@@ -1586,12 +1877,10 @@ impl CteBody {
             .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
-    /// Whether a column list gave the name `column` over the body's star, or
-    /// may have replaced it.
+    /// Whether a column list over the body's star gave the name `column`.
     fn lists(&self, column: &str) -> bool {
         self.star_list
             .iter()
-            .chain(&self.replaced_names)
             .any(|listed| listed.eq_ignore_ascii_case(column))
     }
 
@@ -2056,10 +2345,19 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
         if with.recursive {
             body_scope.insert(own_name, None);
         }
-        let body = match extract_query_lineage(&cte.query, &body_scope) {
-            Ok(inner) => {
+        let list = &cte.alias.columns;
+        let listed = ListedQuery::new(&cte.query, &body_scope, list).map(Arc::new);
+        let body = match listed.as_ref().and_then(ListedQuery::body) {
+            Some(read) => Ok(read),
+            None => extract_query_lineage(&cte.query, &body_scope).map(|inner| {
+                let mut body = CteBody::of_query(&cte.query, &inner, list, &[]);
+                body.query = listed;
+                (inner, body)
+            }),
+        };
+        let body = match body {
+            Ok((inner, mut body)) => {
                 collect_nested(&inner, &mut found);
-                let mut body = CteBody::of_query(&cte.query, &inner, &cte.alias.columns);
                 body.hides_table = found.reads_table(&own_name.value)
                     || body
                         .columns
@@ -2067,9 +2365,7 @@ fn walk_cte_bodies(query: &Query, outer: &CteScope) -> (NestedReads, CteScope) {
                         .flat_map(|(_, origins)| origins.iter().map(|(table, ..)| table))
                         .chain(&body.star_sources)
                         .any(|table| same_name(table, &own_name.value));
-                if let Some(narrowed) = body.narrowed.as_mut() {
-                    Arc::make_mut(narrowed).hides_table = body.hides_table;
-                }
+                body.share_hides_table();
                 Some(Arc::new(body))
             }
             Err(_) => None,
@@ -2114,61 +2410,6 @@ fn positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<bool>> {
         ) =>
         {
             positions(left, result)
-        }
-        _ => None,
-    }
-}
-
-/// The first output position, from 0, that each column group [`positions`]
-/// would give an item of `body` can sit at. A `*` takes at least one position,
-/// or none when it can leave columns out. `None` where the items do not name
-/// the outputs by position.
-fn lowest_positions(body: &SetExpr, result: &LineageResult) -> Option<Vec<usize>> {
-    match body {
-        SetExpr::Select(select)
-            if select.value_table_mode.is_none() && select.exclude.is_none() =>
-        {
-            let alias_map = early_alias_map(&result.source_tables);
-            let mut lowest = Vec::new();
-            let mut position = 0;
-            for item in &select.projection {
-                match item {
-                    SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-                        let may_be_empty = options.opt_ilike.is_some()
-                            || options.opt_exclude.is_some()
-                            || options.opt_except.is_some();
-                        position += usize::from(!may_be_empty);
-                        continue;
-                    }
-                    SelectItem::ExprWithAlias { .. } => lowest.push(position),
-                    SelectItem::UnnamedExpr(expr) => {
-                        if unnamed_entry(expr, &alias_map, &result.source_tables).is_some() {
-                            lowest.push(position);
-                        }
-                    }
-                    SelectItem::ExprWithAliases { aliases, .. } => {
-                        lowest.extend((position..).take(aliases.len()));
-                        position += aliases.len();
-                        continue;
-                    }
-                }
-                position += 1;
-            }
-            Some(lowest)
-        }
-        SetExpr::Query(inner) if inner.pipe_operators.is_empty() => {
-            lowest_positions(&inner.body, result)
-        }
-        SetExpr::SetOperation {
-            left,
-            set_quantifier,
-            ..
-        } if !matches!(
-            set_quantifier,
-            SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName
-        ) =>
-        {
-            lowest_positions(left, result)
         }
         _ => None,
     }
@@ -2775,6 +3016,10 @@ fn table_read(
         .map(|body| body.star_list.clone())
         .unwrap_or_default();
     let derived_list_unplaced = body.as_ref().is_some_and(|body| body.list_unplaced);
+    let derived_star_names = body
+        .as_ref()
+        .map(|body| body.star_names.clone())
+        .unwrap_or_default();
     let column_list = match (binding, alias) {
         (TableBinding::Physical, Some(a)) => {
             a.columns.iter().map(|c| c.name.value.clone()).collect()
@@ -2797,6 +3042,7 @@ fn table_read(
         narrowed: None,
         body,
         derived_in_order: false,
+        derived_star_names,
         derived_column_list,
         derived_list_unplaced,
     }
@@ -2814,7 +3060,7 @@ fn derived_read(
     inner: Option<&LineageResult>,
     alias: &TableAlias,
 ) -> TableReference {
-    let body = inner.map(|inner| CteBody::of_query(subquery, inner, &alias.columns));
+    let body = inner.map(|inner| CteBody::of_query(subquery, inner, &alias.columns, &[]));
     // The tables the inner query reads itself.
     let reads_itself = |source: &str| {
         inner.iter().flat_map(|q| &q.source_tables).any(|t| {
@@ -2894,6 +3140,7 @@ fn derived_read(
             over_lists: any_column.is_some() || body.is_some_and(|body| body.over_lists),
             narrowed: None,
             derived_in_order: body.is_some_and(|body| body.in_order),
+            derived_star_names: Vec::new(),
         }
     };
     if body.as_ref().is_some_and(|body| body.over_lists) {
@@ -2919,7 +3166,12 @@ fn extract_table_factor(
             let name = name.to_string();
             let (binding, body) = binding_of(&name, ctes);
             let some_cte = matches!(ctes.get(&name), WithRead::SomeCte);
-            let columns = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+            let mut columns = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+            let mut body = body;
+            if let Some(relisted) = body.as_ref().and_then(|body| body.relisted(columns)) {
+                body = Some(Arc::new(relisted));
+                columns = &[];
+            }
             let read = |body: Option<Arc<CteBody>>| {
                 table_read(&name, alias.as_ref(), binding, some_cte, body)
             };
