@@ -1653,21 +1653,24 @@ mod tests {
             })
             .collect();
 
-        let cases: Vec<(Box<dyn SqlDialect>, &str)> = vec![
+        let cases: Vec<(Box<dyn SqlDialect>, &str, &str)> = vec![
             (
                 Box::new(rocky_databricks::dialect::DatabricksSqlDialect),
                 "INTERVAL '3' DAY",
+                "`updated_at`",
             ),
             (
                 Box::new(rocky_snowflake::dialect::SnowflakeSqlDialect),
                 "INTERVAL '3 DAY'",
+                "\"UPDATED_AT\"",
             ),
             (
                 Box::new(rocky_bigquery::dialect::BigQueryDialect),
                 "INTERVAL 3 DAY",
+                "`updated_at`",
             ),
         ];
-        for (dialect, interval) in cases {
+        for (dialect, interval, column) in cases {
             let name = dialect.name();
             let target = dialect
                 .format_table_ref("project123", "silver", "fct")
@@ -1682,7 +1685,7 @@ mod tests {
             );
             assert!(
                 sql.contains(&format!(
-                    "(updated_at > (SELECT MAX(updated_at) - {interval} FROM {target}) \
+                    "({column} > (SELECT MAX({column}) - {interval} FROM {target}) \
                      OR NOT EXISTS (SELECT 1 FROM {target}))"
                 )),
                 "{name}: {sql}"
@@ -1876,7 +1879,7 @@ mod tests {
         )
         .await;
         assert!(
-            statements[0].contains("(Ts > (SELECT MAX(\"Ts\")"),
+            statements[0].contains("(\"ts\" > (SELECT MAX(\"Ts\")"),
             "{statements:?}"
         );
     }
@@ -1895,14 +1898,14 @@ mod tests {
         );
         let rows: [Row; 6] = [
             // The input holds `ts` and `"Ts"`.
-            (&["id", "ts"], None, "", "MAX(Ts)", "(Ts >"),
+            (&["id", "ts"], None, "", "MAX(\"ts\")", "(\"ts\" >"),
             // The target holds both; the input holds `ts` only.
             (
                 &["id", "ts", "Ts"],
                 Some("(\"Ts\" IS NOT NULL)"),
                 "",
-                "MAX(Ts)",
-                "(Ts >",
+                "MAX(\"ts\")",
+                "(\"ts\" >",
             ),
             // The mixed-case column of #3276.
             (&["id", "Ts"], None, "", "MAX(\"Ts\")", "(\"Ts\" >"),
@@ -1912,18 +1915,18 @@ mod tests {
                 Some("(\"Ts\" IS NOT NULL)"),
                 "",
                 "MAX(\"Ts\")",
-                "(Ts >",
+                "(\"ts\" >",
             ),
             // `filter_column` names an input column the target lacks.
             (
                 &["id", "ts"],
                 Some("(Ts IS NOT NULL)"),
                 "Ts",
-                "MAX(Ts)",
+                "MAX(\"ts\")",
                 "(\"Ts\" >",
             ),
             // The same, with a `ts` in the input too.
-            (&["id", "ts"], None, "Ts", "MAX(Ts)", "(Ts >"),
+            (&["id", "ts"], None, "Ts", "MAX(\"ts\")", "(\"ts\" >"),
         ];
         for (stored, missing, filter_column, max, compared) in rows {
             let warehouse = StoredCaseWarehouse {
@@ -1970,10 +1973,13 @@ mod tests {
         )
         .await;
         assert!(
-            statements[0].contains("_rocky_incremental.Ts >"),
+            statements[0].contains("_rocky_incremental.\"ts\" >"),
             "{statements:?}"
         );
-        assert!(statements[0].contains("SELECT MAX(Ts)"), "{statements:?}");
+        assert!(
+            statements[0].contains("SELECT MAX(\"ts\")"),
+            "{statements:?}"
+        );
     }
 
     /// #3276: `rocky estimate` spells the watermark from the target alone.

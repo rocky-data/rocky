@@ -74,7 +74,7 @@ The gate is off by default. Enable it with `skip_unchanged = true` under `[run]`
 A watermark is the timestamp of the newest row already loaded (see the [glossary](/reference/glossary/)). For `Incremental` and `Microbatch`, Rocky reads it from the **target table**, not the source, to avoid a race: new source rows can land mid-run, and the target's `MAX` reflects only what was written, so the next run picks those rows up.
 
 ```sql
-SELECT MAX(updated_at) FROM target.orders_summary
+SELECT MAX("updated_at") FROM target.orders_summary
 ```
 
 The value goes to the SQL generator, not the IR, so the IR's `recipe_hash` stays deterministic.

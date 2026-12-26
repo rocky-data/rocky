@@ -1405,7 +1405,7 @@ pub fn time_interval_partition_filter(
     // overridden).
     Ok(format!(
         "{tc} >= {start} AND {tc} < {end}",
-        tc = time_column,
+        tc = dialect.bare_column_identifier(time_column),
         start = dialect.timestamp_literal(&window.start),
         end = dialect.timestamp_literal(&window.end),
     ))
@@ -1614,7 +1614,12 @@ pub fn compact_from_ir(
             validation::validate_identifier(col)?;
         }
         optimize_sql.push_str("\n  ZORDER BY (");
-        optimize_sql.push_str(&ir.zorder_columns.join(", "));
+        let quoted: Vec<String> = ir
+            .zorder_columns
+            .iter()
+            .map(|c| dialect.bare_column_identifier(c))
+            .collect();
+        optimize_sql.push_str(&quoted.join(", "));
         optimize_sql.push(')');
     }
     statements.push(("compact small files".to_string(), optimize_sql));
@@ -2330,7 +2335,7 @@ mod tests {
             "_loaded_by".to_string(),
         ];
         let expected_head = "INSERT INTO acme_warehouse.staging__us_west__shopify.orders \
-                             (id, region, _loaded_by)\nSELECT id, region, _loaded_by FROM (\n\
+                             (\"id\", \"region\", \"_loaded_by\")\nSELECT \"id\", \"region\", \"_loaded_by\" FROM (\n\
                              SELECT *, CAST(NULL AS STRING) AS _loaded_by";
         let plain = generate_insert_sql(&sample_incremental_ir(), &dialect(), None, Some(&columns))
             .unwrap();
@@ -2839,7 +2844,7 @@ mod tests {
         ir
     }
 
-    const WATERMARK_PREDICATE: &str = "(updated_at > (SELECT MAX(updated_at) FROM \
+    const WATERMARK_PREDICATE: &str = "(\"updated_at\" > (SELECT MAX(\"updated_at\") FROM \
         cat.silver.fct_orders) OR NOT EXISTS (SELECT 1 FROM cat.silver.fct_orders))";
 
     /// WP6: with a watermark, an incremental run appends only rows past the
@@ -2876,7 +2881,7 @@ mod tests {
         .unwrap();
         assert!(
             named[0].starts_with(
-                "INSERT INTO cat.silver.fct_orders (amount, order_id)\nSELECT amount, order_id FROM ("
+                "INSERT INTO cat.silver.fct_orders (\"amount\", \"order_id\")\nSELECT \"amount\", \"order_id\" FROM ("
             ),
             "{}",
             named[0]
@@ -3401,11 +3406,11 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
         let sql = &stmts[0];
         assert!(sql.contains("USING DELTA"), "expected USING DELTA: {sql}");
         assert!(
-            sql.contains("PARTITIONED BY (region)"),
+            sql.contains("PARTITIONED BY (\"region\")"),
             "expected partition clause: {sql}"
         );
         assert!(
-            sql.contains("CLUSTER BY (id)"),
+            sql.contains("CLUSTER BY (\"id\")"),
             "expected cluster clause: {sql}"
         );
         assert!(
@@ -3440,7 +3445,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "expected USING ICEBERG: {sql}"
         );
         assert!(
-            sql.contains("PARTITIONED BY (region)"),
+            sql.contains("PARTITIONED BY (\"region\")"),
             "expected partition clause: {sql}"
         );
     }
@@ -3517,7 +3522,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "expected CTAS: {sql}"
         );
         assert!(
-            sql.contains("CLUSTER BY (id)"),
+            sql.contains("CLUSTER BY (\"id\")"),
             "expected cluster clause: {sql}"
         );
         // Plain table should NOT have USING DELTA/ICEBERG.
@@ -3570,7 +3575,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
         );
         assert!(!sql.contains("OR REPLACE"));
         assert!(
-            sql.contains("PARTITIONED BY (region)"),
+            sql.contains("PARTITIONED BY (\"region\")"),
             "initial DDL should include partitioning: {sql}"
         );
         assert!(
@@ -3600,7 +3605,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "initial DDL should use ICEBERG: {sql}"
         );
         assert!(
-            sql.contains("CLUSTER BY (user_id)"),
+            sql.contains("CLUSTER BY (\"user_id\")"),
             "initial DDL should include clustering: {sql}"
         );
     }
@@ -3654,7 +3659,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
         );
         assert!(!sql.contains("OR REPLACE"));
         assert!(
-            sql.contains("PARTITIONED BY (order_date)"),
+            sql.contains("PARTITIONED BY (\"order_date\")"),
             "bootstrap should include partitioning: {sql}"
         );
         assert!(
@@ -3719,7 +3724,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "initial DDL should use DELTA: {sql}"
         );
         assert!(
-            sql.contains("PARTITIONED BY (date_key)"),
+            sql.contains("PARTITIONED BY (\"date_key\")"),
             "should include partitioning: {sql}"
         );
     }
@@ -3749,7 +3754,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "initial DDL should use ICEBERG: {sql}"
         );
         assert!(
-            sql.contains("PARTITIONED BY (event_date)"),
+            sql.contains("PARTITIONED BY (\"event_date\")"),
             "should include partitioning: {sql}"
         );
         assert!(
@@ -3786,7 +3791,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "initial DDL should use ICEBERG: {sql}"
         );
         assert!(
-            sql.contains("PARTITIONED BY (region)"),
+            sql.contains("PARTITIONED BY (\"region\")"),
             "should include partitioning: {sql}"
         );
         assert!(
@@ -3820,7 +3825,7 @@ SELECT id, name, email FROM cat.sch.src WHERE active = true";
             "FullRefresh initial DDL should use ICEBERG: {sql}"
         );
         assert!(
-            sql.contains("PARTITIONED BY (region)"),
+            sql.contains("PARTITIONED BY (\"region\")"),
             "FullRefresh initial DDL should include partitioning: {sql}"
         );
     }
