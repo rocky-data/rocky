@@ -34,6 +34,8 @@ pub(super) struct IncrementalRun {
     /// The target's `MAX(<watermark>)` before this run, rendered as text.
     /// `None` when the target is empty.
     pub prior_watermark: Option<String>,
+    /// The watermark names the statements were written with.
+    pub watermark: WatermarkSpelling,
     /// Operator-visible actions taken (columns added).
     pub notes: Vec<String>,
 }
@@ -213,6 +215,7 @@ pub(super) async fn prepare(
     Ok(Some(IncrementalRun {
         exec_stmts,
         prior_watermark,
+        watermark,
         notes,
     }))
 }
@@ -902,6 +905,25 @@ pub(super) async fn watermark_identifier(
     watermark_reaching(column, &stored, dialect).unwrap_or_else(|| column.to_string())
 }
 
+/// The statements `rocky estimate` explains for `model_ir`, with the watermark
+/// of an `incremental` model spelled as the target stores it (#3276).
+///
+/// # Errors
+///
+/// The refusals of the SQL generation.
+pub(super) async fn estimate_sql(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+) -> std::result::Result<Vec<String>, rocky_core::sql_gen::SqlGenError> {
+    match watermark_spelling_for_estimate(model_ir, warehouse, dialect).await {
+        Some(watermark) => rocky_core::sql_gen::generate_incremental_transformation_sql_spelled(
+            model_ir, dialect, None, &watermark,
+        ),
+        None => rocky_core::sql_gen::generate_transformation_sql(model_ir, dialect),
+    }
+}
+
 /// The watermark names for `rocky estimate`, which runs no model SQL: it
 /// describes the target and nothing else. `None` when the model or dialect
 /// needs none.
@@ -909,7 +931,7 @@ pub(super) async fn watermark_identifier(
 /// The model's output and input columns are not known here, so both sides take
 /// the target's spelling. An `@incremental_filter` column the target does not
 /// hold stays bare, and the `EXPLAIN` that follows reports a wrong name.
-pub(super) async fn watermark_spelling_for_estimate(
+async fn watermark_spelling_for_estimate(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
@@ -979,7 +1001,8 @@ fn split_qualifier(filter: &str) -> (&str, &str) {
 ///
 /// # Errors
 ///
-/// A retryable failure of a zero-row query that tries a spelling.
+/// A failure of a zero-row query that tries a spelling, unless the server says
+/// the column does not exist.
 async fn watermark_spelling(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
@@ -1040,30 +1063,33 @@ async fn watermark_spelling(
 }
 
 /// Whether the server resolves `column` as the `@incremental_filter` column in
-/// the model's SQL, tried with a zero-row query.
+/// the model's SQL, tried with a zero-row query. The query writes the name as
+/// the load does, so a reserved word is tested in quotes.
 ///
 /// # Errors
 ///
-/// A retryable failure of that query.
+/// Any failure other than an undefined column. A timeout or a lock says nothing
+/// about the name. Reading it as "no" would move the filter to another column
+/// than `MAX(...)` reads, and skip rows or load them twice.
 async fn filter_resolves(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
     dialect: &dyn SqlDialect,
     column: &str,
 ) -> Result<bool> {
+    let written = rocky_core::incremental_filter::quote_column_part(column, dialect);
     let body = rocky_core::incremental_filter::replace_placeholders(
         &model_ir.sql,
-        &format!("({column} IS NOT NULL)"),
+        &format!("({written} IS NOT NULL)"),
     );
     let probe = dialect.wrap_select_limited(&format!("\n{body}\n"), "_rocky_probe", "*", 0);
     match warehouse.execute_query(&probe).await {
         Ok(_) => Ok(true),
-        Err(e) if warehouse.classify_failure(&e).is_retryable() => Err(anyhow::Error::from(e)
-            .context(format!(
-                "model '{}': reading the spelling of its filter column failed",
-                model_ir.name
-            ))),
-        Err(_) => Ok(false),
+        Err(e) if warehouse.is_missing_column_error(&e) => Ok(false),
+        Err(e) => Err(anyhow::Error::from(e).context(format!(
+            "model '{}': testing whether its input has the filter column {written} failed",
+            model_ir.name
+        ))),
     }
 }
 
@@ -1731,15 +1757,18 @@ mod tests {
         ));
     }
 
+    use rocky_postgres::connector::PgError;
+
     /// A PostgreSQL-like warehouse for one `incremental` model. The model
     /// outputs `outputs`, the target holds `stored`. A query that names
-    /// `missing` fails as an unknown column.
+    /// `missing` fails with `sqlstate`, by default an unknown column.
     #[derive(Default)]
     struct StoredCaseWarehouse {
         dialect: rocky_postgres::dialect::PostgresDialect,
         outputs: &'static [&'static str],
         stored: &'static [&'static str],
         missing: Option<&'static str>,
+        sqlstate: Option<&'static str>,
         queries: std::sync::Mutex<Vec<String>>,
         statements: std::sync::Mutex<Vec<String>>,
     }
@@ -1748,6 +1777,13 @@ mod tests {
     impl WarehouseAdapter for StoredCaseWarehouse {
         fn dialect(&self) -> &dyn SqlDialect {
             &self.dialect
+        }
+
+        fn is_missing_column_error(&self, error: &rocky_core::traits::AdapterError) -> bool {
+            error
+                .inner()
+                .downcast_ref::<PgError>()
+                .is_some_and(PgError::is_missing_column)
         }
 
         async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
@@ -1763,7 +1799,12 @@ mod tests {
             if let Some(missing) = self.missing
                 && sql.contains(missing)
             {
-                return Err(rocky_core::traits::AdapterError::msg("unknown column"));
+                return Err(rocky_core::traits::AdapterError::new(PgError::Query {
+                    sqlstate: self.sqlstate.unwrap_or("42703").to_string(),
+                    message: "refused".to_string(),
+                    detail: None,
+                    hint: None,
+                }));
             }
             Ok(rocky_core::traits::QueryResult {
                 columns: self.outputs.iter().map(ToString::to_string).collect(),
@@ -1793,6 +1834,17 @@ mod tests {
     }
 
     async fn prepare_on(warehouse: &StoredCaseWarehouse, strategy: &str, sql: &str) -> Vec<String> {
+        try_prepare_on(warehouse, strategy, sql)
+            .await
+            .unwrap()
+            .exec_stmts
+    }
+
+    async fn try_prepare_on(
+        warehouse: &StoredCaseWarehouse,
+        strategy: &str,
+        sql: &str,
+    ) -> Result<IncrementalRun> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("inc.toml"),
@@ -1821,9 +1873,7 @@ mod tests {
             .collect();
         prepare(&model, &model_ir, warehouse, &warehouse.dialect)
             .await
-            .unwrap()
-            .unwrap()
-            .exec_stmts
+            .map(|run| run.expect("the target exists"))
     }
 
     /// #3276: `MAX(...)` and the comparison name the stored column.
@@ -1920,7 +1970,7 @@ mod tests {
             // `filter_column` names an input column the target lacks.
             (
                 &["id", "ts"],
-                Some("(Ts IS NOT NULL)"),
+                Some("(\"ts\" IS NOT NULL)"),
                 "Ts",
                 "MAX(\"ts\")",
                 "(\"Ts\" >",
@@ -1957,6 +2007,76 @@ mod tests {
         }
     }
 
+    /// #3276: only an undefined column moves the filter to another name. After
+    /// any other failure of the zero-row query, the input may still hold it, so
+    /// the run fails and tries no second name.
+    #[tokio::test]
+    async fn a_filter_test_that_fails_otherwise_stops_the_run() {
+        for (stored, tested) in [
+            (&["id", "ts"][..], "(\"ts\" IS NOT NULL)"),
+            (&["id", "Ts"], "(\"Ts\" IS NOT NULL)"),
+        ] {
+            // Lock timeout, statement timeout, permission, ambiguous column,
+            // syntax error, serialization failure.
+            for sqlstate in ["55P03", "57014", "42501", "42702", "42601", "40001"] {
+                let warehouse = StoredCaseWarehouse {
+                    outputs: stored,
+                    stored,
+                    missing: Some(tested),
+                    sqlstate: Some(sqlstate),
+                    ..Default::default()
+                };
+                let error = try_prepare_on(
+                    &warehouse,
+                    "timestamp_column = \"Ts\"",
+                    "SELECT * FROM src.e WHERE @incremental_filter",
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("has the filter column"),
+                    "{sqlstate}: {error:#}"
+                );
+                let queries = warehouse.queries.lock().unwrap();
+                let tests = queries.iter().filter(|q| q.contains("IS NOT NULL"));
+                assert_eq!(tests.count(), 1, "{sqlstate}: {queries:?}");
+            }
+        }
+    }
+
+    /// #3276: the zero-row query writes the name as the load does. Written
+    /// without quotes, a reserved word is a syntax error there.
+    #[tokio::test]
+    async fn a_reserved_word_is_tested_as_the_load_writes_it() {
+        for (strategy, tested) in [
+            ("timestamp_column = \"Order\"", "(\"order\" IS NOT NULL)"),
+            (
+                "timestamp_column = \"Order\"\nfilter_column = \"e.Order\"",
+                "(e.\"order\" IS NOT NULL)",
+            ),
+        ] {
+            let warehouse = StoredCaseWarehouse {
+                outputs: &["id", "order"],
+                stored: &["id", "order"],
+                missing: Some("Order IS NOT NULL"),
+                sqlstate: Some("42601"),
+                ..Default::default()
+            };
+            let statements = prepare_on(
+                &warehouse,
+                strategy,
+                "SELECT * FROM src.e AS e WHERE @incremental_filter",
+            )
+            .await;
+            assert!(
+                statements[0].contains("\"order\" > (SELECT MAX(\"order\")"),
+                "{statements:?}"
+            );
+            let queries = warehouse.queries.lock().unwrap();
+            assert!(queries.iter().any(|q| q.contains(tested)), "{queries:?}");
+        }
+    }
+
     /// #3276: without a placeholder the comparison reads the output column,
     /// which stays bare when the output holds the folded name.
     #[tokio::test]
@@ -1985,15 +2105,14 @@ mod tests {
     /// #3276: `rocky estimate` spells the watermark from the target alone.
     #[tokio::test]
     async fn an_estimate_spells_the_watermark_from_the_target() {
-        for (stored, filter_column, max, compared) in [
-            (&["id", "Ts"][..], None, Some("\"Ts\""), Some("\"Ts\"")),
+        for (stored, filter_column, compared) in [
+            (&["id", "Ts"][..], None, "(\"Ts\" > (SELECT MAX(\"Ts\")"),
             (
                 &["id", "Ts"],
                 Some("e.Ts"),
-                Some("\"Ts\""),
-                Some("e.\"Ts\""),
+                "(e.\"Ts\" > (SELECT MAX(\"Ts\")",
             ),
-            (&["id", "ts", "Ts"], None, None, None),
+            (&["id", "ts", "Ts"], None, "(\"ts\" > (SELECT MAX(\"ts\")"),
         ] {
             let warehouse = StoredCaseWarehouse {
                 stored,
@@ -2021,11 +2140,13 @@ mod tests {
                 None,
                 None,
             );
-            let spelling = watermark_spelling_for_estimate(&ir, &warehouse, &warehouse.dialect)
+            let statements = estimate_sql(&ir, &warehouse, &warehouse.dialect)
                 .await
                 .unwrap();
-            assert_eq!(spelling.max.as_deref(), max, "{stored:?}");
-            assert_eq!(spelling.compared.as_deref(), compared, "{stored:?}");
+            assert!(
+                statements[0].contains(compared),
+                "{stored:?}: {statements:?}"
+            );
             assert!(warehouse.queries.lock().unwrap().is_empty());
         }
     }

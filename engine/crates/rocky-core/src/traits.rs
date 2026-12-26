@@ -471,6 +471,13 @@ pub trait WarehouseAdapter: Send + Sync {
         false
     }
 
+    /// Whether a failed query proves that a column it names does not exist.
+    /// Every other failure (a timeout, a lock, a syntax or permission error)
+    /// must return false: it says nothing about the column.
+    fn is_missing_column_error(&self, _error: &AdapterError) -> bool {
+        false
+    }
+
     /// Does the warehouse treat a QUOTED identifier's case as part of object
     /// identity, as observed right now?
     ///

@@ -1,5 +1,9 @@
 import * as vscode from "vscode";
-import { runRockyJsonWithProgress, showRockyError } from "../rockyCli";
+import {
+  RockyCliError,
+  runRockyJsonWithProgress,
+  showRockyError,
+} from "../rockyCli";
 import type {
   CompareResult,
   DiscoverResult,
@@ -8,6 +12,13 @@ import type {
 } from "../types/rockyJson";
 import { resolveProjectRoot } from "../config";
 import { recordPlanCost } from "../planCostStore";
+import {
+  PLAN_BASE_REF,
+  planVerdict,
+  planVerdictHeadline,
+  renderPlanVerdict,
+  type PlanVerdict,
+} from "../planVerdict";
 import { showRunSummary } from "../webviews/runSummary";
 import {
   confirmAction,
@@ -72,32 +83,75 @@ export async function plan(): Promise<void> {
     // Run in the project root the Inspector resolves, so the recorded cost
     // is for the same project the overlay shows.
     const cwd = resolveProjectRoot();
-    const result = await runRockyJsonWithProgress<PlanResult>(
-      `Planning pipeline (${filter})...`,
-      ["plan", "--filter", filter, "--output", "json"],
-      { timeoutMs: 60000, cwd },
-    );
+    const { result, verdict } = await runPlan(filter, cwd);
 
     // Keep the estimate for the Inspector's cost overlay ("from last plan").
     recordPlanCost(result, filter, cwd);
 
     const statements = result.statements ?? [];
-    if (statements.length === 0) {
-      vscode.window.showInformationMessage("Rocky plan: no statements.");
+    const hasFindings =
+      verdict.kind === "checked" && verdict.verdict.findings.length > 0;
+    if (statements.length === 0 && !hasFindings) {
+      vscode.window.showInformationMessage(
+        `Rocky plan: no statements. ${planVerdictHeadline(verdict)}`,
+      );
       return;
     }
 
-    const sql = statements
-      .map(
-        (s) =>
-          `-- [${s.purpose ?? "?"}] ${s.target ?? ""}\n${(s.sql ?? "").trim()};`,
-      )
-      .join("\n\n");
+    const sql =
+      statements.length === 0
+        ? "-- No statements."
+        : statements
+            .map(
+              (s) =>
+                `-- [${s.purpose ?? "?"}] ${s.target ?? ""}\n${(s.sql ?? "").trim()};`,
+            )
+            .join("\n\n");
 
-    await showSqlInEditor(sql);
+    await showSqlInEditor(`${renderPlanVerdict(verdict)}\n\n${sql}`);
   } catch (err) {
     showRockyError("Plan failed", err);
   }
+}
+
+/**
+ * Plan with the breaking-change check. If that fails, plan again without it:
+ * the check compiles the project twice more, so it can hit the timeout, and an
+ * old CLI may not know the flag. A plan that fails both times throws.
+ */
+async function runPlan(
+  filter: string,
+  cwd: string | undefined,
+): Promise<{ result: PlanResult; verdict: PlanVerdict }> {
+  const args = ["plan", "--filter", filter, "--output", "json"];
+  const opts = { timeoutMs: 60000, cwd };
+  try {
+    const result = await runRockyJsonWithProgress<PlanResult>(
+      `Planning pipeline (${filter})...`,
+      [...args, "--semantic", "--base", PLAN_BASE_REF],
+      opts,
+    );
+    return { result, verdict: planVerdict(result) };
+  } catch (err) {
+    if (err instanceof RockyCliError && err.cancelled) throw err;
+    const result = await runRockyJsonWithProgress<PlanResult>(
+      `Planning pipeline (${filter}) without the breaking-change check...`,
+      args,
+      opts,
+    );
+    return { result, verdict: { kind: "failed", reason: failureReason(err) } };
+  }
+}
+
+/** One line for the plan view. The output channel holds the full error. */
+function failureReason(err: unknown): string {
+  const stderr = err instanceof RockyCliError ? err.stderr : "";
+  const message = err instanceof Error ? err.message : String(err);
+  // The CLI also logs to stderr, so take the error line, not the first line.
+  const line =
+    stderr.split("\n").find((l) => /^error\b/i.test(l)) ??
+    message.split("\n")[0];
+  return line.trim();
 }
 
 export async function discover(): Promise<void> {

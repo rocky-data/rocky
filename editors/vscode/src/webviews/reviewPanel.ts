@@ -27,6 +27,12 @@ export function formatBreakingChange(c: BreakingChange): string {
       return `nullability changed: ${at}`;
     case "column_reordered":
       return `column reordered: ${at}`;
+    case "target_renamed":
+      return `target renamed: ${at} (${c.old} → ${c.new})`;
+    case "materialization_strategy_changed":
+      return `materialization changed: ${at} (${c.old_strategy} → ${c.new_strategy})`;
+    case "sql_body_changed":
+      return `SQL changed: ${at}`;
     default:
       return `${String(c.kind)}: ${at}`;
   }

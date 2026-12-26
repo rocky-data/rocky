@@ -243,8 +243,11 @@ pub(crate) fn no_watermark_refused(model_ir: &ModelIr) -> SqlGenError {
 }
 
 /// `column` or `alias.column` with the column quoted. The alias stays as
-/// written, because the model's own SQL declares it.
-fn quote_column_part(filter: &str, dialect: &dyn SqlDialect) -> String {
+/// written, because the model's own SQL declares it. This is the left side of
+/// the `@incremental_filter` comparison, so a query that tests a name has to
+/// render it here too.
+#[must_use]
+pub fn quote_column_part(filter: &str, dialect: &dyn SqlDialect) -> String {
     match filter.rsplit_once('.') {
         Some((alias, column)) => format!("{alias}.{}", dialect.bare_column_identifier(column)),
         None => dialect.bare_column_identifier(filter),
@@ -273,8 +276,8 @@ fn bound_expr(wm: &Watermark<'_>, dialect: &dyn SqlDialect) -> String {
 }
 
 /// The two sides of the comparison an incremental run applies, taken from
-/// the same resolution [`incremental_select`] uses. `rocky run` renders its
-/// run note from this, so the note cannot drift from the SQL.
+/// the same resolution [`incremental_select_spelled`] uses. `rocky run`
+/// renders its run note from this, so the note cannot drift from the SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredicateSummary {
     /// What is compared: `filter_column` (or the watermark column) at an
@@ -285,7 +288,8 @@ pub struct PredicateSummary {
     pub bound: String,
 }
 
-/// [`PredicateSummary`] for an incremental run of `model_ir` on `dialect`.
+/// [`PredicateSummary`] for an incremental run of `model_ir` on `dialect` with
+/// the watermark names of `spelling`.
 ///
 /// # Errors
 ///
@@ -293,12 +297,14 @@ pub struct PredicateSummary {
 pub fn predicate_summary(
     model_ir: &ModelIr,
     dialect: &dyn SqlDialect,
+    spelling: &WatermarkSpelling,
 ) -> Result<PredicateSummary, SqlGenError> {
-    let wm = watermark_of(model_ir)?;
-    let compared = if has_placeholder(&model_ir.sql) {
+    let placeholder = has_placeholder(&model_ir.sql);
+    let (wm, output) = spelled_watermark(model_ir, spelling, placeholder)?;
+    let compared = if placeholder {
         quote_column_part(wm.filter, dialect)
     } else {
-        dialect.bare_column_identifier(wm.column)
+        dialect.bare_column_identifier(output)
     };
     Ok(PredicateSummary {
         compared,
@@ -317,6 +323,29 @@ pub struct WatermarkSpelling {
     /// The left side of the comparison: the `@incremental_filter` column, or
     /// the model's output watermark column when there is no placeholder.
     pub compared: Option<String>,
+}
+
+/// The validated watermark of `model_ir` with the names of `spelling`, and the
+/// model's output watermark column, which a model without a placeholder is
+/// filtered on.
+fn spelled_watermark<'a>(
+    model_ir: &'a ModelIr,
+    spelling: &'a WatermarkSpelling,
+    placeholder: bool,
+) -> Result<(Watermark<'a>, &'a str), SqlGenError> {
+    // `watermark_of` validated the configured names. A spelling replaces one
+    // only after that, with the same name in the stored case.
+    let mut wm = watermark_of(model_ir)?;
+    let mut output = wm.column;
+    if let Some(max) = &spelling.max {
+        wm.column = max;
+    }
+    match &spelling.compared {
+        Some(compared) if placeholder => wm.filter = compared,
+        Some(compared) => output = compared,
+        None => {}
+    }
+    Ok((wm, output))
 }
 
 /// The `SELECT` an `incremental` transformation model loads in `mode`.
@@ -350,23 +379,9 @@ pub fn incremental_select_spelled(
     mode: FilterMode<'_>,
     spelling: &WatermarkSpelling,
 ) -> Result<String, SqlGenError> {
-    let mut wm = watermark_of(model_ir)?;
     let sql = model_ir.sql.as_str();
     let placeholder = has_placeholder(sql);
-    // `watermark_of` validated the configured names. A spelling replaces one
-    // only after that, with the same name in the stored case.
-    let configured = wm.column;
-    if let Some(max) = &spelling.max {
-        wm.column = max;
-    }
-    let output = spelling
-        .compared
-        .as_deref()
-        .filter(|_| !placeholder)
-        .unwrap_or(configured);
-    if let Some(filter) = spelling.compared.as_deref().filter(|_| placeholder) {
-        wm.filter = filter;
-    }
+    let (wm, output) = spelled_watermark(model_ir, spelling, placeholder)?;
     if placeholder {
         return Ok(match mode {
             FilterMode::Unfiltered => replace_placeholders(sql, dialect.true_predicate()),
@@ -649,7 +664,7 @@ mod tests {
             }),
             Some("o.loaded_at"),
         );
-        let p = predicate_summary(&m, &Ansi).unwrap();
+        let p = predicate_summary(&m, &Ansi, &WatermarkSpelling::default()).unwrap();
         assert_eq!(p.compared, "o.\"loaded_at\"");
         assert_eq!(p.bound, "MAX(\"updated_at\") - INTERVAL '3' DAY");
         let sql =
@@ -663,7 +678,7 @@ mod tests {
         );
         // No placeholder: the output watermark column, no lookback.
         let wrapped = ir("SELECT id, updated_at FROM raw.orders", "updated_at", None);
-        let p = predicate_summary(&wrapped, &Ansi).unwrap();
+        let p = predicate_summary(&wrapped, &Ansi, &WatermarkSpelling::default()).unwrap();
         assert_eq!(
             (p.compared.as_str(), p.bound.as_str()),
             ("\"updated_at\"", "MAX(\"updated_at\")")

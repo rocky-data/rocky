@@ -19501,6 +19501,7 @@ async fn execute_one_plain_model(
                         model_name,
                         &model_ir,
                         warehouse.dialect(),
+                        &run.watermark,
                         run.prior_watermark.as_deref(),
                         after,
                     ),
@@ -19631,6 +19632,7 @@ fn incremental_load_note(
     model_name: &str,
     model_ir: &rocky_ir::ModelIr,
     dialect: &dyn rocky_core::traits::SqlDialect,
+    spelling: &rocky_core::incremental_filter::WatermarkSpelling,
     prior_watermark: Option<&str>,
     after: &str,
 ) -> String {
@@ -19641,7 +19643,7 @@ fn incremental_load_note(
         } => timestamp_column.as_str(),
         _ => "",
     };
-    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect) {
+    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect, spelling) {
         Ok(p) => format!(
             "Incremental load of model '{model_name}': rows with {} > {} over the target, \
              where MAX({timestamp_column}) was {before} before this run; \
@@ -24025,15 +24027,18 @@ mod tests {
             None,
         );
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let spelling = rocky_core::incremental_filter::WatermarkSpelling::default();
         let note = super::incremental_load_note(
             "fct",
             &model_ir,
             &dialect,
+            &spelling,
             Some("2026-01-05 00:00:00"),
             "2026-01-06 00:00:00",
         );
         let summary =
-            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect).unwrap();
+            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect, &spelling)
+                .unwrap();
         assert!(
             note.contains(&format!("rows with o.\"loaded_at\" > {}", summary.bound)),
             "{note}"
@@ -33882,7 +33887,7 @@ timestamp_column = "ts"
         let model_timings = std::collections::HashMap::new();
         let surrogate_keys = std::collections::HashMap::new();
         let warehouse = MixedCaseWarehouse::new(&["id", "Ts"], &["id", "Ts"]);
-        super::execute_one_plain_model(
+        let output = super::execute_one_plain_model(
             &model,
             &warehouse,
             &warehouse.dialect,
@@ -33900,6 +33905,15 @@ timestamp_column = "ts"
         )
         .await
         .unwrap();
+        // The run note names the columns the SQL compared.
+        assert!(
+            output
+                .notes
+                .iter()
+                .any(|n| n.contains("rows with \"Ts\" > MAX(\"Ts\")")),
+            "{:?}",
+            output.notes
+        );
         let queries = warehouse.queries.lock().unwrap();
         let reads: Vec<&String> = queries.iter().filter(|q| q.contains("MAX(")).collect();
         // One read before the load and one after it.

@@ -231,30 +231,17 @@ pub(crate) async fn compute_estimate_as(
         }
 
         // The same for an `incremental` model's watermark (#3276).
-        let watermark = if dialect.needs_stored_column_spelling() {
+        if dialect.needs_stored_column_spelling() {
             access.check_deadline()?;
-            super::run_incremental::watermark_spelling_for_estimate(
-                &model_ir,
-                warehouse_adapter.as_ref(),
-                dialect,
-            )
-            .await
-        } else {
-            None
-        };
+        }
+        let generated =
+            super::run_incremental::estimate_sql(&model_ir, warehouse_adapter.as_ref(), dialect)
+                .await;
 
         // A DuckDB database is open read-only, and DuckDB refuses to plan a
         // write there, so the model's input query is what gets explained.
         // DuckDB's partition replacement is several statements by design;
         // every other generated string is checked first.
-        let generated = match &watermark {
-            Some(watermark) => {
-                rocky_core::sql_gen::generate_incremental_transformation_sql_spelled(
-                    &model_ir, dialect, None, watermark,
-                )
-            }
-            None => rocky_core::sql_gen::generate_transformation_sql(&model_ir, dialect),
-        };
         let checked = generated
             .map_err(|e| format!("SQL generation: {e}"))
             .and_then(|statements| {
