@@ -8408,7 +8408,7 @@ mod tests {
             model_history_output(&state_path, "revenue_daily", None, false, 20).unwrap()
         };
         assert_eq!(text, reference_bytes(&expected));
-        let history: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let history = serde_json::to_value(&expected).unwrap();
         let entry = &history["executions"][0];
         assert_eq!(entry["run_id"], "run-1");
         assert!(entry["finished_at"].is_string(), "{entry}");
