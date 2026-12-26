@@ -36,7 +36,7 @@ pub fn run_fmt(paths: &[PathBuf], check_only: bool) -> Result<()> {
             eprintln!("would reformat: {}", file.display());
             unformatted.push(file.clone());
         } else {
-            std::fs::write(file, &formatted)
+            rocky_core::staged_file::replace_file(file, formatted.as_bytes())
                 .with_context(|| format!("writing {}", file.display()))?;
             eprintln!("reformatted: {}", file.display());
         }
@@ -126,6 +126,31 @@ mod tests {
 
         let content = std::fs::read_to_string(&file).unwrap();
         assert_eq!(content, "from orders\n\n\nwhere true\n");
+    }
+
+    /// A rewrite that cannot complete leaves the file whole (#3282). A
+    /// read-only directory stands in for the full disk: an in-place write
+    /// would succeed there, a staged one cannot.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rewrite_leaves_the_file_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.rocky");
+        std::fs::write(&file, "  from orders   \n").unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        // Root writes into a read-only directory anyway.
+        let root = std::fs::File::create(dir.path().join("probe")).is_ok();
+        let result = run_fmt(std::slice::from_ref(&file), false);
+        mode(0o755).unwrap();
+        if !root {
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "  from orders   \n"
+            );
+        }
     }
 
     #[test]
