@@ -143,14 +143,22 @@ jobs:
           echo "connectors=true" >> "$GITHUB_OUTPUT"
           echo "engine=true"
 
+  # The suite runs as two shards on two runners. Each shard builds everything
+  # and runs half of the tests, so every test still runs on every PR. The
+  # `Test` job below is the required check. The job id stays `test` because it
+  # is part of the rust-cache key.
   test:
-    name: Test
+    name: Test shard ${{ matrix.shard }}/2
     needs: changes
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     # Skip only on a positive "false" from the detection job. An empty output
     # (the detection job itself failed) runs the suite — fail closed.
     if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
     runs-on: ubuntu-latest
-    # Warm runs take 12 to 16 minutes. A PR that changes a Cargo.toml misses
+    # A warm shard takes about 14 minutes. A PR that changes a Cargo.toml misses
     # main's cache and rebuilds the dependencies, which takes about 27 to 35.
     # 45 leaves room for that and still stops a hang.
     timeout-minutes: 45
@@ -246,15 +254,18 @@ jobs:
         # behind "N tests were not run due to test failure" (#1405). Retries
         # are deliberately NOT added — they would bury a real intermittent
         # hang, which is the defect #1405 exists to keep visible.
-        run: cargo nextest run --all-features --no-fail-fast
+        run: cargo nextest run --all-features --no-fail-fast --partition hash:${{ matrix.shard }}/2
       # Without `ROCKY_TEST_VALKEY_URL` the live Valkey tests pass by skipping,
       # so the step above proves nothing about them. This step sets it and
       # runs only them (already built; nextest fails if the filter matches
       # no test). Only the idempotency tests are pointed at the server.
+      # The package is chosen in the filter, not with `-p`: `-p` resolves
+      # other dependency features and compiles rocky-core a second time.
       - name: Run live Valkey idempotency tests
+        if: matrix.shard == 2
         env:
           ROCKY_TEST_VALKEY_URL: redis://localhost:6379
-        run: cargo nextest run -p rocky-core --all-features --no-fail-fast --no-tests=fail -E 'test(/idempotency::tests::live_/)'
+        run: cargo nextest run --all-features --no-fail-fast --no-tests=fail -E 'package(rocky-core) & test(/idempotency::tests::live_/)'
       # Replays recorded model responses through the real `rocky ai-contract`
       # (both recording sets) and gates on every item's outcome matching the
       # set's golden file, and on each set's pinned verdict. No key and no
@@ -266,6 +277,7 @@ jobs:
       # intentional prompt change must rehash the recordings and refresh the
       # goldens in the same PR (see engine/evals/README.md).
       - name: Contract-quality replay
+        if: matrix.shard == 1
         run: |
           test -x target/debug/rocky || cargo build -p rocky --all-features
           cd evals && ROCKY_BIN="$GITHUB_WORKSPACE/engine/target/debug/rocky" python3 run_evals.py --contract-quality
@@ -276,6 +288,23 @@ jobs:
         run: |
           log=$(sudo dmesg) || { echo "::error::could not read the kernel log"; exit 1; }
           grep -iE 'out of memory|oom-kill|killed process|blocked for more than|hung_task' <<<"$log" || echo "no OOM kills or hung tasks in dmesg"
+
+  # The required check. It passes only when both shards passed. It skips only
+  # when the shards skip because no engine file changed.
+  test-result:
+    name: Test
+    needs: [changes, test]
+    if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both test shards
+        working-directory: .
+        env:
+          SHARDS: ${{ needs.test.result }}
+        run: |
+          echo "test shards: $SHARDS"
+          test "$SHARDS" = success
 
   clippy:
     name: Clippy
@@ -364,7 +393,7 @@ jobs:
   #
   # Root cause when this guard was added: v1.39.0 linux release shipped
   # without `--features valkey`, every EKS code-server cold-started with
-  # `failed to build [adapter.fivetran.cache] backend` (gold-dev 2026-05-20).
+  # `failed to build [adapter.fivetran.cache] backend` (2026-05-20).
   release-build-smoke:
     name: Release-build smoke (valkey feature)
     needs: [changes, ui]
