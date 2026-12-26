@@ -14470,6 +14470,24 @@ fn adopt_unchecked_contract_type_errors(
     executing.has_errors = true;
 }
 
+/// The tables `model`'s SQL reads, named as the warehouse is asked for them.
+///
+/// Lower-cased, except where the model's warehouse matches names by exact
+/// spelling (ClickHouse): there `Main.Orders` and `main.orders` are two
+/// tables, so each name keeps the spelling of the SQL (#3273).
+pub(crate) fn source_reads(
+    sql: &str,
+    dialects: &rocky_compiler::operand_check::TargetDialects,
+    model: &str,
+) -> Result<Vec<String>, String> {
+    let parse = dialects.parse_dialect(model);
+    if dialects.matches_names_exactly(model) {
+        rocky_sql::lineage::table_reads_spelled(sql, parse).map(|reads| reads.tables)
+    } else {
+        rocky_sql::lineage::referenced_tables_with(sql, parse)
+    }
+}
+
 /// Describe the external sources behind each contract type the compile could
 /// not check, and behind each `nullable = false` contract it refused.
 ///
@@ -14516,9 +14534,10 @@ pub(crate) async fn describe_sources_for_unchecked_contract_types(
         };
         // A model whose SQL does not parse here contributes no sources; its
         // contract types stay unchecked, as before.
-        let Ok(tables) = rocky_sql::lineage::referenced_tables_with(
+        let Ok(tables) = source_reads(
             &project_model.sql,
-            compile_result.project.target_dialects.parse_dialect(model),
+            &compile_result.project.target_dialects,
+            model,
         ) else {
             continue;
         };
@@ -41467,6 +41486,94 @@ backend = "local"
         conn.execute_sql("CREATE TABLE main.fct AS SELECT 'kept' AS order_id")
             .expect("existing table");
         (dir, models)
+    }
+
+    /// #3273: `Main.Orders` and `main.orders` are two tables on ClickHouse, so
+    /// the source is described, and keyed, as the SQL spells it. A warehouse
+    /// that ignores case keeps the lower-cased name.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn sources_are_described_as_spelled_where_names_match_exactly() {
+        use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+
+        /// Records each table it is asked to describe.
+        struct Recorder {
+            dialect: rocky_duckdb::dialect::DuckDbSqlDialect,
+            described: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WarehouseAdapter for Recorder {
+            fn dialect(&self) -> &dyn rocky_core::traits::SqlDialect {
+                &self.dialect
+            }
+
+            async fn execute_statement(&self, _: &str) -> rocky_core::traits::AdapterResult<()> {
+                unreachable!("a describe writes nothing")
+            }
+
+            async fn execute_query(
+                &self,
+                _: &str,
+            ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+                unreachable!("a describe runs no query")
+            }
+
+            async fn describe_table(
+                &self,
+                table: &TableRef,
+            ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+                self.described
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}.{}", table.schema, table.table));
+                Ok(vec![ColumnInfo {
+                    name: "order_id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: true,
+                }])
+            }
+        }
+
+        let clickhouse = TargetDialects::uniform(OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        });
+        let duckdb = TargetDialects::uniform(Some(OperandDialect::DuckDb).into());
+        for (dialects, expected) in [(clickhouse, "Main.Orders"), (duckdb, "main.orders")] {
+            let (dir, models) = described_source_fixture("Int64");
+            write_plain_model(&models, "fct", "SELECT order_id FROM Main.Orders");
+            let config = rocky_compiler::compile::CompilerConfig {
+                target_dialects: dialects,
+                strict_contracts: false,
+                models_dir: models,
+                contracts_dir: Some(dir.path().join("contracts")),
+                required_explicit_contract_model: None,
+                source_schemas: Default::default(),
+                mask: Default::default(),
+                allow_unmasked: vec![],
+                project_freshness: Default::default(),
+                run_vars: rocky_core::run_vars::RunVars::new(),
+                source_provenance: Default::default(),
+                preserve_authored_sql: false,
+                external_dependencies: Default::default(),
+                project: None,
+            };
+            let compiled = rocky_compiler::compile::compile(&config).expect("compile");
+            let warehouse = Recorder {
+                dialect: rocky_duckdb::dialect::DuckDbSqlDialect::plain(),
+                described: Default::default(),
+            };
+            let described = super::describe_sources_for_unchecked_contract_types(
+                &compiled,
+                &config.source_schemas,
+                &config.external_dependencies,
+                &warehouse,
+            )
+            .await;
+            assert_eq!(*warehouse.described.lock().unwrap(), vec![expected]);
+            assert_eq!(described.keys().collect::<Vec<_>>(), vec![expected]);
+        }
     }
 
     /// With no known source schema the compile cannot infer `order_id`, so

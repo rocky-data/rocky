@@ -24,6 +24,7 @@ use rocky_core::redacted::RedactedString;
 use rocky_core::staged_file::StagedFile;
 use rocky_core::traits::WarehouseAdapter;
 
+use super::run::source_reads;
 use crate::output::{AiContractColumnProfile, AiContractOutput, print_json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -174,8 +175,8 @@ pub struct LiveLeafSchemas {
 /// The tables the project's models read that no model writes: the leaves
 /// whose column types only the warehouse (or the schema cache) can supply.
 ///
-/// Reads come from `rocky_sql::lineage::referenced_tables`, which lowercases
-/// them. A one-part name is a model reference (or unresolvable without a
+/// Reads are lower-cased, except for a model whose warehouse matches names by
+/// exact spelling (see `source_reads`). A one-part name is a model reference (or unresolvable without a
 /// default schema) and is skipped. A two- or three-part name that matches a
 /// model's own `schema.table` target is that model, not a leaf, and is
 /// skipped too, the same rule as the `E045` missing-table check.
@@ -187,23 +188,20 @@ pub fn leaf_source_reads(
     scope: &HashSet<String>,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
 ) -> BTreeSet<String> {
-    let written: HashSet<String> = models
+    let spelled: HashSet<String> = models
         .iter()
-        .map(|m| {
-            format!(
-                "{}.{}",
-                m.config.target.schema.to_lowercase(),
-                m.config.target.table.to_lowercase()
-            )
-        })
+        .map(|m| format!("{}.{}", m.config.target.schema, m.config.target.table))
         .collect();
+    let written: HashSet<String> = spelled.iter().map(|t| t.to_lowercase()).collect();
     let mut leaves = BTreeSet::new();
     for model in models.iter().filter(|m| scope.contains(&m.config.name)) {
-        let Ok(reads) = rocky_sql::lineage::referenced_tables_with(
-            &model.sql,
-            target_dialects.parse_dialect(&model.config.name),
-        ) else {
+        let Ok(reads) = source_reads(&model.sql, target_dialects, &model.config.name) else {
             continue;
+        };
+        let written = if target_dialects.matches_names_exactly(&model.config.name) {
+            &spelled
+        } else {
+            &written
         };
         for read in reads {
             let parts: Vec<&str> = read.split('.').collect();
@@ -244,9 +242,7 @@ pub async fn describe_leaf_sources(
 ) -> LiveLeafSchemas {
     let mut out = LiveLeafSchemas::default();
     // `adapter` is the warehouse these models run on.
-    let target =
-        rocky_compiler::operand_check::OperandDialect::from_adapter_type(adapter.dialect().name());
-    let target_dialects = rocky_compiler::operand_check::TargetDialects::uniform(target.into());
+    let target_dialects = adapter_dialects(adapter);
     for read in leaf_source_reads(models, scope, &target_dialects) {
         let parts: Vec<&str> = read.split('.').collect();
         let (catalog, schema, table) = match parts.as_slice() {
@@ -278,6 +274,24 @@ pub async fn describe_leaf_sources(
         }
     }
     out
+}
+
+/// The dialects of a project that runs on `adapter` alone. ClickHouse is named,
+/// although there are no type rules for it, so that its names are matched by
+/// exact spelling.
+fn adapter_dialects(
+    adapter: &dyn WarehouseAdapter,
+) -> rocky_compiler::operand_check::TargetDialects {
+    use rocky_compiler::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+    let name = adapter.dialect().name();
+    TargetDialects::uniform(if name.eq_ignore_ascii_case("clickhouse") {
+        OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec![name.to_string()],
+        }
+    } else {
+        OperandDialect::from_adapter_type(name).into()
+    })
 }
 
 /// The models whose leaf reads a live describe for `model_name` may type:
@@ -563,9 +577,10 @@ pub(crate) async fn prepare_table_query(
 /// the target gets. Rocky did not create a source table, so its ref must
 /// resolve the way the model's own SQL names it: `ground_table_ref` leaves it
 /// unquoted on the dialects that fold case (Snowflake), where a quoted
-/// lowercase name would miss an uppercase table. The SQL parser also
-/// lowercases the names it returns. A candidate whose name the dialect
-/// refuses is skipped.
+/// lowercase name would miss an uppercase table. The names read from the SQL
+/// are lowercased, except on a warehouse that matches names by exact spelling
+/// (see `source_reads`). A candidate whose name the dialect refuses is
+/// skipped.
 async fn first_existing_source(
     adapter: &dyn WarehouseAdapter,
     model: &rocky_core::models::Model,
@@ -583,14 +598,11 @@ async fn first_existing_source(
             return Some((r, sql_ref));
         }
     }
-    // SQL-extracted fallback. `referenced_tables` returns lowercased
-    // `schema.table` or three-part names; unqualified names (no dot) can't be
-    // resolved without a default schema, so we skip them.
-    let refs = rocky_sql::lineage::referenced_tables_with(
-        &model.sql,
-        rocky_compiler::operand_check::OperandDialect::parse_dialect_of(adapter.dialect().name()),
-    )
-    .ok()?;
+    // SQL-extracted fallback: `schema.table` or three-part names; unqualified
+    // names (no dot) can't be resolved without a default schema, so we skip
+    // them.
+    let dialects = adapter_dialects(adapter);
+    let refs = source_reads(&model.sql, &dialects, &model.config.name).ok()?;
     for name in refs {
         let parts: Vec<&str> = name.split('.').collect();
         let table_ref = match parts.as_slice() {
@@ -1432,6 +1444,51 @@ mod tests {
         );
         let hostile = table("lake", "staging", "orders; DROP TABLE x");
         assert!(dialect_table_ref(&wh, &hostile).is_err());
+    }
+
+    /// #3273: on ClickHouse `Main.Orders` is not the table the model writing
+    /// `main.orders` builds, so it is a leaf, described as the SQL spells it.
+    #[tokio::test]
+    async fn clickhouse_leaf_reads_keep_their_spelling() {
+        struct Ch(rocky_clickhouse::ClickHouseDialect);
+
+        #[async_trait::async_trait]
+        impl WarehouseAdapter for Ch {
+            fn dialect(&self) -> &dyn SqlDialect {
+                &self.0
+            }
+            async fn execute_statement(&self, _: &str) -> AdapterResult<()> {
+                unreachable!("a describe writes nothing")
+            }
+            async fn execute_query(&self, _: &str) -> AdapterResult<QueryResult> {
+                unreachable!("a describe runs no query")
+            }
+            async fn describe_table(&self, _: &TableRef) -> AdapterResult<Vec<ColumnInfo>> {
+                Ok(vec![ColumnInfo {
+                    name: "id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: false,
+                }])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = |name: &str, sql: &str| {
+            let sql_path = dir.path().join(format!("{name}.sql"));
+            let toml = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&sql_path, sql).unwrap();
+            std::fs::write(&toml, "[target]\ncatalog = \"c\"\nschema = \"main\"\n").unwrap();
+            rocky_core::models::load_model_pair(&sql_path, &toml, None).unwrap()
+        };
+        let models = [
+            model("orders", "SELECT 1 AS id"),
+            model("reader", "SELECT id FROM Main.Orders"),
+        ];
+        let scope = models.iter().map(|m| m.config.name.clone()).collect();
+
+        let live =
+            describe_leaf_sources(&Ch(rocky_clickhouse::ClickHouseDialect), &models, &scope).await;
+        assert_eq!(live.schemas.keys().collect::<Vec<_>>(), vec!["Main.Orders"]);
     }
 
     /// The source fallback gives a declared `[[sources]]` entry and a name
