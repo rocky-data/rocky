@@ -764,7 +764,7 @@ mod tests {
 
         let sql = generate_batch_insert_sql(&batch, "cat.sch.tbl", &TestDialect).unwrap();
 
-        assert!(sql.starts_with("INSERT INTO cat.sch.tbl (id, name) VALUES"));
+        assert!(sql.starts_with("INSERT INTO cat.sch.tbl (\"id\", \"name\") VALUES"));
         assert!(sql.contains("(1, 'Alice')"));
         assert!(sql.contains("(2, 'Bob')"));
     }

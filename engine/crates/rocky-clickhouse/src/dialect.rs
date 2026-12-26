@@ -592,8 +592,8 @@ mod tests {
         assert_eq!(
             d().create_table_as_with_clickhouse_options("m.t", "SELECT 1", &opts, true)
                 .unwrap(),
-            "CREATE OR REPLACE TABLE m.t ENGINE = MergeTree PARTITION BY toYYYYMM(order_date) \
-             ORDER BY customer_id AS\nSELECT 1"
+            "CREATE OR REPLACE TABLE m.t ENGINE = MergeTree PARTITION BY toYYYYMM(\"order_date\") \
+             ORDER BY \"customer_id\" AS\nSELECT 1"
         );
         assert!(
             d().create_table_as_with_clickhouse_options("m.t", "SELECT 1", &opts, false)

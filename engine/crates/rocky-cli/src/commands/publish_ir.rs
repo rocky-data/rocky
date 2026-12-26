@@ -414,7 +414,7 @@ mod tests {
         assert_ne!(one.recipe_hash(), two.recipe_hash());
         assert_eq!(one.recipe_hash(), again.recipe_hash());
         assert!(
-            one.models[0].sql.contains("AS row_key"),
+            one.models[0].sql.contains("AS \"row_key\""),
             "{}",
             one.models[0].sql
         );

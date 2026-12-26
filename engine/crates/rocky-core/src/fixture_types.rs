@@ -607,7 +607,7 @@ mod tests {
         let f = fixture(Vec::new(), &[("id", "INT"), ("name", "STRING")]);
         assert_eq!(
             build(&f).unwrap().unwrap(),
-            "CREATE OR REPLACE TABLE t (id DECIMAL(38,0), name VARCHAR)"
+            "CREATE OR REPLACE TABLE t (\"id\" DECIMAL(38,0), \"name\" VARCHAR)"
         );
     }
 
@@ -624,7 +624,7 @@ mod tests {
         let f = fixture(vec![json!({"a": 1, "b": 2})], &[("a", "INT")]);
         assert_eq!(
             build(&f).unwrap().unwrap(),
-            "CREATE OR REPLACE TABLE t AS\nSELECT CAST('1' AS DECIMAL(38,0)) AS a, 2 AS b"
+            "CREATE OR REPLACE TABLE t AS\nSELECT CAST('1' AS DECIMAL(38,0)) AS \"a\", 2 AS \"b\""
         );
     }
 

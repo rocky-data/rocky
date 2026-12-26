@@ -535,7 +535,7 @@ mod tests {
         };
         assert_eq!(
             opts.to_sql().unwrap(),
-            "DISTSTYLE KEY DISTKEY (customer_id) COMPOUND SORTKEY (order_date, order_id)"
+            "DISTSTYLE KEY DISTKEY (\"customer_id\") COMPOUND SORTKEY (\"order_date\", \"order_id\")"
         );
         let even = RedshiftTableOptions {
             dist_style: Some(RedshiftDistStyle::Even),
@@ -548,7 +548,10 @@ mod tests {
             sort_style: Some(RedshiftSortStyle::Interleaved),
             ..RedshiftTableOptions::default()
         };
-        assert_eq!(inter.to_sql().unwrap(), "INTERLEAVED SORTKEY (a, b)");
+        assert_eq!(
+            inter.to_sql().unwrap(),
+            "INTERLEAVED SORTKEY (\"a\", \"b\")"
+        );
         assert_eq!(RedshiftTableOptions::default().to_sql().unwrap(), "");
     }
 
@@ -625,8 +628,8 @@ mod tests {
         };
         assert_eq!(
             opts.to_sql().unwrap(),
-            "ENGINE = ReplacingMergeTree PARTITION BY toYYYYMM(order_date) \
-             ORDER BY (customer_id, order_date)"
+            "ENGINE = ReplacingMergeTree PARTITION BY toYYYYMM(\"order_date\") \
+             ORDER BY (\"customer_id\", \"order_date\")"
         );
         assert_eq!(opts.partition_column(), Some("order_date"));
         let bare = ClickHouseTableOptions {
@@ -638,7 +641,16 @@ mod tests {
             order_by: vec!["id".into()],
             ..Default::default()
         };
-        assert_eq!(one.to_sql().unwrap(), "ENGINE = MergeTree ORDER BY id");
+        assert_eq!(one.to_sql().unwrap(), "ENGINE = MergeTree ORDER BY \"id\"");
+        // A reserved word as a bare partition column.
+        let reserved = ClickHouseTableOptions {
+            partition_by: Some("order".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            reserved.to_sql().unwrap(),
+            "ENGINE = MergeTree PARTITION BY \"order\" ORDER BY tuple()"
+        );
     }
 
     #[test]

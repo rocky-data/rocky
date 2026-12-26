@@ -1007,8 +1007,8 @@ post_hook = ["ANALYZE main.seeds.dim_date"]
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("DROP TABLE IF EXISTS my_catalog.seeds.dim_date"));
         assert!(stmts[1].contains("CREATE TABLE my_catalog.seeds.dim_date"));
-        assert!(stmts[1].contains("date_key BIGINT"));
-        assert!(stmts[1].contains("date TIMESTAMP"));
+        assert!(stmts[1].contains("\"date_key\" BIGINT"));
+        assert!(stmts[1].contains("\"date\" TIMESTAMP"));
     }
 
     #[test]

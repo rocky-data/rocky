@@ -259,7 +259,7 @@ mod tests {
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
         assert!(sql.starts_with("CREATE OR REPLACE TABLE orders AS"));
         assert!(sql.contains("UNION ALL"));
-        assert!(sql.contains("1 AS id"));
+        assert!(sql.contains("1 AS \"id\""));
     }
 
     #[test]
@@ -329,14 +329,14 @@ mod tests {
         let selects: Vec<&str> = sql.split("UNION ALL").collect();
         assert_eq!(selects.len(), 2);
         // Both branches project the same two columns in the same order.
-        assert!(selects[0].contains("NULL AS email"));
-        assert!(selects[0].contains("1 AS id"));
-        assert!(selects[1].contains("'a@b.com' AS email"));
-        assert!(selects[1].contains("2 AS id"));
+        assert!(selects[0].contains("NULL AS \"email\""));
+        assert!(selects[0].contains("1 AS \"id\""));
+        assert!(selects[1].contains("'a@b.com' AS \"email\""));
+        assert!(selects[1].contains("2 AS \"id\""));
         // Every SELECT lists email then id (consistent shape across the union).
         for sel in &selects {
-            let email_at = sel.find("AS email").expect("email column");
-            let id_at = sel.find("AS id").expect("id column");
+            let email_at = sel.find("AS \"email\"").expect("email column");
+            let id_at = sel.find("AS \"id\"").expect("id column");
             assert!(email_at < id_at, "columns must be in stable union order");
         }
     }
@@ -351,8 +351,8 @@ mod tests {
             rows: vec![serde_json::json!({ "id": 1, "email": serde_json::Value::Null })],
         };
         let sql = fixture_to_sql(&fixture, &standard()).unwrap();
-        assert!(sql.contains("NULL AS email"));
-        assert!(sql.contains("1 AS id"));
+        assert!(sql.contains("NULL AS \"email\""));
+        assert!(sql.contains("1 AS \"id\""));
     }
 
     #[test]

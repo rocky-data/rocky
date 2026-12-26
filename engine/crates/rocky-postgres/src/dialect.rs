@@ -1418,13 +1418,13 @@ mod tests {
         assert_eq!(
             rs.create_table_as_with_redshift_options("m.t", "SELECT 1", &opts, true)
                 .unwrap(),
-            "DROP TABLE IF EXISTS m.t;\nCREATE TABLE m.t DISTSTYLE KEY DISTKEY (customer_id) \
-             COMPOUND SORTKEY (order_date) AS\nSELECT 1"
+            "DROP TABLE IF EXISTS m.t;\nCREATE TABLE m.t DISTSTYLE KEY DISTKEY (\"customer_id\") \
+             COMPOUND SORTKEY (\"order_date\") AS\nSELECT 1"
         );
         assert_eq!(
             rs.create_table_as_with_redshift_options("m.t", "SELECT 1", &opts, false)
                 .unwrap(),
-            "CREATE TABLE m.t DISTSTYLE KEY DISTKEY (customer_id) COMPOUND SORTKEY (order_date) \
+            "CREATE TABLE m.t DISTSTYLE KEY DISTKEY (\"customer_id\") COMPOUND SORTKEY (\"order_date\") \
              AS\nSELECT 1"
         );
         let invalid = rocky_ir::RedshiftTableOptions {

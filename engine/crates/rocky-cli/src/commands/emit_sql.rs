@@ -843,7 +843,7 @@ mod tests {
         // Named explicitly so a future reader sees WHICH column the equality
         // is protecting; equality alone would pass if both dropped it.
         assert!(
-            preview.statements[0].sql.contains("AS order_key"),
+            preview.statements[0].sql.contains("AS \"order_key\""),
             "the preview must carry the declared surrogate key:\n{}",
             preview.statements[0].sql
         );
@@ -1148,7 +1148,7 @@ mod tests {
         // The emitted SQL wraps the SELECT with the dbt-form hash column, exactly
         // as the materialization path does.
         assert!(
-            emitted[0].sql.contains("AS order_key"),
+            emitted[0].sql.contains("AS \"order_key\""),
             "surrogate-key column must be wrapped into the emitted SQL:\n{}",
             emitted[0].sql
         );
@@ -1248,7 +1248,7 @@ mod tests {
         .models;
         assert_eq!(emitted.len(), 1);
         assert!(
-            emitted[0].sql.contains("AS order_key"),
+            emitted[0].sql.contains("AS \"order_key\""),
             "narrowing must not drop the selected model's own key:\n{}",
             emitted[0].sql
         );
