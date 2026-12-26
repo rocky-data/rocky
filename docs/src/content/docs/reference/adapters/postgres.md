@@ -71,9 +71,10 @@ A `merge`, or an `incremental` model with a `unique_key`, can also write a colum
 - The model must output the column in that same spelling.
 - If the run writes two columns that differ only in case, the target must store both. Otherwise both would go to one column, so the run fails and names them.
 - The `timestamp_column` of an `incremental` model can be stored in mixed case. `MAX(...)` and the filter use the stored spelling.
-- The column behind `@incremental_filter` is an input column. Rocky tries the stored spelling of the target's column, or `filter_column` as you wrote it, and keeps the bare name if the server does not know it. If the model renames the column, set `filter_column` to the input spelling, such as `"Ts"`.
+- A name the server already resolves bare stays bare. So a target that holds `ts`, or both `ts` and `"Ts"`, still reads `ts` for `timestamp_column = "Ts"`.
+- The column behind `@incremental_filter` is an input column. While the target's watermark column is read bare, the input column stays bare if the input has it. Otherwise Rocky tries the stored spelling of the target's column, or `filter_column` as you wrote it. If the model renames the column, set `filter_column` to the input spelling, such as `"Ts"`.
 - Rocky adds a new column to the target in the model's spelling.
-- A column the target already holds in another case is not renamed. A new `"Name"` output against a stored `name` still fails; rename the column in the warehouse.
+- A column the target already holds in another case is not renamed. If the model outputs `"Name"` and the target holds `name`, a MERGE or an append that names its columns fails. Rename the column in the warehouse. An append in the target's column order is positional and works.
 
 ## How each strategy runs
 
@@ -108,7 +109,7 @@ The `<hash>` covers the key columns as stored. If `unique_key = ["ID"]` first me
 
 Snapshots use `MERGE`, so `merge_mode = "on_conflict"` refuses snapshot pipelines.
 
-`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case. `rocky estimate` reads the target, so its `EXPLAIN` uses the stored spelling.
+`rocky plan` and `rocky emit-sql` read `merge_mode` from the adapter block, so the preview has the same form as the statement `rocky run` executes. The preview does not read the target, so it writes a mixed-case column in lower case. `rocky estimate` reads the target, so its `EXPLAIN` uses the stored spelling. It does not read the model's input, so an `@incremental_filter` column takes the target's spelling.
 
 ## Schema drift
 

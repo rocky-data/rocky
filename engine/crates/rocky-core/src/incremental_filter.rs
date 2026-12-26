@@ -211,16 +211,6 @@ fn watermark_of(model_ir: &ModelIr) -> Result<Watermark<'_>, SqlGenError> {
     })
 }
 
-/// The configured watermark column of an `Incremental` IR, else empty.
-fn watermark_column(model_ir: &ModelIr) -> &str {
-    match &model_ir.materialization {
-        MaterializationStrategy::Incremental {
-            timestamp_column, ..
-        } => timestamp_column,
-        _ => "",
-    }
-}
-
 /// A `filter_column` is a column name, optionally qualified by one table
 /// alias: `updated_at` or `o.updated_at`. Each part is a plain identifier.
 ///
@@ -356,6 +346,7 @@ pub fn incremental_select_spelled(
     let placeholder = has_placeholder(sql);
     // `watermark_of` validated the configured names. A spelling replaces one
     // only after that, with the same name in the stored case.
+    let configured = wm.column;
     if let Some(max) = &spelling.max {
         wm.column = max;
     }
@@ -363,7 +354,7 @@ pub fn incremental_select_spelled(
         .compared
         .as_deref()
         .filter(|_| !placeholder)
-        .unwrap_or_else(|| watermark_column(model_ir));
+        .unwrap_or(configured);
     if let Some(filter) = spelling.compared.as_deref().filter(|_| placeholder) {
         wm.filter = filter;
     }

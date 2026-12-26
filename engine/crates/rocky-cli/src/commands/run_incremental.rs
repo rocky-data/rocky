@@ -870,6 +870,16 @@ fn reaching(name: &str, stored: &[String], dialect: &dyn SqlDialect) -> Option<S
     dialect.stored_column_spelling(name, &stored)
 }
 
+/// [`reaching`] for a watermark, which was written bare before #3276. A target
+/// that holds the folded name keeps it bare, so a target with `ts`, or with
+/// both `ts` and `"Ts"`, reads the column it read before.
+fn watermark_reaching(name: &str, stored: &[String], dialect: &dyn SqlDialect) -> Option<String> {
+    if stored.contains(&name.to_ascii_lowercase()) {
+        return None;
+    }
+    reaching(name, stored, dialect)
+}
+
 /// The column `query_max` reads for the watermark `column` of `table`. A
 /// target that cannot be described keeps the configured name, and the query
 /// that follows reports why.
@@ -889,7 +899,66 @@ pub(super) async fn watermark_identifier(
             Vec::new()
         }
     };
-    reaching(column, &stored, dialect).unwrap_or_else(|| column.to_string())
+    watermark_reaching(column, &stored, dialect).unwrap_or_else(|| column.to_string())
+}
+
+/// The watermark names for `rocky estimate`, which runs no model SQL: it
+/// describes the target and nothing else. `None` when the model or dialect
+/// needs none.
+///
+/// The model's output and input columns are not known here, so both sides take
+/// the target's spelling. An `@incremental_filter` column the target does not
+/// hold stays bare, and the `EXPLAIN` that follows reports a wrong name.
+pub(super) async fn watermark_spelling_for_estimate(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+) -> Option<WatermarkSpelling> {
+    let MaterializationStrategy::Incremental {
+        timestamp_column,
+        filter_column,
+        ..
+    } = &model_ir.materialization
+    else {
+        return None;
+    };
+    if !dialect.needs_stored_column_spelling() {
+        return None;
+    }
+    let table = TableRef {
+        catalog: model_ir.target.catalog.clone(),
+        schema: model_ir.target.schema.clone(),
+        table: model_ir.target.table.clone(),
+    };
+    let stored: Vec<String> = match warehouse.describe_table(&table).await {
+        Ok(columns) => columns.into_iter().map(|c| c.name).collect(),
+        Err(error) => {
+            tracing::debug!("describing the target failed: {error}");
+            Vec::new()
+        }
+    };
+    let max = watermark_reaching(timestamp_column, &stored, dialect);
+    let compared = if !rocky_core::incremental_filter::has_placeholder(&model_ir.sql) {
+        max.clone()
+    } else if max.is_some() {
+        // A bare `MAX(...)` means a bare filter too, as before.
+        let filter = filter_column.as_deref().unwrap_or(timestamp_column);
+        rocky_core::incremental_filter::validate_filter_column(filter)
+            .ok()
+            .and_then(|()| {
+                let (qualifier, column) = split_qualifier(filter);
+                reaching(column, &stored, dialect).map(|name| format!("{qualifier}{name}"))
+            })
+    } else {
+        None
+    };
+    Some(WatermarkSpelling { max, compared })
+}
+
+/// `e.ts` as `("e.", "ts")`, `ts` as `("", "ts")`.
+fn split_qualifier(filter: &str) -> (&str, &str) {
+    let start = filter.rfind('.').map_or(0, |dot| dot + 1);
+    filter.split_at(start)
 }
 
 /// The watermark names an incremental run has to write (#3276). Only
@@ -899,13 +968,18 @@ pub(super) async fn watermark_identifier(
 /// placeholder the comparison reads the model's output, so it takes the
 /// output's spelling.
 ///
+/// A name stays bare wherever the bare SQL worked before
+/// ([`watermark_reaching`]).
+///
 /// An `@incremental_filter` column is an input column, whose spelling is not
-/// known here. The stored spelling is used only when the server resolves it in
-/// the model's SQL; otherwise the name stays bare, as before.
+/// known here. While `MAX(...)` stays bare, the filter stays bare too if the
+/// server resolves it in the model's SQL. Otherwise the stored spelling, or a
+/// `filter_column` with upper case as written, is used if the server resolves
+/// that; else the name stays bare.
 ///
 /// # Errors
 ///
-/// A retryable failure of the zero-row query that tries the stored spelling.
+/// A retryable failure of a zero-row query that tries a spelling.
 async fn watermark_spelling(
     model_ir: &ModelIr,
     warehouse: &dyn WarehouseAdapter,
@@ -924,9 +998,9 @@ async fn watermark_spelling(
     if !dialect.needs_stored_column_spelling() {
         return Ok(WatermarkSpelling::default());
     }
-    let max = reaching(timestamp_column, stored, dialect);
+    let max = watermark_reaching(timestamp_column, stored, dialect);
     if !rocky_core::incremental_filter::has_placeholder(&model_ir.sql) {
-        let compared = reaching(timestamp_column, model_columns, dialect);
+        let compared = watermark_reaching(timestamp_column, model_columns, dialect);
         return Ok(WatermarkSpelling { max, compared });
     }
     let filter = filter_column.as_deref().unwrap_or(timestamp_column);
@@ -937,10 +1011,7 @@ async fn watermark_spelling(
             compared: None,
         });
     }
-    let (qualifier, column) = match filter.rsplit_once('.') {
-        Some((alias, column)) => (format!("{alias}."), column),
-        None => (String::new(), filter),
-    };
+    let (qualifier, column) = split_qualifier(filter);
     // The target's spelling of the same name, else the configured spelling
     // when it has upper case: a `filter_column = "Ts"` names an input column
     // the target may not hold.
@@ -953,23 +1024,47 @@ async fn watermark_spelling(
             compared: None,
         });
     };
+    // With a bare `MAX(...)` the old SQL ran wherever the input holds the
+    // folded name. Keep that column, even next to a `"Ts"`.
+    if max.is_none() && filter_resolves(model_ir, warehouse, dialect, filter).await? {
+        return Ok(WatermarkSpelling {
+            max,
+            compared: None,
+        });
+    }
     let candidate = format!("{qualifier}{candidate}");
+    let compared = filter_resolves(model_ir, warehouse, dialect, &candidate)
+        .await?
+        .then_some(candidate);
+    Ok(WatermarkSpelling { max, compared })
+}
+
+/// Whether the server resolves `column` as the `@incremental_filter` column in
+/// the model's SQL, tried with a zero-row query.
+///
+/// # Errors
+///
+/// A retryable failure of that query.
+async fn filter_resolves(
+    model_ir: &ModelIr,
+    warehouse: &dyn WarehouseAdapter,
+    dialect: &dyn SqlDialect,
+    column: &str,
+) -> Result<bool> {
     let body = rocky_core::incremental_filter::replace_placeholders(
         &model_ir.sql,
-        &format!("({candidate} IS NOT NULL)"),
+        &format!("({column} IS NOT NULL)"),
     );
     let probe = dialect.wrap_select_limited(&format!("\n{body}\n"), "_rocky_probe", "*", 0);
-    let compared = match warehouse.execute_query(&probe).await {
-        Ok(_) => Some(candidate),
-        Err(e) if warehouse.classify_failure(&e).is_retryable() => {
-            return Err(anyhow::Error::from(e).context(format!(
+    match warehouse.execute_query(&probe).await {
+        Ok(_) => Ok(true),
+        Err(e) if warehouse.classify_failure(&e).is_retryable() => Err(anyhow::Error::from(e)
+            .context(format!(
                 "model '{}': reading the spelling of its filter column failed",
                 model_ir.name
-            )));
-        }
-        Err(_) => None,
-    };
-    Ok(WatermarkSpelling { max, compared })
+            ))),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The target's `MAX(<watermark>)` as text, `None` for an empty target.
@@ -1784,6 +1879,146 @@ mod tests {
             statements[0].contains("(Ts > (SELECT MAX(\"Ts\")"),
             "{statements:?}"
         );
+    }
+
+    /// #3276: a name stays bare wherever the bare SQL worked before, and is
+    /// quoted only where it did not.
+    #[tokio::test]
+    async fn a_watermark_that_resolved_bare_stays_bare() {
+        // (target, input lacks, filter_column, MAX, filter)
+        type Row = (
+            &'static [&'static str],
+            Option<&'static str>,
+            &'static str,
+            &'static str,
+            &'static str,
+        );
+        let rows: [Row; 6] = [
+            // The input holds `ts` and `"Ts"`.
+            (&["id", "ts"], None, "", "MAX(Ts)", "(Ts >"),
+            // The target holds both; the input holds `ts` only.
+            (
+                &["id", "ts", "Ts"],
+                Some("(\"Ts\" IS NOT NULL)"),
+                "",
+                "MAX(Ts)",
+                "(Ts >",
+            ),
+            // The mixed-case column of #3276.
+            (&["id", "Ts"], None, "", "MAX(\"Ts\")", "(\"Ts\" >"),
+            // A renamed input column.
+            (
+                &["id", "Ts"],
+                Some("(\"Ts\" IS NOT NULL)"),
+                "",
+                "MAX(\"Ts\")",
+                "(Ts >",
+            ),
+            // `filter_column` names an input column the target lacks.
+            (
+                &["id", "ts"],
+                Some("(Ts IS NOT NULL)"),
+                "Ts",
+                "MAX(Ts)",
+                "(\"Ts\" >",
+            ),
+            // The same, with a `ts` in the input too.
+            (&["id", "ts"], None, "Ts", "MAX(Ts)", "(Ts >"),
+        ];
+        for (stored, missing, filter_column, max, compared) in rows {
+            let warehouse = StoredCaseWarehouse {
+                outputs: &["id", "ts"],
+                stored,
+                missing,
+                ..Default::default()
+            };
+            let mut strategy = "timestamp_column = \"Ts\"".to_string();
+            if !filter_column.is_empty() {
+                strategy.push_str(&format!("\nfilter_column = \"{filter_column}\""));
+            }
+            let statements = prepare_on(
+                &warehouse,
+                &strategy,
+                "SELECT * FROM src.e WHERE @incremental_filter",
+            )
+            .await;
+            assert!(
+                statements[0].contains(compared),
+                "{stored:?} {missing:?}: {statements:?}"
+            );
+            assert!(
+                statements[0].contains(&format!("SELECT {max}")),
+                "{stored:?} {missing:?}: {statements:?}"
+            );
+        }
+    }
+
+    /// #3276: without a placeholder the comparison reads the output column,
+    /// which stays bare when the output holds the folded name.
+    #[tokio::test]
+    async fn a_wrapped_watermark_that_resolved_bare_stays_bare() {
+        let warehouse = StoredCaseWarehouse {
+            outputs: &["id", "ts", "Ts"],
+            stored: &["id", "ts", "Ts"],
+            ..Default::default()
+        };
+        let statements = prepare_on(
+            &warehouse,
+            "timestamp_column = \"Ts\"",
+            "SELECT * FROM src.e",
+        )
+        .await;
+        assert!(
+            statements[0].contains("_rocky_incremental.Ts >"),
+            "{statements:?}"
+        );
+        assert!(statements[0].contains("SELECT MAX(Ts)"), "{statements:?}");
+    }
+
+    /// #3276: `rocky estimate` spells the watermark from the target alone.
+    #[tokio::test]
+    async fn an_estimate_spells_the_watermark_from_the_target() {
+        for (stored, filter_column, max, compared) in [
+            (&["id", "Ts"][..], None, Some("\"Ts\""), Some("\"Ts\"")),
+            (
+                &["id", "Ts"],
+                Some("e.Ts"),
+                Some("\"Ts\""),
+                Some("e.\"Ts\""),
+            ),
+            (&["id", "ts", "Ts"], None, None, None),
+        ] {
+            let warehouse = StoredCaseWarehouse {
+                stored,
+                ..Default::default()
+            };
+            let ir = ModelIr::transformation(
+                rocky_ir::TargetRef {
+                    catalog: String::new(),
+                    schema: "m".into(),
+                    table: "inc".into(),
+                },
+                MaterializationStrategy::Incremental {
+                    timestamp_column: "Ts".into(),
+                    unique_key: Vec::new(),
+                    lookback: None,
+                    filter_column: filter_column.map(Into::into),
+                },
+                Vec::new(),
+                "SELECT * FROM src.e AS e WHERE @incremental_filter",
+                rocky_ir::GovernanceConfig {
+                    permissions_file: None,
+                    auto_create_catalogs: false,
+                    auto_create_schemas: false,
+                },
+            );
+            let spelling = watermark_spelling_for_estimate(&ir, &warehouse, &warehouse.dialect)
+                .await
+                .unwrap();
+            assert_eq!(spelling.max.as_deref(), max, "{stored:?}");
+            assert_eq!(spelling.compared.as_deref(), compared, "{stored:?}");
+            assert!(warehouse.queries.lock().unwrap().is_empty());
+        }
     }
 
     /// #3276: a new column is added as spelled, and the MERGE names it so.
