@@ -8124,15 +8124,27 @@ fn mentions_rename_suffix(text: &str) -> bool {
 /// name, so `USING`, `NATURAL`, `EXCLUDE` and `REPLACE` act on the column
 /// DuckDB acts on (#3244).
 fn rename_repeated_columns(columns: &mut [TypedColumn]) {
-    let mut taken: HashSet<CiKey<'static>> = HashSet::new();
+    let mut taken = DuckDbNames::default();
     for col in columns {
-        let mut name = col.name.clone();
+        col.name = taken.claim(&col.name);
+    }
+}
+
+/// The names DuckDB gives the columns of one relation, taken one at a time in
+/// column order. A repeated name gets the first free name of `n_1`, `n_2` and
+/// so on.
+#[derive(Default)]
+pub(crate) struct DuckDbNames(HashSet<CiKey<'static>>);
+
+impl DuckDbNames {
+    pub(crate) fn claim(&mut self, written: &str) -> String {
+        let mut name = written.to_string();
         let mut index = 0;
-        while !taken.insert(CiKey::owned(name.clone())) {
+        while !self.0.insert(CiKey::owned(name.clone())) {
             index += 1;
-            name = format!("{}_{index}", col.name);
+            name = format!("{written}_{index}");
         }
-        col.name = name;
+        name
     }
 }
 
@@ -8241,7 +8253,7 @@ fn infer_join_relations(from: &ast::TableWithJoins, env: InferEnv<'_, '_>) -> Jo
     left
 }
 
-fn every_target_is_duckdb(target: &OperandTarget) -> bool {
+pub(crate) fn every_target_is_duckdb(target: &OperandTarget) -> bool {
     let dialects = target.known_dialects();
     !dialects.is_empty() && dialects.iter().all(|d| *d == OperandDialect::DuckDb)
 }
