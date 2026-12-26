@@ -1738,6 +1738,21 @@ mod tests {
         }
     }
 
+    /// #3276: a new column is created, and named, as the catalog spells it.
+    #[test]
+    fn add_column_keeps_the_column_case() {
+        for dialect in [
+            &PostgresDialect::new() as &dyn SqlDialect,
+            &RedshiftDialect::new(),
+        ] {
+            assert_eq!(
+                dialect.add_column_sql("s.t", "NewCol", "text"),
+                "ALTER TABLE s.t ADD COLUMN \"NewCol\" text"
+            );
+            assert_eq!(dialect.stored_column_identifier("Name"), "\"Name\"");
+        }
+    }
+
     #[test]
     fn a_stored_spelling_keeps_its_case_in_every_merge_clause() {
         let keys: Vec<Arc<str>> = vec!["\"Id\"".into()];

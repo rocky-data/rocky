@@ -70,8 +70,10 @@ A `merge`, or an `incremental` model with a `unique_key`, can also write a colum
 
 - The model must output the column in that same spelling.
 - If the run writes two columns that differ only in case, the target must store both. Otherwise both would go to one column, so the run fails and names them.
-- The `timestamp_column` of an `incremental` model must be stored in lower case. Otherwise the first run works and later runs fail.
-- Rocky adds a new column to the target in lower case. If the model outputs a new `"Name"`, add it to the target yourself.
+- The `timestamp_column` of an `incremental` model can be stored in mixed case. `MAX(...)` and the filter use the stored spelling.
+- The column behind `@incremental_filter` is an input column. Rocky tries the stored spelling of the target's column, or `filter_column` as you wrote it, and keeps the bare name if the server does not know it. If the model renames the column, set `filter_column` to the input spelling, such as `"Ts"`.
+- Rocky adds a new column to the target in the model's spelling.
+- A column the target already holds in another case is not renamed. A new `"Name"` output against a stored `name` still fails; rename the column in the warehouse.
 
 ## How each strategy runs
 
@@ -101,6 +103,8 @@ Rocky sends a write that needs more than one statement as one string, which Post
 By default `strategy = "merge"` renders standard `MERGE INTO <t> AS t USING (<model SQL>) AS s ON ... WHEN MATCHED THEN UPDATE SET ... WHEN NOT MATCHED THEN INSERT ...` (PostgreSQL 15+). For PostgreSQL 9.5 to 14, set `merge_mode = "on_conflict"`, which renders `INSERT INTO ... SELECT ... FROM (<model SQL>) AS s ON CONFLICT (<unique_key>) DO UPDATE SET c = EXCLUDED.c`.
 
 `ON CONFLICT` needs a unique index on exactly the `unique_key` columns. Rocky creates one in the same transaction (`CREATE UNIQUE INDEX IF NOT EXISTS <table>__rocky_mk_<hash>`), so a table Rocky built works on the first merge. If the table already holds duplicate keys, the index build fails and the merge stops: an upsert by those keys is undefined.
+
+The `<hash>` covers the key columns as stored. If `unique_key = ["ID"]` first meant `id` and the target later gains `"ID"`, Rocky builds a second index on `"ID"`. The index on `id` stays. Drop it if `id` no longer has to be unique.
 
 Snapshots use `MERGE`, so `merge_mode = "on_conflict"` refuses snapshot pipelines.
 

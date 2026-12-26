@@ -1632,4 +1632,203 @@ mod tests {
             &MaterializationStrategy::FullRefresh
         ));
     }
+
+    /// A PostgreSQL-like warehouse for one `incremental` model. The model
+    /// outputs `outputs`, the target holds `stored`. A query that names
+    /// `missing` fails as an unknown column.
+    #[derive(Default)]
+    struct StoredCaseWarehouse {
+        dialect: rocky_postgres::dialect::PostgresDialect,
+        outputs: &'static [&'static str],
+        stored: &'static [&'static str],
+        missing: Option<&'static str>,
+        queries: std::sync::Mutex<Vec<String>>,
+        statements: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WarehouseAdapter for StoredCaseWarehouse {
+        fn dialect(&self) -> &dyn SqlDialect {
+            &self.dialect
+        }
+
+        async fn execute_statement(&self, sql: &str) -> rocky_core::traits::AdapterResult<()> {
+            self.statements.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+        ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.queries.lock().unwrap().push(sql.to_string());
+            if let Some(missing) = self.missing
+                && sql.contains(missing)
+            {
+                return Err(rocky_core::traits::AdapterError::msg("unknown column"));
+            }
+            Ok(rocky_core::traits::QueryResult {
+                columns: self.outputs.iter().map(ToString::to_string).collect(),
+                rows: Vec::new(),
+            })
+        }
+
+        async fn describe_table(
+            &self,
+            table: &TableRef,
+        ) -> rocky_core::traits::AdapterResult<Vec<ColumnInfo>> {
+            // The schema probe of the new columns holds the model's columns.
+            let names = if table.table.contains("__rocky_probe") {
+                self.outputs
+            } else {
+                self.stored
+            };
+            Ok(names
+                .iter()
+                .map(|name| ColumnInfo {
+                    name: (*name).to_string(),
+                    data_type: "text".to_string(),
+                    nullable: true,
+                })
+                .collect())
+        }
+    }
+
+    async fn prepare_on(warehouse: &StoredCaseWarehouse, strategy: &str, sql: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            format!(
+                "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n{strategy}\n\n\
+                 [target]\ncatalog = \"\"\nschema = \"m\"\ntable = \"inc\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("inc.sql"), sql).unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let mut model_ir = model.to_model_ir();
+        model_ir.typed_columns = warehouse
+            .outputs
+            .iter()
+            .map(|name| rocky_ir::TypedColumn {
+                name: (*name).to_string(),
+                data_type: rocky_ir::RockyType::Unknown,
+                nullable: true,
+            })
+            .collect();
+        prepare(&model, &model_ir, warehouse, &warehouse.dialect)
+            .await
+            .unwrap()
+            .unwrap()
+            .exec_stmts
+    }
+
+    /// #3276: `MAX(...)` and the comparison name the stored column.
+    #[tokio::test]
+    async fn a_mixed_case_watermark_is_written_as_stored() {
+        for (strategy, sql, compared) in [
+            (
+                "timestamp_column = \"Ts\"",
+                "SELECT * FROM src.e",
+                "_rocky_incremental.\"Ts\" >",
+            ),
+            (
+                "timestamp_column = \"Ts\"",
+                "SELECT * FROM src.e WHERE @incremental_filter",
+                "(\"Ts\" >",
+            ),
+            (
+                "timestamp_column = \"Ts\"\nfilter_column = \"e.Ts\"",
+                "SELECT * FROM src.e AS e WHERE @incremental_filter",
+                "(e.\"Ts\" >",
+            ),
+        ] {
+            let warehouse = StoredCaseWarehouse {
+                outputs: &["id", "Ts"],
+                stored: &["id", "Ts"],
+                ..Default::default()
+            };
+            let statements = prepare_on(&warehouse, strategy, sql).await;
+            assert!(statements[0].contains(compared), "{statements:?}");
+            assert!(statements[0].contains("MAX(\"Ts\")"), "{statements:?}");
+            let queries = warehouse.queries.lock().unwrap();
+            assert!(
+                queries.iter().any(|q| q.contains("MAX(\"Ts\")")),
+                "{queries:?}"
+            );
+        }
+    }
+
+    /// #3276: the input column of `@incremental_filter` keeps its bare name
+    /// when the server does not resolve the stored spelling there.
+    #[tokio::test]
+    async fn a_filter_column_the_input_lacks_stays_bare() {
+        let warehouse = StoredCaseWarehouse {
+            outputs: &["id", "Ts"],
+            stored: &["id", "Ts"],
+            missing: Some("\"Ts\" IS NOT NULL"),
+            ..Default::default()
+        };
+        let statements = prepare_on(
+            &warehouse,
+            "timestamp_column = \"Ts\"",
+            "SELECT id, ts AS \"Ts\" FROM src.e WHERE @incremental_filter",
+        )
+        .await;
+        assert!(
+            statements[0].contains("(Ts > (SELECT MAX(\"Ts\")"),
+            "{statements:?}"
+        );
+    }
+
+    /// #3276: a new column is added as spelled, and the MERGE names it so.
+    #[tokio::test]
+    async fn a_new_mixed_case_column_is_added_and_merged_as_spelled() {
+        let warehouse = StoredCaseWarehouse {
+            outputs: &["id", "ts", "NewCol"],
+            stored: &["id", "ts"],
+            ..Default::default()
+        };
+        let statements = prepare_on(
+            &warehouse,
+            "timestamp_column = \"ts\"\nunique_key = [\"id\"]\n\
+             on_schema_change = \"append_new_columns\"",
+            "SELECT * FROM src.e WHERE @incremental_filter",
+        )
+        .await;
+        let ran = warehouse.statements.lock().unwrap();
+        assert!(
+            ran.iter().any(|s| s.contains("ADD COLUMN \"NewCol\" text")),
+            "{ran:?}"
+        );
+        assert!(
+            statements[0].contains("\"NewCol\" = s.\"NewCol\""),
+            "{statements:?}"
+        );
+    }
+
+    /// #3276: an append that names its columns quotes the stored spelling.
+    #[tokio::test]
+    async fn a_named_append_writes_the_stored_spelling() {
+        let warehouse = StoredCaseWarehouse {
+            outputs: &["Name", "id", "ts"],
+            stored: &["id", "ts", "Name"],
+            ..Default::default()
+        };
+        let statements = prepare_on(
+            &warehouse,
+            "timestamp_column = \"ts\"",
+            "SELECT * FROM src.e WHERE @incremental_filter",
+        )
+        .await;
+        assert!(
+            statements[0].contains("(\"Name\", \"id\", \"ts\")"),
+            "{statements:?}"
+        );
+    }
 }
