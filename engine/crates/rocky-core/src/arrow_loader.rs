@@ -276,7 +276,12 @@ pub fn generate_batch_insert_sql(
             .map_err(|e| BatchLoaderError::InvalidColumnName(format!("{name:?}: {e}")))?;
     }
 
-    let col_list = batch.column_names.join(", ");
+    let col_list = batch
+        .column_names
+        .iter()
+        .map(|name| dialect.bare_column_identifier(name))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let value_rows: Vec<String> = batch
         .rows

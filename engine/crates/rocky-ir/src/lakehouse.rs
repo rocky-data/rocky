@@ -368,19 +368,20 @@ impl RedshiftTableOptions {
         if let Some(style) = style {
             parts.push(format!("DISTSTYLE {}", style.as_sql()));
         }
+        // Quoted, so a reserved word stays usable; lower-cased, as Redshift
+        // folds a bare name.
+        let quote = |name: &str| format!("\"{}\"", name.to_ascii_lowercase());
+        let sort_key: Vec<String> = self.sort_key.iter().map(|c| quote(c)).collect();
         if let Some(key) = &self.dist_key {
-            parts.push(format!("DISTKEY ({key})"));
+            parts.push(format!("DISTKEY ({})", quote(key)));
         }
         match self.sort_style {
             Some(RedshiftSortStyle::Auto) => parts.push("SORTKEY AUTO".to_string()),
             Some(RedshiftSortStyle::Interleaved) => {
-                parts.push(format!(
-                    "INTERLEAVED SORTKEY ({})",
-                    self.sort_key.join(", ")
-                ));
+                parts.push(format!("INTERLEAVED SORTKEY ({})", sort_key.join(", ")));
             }
             Some(RedshiftSortStyle::Compound) | None if !self.sort_key.is_empty() => {
-                parts.push(format!("COMPOUND SORTKEY ({})", self.sort_key.join(", ")));
+                parts.push(format!("COMPOUND SORTKEY ({})", sort_key.join(", ")));
             }
             _ => {}
         }
@@ -492,15 +493,26 @@ impl ClickHouseTableOptions {
         let engine = self.engine.as_deref().unwrap_or(CLICKHOUSE_DEFAULT_ENGINE);
         let mut sql = format!("ENGINE = {engine}");
         if let Some(expr) = &self.partition_by {
-            sql.push_str(&format!(" PARTITION BY {}", expr.trim()));
+            // Quote the column, so a reserved word (`order`) stays usable.
+            let expr = expr.trim();
+            let expr = match self.partition_column() {
+                Some(column) if column == expr => format!("\"{column}\""),
+                Some(column) => match expr.split_once('(') {
+                    Some((function, _)) => format!("{function}(\"{column}\")"),
+                    None => expr.to_string(),
+                },
+                None => expr.to_string(),
+            };
+            sql.push_str(&format!(" PARTITION BY {expr}"));
         }
-        if self.order_by.is_empty() {
+        let order_by: Vec<String> = self.order_by.iter().map(|c| format!("\"{c}\"")).collect();
+        if order_by.is_empty() {
             sql.push_str(" ORDER BY tuple()");
-        } else if let [col] = self.order_by.as_slice() {
-            // One column renders bare, as ClickHouse itself spells the key.
+        } else if let [col] = order_by.as_slice() {
+            // One column takes no parentheses, as ClickHouse spells the key.
             sql.push_str(&format!(" ORDER BY {col}"));
         } else {
-            sql.push_str(&format!(" ORDER BY ({})", self.order_by.join(", ")));
+            sql.push_str(&format!(" ORDER BY ({})", order_by.join(", ")));
         }
         Ok(sql)
     }

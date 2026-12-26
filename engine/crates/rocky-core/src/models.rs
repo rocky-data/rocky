@@ -2677,9 +2677,28 @@ pub fn apply_surrogate_keys(
     if specs.is_empty() {
         return Ok(());
     }
-    let additions = surrogate_key_metadata_columns(specs, dialect, &model_ir.name)?
+    // Validates every spec and scans the unquoted expression.
+    let columns = surrogate_key_metadata_columns(specs, dialect, &model_ir.name)?;
+    // The SQL quotes the input and output names, so a reserved word such as
+    // `order` stays usable. `MetadataColumn` refuses a backtick, so the quoted
+    // text is rendered here, from the names validated above.
+    let additions = specs
         .iter()
-        .map(|m| format!("CAST({} AS {}) AS {}", m.value(), m.data_type(), m.name()))
+        .zip(&columns)
+        .map(|(spec, m)| {
+            let inputs: Vec<String> = spec
+                .columns
+                .iter()
+                .map(|c| dialect.bare_column_identifier(c))
+                .collect();
+            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            format!(
+                "CAST({} AS {}) AS {}",
+                dialect.surrogate_key_expr(&inputs),
+                m.data_type(),
+                dialect.bare_column_identifier(m.name())
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let inner = model_ir.sql.trim().trim_end_matches(';');

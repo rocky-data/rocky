@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::traits::SqlDialect;
+use crate::traits::{SqlDialect, quote_if_plain};
 
 /// A unit test definition from a model sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -207,7 +207,7 @@ pub fn fixture_to_sql(fixture: &TestFixture, dialect: &dyn SqlDialect) -> Option
                 let lit = table
                     .get(*col)
                     .map_or_else(|| "NULL".to_string(), |v| json_to_sql_literal(v, dialect));
-                format!("{lit} AS {col}")
+                format!("{lit} AS {}", quote_if_plain(dialect, col))
             })
             .collect();
         selects.push(format!("SELECT {}", col_exprs.join(", ")));

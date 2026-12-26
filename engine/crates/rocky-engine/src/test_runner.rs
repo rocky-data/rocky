@@ -12,6 +12,7 @@ use rocky_compiler::source_refs::{SourceProvenance, SourceSchemaOrigin};
 use rocky_compiler::types::TypedColumn;
 use rocky_core::fixture_types::{FixtureDialect, LocalType, typed_fixture_to_sql};
 use rocky_core::models::load_unit_tests_from_tree;
+use rocky_core::traits::quote_if_plain;
 use rocky_core::unit_test::{
     MismatchKind, RowMismatch, UnitTestDef, UnitTestDialect, UnitTestDialectStatus, UnitTestResult,
     json_to_sql_literal,
@@ -988,7 +989,11 @@ fn run_one_unit_test(
     if let Err(e) = db.execute_statement(&expected_sql) {
         return fail(format!("failed to build expected table: {e}"), Vec::new());
     }
-    let col_list = cols.join(", ");
+    let col_list = cols
+        .iter()
+        .map(|c| quote_if_plain(&DuckDbSqlDialect::plain(), c))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     if test.expect.ordered {
         // Positional comparison: actual in the model's output order (re-run as a
@@ -1075,7 +1080,7 @@ fn expected_table_sql(
                     .map_err(|e| format!("row {i}, column '{c}': {e}"))?,
                 None => json_to_sql_literal(value, &duckdb),
             };
-            vals.push(format!("{lit} AS {c}"));
+            vals.push(format!("{lit} AS {}", quote_if_plain(&duckdb, c)));
         }
         selects.push(format!("SELECT {i} AS __rocky_ord, {}", vals.join(", ")));
     }
@@ -2609,5 +2614,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run.passed(), 1, "{:?}", run.results);
+    }
+
+    /// #3202: a column named with a reserved word works in the fixture, the
+    /// surrogate key, and both comparisons.
+    #[test]
+    fn a_unit_test_reads_columns_named_with_reserved_words() {
+        for ordered in [false, true] {
+            let (_tmp, models) = scaffold_unit_test_project(true);
+            std::fs::write(
+                models.join("orders.sql"),
+                "SELECT 0 AS \"order\", 0 AS amount",
+            )
+            .unwrap();
+            std::fs::write(
+                models.join("flagged.sql"),
+                "SELECT \"order\", amount FROM orders WHERE amount > 100",
+            )
+            .unwrap();
+            std::fs::write(
+                models.join("flagged.toml"),
+                format!(
+                    "[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"wh\"\nschema = \"main\"\n\n\
+                     [[surrogate_key]]\nname = \"group\"\ncolumns = [\"order\"]\n\n\
+                     [[test]]\nname = \"reserved\"\n\n\
+                     [[test.given]]\nref = \"orders\"\n\
+                     rows = [ {{ order = 1, amount = 150 }}, {{ order = 2, amount = 50 }} ]\n\n\
+                     [test.expect]\nordered = {ordered}\n\
+                     rows = [ {{ order = 1, amount = 150 }} ]\n"
+                ),
+            )
+            .unwrap();
+            let run = run_unit_tests(
+                &models,
+                None,
+                &ExtensionOptions::default(),
+                &duckdb_target(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(run.passed(), 1, "ordered={ordered}: {:?}", run.results);
+        }
     }
 }
