@@ -690,6 +690,14 @@ fn build_masking_projection(
         return Err(cols);
     }
 
+    // A column name is quoted so a reserved word (`order`) stays usable. With
+    // no dialect for the adapter type it is written as it is.
+    let dialect = crate::registry::warehouse_dialect_for_type(adapter_type);
+    let quoted = |col: &str| match &dialect {
+        Some(dialect) => dialect.bare_column_identifier(col),
+        None => col.to_string(),
+    };
+
     let mut unmaskable: Vec<String> = Vec::new();
     let mut items: Vec<String> = Vec::with_capacity(ordered_cols.len());
     for col in ordered_cols {
@@ -702,12 +710,13 @@ fn build_masking_projection(
             unmaskable.push(col.clone());
             continue;
         }
+        let column = quoted(col);
         match masked.get(col) {
-            Some(&strat) => match inline_mask_expr(strat, col, adapter_type) {
-                Some(expr) => items.push(format!("{expr} AS {col}")),
+            Some(&strat) => match inline_mask_expr(strat, &column, adapter_type) {
+                Some(expr) => items.push(format!("{expr} AS {column}")),
                 None => unmaskable.push(col.clone()),
             },
-            None => items.push(col.clone()),
+            None => items.push(column),
         }
     }
     // Every masked column must have appeared in the enumerated schema.
@@ -724,14 +733,10 @@ fn build_masking_projection(
     }
 
     let list = items.join(", ");
-    Ok(
-        match crate::registry::warehouse_dialect_for_type(adapter_type) {
-            Some(dialect) => {
-                dialect.wrap_select_limited(inner, "rocky_src", &list, u64::from(limit))
-            }
-            None => format!("SELECT {list} FROM ({inner}) AS rocky_src LIMIT {limit}"),
-        },
-    )
+    Ok(match dialect {
+        Some(dialect) => dialect.wrap_select_limited(inner, "rocky_src", &list, u64::from(limit)),
+        None => format!("SELECT {list} FROM ({inner}) AS rocky_src LIMIT {limit}"),
+    })
 }
 
 /// Heuristic: does an adapter error look like a missing upstream table?
@@ -1193,8 +1198,8 @@ mod tests {
         let cols = vec!["id".to_string(), "email".to_string()];
         let sql = build_masking_projection("SELECT id, email FROM u", &cols, &masked, "duckdb", 50)
             .unwrap();
-        assert!(sql.contains("id,"));
-        assert!(sql.contains("sha256(CAST(email AS VARCHAR)) AS email"));
+        assert!(sql.contains("\"id\","));
+        assert!(sql.contains("sha256(CAST(\"email\" AS VARCHAR)) AS \"email\""));
         assert!(sql.ends_with("AS rocky_src LIMIT 50"));
     }
 
@@ -1205,7 +1210,19 @@ mod tests {
         let sql =
             build_masking_projection("SELECT * FROM u", &cols, &masked, "databricks", 10).unwrap();
         // Untagged columns pass through verbatim.
-        assert!(sql.contains("SELECT id, '***' AS email, name FROM"));
+        assert!(sql.contains("SELECT `id`, '***' AS `email`, `name` FROM"));
+    }
+
+    #[test]
+    fn test_masking_projection_quotes_a_reserved_word() {
+        let masked = BTreeMap::from([("end".to_string(), MaskStrategy::Redact)]);
+        let cols = vec!["order".to_string(), "end".to_string()];
+        let sql =
+            build_masking_projection("SELECT * FROM u", &cols, &masked, "duckdb", 10).unwrap();
+        assert!(
+            sql.contains("SELECT \"order\", '***' AS \"end\" FROM"),
+            "{sql}"
+        );
     }
 
     #[test]

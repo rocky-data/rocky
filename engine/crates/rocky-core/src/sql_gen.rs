@@ -1383,7 +1383,7 @@ pub fn time_interval_partition_filter(
     // overridden).
     Ok(format!(
         "{tc} >= {start} AND {tc} < {end}",
-        tc = time_column,
+        tc = dialect.bare_column_identifier(time_column),
         start = dialect.timestamp_literal(&window.start),
         end = dialect.timestamp_literal(&window.end),
     ))

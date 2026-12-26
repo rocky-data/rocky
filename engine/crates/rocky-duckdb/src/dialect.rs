@@ -1244,6 +1244,16 @@ mod tests {
             .expect("watermark_where");
         assert_eq!(rows.rows.len(), 1);
 
+        // `time_interval` partition filter.
+        let window = rocky_ir::PartitionWindow {
+            key: "all".into(),
+            start: chrono::DateTime::UNIX_EPOCH,
+            end: chrono::Utc::now() + chrono::Duration::days(36_500),
+        };
+        let filter = sql_gen::time_interval_partition_filter("order", &window, &d).unwrap();
+        conn.execute_sql(&format!("SELECT id FROM src WHERE {filter}"))
+            .expect("partition filter");
+
         // Named-column insert.
         let ir = ModelIr::replication(
             TargetRef {

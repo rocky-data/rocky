@@ -832,8 +832,8 @@ mod tests {
         );
         assert_eq!(
             time_interval_partition_filter("event_at", &window, &d).unwrap(),
-            "event_at >= TIMESTAMP '2026-04-07 00:00:00' \
-             AND event_at < TIMESTAMP '2026-04-08 00:00:00'"
+            "\"event_at\" >= TIMESTAMP '2026-04-07 00:00:00' \
+             AND \"event_at\" < TIMESTAMP '2026-04-08 00:00:00'"
         );
     }
 

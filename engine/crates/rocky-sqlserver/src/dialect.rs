@@ -1151,16 +1151,16 @@ mod tests {
             .join("\n");
         assert!(
             sql.contains(
-                "DELETE FROM [an].[marts].[daily] WHERE order_date >= \
-                 CAST('2026-04-07T00:00:00' AS DATETIME2(7)) AND order_date < \
+                "DELETE FROM [an].[marts].[daily] WHERE [order_date] >= \
+                 CAST('2026-04-07T00:00:00' AS DATETIME2(7)) AND [order_date] < \
                  CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
             ),
             "{sql}"
         );
         assert!(
             sql.contains(
-                "WHERE order_date >= CAST('2026-04-07T00:00:00' AS DATETIME2(7)) \
-                 AND order_date < CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
+                "WHERE [order_date] >= CAST('2026-04-07T00:00:00' AS DATETIME2(7)) \
+                 AND [order_date] < CAST('2026-04-08T00:00:00' AS DATETIME2(7))"
             ),
             "{sql}"
         );
