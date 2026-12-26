@@ -2005,12 +2005,14 @@ mod tests {
                     filter_column: filter_column.map(Into::into),
                 },
                 Vec::new(),
-                "SELECT * FROM src.e AS e WHERE @incremental_filter",
+                "SELECT * FROM src.e AS e WHERE @incremental_filter".into(),
                 rocky_ir::GovernanceConfig {
                     permissions_file: None,
                     auto_create_catalogs: false,
                     auto_create_schemas: false,
                 },
+                None,
+                None,
             );
             let spelling = watermark_spelling_for_estimate(&ir, &warehouse, &warehouse.dialect)
                 .await
