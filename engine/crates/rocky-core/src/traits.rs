@@ -1326,6 +1326,20 @@ impl CatalogKind {
     }
 }
 
+/// [`SqlDialect::bare_column_identifier`] for a name that is a plain
+/// identifier; any other text is returned as written.
+///
+/// For names that no earlier step validated (CSV headers, fixture keys):
+/// quoting arbitrary text could let it break out of the quotes.
+#[must_use]
+pub fn quote_if_plain(dialect: &dyn SqlDialect, name: &str) -> String {
+    if rocky_sql::validation::validate_identifier(name).is_ok() {
+        dialect.bare_column_identifier(name)
+    } else {
+        name.to_string()
+    }
+}
+
 /// Generates warehouse-specific SQL syntax.
 ///
 /// Each warehouse adapter provides a dialect implementation. rocky-core's

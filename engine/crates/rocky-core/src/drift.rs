@@ -378,7 +378,8 @@ pub fn generate_drop_column_sql(
         rocky_sql::validation::validate_identifier(col_name)?;
         statements.push(format!(
             "ALTER TABLE {} DROP COLUMN {}",
-            table_ref, col_name
+            table_ref,
+            dialect.bare_column_identifier(col_name)
         ));
     }
     Ok(statements)
@@ -969,7 +970,7 @@ pub(crate) mod tests {
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
-            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders DROP COLUMN old_col"
+            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders DROP COLUMN \"old_col\""
         );
     }
 

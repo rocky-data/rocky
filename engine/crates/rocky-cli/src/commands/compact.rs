@@ -800,7 +800,18 @@ async fn hash_table(
                  table names that are valid SQL identifiers: {e}"
             )
         })?;
-    let sql = generate_whole_table_checksum_sql(&table_ref_str, value_columns);
+    // These are the names as the warehouse stores them, so quote them exactly.
+    let value_columns: Vec<String> = value_columns
+        .iter()
+        .map(|name| {
+            if rocky_sql::validation::validate_identifier(name).is_ok() {
+                adapter.dialect().quote_identifier(name)
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    let sql = generate_whole_table_checksum_sql(&table_ref_str, &value_columns);
     let result = adapter.execute_query(&sql).await.map_err(|e| {
         anyhow!(
             "rocky compact --measure-dedup failed while running the checksum query for \

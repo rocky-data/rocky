@@ -53,8 +53,8 @@ sort_style = "compound"                 # compound (default) | interleaved | aut
 Rocky renders them between the table name and `AS` when it creates the table:
 
 ```sql
-CREATE TABLE marts.fct_orders DISTSTYLE KEY DISTKEY (customer_id)
-  COMPOUND SORTKEY (order_date, order_id) AS …
+CREATE TABLE marts.fct_orders DISTSTYLE KEY DISTKEY ("customer_id")
+  COMPOUND SORTKEY ("order_date", "order_id") AS …
 ```
 
 The attributes apply when Rocky creates the table: on every `full_refresh`, and on the first run of `merge`, `delete_insert` and `time_interval`. Changing them later does not alter an existing table. Run the model once as `full_refresh`, or run `ALTER TABLE … ALTER DISTKEY` / `ALTER SORTKEY` yourself.

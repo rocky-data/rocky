@@ -110,10 +110,10 @@ name = "order_key"
 columns = ["order_id"]
 ```
 
-At `rocky run` and `rocky emit-sql`, Rocky wraps the model's `SELECT` and appends each key as a top-level column. DuckDB is shown here:
+At `rocky run` and `rocky emit-sql`, Rocky wraps the model's `SELECT` and appends each key as a top-level column. It quotes the column names the way the warehouse does. DuckDB is shown here:
 
 ```sql
-SELECT *, CAST(md5(cast(coalesce(cast(order_id as VARCHAR), '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR) AS order_key
+SELECT *, CAST(md5(cast(coalesce(cast("order_id" as VARCHAR), '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR) AS "order_key"
 FROM (
 <user_sql>
 ) AS __rocky_keyed

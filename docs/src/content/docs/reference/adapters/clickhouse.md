@@ -126,7 +126,7 @@ Rocky renders them between the table name and `AS`:
 
 ```sql
 CREATE OR REPLACE TABLE marts.fct_orders
-  ENGINE = MergeTree PARTITION BY toYYYYMM(order_date) ORDER BY (customer_id, order_date) AS …
+  ENGINE = MergeTree PARTITION BY toYYYYMM("order_date") ORDER BY ("customer_id", "order_date") AS …
 ```
 
 Without the block, a table is `ENGINE = MergeTree ORDER BY tuple()`: no sort key and no partitions.

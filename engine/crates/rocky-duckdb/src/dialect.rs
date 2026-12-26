@@ -893,8 +893,8 @@ mod tests {
         rocky_core::models::apply_surrogate_keys(&mut ir, &specs, &d).unwrap();
         assert_eq!(
             ir.sql,
-            "SELECT *, CAST(md5(cast(coalesce(cast(order_id as VARCHAR), \
-             '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR) AS order_key\n\
+            "SELECT *, CAST(md5(cast(coalesce(cast(\"order_id\" as VARCHAR), \
+             '_dbt_utils_surrogate_key_null_') as VARCHAR)) AS VARCHAR) AS \"order_key\"\n\
              FROM (\nSELECT order_id FROM upstream\n) AS __rocky_keyed"
         );
     }

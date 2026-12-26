@@ -44879,6 +44879,75 @@ backend = "local"
         );
     }
 
+    /// The IR the skip gate hashes for a model with a surrogate key.
+    fn keyed_skip_ir(
+        input: &str,
+        name: &str,
+        dialect: &dyn rocky_core::traits::SqlDialect,
+    ) -> rocky_ir::ModelIr {
+        let content = "---toml\nname = \"orders\"\n[target]\ncatalog = \"c\"\n\
+                       schema = \"s\"\ntable = \"orders\"\n---\n\nSELECT * FROM s.raw\n";
+        let model =
+            rocky_core::models::parse_model_inline(content, Path::new("orders.sql"), None).unwrap();
+        let mut typed_models = indexmap::IndexMap::new();
+        typed_models.insert(
+            "orders".to_string(),
+            vec![rocky_compiler::types::TypedColumn {
+                name: "id".into(),
+                data_type: rocky_ir::RockyType::Int64,
+                nullable: false,
+            }],
+        );
+        let surrogate_keys = std::collections::HashMap::from([(
+            "orders".to_string(),
+            vec![rocky_core::models::SurrogateKeySpec {
+                name: name.to_string(),
+                columns: vec![input.to_string()],
+            }],
+        )]);
+        super::typed_model_ir(&model, &typed_models, &surrogate_keys, dialect).unwrap()
+    }
+
+    /// The SQL that runs quotes the surrogate-key names. The skip key reads
+    /// the bare ones: a key recorded before that stays valid, and SQL Server's
+    /// `[name]` does not cost a model its skip.
+    #[test]
+    fn a_quoted_surrogate_key_keeps_the_skip_hash() {
+        let duckdb = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let sqlserver = rocky_sqlserver::dialect::SqlServerDialect::new();
+        let databricks = rocky_databricks::dialect::DatabricksSqlDialect;
+        let dialects: [(&dyn rocky_core::traits::SqlDialect, &str); 3] = [
+            (&duckdb, "AS \"order_key\""),
+            (&sqlserver, "AS [order_key]"),
+            (&databricks, "AS `order_key`"),
+        ];
+        for (dialect, quoted) in dialects {
+            let ir = keyed_skip_ir("order_id", "order_key", dialect);
+            assert!(ir.sql.contains(quoted), "{}", ir.sql);
+            let mut bare = ir.clone();
+            bare.sql = format!(
+                "SELECT *, CAST({} AS {}) AS order_key\nFROM (\nSELECT * FROM s.raw\n) \
+                 AS __rocky_keyed",
+                dialect.surrogate_key_expr(&["order_id"]),
+                dialect.string_type_name(),
+            );
+            let hash = ir.skip_hash();
+            assert!(hash.is_some(), "{}", ir.sql);
+            assert_eq!(hash, bare.skip_hash(), "{}", ir.sql);
+            assert_ne!(
+                hash,
+                keyed_skip_ir("other_id", "order_key", dialect).skip_hash()
+            );
+
+            let reserved = keyed_skip_ir("order", "group", dialect);
+            assert!(reserved.skip_hash().is_some(), "{}", reserved.sql);
+            assert_ne!(
+                reserved.skip_hash(),
+                keyed_skip_ir("select", "group", dialect).skip_hash()
+            );
+        }
+    }
+
     /// Write a `full_refresh` model with an explicit `(schema, table)` target.
     fn write_model_with_target(
         dir: &std::path::Path,

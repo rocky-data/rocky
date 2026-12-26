@@ -368,19 +368,20 @@ impl RedshiftTableOptions {
         if let Some(style) = style {
             parts.push(format!("DISTSTYLE {}", style.as_sql()));
         }
+        // Quoted, so a reserved word stays usable; lower-cased, as Redshift
+        // folds a bare name.
+        let quote = |name: &str| format!("\"{}\"", name.to_ascii_lowercase());
+        let sort_key: Vec<String> = self.sort_key.iter().map(|c| quote(c)).collect();
         if let Some(key) = &self.dist_key {
-            parts.push(format!("DISTKEY ({key})"));
+            parts.push(format!("DISTKEY ({})", quote(key)));
         }
         match self.sort_style {
             Some(RedshiftSortStyle::Auto) => parts.push("SORTKEY AUTO".to_string()),
             Some(RedshiftSortStyle::Interleaved) => {
-                parts.push(format!(
-                    "INTERLEAVED SORTKEY ({})",
-                    self.sort_key.join(", ")
-                ));
+                parts.push(format!("INTERLEAVED SORTKEY ({})", sort_key.join(", ")));
             }
             Some(RedshiftSortStyle::Compound) | None if !self.sort_key.is_empty() => {
-                parts.push(format!("COMPOUND SORTKEY ({})", self.sort_key.join(", ")));
+                parts.push(format!("COMPOUND SORTKEY ({})", sort_key.join(", ")));
             }
             _ => {}
         }
@@ -492,15 +493,26 @@ impl ClickHouseTableOptions {
         let engine = self.engine.as_deref().unwrap_or(CLICKHOUSE_DEFAULT_ENGINE);
         let mut sql = format!("ENGINE = {engine}");
         if let Some(expr) = &self.partition_by {
-            sql.push_str(&format!(" PARTITION BY {}", expr.trim()));
+            // Quote the column, so a reserved word (`order`) stays usable.
+            let expr = expr.trim();
+            let expr = match self.partition_column() {
+                Some(column) if column == expr => format!("\"{column}\""),
+                Some(column) => match expr.split_once('(') {
+                    Some((function, _)) => format!("{function}(\"{column}\")"),
+                    None => expr.to_string(),
+                },
+                None => expr.to_string(),
+            };
+            sql.push_str(&format!(" PARTITION BY {expr}"));
         }
-        if self.order_by.is_empty() {
+        let order_by: Vec<String> = self.order_by.iter().map(|c| format!("\"{c}\"")).collect();
+        if order_by.is_empty() {
             sql.push_str(" ORDER BY tuple()");
-        } else if let [col] = self.order_by.as_slice() {
-            // One column renders bare, as ClickHouse itself spells the key.
+        } else if let [col] = order_by.as_slice() {
+            // One column takes no parentheses, as ClickHouse spells the key.
             sql.push_str(&format!(" ORDER BY {col}"));
         } else {
-            sql.push_str(&format!(" ORDER BY ({})", self.order_by.join(", ")));
+            sql.push_str(&format!(" ORDER BY ({})", order_by.join(", ")));
         }
         Ok(sql)
     }
@@ -523,7 +535,7 @@ mod tests {
         };
         assert_eq!(
             opts.to_sql().unwrap(),
-            "DISTSTYLE KEY DISTKEY (customer_id) COMPOUND SORTKEY (order_date, order_id)"
+            "DISTSTYLE KEY DISTKEY (\"customer_id\") COMPOUND SORTKEY (\"order_date\", \"order_id\")"
         );
         let even = RedshiftTableOptions {
             dist_style: Some(RedshiftDistStyle::Even),
@@ -536,7 +548,10 @@ mod tests {
             sort_style: Some(RedshiftSortStyle::Interleaved),
             ..RedshiftTableOptions::default()
         };
-        assert_eq!(inter.to_sql().unwrap(), "INTERLEAVED SORTKEY (a, b)");
+        assert_eq!(
+            inter.to_sql().unwrap(),
+            "INTERLEAVED SORTKEY (\"a\", \"b\")"
+        );
         assert_eq!(RedshiftTableOptions::default().to_sql().unwrap(), "");
     }
 
@@ -613,8 +628,8 @@ mod tests {
         };
         assert_eq!(
             opts.to_sql().unwrap(),
-            "ENGINE = ReplacingMergeTree PARTITION BY toYYYYMM(order_date) \
-             ORDER BY (customer_id, order_date)"
+            "ENGINE = ReplacingMergeTree PARTITION BY toYYYYMM(\"order_date\") \
+             ORDER BY (\"customer_id\", \"order_date\")"
         );
         assert_eq!(opts.partition_column(), Some("order_date"));
         let bare = ClickHouseTableOptions {
@@ -626,7 +641,16 @@ mod tests {
             order_by: vec!["id".into()],
             ..Default::default()
         };
-        assert_eq!(one.to_sql().unwrap(), "ENGINE = MergeTree ORDER BY id");
+        assert_eq!(one.to_sql().unwrap(), "ENGINE = MergeTree ORDER BY \"id\"");
+        // A reserved word as a bare partition column.
+        let reserved = ClickHouseTableOptions {
+            partition_by: Some("order".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            reserved.to_sql().unwrap(),
+            "ENGINE = MergeTree PARTITION BY \"order\" ORDER BY tuple()"
+        );
     }
 
     #[test]

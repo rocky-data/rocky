@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::traits::SqlDialect;
+use crate::traits::{SqlDialect, quote_if_plain};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -451,7 +451,7 @@ pub fn generate_create_table_sql(
 
     let col_defs: Vec<String> = schema
         .iter()
-        .map(|c| format!("  {} {}", c.name, c.data_type))
+        .map(|c| format!("  {} {}", quote_if_plain(dialect, &c.name), c.data_type))
         .collect();
 
     let mut statements = Vec::new();
@@ -512,7 +512,10 @@ pub fn generate_insert_sql(
             source: e,
         })?;
 
-    let col_names: Vec<&str> = schema.iter().map(|c| c.name.as_str()).collect();
+    let col_names: Vec<String> = schema
+        .iter()
+        .map(|c| quote_if_plain(dialect, &c.name))
+        .collect();
     let col_list = col_names.join(", ");
 
     let mut statements = Vec::new();
@@ -1004,8 +1007,8 @@ post_hook = ["ANALYZE main.seeds.dim_date"]
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("DROP TABLE IF EXISTS my_catalog.seeds.dim_date"));
         assert!(stmts[1].contains("CREATE TABLE my_catalog.seeds.dim_date"));
-        assert!(stmts[1].contains("date_key BIGINT"));
-        assert!(stmts[1].contains("date TIMESTAMP"));
+        assert!(stmts[1].contains("\"date_key\" BIGINT"));
+        assert!(stmts[1].contains("\"date\" TIMESTAMP"));
     }
 
     #[test]

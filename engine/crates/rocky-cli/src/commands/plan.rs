@@ -7158,7 +7158,7 @@ database = ":memory:"
         // Named explicitly so a reader sees WHICH column the equality
         // protects; equality alone would pass if both dropped the key.
         assert!(
-            narrowed.statements[0].sql.contains("AS order_key")
+            narrowed.statements[0].sql.contains("AS \"order_key\"")
                 && narrowed.statements[0].sql.contains("__rocky_keyed"),
             "the narrowed preview must carry the selected model's own key:\n{}",
             narrowed.statements[0].sql
@@ -7193,7 +7193,7 @@ database = ":memory:"
             .expect("a nested model with a valid key must render");
         assert_eq!(out.statements.len(), 1);
         assert!(
-            out.statements[0].sql.contains("AS order_key"),
+            out.statements[0].sql.contains("AS \"order_key\""),
             "narrowing must not drop a nested model's own key:\n{}",
             out.statements[0].sql
         );
