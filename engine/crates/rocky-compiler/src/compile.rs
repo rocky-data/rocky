@@ -1901,6 +1901,62 @@ mod tests {
         );
     }
 
+    /// A contract or `time_column` that names a column of a joined relation the
+    /// star does not return is refused (#3286).
+    #[test]
+    fn a_column_no_star_returns_fails_the_contract_and_time_column() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        std::fs::create_dir_all(&contracts_dir).expect("contracts dir");
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::write(path, text).expect("write fixture");
+        };
+        write(
+            models_dir.join("_defaults.toml"),
+            "[target]\ncatalog = \"analytics\"\nschema = \"marts\"\n",
+        );
+        for (name, sql) in [("i", "SELECT 1 AS a"), ("j", "SELECT 2 AS b")] {
+            write(
+                models_dir.join(format!("{name}.toml")),
+                &format!("name = \"{name}\"\n"),
+            );
+            write(models_dir.join(format!("{name}.sql")), sql);
+        }
+        write(
+            models_dir.join("m.toml"),
+            "name = \"m\"\n[strategy]\ntype = \"time_interval\"\n\
+             time_column = \"b\"\ngranularity = \"day\"\n",
+        );
+        write(
+            contracts_dir.join("m.contract.toml"),
+            "[rules]\nrequired = [\"b\"]\nprotected = [\"b\"]\n",
+        );
+        let config = CompilerConfig {
+            models_dir: models_dir.clone(),
+            ..Default::default()
+        };
+        let codes = |select: &str| {
+            write(
+                models_dir.join("m.sql"),
+                &format!(
+                    "SELECT {select} FROM i JOIN j ON true \
+                     WHERE i.a >= @start_date AND i.a < @end_date\n"
+                ),
+            );
+            let result = compile(&config).expect("diagnostic-bearing compile");
+            ["E010", "E013", "E020"].map(|code| {
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.model == "m" && d.code.as_ref() == code)
+            })
+        };
+        assert_eq!(codes("i.*"), [true; 3]);
+        assert_eq!(codes("i.*, j.b"), [false; 3]);
+    }
+
     #[test]
     fn project_contracts_dir_is_read_without_a_flag() {
         let tmp = tempfile::tempdir().expect("tempdir");
