@@ -1225,10 +1225,16 @@ fn compute_model_typecheck(
         let relation_columns = |name: &str| -> Option<Vec<String>> {
             let columns = if name.contains('.') {
                 relations.get(model_name, name).or_else(|| {
+                    // A key in another case is another table where names
+                    // match exactly (#3280).
                     relations
                         .typed
                         .iter()
-                        .find(|(key, _)| key.contains('.') && key.eq_ignore_ascii_case(name))
+                        .find(|(key, _)| {
+                            !model_schema.exact_names
+                                && key.contains('.')
+                                && key.eq_ignore_ascii_case(name)
+                        })
                         .map(|(_, columns)| columns.as_slice())
                 })
             } else if model_schema.named_read(name) != NamedRead::Unlisted

@@ -3233,6 +3233,56 @@ mod tests {
         assert!(has(&found, "E062"), "{found:?}");
     }
 
+    /// #3280: a source schema cached under another case is another table on
+    /// ClickHouse, so it proves no ambiguity there.
+    #[test]
+    fn a_source_schema_in_another_case_gives_no_e029_on_clickhouse() {
+        use crate::operand_check::{OperandDialect, OperandTarget};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        write_flat_models(&models_dir, 0);
+        std::fs::write(models_dir.join("m.toml"), "name = \"m\"\n").expect("sidecar");
+        let column = |name: &str| TypedColumn {
+            name: name.to_string(),
+            data_type: RockyType::Int64,
+            nullable: false,
+        };
+        let source = || vec![column("id"), column("amount")];
+        let found = |read: &str, target: OperandTarget| {
+            std::fs::write(
+                models_dir.join("m.sql"),
+                format!("SELECT o.id, amount FROM {read} AS o JOIN main.other AS t ON o.id = t.id"),
+            )
+            .expect("sql");
+            let result = compile(&CompilerConfig {
+                models_dir: models_dir.clone(),
+                target_dialects: TargetDialects::uniform(target),
+                source_schemas: HashMap::from([
+                    ("main.orders".to_string(), source()),
+                    ("main.other".to_string(), source()),
+                ]),
+                ..Default::default()
+            })
+            .expect("compile");
+            codes_for(&result, "m").iter().any(|c| c == "E029")
+        };
+        let clickhouse = || OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        assert!(
+            found("main.orders", clickhouse()),
+            "the cached table itself"
+        );
+        assert!(!found("main.Orders", clickhouse()), "another table");
+        assert!(
+            found("main.Orders", Some(OperandDialect::DuckDb).into()),
+            "DuckDB ignores case"
+        );
+    }
+
     /// #3271: with every target ClickHouse, the column checks match names as
     /// spelled. Each case runs on DuckDB too, which reads `id` and `ID` as
     /// one name.
