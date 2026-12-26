@@ -400,12 +400,14 @@ fn merge_columns(
 /// Name of the unique index `merge_mode = "on_conflict"` maintains:
 /// `<table prefix>__rocky_mk_<hash>`, at most 63 bytes so PostgreSQL never
 /// truncates it. The key list is part of the hash, so a changed
-/// `unique_key` builds a new index instead of reusing a mismatched one.
+/// `unique_key` builds a new index instead of reusing a mismatched one. A
+/// stored spelling is hashed with its quotes: `"ID"` is another column than
+/// the `id` a bare `ID` means (#3276).
 fn merge_key_index_name(table: &str, keys: &[Arc<str>]) -> String {
     // FNV-1a over table + keys: stable across releases, no dependency.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in std::iter::once(table)
-        .chain(keys.iter().map(|k| stored_name(k)))
+        .chain(keys.iter().map(AsRef::as_ref))
         .flat_map(|part| part.bytes().chain(std::iter::once(0u8)))
     {
         hash ^= u64::from(byte);
@@ -493,6 +495,15 @@ impl SqlDialect for PostgresDialect {
 
     fn merge_column_identifier(&self, name: &str) -> String {
         merge_column(name)
+    }
+
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.stored_column_identifier(column);
+        format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
     }
 
     fn needs_stored_column_spelling(&self) -> bool {
@@ -818,6 +829,15 @@ impl SqlDialect for RedshiftDialect {
 
     fn merge_column_identifier(&self, name: &str) -> String {
         merge_column(name)
+    }
+
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.quote_identifier(name)
+    }
+
+    fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.stored_column_identifier(column);
+        format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
     }
 
     fn needs_stored_column_spelling(&self) -> bool {
@@ -1728,6 +1748,21 @@ mod tests {
         }
     }
 
+    /// #3276: a new column is created, and named, as the catalog spells it.
+    #[test]
+    fn add_column_keeps_the_column_case() {
+        for dialect in [
+            &PostgresDialect::new() as &dyn SqlDialect,
+            &RedshiftDialect::new(),
+        ] {
+            assert_eq!(
+                dialect.add_column_sql("s.t", "NewCol", "text"),
+                "ALTER TABLE s.t ADD COLUMN \"NewCol\" text"
+            );
+            assert_eq!(dialect.stored_column_identifier("Name"), "\"Name\"");
+        }
+    }
+
     #[test]
     fn a_stored_spelling_keeps_its_case_in_every_merge_clause() {
         let keys: Vec<Arc<str>> = vec!["\"Id\"".into()];
@@ -1742,8 +1777,9 @@ mod tests {
             .merge_into("s.t", "SELECT 1", &keys, &cols)
             .unwrap();
         assert!(upsert.contains("ON CONFLICT (\"Id\")"), "{upsert}");
-        // The index name hashes the column name without the quotes.
-        assert_eq!(
+        // `"Id"` and the `id` a bare `Id` means are two columns, so they get
+        // two index names (#3276).
+        assert_ne!(
             merge_key_index_name("t", &keys),
             merge_key_index_name("t", &["Id".into()])
         );
