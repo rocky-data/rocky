@@ -1235,11 +1235,11 @@ mod tests {
         use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
 
         let dir = project(&[
-            m("orders", "SELECT 1 AS v", ("c", "main", "orders")),
+            m("orders", "SELECT 1 AS v", ("", "main", "orders")),
             M {
                 name: "r",
                 sql: "SELECT v FROM Orders",
-                target: ("c", "main", "r"),
+                target: ("", "main", "r"),
                 extra: "depends_on = [\"orders\"]",
             },
         ]);
