@@ -1915,6 +1915,18 @@ pub trait SqlDialect: Send + Sync {
         )
     }
 
+    /// A column name exactly as a catalog or a result set reported it, ready
+    /// for a statement that must reach (or create) that very column:
+    /// `ADD COLUMN`, and the column list of a named INSERT. `name` is a
+    /// validated identifier.
+    ///
+    /// Default: the bare name, which keeps a name on a warehouse that matches
+    /// columns without regard to case. PostgreSQL and Redshift override: they
+    /// fold a bare name to lower case, so they quote it (#3276).
+    fn stored_column_identifier(&self, name: &str) -> String {
+        name.to_string()
+    }
+
     /// How a replication metadata column is referenced, spelled exactly as
     /// [`Self::select_clause`] names its alias. A replication INSERT that
     /// names its columns (#2468) must reach the column the copy created.

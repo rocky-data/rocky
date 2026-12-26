@@ -19475,7 +19475,24 @@ async fn execute_one_plain_model(
         timestamp_column, ..
     } = &declared_ir.materialization
     {
-        match super::run_incremental::query_max(warehouse, &target_ref, timestamp_column).await {
+        let max_column = super::run_incremental::watermark_identifier(
+            warehouse,
+            &rocky_ir::TableRef {
+                catalog: model_ir.target.catalog.clone(),
+                schema: model_ir.target.schema.clone(),
+                table: model_ir.target.table.clone(),
+            },
+            timestamp_column,
+        )
+        .await;
+        match super::run_incremental::query_max(
+            warehouse,
+            &target_ref,
+            timestamp_column,
+            &max_column,
+        )
+        .await
+        {
             Ok(after) => {
                 watermark = after.as_deref().and_then(parse_timestamp_cell);
                 let after = after.as_deref().unwrap_or("NULL (empty target)");
@@ -22318,7 +22335,12 @@ async fn process_table(
                 // only by its stored spelling (#3201). A copy for the SQL: the
                 // recorded recipe must not change with the target's columns.
                 if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
-                    let stored: Vec<String> = target_cols.iter().map(|c| c.name.clone()).collect();
+                    // With the columns the drift step added (#3276).
+                    let stored: Vec<String> = target_cols
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .chain(drift_added_columns.iter().cloned())
+                        .collect();
                     let sql_ir = super::run_incremental::spell_replication_merge(
                         &model_ir,
                         &stored,

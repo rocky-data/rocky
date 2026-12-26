@@ -140,8 +140,10 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Replace every placeholder with `replacement`.
-fn replace_placeholders(sql: &str, replacement: &str) -> String {
+/// Replace every live placeholder with `replacement`. A token in a comment or
+/// a string stays.
+#[must_use]
+pub fn replace_placeholders(sql: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
     for span in find_placeholders(sql) {
@@ -207,6 +209,16 @@ fn watermark_of(model_ir: &ModelIr) -> Result<Watermark<'_>, SqlGenError> {
         filter,
         lookback: *lookback,
     })
+}
+
+/// The configured watermark column of an `Incremental` IR, else empty.
+fn watermark_column(model_ir: &ModelIr) -> &str {
+    match &model_ir.materialization {
+        MaterializationStrategy::Incremental {
+            timestamp_column, ..
+        } => timestamp_column,
+        _ => "",
+    }
 }
 
 /// A `filter_column` is a column name, optionally qualified by one table
@@ -295,6 +307,19 @@ pub fn predicate_summary(
     })
 }
 
+/// The watermark names as one warehouse stores them, already in the form the
+/// dialect reaches them by (bare, or quoted for a mixed-case column). The
+/// runner reads them from the target and the source (#3276). `None` in a
+/// field keeps the configured name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatermarkSpelling {
+    /// The column inside `MAX(...)`, read from the target.
+    pub max: Option<String>,
+    /// The left side of the comparison: the `@incremental_filter` column, or
+    /// the model's output watermark column when there is no placeholder.
+    pub compared: Option<String>,
+}
+
 /// The `SELECT` an `incremental` transformation model loads in `mode`.
 ///
 /// With a placeholder, each occurrence is resolved in place. Without one, an
@@ -311,9 +336,38 @@ pub fn incremental_select(
     dialect: &dyn SqlDialect,
     mode: FilterMode<'_>,
 ) -> Result<String, SqlGenError> {
-    let wm = watermark_of(model_ir)?;
+    incremental_select_spelled(model_ir, dialect, mode, &WatermarkSpelling::default())
+}
+
+/// [`incremental_select`] with the watermark names as the warehouse stores
+/// them.
+///
+/// # Errors
+///
+/// The same refusals as [`incremental_select`].
+pub fn incremental_select_spelled(
+    model_ir: &ModelIr,
+    dialect: &dyn SqlDialect,
+    mode: FilterMode<'_>,
+    spelling: &WatermarkSpelling,
+) -> Result<String, SqlGenError> {
+    let mut wm = watermark_of(model_ir)?;
     let sql = model_ir.sql.as_str();
-    if has_placeholder(sql) {
+    let placeholder = has_placeholder(sql);
+    // `watermark_of` validated the configured names. A spelling replaces one
+    // only after that, with the same name in the stored case.
+    if let Some(max) = &spelling.max {
+        wm.column = max;
+    }
+    let output = spelling
+        .compared
+        .as_deref()
+        .filter(|_| !placeholder)
+        .unwrap_or_else(|| watermark_column(model_ir));
+    if let Some(filter) = spelling.compared.as_deref().filter(|_| placeholder) {
+        wm.filter = filter;
+    }
+    if placeholder {
         return Ok(match mode {
             FilterMode::Unfiltered => replace_placeholders(sql, dialect.true_predicate()),
             FilterMode::SinceTarget { target } => {
@@ -324,7 +378,7 @@ pub fn incremental_select(
     Ok(match mode {
         FilterMode::Unfiltered => sql.to_string(),
         FilterMode::SinceTarget { target } => {
-            let lhs = format!("{WRAP_ALIAS}.{}", wm.column);
+            let lhs = format!("{WRAP_ALIAS}.{output}");
             format!(
                 "SELECT * FROM (\n{sql}\n) AS {WRAP_ALIAS}\nWHERE {}",
                 predicate(&lhs, &wm, target, dialect)
