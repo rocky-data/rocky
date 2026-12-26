@@ -9,6 +9,7 @@ use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::operand_check::OperandTarget;
 use crate::with_names::ColumnNames;
 use indexmap::IndexMap;
 use rocky_ir::ColumnInfo;
@@ -1496,7 +1497,24 @@ pub fn build_semantic_graph(
         };
         // If SELECT *, expand upstream model columns into output
         if lineage_result.has_star && !top.unmodelled {
-            for table_ref in &lineage_result.source_tables {
+            // A qualified star, or a bare one over a `SEMI` or `ANTI` join,
+            // does not return every relation in `FROM` (#3286). ClickHouse
+            // returns the filtering side of such a join, so only a known
+            // warehouse other than it drops one.
+            let skipped = lineage::relations_no_star_returns(
+                &model.sql,
+                project.target_dialects.parse_dialect(model_name),
+                &lineage_result.source_tables,
+                matches!(
+                    project.target_dialects.for_model(model_name),
+                    OperandTarget::Targets { dialects, unruled }
+                        if !dialects.is_empty() && unruled.is_empty()
+                ),
+            );
+            for (index, table_ref) in lineage_result.source_tables.iter().enumerate() {
+                if skipped.contains(&index) {
+                    continue;
+                }
                 // The modifiers for the sources a derived table or `WITH`
                 // body passes through its own star: the outer star's over
                 // the inner one's.
@@ -2179,6 +2197,80 @@ mod tests {
         let project = Project::from_models(models).unwrap();
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         graph.models.get(name).expect("model present").clone()
+    }
+
+    /// A star in a model's own `SELECT` lists the columns it returns, not
+    /// those of every relation in `FROM` (#3286).
+    #[test]
+    fn a_qualified_star_takes_only_its_relation() {
+        use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+        let duckdb = OperandTarget::Targets {
+            dialects: vec![OperandDialect::DuckDb],
+            unruled: Vec::new(),
+        };
+        let clickhouse = OperandTarget::Targets {
+            dialects: Vec::new(),
+            unruled: vec!["clickhouse".to_string()],
+        };
+        let listed = |sql: &str, target: &OperandTarget| {
+            let models = vec![
+                make_model("i", "SELECT 1 AS a"),
+                make_model("j", "SELECT 2 AS b"),
+                make_model("m", sql),
+            ];
+            let mut project = Project::from_models(models).unwrap();
+            project.target_dialects = TargetDialects::uniform(target.clone());
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            let columns: Vec<String> = graph.models["m"]
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let mut sources: Vec<String> = graph
+                .edges
+                .iter()
+                .filter(|e| &*e.target.model == "m")
+                .map(|e| format!("{}.{}", e.source.model, e.source.column))
+                .collect();
+            sources.sort();
+            (columns, sources)
+        };
+        let want = |columns: &[&str], sources: &[&str]| {
+            let own = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (own(columns), own(sources))
+        };
+        let only_i = want(&["a"], &["i.a"]);
+        let only_j = want(&["b"], &["j.b"]);
+        let both = want(&["a", "b"], &["i.a", "j.b"]);
+        for (sql, expected) in [
+            ("SELECT i.* FROM i JOIN j ON true", &only_i),
+            ("SELECT x.* FROM i AS x JOIN j ON true", &only_i),
+            ("SELECT j.* FROM i JOIN j ON true", &only_j),
+            ("SELECT i.*, j.* FROM i JOIN j ON true", &both),
+            ("SELECT *, i.* FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i SEMI JOIN j ON true", &only_i),
+            ("SELECT * FROM i LEFT ANTI JOIN j ON true", &only_i),
+        ] {
+            assert_eq!(&listed(sql, &duckdb), expected, "{sql}");
+        }
+        // A column the query names by itself stays. The graph lists named
+        // columns before star columns.
+        assert_eq!(
+            listed("SELECT i.*, j.b FROM i JOIN j ON true", &duckdb).0,
+            ["b", "a"]
+        );
+        // Not certain: an unnamed item, or a qualifier that is no relation.
+        for sql in [
+            "SELECT i.*, (j.b) FROM i JOIN j ON true",
+            "SELECT s.* FROM i JOIN j ON true",
+        ] {
+            assert!(listed(sql, &duckdb).0.contains(&"b".to_string()), "{sql}");
+        }
+        // ClickHouse, or an unknown warehouse, may return the filtering side.
+        let semi = "SELECT * FROM i LEFT SEMI JOIN j ON true";
+        assert_eq!(listed(semi, &clickhouse), both);
+        assert_eq!(listed(semi, &OperandTarget::default()), both);
     }
 
     /// `up` with its SQL and sidecar written to `dir`, so the builder reads
