@@ -1893,7 +1893,11 @@ pub trait SqlDialect: Send + Sync {
         partition_cols: &[std::sync::Arc<str>],
         source_sql: &str,
     ) -> String {
-        let cols = partition_cols.join(", ");
+        let cols = partition_cols
+            .iter()
+            .map(|c| self.bare_column_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "DELETE FROM {target} WHERE ({cols}) IN (\
              SELECT DISTINCT {cols} FROM ({source_sql}) AS _rocky_incoming\
@@ -1905,7 +1909,8 @@ pub trait SqlDialect: Send + Sync {
     /// an append that names its columns, for an incremental model whose
     /// output column order differs from the target's.
     ///
-    /// `columns` are validated identifiers, or metadata columns rendered by
+    /// `columns` arrive already rendered: quoted with
+    /// [`Self::bare_column_identifier`], or metadata columns rendered by
     /// [`Self::metadata_column_ref`]. SQL Server overrides to lift the
     /// model's CTEs out of the derived table.
     fn insert_into_columns(&self, target: &str, columns: &[String], select_sql: &str) -> String {
@@ -1915,15 +1920,14 @@ pub trait SqlDialect: Send + Sync {
         )
     }
 
-    /// How a replication metadata column is referenced, spelled exactly as
-    /// [`Self::select_clause`] names its alias. A replication INSERT that
+    /// How a metadata column is named: [`Self::select_clause`] writes this as
+    /// its alias, and a reference spells it the same way. A replication INSERT that
     /// names its columns (#2468) must reach the column the copy created.
     ///
-    /// Default: the bare name. Snowflake overrides: it quotes the alias, so
-    /// the column keeps its lower case and a bare reference would fold to
-    /// upper case and miss it.
+    /// Default: [`Self::bare_column_identifier`]. Snowflake overrides: it
+    /// keeps the alias as written, so the column stays lower case.
     fn metadata_column_ref(&self, name: &str) -> String {
-        name.to_string()
+        self.bare_column_identifier(name)
     }
 
     /// `ALTER TABLE … ADD COLUMN <column> <type>` for schema drift and an
@@ -1933,6 +1937,7 @@ pub trait SqlDialect: Send + Sync {
     /// spells it `ALTER TABLE t ADD <column> <type>` and refuses the
     /// `COLUMN` keyword. Callers validate `column` and `data_type` first.
     fn add_column_sql(&self, table_ref: &str, column: &str, data_type: &str) -> String {
+        let column = self.bare_column_identifier(column);
         format!("ALTER TABLE {table_ref} ADD COLUMN {column} {data_type}")
     }
 
@@ -1945,7 +1950,7 @@ pub trait SqlDialect: Send + Sync {
     /// ClickHouse overrides: its `max` over no rows returns the type's
     /// default (`1970-01-01 00:00:00` for a `DateTime`), not NULL.
     fn max_aggregate(&self, column: &str) -> String {
-        format!("MAX({column})")
+        format!("MAX({})", self.bare_column_identifier(column))
     }
 
     /// `expr` minus `amount` `unit`s, where `unit` is a singular upper-case
@@ -2227,9 +2232,9 @@ pub trait SqlDialect: Send + Sync {
     /// BigQuery spell it `* EXCEPT (a, b)`. Trino has neither, so the default
     /// is `None`, and a caller that needs one refuses instead of guessing.
     ///
-    /// The names are emitted as given, without quotes. Callers pass validated
-    /// identifiers that they also created without quotes, so both references
-    /// fold the same way. Snowflake, for example, upper-cases both.
+    /// The names are emitted as given. Callers pass them as
+    /// [`SqlDialect::bare_column_identifier`] renders them, which resolves as
+    /// the bare name would.
     ///
     /// Quarantine `split` mode uses it to keep its label columns out of the
     /// valid table (#1937).
@@ -2344,6 +2349,7 @@ pub trait SqlDialect: Send + Sync {
     ) -> AdapterResult<String> {
         rocky_sql::validation::validate_identifier(column).map_err(AdapterError::new)?;
         crate::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} TYPE {new_type}"
         ))

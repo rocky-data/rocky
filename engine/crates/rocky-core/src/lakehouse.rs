@@ -103,6 +103,20 @@ fn generate_lakehouse_ddl_with_mode(
         return Err(LakehouseError::ManagedIcebergUnsupported(violation.message));
     }
 
+    // The partition and cluster lists hold column names, so quote them.
+    let quote = |columns: &[String]| -> Vec<String> {
+        columns
+            .iter()
+            .map(|c| dialect.bare_column_identifier(c))
+            .collect()
+    };
+    let quoted = LakehouseOptions {
+        partition_by: quote(&options.partition_by),
+        cluster_by: quote(&options.cluster_by),
+        ..options.clone()
+    };
+    let options = &quoted;
+
     match format {
         LakehouseFormat::DeltaTable => generate_delta_ddl(target, select_sql, options, replace),
         LakehouseFormat::IcebergTable => generate_iceberg_ddl(target, select_sql, options, replace),
@@ -536,7 +550,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("PARTITIONED BY (year, month)"));
+        assert!(stmts[0].contains("PARTITIONED BY (\"year\", \"month\")"));
     }
 
     #[test]
@@ -554,7 +568,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("CLUSTER BY (region, customer_id)"));
+        assert!(stmts[0].contains("CLUSTER BY (\"region\", \"customer_id\")"));
     }
 
     #[test]
@@ -619,8 +633,8 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING DELTA"));
-        assert!(sql.contains("PARTITIONED BY (year)"));
-        assert!(sql.contains("CLUSTER BY (region)"));
+        assert!(sql.contains("PARTITIONED BY (\"year\")"));
+        assert!(sql.contains("CLUSTER BY (\"region\")"));
         assert!(sql.contains("COMMENT 'Full options test'"));
         assert!(sql.contains("TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"));
     }
@@ -664,7 +678,7 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING ICEBERG"));
-        assert!(sql.contains("PARTITIONED BY (event_date)"));
+        assert!(sql.contains("PARTITIONED BY (\"event_date\")"));
         assert!(!sql.contains("CLUSTER BY"));
     }
 
@@ -685,7 +699,7 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("USING ICEBERG"));
-        assert!(sql.contains("CLUSTER BY (user_id)"));
+        assert!(sql.contains("CLUSTER BY (\"user_id\")"));
         assert!(!sql.contains("PARTITIONED BY"));
     }
 
@@ -784,8 +798,8 @@ mod tests {
         )
         .expect("Delta partition + cluster must still compile");
         let sql = &stmts[0];
-        assert!(sql.contains("PARTITIONED BY (region)"));
-        assert!(sql.contains("CLUSTER BY (id)"));
+        assert!(sql.contains("PARTITIONED BY (\"region\")"));
+        assert!(sql.contains("CLUSTER BY (\"id\")"));
     }
 
     // -----------------------------------------------------------------------
@@ -875,8 +889,8 @@ mod tests {
 
         let sql = &stmts[0];
         assert!(sql.contains("STREAMING TABLE"));
-        assert!(sql.contains("PARTITIONED BY (event_date)"));
-        assert!(sql.contains("CLUSTER BY (user_id)"));
+        assert!(sql.contains("PARTITIONED BY (\"event_date\")"));
+        assert!(sql.contains("CLUSTER BY (\"user_id\")"));
         assert!(sql.contains("COMMENT 'Raw clickstream'"));
         assert!(sql.contains("TBLPROPERTIES"));
     }
@@ -918,7 +932,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stmts[0].contains("CLUSTER BY (order_date)"));
+        assert!(stmts[0].contains("CLUSTER BY (\"order_date\")"));
     }
 
     // -----------------------------------------------------------------------

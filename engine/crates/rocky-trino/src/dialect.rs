@@ -155,7 +155,7 @@ impl SqlDialect for TrinoDialect {
                 "CAST({} AS {}) AS {}",
                 m.value(),
                 m.data_type(),
-                m.name()
+                self.metadata_column_ref(m.name())
             ));
         }
         Ok(format!("{base}, {}", meta_cols.join(", ")))
@@ -169,7 +169,7 @@ impl SqlDialect for TrinoDialect {
         // Trino accepts ANSI `TIMESTAMP '...'` literals with sub-second
         // precision. The 1970-01-01 sentinel keeps the WHERE permissive
         // on first runs and after `delete_watermark`.
-        let column = watermark_column(timestamp_col)?;
+        let column = self.bare_column_identifier(watermark_column(timestamp_col)?);
         Ok(format!(
             "WHERE {column} > {}",
             watermark_literal(last_watermark)
@@ -183,7 +183,7 @@ impl SqlDialect for TrinoDialect {
         nulls: NullTimestamps,
     ) -> AdapterResult<String> {
         Ok(hold_back_predicate(
-            watermark_column(timestamp_col)?,
+            &self.bare_column_identifier(watermark_column(timestamp_col)?),
             &watermark_literal(Some(held_max)),
             nulls,
         ))
@@ -306,6 +306,7 @@ impl SqlDialect for TrinoDialect {
         // `ALTER COLUMN … TYPE …` is a syntax error in Trino.
         validation::validate_identifier(column).map_err(AdapterError::new)?;
         rocky_core::sql_gen::validate_sql_type(new_type).map_err(AdapterError::new)?;
+        let column = self.bare_column_identifier(column);
         Ok(format!(
             "ALTER TABLE {table_ref} ALTER COLUMN {column} SET DATA TYPE {new_type}"
         ))
@@ -396,12 +397,12 @@ mod tests {
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Exclude)
                 .unwrap(),
-            "_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250'"
+            "\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250'"
         );
         assert_eq!(
             d.watermark_hold_back("_loaded_at", &held, NullTimestamps::Keep)
                 .unwrap(),
-            "(_loaded_at < TIMESTAMP '2026-09-15 10:00:00.250' OR _loaded_at IS NULL)"
+            "(\"_loaded_at\" < TIMESTAMP '2026-09-15 10:00:00.250' OR \"_loaded_at\" IS NULL)"
         );
         assert!(
             d.watermark_hold_back("'; DROP", &held, NullTimestamps::Exclude)
@@ -465,7 +466,7 @@ mod tests {
             swap.statements(),
             [
                 "CREATE TABLE \"iceberg\".\"raw\".\"orders__valid__rocky_stage\" AS\n\
-                 SELECT * FROM \"iceberg\".\"raw\".\"orders\" WHERE customer_id IS NOT NULL",
+                 SELECT * FROM \"iceberg\".\"raw\".\"orders\" WHERE \"customer_id\" IS NOT NULL",
                 "ALTER TABLE IF EXISTS \"iceberg\".\"raw\".\"orders__valid\" RENAME TO \
                  \"iceberg\".\"raw\".\"orders__valid__rocky_old\"",
                 "ALTER TABLE \"iceberg\".\"raw\".\"orders__valid__rocky_stage\" RENAME TO \
@@ -623,7 +624,7 @@ mod tests {
         let d = TrinoDialect::new();
         let meta = vec![MetadataColumn::new("_loaded_by", "VARCHAR", "NULL").unwrap()];
         let sql = d.select_clause(&ColumnSelection::All, &meta).unwrap();
-        assert!(sql.contains("CAST(NULL AS VARCHAR) AS _loaded_by"));
+        assert!(sql.contains("CAST(NULL AS VARCHAR) AS \"_loaded_by\""));
     }
 
     /// #1594: `value` is spliced raw into the CAST alongside `name` and
@@ -679,7 +680,10 @@ mod tests {
     fn watermark_where_no_prior_uses_sentinel_literal() {
         let d = TrinoDialect::new();
         let sql = d.watermark_where("_synced_at", None).unwrap();
-        assert_eq!(sql, "WHERE _synced_at > TIMESTAMP '1970-01-01 00:00:00'");
+        assert_eq!(
+            sql,
+            "WHERE \"_synced_at\" > TIMESTAMP '1970-01-01 00:00:00'"
+        );
     }
 
     #[test]
@@ -689,7 +693,10 @@ mod tests {
         let prior = chrono::Utc.with_ymd_and_hms(2026, 4, 17, 9, 30, 0).unwrap();
         let sql = d.watermark_where("_synced_at", Some(&prior)).unwrap();
         // Source-side semantics: literal substitution, no correlated subquery.
-        assert_eq!(sql, "WHERE _synced_at > TIMESTAMP '2026-04-17 09:30:00'");
+        assert_eq!(
+            sql,
+            "WHERE \"_synced_at\" > TIMESTAMP '2026-04-17 09:30:00'"
+        );
     }
 
     #[test]
@@ -709,7 +716,7 @@ mod tests {
         // the row it was read from re-passes the next run's `>` filter.
         assert_eq!(
             sql,
-            "WHERE _loaded_at > TIMESTAMP '2026-09-15 10:00:00.250'"
+            "WHERE \"_loaded_at\" > TIMESTAMP '2026-09-15 10:00:00.250'"
         );
     }
 
@@ -825,8 +832,8 @@ mod tests {
         );
         assert_eq!(
             time_interval_partition_filter("event_at", &window, &d).unwrap(),
-            "event_at >= TIMESTAMP '2026-04-07 00:00:00' \
-             AND event_at < TIMESTAMP '2026-04-08 00:00:00'"
+            "\"event_at\" >= TIMESTAMP '2026-04-07 00:00:00' \
+             AND \"event_at\" < TIMESTAMP '2026-04-08 00:00:00'"
         );
     }
 
@@ -868,7 +875,7 @@ mod tests {
             .expect("valid alter");
         assert_eq!(
             sql,
-            "ALTER TABLE \"iceberg\".\"raw\".\"orders\" ALTER COLUMN amount SET DATA TYPE BIGINT"
+            "ALTER TABLE \"iceberg\".\"raw\".\"orders\" ALTER COLUMN \"amount\" SET DATA TYPE BIGINT"
         );
         // Injection guard still applies.
         assert!(
