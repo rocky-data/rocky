@@ -125,14 +125,17 @@ pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> 
         .map(|m| (m.config.name.as_str(), location(m, &default_catalog)))
         .collect();
     // Every table this run writes, for the check that an external bare read
-    // does not land on one of them.
-    let written: HashSet<(Location, String)> = models
+    // does not land on one of them. Each maps to the model that writes it.
+    let written: HashMap<(Location, String), &Model> = models
         .iter()
         .filter(|m| !is_ephemeral(m))
         .map(|m| {
             (
-                location(m, &default_catalog),
-                fold_identifier(&m.config.target.table),
+                (
+                    location(m, &default_catalog),
+                    fold_identifier(&m.config.target.table),
+                ),
+                m,
             )
         })
         .collect();
@@ -214,6 +217,10 @@ pub fn execute_locally(compile_result: &CompileResult, db: &DuckDbConnector) -> 
                 &index,
                 &location_of,
                 &written,
+                compile_result
+                    .project
+                    .target_dialects
+                    .matches_names_exactly(model_name),
                 &default_catalog,
                 db,
             )?;
@@ -447,7 +454,8 @@ fn set_search_path(
     compiled_deps: &[String],
     index: &BareReadIndex<'_>,
     location_of: &HashMap<&str, Location>,
-    written: &HashSet<(Location, String)>,
+    written: &HashMap<(Location, String), &Model>,
+    exact_names: bool,
     default_catalog: &str,
     db: &DuckDbConnector,
 ) -> Result<(), String> {
@@ -530,7 +538,7 @@ fn set_search_path(
         let ok = match (&want, &got) {
             (Some(want), Some(got)) => want == got,
             // External: fine unless it lands on a table this run writes.
-            (None, Some(got)) => !written.contains(&(got.clone(), fold_identifier(&read))),
+            (None, Some(got)) => !written.contains_key(&(got.clone(), fold_identifier(&read))),
             (None, None) => true,
             (Some(_), None) => false,
         };
@@ -541,9 +549,28 @@ fn set_search_path(
                     |(c, s)| format!("{c}.{s}.{read}"),
                 )
             };
+            // Where names match exactly, a read that differs only in case
+            // from a model's table is another table there. Qualifying it
+            // would pass here, where DuckDB ignores case, and still read
+            // another table on the warehouse.
+            let other_case = got
+                .as_ref()
+                .filter(|_| exact_names && want.is_none())
+                .and_then(|got| written.get(&(got.clone(), fold_identifier(&read))))
+                .filter(|producer| producer.config.name != model.config.name)
+                .map(|producer| producer.config.target.table.as_str())
+                .filter(|table| *table != read);
+            let advice = match other_case {
+                Some(table) => format!(
+                    "This warehouse matches names exactly, so '{read}' is not the table \
+                     '{table}' that a model writes. To read that model's output, spell the \
+                     read '{table}'"
+                ),
+                None => "Qualify the read with its schema so both agree".to_string(),
+            };
             return Err(format!(
                 "bare read of '{read}' would reach {} locally, but the compiler bound it to {}. \
-                 Qualify the read with its schema so both agree",
+                 {advice}",
                 show(&got),
                 match &want {
                     Some(_) => show(&want),
@@ -1199,6 +1226,38 @@ mod tests {
         );
         assert!(result.failed.is_empty(), "{:?}", result.failed);
         assert_eq!(value(&db, "c2.s.r"), "5");
+    }
+
+    /// #3280: where names match exactly, the refusal of a read in another
+    /// case names the model's table, not a schema qualifier.
+    #[test]
+    fn an_exact_spelling_refusal_names_the_models_table() {
+        use rocky_compiler::operand_check::{OperandTarget, TargetDialects};
+
+        let dir = project(&[
+            m("orders", "SELECT 1 AS v", ("", "main", "orders")),
+            M {
+                name: "r",
+                sql: "SELECT v FROM Orders",
+                target: ("", "main", "r"),
+                extra: "depends_on = [\"orders\"]",
+            },
+        ]);
+        let compiled = rocky_compiler::compile::compile(&CompilerConfig {
+            models_dir: dir.path().to_path_buf(),
+            target_dialects: TargetDialects::uniform(OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string()],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!compiled.has_errors, "{:?}", compiled.diagnostics);
+        let db = DuckDbConnector::in_memory().unwrap();
+        let result = execute_locally(&compiled, &db);
+        let why = failure(&result, "r").expect("refused");
+        assert!(why.contains("spell the read 'orders'"), "{why}");
+        assert!(!why.contains("Qualify"), "{why}");
     }
 }
 
