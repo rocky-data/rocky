@@ -9,7 +9,7 @@ use rocky_sql::dialect::ParseDialect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::operand_check::OperandTarget;
+use crate::operand_check::{OperandDialect, OperandTarget};
 use crate::with_names::ColumnNames;
 use indexmap::IndexMap;
 use rocky_ir::ColumnInfo;
@@ -1498,9 +1498,9 @@ pub fn build_semantic_graph(
         // If SELECT *, expand upstream model columns into output
         if lineage_result.has_star && !top.unmodelled {
             // A qualified star, or a bare one over a `SEMI` or `ANTI` join,
-            // does not return every relation in `FROM` (#3286). ClickHouse
-            // returns the filtering side of such a join, so only a known
-            // warehouse other than it drops one.
+            // does not return every relation in `FROM` (#3286). Only DuckDB
+            // and Databricks drop the filtering side: ClickHouse returns it,
+            // and elsewhere `i semi JOIN j` gives `i` an alias.
             let skipped = lineage::relations_no_star_returns(
                 &model.sql,
                 project.target_dialects.parse_dialect(model_name),
@@ -1508,7 +1508,12 @@ pub fn build_semantic_graph(
                 matches!(
                     project.target_dialects.for_model(model_name),
                     OperandTarget::Targets { dialects, unruled }
-                        if !dialects.is_empty() && unruled.is_empty()
+                        if !dialects.is_empty()
+                            && unruled.is_empty()
+                            && dialects.iter().all(|d| matches!(
+                                d,
+                                OperandDialect::DuckDb | OperandDialect::Databricks
+                            ))
                 ),
             );
             for (index, table_ref) in lineage_result.source_tables.iter().enumerate() {
@@ -2204,18 +2209,17 @@ mod tests {
     #[test]
     fn a_qualified_star_takes_only_its_relation() {
         use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
-        let duckdb = OperandTarget::Targets {
-            dialects: vec![OperandDialect::DuckDb],
-            unruled: Vec::new(),
+        let targets = |dialects: &[OperandDialect], unruled: &[&str]| OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: unruled.iter().map(ToString::to_string).collect(),
         };
-        let clickhouse = OperandTarget::Targets {
-            dialects: Vec::new(),
-            unruled: vec!["clickhouse".to_string()],
-        };
+        let duckdb = targets(&[OperandDialect::DuckDb], &[]);
+        let clickhouse = targets(&[], &["clickhouse"]);
         let listed = |sql: &str, target: &OperandTarget| {
             let models = vec![
                 make_model("i", "SELECT 1 AS a"),
                 make_model("j", "SELECT 2 AS b"),
+                make_model("k", "SELECT 3 AS c"),
                 make_model("m", sql),
             ];
             let mut project = Project::from_models(models).unwrap();
@@ -2242,6 +2246,7 @@ mod tests {
         let only_i = want(&["a"], &["i.a"]);
         let only_j = want(&["b"], &["j.b"]);
         let both = want(&["a", "b"], &["i.a", "j.b"]);
+        let i_and_k = want(&["a", "c"], &["i.a", "k.c"]);
         for (sql, expected) in [
             ("SELECT i.* FROM i JOIN j ON true", &only_i),
             ("SELECT x.* FROM i AS x JOIN j ON true", &only_i),
@@ -2251,6 +2256,16 @@ mod tests {
             ("SELECT * FROM i JOIN j ON true", &both),
             ("SELECT * FROM i SEMI JOIN j ON true", &only_i),
             ("SELECT * FROM i LEFT ANTI JOIN j ON true", &only_i),
+            (
+                "SELECT * FROM i SEMI JOIN j ON true JOIN k ON true",
+                &i_and_k,
+            ),
+            (
+                "SELECT * FROM i JOIN k ON true ANTI JOIN j ON true",
+                &i_and_k,
+            ),
+            // The side a `RIGHT SEMI` join keeps is not worked out.
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &both),
         ] {
             assert_eq!(&listed(sql, &duckdb), expected, "{sql}");
         }
@@ -2267,10 +2282,31 @@ mod tests {
         ] {
             assert!(listed(sql, &duckdb).0.contains(&"b".to_string()), "{sql}");
         }
-        // ClickHouse, or an unknown warehouse, may return the filtering side.
+        // A warehouse without the join, ClickHouse, a model that also runs on
+        // one of them, and an unknown warehouse keep both sides.
         let semi = "SELECT * FROM i LEFT SEMI JOIN j ON true";
-        assert_eq!(listed(semi, &clickhouse), both);
-        assert_eq!(listed(semi, &OperandTarget::default()), both);
+        assert_eq!(
+            listed(semi, &targets(&[OperandDialect::Databricks], &[])),
+            only_i
+        );
+        for target in [
+            targets(&[OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::Snowflake], &[]),
+            targets(&[OperandDialect::DuckDb, OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::DuckDb], &["clickhouse"]),
+            clickhouse.clone(),
+            OperandTarget::default(),
+        ] {
+            assert_eq!(listed(semi, &target), both, "{target:?}");
+        }
+        // PostgreSQL reads `semi` as an alias of `i`.
+        assert_eq!(
+            listed(
+                "SELECT * FROM i semi JOIN j ON true",
+                &targets(&[OperandDialect::Postgres], &[])
+            ),
+            both
+        );
     }
 
     /// `up` with its SQL and sidecar written to `dir`, so the builder reads

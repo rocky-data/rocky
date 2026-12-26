@@ -535,7 +535,8 @@ pub fn relation_names(t: &TableReference) -> Vec<&str> {
 ///
 /// `i.*` returns `i` alone. With `drops_filtering_side`, a bare `*` also leaves
 /// out the right side of a `SEMI` or `ANTI` join. Set it only for a warehouse
-/// that does not return that side: ClickHouse does.
+/// that has the join and does not return that side. ClickHouse returns it, and
+/// PostgreSQL reads `i semi JOIN j` as `i` under the alias `semi`.
 ///
 /// Empty, so every relation counts, whenever the shape is not certain: a set
 /// operation, a star that does not name exactly one relation (a struct column,
