@@ -50,11 +50,17 @@ impl StagedFile {
         use std::io::Write as _;
 
         let mut builder = tempfile::Builder::new();
-        // The mode of a plain new file. The umask still applies.
+        // Create with the old file's mode, or that of a plain new file, so the
+        // temporary file is never open to more users than the destination.
+        // The umask still applies.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
+            builder.permissions(
+                permissions
+                    .clone()
+                    .unwrap_or_else(|| std::fs::Permissions::from_mode(0o666)),
+            );
         }
         let dir = match dest.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -65,10 +71,11 @@ impl StagedFile {
             .prefix(&format!(".{name}."))
             .suffix(".tmp")
             .tempfile_in(dir)?;
-        temp.write_all(bytes)?;
+        // Exact mode before the content: the umask may have removed bits.
         if let Some(permissions) = permissions {
             temp.as_file().set_permissions(permissions)?;
         }
+        temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
         Ok(Self { temp, dest })
     }

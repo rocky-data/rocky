@@ -635,6 +635,14 @@ pub fn run_unit_tests(
                     mismatches: Vec::new(),
                     dialect: Some(dialect.clone()),
                 }),
+                ModelUnitTestPlan::BadKeys { error, dialect } => results.push(UnitTestResult {
+                    model: name.clone(),
+                    test: test.name.clone(),
+                    passed: false,
+                    error: Some(error.clone()),
+                    mismatches: Vec::new(),
+                    dialect: dialect.clone(),
+                }),
                 ModelUnitTestPlan::NotCompiled { dialect } => results.push(UnitTestResult {
                     model: name.clone(),
                     test: test.name.clone(),
@@ -671,6 +679,12 @@ enum ModelUnitTestPlan {
     Refuse {
         error: String,
         dialect: UnitTestDialect,
+    },
+    /// The model's `[[surrogate_key]]` columns cannot be added, so no test
+    /// runs.
+    BadKeys {
+        error: String,
+        dialect: Option<UnitTestDialect>,
     },
     /// The model did not compile, so no test runs.
     NotCompiled { dialect: Option<UnitTestDialect> },
@@ -758,15 +772,21 @@ fn plan_model_unit_tests(
                 refused: true,
             },
         },
-        notice => ModelUnitTestPlan::Run {
-            sql: rocky_core::sql_gen::local_test_sql(ir).into_owned(),
-            typing: fixture_typing(target),
-            dialect: notice.map(|(status, targets)| UnitTestDialect {
-                status,
-                targets,
-                ran_on_duckdb: true,
-                refused: false,
-            }),
+        notice => match crate::executor::local_model_sql(compile_result, ir) {
+            Ok(sql) => ModelUnitTestPlan::Run {
+                sql,
+                typing: fixture_typing(target),
+                dialect: notice.map(|(status, targets)| UnitTestDialect {
+                    status,
+                    targets,
+                    ran_on_duckdb: true,
+                    refused: false,
+                }),
+            },
+            Err(e) => ModelUnitTestPlan::BadKeys {
+                error: format!("model '{model}' cannot be built: {e}"),
+                dialect: not_run_notice(target),
+            },
         },
     }
 }
@@ -2556,5 +2576,38 @@ mod tests {
         assert_eq!(strict.passed(), 0);
         let error = strict.results[0].error.as_deref().unwrap_or_default();
         assert!(error.contains("no target warehouse"), "{error}");
+    }
+
+    /// `rocky test` builds a model's `[[surrogate_key]]` column as `rocky run`
+    /// does: a downstream model reads it, and a unit test asserts its value
+    /// (#3288).
+    #[test]
+    fn surrogate_key_columns_are_built_as_rocky_run_builds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        write_full_refresh(&models, "keyed", "SELECT 1 AS id");
+        let sidecar = models.join("keyed.toml");
+        let mut toml = std::fs::read_to_string(&sidecar).unwrap();
+        toml.push_str(
+            "[[surrogate_key]]\nname = \"order_key\"\ncolumns = [\"id\"]\n\n\
+             [[test]]\nname = \"key_is_md5_of_id\"\n\
+             [test.expect]\nrows = [{ order_key = \"c4ca4238a0b923820dcc509a6f75849b\" }]\n",
+        );
+        std::fs::write(&sidecar, toml).unwrap();
+        write_full_refresh(&models, "reader", "SELECT order_key FROM keyed");
+
+        let result = run_tests(&models, None, None, &rocky_core::run_vars::RunVars::new()).unwrap();
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert_eq!(result.passed, 2);
+
+        let run = run_unit_tests(
+            &models,
+            None,
+            &ExtensionOptions::default(),
+            &duckdb_target(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(run.passed(), 1, "{:?}", run.results);
     }
 }

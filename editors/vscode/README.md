@@ -98,7 +98,7 @@ For anything else, open the VS Code command palette and type `Rocky:`. The table
 |---------|-------------|
 | `Rocky: Compile Models` | Type-check the models and validate the contracts |
 | `Rocky: Run Pipeline` | Execute the full pipeline against your warehouse |
-| `Rocky: Plan Pipeline (Dry Run)` | Preview the SQL without writing to the warehouse |
+| `Rocky: Plan Pipeline (Dry Run)` | Preview the SQL, with any breaking schema changes above it, without writing to the warehouse |
 | `Rocky: Open Compiled SQL` | Show the compiled SQL for the model you are editing |
 | `Rocky: Show Model Lineage` | Open the Inspector's lineage canvas on the current model |
 | `Rocky: Generate Model from Intent` | Write a model from a description in plain English |

@@ -270,14 +270,18 @@ pub fn ensure_rocky_gitignore_covers(rocky_dir: &Path, file_name: &str) {
     if ignored {
         return;
     }
-    let mut appended = text;
-    if !appended.is_empty() && !appended.ends_with('\n') {
+    let mut appended = String::new();
+    if !text.is_empty() && !text.ends_with('\n') {
         appended.push('\n');
     }
     appended.push_str(&format!(
         "# Rocky: never commit this file (it keys plan config digests).\n{rule}\n"
     ));
-    let _ = std::fs::write(&gitignore, appended);
+    // Append, never rewrite: a full disk must not cut off the user's lines.
+    let _ = OpenOptions::new()
+        .append(true)
+        .open(&gitignore)
+        .and_then(|mut file| file.write_all(appended.as_bytes()));
 }
 
 /// Open a NEW trace file at `path`, creating missing parent directories.

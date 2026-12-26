@@ -6,9 +6,12 @@
 
 use rocky_core::physical_edges::{fold_identifier, same_identifier, unquote_identifier};
 use rocky_sql::dialect::ParseDialect;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::operand_check::{OperandDialect, OperandTarget};
+use crate::typecheck::{DuckDbNames, every_target_is_duckdb};
 use crate::with_names::ColumnNames;
 use indexmap::IndexMap;
 use rocky_ir::ColumnInfo;
@@ -842,7 +845,8 @@ fn star_columns<'a>(
     outer: &lineage::StarModifiers,
     source_names: &[&str],
     positions_known: bool,
-) -> Vec<(&'a str, Option<&'a str>, StarColumn)> {
+    duckdb: bool,
+) -> Vec<(Cow<'a, str>, Option<&'a str>, StarColumn)> {
     let inner = table_ref.star_modifiers.for_relation(source_names);
     let list = &table_ref.derived_column_list;
     if list.is_empty() {
@@ -851,15 +855,22 @@ fn star_columns<'a>(
             .for_relation(source_names);
         let placed = !table_ref.derived_list_unplaced;
         return names
-            .map(|name| (name, placed.then_some(name), through.column(name)))
+            .map(|name| {
+                (
+                    Cow::Borrowed(name),
+                    placed.then_some(name),
+                    through.column(name),
+                )
+            })
             .collect();
     }
     let kept = names.filter(|name| inner.column(name) != StarColumn::Excluded);
     let positions_known = positions_known && !table_ref.derived_list_unplaced;
-    through_column_list(kept, list, positions_known)
+    let through = through_column_list(kept, list, positions_known);
+    relation_column_names(through, duckdb && positions_known)
         .into_iter()
         .map(|(name, source)| {
-            let effect = match outer.column(name) {
+            let effect = match outer.column(&name) {
                 StarColumn::Kept
                     if source.is_some_and(|s| inner.column(s) == StarColumn::Replaced) =>
                 {
@@ -870,6 +881,42 @@ fn star_columns<'a>(
             (name, source, effect)
         })
         .collect()
+}
+
+/// The names a star sees for one relation's `(output name, source column)`
+/// pairs. With `duckdb` set, a later column of a repeated name is renamed as
+/// DuckDB renames it, so `EXCLUDE (n)` removes the first `n` only (#3246).
+/// No rule is known for another warehouse, and no position is known where
+/// the caller leaves `duckdb` unset, so the names stay.
+fn relation_column_names<'a>(
+    columns: Vec<(&'a str, Option<&'a str>)>,
+    duckdb: bool,
+) -> Vec<(Cow<'a, str>, Option<&'a str>)> {
+    let mut taken = DuckDbNames::default();
+    columns
+        .into_iter()
+        .map(|(name, source)| {
+            let name = if duckdb {
+                Cow::Owned(taken.claim(name))
+            } else {
+                Cow::Borrowed(name)
+            };
+            (name, source)
+        })
+        .collect()
+}
+
+/// Whether a star removes or recomputes a name its relation has more than
+/// once. Which of those columns it acts on is then unknown. Names that
+/// [`relation_column_names`] renamed never repeat.
+fn changes_repeated_name<'a>(
+    columns: impl IntoIterator<Item = (&'a str, StarColumn)>,
+    names: ColumnNames,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    columns
+        .into_iter()
+        .any(|(name, effect)| !seen.insert(names.key(name)) && effect != StarColumn::Kept)
 }
 
 /// The columns a star returns over a table read with a column list on its
@@ -1488,6 +1535,7 @@ pub fn build_semantic_graph(
             );
         let column_names =
             ColumnNames::of(project.target_dialects.parse_dialect(model_name).with_names);
+        let duckdb = every_target_is_duckdb(project.target_dialects.for_model(model_name));
         // Output names so far, as compared, to spot a name the star repeats.
         let mut star_names: std::collections::HashSet<String> = if star_complete {
             output_names.iter().map(|n| column_names.key(n)).collect()
@@ -1496,7 +1544,29 @@ pub fn build_semantic_graph(
         };
         // If SELECT *, expand upstream model columns into output
         if lineage_result.has_star && !top.unmodelled {
-            for table_ref in &lineage_result.source_tables {
+            // A qualified star, or a bare one over a `SEMI` or `ANTI` join,
+            // does not return every relation in `FROM` (#3286). Only DuckDB
+            // and Databricks drop the filtering side: ClickHouse returns it,
+            // and elsewhere `i semi JOIN j` gives `i` an alias.
+            let skipped = lineage::relations_no_star_returns(
+                &model.sql,
+                project.target_dialects.parse_dialect(model_name),
+                &lineage_result.source_tables,
+                matches!(
+                    project.target_dialects.for_model(model_name),
+                    OperandTarget::Targets { dialects, unruled }
+                        if !dialects.is_empty()
+                            && unruled.is_empty()
+                            && dialects.iter().all(|d| matches!(
+                                d,
+                                OperandDialect::DuckDb | OperandDialect::Databricks
+                            ))
+                ),
+            );
+            for (index, table_ref) in lineage_result.source_tables.iter().enumerate() {
+                if skipped.contains(&index) {
+                    continue;
+                }
                 // The modifiers for the sources a derived table or `WITH`
                 // body passes through its own star: the outer star's over
                 // the inner one's.
@@ -1585,19 +1655,25 @@ pub fn build_semantic_graph(
                         let positions_known = positions_known(inner_name);
                         star_unresolved |=
                             !table_ref.derived_column_list.is_empty() && !positions_known;
-                        for (name, source, effect) in star_columns(
+                        let columns = star_columns(
                             inner_columns.into_iter(),
                             table_ref,
                             &rel,
                             &inner_names,
                             positions_known,
-                        ) {
+                            duckdb,
+                        );
+                        star_unresolved |= changes_repeated_name(
+                            columns.iter().map(|(n, _, e)| (n.as_ref(), *e)),
+                            column_names,
+                        );
+                        for (name, source, effect) in columns {
                             if effect == StarColumn::Excluded {
                                 continue;
                             }
                             star_unresolved |= source.is_none();
                             if output_names.insert(name.to_string()) {
-                                let col_arc: Arc<str> = Arc::from(name);
+                                let col_arc: Arc<str> = Arc::from(name.as_ref());
                                 output_columns.push(ColumnDef {
                                     name: name.to_string(),
                                 });
@@ -1690,15 +1766,21 @@ pub fn build_semantic_graph(
                         star_unresolved |= !positions_known;
                     }
                     let names = upstream_schema.columns.iter().map(|c| c.name.as_str());
-                    for (name, source) in
-                        through_column_list(names, &table_ref.column_list, positions_known)
-                    {
-                        let effect = rel.column(name);
+                    let columns = relation_column_names(
+                        through_column_list(names, &table_ref.column_list, positions_known),
+                        duckdb && positions_known && !table_ref.column_list.is_empty(),
+                    );
+                    star_unresolved |= changes_repeated_name(
+                        columns.iter().map(|(n, _)| (n.as_ref(), rel.column(n))),
+                        column_names,
+                    );
+                    for (name, source) in columns {
+                        let effect = rel.column(&name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
                         star_unresolved |= source.is_none();
-                        if star_complete && !star_names.insert(column_names.key(name)) {
+                        if star_complete && !star_names.insert(column_names.key(&name)) {
                             // Two outputs share a name: the warehouse keeps
                             // both, and may rename one (`id_1`).
                             star_complete = false;
@@ -1708,11 +1790,12 @@ pub fn build_semantic_graph(
                             // written, so only a plain pass-through keeps it.
                             if table_ref.column_list.is_empty()
                                 && effect != StarColumn::Replaced
-                                && let Some(quoted) = upstream_schema.name_quoting.get(name)
+                                && let Some(quoted) =
+                                    upstream_schema.name_quoting.get(name.as_ref())
                             {
                                 name_quoting.insert(name.to_string(), *quoted);
                             }
-                            let col_arc: Arc<str> = Arc::from(name);
+                            let col_arc: Arc<str> = Arc::from(name.as_ref());
                             output_columns.push(ColumnDef {
                                 name: name.to_string(),
                             });
@@ -1776,6 +1859,7 @@ pub fn build_semantic_graph(
                             &rel,
                             &source_names(inner_name),
                             positions_known(inner_name),
+                            duckdb,
                         ) {
                             if effect != StarColumn::Excluded
                                 && output_names.insert(name.to_string())
@@ -1802,14 +1886,22 @@ pub fn build_semantic_graph(
                     star_complete = false;
                     // External source with known schema
                     let names = source_cols.iter().map(|c| c.name.as_str());
-                    for (name, source) in through_column_list(names, &table_ref.column_list, true) {
-                        let effect = rel.column(name);
+                    let columns = relation_column_names(
+                        through_column_list(names, &table_ref.column_list, true),
+                        duckdb && !table_ref.column_list.is_empty(),
+                    );
+                    star_unresolved |= changes_repeated_name(
+                        columns.iter().map(|(n, _)| (n.as_ref(), rel.column(n))),
+                        column_names,
+                    );
+                    for (name, source) in columns {
+                        let effect = rel.column(&name);
                         if effect == StarColumn::Excluded {
                             continue;
                         }
                         star_unresolved |= source.is_none();
                         if output_names.insert(name.to_string()) {
-                            let col_arc: Arc<str> = Arc::from(name);
+                            let col_arc: Arc<str> = Arc::from(name.as_ref());
                             output_columns.push(ColumnDef {
                                 name: name.to_string(),
                             });
@@ -2179,6 +2271,111 @@ mod tests {
         let project = Project::from_models(models).unwrap();
         let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
         graph.models.get(name).expect("model present").clone()
+    }
+
+    /// A star in a model's own `SELECT` lists the columns it returns, not
+    /// those of every relation in `FROM` (#3286).
+    #[test]
+    fn a_qualified_star_takes_only_its_relation() {
+        use crate::operand_check::{OperandDialect, OperandTarget, TargetDialects};
+        let targets = |dialects: &[OperandDialect], unruled: &[&str]| OperandTarget::Targets {
+            dialects: dialects.to_vec(),
+            unruled: unruled.iter().map(ToString::to_string).collect(),
+        };
+        let duckdb = targets(&[OperandDialect::DuckDb], &[]);
+        let clickhouse = targets(&[], &["clickhouse"]);
+        let listed = |sql: &str, target: &OperandTarget| {
+            let models = vec![
+                make_model("i", "SELECT 1 AS a"),
+                make_model("j", "SELECT 2 AS b"),
+                make_model("k", "SELECT 3 AS c"),
+                make_model("m", sql),
+            ];
+            let mut project = Project::from_models(models).unwrap();
+            project.target_dialects = TargetDialects::uniform(target.clone());
+            let graph = build_semantic_graph(&project, &HashMap::new()).unwrap();
+            let columns: Vec<String> = graph.models["m"]
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let mut sources: Vec<String> = graph
+                .edges
+                .iter()
+                .filter(|e| &*e.target.model == "m")
+                .map(|e| format!("{}.{}", e.source.model, e.source.column))
+                .collect();
+            sources.sort();
+            (columns, sources)
+        };
+        let want = |columns: &[&str], sources: &[&str]| {
+            let own = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (own(columns), own(sources))
+        };
+        let only_i = want(&["a"], &["i.a"]);
+        let only_j = want(&["b"], &["j.b"]);
+        let both = want(&["a", "b"], &["i.a", "j.b"]);
+        let i_and_k = want(&["a", "c"], &["i.a", "k.c"]);
+        for (sql, expected) in [
+            ("SELECT i.* FROM i JOIN j ON true", &only_i),
+            ("SELECT x.* FROM i AS x JOIN j ON true", &only_i),
+            ("SELECT j.* FROM i JOIN j ON true", &only_j),
+            ("SELECT i.*, j.* FROM i JOIN j ON true", &both),
+            ("SELECT *, i.* FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i JOIN j ON true", &both),
+            ("SELECT * FROM i SEMI JOIN j ON true", &only_i),
+            ("SELECT * FROM i LEFT ANTI JOIN j ON true", &only_i),
+            (
+                "SELECT * FROM i SEMI JOIN j ON true JOIN k ON true",
+                &i_and_k,
+            ),
+            (
+                "SELECT * FROM i JOIN k ON true ANTI JOIN j ON true",
+                &i_and_k,
+            ),
+            // The side a `RIGHT SEMI` join keeps is not worked out.
+            ("SELECT * FROM i RIGHT SEMI JOIN j ON true", &both),
+        ] {
+            assert_eq!(&listed(sql, &duckdb), expected, "{sql}");
+        }
+        // A column the query names by itself stays. The graph lists named
+        // columns before star columns.
+        assert_eq!(
+            listed("SELECT i.*, j.b FROM i JOIN j ON true", &duckdb).0,
+            ["b", "a"]
+        );
+        // Not certain: an unnamed item, or a qualifier that is no relation.
+        for sql in [
+            "SELECT i.*, (j.b) FROM i JOIN j ON true",
+            "SELECT s.* FROM i JOIN j ON true",
+        ] {
+            assert!(listed(sql, &duckdb).0.contains(&"b".to_string()), "{sql}");
+        }
+        // A warehouse without the join, ClickHouse, a model that also runs on
+        // one of them, and an unknown warehouse keep both sides.
+        let semi = "SELECT * FROM i LEFT SEMI JOIN j ON true";
+        assert_eq!(
+            listed(semi, &targets(&[OperandDialect::Databricks], &[])),
+            only_i
+        );
+        for target in [
+            targets(&[OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::Snowflake], &[]),
+            targets(&[OperandDialect::DuckDb, OperandDialect::Postgres], &[]),
+            targets(&[OperandDialect::DuckDb], &["clickhouse"]),
+            clickhouse.clone(),
+            OperandTarget::default(),
+        ] {
+            assert_eq!(listed(semi, &target), both, "{target:?}");
+        }
+        // PostgreSQL reads `semi` as an alias of `i`.
+        assert_eq!(
+            listed(
+                "SELECT * FROM i semi JOIN j ON true",
+                &targets(&[OperandDialect::Postgres], &[])
+            ),
+            both
+        );
     }
 
     /// `up` with its SQL and sidecar written to `dir`, so the builder reads
