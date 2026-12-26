@@ -72,7 +72,9 @@ A run made with `rocky run --branch <name>` carries `rocky_branch`, with or with
 
 A run can start without leaving a record: it may still be running, have crashed, or failed its record write. When the ledger holds evidence of one, the document adds `unrecorded_runs` (`run_id`, `started_at`, `pipeline`, `evidence`, `total_tables`, `superseded`). `evidence` is `checkpoint` (a replication run header) or `run_started` (any other run). These runs are not counted in `count`, so `runs` is not the complete history. Rocky omits the field when it is empty, and when the MCP `history` tool filters by trigger.
 
-`--run <RUN_ID>` returns the list's shape with `count` set to `1`. `--model <NAME>` returns `model`, `count` and a flat `executions` list (`started_at`, `duration_ms`, `rows_affected`, `status`, `sql_hash`). `sql_hash` is stable across runs with identical compiled SQL, so it detects model body changes.
+`--run <RUN_ID>` returns the list's shape with `count` set to `1`. `--model <NAME>` returns `model`, `count` and a flat `executions` list (`run_id`, `started_at`, `finished_at`, `duration_ms`, `rows_affected`, `status`, `sql_hash`, `target`, `stored_bytes`, `stored_bytes_basis`). `sql_hash` is stable across runs with identical compiled SQL, so it detects model body changes.
+
+`target` is the table the execution wrote. `stored_bytes` is the size of that table right after the write, and `stored_bytes_basis` says whether the figure is exact or an estimate. [Stored bytes](#stored-bytes) lists both. Rocky omits a size or a table it did not record. The table output shows the size in a `STORED BYTES` column: `(est)` marks an estimate and `-` an unknown size.
 
 ```bash
 rocky history --run run_20260401_143022 --audit --output json

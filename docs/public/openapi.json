@@ -14476,6 +14476,14 @@
             "minimum": 0.0,
             "type": "integer"
           },
+          "finished_at": {
+            "description": "When the execution finished. Always set by this version; optional for the same reason as `run_id`.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "recipe_identity": {
             "anyOf": [
               {
@@ -14495,6 +14503,13 @@
               "null"
             ]
           },
+          "run_id": {
+            "description": "The run that recorded this execution. Always set by this version; optional so a client can still read the output of an older binary.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sql_hash": {
             "type": "string"
           },
@@ -14504,6 +14519,33 @@
           },
           "status": {
             "type": "string"
+          },
+          "stored_bytes": {
+            "description": "The bytes the table stored right after this execution wrote it. Read `stored_bytes_basis` to tell an exact figure from an estimate. Absent when unknown, never `0` in its place.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stored_bytes_basis": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoredBytesBasis"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How `stored_bytes` was measured: `data_files` (exact) or `allocated_blocks` (an estimate that overstates a small table). Present exactly when `stored_bytes` is."
+          },
+          "target": {
+            "description": "The table this execution wrote, as `catalog.schema.table` (no catalog where the warehouse has none). Absent when it was not recorded: a failed execution, a replicated table, a snapshot pipeline, or a run recorded by an older version.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

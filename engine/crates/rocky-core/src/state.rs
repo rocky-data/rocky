@@ -3934,6 +3934,19 @@ pub struct RecordedTarget {
     pub table: String,
 }
 
+impl RecordedTarget {
+    /// The table as `catalog.schema.table`, without the parts the dialect
+    /// does not have.
+    pub fn full_name(&self) -> String {
+        [&self.catalog, &self.schema, &self.table]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+}
+
 /// Lenient reader for [`ModelExecution::output_version`]: any value that does
 /// not parse as an [`OutputVersion`] reads as `None` ("not recorded"). The
 /// v32 publish gate refuses `None`, so losing an unparseable one fails closed
@@ -6098,7 +6111,22 @@ impl StateStore {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<ModelExecution>, StateError> {
-        self.model_history_where(limit, keep, |m| m.model_name == model_name)
+        self.model_history_where(limit, keep, |m| m.model_name == model_name, |_, m| m)
+    }
+
+    /// [`Self::get_model_history`] with the id of the run that recorded each
+    /// execution: the same match, order and cap.
+    pub fn get_model_history_with_run_ids(
+        &self,
+        model_name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, ModelExecution)>, StateError> {
+        self.model_history_where(
+            limit,
+            |_| true,
+            |m| m.model_name == model_name,
+            |run_id, m| (run_id.to_string(), m),
+        )
     }
 
     /// [`Self::get_model_history_matching`], matched on the Rocky model that
@@ -6114,27 +6142,36 @@ impl StateStore {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<ModelExecution>, StateError> {
-        self.model_history_where(limit, keep, |m| m.rocky_model_name() == model_name)
+        self.model_history_where(
+            limit,
+            keep,
+            |m| m.rocky_model_name() == model_name,
+            |_, m| m,
+        )
     }
 
-    fn model_history_where(
+    /// `project` receives the run id and each matching execution.
+    fn model_history_where<T>(
         &self,
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
         matches: impl Fn(&ModelExecution) -> bool,
-    ) -> Result<Vec<ModelExecution>, StateError> {
+        project: impl Fn(&str, ModelExecution) -> T,
+    ) -> Result<Vec<T>, StateError> {
         let per_run = self.scan_runs_newest_first(limit, usize::MAX, |run| {
             if !keep(&run) {
                 return None;
             }
-            let execs: Vec<ModelExecution> = run
+            let run_id = run.run_id;
+            let execs: Vec<T> = run
                 .models_executed
                 .into_iter()
                 .filter(|m| matches(m))
+                .map(|m| project(&run_id, m))
                 .collect();
             (!execs.is_empty()).then_some((execs.len(), execs))
         })?;
-        let mut history: Vec<ModelExecution> = per_run.into_iter().flatten().collect();
+        let mut history: Vec<T> = per_run.into_iter().flatten().collect();
         history.truncate(limit);
         Ok(history)
     }
@@ -15567,6 +15604,70 @@ mod tests {
             due_at: None,
             wait_for_upstream_ms: None,
         }
+    }
+
+    /// The reader with run ids returns the executions of `get_model_history`:
+    /// same match, order and cap, each with the id of its own run.
+    #[test]
+    fn model_history_with_run_ids_equals_the_plain_reader() {
+        let (store, _dir) = temp_store();
+        let base = Utc::now();
+        for (i, run_id) in ["run-old", "run-new"].into_iter().enumerate() {
+            // `hourly` records two partitions per run.
+            let execs = ["hourly", "daily", "hourly"]
+                .into_iter()
+                .enumerate()
+                .map(|(j, name)| {
+                    let mut e = model_execution(name);
+                    e.duration_ms = (i * 10 + j) as u64;
+                    e
+                })
+                .collect();
+            let mut run = minimal_run_record(run_id, execs);
+            run.started_at = base + chrono::Duration::minutes(i as i64);
+            run.finished_at = run.started_at;
+            store.record_run(&run).unwrap();
+        }
+
+        for name in ["hourly", "daily", "never"] {
+            for limit in [0usize, 1, 3, 10] {
+                let plain = store.get_model_history(name, limit).unwrap();
+                let with_ids = store.get_model_history_with_run_ids(name, limit).unwrap();
+                let execs: Vec<_> = with_ids.iter().map(|(_, e)| e).collect();
+                assert_eq!(
+                    serde_json::to_string(&execs).unwrap(),
+                    serde_json::to_string(&plain).unwrap(),
+                    "{name} at limit {limit}"
+                );
+            }
+        }
+        let ids: Vec<(String, u64)> = store
+            .get_model_history_with_run_ids("hourly", 10)
+            .unwrap()
+            .into_iter()
+            .map(|(run_id, e)| (run_id, e.duration_ms))
+            .collect();
+        let expected = [
+            ("run-new", 10),
+            ("run-new", 12),
+            ("run-old", 0),
+            ("run-old", 2),
+        ]
+        .map(|(id, ms)| (id.to_string(), ms));
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn recorded_target_full_name_skips_an_absent_catalog() {
+        let mut target = RecordedTarget {
+            model: "m".to_string(),
+            catalog: "c".to_string(),
+            schema: "s".to_string(),
+            table: "t".to_string(),
+        };
+        assert_eq!(target.full_name(), "c.s.t");
+        target.catalog.clear();
+        assert_eq!(target.full_name(), "s.t");
     }
 
     /// The batch read returns exactly what one `get_model_history_matching`
