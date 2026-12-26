@@ -158,7 +158,7 @@ jobs:
     # (the detection job itself failed) runs the suite — fail closed.
     if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
     runs-on: ubuntu-latest
-    # Warm runs take 12 to 16 minutes. A PR that changes a Cargo.toml misses
+    # A warm shard takes about 14 minutes. A PR that changes a Cargo.toml misses
     # main's cache and rebuilds the dependencies, which takes about 27 to 35.
     # 45 leaves room for that and still stops a hang.
     timeout-minutes: 45
@@ -393,7 +393,7 @@ jobs:
   #
   # Root cause when this guard was added: v1.39.0 linux release shipped
   # without `--features valkey`, every EKS code-server cold-started with
-  # `failed to build [adapter.fivetran.cache] backend` (gold-dev 2026-05-20).
+  # `failed to build [adapter.fivetran.cache] backend` (2026-05-20).
   release-build-smoke:
     name: Release-build smoke (valkey feature)
     needs: [changes, ui]
