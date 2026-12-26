@@ -53728,7 +53728,7 @@ auto_create_schemas = true
             "status": "Success",
             "trigger": "Manual",
             "config_hash": "cfg",
-            "run_scope": "Production",
+            "run_scope": "production",
             "models_executed": [{
                 "model_name": "fct_v2",
                 "started_at": "2026-12-01T00:00:00Z",

@@ -14512,10 +14512,7 @@ mod tests {
         store
             .record_run(&minimal_run_record(
                 "r1",
-                vec![
-                    exec("events", "events", "a"),
-                    exec("events", "clicks", "b"),
-                ],
+                vec![exec("events", "events", "a"), exec("events", "clicks", "b")],
             ))
             .unwrap();
 
