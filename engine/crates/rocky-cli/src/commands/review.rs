@@ -5853,7 +5853,10 @@ mod tests {
                 &Default::default(),
                 &ledger,
                 &[],
-                crate::commands::apply::GateSubjects::ReplicationTargets(&Default::default()),
+                crate::commands::apply::GateSubjects::ReplicationTargets {
+                    external: &Default::default(),
+                    places: &[],
+                },
                 &mut Vec::new(),
             );
             let rows = ledger.list_policy_decisions().unwrap();

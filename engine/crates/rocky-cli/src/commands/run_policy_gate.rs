@@ -38,10 +38,11 @@ use rocky_core::state::PolicyDecisionRecord;
 use rocky_core::state::StateStore;
 
 use super::apply::{
-    EmptyTouched, GateSubjects, PolicyGate, RunKeys, evaluate_apply_policy_durable_over,
-    evaluate_apply_policy_with_store, is_replication_only, marker_freezes_before_gate,
-    model_attributes, modelless_pipeline_writes, pipeline_is_replication,
-    resolve_config_models_glob, resolve_confined_config_models_dir, run_model_selection,
+    EmptyTouched, GateSubjects, ModelPlace, PolicyGate, RunKeys, config_model_places,
+    evaluate_apply_policy_durable_over, evaluate_apply_policy_with_store, is_replication_only,
+    marker_freezes_before_gate, modelless_pipeline_writes, pipeline_is_replication,
+    place_directory_attributes, resolve_config_models_glob, resolve_confined_config_models_dir,
+    run_model_selection,
 };
 use crate::output::RunPlan;
 
@@ -351,6 +352,30 @@ pub(crate) async fn gate_pre_run(
     };
     let (touched, empty_touched, models_dir, models_glob) =
         pre_run_subjects(cfg, config_path, selection, branch)?;
+    // A snapshot, load or quality pipeline writes tables. One takes the
+    // attributes of a same-named model of any transformation pipeline, not of
+    // the `models` default (#3237).
+    let held = BTreeSet::new();
+    let places;
+    let keys = if !selection.model_only()
+        && modelless_pipeline_writes(cfg, selection.pipeline).is_some()
+    {
+        let mut found = config_model_places(Some(cfg), config_path)?;
+        if let Some(dir) = selection.models_dir {
+            found.push(ModelPlace {
+                dir: dir.to_path_buf(),
+                glob: None,
+            });
+        }
+        places = found;
+        RunKeys::DagTables {
+            must_compile: false,
+            held: &held,
+            places: &places,
+        }
+    } else {
+        RunKeys::Models
+    };
     gate_subjects(
         gate,
         cfg,
@@ -359,7 +384,7 @@ pub(crate) async fn gate_pre_run(
         &touched,
         empty_touched,
         (&models_dir, models_glob.as_deref()),
-        RunKeys::Models,
+        keys,
         &BTreeSet::new(),
         branch,
         &super::compile::target_dialects(Some(cfg), config_path),
@@ -438,6 +463,7 @@ pub(crate) fn enforce_replication_targets(
     let target_dialects = &super::compile::target_dialects(Some(cfg), config_path);
     let models_dir = resolve_confined_config_models_dir(config_path, Some(cfg))?;
     let models_glob = resolve_config_models_glob(config_path, Some(cfg));
+    let places = config_model_places(Some(cfg), config_path)?;
     let plan_id = ledger_id(run_id);
     let eval_cfg = evaluation_config(cfg, branch);
     let mut recorded = Vec::new();
@@ -454,7 +480,10 @@ pub(crate) fn enforce_replication_targets(
         target_dialects,
         ledger,
         marker_freezes,
-        GateSubjects::ReplicationTargets(external_dependencies),
+        GateSubjects::ReplicationTargets {
+            external: external_dependencies,
+            places: &places,
+        },
         &mut recorded,
     );
     let outcome = enforce(verdict, &plan_id, branch);
@@ -627,6 +656,7 @@ pub(crate) async fn gate_dag<'a>(
         // narrows what that gate reads, and its group above compiled it.
         let must_compile =
             replication.is_some() && resolve_config_models_glob(config_path, Some(cfg)).is_none();
+        let places = config_model_places(Some(cfg), config_path)?;
         gate_subjects(
             gate,
             cfg,
@@ -641,6 +671,7 @@ pub(crate) async fn gate_dag<'a>(
             RunKeys::DagTables {
                 must_compile,
                 held: &held,
+                places: &places,
             },
             &external,
             false,
@@ -667,8 +698,8 @@ async fn refuse_unreadable_models(
         return Ok(());
     };
     let dialects = super::compile::target_dialects(Some(cfg), config_path);
-    let models_dir = resolve_confined_config_models_dir(config_path, Some(cfg))?;
-    let Err(reason) = model_attributes(&models_dir, None, &dialects, external) else {
+    let places = config_model_places(Some(cfg), config_path)?;
+    let Err(reason) = place_directory_attributes(&places, &dialects, external) else {
         return Ok(());
     };
     let touched = run_subjects([label.to_string()]);
@@ -1052,6 +1083,72 @@ mod loaded_files_tests {
             )
             .await;
             assert_outcome(result, denied);
+        }
+    }
+
+    /// A snapshot run gives its table the attributes of a same-named model of
+    /// a transformation pipeline, wherever that pipeline's models are.
+    #[tokio::test]
+    async fn a_modelless_run_reads_the_configured_models_directory() {
+        for layer in ["silver", "bronze"] {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |rel: &str, body: &str| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            };
+            write("warehouse/hist.sql", "SELECT 1 AS id\n");
+            write(
+                "warehouse/hist.toml",
+                &format!(
+                    "[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"hist\"\n\
+                     [tags]\nlayer = \"{layer}\"\n"
+                ),
+            );
+            write(
+                "rocky.toml",
+                &format!(
+                    "[adapter]\ntype = \"duckdb\"\n\
+                     [pipeline.t]\ntype = \"transformation\"\nmodels = \"warehouse/**\"\n\
+                     [pipeline.t.target]\nadapter = \"default\"\n\
+                     [pipeline.snap]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+                     updated_at = \"updated_at\"\n\
+                     [pipeline.snap.source]\ncatalog = \"c\"\nschema = \"s\"\n\
+                     table = \"src\"\n\
+                     [pipeline.snap.target]\ncatalog = \"c\"\nschema = \"h\"\n\
+                     table = \"hist\"\n\
+                     [policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+                    deny("layer = \"bronze\"")
+                ),
+            );
+            let config = dir.path().join("rocky.toml");
+            let cfg = rocky_core::config::load_rocky_config(&config).unwrap();
+            let run_vars = rocky_core::run_vars::RunVars::new();
+            let selection = super::RunSelection {
+                pipeline: Some("snap"),
+                model: None,
+                selected: None,
+                models_dir: None,
+                run_all: false,
+                run_vars: &run_vars,
+            };
+            let result = super::gate_pre_run(
+                Some(&agent()),
+                &cfg,
+                &config,
+                &dir.path().join("state.redb"),
+                "run-test",
+                &selection,
+                false,
+            )
+            .await;
+            match result {
+                Ok(()) => assert_eq!(layer, "silver"),
+                Err(e) => assert!(
+                    layer == "bronze" && format!("{e:#}").contains("DENIES"),
+                    "{layer}: {e:#}"
+                ),
+            }
         }
     }
 

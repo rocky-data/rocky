@@ -1123,10 +1123,18 @@ struct GateGroup {
     unknown_writers: BTreeSet<String>,
     /// Names a `--dag` graph provides outside `models_dir`; empty otherwise.
     external_dependencies: BTreeSet<String>,
-    /// The tables of a `--dag` plan: `models_dir` is the config's whole models
-    /// directory. `Some` holds the names the graph's models have; see
-    /// [`GateSubjects::DagTables`] (#3213).
-    dag_tables: Option<BTreeSet<String>>,
+    /// Tables that can be named like a model: those of a `--dag` plan, and
+    /// those of a model-less pipeline. See [`GateSubjects::DagTables`] (#3213).
+    dag_tables: Option<TableLookup>,
+}
+
+/// How a gate group's tables find their attributes.
+struct TableLookup {
+    /// The names the graph's models have; empty without `--dag`.
+    held: BTreeSet<String>,
+    places: Vec<ModelPlace>,
+    /// Also judge each table by name alone (a `--dag` apply).
+    or_by_name: bool,
 }
 
 /// The gate verdict of a run plan and what it was taken over.
@@ -1163,15 +1171,28 @@ fn run_plan_gate_groups(
     // #2290: a snapshot, load or quality pipeline runs no models but may still
     // write; its writes are named in `touched` and the compile is skipped.
     if let Some((touched, empty_touched)) = modelless_gate_inputs(cfg, run_plan, plan) {
+        // A table takes the attributes of a same-named model of any
+        // transformation pipeline, not of the `models` default (#3237).
+        let mut places = config_model_places(Some(cfg), config_path)?;
+        if let Some(dir) = &run_plan.models_dir {
+            places.push(ModelPlace {
+                dir: root.join(dir),
+                glob: None,
+            });
+        }
         return Ok(vec![GateGroup {
             touched,
             empty_touched,
             models_dir: Some(models_dir.to_path_buf()),
-            models_glob: models_glob.map(str::to_string),
+            models_glob: None,
             tables: true,
             unknown_writers: BTreeSet::new(),
             external_dependencies: BTreeSet::new(),
-            dag_tables: None,
+            dag_tables: Some(TableLookup {
+                held: BTreeSet::new(),
+                places,
+                or_by_name: false,
+            }),
         }]);
     }
     // Gate on the models this apply will ACTUALLY execute (fresh compile +
@@ -1264,7 +1285,11 @@ fn dag_gate_groups(
             tables: true,
             unknown_writers: BTreeSet::new(),
             external_dependencies: external_dependencies.clone(),
-            dag_tables: Some(held),
+            dag_tables: Some(TableLookup {
+                held,
+                places: config_model_places(Some(cfg), config_path)?,
+                or_by_name: true,
+            }),
         });
     }
     // A write set nobody can name cannot be checked against any rule: refuse,
@@ -1342,11 +1367,12 @@ async fn evaluate_run_plan_gate(
         // models.
         let subjects = match (&group.models_dir, group.tables, &group.dag_tables) {
             (None, ..) => GateSubjects::Unmodelled,
-            (Some(_), _, Some(held)) => GateSubjects::DagTables {
+            (Some(_), _, Some(lookup)) => GateSubjects::DagTables {
                 external: &group.external_dependencies,
                 must_compile: false,
-                or_by_name: true,
-                held,
+                or_by_name: lookup.or_by_name,
+                held: &lookup.held,
+                places: &lookup.places,
             },
             (Some(_), true, None) => GateSubjects::Resolved(&no_compiled_models),
             (Some(_), false, None) => GateSubjects::DagModels(&group.external_dependencies),
@@ -1417,8 +1443,7 @@ fn run_plan_verify_after(
 ) -> Vec<String> {
     let mut checks = BTreeSet::new();
     for group in groups {
-        let (Some(policy), Some(held), Some(dir)) = (policy, &group.dag_tables, &group.models_dir)
-        else {
+        let (Some(policy), Some(lookup)) = (policy, &group.dag_tables) else {
             checks.extend(required_verify_after(
                 policy,
                 principal,
@@ -1431,6 +1456,7 @@ fn run_plan_verify_after(
             continue;
         };
         // The same names and views the gate judges.
+        let held = &lookup.held;
         let select = |keep: &dyn Fn(&str) -> bool| -> BTreeMap<String, PolicyCapability> {
             group
                 .touched
@@ -1439,22 +1465,38 @@ fn run_plan_verify_after(
                 .map(|(name, capability)| (name.clone(), *capability))
                 .collect()
         };
-        let by_name = select(&|name| !held.contains(name));
-        checks.extend(verify_after_over(
-            policy,
-            principal,
-            &by_name,
-            &BTreeMap::new(),
-        ));
-        match model_attributes(dir, None, target_dialects, &group.external_dependencies) {
-            Ok(attrs) => {
-                let judged = select(&|name| !held.contains(name) || attrs.contains_key(name));
-                checks.extend(verify_after_over(policy, principal, &judged, &attrs));
+        match place_directory_attributes(
+            &lookup.places,
+            target_dialects,
+            &group.external_dependencies,
+        ) {
+            Ok(views) => {
+                let unnamed = select(&|name| {
+                    !held.contains(name)
+                        && (lookup.or_by_name || !views.iter().any(|v| v.contains_key(name)))
+                });
+                checks.extend(verify_after_over(
+                    policy,
+                    principal,
+                    &unnamed,
+                    &BTreeMap::new(),
+                ));
+                for attrs in &views {
+                    let judged = select(&|name| attrs.contains_key(name));
+                    checks.extend(verify_after_over(policy, principal, &judged, attrs));
+                }
             }
             // A directory that does not compile counts only when a rule reads
             // attributes. Then every table is verified, as in
             // [`required_verify_after`].
             Err(_) => {
+                let by_name = select(&|name| !held.contains(name));
+                checks.extend(verify_after_over(
+                    policy,
+                    principal,
+                    &by_name,
+                    &BTreeMap::new(),
+                ));
                 let reads_attributes = group.touched.iter().any(|(name, capability)| {
                     policy::needs_model_attributes(policy, principal, *capability, name, &[], &[])
                 });
@@ -2614,7 +2656,11 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
     // `RunKeys::DagTables` borrows its names: keep an owned copy.
     let seam_dag_tables = match keys {
         RunKeys::Models => None,
-        RunKeys::DagTables { must_compile, held } => Some((must_compile, held.clone())),
+        RunKeys::DagTables {
+            must_compile,
+            held,
+            places,
+        } => Some((must_compile, held.clone(), places.to_vec())),
     };
     // Read BEFORE the seam: its first download replaces the local file.
     let seam_carried = match carry_drafts_for {
@@ -2663,9 +2709,10 @@ pub(crate) async fn evaluate_apply_policy_durable_over(
                     prior.as_ref(),
                     match &dag_tables {
                         None => RunKeys::Models,
-                        Some((must_compile, held)) => RunKeys::DagTables {
+                        Some((must_compile, held, places)) => RunKeys::DagTables {
                             must_compile: *must_compile,
                             held,
+                            places,
                         },
                     }
                     .subjects(&external),
@@ -3358,6 +3405,10 @@ enum GateLedger<'a> {
 fn one_row_per_name(rows: Vec<PolicyDecisionRecord>) -> Vec<PolicyDecisionRecord> {
     let mut models: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut kept: BTreeMap<(String, bool), PolicyDecisionRecord> = BTreeMap::new();
+    // Older than the row kept for the name, and recorded for their budget.
+    let (second_views, rows): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row.reason.ends_with(SECOND_VIEW_REASON));
     for row in rows {
         if !row.models.is_empty() {
             models
@@ -3375,13 +3426,14 @@ fn one_row_per_name(rows: Vec<PolicyDecisionRecord>) -> Vec<PolicyDecisionRecord
             }
         }
     }
-    kept.into_values()
-        .map(|mut row| {
+    second_views
+        .into_iter()
+        .chain(kept.into_values().map(|mut row| {
             if let Some(models) = models.get(&row.model) {
                 row.models.clone_from(models);
             }
             row
-        })
+        }))
         .collect()
 }
 
@@ -3511,8 +3563,9 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         GateSubjects::DagTables {
             external,
             must_compile: false,
+            places,
             ..
-        } => Some(external),
+        } => Some((external, places)),
         _ => None,
     };
     let (policy, mut attrs_map) = match resolve_policy_and_attrs(
@@ -3532,9 +3585,19 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         Err(gate) => return gate,
     };
     let mut attributes_unknown = None;
-    if let Some(external) = table_lookup {
-        match model_attributes(models_dir, models_glob, target_dialects, external) {
-            Ok(attrs) => attrs_map = attrs,
+    let mut directory_views = Vec::new();
+    if let Some((external, places)) = table_lookup {
+        match place_directory_attributes(places, target_dialects, external) {
+            Ok(views) => {
+                directory_views = views;
+                for view in &directory_views {
+                    for (name, attrs) in view {
+                        attrs_map
+                            .entry(name.clone())
+                            .or_insert_with(|| attrs.clone());
+                    }
+                }
+            }
             Err(reason) => attributes_unknown = Some(reason),
         }
     }
@@ -3698,22 +3761,51 @@ fn evaluate_apply_policy_with_policy_matching_dual(
             |_| {},
         )
     };
-    // The `--dag` apply's tables are also judged by name alone. The view is
-    // picked per name, so each row records that table's own stricter verdict.
-    // A name a graph model holds is never judged by its bare name.
+    // A table named like a model in more than one directory is judged with
+    // each model's attributes, and a `--dag` apply's also by name alone. The
+    // view is picked per name, so each row records that table's own stricter
+    // verdict. A name a graph model holds is never judged by its bare name.
+    let mut looser_views = Vec::new();
     if let GateSubjects::DagTables {
-        or_by_name: true,
-        held,
-        ..
+        or_by_name, held, ..
     } = subjects
     {
-        let no_attrs = BTreeMap::new();
-        for (name, capability) in touched.iter().filter(|(name, _)| !held.contains(*name)) {
-            let one = BTreeMap::from([(name.clone(), *capability)]);
-            if gate_rank(&probe(&one, &no_attrs)) > gate_rank(&probe(&one, &attrs_map)) {
-                attrs_map.remove(name);
-            }
-        }
+        let candidates: BTreeMap<String, Vec<Option<ModelAttributes>>> = touched
+            .keys()
+            .map(|name| {
+                let mut views: Vec<Option<ModelAttributes>> = directory_views
+                    .iter()
+                    .filter_map(|view| view.get(name).cloned().map(Some))
+                    .collect();
+                if or_by_name && !held.contains(name) {
+                    views.push(None);
+                }
+                (name.clone(), views)
+            })
+            .filter(|(_, views)| views.len() > 1)
+            .collect();
+        looser_views = keep_strictest_view(&candidates, &mut attrs_map, |name, view| {
+            let one = BTreeMap::from([(name.to_string(), *touched.get(name)?)]);
+            let attrs: BTreeMap<String, ModelAttributes> = view
+                .map(|view| (name.to_string(), view.clone()))
+                .into_iter()
+                .collect();
+            let mut row = None;
+            evaluate_apply_policy_core(
+                &policy,
+                plan_id,
+                principal,
+                actor,
+                &one,
+                &attrs,
+                subjects,
+                &prior_decisions,
+                marker_freezes,
+                snapshot_unreadable,
+                |record| row = Some(record.clone()),
+            );
+            row
+        });
     }
     let (eval_attrs, pre_image_won) = match &pre_attrs_map {
         None => (&attrs_map, false),
@@ -3729,6 +3821,12 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     };
 
     let failures = RowWriteFailures::default();
+    for row in &looser_views {
+        match staged {
+            Some(rows) => rows.borrow_mut().push(row.clone()),
+            None => failures.record(ledger, &policy, row),
+        }
+    }
     let gate = evaluate_apply_policy_core(
         &policy,
         plan_id,
@@ -3989,98 +4087,84 @@ pub(crate) fn evaluate_apply_policy_with_store(
     let snapshot_unreadable = prior.is_err();
     let prior_decisions = prior.unwrap_or_default();
 
-    // A replication target can be named like a model the `models` glob does
-    // not select (#3237).
+    // A replication target can be named like a model of any pipeline's models
+    // directory, also one its glob does not select (#3237).
     let mut looser_views: Vec<PolicyDecisionRecord> = Vec::new();
-    if let (GateSubjects::ReplicationTargets(external), Some(_)) = (subjects, models_glob) {
-        let unselected: BTreeMap<String, PolicyCapability> = touched
+    if let GateSubjects::ReplicationTargets { external, places } = subjects {
+        let names: BTreeSet<&String> = touched.keys().collect();
+        let max_downstreams = policy
+            .rules
             .iter()
-            .filter(|(name, _)| !attrs_map.contains_key(*name))
-            .map(|(name, capability)| (name.clone(), *capability))
-            .collect();
-        if !unselected.is_empty() {
-            match model_attributes(models_dir, None, target_dialects, external) {
-                Ok(mut all) => {
-                    // Judge each name both ways and keep the stricter verdict,
-                    // so a model's attributes only add to the gate.
-                    for (name, capability) in &unselected {
-                        let Some(found) = all.remove(name) else {
-                            continue;
-                        };
-                        let one = BTreeMap::from([(name.clone(), *capability)]);
-                        let judge = |attrs: &BTreeMap<String, ModelAttributes>| {
-                            let mut row = None;
-                            evaluate_apply_policy_core(
-                                &policy,
-                                plan_id,
-                                principal,
-                                actor,
-                                &one,
-                                attrs,
-                                subjects,
-                                &prior_decisions,
-                                marker_freezes,
-                                snapshot_unreadable,
-                                |record| row = Some(record.clone()),
-                            );
-                            row
-                        };
-                        let with_model = BTreeMap::from([(name.clone(), found)]);
-                        let (Some(by_model), Some(by_name)) =
-                            (judge(&with_model), judge(&BTreeMap::new()))
-                        else {
-                            continue;
-                        };
-                        let model_wins = policy::effect_rank(by_model.effect)
-                            >= policy::effect_rank(by_name.effect);
-                        let (kept, other) = if model_wins {
-                            attrs_map.extend(with_model);
-                            (by_model, by_name)
-                        } else {
-                            (by_name, by_model)
-                        };
-                        // The table owes the checks of both rules, and a failed
-                        // check burns only the budgets of rules with a row.
-                        // After a deny nothing runs, so no check can fail.
-                        if kept.effect != PolicyEffect::Deny
-                            && other.rule_id.is_some()
-                            && other.rule_id != kept.rule_id
-                        {
-                            looser_views.push(other);
-                        }
-                    }
-                }
-                // Fail closed only where an attribute could decide.
-                Err(reason) => {
-                    let undecidable = unselected.iter().find(|(name, capability)| {
-                        policy::needs_model_attributes(
-                            &policy,
-                            principal,
-                            **capability,
-                            name,
-                            &prior_decisions,
-                            marker_freezes,
-                        )
-                    });
-                    if let Some((name, _)) = undecidable {
-                        return PolicyGate::Deny {
-                            model: name.clone(),
-                            rule_id: None,
-                            reason: format!(
-                                "fail-closed: a rule or freeze is scoped by model attributes, \
-                                 and {reason}"
-                            ),
-                        };
-                    }
-                    warn!(
-                        target: "rocky::policy",
-                        %reason,
-                        "no rule or freeze reads model attributes, so the targets the models \
-                         glob does not select are gated by name only"
-                    );
-                }
+            .any(|rule| rule.scope.max_downstreams.is_some());
+        let views = match replication_target_views(
+            places,
+            &attrs_map,
+            &names,
+            max_downstreams,
+            target_dialects,
+            external,
+        ) {
+            Ok(views) => views,
+            Err(reason) => {
+                return PolicyGate::Deny {
+                    model: names.first().map(|n| (*n).clone()).unwrap_or_default(),
+                    rule_id: None,
+                    reason: format!("fail-closed: {reason}"),
+                };
             }
+        };
+        // Fail closed only where an attribute could decide.
+        for (name, reason) in &views.unknown {
+            let Some(capability) = touched.get(name) else {
+                continue;
+            };
+            if policy::needs_model_attributes(
+                &policy,
+                principal,
+                *capability,
+                name,
+                &prior_decisions,
+                marker_freezes,
+            ) {
+                return PolicyGate::Deny {
+                    model: name.clone(),
+                    rule_id: None,
+                    reason: format!(
+                        "fail-closed: a rule or freeze is scoped by model attributes, \
+                         and {reason}"
+                    ),
+                };
+            }
+            warn!(
+                target: "rocky::policy",
+                %reason,
+                table = %name,
+                "no rule or freeze reads model attributes, so the table is gated without them"
+            );
         }
+        looser_views = keep_strictest_view(&views.candidates, &mut attrs_map, |name, view| {
+            let capability = *touched.get(name)?;
+            let one = BTreeMap::from([(name.to_string(), capability)]);
+            let attrs: BTreeMap<String, ModelAttributes> = view
+                .map(|view| (name.to_string(), view.clone()))
+                .into_iter()
+                .collect();
+            let mut row = None;
+            evaluate_apply_policy_core(
+                &policy,
+                plan_id,
+                principal,
+                actor,
+                &one,
+                &attrs,
+                subjects,
+                &prior_decisions,
+                marker_freezes,
+                snapshot_unreadable,
+                |record| row = Some(record.clone()),
+            );
+            row
+        });
     }
 
     let write_failed = std::cell::Cell::new(false);
@@ -4095,16 +4179,8 @@ pub(crate) fn evaluate_apply_policy_with_store(
             );
         }
     };
-    // Before the kept verdicts: the review queue reads the newest row of a
-    // name. The ledger key holds the timestamp, plan and name, so the earlier
-    // time also stops the kept row from replacing this one.
-    for mut row in looser_views {
-        row.timestamp -= chrono::TimeDelta::microseconds(1);
-        row.reason.push_str(
-            "; second verdict for a table named like a model outside the models glob, recorded \
-             so that a failed check also counts against this rule's budget",
-        );
-        record(&row);
+    for row in &looser_views {
+        record(row);
     }
     let gate = evaluate_apply_policy_core(
         &policy,
@@ -4223,12 +4299,18 @@ pub(crate) enum GateSubjects<'a> {
         /// never by its bare name; without one, its model's own group judged
         /// it.
         held: &'a BTreeSet<String>,
+        /// Where a table's attributes come from; see [`config_model_places`].
+        places: &'a [ModelPlace],
     },
     /// Keys are replication target table names, gated under bare `apply`.
     /// The set holds the names a `--dag` graph provides outside the models
     /// directory, so the attribute compile matches the gate's up-front one
     /// (empty outside `--dag`).
-    ReplicationTargets(&'a BTreeSet<String>),
+    ReplicationTargets {
+        external: &'a BTreeSet<String>,
+        /// As for [`GateSubjects::DagTables`].
+        places: &'a [ModelPlace],
+    },
     /// No compiled model describes the keys and no models directory is read
     /// for them: the empty group of a `--dag` apply. Its tables are
     /// [`GateSubjects::DagTables`].
@@ -4253,6 +4335,7 @@ pub(crate) enum RunKeys<'h> {
     DagTables {
         must_compile: bool,
         held: &'h BTreeSet<String>,
+        places: &'h [ModelPlace],
     },
 }
 
@@ -4263,11 +4346,16 @@ impl<'h> RunKeys<'h> {
     {
         match self {
             RunKeys::Models => GateSubjects::RunModels(external),
-            RunKeys::DagTables { must_compile, held } => GateSubjects::DagTables {
+            RunKeys::DagTables {
+                must_compile,
+                held,
+                places,
+            } => GateSubjects::DagTables {
                 external,
                 must_compile,
                 or_by_name: false,
                 held,
+                places,
             },
         }
     }
@@ -4280,7 +4368,9 @@ impl<'a> GateSubjects<'a> {
         match self {
             GateSubjects::DagModels(names)
             | GateSubjects::RunModels(names)
-            | GateSubjects::ReplicationTargets(names)
+            | GateSubjects::ReplicationTargets {
+                external: names, ..
+            }
             | GateSubjects::DagTables {
                 external: names, ..
             } => names,
@@ -4338,7 +4428,7 @@ pub(crate) fn evaluate_apply_policy_core(
             GateSubjects::CompiledModels
             | GateSubjects::DagModels(_)
             | GateSubjects::RunModels(_) => attrs_map.contains_key(model),
-            GateSubjects::ReplicationTargets(_)
+            GateSubjects::ReplicationTargets { .. }
             | GateSubjects::DagTables { .. }
             | GateSubjects::Unmodelled => false,
             GateSubjects::Resolved(resolved) => {
@@ -5342,6 +5432,7 @@ impl GovernedRunContext<'_> {
         let target_dialects = &super::compile::target_dialects(Some(cfg), self.config_path);
         let models_dir = resolve_confined_config_models_dir(self.config_path, Some(cfg))?;
         let models_glob = resolve_config_models_glob(self.config_path, Some(cfg));
+        let places = config_model_places(Some(cfg), self.config_path)?;
         let mut recorded = Vec::new();
         let gate = evaluate_apply_policy_with_store(
             cfg.policy.as_ref(),
@@ -5357,7 +5448,10 @@ impl GovernedRunContext<'_> {
             ledger,
             marker_freezes,
             // A governed `--dag` apply is refused, so no graph names apply here.
-            GateSubjects::ReplicationTargets(&BTreeSet::new()),
+            GateSubjects::ReplicationTargets {
+                external: &BTreeSet::new(),
+                places: &places,
+            },
             &mut recorded,
         );
         // Every verdict hands its rows back (#2833): an allowed run that fails
@@ -5535,6 +5629,220 @@ pub(crate) fn resolve_confined_config_models_dir(
         );
     }
     Ok(resolve_config_models_dir(config_path, cfg))
+}
+
+/// One place a table name can take model attributes from (#3237): the models
+/// directory and file glob of a transformation pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelPlace {
+    pub(crate) dir: PathBuf,
+    pub(crate) glob: Option<String>,
+}
+
+/// Every transformation pipeline's [`ModelPlace`], in config order, so that no
+/// verdict depends on which pipeline comes first. A config with none has the
+/// one `models` directory beside it.
+pub(crate) fn config_model_places(
+    cfg: Option<&rocky_core::config::RockyConfig>,
+    config_path: &Path,
+) -> Result<Vec<ModelPlace>> {
+    let mut places: Vec<ModelPlace> = Vec::new();
+    for pipeline in cfg.into_iter().flat_map(|cfg| cfg.pipelines.values()) {
+        let rocky_core::config::PipelineConfig::Transformation(tx) = pipeline else {
+            continue;
+        };
+        let dir = match crate::models_loader::locate_models_dir(&tx.models, config_path)? {
+            crate::models_loader::ModelsDir::Present(dir)
+            | crate::models_loader::ModelsDir::Absent(dir) => dir,
+        };
+        let place = ModelPlace {
+            dir,
+            glob: Some(crate::models_loader::resolved_models_glob(
+                &tx.models,
+                config_path,
+            )),
+        };
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    if places.is_empty() {
+        places.push(ModelPlace {
+            dir: resolve_confined_config_models_dir(config_path, cfg)?,
+            glob: None,
+        });
+    }
+    Ok(places)
+}
+
+/// The attributes of every model of each place's whole directory, one map per
+/// directory. `Err` when any of them does not compile.
+pub(crate) fn place_directory_attributes(
+    places: &[ModelPlace],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
+) -> std::result::Result<Vec<BTreeMap<String, ModelAttributes>>, String> {
+    let dirs: BTreeSet<&Path> = places.iter().map(|place| place.dir.as_path()).collect();
+    dirs.into_iter()
+        .map(|dir| model_attributes(dir, None, target_dialects, external_dependencies))
+        .collect()
+}
+
+/// What each replication target can be judged with, and the targets whose
+/// attributes nothing can establish.
+#[derive(Default)]
+struct TargetViews {
+    /// Per target: the attribute sets to judge it with, `None` being its bare
+    /// name. A target with no entry keeps what the gate already loaded.
+    candidates: BTreeMap<String, Vec<Option<ModelAttributes>>>,
+    /// Targets with a model the gate cannot read, and why.
+    unknown: BTreeMap<String, String>,
+}
+
+/// The views of each replication target over every place (#3237).
+///
+/// Per place, a target takes the attributes of the same-named model the glob
+/// selects, else of the one elsewhere in the place's directory. A target no
+/// glob selects is also judged by its bare name, so a model's attributes only
+/// add to the gate. `primary` is the already loaded view of the first place.
+/// `Err` when a glob does not compile.
+fn replication_target_views(
+    places: &[ModelPlace],
+    primary: &BTreeMap<String, ModelAttributes>,
+    names: &BTreeSet<&String>,
+    max_downstreams: bool,
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
+) -> std::result::Result<TargetViews, String> {
+    let mut selected = Vec::with_capacity(places.len());
+    for (index, place) in places.iter().enumerate() {
+        // With no glob, the first view is the whole directory already.
+        let mut view = if index == 0 {
+            primary.clone()
+        } else {
+            model_attributes(
+                &place.dir,
+                place.glob.as_deref(),
+                target_dialects,
+                external_dependencies,
+            )?
+        };
+        if let Some(glob) = place.glob.as_deref()
+            && max_downstreams
+        {
+            widen_downstream_counts(
+                &mut view,
+                &place.dir,
+                glob,
+                target_dialects,
+                external_dependencies,
+            );
+        }
+        selected.push(view);
+    }
+
+    let mut views = TargetViews::default();
+    for (place, view) in places.iter().zip(&selected) {
+        if place.glob.is_none() {
+            continue;
+        }
+        // A selected target can also be named like a second model of the
+        // directory, which its glob does not return. Two models of one name
+        // do not compile together, so only their files can show it.
+        let (models, _) = crate::models_loader::load_project_models_partial(&place.dir, None);
+        let mut seen = BTreeSet::new();
+        for model in &models {
+            let name = &model.config.name;
+            if !seen.insert(name) && view.contains_key(name) && names.contains(name) {
+                views.unknown.insert(
+                    name.clone(),
+                    "two models in the models directory have this name".to_string(),
+                );
+            }
+        }
+    }
+
+    // Each directory is compiled once, and only when a glob misses a target.
+    let mut whole: BTreeMap<&Path, std::result::Result<_, String>> = BTreeMap::new();
+    for name in names {
+        let in_a_glob = selected.iter().any(|view| view.contains_key(*name));
+        let mut candidates = Vec::new();
+        for (place, view) in places.iter().zip(&selected) {
+            if let Some(found) = view.get(*name) {
+                candidates.push(Some(found.clone()));
+                continue;
+            }
+            if place.glob.is_none() {
+                continue;
+            }
+            match whole.entry(place.dir.as_path()).or_insert_with(|| {
+                model_attributes(&place.dir, None, target_dialects, external_dependencies)
+            }) {
+                Ok(all) => candidates.extend(all.get(*name).cloned().map(Some)),
+                Err(reason) => {
+                    views.unknown.insert((*name).clone(), reason.clone());
+                }
+            }
+        }
+        if !in_a_glob {
+            candidates.push(None);
+        }
+        views.candidates.insert((*name).clone(), candidates);
+    }
+    Ok(views)
+}
+
+/// Added to the reason of a row recorded for a view that did not decide.
+const SECOND_VIEW_REASON: &str = "; second verdict for a table that more than one view names, recorded so that a failed check \
+     also counts against this rule's budget";
+
+/// Set each table's entry in `attrs_map` to the candidate `judge` rules on most
+/// strictly; a tie keeps the first. Returns the rows of the other rules that
+/// matched: the table owes their checks, and a failed check burns only the
+/// budgets of rules with a row. After a deny nothing runs, so it keeps none.
+fn keep_strictest_view(
+    candidates: &BTreeMap<String, Vec<Option<ModelAttributes>>>,
+    attrs_map: &mut BTreeMap<String, ModelAttributes>,
+    judge: impl Fn(&str, Option<&ModelAttributes>) -> Option<PolicyDecisionRecord>,
+) -> Vec<PolicyDecisionRecord> {
+    let mut looser = Vec::new();
+    for (name, views) in candidates {
+        let mut rows: Vec<(PolicyDecisionRecord, Option<&ModelAttributes>)> = views
+            .iter()
+            .filter_map(|view| Some((judge(name, view.as_ref())?, view.as_ref())))
+            .collect();
+        let Some(first) = rows.first() else {
+            continue;
+        };
+        let mut kept = 0;
+        let mut rank = policy::effect_rank(first.0.effect);
+        for (index, (row, _)) in rows.iter().enumerate() {
+            if policy::effect_rank(row.effect) > rank {
+                kept = index;
+                rank = policy::effect_rank(row.effect);
+            }
+        }
+        let (kept, view) = rows.remove(kept);
+        match view {
+            Some(view) => attrs_map.insert(name.clone(), view.clone()),
+            None => attrs_map.remove(name),
+        };
+        if kept.effect == PolicyEffect::Deny {
+            continue;
+        }
+        let mut rules = BTreeSet::from([kept.rule_id]);
+        for (mut row, _) in rows {
+            if row.rule_id.is_none() || !rules.insert(row.rule_id) {
+                continue;
+            }
+            // Older than the kept row: the review queue reads the newest row
+            // of a name, and the ledger key holds the timestamp.
+            row.timestamp -= chrono::TimeDelta::microseconds(rules.len() as i64);
+            row.reason.push_str(SECOND_VIEW_REASON);
+            looser.push(row);
+        }
+    }
+    looser
 }
 
 /// Compile `models_dir` and map each model's `target.full_name()` to its
@@ -12847,6 +13155,222 @@ effect = "allow"
             expects_models: true,
             replication_verify_after: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// A project over `root` with a model for each `(dir, name, layer)` and a
+    /// transformation pipeline for each glob, in the order given.
+    fn placed_project(
+        root: &Path,
+        models: &[(&str, &str, &str)],
+        globs: &[&str],
+        extra: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        for (dir, name, layer) in models {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(format!("{name}.sql")), "SELECT 1 AS id\n")?;
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                format!(
+                    "name = \"{name}\"\n[strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n\
+                     [tags]\nlayer = \"{layer}\"\n"
+                ),
+            )?;
+        }
+        let pipelines: String = globs
+            .iter()
+            .enumerate()
+            .map(|(index, glob)| {
+                format!(
+                    "[pipeline.t{index}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\
+                     [pipeline.t{index}.target]\nadapter = \"default\"\n"
+                )
+            })
+            .collect();
+        let config = root.join("rocky.toml");
+        std::fs::write(
+            &config,
+            format!("[adapter]\ntype = \"duckdb\"\n{pipelines}{extra}"),
+        )?;
+        Ok(config)
+    }
+
+    /// An agent `apply` rule over `scope`, with `extra` lines.
+    fn apply_rule(scope: &str, effect: &str, extra: &str) -> String {
+        format!(
+            "[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"apply\"\n\
+             scope = {scope}\neffect = \"{effect}\"\n{extra}"
+        )
+    }
+
+    /// The apply gate's verdict on `target`, and the checks it then owes.
+    fn judge_target(config: &Path, target: &str) -> anyhow::Result<(bool, Vec<String>)> {
+        let root = config.parent().unwrap();
+        let cfg = rocky_core::config::load_rocky_config(config)?;
+        let ledger = StateStore::open(&root.join("state.redb"))?;
+        let ctx = agent_run_context(root, config, "plan_x");
+        let allowed = ctx
+            .gate_replication_targets(
+                &BTreeSet::from([target.to_string()]),
+                &ledger,
+                &cfg,
+                &[],
+                &mut Vec::new(),
+            )
+            .is_ok();
+        Ok((allowed, ctx.replication_verify_after()?))
+    }
+
+    /// The order of two transformation pipelines changes no verdict (#3237).
+    #[test]
+    fn replication_gate_reads_every_transformation_pipeline() -> anyhow::Result<()> {
+        let models: &[_] = &[("one", "report", "silver"), ("two", "orders", "bronze")];
+        let bronze = "{ layer = \"bronze\" }";
+        for globs in [["one/**", "two/**"], ["two/**", "one/**"]] {
+            let dir = tempfile::tempdir()?;
+            let rules = format!(
+                "[policy]\nversion = 1\n{}{}",
+                apply_rule("{ any = true }", "allow", ""),
+                apply_rule(bronze, "deny", "")
+            );
+            let config = placed_project(dir.path(), models, &globs, &rules)?;
+            assert!(!judge_target(&config, "orders")?.0, "{globs:?}");
+            assert!(judge_target(&config, "other")?.0, "{globs:?}");
+        }
+        Ok(())
+    }
+
+    /// A name two pipelines' models share owes the checks of both rules.
+    #[test]
+    fn a_table_two_pipelines_name_owes_both_rules_checks() -> anyhow::Result<()> {
+        let models: &[_] = &[("one", "orders", "silver"), ("two", "orders", "bronze")];
+        for globs in [["one/**", "two/**"], ["two/**", "one/**"]] {
+            let dir = tempfile::tempdir()?;
+            let rules = format!(
+                "[policy]\nversion = 1\n{}{}",
+                apply_rule(
+                    "{ layer = \"silver\" }",
+                    "allow",
+                    "verify_after = [\"row_count\"]\n"
+                ),
+                apply_rule(
+                    "{ layer = \"bronze\" }",
+                    "allow",
+                    "verify_after = [\"freshness\"]\n"
+                ),
+            );
+            let config = placed_project(dir.path(), models, &globs, &rules)?;
+            let (allowed, checks) = judge_target(&config, "orders")?;
+            assert!(allowed, "{globs:?}");
+            assert_eq!(checks, ["freshness", "row_count"], "{globs:?}");
+        }
+        Ok(())
+    }
+
+    /// A target the glob selects, named like a second model outside it: the
+    /// gate cannot say whose attributes apply, so an attribute rule refuses.
+    #[test]
+    fn replication_gate_refuses_a_name_a_second_model_holds_outside_the_glob() -> anyhow::Result<()>
+    {
+        let models: &[_] = &[
+            ("models/marts", "orders", "silver"),
+            ("models/raw", "orders", "bronze"),
+        ];
+        let allow = apply_rule("{ any = true }", "allow", "");
+        for (rules, allowed) in [
+            (
+                allow.clone() + &apply_rule("{ layer = \"bronze\" }", "deny", ""),
+                false,
+            ),
+            (allow.clone(), true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let config = placed_project(
+                dir.path(),
+                models,
+                &["models/mart*/**"],
+                &format!("[policy]\nversion = 1\n{rules}"),
+            )?;
+            assert_eq!(judge_target(&config, "orders")?.0, allowed, "{rules}");
+        }
+        Ok(())
+    }
+
+    /// A `max_downstreams` ceiling counts a reader outside the glob for a
+    /// replication target too.
+    #[test]
+    fn replication_gate_ceiling_counts_readers_outside_the_glob() -> anyhow::Result<()> {
+        for reader in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let rules = format!(
+                "[policy]\nversion = 1\ndefault_agent_effect = \"require_review\"\n{}",
+                apply_rule(
+                    "{ models = [\"orders\"], max_downstreams = 0 }",
+                    "allow",
+                    ""
+                )
+            );
+            let config = placed_project(
+                dir.path(),
+                &[("models/marts", "orders", "silver")],
+                &["models/mart*/**"],
+                &rules,
+            )?;
+            if reader {
+                let raw = dir.path().join("models/raw");
+                std::fs::create_dir_all(&raw)?;
+                std::fs::write(raw.join("seen.sql"), "SELECT id FROM orders\n")?;
+                std::fs::write(
+                    raw.join("seen.toml"),
+                    "name = \"seen\"\ndepends_on = [\"orders\"]\n\
+                     [strategy]\ntype = \"full_refresh\"\n\
+                     [target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"seen\"\n",
+                )?;
+            }
+            assert_eq!(judge_target(&config, "orders")?.0, !reader);
+        }
+        Ok(())
+    }
+
+    /// A snapshot apply gives its table the attributes of a same-named model
+    /// of a transformation pipeline, wherever that pipeline's models are.
+    #[tokio::test]
+    async fn a_modelless_apply_reads_the_configured_models_directory() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let snapshot = "[pipeline.p]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+             updated_at = \"updated_at\"\n\
+             [pipeline.p.source]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"src\"\n\
+             [pipeline.p.target]\ncatalog = \"c\"\nschema = \"h\"\ntable = \"hist\"\n";
+        let rules = format!(
+            "[policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+            apply_rule("{ layer = \"bronze\" }", "deny", "")
+        );
+        let config = placed_project(
+            dir.path(),
+            &[("warehouse", "hist", "bronze")],
+            &["warehouse/**"],
+            &format!("{snapshot}{rules}"),
+        )?;
+        let mut rp = minimal_run_plan();
+        rp.pipeline = Some("p".to_string());
+        rp.models = Vec::new();
+        rp.execution_layers = Vec::new();
+        let plan_id = write_plan(dir.path(), PlanKind::Run, &rp)?;
+        let err = super::run_apply_run_plan(
+            dir.path(),
+            &config,
+            &plan_id,
+            &dir.path().join("state.redb"),
+            PolicyPrincipal::Agent,
+            &rocky_core::config::PrincipalRef::unnamed(),
+            true,
+            crate::commands::apply::ApplyTests::FromConfig,
+        )
+        .await
+        .expect_err("the bronze model's deny covers the snapshot table");
+        assert!(format!("{err:#}").contains("policy DENIES"), "{err:#}");
+        Ok(())
     }
 
     /// A target judged by name and by an unselected model's attributes owes the
