@@ -60,7 +60,7 @@ These type changes keep the data. Rocky applies them with `ALTER TABLE` and skip
 
 ```sql
 ALTER TABLE acme_warehouse.staging__us_west__shopify.orders
-ALTER COLUMN amount TYPE DECIMAL(12, 2)
+ALTER COLUMN `amount` TYPE DECIMAL(12, 2)
 ```
 
 The table is the engine's default allowlist, verified on DuckDB. Four warehouses override it with narrower rules that match their own `ALTER COLUMN`. A change outside them falls through to a full refresh.

@@ -2,14 +2,14 @@
 //! quotes, and the checks that rest on a proven nullable bit (`E022`,
 //! `W075`).
 //!
-//! Type inference reads such a column from the last relation of the name
-//! (#3196). A lineage edge to an earlier one must not turn that guess into a
-//! proof, or a valid model is refused.
+//! Type inference and lineage must read such a column from the one relation
+//! the warehouse names (#3196). Where they disagree, a guess becomes a proof
+//! and a valid model is refused, or a real one is missed.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use rocky_compiler::compile::{CompilerConfig, compile};
+use rocky_compiler::compile::{CompileResult, CompilerConfig, compile};
 use rocky_compiler::operand_check::{OperandDialect, TargetDialects};
 use rocky_compiler::types::{RockyType, TypedColumn};
 
@@ -22,6 +22,24 @@ const MERGE: &str = "type = \"merge\"\nunique_key = [\"d\"]";
 /// `unknown.d` has no known type, and `noschema` has no known columns.
 /// `guess` is a model whose `d` has a type but only a guessed nullable bit.
 fn has(code: &str, strategy: &str, sql: &str) -> bool {
+    build(strategy, sql, OperandDialect::Postgres)
+        .diagnostics
+        .iter()
+        .any(|d| &*d.model == "m" && &*d.code == code)
+}
+
+/// The output columns of model `m` over `sql` on `dialect`, as name, type and
+/// nullable bit.
+fn columns(sql: &str, dialect: OperandDialect) -> Vec<(String, RockyType, bool)> {
+    build("type = \"full_refresh\"", sql, dialect)
+        .type_check
+        .typed_models["m"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+        .collect()
+}
+
+fn build(strategy: &str, sql: &str, dialect: OperandDialect) -> CompileResult {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, sql: &str, extra: &str| {
         write_model(dir.path(), name, sql, extra);
@@ -42,22 +60,20 @@ fn has(code: &str, strategy: &str, sql: &str) -> bool {
             ],
         )
     };
-    let result = compile(&CompilerConfig {
+    compile(&CompilerConfig {
         models_dir: dir.path().to_path_buf(),
         source_schemas: HashMap::from([
             table("raw.required", RockyType::Date, false),
             table("raw.nullable", RockyType::Date, true),
             table("raw.unknown", RockyType::Unknown, true),
             table("raw.\"O\"", RockyType::Date, false),
+            table("raw.o", RockyType::String, true),
+            table("raw.text", RockyType::String, true),
         ]),
-        target_dialects: TargetDialects::uniform(Some(OperandDialect::Postgres).into()),
+        target_dialects: TargetDialects::uniform(Some(dialect).into()),
         ..Default::default()
     })
-    .expect("compile");
-    result
-        .diagnostics
-        .iter()
-        .any(|d| &*d.model == "m" && &*d.code == code)
+    .expect("compile")
 }
 
 fn write_model(dir: &Path, name: &str, sql: &str, extra: &str) {
@@ -106,11 +122,6 @@ fn a_guess_from_the_other_relation_is_no_proof() {
                     format!("{named} AS {o} CROSS JOIN {other} AS {other_name}"),
                     format!("{other} AS {other_name} CROSS JOIN {named} AS {o}"),
                 ] {
-                    // A `WITH` name written first is still traced to its table,
-                    // so the guess is still a proof there (#3196).
-                    if named == "body" && o != "p" && from.starts_with(named) {
-                        continue;
-                    }
                     assert_eq!(e022_and_w075(WITH, o, &from), (false, false), "{from}");
                 }
             }
@@ -125,10 +136,10 @@ fn a_guess_from_the_other_relation_is_no_proof() {
     }
 }
 
-/// A column that can be NULL is still refused when the named relation is the
-/// last of the name, also through a `WITH` name.
+/// A column that can be NULL is refused when it is read from the named
+/// relation, also through a `WITH` name.
 #[test]
-fn a_nullable_column_of_the_last_relation_is_refused() {
+fn a_nullable_column_of_the_named_relation_is_refused() {
     let with = "WITH body AS (SELECT d, e FROM raw.nullable) ";
     for named in ["raw.nullable", "body"] {
         for other in ["raw.required", "raw.unknown", "noschema", "guess"] {
@@ -137,5 +148,61 @@ fn a_nullable_column_of_the_last_relation_is_refused() {
                 assert_eq!(e022_and_w075(with, o, &from), (true, true), "{from}");
             }
         }
+    }
+}
+
+/// #3196: a column qualified by one of two names that differ only in case is
+/// typed from the relation the warehouse reads, and a star expands only that
+/// one, in either join order. The control is the same model under two
+/// distinct aliases.
+#[test]
+fn a_qualifier_and_a_star_read_the_relation_the_warehouse_names() {
+    for (dialect, quoted) in [
+        (OperandDialect::Postgres, "\"O\""),
+        (OperandDialect::Snowflake, "\"o\""),
+    ] {
+        for flipped in [false, true] {
+            let model = |dated: &str, worded: &str, select: &str| {
+                let mut from = [
+                    format!("raw.required AS {dated}"),
+                    format!("raw.text AS {worded}"),
+                ];
+                if flipped {
+                    from.reverse();
+                }
+                let [first, second] = from;
+                let sql = format!("SELECT {select} FROM {first} CROSS JOIN {second}");
+                columns(&sql, dialect)
+            };
+            for (shared, distinct) in [
+                (format!("{quoted}.*"), "p.*"),
+                ("o.*".to_string(), "q.*"),
+                (format!("o.d AS a, {quoted}.d AS b"), "q.d AS a, p.d AS b"),
+            ] {
+                assert_eq!(
+                    model(quoted, "o", &shared),
+                    model("p", "q", distinct),
+                    "{shared} on {dialect:?}, flipped {flipped}"
+                );
+            }
+        }
+    }
+}
+
+/// #3196: the same for two table names with no alias, where PostgreSQL keeps
+/// `raw."O"` and `raw.o` apart.
+#[test]
+fn a_quoted_table_name_is_its_own_relation() {
+    let column = |name: &str, data_type, nullable| (name.to_string(), data_type, nullable);
+    for from in ["raw.\"O\" CROSS JOIN raw.o", "raw.o CROSS JOIN raw.\"O\""] {
+        let sql = format!("SELECT \"O\".d AS a, o.d AS b FROM {from}");
+        assert_eq!(
+            columns(&sql, OperandDialect::Postgres),
+            [
+                column("a", RockyType::Date, false),
+                column("b", RockyType::String, true),
+            ],
+            "{sql}"
+        );
     }
 }

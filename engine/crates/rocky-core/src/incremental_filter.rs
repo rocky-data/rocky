@@ -140,8 +140,10 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Replace every placeholder with `replacement`.
-fn replace_placeholders(sql: &str, replacement: &str) -> String {
+/// Replace every live placeholder with `replacement`. A token in a comment or
+/// a string stays.
+#[must_use]
+pub fn replace_placeholders(sql: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
     for span in find_placeholders(sql) {
@@ -240,6 +242,18 @@ pub(crate) fn no_watermark_refused(model_ir: &ModelIr) -> SqlGenError {
     ))
 }
 
+/// `column` or `alias.column` with the column quoted. The alias stays as
+/// written, because the model's own SQL declares it. This is the left side of
+/// the `@incremental_filter` comparison, so a query that tests a name has to
+/// render it here too.
+#[must_use]
+pub fn quote_column_part(filter: &str, dialect: &dyn SqlDialect) -> String {
+    match filter.rsplit_once('.') {
+        Some((alias, column)) => format!("{alias}.{}", dialect.bare_column_identifier(column)),
+        None => dialect.bare_column_identifier(filter),
+    }
+}
+
 /// `<lhs> > (SELECT MAX(<wm>) [- <lookback>] FROM <target>) OR NOT EXISTS
 /// (SELECT 1 FROM <target>)`, parenthesised so it composes with any
 /// surrounding `AND` / `OR`.
@@ -250,7 +264,7 @@ fn predicate(lhs: &str, wm: &Watermark<'_>, target: &str, dialect: &dyn SqlDiale
 
 /// `MAX(<wm>)`, minus the lookback interval when there is one.
 fn bound_expr(wm: &Watermark<'_>, dialect: &dyn SqlDialect) -> String {
-    let column = wm.column;
+    let column = dialect.bare_column_identifier(wm.column);
     match wm.lookback {
         Some(lb) if lb.amount > 0 => dialect.subtract_interval_expr(
             &format!("MAX({column})"),
@@ -262,8 +276,8 @@ fn bound_expr(wm: &Watermark<'_>, dialect: &dyn SqlDialect) -> String {
 }
 
 /// The two sides of the comparison an incremental run applies, taken from
-/// the same resolution [`incremental_select`] uses. `rocky run` renders its
-/// run note from this, so the note cannot drift from the SQL.
+/// the same resolution [`incremental_select_spelled`] uses. `rocky run`
+/// renders its run note from this, so the note cannot drift from the SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredicateSummary {
     /// What is compared: `filter_column` (or the watermark column) at an
@@ -274,7 +288,8 @@ pub struct PredicateSummary {
     pub bound: String,
 }
 
-/// [`PredicateSummary`] for an incremental run of `model_ir` on `dialect`.
+/// [`PredicateSummary`] for an incremental run of `model_ir` on `dialect` with
+/// the watermark names of `spelling`.
 ///
 /// # Errors
 ///
@@ -282,17 +297,55 @@ pub struct PredicateSummary {
 pub fn predicate_summary(
     model_ir: &ModelIr,
     dialect: &dyn SqlDialect,
+    spelling: &WatermarkSpelling,
 ) -> Result<PredicateSummary, SqlGenError> {
-    let wm = watermark_of(model_ir)?;
-    let compared = if has_placeholder(&model_ir.sql) {
-        wm.filter
+    let placeholder = has_placeholder(&model_ir.sql);
+    let (wm, output) = spelled_watermark(model_ir, spelling, placeholder)?;
+    let compared = if placeholder {
+        quote_column_part(wm.filter, dialect)
     } else {
-        wm.column
+        dialect.bare_column_identifier(output)
     };
     Ok(PredicateSummary {
-        compared: compared.to_string(),
+        compared,
         bound: bound_expr(&wm, dialect),
     })
+}
+
+/// The watermark names as one warehouse stores them, already in the form the
+/// dialect reaches them by (bare, or quoted for a mixed-case column). The
+/// runner reads them from the target and the source (#3276). `None` in a
+/// field keeps the configured name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatermarkSpelling {
+    /// The column inside `MAX(...)`, read from the target.
+    pub max: Option<String>,
+    /// The left side of the comparison: the `@incremental_filter` column, or
+    /// the model's output watermark column when there is no placeholder.
+    pub compared: Option<String>,
+}
+
+/// The validated watermark of `model_ir` with the names of `spelling`, and the
+/// model's output watermark column, which a model without a placeholder is
+/// filtered on.
+fn spelled_watermark<'a>(
+    model_ir: &'a ModelIr,
+    spelling: &'a WatermarkSpelling,
+    placeholder: bool,
+) -> Result<(Watermark<'a>, &'a str), SqlGenError> {
+    // `watermark_of` validated the configured names. A spelling replaces one
+    // only after that, with the same name in the stored case.
+    let mut wm = watermark_of(model_ir)?;
+    let mut output = wm.column;
+    if let Some(max) = &spelling.max {
+        wm.column = max;
+    }
+    match &spelling.compared {
+        Some(compared) if placeholder => wm.filter = compared,
+        Some(compared) => output = compared,
+        None => {}
+    }
+    Ok((wm, output))
 }
 
 /// The `SELECT` an `incremental` transformation model loads in `mode`.
@@ -311,20 +364,37 @@ pub fn incremental_select(
     dialect: &dyn SqlDialect,
     mode: FilterMode<'_>,
 ) -> Result<String, SqlGenError> {
-    let wm = watermark_of(model_ir)?;
+    incremental_select_spelled(model_ir, dialect, mode, &WatermarkSpelling::default())
+}
+
+/// [`incremental_select`] with the watermark names as the warehouse stores
+/// them.
+///
+/// # Errors
+///
+/// The same refusals as [`incremental_select`].
+pub fn incremental_select_spelled(
+    model_ir: &ModelIr,
+    dialect: &dyn SqlDialect,
+    mode: FilterMode<'_>,
+    spelling: &WatermarkSpelling,
+) -> Result<String, SqlGenError> {
     let sql = model_ir.sql.as_str();
-    if has_placeholder(sql) {
+    let placeholder = has_placeholder(sql);
+    let (wm, output) = spelled_watermark(model_ir, spelling, placeholder)?;
+    if placeholder {
         return Ok(match mode {
             FilterMode::Unfiltered => replace_placeholders(sql, dialect.true_predicate()),
             FilterMode::SinceTarget { target } => {
-                replace_placeholders(sql, &predicate(wm.filter, &wm, target, dialect))
+                let filter = quote_column_part(wm.filter, dialect);
+                replace_placeholders(sql, &predicate(&filter, &wm, target, dialect))
             }
         });
     }
     Ok(match mode {
         FilterMode::Unfiltered => sql.to_string(),
         FilterMode::SinceTarget { target } => {
-            let lhs = format!("{WRAP_ALIAS}.{}", wm.column);
+            let lhs = format!("{WRAP_ALIAS}.{}", dialect.bare_column_identifier(output));
             format!(
                 "SELECT * FROM (\n{sql}\n) AS {WRAP_ALIAS}\nWHERE {}",
                 predicate(&lhs, &wm, target, dialect)
@@ -524,7 +594,7 @@ mod tests {
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert_eq!(
             sql,
-            "SELECT * FROM raw.orders WHERE (updated_at > (SELECT MAX(updated_at) FROM \
+            "SELECT * FROM raw.orders WHERE (\"updated_at\" > (SELECT MAX(\"updated_at\") FROM \
              main.fct) OR NOT EXISTS (SELECT 1 FROM main.fct))"
         );
     }
@@ -541,7 +611,7 @@ mod tests {
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
             sql.ends_with(
-                "WHERE (o._synced_at > (SELECT MAX(updated_at) FROM main.fct) \
+                "WHERE (o.\"_synced_at\" > (SELECT MAX(\"updated_at\") FROM main.fct) \
                  OR NOT EXISTS (SELECT 1 FROM main.fct))"
             ),
             "{sql}"
@@ -571,7 +641,7 @@ mod tests {
         let sql =
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
-            sql.contains("(SELECT MAX(updated_at) - INTERVAL '3' DAY FROM main.fct)"),
+            sql.contains("(SELECT MAX(\"updated_at\") - INTERVAL '3' DAY FROM main.fct)"),
             "{sql}"
         );
         // The empty-target arm does not depend on the watermark at all.
@@ -594,9 +664,9 @@ mod tests {
             }),
             Some("o.loaded_at"),
         );
-        let p = predicate_summary(&m, &Ansi).unwrap();
-        assert_eq!(p.compared, "o.loaded_at");
-        assert_eq!(p.bound, "MAX(updated_at) - INTERVAL '3' DAY");
+        let p = predicate_summary(&m, &Ansi, &WatermarkSpelling::default()).unwrap();
+        assert_eq!(p.compared, "o.\"loaded_at\"");
+        assert_eq!(p.bound, "MAX(\"updated_at\") - INTERVAL '3' DAY");
         let sql =
             incremental_select(&m, &Ansi, FilterMode::SinceTarget { target: "main.fct" }).unwrap();
         assert!(
@@ -608,10 +678,10 @@ mod tests {
         );
         // No placeholder: the output watermark column, no lookback.
         let wrapped = ir("SELECT id, updated_at FROM raw.orders", "updated_at", None);
-        let p = predicate_summary(&wrapped, &Ansi).unwrap();
+        let p = predicate_summary(&wrapped, &Ansi, &WatermarkSpelling::default()).unwrap();
         assert_eq!(
             (p.compared.as_str(), p.bound.as_str()),
-            ("updated_at", "MAX(updated_at)")
+            ("\"updated_at\"", "MAX(\"updated_at\")")
         );
     }
 
@@ -623,7 +693,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT * FROM (\nSELECT id, updated_at FROM raw.orders\n) AS _rocky_incremental\n\
-             WHERE (_rocky_incremental.updated_at > (SELECT MAX(updated_at) FROM main.fct) \
+             WHERE (_rocky_incremental.\"updated_at\" > (SELECT MAX(\"updated_at\") FROM main.fct) \
              OR NOT EXISTS (SELECT 1 FROM main.fct))"
         );
         let first = incremental_select(&m, &Ansi, FilterMode::Unfiltered).unwrap();

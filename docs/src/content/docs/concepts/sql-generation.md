@@ -40,10 +40,10 @@ This is the core replication statement. It copies the rows newer than the last w
 
 ```sql
 INSERT INTO <target_catalog>.<target_schema>.<table>
-SELECT *, CAST(NULL AS STRING) AS _loaded_by
+SELECT *, CAST(NULL AS STRING) AS `_loaded_by`
 FROM <source_catalog>.<source_schema>.<table>
-WHERE _fivetran_synced > TIMESTAMP '<last watermark>'
-  AND _fivetran_synced < TIMESTAMP '<newest source timestamp>'
+WHERE `_fivetran_synced` > TIMESTAMP '<last watermark>'
+  AND `_fivetran_synced` < TIMESTAMP '<newest source timestamp>'
 ```
 
 Rocky reads the previous run's `MAX(_fivetran_synced)` from its state store and writes it in as a literal, with no correlated subquery against the target. Just before the copy, it reads `MAX(_fivetran_synced)` over the source and writes that in as the second literal. The newest batch waits for a later run, so a late row with the same timestamp is not skipped. `rocky plan` shows the statement without the second bound. See [Incremental Processing](/concepts/incremental/#how-rocky-advances-the-watermark).

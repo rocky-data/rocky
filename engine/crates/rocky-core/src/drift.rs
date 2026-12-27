@@ -385,14 +385,14 @@ pub fn generate_drop_column_sql(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::traits::{AdapterError, AdapterResult, SqlDialect};
     use rocky_ir::ColumnSelection;
     use rocky_ir::MetadataColumn;
 
     /// Test dialect that mirrors Databricks behavior for rocky-core tests.
-    struct TestDialect;
+    pub(crate) struct TestDialect;
 
     impl SqlDialect for TestDialect {
         fn watermark_hold_back(
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
-            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ADD COLUMN region STRING"
+            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ADD COLUMN \"region\" STRING"
         );
     }
 
@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
-            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ALTER COLUMN id TYPE BIGINT"
+            "ALTER TABLE acme_warehouse.staging__us_west__shopify.orders ALTER COLUMN \"id\" TYPE BIGINT"
         );
     }
 

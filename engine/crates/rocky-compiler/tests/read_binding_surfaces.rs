@@ -2253,6 +2253,42 @@ fn a_real_column_named_like_a_rename_takes_no_type_from_lineage() {
     }
 }
 
+/// Inference that fails before it reads the repeated name cannot rule the
+/// rename out, so a real `n_1` takes no type from lineage (#3277).
+#[test]
+fn a_failed_inference_leaves_a_real_column_named_like_a_rename_unknown() {
+    const BAD: &str = "bad AS (SELECT * EXCLUDE (n_1) \
+                       FROM (SELECT id AS n, id AS n FROM raw.events) AS q)";
+    const O: &str = "o AS (SELECT id AS n, id AS n, ts AS n_1 FROM raw.other)";
+    for reader in [
+        format!("WITH {BAD}, {O} SELECT MAX(r.n_1) AS a FROM o AS r"),
+        format!("WITH {BAD}, {O} SELECT r.n_1 AS a FROM o AS r"),
+        format!(
+            "WITH {O} SELECT r.n_1 AS a FROM o AS r UNION BY NAME SELECT ts AS a FROM raw.other"
+        ),
+        format!("WITH {BAD} SELECT id AS n, id AS n, ts AS n_1 FROM raw.other"),
+        format!("SELECT MAX(r.n_1) AS a FROM (WITH {BAD}, {O} SELECT * FROM o) AS r"),
+        format!("SELECT MAX(r.n_1) AS a FROM (WITH {BAD}, {O} SELECT n_1 FROM o) AS r"),
+        format!("SELECT r.n_1 AS a FROM (WITH {BAD}, {O} SELECT n_1 FROM o) AS r"),
+        format!("SELECT r.n_1 AS a FROM (WITH {BAD}, {O} SELECT * FROM o) AS r"),
+        format!(
+            "WITH w AS (SELECT * FROM (WITH {BAD}, {O} SELECT * FROM o) AS q) SELECT MAX(r.n_1) AS a FROM w AS r"
+        ),
+    ] {
+        let result = compile_reader(UP_WITH_TWO_N, &reader, "");
+        let columns = &result.type_check.typed_models["reader"];
+        let column = columns
+            .iter()
+            .find(|c| c.name == "a" || c.name == "n_1")
+            .expect("output");
+        assert_eq!(
+            column.data_type,
+            RockyType::Unknown,
+            "{reader}: {columns:?}"
+        );
+    }
+}
+
 /// A bare name after a `NATURAL` or `USING` join can read a side Rocky cannot
 /// read, so it does not take the type of the other side (#3247).
 #[test]
@@ -2269,4 +2305,226 @@ fn a_bare_name_merged_with_an_unread_side_is_unknown() {
     ] {
         assert_claims_nothing(UP_WITH_TWO_N, &reader);
     }
+}
+
+/// The columns of `reader` over `up` (`id`, `n`, `x`), with the traced
+/// `(source column, output column)` pairs, on the warehouse `dialect`.
+fn repeated_name_model(
+    sql: &str,
+    dialect: OperandDialect,
+) -> (Vec<String>, Vec<(String, String)>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "up",
+        "up",
+        "SELECT id, n, x FROM raw.events",
+        "",
+    );
+    write_model(dir.path(), "reader", "reader", sql, "");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([(
+            "raw.events".to_string(),
+            vec![
+                column("id", RockyType::Int64),
+                column("n", RockyType::String),
+                column("x", RockyType::Int64),
+            ],
+        )]),
+        target_dialects: TargetDialects::uniform(Some(dialect).into()),
+        ..Default::default()
+    })
+    .expect("compile");
+    let graph = &result.semantic_graph;
+    let schema = graph.model_schema("reader").expect("reader");
+    let columns = schema.columns.iter().map(|c| c.name.clone()).collect();
+    let mut traced: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| &*edge.target.model == "reader")
+        .map(|edge| {
+            (
+                edge.source.column.to_string(),
+                edge.target.column.to_string(),
+            )
+        })
+        .collect();
+    traced.sort();
+    let unresolved = schema
+        .lineage_gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.contains(&LineageGap::UnresolvedStar));
+    (columns, traced, unresolved)
+}
+
+/// DuckDB applies a star option to the first column of a repeated name and
+/// calls the later one `n_1` (#3246). Checked on DuckDB 2.0.1.
+#[test]
+fn a_star_option_on_a_repeated_name_keeps_the_later_column_on_duckdb() {
+    for (sql, columns, traced) in [
+        (
+            "SELECT * EXCLUDE (n) FROM up AS k(n)",
+            &["n_1", "x"][..],
+            &[("n", "n_1"), ("x", "x")][..],
+        ),
+        (
+            "SELECT k.* EXCLUDE (n) FROM up AS k(n)",
+            &["n_1", "x"],
+            &[("n", "n_1"), ("x", "x")],
+        ),
+        (
+            "SELECT * EXCLUDE (n_1) FROM up AS k(n)",
+            &["n", "x"],
+            &[("id", "n"), ("x", "x")],
+        ),
+        (
+            "SELECT * REPLACE (1 AS n) FROM up AS k(n)",
+            &["n", "n_1", "x"],
+            &[("n", "n_1"), ("x", "x")],
+        ),
+        (
+            "SELECT * EXCLUDE (n) FROM raw.events AS k(n)",
+            &["n_1", "x"],
+            &[("n", "n_1"), ("x", "x")],
+        ),
+    ] {
+        let (got_columns, got_traced, _) = repeated_name_model(sql, OperandDialect::DuckDb);
+        assert_eq!(got_columns, columns, "{sql}");
+        let traced: Vec<(String, String)> = traced
+            .iter()
+            .map(|(from, to)| (from.to_string(), to.to_string()))
+            .collect();
+        assert_eq!(got_traced, traced, "{sql}");
+    }
+
+    // A derived table's column list.
+    let (columns, _, _) = repeated_name_model(
+        "SELECT * EXCLUDE (n) FROM (SELECT * FROM up) AS d(n)",
+        OperandDialect::DuckDb,
+    );
+    assert_eq!(columns, ["n_1", "x"]);
+}
+
+/// No rule is known for another warehouse, so the star is unresolved there
+/// (#3246).
+#[test]
+fn a_star_option_on_a_repeated_name_is_unresolved_off_duckdb() {
+    for sql in [
+        "SELECT * EXCLUDE (n) FROM up AS k(n)",
+        "SELECT * EXCLUDE (n) FROM raw.events AS k(n)",
+        "SELECT * EXCLUDE (n) FROM (SELECT * FROM up) AS d(n)",
+    ] {
+        let (_, _, unresolved) = repeated_name_model(sql, OperandDialect::Snowflake);
+        assert!(unresolved, "{sql}");
+    }
+}
+
+/// The typed columns of model `reader` over model `up`, which outputs `N`
+/// (BIGINT) and `n` (VARCHAR), and the source tables `raw.a (n BIGINT)` and
+/// `raw.b (n VARCHAR)`.
+fn twin_and_key_types(sql: &str, target: OperandTarget) -> Vec<(String, RockyType)> {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(
+        dir.path(),
+        "up",
+        "up",
+        "SELECT CAST(x AS BIGINT) AS N, CAST(x AS VARCHAR) AS n FROM raw.e",
+        "",
+    );
+    write_model(dir.path(), "reader", "reader", sql, "");
+    let result = compile(&CompilerConfig {
+        models_dir: dir.path().to_path_buf(),
+        source_schemas: HashMap::from([
+            ("raw.e".to_string(), vec![column("x", RockyType::Int64)]),
+            ("raw.a".to_string(), vec![column("n", RockyType::Int64)]),
+            ("raw.b".to_string(), vec![column("n", RockyType::String)]),
+        ]),
+        target_dialects: TargetDialects::uniform(target),
+        ..Default::default()
+    })
+    .expect("compile");
+    result.type_check.typed_models["reader"]
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.clone()))
+        .collect()
+}
+
+/// DuckDB reads the first of `N` and `n` by either spelling, so no read of
+/// them takes the type of the one that is spelled alike (#3278). Checked on
+/// DuckDB 2.0.1.
+#[test]
+fn a_read_of_case_twins_takes_no_type_from_the_spelling() {
+    for sql in [
+        "SELECT up.n FROM up",
+        "SELECT n FROM up",
+        "SELECT n AS m FROM up",
+        "SELECT MAX(n) AS m FROM up",
+        "WITH w AS (SELECT n FROM up) SELECT n FROM w",
+        "SELECT * FROM up",
+    ] {
+        for (name, ty) in twin_and_key_types(sql, Some(OperandDialect::DuckDb).into()) {
+            assert_eq!(ty, RockyType::Unknown, "{sql}: {name}");
+        }
+    }
+    // A cast states its type whatever it reads.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT CAST(n AS VARCHAR) AS m FROM up",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("m".to_string(), RockyType::String)]
+    );
+}
+
+/// ClickHouse matches column names as spelled, so `n` is one column there.
+#[test]
+fn a_read_of_case_twins_keeps_its_type_on_clickhouse() {
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT up.n FROM up",
+            OperandTarget::Targets {
+                dialects: Vec::new(),
+                unruled: vec!["clickhouse".to_string()],
+            }
+        ),
+        [("n".to_string(), RockyType::String)]
+    );
+}
+
+/// A `USING` key whose sides differ in type has the type of the side the
+/// warehouse takes it from, which is the right one after a `RIGHT JOIN`. A
+/// `*` over such a join claims neither (#3278).
+#[test]
+fn a_star_over_a_using_key_of_two_types_claims_none() {
+    for sql in [
+        "SELECT * FROM raw.a AS a JOIN raw.b AS b USING (n)",
+        "SELECT * FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)",
+        "SELECT * FROM raw.a AS a NATURAL RIGHT JOIN raw.b AS b",
+        "WITH w AS (SELECT * FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)) SELECT * FROM w",
+    ] {
+        for dialect in [OperandDialect::DuckDb, OperandDialect::Snowflake] {
+            assert_eq!(
+                twin_and_key_types(sql, Some(dialect).into()),
+                [("n".to_string(), RockyType::Unknown)],
+                "{sql}"
+            );
+        }
+    }
+    // A qualified read names one side.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT a.n FROM raw.a AS a RIGHT JOIN raw.b AS b USING (n)",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("n".to_string(), RockyType::Int64)]
+    );
+    // Sides that agree keep the type.
+    assert_eq!(
+        twin_and_key_types(
+            "SELECT * FROM raw.a AS a JOIN raw.a AS b USING (n)",
+            Some(OperandDialect::DuckDb).into()
+        ),
+        [("n".to_string(), RockyType::Int64)]
+    );
 }

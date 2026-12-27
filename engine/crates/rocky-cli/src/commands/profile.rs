@@ -50,6 +50,7 @@ async fn sample_column_values(
 ) -> Result<Vec<String>> {
     let col = rocky_sql::validation::validate_identifier(column)
         .map_err(|e| anyhow::anyhow!("invalid column identifier: {e}"))?;
+    let col = adapter.dialect().bare_column_identifier(col);
     let n = n.min(MAX_SAMPLE_VALUES);
     if n == 0 {
         return Ok(Vec::new());
