@@ -2,7 +2,8 @@
 //!
 //! The figure rides on `MaterializationOutput::stored_bytes` (never
 //! serialized) and `RunOutput::to_run_record` copies it onto the persisted
-//! [`rocky_core::state::ModelExecution::stored_bytes`]. `rocky cost` shows it.
+//! [`rocky_core::state::ModelExecution::stored_bytes`]. `rocky cost` and
+//! `rocky history --model` show it.
 //!
 //! The model loop only notes which outputs to measure. One batch measures
 //! them all after the last model finished, so the adapter's work (on DuckDB,
@@ -33,6 +34,20 @@ use tracing::{debug, warn};
 
 use super::run_content_addressed::ContentAddressedRunSummary;
 use crate::output::MaterializationOutput;
+
+/// One `stored_bytes` table cell: the bytes, marked `(est)` when the
+/// figure is an estimate, or `-` when unknown.
+pub(crate) fn stored_bytes_cell(bytes: Option<u64>, basis: Option<StoredBytesBasis>) -> String {
+    match (bytes, basis) {
+        (Some(b), Some(StoredBytesBasis::DataFiles)) => b.to_string(),
+        (Some(b), Some(StoredBytesBasis::AllocatedBlocks)) => format!("{b} (est)"),
+        (Some(_), None) | (None, _) => "-".to_string(),
+    }
+}
+
+/// The line a table prints below its rows when one of them is an estimate.
+pub(crate) const STORED_BYTES_ESTIMATE_NOTE: &str = "(est) = estimate: storage blocks x block \
+     size; overstates a small table, because a partly filled block counts in full";
 
 /// Whether one write of this strategy leaves a table whose stored bytes
 /// belong to this execution.
