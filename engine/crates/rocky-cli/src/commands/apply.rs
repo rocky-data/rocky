@@ -1173,7 +1173,12 @@ fn run_plan_gate_groups(
     if let Some((touched, empty_touched)) = modelless_gate_inputs(cfg, run_plan, plan) {
         // A table takes the attributes of a same-named model of any
         // transformation pipeline, not of the `models` default (#3237).
-        let mut places = config_model_places(Some(cfg), config_path)?;
+        // Without a `[policy]` block nothing reads them, and a pipeline this
+        // apply does not run must not be able to refuse it.
+        let mut places = match cfg.policy {
+            Some(_) => config_model_places(Some(cfg), config_path)?,
+            None => Vec::new(),
+        };
         if let Some(dir) = &run_plan.models_dir {
             places.push(ModelPlace {
                 dir: root.join(dir),
@@ -1471,9 +1476,13 @@ fn run_plan_verify_after(
             &group.external_dependencies,
         ) {
             Ok(views) => {
+                let selected = glob_selected_names(
+                    &lookup.places,
+                    target_dialects,
+                    &group.external_dependencies,
+                );
                 let unnamed = select(&|name| {
-                    !held.contains(name)
-                        && (lookup.or_by_name || !views.iter().any(|v| v.contains_key(name)))
+                    !held.contains(name) && (lookup.or_by_name || !selected.contains(name))
                 });
                 checks.extend(verify_after_over(
                     policy,
@@ -3586,9 +3595,11 @@ fn evaluate_apply_policy_with_policy_matching_dual(
     };
     let mut attributes_unknown = None;
     let mut directory_views = Vec::new();
+    let mut selected_names = BTreeSet::new();
     if let Some((external, places)) = table_lookup {
         match place_directory_attributes(places, target_dialects, external) {
             Ok(views) => {
+                selected_names = glob_selected_names(places, target_dialects, external);
                 directory_views = views;
                 for view in &directory_views {
                     for (name, attrs) in view {
@@ -3762,7 +3773,8 @@ fn evaluate_apply_policy_with_policy_matching_dual(
         )
     };
     // A table named like a model in more than one directory is judged with
-    // each model's attributes, and a `--dag` apply's also by name alone. The
+    // each model's attributes. It is also judged by name alone when no glob
+    // selects its model, and by a `--dag` apply always. The
     // view is picked per name, so each row records that table's own stricter
     // verdict. A name a graph model holds is never judged by its bare name.
     let mut looser_views = Vec::new();
@@ -3777,7 +3789,7 @@ fn evaluate_apply_policy_with_policy_matching_dual(
                     .iter()
                     .filter_map(|view| view.get(name).cloned().map(Some))
                     .collect();
-                if or_by_name && !held.contains(name) {
+                if !held.contains(name) && (or_by_name || !selected_names.contains(name)) {
                     views.push(None);
                 }
                 (name.clone(), views)
@@ -5432,7 +5444,11 @@ impl GovernedRunContext<'_> {
         let target_dialects = &super::compile::target_dialects(Some(cfg), self.config_path);
         let models_dir = resolve_confined_config_models_dir(self.config_path, Some(cfg))?;
         let models_glob = resolve_config_models_glob(self.config_path, Some(cfg));
-        let places = config_model_places(Some(cfg), self.config_path)?;
+        // As for a model-less apply: no `[policy]`, no places.
+        let places = match cfg.policy {
+            Some(_) => config_model_places(Some(cfg), self.config_path)?,
+            None => Vec::new(),
+        };
         let mut recorded = Vec::new();
         let gate = evaluate_apply_policy_with_store(
             cfg.policy.as_ref(),
@@ -5688,6 +5704,38 @@ pub(crate) fn place_directory_attributes(
         .collect()
 }
 
+/// The names a pipeline's `models` glob selects. A config with no
+/// transformation pipeline selects its whole `models` directory, the first
+/// place; a `--models` folder selects nothing. A table with a name outside
+/// this set is also judged by name alone, so a model's attributes only add to
+/// the gate, as for a replication target.
+fn glob_selected_names(
+    places: &[ModelPlace],
+    target_dialects: &rocky_compiler::operand_check::TargetDialects,
+    external_dependencies: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (index, place) in places.iter().enumerate() {
+        let found = match place.glob.as_deref() {
+            // A glob that does not compile selects nothing: the stricter side.
+            Some(glob) => model_attributes(
+                &place.dir,
+                Some(glob),
+                target_dialects,
+                external_dependencies,
+            )
+            .unwrap_or_default(),
+            None if index == 0 => {
+                model_attributes(&place.dir, None, target_dialects, external_dependencies)
+                    .unwrap_or_default()
+            }
+            None => continue,
+        };
+        names.extend(found.into_keys());
+    }
+    names
+}
+
 /// What each replication target can be judged with, and the targets whose
 /// attributes nothing can establish.
 #[derive(Default)]
@@ -5749,7 +5797,14 @@ fn replication_target_views(
         // A selected target can also be named like a second model of the
         // directory, which its glob does not return. Two models of one name
         // do not compile together, so only their files can show it.
-        let (models, _) = crate::models_loader::load_project_models_partial(&place.dir, None);
+        let (models, errors) = crate::models_loader::load_project_models_partial(&place.dir, None);
+        // A file that does not load drops its whole folder, and a second
+        // model of the name with it. So no selected target is known.
+        if let Some(error) = errors.first() {
+            for name in names.iter().filter(|name| view.contains_key(**name)) {
+                views.unknown.insert((*name).clone(), format!("{error:#}"));
+            }
+        }
         let mut seen = BTreeSet::new();
         for model in &models {
             let name = &model.config.name;
@@ -5830,6 +5885,7 @@ fn keep_strictest_view(
         if kept.effect == PolicyEffect::Deny {
             continue;
         }
+        let kept_at = kept.timestamp;
         let mut rules = BTreeSet::from([kept.rule_id]);
         for (mut row, _) in rows {
             if row.rule_id.is_none() || !rules.insert(row.rule_id) {
@@ -5837,7 +5893,8 @@ fn keep_strictest_view(
             }
             // Older than the kept row: the review queue reads the newest row
             // of a name, and the ledger key holds the timestamp.
-            row.timestamp -= chrono::TimeDelta::microseconds(rules.len() as i64);
+            // Taken from the kept row, so two second rows never share a key.
+            row.timestamp = kept_at - chrono::TimeDelta::microseconds(rules.len() as i64 - 1);
             row.reason.push_str(SECOND_VIEW_REASON);
             looser.push(row);
         }
@@ -13293,6 +13350,11 @@ effect = "allow"
                 &format!("[policy]\nversion = 1\n{rules}"),
             )?;
             assert_eq!(judge_target(&config, "orders")?.0, allowed, "{rules}");
+            // A broken file drops its folder, and the second model with it.
+            // That refuses only where a rule reads attributes.
+            std::fs::write(dir.path().join("models/raw/bad.sql"), "SELECT 1\n")?;
+            std::fs::write(dir.path().join("models/raw/bad.toml"), "not toml [")?;
+            assert_eq!(judge_target(&config, "orders")?.0, allowed, "{rules}");
         }
         Ok(())
     }
@@ -13370,6 +13432,169 @@ effect = "allow"
         .await
         .expect_err("the bronze model's deny covers the snapshot table");
         assert!(format!("{err:#}").contains("policy DENIES"), "{err:#}");
+        Ok(())
+    }
+
+    const HIST_SNAPSHOT: &str = "[pipeline.p]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+         updated_at = \"updated_at\"\n\
+         [pipeline.p.source]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"src\"\n\
+         [pipeline.p.target]\ncatalog = \"c\"\nschema = \"h\"\ntable = \"hist\"\n";
+
+    /// The error of an agent's apply of the snapshot, which has no source
+    /// table, so it fails past the gate too.
+    async fn apply_hist_snapshot(
+        root: &Path,
+        config: &Path,
+        models_dir: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let mut rp = minimal_run_plan();
+        rp.pipeline = Some("p".to_string());
+        rp.models = Vec::new();
+        rp.execution_layers = Vec::new();
+        rp.models_dir = models_dir.map(Into::into);
+        let plan_id = write_plan(root, PlanKind::Run, &rp)?;
+        let outcome = super::run_apply_run_plan(
+            root,
+            config,
+            &plan_id,
+            &root.join("state.redb"),
+            PolicyPrincipal::Agent,
+            &rocky_core::config::PrincipalRef::unnamed(),
+            true,
+            crate::commands::apply::ApplyTests::FromConfig,
+        )
+        .await;
+        Ok(match outcome {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err:#}"),
+        })
+    }
+
+    /// A model no glob selects does not loosen a snapshot's verdict by name.
+    #[tokio::test]
+    async fn an_unselected_model_does_not_loosen_a_modelless_apply() -> anyhow::Result<()> {
+        for (model_dir, review) in [("warehouse/raw", true), ("warehouse/marts", false)] {
+            let dir = tempfile::tempdir()?;
+            let rules = format!(
+                "[policy]\nversion = 1\ndefault_agent_effect = \"require_review\"\n{}",
+                apply_rule("{ layer = \"bronze\" }", "allow", "")
+            );
+            let config = placed_project(
+                dir.path(),
+                &[(model_dir, "hist", "bronze")],
+                &["warehouse/mart*/**"],
+                &format!("{HIST_SNAPSHOT}{rules}"),
+            )?;
+            let err = apply_hist_snapshot(dir.path(), &config, None).await?;
+            assert_eq!(
+                err.contains("requires human review"),
+                review,
+                "{model_dir}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The `--models` folder of a snapshot plan adds its models' attributes.
+    #[tokio::test]
+    async fn a_modelless_apply_reads_the_plans_models_folder() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rules = format!(
+            "[policy]\nversion = 1\ndefault_agent_effect = \"allow\"\n{}",
+            apply_rule("{ layer = \"bronze\" }", "deny", "")
+        );
+        let config = placed_project(
+            dir.path(),
+            &[("other", "hist", "bronze")],
+            &["warehouse/**"],
+            &format!("{HIST_SNAPSHOT}{rules}"),
+        )?;
+        let err = apply_hist_snapshot(dir.path(), &config, Some("other")).await?;
+        assert!(err.contains("policy DENIES"), "{err}");
+        Ok(())
+    }
+
+    /// With no `[policy]`, a pipeline the apply does not run cannot refuse it.
+    #[tokio::test]
+    async fn no_policy_reads_no_other_pipelines_models() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(dir.path().join("outside"))?;
+        let config = placed_project(
+            &root,
+            &[("one", "orders", "silver")],
+            &["one/**", "../outside/**"],
+            HIST_SNAPSHOT,
+        )?;
+        let err = apply_hist_snapshot(&root, &config, None).await?;
+        assert!(!err.contains("outside the project"), "{err}");
+        assert!(judge_target(&config, "orders")?.0);
+        Ok(())
+    }
+
+    /// A `--dag` apply takes a table's attributes from every pipeline, owes the
+    /// checks of both rules, and keeps a ledger row for each.
+    #[tokio::test]
+    async fn a_dag_apply_table_reads_every_transformation_pipeline() -> anyhow::Result<()> {
+        for tagged in ["silver", "gold"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let config = two_pipeline_dag_project(root)?;
+            // No glob selects the `countries` model, so the table is judged
+            // by its attributes and by name alone.
+            let narrowed = std::fs::read_to_string(&config)?
+                .replace("\"silver/**\"", "\"silver/orders*\"")
+                .replace("\"gold/**\"", "\"gold/totals*\"");
+            std::fs::write(&config, narrowed)?;
+            std::fs::create_dir_all(root.join("seeds"))?;
+            std::fs::write(root.join("seeds/countries.csv"), "code\nPT\n")?;
+            std::fs::write(
+                root.join("seeds/countries.toml"),
+                "name = \"countries\"\n\n[target]\ncatalog = \"proj\"\n\
+                 schema = \"seeds\"\ntable = \"countries\"\n",
+            )?;
+            std::fs::write(root.join(tagged).join("countries.sql"), "SELECT 1 AS v\n")?;
+            std::fs::write(
+                root.join(tagged).join("countries.toml"),
+                format!(
+                    "depends_on = []\n\n[strategy]\ntype = \"full_refresh\"\n\n\
+                     [target]\ncatalog = \"proj\"\nschema = \"marts\"\n\
+                     table = \"countries_{tagged}\"\n\n[tags]\nlayer = \"bronze\"\n"
+                ),
+            )?;
+            human_rule(&config, "models = [\"countries\"]", "allow", "")?;
+            human_rule_more(
+                &config,
+                "layer = \"bronze\", models = [\"countries\"]",
+                "allow",
+            )?;
+            let plan_id = write_dag_plan(root, &config, PolicyPrincipal::Human)?;
+            apply_dag_plan_as_human(root, &config, &plan_id).await?;
+
+            let rows =
+                StateStore::open(&root.join(".rocky-state.redb"))?.list_policy_decisions()?;
+            let rules: BTreeSet<_> = rows
+                .iter()
+                .filter(|row| row.model == "countries")
+                .map(|row| row.rule_id)
+                .collect();
+            assert_eq!(
+                rules,
+                BTreeSet::from([Some(0), Some(1)]),
+                "{tagged}: {rows:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Append a second human `apply` rule.
+    fn human_rule_more(config: &Path, scope: &str, effect: &str) -> anyhow::Result<()> {
+        let mut toml = std::fs::read_to_string(config)?;
+        toml.push_str(&format!(
+            "\n[[policy.rules]]\nprincipal = \"human\"\ncapability = \"apply\"\n\
+             scope = {{ {scope} }}\neffect = \"{effect}\"\n"
+        ));
+        std::fs::write(config, toml)?;
         Ok(())
     }
 

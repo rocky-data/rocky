@@ -1152,6 +1152,180 @@ mod loaded_files_tests {
         }
     }
 
+    /// A snapshot `hist` beside transformation pipelines with `globs`, and a
+    /// model `hist` of `layer` in `model_dir`, under `rules`.
+    fn snapshot_beside(
+        root: &Path,
+        globs: &[&str],
+        model_dir: &str,
+        layer: &str,
+        default: &str,
+        rules: &str,
+    ) -> PathBuf {
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(&format!("{model_dir}/hist.sql"), "SELECT 1 AS id\n");
+        write(
+            &format!("{model_dir}/hist.toml"),
+            &format!(
+                "[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"hist_model\"\n\
+                 [tags]\nlayer = \"{layer}\"\n"
+            ),
+        );
+        let pipelines: String = globs
+            .iter()
+            .enumerate()
+            .map(|(index, glob)| {
+                format!(
+                    "[pipeline.t{index}]\ntype = \"transformation\"\nmodels = \"{glob}\"\n\
+                     [pipeline.t{index}.target]\nadapter = \"default\"\n"
+                )
+            })
+            .collect();
+        write(
+            "rocky.toml",
+            &format!(
+                "[adapter]\ntype = \"duckdb\"\n{pipelines}\
+                 [pipeline.snap]\ntype = \"snapshot\"\nunique_key = [\"id\"]\n\
+                 updated_at = \"updated_at\"\n\
+                 [pipeline.snap.source]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"src\"\n\
+                 [pipeline.snap.target]\ncatalog = \"c\"\nschema = \"h\"\ntable = \"hist\"\n\
+                 [policy]\nversion = 1\ndefault_agent_effect = \"{default}\"\n{rules}"
+            ),
+        );
+        root.join("rocky.toml")
+    }
+
+    async fn gate_the_snapshot(config: &Path, models_dir: Option<&Path>) -> anyhow::Result<()> {
+        let cfg = rocky_core::config::load_rocky_config(config).unwrap();
+        let run_vars = rocky_core::run_vars::RunVars::new();
+        let selection = super::RunSelection {
+            pipeline: Some("snap"),
+            model: None,
+            selected: None,
+            models_dir,
+            run_all: false,
+            run_vars: &run_vars,
+        };
+        super::gate_pre_run(
+            Some(&agent()),
+            &cfg,
+            config,
+            &config.with_file_name("state.redb"),
+            "run-test",
+            &selection,
+            false,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_modelless_run_reads_the_models_folder_it_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = snapshot_beside(
+            dir.path(),
+            &["warehouse/**"],
+            "other",
+            "bronze",
+            "allow",
+            &deny("layer = \"bronze\""),
+        );
+        std::fs::create_dir_all(dir.path().join("warehouse")).unwrap();
+        let other = dir.path().join("other");
+        let err = gate_the_snapshot(&config, Some(&other))
+            .await
+            .expect_err("the folder's model is bronze");
+        assert!(format!("{err:#}").contains("DENIES"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_unselected_model_does_not_loosen_a_modelless_run() {
+        let allow = "\n[[policy.rules]]\nprincipal = \"agent\"\ncapability = \"run\"\n\
+                     scope = { layer = \"bronze\" }\neffect = \"allow\"\n";
+        for (model_dir, allowed) in [("warehouse/raw", false), ("warehouse/marts", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = snapshot_beside(
+                dir.path(),
+                &["warehouse/mart*/**"],
+                model_dir,
+                "bronze",
+                "require_review",
+                allow,
+            );
+            std::fs::create_dir_all(dir.path().join("warehouse/marts")).unwrap();
+            let result = gate_the_snapshot(&config, None).await;
+            assert_eq!(result.is_ok(), allowed, "{model_dir}: {result:?}");
+        }
+    }
+
+    /// A `--dag` table takes the attributes of a model of the second
+    /// transformation pipeline, whichever one that is.
+    #[tokio::test]
+    async fn a_dag_table_reads_every_transformation_pipeline() {
+        for tagged in ["one", "two"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = snapshot_beside(
+                dir.path(),
+                &["one/**", "two/**"],
+                tagged,
+                "bronze",
+                "allow",
+                &deny("layer = \"bronze\", models = [\"hist\"]"),
+            );
+            // Each folder needs a model, and `hist` is in one of them only.
+            for folder in ["one", "two"] {
+                let folder = dir.path().join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                let name = format!("m_{}", folder.file_name().unwrap().to_string_lossy());
+                std::fs::write(folder.join(format!("{name}.sql")), "SELECT 1 AS id\n").unwrap();
+                std::fs::write(
+                    folder.join(format!("{name}.toml")),
+                    format!("[target]\ncatalog = \"c\"\nschema = \"s\"\ntable = \"{name}\"\n"),
+                )
+                .unwrap();
+            }
+            let err = gate_the_dag(&config).await.expect_err("must refuse");
+            assert!(format!("{err:#}").contains("DENIES"), "{tagged}: {err:#}");
+        }
+    }
+
+    /// Before its first node, a `--dag` run with a replication pipeline reads
+    /// the folder of every transformation pipeline.
+    #[tokio::test]
+    async fn a_broken_folder_of_any_pipeline_refuses_a_replicating_dag() {
+        for broken in ["models", "extra"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = collision_project(
+                dir.path(),
+                true,
+                true,
+                &deny("layer = \"gold\", models = [\"nobody\"]"),
+            );
+            std::fs::create_dir_all(dir.path().join("extra")).unwrap();
+            std::fs::write(dir.path().join("extra/keep.sql"), "SELECT 1 AS id\n").unwrap();
+            std::fs::write(
+                dir.path().join("extra/keep.toml"),
+                "[target]\ncatalog = \"proj\"\nschema = \"marts\"\ntable = \"keep\"\n",
+            )
+            .unwrap();
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(
+                "\n[pipeline.z]\ntype = \"transformation\"\nmodels = \"extra/keep*\"\n\
+                 [pipeline.z.target]\nadapter = \"default\"\n",
+            );
+            std::fs::write(&config, text).unwrap();
+            gate_the_dag(&config).await.expect("nothing is broken yet");
+            // `orders.sql` alone is what `silver` runs.
+            std::fs::write(dir.path().join(broken).join("bad.sql"), "SELECT 1\n").unwrap();
+            std::fs::write(dir.path().join(broken).join("bad.toml"), "not toml [").unwrap();
+            let outcome = gate_the_dag(&config).await;
+            assert!(outcome.is_err(), "{broken}");
+        }
+    }
+
     /// A `max_downstreams` ceiling counts a reader the pipeline's glob does
     /// not select, and an unreadable file there makes the count unknown.
     #[tokio::test]
@@ -1386,11 +1560,14 @@ mod loaded_files_tests {
                 }
                 let result = gate_the_dag(&config).await;
                 let case = format!("silver={silver} replicate={replicate} {rule} {frozen:?}");
+                // With `silver`, no glob selects the `customers` model, so the
+                // table is judged by name alone too, which has no `pii`.
+                let refused = *refused || (silver && rule.contains("exclude_classifications"));
                 match result {
                     Ok(()) => assert!(!refused, "must refuse: {case}"),
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        assert!(*refused && msg.contains("'customers'"), "{case}: {msg}");
+                        assert!(refused && msg.contains("'customers'"), "{case}: {msg}");
                         assert!(!msg.contains("could not be established"), "{case}: {msg}");
                     }
                 }
