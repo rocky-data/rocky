@@ -1269,7 +1269,8 @@ mod loaded_files_tests {
             let dir = tempfile::tempdir().unwrap();
             let config = snapshot_beside(
                 dir.path(),
-                &["one/**", "two/**"],
+                // No graph model holds `hist`: the globs select `m_*` only.
+                &["one/m*", "two/m*"],
                 tagged,
                 "bronze",
                 "allow",
