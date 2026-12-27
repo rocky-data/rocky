@@ -19475,7 +19475,24 @@ async fn execute_one_plain_model(
         timestamp_column, ..
     } = &declared_ir.materialization
     {
-        match super::run_incremental::query_max(warehouse, &target_ref, timestamp_column).await {
+        let max_column = super::run_incremental::watermark_identifier(
+            warehouse,
+            &rocky_ir::TableRef {
+                catalog: model_ir.target.catalog.clone(),
+                schema: model_ir.target.schema.clone(),
+                table: model_ir.target.table.clone(),
+            },
+            timestamp_column,
+        )
+        .await;
+        match super::run_incremental::query_max(
+            warehouse,
+            &target_ref,
+            timestamp_column,
+            &max_column,
+        )
+        .await
+        {
             Ok(after) => {
                 watermark = after.as_deref().and_then(parse_timestamp_cell);
                 let after = after.as_deref().unwrap_or("NULL (empty target)");
@@ -19484,6 +19501,7 @@ async fn execute_one_plain_model(
                         model_name,
                         &model_ir,
                         warehouse.dialect(),
+                        &run.watermark,
                         run.prior_watermark.as_deref(),
                         after,
                     ),
@@ -19614,6 +19632,7 @@ fn incremental_load_note(
     model_name: &str,
     model_ir: &rocky_ir::ModelIr,
     dialect: &dyn rocky_core::traits::SqlDialect,
+    spelling: &rocky_core::incremental_filter::WatermarkSpelling,
     prior_watermark: Option<&str>,
     after: &str,
 ) -> String {
@@ -19624,7 +19643,7 @@ fn incremental_load_note(
         } => timestamp_column.as_str(),
         _ => "",
     };
-    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect) {
+    match rocky_core::incremental_filter::predicate_summary(model_ir, dialect, spelling) {
         Ok(p) => format!(
             "Incremental load of model '{model_name}': rows with {} > {} over the target, \
              where MAX({timestamp_column}) was {before} before this run; \
@@ -22318,7 +22337,12 @@ async fn process_table(
                 // only by its stored spelling (#3201). A copy for the SQL: the
                 // recorded recipe must not change with the target's columns.
                 if super::run_incremental::needs_stored_spelling(&model_ir, dialect) {
-                    let stored: Vec<String> = target_cols.iter().map(|c| c.name.clone()).collect();
+                    // With the columns the drift step added (#3276).
+                    let stored: Vec<String> = target_cols
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .chain(drift_added_columns.iter().cloned())
+                        .collect();
                     let sql_ir = super::run_incremental::spell_replication_merge(
                         &model_ir,
                         &stored,
@@ -24003,15 +24027,18 @@ mod tests {
             None,
         );
         let dialect = rocky_duckdb::dialect::DuckDbSqlDialect::plain();
+        let spelling = rocky_core::incremental_filter::WatermarkSpelling::default();
         let note = super::incremental_load_note(
             "fct",
             &model_ir,
             &dialect,
+            &spelling,
             Some("2026-01-05 00:00:00"),
             "2026-01-06 00:00:00",
         );
         let summary =
-            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect).unwrap();
+            rocky_core::incremental_filter::predicate_summary(&model_ir, &dialect, &spelling)
+                .unwrap();
         assert!(
             note.contains(&format!("rows with o.\"loaded_at\" > {}", summary.bound)),
             "{note}"
@@ -33615,6 +33642,7 @@ timestamp_column = "ts"
     struct MixedCaseWarehouse {
         dialect: rocky_postgres::dialect::PostgresDialect,
         statements: std::sync::Mutex<Vec<String>>,
+        queries: std::sync::Mutex<Vec<String>>,
         outputs: &'static [&'static str],
         stored: &'static [&'static str],
     }
@@ -33625,6 +33653,7 @@ timestamp_column = "ts"
             Self {
                 dialect: rocky_postgres::dialect::PostgresDialect::new(),
                 statements: std::sync::Mutex::default(),
+                queries: std::sync::Mutex::default(),
                 outputs,
                 stored,
             }
@@ -33665,8 +33694,9 @@ timestamp_column = "ts"
 
         async fn execute_query(
             &self,
-            _sql: &str,
+            sql: &str,
         ) -> rocky_core::traits::AdapterResult<rocky_core::traits::QueryResult> {
+            self.queries.lock().unwrap().push(sql.to_string());
             Ok(rocky_core::traits::QueryResult {
                 columns: self.outputs.iter().map(ToString::to_string).collect(),
                 rows: vec![],
@@ -33822,6 +33852,73 @@ timestamp_column = "ts"
         assert!(merge.contains("t.\"Id\" = s.\"Id\""), "{merge}");
         assert!(merge.contains("\"Name\" = s.\"Name\""), "{merge}");
         assert_eq!(first_recipe, second_recipe);
+    }
+
+    /// #3276: the MERGE after drift names the added column as it was added.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn a_merge_replication_table_names_a_drift_added_column() {
+        let warehouse = MixedCaseWarehouse::new(&["Id", "NewCol", "ts"], &["Id", "ts"]);
+        replicate_by_merge(&warehouse).await.unwrap();
+        let merge = warehouse.the_merge();
+        assert!(merge.contains("\"NewCol\" = s.\"NewCol\""), "{merge}");
+    }
+
+    /// #3276: `MAX(...)` names the stored column after the load too.
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn the_watermark_read_after_the_load_names_the_stored_column() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            "name = \"inc\"\n\n[strategy]\ntype = \"incremental\"\n\
+             timestamp_column = \"Ts\"\n\n\
+             [target]\ncatalog = \"\"\nschema = \"tgt\"\ntable = \"inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("inc.sql"), "SELECT * FROM src.events").unwrap();
+        let model = rocky_core::models::load_model_pair(
+            &dir.path().join("inc.sql"),
+            &dir.path().join("inc.toml"),
+            None,
+        )
+        .unwrap();
+        let typed_models = indexmap::IndexMap::new();
+        let model_timings = std::collections::HashMap::new();
+        let surrogate_keys = std::collections::HashMap::new();
+        let warehouse = MixedCaseWarehouse::new(&["id", "Ts"], &["id", "Ts"]);
+        let output = super::execute_one_plain_model(
+            &model,
+            &warehouse,
+            &warehouse.dialect,
+            "inc",
+            std::time::Instant::now(),
+            super::ExecutionContext {
+                record_upstream_reads: false,
+                product_volumes: None,
+                reviewed_first_run_fills: None,
+                typed_models: &typed_models,
+                model_timings: &model_timings,
+                surrogate_keys: &surrogate_keys,
+                full_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+        // The run note names the columns the SQL compared.
+        assert!(
+            output
+                .notes
+                .iter()
+                .any(|n| n.contains("rows with \"Ts\" > MAX(\"Ts\")")),
+            "{:?}",
+            output.notes
+        );
+        let queries = warehouse.queries.lock().unwrap();
+        let reads: Vec<&String> = queries.iter().filter(|q| q.contains("MAX(")).collect();
+        // One read before the load and one after it.
+        assert_eq!(reads.len(), 2, "{queries:?}");
+        assert!(reads.iter().all(|q| q.contains("MAX(\"Ts\")")), "{reads:?}");
     }
 
     /// #3201: replication refuses two source columns for one stored column.

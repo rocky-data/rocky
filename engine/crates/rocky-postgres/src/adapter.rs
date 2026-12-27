@@ -131,6 +131,13 @@ impl WarehouseAdapter for PostgresWarehouseAdapter {
             .is_some_and(PgError::is_missing_object)
     }
 
+    fn is_missing_column_error(&self, error: &AdapterError) -> bool {
+        error
+            .inner()
+            .downcast_ref::<PgError>()
+            .is_some_and(PgError::is_missing_column)
+    }
+
     /// PostgreSQL treats a quoted identifier's case as identity (`"Orders"`
     /// and `"orders"` are two tables) — a property of the server, not of a
     /// session setting. Redshift's answer depends on the session's

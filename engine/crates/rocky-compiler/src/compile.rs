@@ -1501,6 +1501,16 @@ fn unknown_type_reason(
     };
     let source = &*edge.source.model;
     let source_column = &*edge.source.column;
+    let names = crate::with_names::ColumnNames::of(target.parse_dialect().with_names);
+    if matches!(
+        relations.case_twins(model, source, source_column, names),
+        Some((RockyType::Unknown, _))
+    ) {
+        return format!(
+            "`{source}` has several columns named `{source_column}` that differ only in case, \
+             with different types, and Rocky does not know which one the warehouse reads"
+        );
+    }
     // What the read reaches when the SQL runs, as the type checker typed
     // it (#2695): not the model the read's spelling names.
     let input_type = relations

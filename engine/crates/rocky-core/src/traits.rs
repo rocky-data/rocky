@@ -471,6 +471,13 @@ pub trait WarehouseAdapter: Send + Sync {
         false
     }
 
+    /// Whether a failed query proves that a column it names does not exist.
+    /// Every other failure (a timeout, a lock, a syntax or permission error)
+    /// must return false: it says nothing about the column.
+    fn is_missing_column_error(&self, _error: &AdapterError) -> bool {
+        false
+    }
+
     /// Does the warehouse treat a QUOTED identifier's case as part of object
     /// identity, as observed right now?
     ///
@@ -1918,6 +1925,19 @@ pub trait SqlDialect: Send + Sync {
         format!(
             "INSERT INTO {target} ({list})\nSELECT {list} FROM (\n{select_sql}\n) AS _rocky_incoming"
         )
+    }
+
+    /// A column name exactly as a catalog or a result set reported it, ready
+    /// for a statement that must reach (or create) that very column:
+    /// `ADD COLUMN`, and the column list of a named INSERT. `name` is a
+    /// validated identifier.
+    ///
+    /// Default: [`Self::bare_column_identifier`], which keeps a name on a
+    /// warehouse that matches columns without regard to case. PostgreSQL and
+    /// Redshift override: they fold a bare name to lower case, so they quote
+    /// it as written (#3276).
+    fn stored_column_identifier(&self, name: &str) -> String {
+        self.bare_column_identifier(name)
     }
 
     /// How a metadata column is named: [`Self::select_clause`] writes this as
