@@ -4080,11 +4080,23 @@ pub(crate) fn evaluate_apply_policy_with_store(
     // Finding 1: takes the SAME `[policy]` snapshot `run` already holds (its L1212
     // `rocky_cfg`), not a reload — the in-run replication gate must evaluate the
     // config `run` executed against, not one a mid-run `rocky.toml` swap points at.
+    //
+    // A `models` glob is compiled below, with every other pipeline's, so that
+    // one that does not compile refuses only where an attribute could decide.
+    let reads_globs = matches!(
+        subjects,
+        GateSubjects::ReplicationTargets { places, .. }
+            if places.iter().any(|place| place.glob.is_some())
+    );
     let (policy, mut attrs_map) = match resolve_policy_and_attrs(
         policy,
         touched,
         empty_touched,
-        subjects.attribute_dir(models_dir),
+        if reads_globs {
+            None
+        } else {
+            subjects.attribute_dir(models_dir)
+        },
         models_glob,
         target_dialects,
         subjects.external_dependencies(),
@@ -4108,23 +4120,14 @@ pub(crate) fn evaluate_apply_policy_with_store(
             .rules
             .iter()
             .any(|rule| rule.scope.max_downstreams.is_some());
-        let views = match replication_target_views(
+        let views = replication_target_views(
             places,
             &attrs_map,
             &names,
             max_downstreams,
             target_dialects,
             external,
-        ) {
-            Ok(views) => views,
-            Err(reason) => {
-                return PolicyGate::Deny {
-                    model: names.first().map(|n| (*n).clone()).unwrap_or_default(),
-                    rule_id: None,
-                    reason: format!("fail-closed: {reason}"),
-                };
-            }
-        };
+        );
         // Fail closed only where an attribute could decide.
         for (name, reason) in &views.unknown {
             let Some(capability) = touched.get(name) else {
@@ -5752,8 +5755,14 @@ struct TargetViews {
 /// Per place, a target takes the attributes of the same-named model the glob
 /// selects, else of the one elsewhere in the place's directory. A target no
 /// glob selects is also judged by its bare name, so a model's attributes only
-/// add to the gate. `primary` is the already loaded view of the first place.
-/// `Err` when a glob does not compile.
+/// add to the gate. `primary` is the already loaded view of a place with no
+/// glob.
+///
+/// A glob that does not compile makes every target unknown, whichever pipeline
+/// has it: any of them can be named like a model there. That is no proof of a
+/// broken project, since a model that depends on a seed compiles only under
+/// `--dag`. An unknown target is also judged by its bare name, whose downstream
+/// count is unknown, so a `max_downstreams` ceiling still degrades an `allow`.
 fn replication_target_views(
     places: &[ModelPlace],
     primary: &BTreeMap<String, ModelAttributes>,
@@ -5761,23 +5770,27 @@ fn replication_target_views(
     max_downstreams: bool,
     target_dialects: &rocky_compiler::operand_check::TargetDialects,
     external_dependencies: &BTreeSet<String>,
-) -> std::result::Result<TargetViews, String> {
+) -> TargetViews {
+    let mut views = TargetViews::default();
     let mut selected = Vec::with_capacity(places.len());
-    for (index, place) in places.iter().enumerate() {
-        // With no glob, the first view is the whole directory already.
-        let mut view = if index == 0 {
-            primary.clone()
-        } else {
-            model_attributes(
-                &place.dir,
-                place.glob.as_deref(),
-                target_dialects,
-                external_dependencies,
-            )?
+    for place in places {
+        let Some(glob) = place.glob.as_deref() else {
+            selected.push(primary.clone());
+            continue;
         };
-        if let Some(glob) = place.glob.as_deref()
-            && max_downstreams
-        {
+        let mut view = model_attributes(
+            &place.dir,
+            Some(glob),
+            target_dialects,
+            external_dependencies,
+        )
+        .unwrap_or_else(|reason| {
+            for name in names {
+                views.unknown.insert((*name).clone(), reason.clone());
+            }
+            BTreeMap::new()
+        });
+        if max_downstreams {
             widen_downstream_counts(
                 &mut view,
                 &place.dir,
@@ -5789,7 +5802,6 @@ fn replication_target_views(
         selected.push(view);
     }
 
-    let mut views = TargetViews::default();
     for (place, view) in places.iter().zip(&selected) {
         if place.glob.is_none() {
             continue;
@@ -5839,12 +5851,12 @@ fn replication_target_views(
                 }
             }
         }
-        if !in_a_glob {
+        if !in_a_glob || views.unknown.contains_key(*name) {
             candidates.push(None);
         }
         views.candidates.insert((*name).clone(), candidates);
     }
-    Ok(views)
+    views
 }
 
 /// Added to the reason of a row recorded for a view that did not decide.
@@ -13391,6 +13403,165 @@ effect = "allow"
                 )?;
             }
             assert_eq!(judge_target(&config, "orders")?.0, !reader);
+        }
+        Ok(())
+    }
+
+    /// Pipelines `one` (model `orders`) and `two` (model `report`), in the
+    /// order of `globs`, where `report` depends on `dependency`.
+    fn dependent_project(
+        root: &Path,
+        dependency: &str,
+        globs: &[&str],
+        rules: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let models: &[_] = &[("one", "orders", "silver"), ("two", "report", "silver")];
+        let config = placed_project(
+            root,
+            models,
+            globs,
+            &format!("[policy]\nversion = 1\n{rules}"),
+        )?;
+        let report = root.join("two/report.toml");
+        let text = std::fs::read_to_string(&report)?;
+        std::fs::write(&report, format!("depends_on = [\"{dependency}\"]\n{text}"))?;
+        Ok(config)
+    }
+
+    /// A model that depends on a seed compiles only under `--dag`, and one that
+    /// depends on another pipeline's model not with its own glob. A replication
+    /// beside it is refused only when a rule reads model attributes, in either
+    /// order of the pipelines, on an apply and on a direct run.
+    #[test]
+    fn a_glob_with_an_outside_dependency_refuses_a_replication_only_on_attributes()
+    -> anyhow::Result<()> {
+        let names = BTreeSet::from(["raw_table".to_string()]);
+        let rule = |principal: &str, capability: &str, scope: &str, effect: &str| {
+            format!(
+                "[[policy.rules]]\nprincipal = \"{principal}\"\ncapability = \"{capability}\"\n\
+                 scope = {scope}\neffect = \"{effect}\"\n"
+            )
+        };
+        for dependency in ["countries", "orders"] {
+            for globs in [["one/**", "two/**"], ["two/**", "one/**"]] {
+                for (principal, capability) in
+                    [("agent", "apply"), ("human", "apply"), ("agent", "run")]
+                {
+                    for by_layer in [false, true] {
+                        let case = format!(
+                            "{dependency} {globs:?} {principal} {capability}, by layer {by_layer}"
+                        );
+                        let mut rules = rule(principal, capability, "{ any = true }", "allow");
+                        if by_layer {
+                            rules += &rule(principal, capability, "{ layer = \"gold\" }", "deny");
+                        }
+                        let dir = tempfile::tempdir()?;
+                        let config = dependent_project(dir.path(), dependency, &globs, &rules)?;
+                        let cfg = rocky_core::config::load_rocky_config(&config)?;
+                        let ledger = StateStore::open(&dir.path().join("state.redb"))?;
+                        let verdict = if capability == "run" {
+                            let gate = crate::commands::run_policy_gate::DirectRunGate::new(
+                                PolicyPrincipal::Agent,
+                                rocky_core::config::PrincipalRef::unnamed(),
+                            );
+                            crate::commands::run_policy_gate::enforce_replication_targets(
+                                Some(&gate),
+                                &cfg,
+                                &config,
+                                &ledger,
+                                "run_x",
+                                &names,
+                                &BTreeSet::new(),
+                                &[],
+                                false,
+                                &mut Vec::new(),
+                            )
+                        } else {
+                            let mut ctx = agent_run_context(dir.path(), &config, "plan_x");
+                            if principal == "human" {
+                                ctx.principal = PolicyPrincipal::Human;
+                            }
+                            ctx.gate_replication_targets(
+                                &names,
+                                &ledger,
+                                &cfg,
+                                &[],
+                                &mut Vec::new(),
+                            )
+                        };
+                        match verdict {
+                            Ok(()) => assert!(!by_layer, "{case}"),
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                assert!(
+                                    by_layer && msg.contains("scoped by model attributes"),
+                                    "{case}: {msg}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A glob that does not compile refuses on such a rule also when its whole
+    /// folder compiles, as when its model reads one the glob does not select.
+    #[test]
+    fn an_unreadable_glob_in_a_readable_folder_refuses_only_on_attributes() -> anyhow::Result<()> {
+        let models: &[_] = &[
+            ("models/marts", "report", "silver"),
+            ("models/raw", "orders", "silver"),
+        ];
+        let allow = apply_rule("{ any = true }", "allow", "");
+        let by_layer = allow.clone() + &apply_rule("{ layer = \"gold\" }", "deny", "");
+        for (rules, allowed) in [(allow, true), (by_layer, false)] {
+            let dir = tempfile::tempdir()?;
+            let config = placed_project(
+                dir.path(),
+                models,
+                &["models/mart*/**"],
+                &format!("[policy]\nversion = 1\n{rules}"),
+            )?;
+            assert!(
+                judge_target(&config, "raw_table")?.0,
+                "it compiles: {rules}"
+            );
+            let report = dir.path().join("models/marts/report.toml");
+            let text = std::fs::read_to_string(&report)?;
+            std::fs::write(&report, format!("depends_on = [\"orders\"]\n{text}"))?;
+            assert_eq!(judge_target(&config, "raw_table")?.0, allowed, "{rules}");
+        }
+        Ok(())
+    }
+
+    /// A glob that does not compile can hold a second model of the target's
+    /// name, so a `max_downstreams` ceiling cannot trust the other one's count.
+    #[test]
+    fn replication_gate_ceiling_does_not_trust_a_count_beside_an_unreadable_glob()
+    -> anyhow::Result<()> {
+        let rules = "default_agent_effect = \"require_review\"\n".to_string()
+            + &apply_rule(
+                "{ models = [\"orders\"], max_downstreams = 0 }",
+                "allow",
+                "",
+            );
+        for globs in [["one/**", "two/**"], ["two/**", "one/**"]] {
+            for readable in [true, false] {
+                let dir = tempfile::tempdir()?;
+                let config = dependent_project(dir.path(), "countries", &globs, &rules)?;
+                if readable {
+                    let report = dir.path().join("two/report.toml");
+                    let text = std::fs::read_to_string(&report)?;
+                    std::fs::write(&report, text.replace("\"countries\"", ""))?;
+                }
+                assert_eq!(
+                    judge_target(&config, "orders")?.0,
+                    readable,
+                    "{globs:?}, readable {readable}"
+                );
+            }
         }
         Ok(())
     }
