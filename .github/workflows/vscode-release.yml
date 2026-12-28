@@ -2,13 +2,14 @@ name: vscode-release
 
 # Builds, packages, and publishes the Rocky VS Code extension when a vscode-v*
 # tag is pushed. Creates the GitHub Release as a draft (if it doesn't already
-# exist), attaches the .vsix artifact, publishes to the VS Code Marketplace,
-# and only then publishes the GitHub Release. A failed package or Marketplace
+# exist), publishes to the VS Code Marketplace, and only then attaches the
+# .vsix and publishes the GitHub Release. A failed package or Marketplace
 # publish therefore leaves a draft, which the public release list omits, not
 # an empty or partial public release. In rocky-data/rocky a missing VSCE_PAT
 # fails the run; a fork without the secret gets a soft no-op instead.
-# The build runs in a job without the Marketplace token. The `publish` job
-# reads it from the `release` environment, like the sdk and dagster releases.
+# Jobs that run npm packages get a read-only GitHub token. `build` never sees
+# the Marketplace token; `publish` reads it from the `release` environment.
+# Only `ensure-release` and `release`, which install nothing, can write.
 # scripts/release.sh remains as a local fallback.
 
 on:
@@ -16,7 +17,7 @@ on:
     tags: ["vscode-v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -32,6 +33,8 @@ jobs:
   ensure-release:
     name: Ensure GitHub Release exists
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,8 +69,8 @@ jobs:
     needs: ensure-release
     runs-on: ubuntu-latest
     outputs:
-      vsix: ${{ steps.attach.outputs.vsix }}
-      sha256: ${{ steps.attach.outputs.sha256 }}
+      vsix: ${{ steps.checksum.outputs.vsix }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,20 +88,9 @@ jobs:
       - name: Package VSIX
         run: npx @vscode/vsce package
 
-      # Upload with `gh` rather than a release action: the pinned
-      # softprops/action-gh-release finalizes an existing draft after it
-      # uploads (it clears `draft` unless `draft: true` is passed), which would
-      # make the release public before the `publish` job below has run.
-      # `gh release upload` touches assets only. Same mechanism the engine, sdk
-      # and dagster workflows use. Paths are relative to the workflow-level
-      # `working-directory: editors/vscode`, where `vsce package` wrote the file.
-      - name: Attach VSIX to GitHub Release
-        id: attach
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Record the VSIX name and checksum
+        id: checksum
         run: |
-          # Guard the glob so a package step that produced nothing doesn't
-          # send the literal string `./*.vsix` to the upload command.
           shopt -s nullglob
           artifacts=( ./*.vsix )
           shopt -u nullglob
@@ -112,9 +104,13 @@ jobs:
             echo "vsix=$vsix"
             echo "sha256=$(sha256sum "$vsix" | cut -d' ' -f1)"
           } >> "$GITHUB_OUTPUT"
-          gh release upload "${GITHUB_REF_NAME}" "${artifacts[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vsix
+          path: editors/vscode/*.vsix
+          if-no-files-found: error
+          overwrite: true # a re-run of this job replaces its earlier file
 
   publish:
     name: Publish to the Marketplace
@@ -136,26 +132,29 @@ jobs:
       # package install scripts.
       - run: npm ci --ignore-scripts
 
-      # The checksum comes from the `build` job, not from the release, so an
-      # asset replaced on the draft in between stops the run.
-      - name: Download the built VSIX
+      # Kept out of the checkout, so nothing in the artifact can replace the
+      # `vsce` that the next step runs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsix
+          path: ${{ runner.temp }}/vsix
+
+      - name: Check the VSIX against the build
+        working-directory: ${{ runner.temp }}/vsix
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VSIX: ${{ needs.build.outputs.vsix }}
           SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
-          if [ -z "$VSIX" ] || [ -z "$SHA256" ]; then
-            echo "::error::The build job reported no VSIX name or checksum"
+          if [[ ! "$VSIX" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.vsix$ || ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The build job reported no usable VSIX name or checksum"
             exit 1
           fi
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$VSIX"
           echo "$SHA256  $VSIX" | sha256sum --check --strict
 
       - name: Publish to VS Code Marketplace
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VSIX: ${{ needs.build.outputs.vsix }}
         # `if: env.VSCE_PAT != ''` doesn't work — the `env` context isn't
         # available in step-level `if:` evaluation. Guard inline instead. A
         # fork without the secret gets a soft no-op; in rocky-data/rocky an
@@ -171,7 +170,7 @@ jobs:
         # each attempt (SIGTERM at 300s, SIGKILL 30s later if `npx` doesn't
         # forward it), so no single attempt can hang past that bound.
         # `--packagePath` publishes the exact VSIX that the `build` job
-        # attached to the release, instead of bare `publish`, which
+        # packaged, instead of bare `publish`, which
         # re-packages and re-runs `vscode:prepublish`. `--skip-duplicate`
         # makes every attempt safe even if a previous one partially landed,
         # including a retry after a manual publish (as happened for 1.41.0):
@@ -187,21 +186,14 @@ jobs:
             exit 0
           fi
 
-          shopt -s nullglob
-          artifacts=( ./*.vsix )
-          shopt -u nullglob
-          if (( ${#artifacts[@]} == 0 )); then
-            echo "::error::No .vsix found for Marketplace publish"
-            exit 1
-          fi
-          vsix="${artifacts[0]}"
+          vsix="$RUNNER_TEMP/vsix/$VSIX"
 
           # Guard against publishing the wrong version now that a retry can
           # succeed via `--skip-duplicate`: if the tag and the packaged VSIX
           # ever disagree (only possible through operator error, since
           # `just release-vscode` bumps and tags together), vsce would treat
           # the newer tag's older/mismatched VSIX as "already published",
-          # exit 0, and the unconditional "Publish the GitHub Release" step
+          # exit 0, and the `release` job
           # below would then make this tag's release public while the
           # Marketplace still serves a different version — the exact
           # dishonest state this workflow exists to prevent. Bare `publish`
@@ -253,14 +245,43 @@ jobs:
             exit 1
           fi
 
-      # Last on purpose: a failure in any step above leaves the release a
-      # draft. `--latest=false` again here, because GitHub's API defaults
-      # `make_latest` to true when a draft is published, and the engine
-      # release owns the repo's "Latest" badge.
-      - name: Publish the GitHub Release
+  # Last on purpose: a failure in any job above leaves the release a draft.
+  # Installs nothing and checks nothing out, because it can write releases. If
+  # it fails after the Marketplace publish, re-running it is enough.
+  release:
+    name: Publish the GitHub Release
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsix
+
+      # Upload with `gh` rather than a release action: the pinned
+      # softprops/action-gh-release finalizes an existing draft after it
+      # uploads. `gh release upload` touches assets only. Same mechanism the
+      # engine, sdk and dagster workflows use. `--latest=false` again here,
+      # because GitHub's API defaults `make_latest` to true when a draft is
+      # published, and the engine release owns the repo's "Latest" badge.
+      - name: Attach the VSIX and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VSIX: ${{ needs.build.outputs.vsix }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
+          if [[ ! "$VSIX" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.vsix$ || ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::The build job reported no usable VSIX name or checksum"
+            exit 1
+          fi
+          echo "$SHA256  $VSIX" | sha256sum --check --strict
+          gh release upload "${GITHUB_REF_NAME}" "./$VSIX" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
           gh release edit "${GITHUB_REF_NAME}" \
             --repo "$GITHUB_REPOSITORY" \
             --draft=false \
